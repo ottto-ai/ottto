@@ -1612,3 +1612,98 @@ fn config_digest_is_content_and_never_reaches_a_record_body() {
         assert_eq!(body(&decoded), encoded, "{name}");
     }
 }
+
+fn codex_native_usage(session: &str, input: u64, cached: u64) -> Value {
+    let usage = json!({"input_tokens": input, "cached_input_tokens": cached,
+        "cache_write_input_tokens": 0, "output_tokens": 50, "reasoning_output_tokens": 0,
+        "total_tokens": input + 50});
+    json!({"type": "token_usage_record", "payload": {"thread_id": session,
+        "response_id": "resp-1", "turn_id": "turn-1", "usage": usage,
+        "thread_token_usage": usage}})
+}
+
+/// A fresh `codex_exec` start on a counted model whose request 1 is proven
+/// by its native usage record and the admitted `token_count`.
+fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "session_meta", "payload": {"id": session, "cwd": "/w/repo",
+            "cli_version": "0.165.0", "originator": originator, "model_provider": "openai",
+            "base_instructions": {"text": "You are a coding agent."}}}),
+        json!({"type": "turn_context", "payload": {"turn_id": "turn-1", "model": "gpt-5.6-sol"}}),
+        codex_message(
+            "developer",
+            &[
+                (
+                    codex_prelude_footprint::BASE_INSTRUCTIONS_KIND,
+                    "You are a coding agent.",
+                ),
+                ("permissions.instructions", "<permissions>p</permissions>"),
+            ],
+        ),
+        codex_message("user", &[("user.text", "fix the failing test")]),
+        json!({"type": "world_state", "payload": {"full": true, "state": {
+            "agents_md": {"directory": "/w/repo", "text": "Use the repo's tests."}}}}),
+        json!({"type": "response_item", "payload": {"type": "reasoning", "summary": []}}),
+        codex_call("c1"),
+        codex_native_usage(session, 1000, 800),
+        json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
+        codex_token_count((1000, 800, 50), (1000, 800, 50)),
+    ]
+}
+
+/// [money] A proven `codex_exec` start sends the exact token group beside
+/// today's breakdown, which it keeps unchanged; a gated one sends today's
+/// breakdown and its reason; an unproven one sends the reason and no
+/// breakdown.
+#[test]
+fn a_proven_codex_exec_start_sends_its_token_group_and_todays_breakdown() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-tokens");
+    let parse = |rows: Vec<Value>, name: &str| {
+        let path = write_codex(&dir, name, rows);
+        crate::start_token_meter::with_test_lend(|| {
+            parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
+        })
+        .remove(0)
+        .session_start
+        .expect("session_start")
+    };
+    let counted = parse(
+        counted_codex_rows(CODEX_SESSION, "codex_exec"),
+        CODEX_SESSION,
+    );
+    assert_eq!(counted.first_request_uncached_input_tokens, Some(200));
+    assert_eq!(counted.first_request_cache_read_tokens, Some(800));
+    assert_eq!(counted.start_tokens_unavailable, None);
+    assert_eq!(counted.start_tokens_method, Some("o200k_base_v1"));
+    let system = crate::start_token_meter::count_for_test("You are a coding agent.").unwrap();
+    assert_eq!(counted.start_tokens_system, Some(system));
+    assert_eq!(
+        counted.start_tokens_prompt,
+        crate::start_token_meter::count_for_test("fix the failing test")
+    );
+    for part in [
+        counted.start_tokens_instructions,
+        counted.start_tokens_skills,
+        counted.start_tokens_mcp_names,
+        counted.start_tokens_hooks_env,
+        counted.start_tokens_other,
+    ] {
+        assert!(part.is_some(), "all seven or none");
+    }
+    // Desktop is gated: today's breakdown, and the reason.
+    let desktop = "019e253c-7777-7000-9000-cccccccccccc";
+    let gated = parse(counted_codex_rows(desktop, "Codex Desktop"), desktop);
+    assert_eq!(gated.first_request_uncached_input_tokens, Some(200));
+    assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
+    assert_eq!(gated.start_tokens_method, None);
+    // No native record before a second request: unproven, no breakdown.
+    let uncounted = "019e253c-7777-7000-9000-dddddddddddd";
+    let mut rows = counted_codex_rows(uncounted, "codex_exec");
+    rows.retain(|row| row["type"] != "token_usage_record");
+    rows.push(codex_call("c2"));
+    rows.push(codex_token_count((2100, 1800, 80), (1100, 1000, 30)));
+    let unproven = parse(rows, uncounted);
+    assert_eq!(unproven.first_request_uncached_input_tokens, None);
+    assert_eq!(unproven.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(unproven.start_tokens_method, None);
+}
