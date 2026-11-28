@@ -37,6 +37,14 @@ fn corpus() -> Vec<String> {
         "https://example.com/path?query=1&b=2#frag",
         "<|endoftext|> is ordinary text here",
         "\u{feff}\u{200b}zero width\u{00a0}nbsp",
+        // The restored lookahead: a run gives back its last character, and
+        // matching resumes at it.
+        "\t\tx",
+        "   .",
+        " 1",
+        "  \n  a",
+        "ends in spaces   ",
+        "\u{3000}\u{3000}\u{3000}word",
     ]
     .into_iter()
     .map(str::to_string)
