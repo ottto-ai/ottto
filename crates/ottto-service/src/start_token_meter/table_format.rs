@@ -36,7 +36,9 @@ pub(crate) fn tag(h: u64) -> u16 {
 }
 
 /// The o200k_base pre-tokenizer pattern (tiktoken `o200k_base`), unchanged.
-/// The meter runs [`O200K_PATTERN_LINEAR`] instead; see there.
+/// The meter runs [`O200K_PATTERN_LINEAR`] instead; see there. `build.rs`
+/// and the tests check the two against each other and tiktoken-rs.
+#[allow(dead_code)] // Read by build.rs and the tests only.
 pub(crate) const O200K_PATTERN: &str = concat!(
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     "|",

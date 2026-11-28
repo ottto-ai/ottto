@@ -189,7 +189,7 @@ fn a_meter_has_no_second_copy() {
         fn probe() {}
     }
     impl<T: ?Sized> AmbiguousIfClone<()> for T {}
-    impl<T: ?Sized + Clone> AmbiguousIfClone<u8> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
     <Meter as AmbiguousIfClone<_>>::probe();
     <MeterSlot as AmbiguousIfClone<_>>::probe();
 }

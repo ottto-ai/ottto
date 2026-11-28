@@ -1242,6 +1242,39 @@ fn other_wire(source: SnapshotSource, scan: &SourceScanResult) -> Vec<u8> {
     validate_snapshot_batch_request(&wire).unwrap();
     canonical(&wire)
 }
+/// `cold` with each start's token reason and request-1 breakdown taken from
+/// `kept` where `kept` sends `counted_before_update`.
+fn kept_counted_before_update(kept: &[u8], cold: &[u8]) -> Vec<u8> {
+    let kept: Value = serde_json::from_slice(kept).unwrap();
+    let mut cold: Value = serde_json::from_slice(cold).unwrap();
+    let carried = |key: &str| key.starts_with("start_tokens_") || key.starts_with("first_request_");
+    let pairs = cold["snapshots"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(kept["snapshots"].as_array().into_iter().flatten());
+    for (cold, kept) in pairs {
+        let Some(kept) = kept.get("session_start").and_then(Value::as_object) else {
+            continue;
+        };
+        if kept.get("start_tokens_unavailable").and_then(Value::as_str)
+            != Some("counted_before_update")
+        {
+            continue;
+        }
+        let Some(start) = cold.get_mut("session_start").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        start.retain(|key, _| !carried(key));
+        for (key, value) in kept {
+            if carried(key) {
+                start.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    canonical(&cold)
+}
+
 fn codex_case(legacy: bool, content: bool) {
     let name = match (legacy, content) {
         (true, false) => "codex_legacy_acked_sticky",
@@ -1321,6 +1354,15 @@ fn codex_case(legacy: bool, content: bool) {
     assert!(tail_index.files.values().all(|e| e.codex_counting_v2));
     let (a, b) = (other_wire(source, &tail), other_wire(source, &full));
     let d = other_wire(source, &restored);
+    // The historical (non-counting) head began this start: the routes that
+    // keep its stored state keep `counted_before_update` and today's
+    // breakdown, while this cold Full (no stored state) derives it fresh.
+    // That is the one difference allowed; every other byte must match.
+    let b = if legacy {
+        kept_counted_before_update(&a, &b)
+    } else {
+        b
+    };
     assert_eq!(a, b);
     assert_eq!(d, b, "restarted envelope differs from cold Full");
     assert_eq!(d, a, "restarted envelope differs from the RAM arm");
