@@ -210,6 +210,7 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
             counted,
             took
         );
+        assert!(counted.is_some(), "{name} must count exactly");
         assert!(
             took <= std::time::Duration::from_secs(ceiling),
             "{name} took {took:?}"

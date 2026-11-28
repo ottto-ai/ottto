@@ -25,6 +25,9 @@ use crate::composition_kinds::shell::{
 };
 use crate::composition_kinds::split_mcp_name;
 use crate::snapshots::UsageTotals;
+
+mod codex_tokens;
+pub(in crate::snapshots) use codex_tokens::CodexStartTokens;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -537,8 +540,10 @@ pub(in crate::snapshots) struct SessionStartState {
     /// Codex: the one prelude parser, which also holds the AGENTS.md text
     /// for path matching.
     codex_prelude: Option<Box<CodexPreludeParser>>,
-    /// Codex: a sealed start a later build counted, from the prelude fact.
+    /// Codex: a sealed start of a later extension layout, kept opaque.
     codex_sealed_start: Option<SealedCodexStart>,
+    /// Codex: this build's token state of the start (layout 1).
+    codex_tokens: CodexStartTokens,
     calls: BTreeMap<OpeningCallId, OpeningCall>,
     last_codex_call: Option<String>,
     files: BTreeMap<String, OpeningFileState>,
@@ -602,7 +607,7 @@ crate::durable_tail_codec::durable_struct!(OpeningFileState {
     N client_loaded: [bool; 2],
     N truncated: [bool; 2],
 });
-crate::heap_layout_bound::fields!(SessionStartState; client_version, user_turns, inherited_prefix, frozen, requests, codex_requests, response_tool_calls, truncated_outputs, parts, parts_closed, parts_unmeasurable, codex_tools_logged, config_digest, claude_shape, mcp_schemas, claude_blobs, memory_units, instruction_load_cut, instructions, instructions_capped, codex_prelude, codex_sealed_start, calls, last_codex_call, files, files_untracked, held_bytes, shell_moved, collapsed_requests);
+crate::heap_layout_bound::fields!(SessionStartState; client_version, user_turns, inherited_prefix, frozen, requests, codex_requests, response_tool_calls, truncated_outputs, parts, parts_closed, parts_unmeasurable, codex_tools_logged, config_digest, claude_shape, mcp_schemas, claude_blobs, memory_units, instruction_load_cut, instructions, instructions_capped, codex_prelude, codex_sealed_start, codex_tokens, calls, last_codex_call, files, files_untracked, held_bytes, shell_moved, collapsed_requests);
 crate::durable_tail_codec::durable_struct!(SessionStartState {
     U client_version: Option<String>,
     N user_turns: u8,
@@ -628,6 +633,7 @@ crate::durable_tail_codec::durable_struct!(SessionStartState {
     X codex_prelude: Option<Box<CodexPreludeParser>>,
     // Stored in the Codex prelude fact (v2), so no head byte changes.
     I codex_sealed_start: Option<SealedCodexStart>,
+    I codex_tokens: CodexStartTokens,
     D calls: BTreeMap<OpeningCallId, OpeningCall>,
     L last_codex_call: Option<String>,
     X files: BTreeMap<String, OpeningFileState>,
@@ -838,13 +844,17 @@ impl SessionStartState {
         d: &mut crate::durable_tail_codec::Dec<'_>,
     ) -> Result<(), crate::durable_tail_codec::Corrupt> {
         self.codex_prelude = Some(Box::new(CodexPreludeParser::take_fact(d)?));
+        // A version 1 fact: a build that did not count began this start. A
+        // version 2 extension, read next, replaces it with its own state.
+        self.codex_tokens = CodexStartTokens::RestoredV1;
         Ok(())
     }
 
-    /// Whether the Codex prelude fact carries a sealed start's extension,
-    /// stored as the fact's version 2.
+    /// Whether the Codex prelude fact carries an extension, stored as the
+    /// fact's version 2: this build's token state, or a later layout's
+    /// sealed start kept opaque.
     pub(in crate::snapshots) fn has_sealed_codex_start(&self) -> bool {
-        self.codex_sealed_start.is_some()
+        self.codex_sealed_start.is_some() || self.codex_tokens.stored()
     }
 
     /// The sealed start's extension, byte for byte, after the prelude fact's
@@ -853,10 +863,20 @@ impl SessionStartState {
         &self,
         e: &mut crate::durable_tail_codec::Enc<'_>,
     ) -> Result<(), crate::durable_tail_codec::Refuse> {
-        match &self.codex_sealed_start {
-            Some(sealed) => e.len_prefixed(&sealed.extension),
-            None => Ok(()),
+        use crate::durable_tail_codec::Enc;
+        if let Some(sealed) = &self.codex_sealed_start {
+            return e.len_prefixed(&sealed.extension);
         }
+        if !self.codex_tokens.stored() {
+            return Ok(());
+        }
+        let extension = Enc::count_write(usize::MAX, |e| {
+            e.varint(CODEX_START_EXTENSION_LAYOUT)?;
+            self.codex_tokens.put_header(e)?;
+            let state = Enc::count_write(usize::MAX, |e| self.codex_tokens.put_state(e))?;
+            e.len_prefixed(&state)
+        })?;
+        e.len_prefixed(&extension)
     }
 
     /// Restores a version 2 prelude fact's extension. A sealed start is kept
@@ -890,9 +910,25 @@ impl SessionStartState {
             return Err(Corrupt);
         }
         if layout == CODEX_START_EXTENSION_LAYOUT {
-            d.len_prefixed()?;
+            // This build's own layout: its token state, open or sealed.
+            let state = d.len_prefixed()?;
             d.finish()?;
+            if first_request.is_some_and(|first| {
+                first.cache_write_5m.is_some() || first.cache_write_1h.is_some()
+            }) {
+                return Err(Corrupt);
+            }
+            let d6 = first_request.map(|first| codex_tokens::D6 {
+                uncached_input: first.uncached_input,
+                cache_read: first.cache_read,
+            });
+            self.codex_tokens = CodexStartTokens::take_state(seal, d6, state)?;
+            self.codex_sealed_start = None;
+            return Ok(());
         }
+        // A later layout: a sealed start is kept with its bytes and its
+        // breakdown; a provisional one is dropped (the start stays as its
+        // version 1 fields leave it).
         self.codex_sealed_start = (seal == 1).then(|| SealedCodexStart {
             extension: extension.to_vec(),
             first_request,
@@ -1361,9 +1397,13 @@ impl SessionStartState {
             Box::new(CodexPreludeParser::matching_only(MAX_CODEX_AGENTS_MD_BYTES))
         });
         let digest = &mut self.config_digest;
+        let tokens = &mut self.codex_tokens;
         parser.observe_with(row, |kind, text| {
             if codex_part(kind).is_some_and(Part::is_config) {
                 fold_digest(&mut *digest, text.as_bytes());
+            }
+            if let CodexStartTokens::Open(open) = tokens {
+                count_codex_block(open, kind, text);
             }
         });
     }
@@ -1483,7 +1523,21 @@ impl SessionStartState {
     /// One admitted Codex usage record with a positive input.
     pub(in crate::snapshots) fn note_codex_request(&mut self, usage: &UsageTotals) {
         let index = usize::from(self.codex_requests);
-        if index >= WINDOW_REQUESTS || usage.input_tokens == 0 {
+        if usage.input_tokens == 0 {
+            return;
+        }
+        if let CodexStartTokens::Open(open) = &mut self.codex_tokens {
+            let pairing = &mut open.pairing;
+            if index == 0 {
+                // The admitted row that fills `requests[0]`: the UI half.
+                pairing.ui = Some((usage.input_tokens, usage.cache_read_tokens));
+                open.input_closed = true;
+            } else if pairing.native.is_none() || pairing.ui.is_none() {
+                // A second admitted request before the pair completed.
+                pairing.fenced = true;
+            }
+        }
+        if index >= WINDOW_REQUESTS {
             return;
         }
         // Codex input already includes cached input; no cache writes are logged.
@@ -1500,6 +1554,72 @@ impl SessionStartState {
         if index + 1 == WINDOW_REQUESTS {
             self.freeze();
         }
+    }
+
+    // ---- Codex start tokens ---------------------------------------------
+
+    /// One owned Codex row, for the start's token state: opens it at the
+    /// first owned header, applies the request-1 input rules while input is
+    /// open, and the pairing fences after it closes. Read-only toward money.
+    pub(in crate::snapshots) fn observe_codex_tokens_row(
+        &mut self,
+        value: &Value,
+        fork: bool,
+        session: Option<&str>,
+    ) {
+        let kind = str_at(value, "type");
+        let payload = value.get("payload").unwrap_or(&Value::Null);
+        if kind == Some("session_meta") {
+            if self.codex_tokens == CodexStartTokens::Unknown {
+                self.codex_tokens = CodexStartTokens::Open(open_codex_tokens(payload, fork));
+            }
+            return;
+        }
+        let legacy_closed = self.codex_input_closed();
+        let CodexStartTokens::Open(open) = &mut self.codex_tokens else {
+            return;
+        };
+        codex_tokens_row(open, kind, payload, value, session);
+        open.input_closed |= legacy_closed;
+    }
+
+    /// Seals the start once request 1 is decided: both usage halves seen,
+    /// or a fence fired. `first_turn` is the item's first-turn total.
+    pub(in crate::snapshots) fn seal_codex_tokens(&mut self, first_turn: Option<u64>) {
+        let CodexStartTokens::Open(open) = &self.codex_tokens else {
+            return;
+        };
+        let pairing = &open.pairing;
+        if !(pairing.fenced || (pairing.ui.is_some() && pairing.native.is_some())) {
+            return;
+        }
+        let chars = self.codex_parts().map(|parts| {
+            [
+                Part::System,
+                Part::Instructions,
+                Part::Skills,
+                Part::McpNames,
+                Part::HooksEnv,
+                Part::Prompt,
+                Part::Other,
+            ]
+            .map(|part| parts[part as usize])
+        });
+        let sealed = open.seal(&codex_tokens::SealInputs {
+            request0: self.requests[0].map(|r| (r.context_tokens, r.cache_read_tokens)),
+            first_turn,
+            chars,
+            meter_failed: false,
+        });
+        self.codex_tokens = CodexStartTokens::Sealed(sealed);
+    }
+
+    /// Whether owned rows can still change the start's token state.
+    pub(in crate::snapshots) fn codex_tokens_listening(&self) -> bool {
+        matches!(
+            self.codex_tokens,
+            CodexStartTokens::Unknown | CodexStartTokens::Open(_)
+        )
     }
 
     /// Request-1 parts from the prelude parser: `None` unless request 1's
@@ -1714,7 +1834,11 @@ impl SessionStartState {
             .as_ref()
             .is_some_and(|parser| parser.prelude().is_fork);
         if !fresh_start || self.inherited_prefix || copied_prelude {
-            return start.into_measured();
+            let mut start = start.into_measured()?;
+            if method == CODEX_PARTS_METHOD {
+                start.start_tokens_unavailable = Some(codex_tokens::Reason::NotFreshStart.wire());
+            }
+            return Some(start);
         }
         start.user_turn_count = (self.user_turns > 0).then_some(u64::from(self.user_turns));
         start.instruction_load_cut = self.instruction_load_cut;
@@ -1734,7 +1858,13 @@ impl SessionStartState {
         // the first turn from a response the request count may not admit.
         // A sealed Codex start sends the breakdown the build that counted it
         // proved, or none when it proved none.
-        if let Some(sealed) = &self.codex_sealed_start {
+        if let CodexStartTokens::Sealed(sealed) = &self.codex_tokens {
+            // This build's seal: the breakdown it proved, or none.
+            if let Some(d6) = sealed.d6 {
+                start.first_request_uncached_input_tokens = Some(d6.uncached_input);
+                start.first_request_cache_read_tokens = Some(d6.cache_read);
+            }
+        } else if let Some(sealed) = &self.codex_sealed_start {
             if let Some(first) = sealed.first_request {
                 start.first_request_uncached_input_tokens = Some(first.uncached_input);
                 start.first_request_cache_read_tokens = Some(first.cache_read);
@@ -1831,7 +1961,15 @@ impl SessionStartState {
             if start.start_chars_tools.is_some() {
                 start.start_chars_mcp_schemas = self.mcp_schemas;
             }
-            start.start_chars_system = Some(system);
+            start.start_chars_system = Some(match &self.codex_tokens {
+                // The single logged copy this build sealed as System.
+                CodexStartTokens::Sealed(sealed)
+                    if sealed.system_source == codex_tokens::SystemSource::LoggedCopy =>
+                {
+                    sealed.system_chars
+                }
+                _ => system,
+            });
             start.start_chars_instructions = Some(instructions);
             start.start_chars_memory = Some(memory);
             start.start_chars_skills = Some(skills);
@@ -1850,6 +1988,9 @@ impl SessionStartState {
         }
         // Only beside a start that is sent without them: they never make one.
         let mut start = start.into_measured()?;
+        if method == CODEX_PARTS_METHOD {
+            self.codex_tokens.emit(&mut start);
+        }
         [
             start.counted_request_10_context_tokens,
             start.counted_request_20_context_tokens,
@@ -1866,6 +2007,271 @@ impl SessionStartState {
                 let prelude = parser.prelude();
                 prelude.agents_md_capped || !prelude.world_state_seen
             })
+    }
+}
+
+fn codex_system_digest(text: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::new()
+        .chain_update(b"ottto-codex-start-system:v1\0")
+        .chain_update(text.as_bytes())
+        .finalize()
+        .into()
+}
+
+/// The token state of a start whose first owned header this is: the
+/// physical provider, originator and fork gates, and the metadata System.
+fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
+    use codex_tokens::{worst, Reason};
+    let mut open = codex_tokens::Provisional::default();
+    let originator = str_at(meta, "originator");
+    if str_at(meta, "model_provider") != Some(codex_tokens::SUPPORTED_PROVIDER) {
+        open.reason = worst(open.reason, Reason::ProviderNotSupported);
+    }
+    if originator != Some(codex_tokens::SUPPORTED_ORIGINATOR) {
+        open.reason = worst(open.reason, Reason::OriginatorGated);
+    }
+    open.metadata_tested = originator == Some(codex_tokens::SUPPORTED_ORIGINATOR)
+        && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested);
+    // The meter runs only past these gates; a fork sends `not_fresh_start`.
+    open.counting = open.reason.is_none() && !fork;
+    let metadata = match meta.get("base_instructions") {
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(value) => value.get("text").and_then(Value::as_str),
+        None => None,
+    };
+    if let Some(text) = metadata {
+        let tokens = if open.counting {
+            let tokens = crate::start_token_meter::count(text);
+            if tokens.is_none() {
+                open.reason = worst(open.reason, Reason::MeterUnavailable);
+                open.counting = false;
+            }
+            tokens
+        } else {
+            None
+        };
+        open.metadata = Some(codex_tokens::SystemText {
+            digest: codex_system_digest(text),
+            units: units(text),
+            tokens,
+        });
+    }
+    open
+}
+
+/// The token part of a labeled request-1 block (`None`: not a part).
+fn codex_token_part(kind: BlockKind) -> usize {
+    use codex_tokens::*;
+    match kind {
+        BlockKind::BaseInstructions => SYSTEM,
+        BlockKind::AgentsMd => INSTRUCTIONS,
+        BlockKind::Skills => SKILLS,
+        BlockKind::DeferredTools => MCP_NAMES,
+        BlockKind::Hooks | BlockKind::Environment => HOOKS_ENV,
+        BlockKind::Prompt => PROMPT,
+        BlockKind::Other => OTHER,
+    }
+}
+
+/// Counts one request-1 block the prelude parser lends (only while its
+/// input is open). A logged System copy is kept apart; System is chosen at
+/// the seal.
+fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text: &str) {
+    use codex_tokens::{worst, Reason, SYSTEM};
+    if open.input_closed {
+        return;
+    }
+    let part = codex_token_part(kind);
+    let block_units = units(text);
+    open.note_block(part, block_units);
+    if part == SYSTEM {
+        let digest = codex_system_digest(text);
+        match open.logged {
+            Some(logged) if logged.digest == digest => return,
+            Some(_) => {
+                open.logged_copies = u8::MAX;
+                return;
+            }
+            None => {}
+        }
+        open.logged_copies = open.logged_copies.saturating_add(1);
+        let tokens = if open.counting {
+            crate::start_token_meter::count(text)
+        } else {
+            None
+        };
+        if open.counting && tokens.is_none() {
+            open.reason = worst(open.reason, Reason::MeterUnavailable);
+            open.counting = false;
+        }
+        open.logged = Some(codex_tokens::SystemText {
+            digest,
+            units: block_units,
+            tokens,
+        });
+        return;
+    }
+    if !open.counting {
+        return;
+    }
+    match crate::start_token_meter::count(text)
+        .and_then(|tokens| open.parts[part].checked_add(tokens))
+    {
+        Some(total) => open.parts[part] = total,
+        None => {
+            open.reason = worst(open.reason, Reason::MeterUnavailable);
+            open.counting = false;
+        }
+    }
+}
+
+/// Whether a developer/user message is plain labeled text block by block.
+fn codex_plain_input(payload: &Value) -> bool {
+    let (Some(blocks), Some(kinds)) = (
+        payload.get("content").and_then(Value::as_array),
+        payload
+            .get("internal_chat_message_metadata_passthrough")
+            .and_then(|meta| meta.get("content_item_kinds"))
+            .and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    blocks.len() == kinds.len()
+        && kinds.iter().all(Value::is_string)
+        && blocks.iter().all(|block| {
+            str_at(block, "type") == Some("input_text")
+                && block.get("text").is_some_and(Value::is_string)
+        })
+}
+
+fn turn_hash(turn: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in turn.bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One owned non-header row against an open start: the request-1 input
+/// rules while input is open; the pairing fences after it closes.
+fn codex_tokens_row(
+    open: &mut codex_tokens::Provisional,
+    kind: Option<&str>,
+    payload: &Value,
+    value: &Value,
+    session: Option<&str>,
+) {
+    use codex_tokens::{worst, Reason, SUPPORTED_MODELS};
+    let complete = open.pairing.ui.is_some() && open.pairing.native.is_some();
+    if complete {
+        return;
+    }
+    let started = open.pairing.ui.is_some() || open.pairing.native.is_some();
+    let closed = open.input_closed;
+    let unsupported = |open: &mut codex_tokens::Provisional| {
+        open.reason = worst(open.reason, Reason::InputNotSupported);
+        open.counting = false;
+    };
+    let payload_type = str_at(payload, "type");
+    match kind {
+        Some("turn_context") => {
+            let turn = str_at(payload, "turn_id").map(turn_hash);
+            if closed {
+                if turn.is_some() && open.pairing.turn.is_some() && turn != open.pairing.turn {
+                    open.pairing.fenced = true;
+                }
+                if open.model.is_none() {
+                    open.reason = worst(open.reason, Reason::ModelNotSupported);
+                }
+                return;
+            }
+            if open.pairing.turn.is_none() {
+                open.pairing.turn = turn;
+            }
+            let model = str_at(payload, "model").map(|model| {
+                SUPPORTED_MODELS
+                    .iter()
+                    .position(|supported| *supported == model)
+                    .map_or(u8::MAX, |index| index as u8)
+            });
+            match (model, open.model) {
+                (None, _) => open.reason = worst(open.reason, Reason::ModelNotSupported),
+                (Some(model), None) => {
+                    open.model = Some(model);
+                    if model == u8::MAX {
+                        open.reason = worst(open.reason, Reason::ModelNotSupported);
+                        open.counting = false;
+                    }
+                }
+                (Some(model), Some(first)) if model != first => {
+                    open.reason = worst(open.reason, Reason::ModelNotSupported);
+                    open.counting = false;
+                }
+                _ => {}
+            }
+        }
+        Some("response_item") => match payload_type {
+            Some("message") if matches!(str_at(payload, "role"), Some("developer" | "user")) => {
+                if closed {
+                    open.pairing.fenced = true;
+                } else if !codex_plain_input(payload) {
+                    unsupported(open);
+                }
+            }
+            Some(
+                "message" | "reasoning" | "function_call" | "custom_tool_call" | "local_shell_call"
+                | "web_search_call",
+            ) => {
+                if started {
+                    open.pairing.fenced = true;
+                }
+                open.input_closed = true;
+            }
+            Some("additional_tools") if !closed => {}
+            Some(
+                "function_call_output" | "custom_tool_call_output" | "local_shell_call_output",
+            ) => {
+                if !closed {
+                    unsupported(open);
+                } else if !started {
+                    open.pairing.fenced = true;
+                }
+            }
+            _ => {
+                if closed {
+                    open.pairing.fenced = true;
+                } else {
+                    unsupported(open);
+                }
+            }
+        },
+        Some("compacted") => {
+            if closed {
+                open.pairing.fenced = true;
+            } else {
+                unsupported(open);
+            }
+        }
+        Some("event_msg") => {
+            if closed && matches!(payload_type, Some("task_complete" | "turn_aborted")) {
+                open.pairing.fenced = true;
+            }
+        }
+        Some("token_usage_record") => {
+            if let Some(native) =
+                crate::snapshots::codex_usage_occurrence::codex_native_pairing(value, session)
+            {
+                open.input_closed = true;
+                if open.pairing.native.is_none() {
+                    open.pairing.native = Some(native);
+                } else {
+                    open.pairing.fenced = true;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2018,6 +2424,27 @@ pub struct SnapshotSessionStart {
     pub start_chars_prompt: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_chars_other: Option<u64>,
+    /// Exact token counts of request 1's parts (Codex): the method and all
+    /// seven counts, or none. Never beside `start_tokens_unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_system: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_instructions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_skills: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_mcp_names: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_hooks_env: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_prompt: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_other: Option<u64>,
+    /// Why a token-capable daemon sends no counts for this start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_tokens_unavailable: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_config_fingerprint: Option<String>,
     /// Local only until the upload policy picks each entry's identity; then
@@ -2036,7 +2463,7 @@ pub struct SnapshotSessionStart {
 
 crate::heap_layout_bound::fields!(SnapshotOpeningFile; request, tool, repo_path, path_hash, ext, chars, reads, instruction_segments, client_loaded, truncated);
 crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_hash, ext);
-crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_config_fingerprint, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
+crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
     /// Picks each entry's identity under the current consent: a plain path
@@ -2127,6 +2554,17 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
         files_over_guard: _,
         policy_applied: _,
         opening_files_unknown: _,
+        // A group implies `start_parts_method`; a reason alone never makes
+        // a start measured.
+        start_tokens_method: _,
+        start_tokens_system: _,
+        start_tokens_instructions: _,
+        start_tokens_skills: _,
+        start_tokens_mcp_names: _,
+        start_tokens_hooks_env: _,
+        start_tokens_prompt: _,
+        start_tokens_other: _,
+        start_tokens_unavailable: _,
         // Only ever beside the opening window's own values.
         counted_request_10_context_tokens: _,
         counted_request_20_context_tokens: _,

@@ -29,7 +29,6 @@ use std::time::Instant;
 use table_format::*;
 
 /// The wire method these counts follow.
-#[allow(dead_code)] // TEMP: wired to the Codex start in the next commit.
 pub(crate) const METHOD: &str = "o200k_base_v1";
 
 static TABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/o200k_table.bin"));
@@ -124,8 +123,9 @@ impl Table {
         let end = n as u32;
         let mut next: Vec<u32> = (1..=end).collect();
         let mut prev: Vec<u32> = (0..end).map(|i| i.wrapping_sub(1)).collect();
-        let mut alive = vec![true; n];
-        // The rank of merging part `i` with its successor, as last pushed.
+        // The rank of merging part `i` with its successor, as last pushed;
+        // `DEAD` once the part was merged into its predecessor.
+        const DEAD: u32 = u32::MAX - 1;
         let mut pair: Vec<u32> = vec![u32::MAX; n];
         let mut heap = BinaryHeap::with_capacity(n);
         let pair_rank = |next: &[u32], i: usize| -> u32 {
@@ -146,12 +146,12 @@ impl Table {
         let mut parts = n as u64;
         while let Some(Reverse((rank, i))) = heap.pop() {
             let i = i as usize;
-            if !alive[i] || pair[i] != rank {
+            if pair[i] != rank {
                 continue;
             }
             let j = next[i] as usize;
             next[i] = next[j];
-            alive[j] = false;
+            pair[j] = DEAD;
             if (next[i] as usize) < n {
                 prev[next[i] as usize] = i as u32;
             }
@@ -205,15 +205,19 @@ enum SlotState {
     #[default]
     Unbuilt,
     Built(Box<Meter>, Instant),
-    /// A build or count failed on this page: no retry until the page ends.
+    /// A build failed on this page: no retry until the page ends.
     Failed,
 }
+
+/// Rebuilds a page may make after caught panics, before its meter fails.
+const MAX_REBUILDS: u8 = 4;
 
 /// The page owner's meter slot. Empty at rest; a built meter lives only
 /// while its page runs.
 #[derive(Default)]
 pub(crate) struct MeterSlot {
     state: SlotState,
+    rebuilds: u8,
 }
 
 impl MeterSlot {
@@ -295,7 +299,6 @@ impl Drop for Lend {
     }
 }
 
-#[allow(dead_code)] // TEMP: wired to the Codex start in the next commit.
 /// Tokens of `text` under the lent meter, building it on first use.
 /// `None`: no lend open, or the meter is unavailable on this page.
 pub(crate) fn count(text: &str) -> Option<u64> {
@@ -335,10 +338,18 @@ pub(crate) fn count(text: &str) -> Option<u64> {
             }
             Err(_) => {
                 crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::Panicked);
-                // The meter may be inconsistent: drop it for the rest of the page.
+                // The meter may be inconsistent: drop it. The next count
+                // rebuilds it, so this text's failure never changes another
+                // start's outcome.
                 let built = std::mem::take(&mut slot.state);
-                slot.state = SlotState::Failed;
-                drop(MeterSlot { state: built });
+                drop(MeterSlot {
+                    state: built,
+                    rebuilds: 0,
+                });
+                slot.rebuilds = slot.rebuilds.saturating_add(1);
+                if slot.rebuilds > MAX_REBUILDS {
+                    slot.state = SlotState::Failed;
+                }
                 None
             }
         }

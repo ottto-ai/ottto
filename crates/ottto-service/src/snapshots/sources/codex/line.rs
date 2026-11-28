@@ -215,6 +215,27 @@ pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut Sn
 }
 
 fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
+    // The start's token state sees the row before its opening content (so
+    // the input rules run before a block is counted) and seals after the
+    // row's usage admission.
+    let listening = accumulator.session_start.codex_tokens_listening();
+    if listening {
+        let fork = accumulator.codex_is_fork;
+        let session = string_eq_at(value, &["type"], "token_usage_record")
+            .then(|| accumulator.source_session_id.clone())
+            .flatten();
+        accumulator
+            .session_start
+            .observe_codex_tokens_row(value, fork, session.as_deref());
+    }
+    apply_codex_owned_row(value, accumulator);
+    if listening {
+        let first_turn = accumulator.first_turn_context_tokens;
+        accumulator.session_start.seal_codex_tokens(first_turn);
+    }
+}
+
+fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
     codex_opening_content(value, accumulator);
     if string_eq_at(value, &["type"], "turn_context") {
         if let Some(payload) = value.get("payload").and_then(Value::as_object) {

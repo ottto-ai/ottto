@@ -465,6 +465,29 @@ fn native_record(value: &Value, session: Option<&str>) -> Option<NativeRecord> {
     })
 }
 
+/// Request-1 pairing evidence of a native usage record, by the money path's
+/// own strict decoding (read-only): (input, cached) and a digest of its
+/// response id.
+pub(in crate::snapshots) fn codex_native_pairing(
+    value: &Value,
+    session: Option<&str>,
+) -> Option<(u64, u64, [u8; 32])> {
+    use sha2::Digest as _;
+    let native = native_record(value, session)?;
+    let (input, cached) = (native.usage[0], native.usage[1]);
+    (input > 0).then(|| {
+        (
+            input,
+            cached,
+            sha2::Sha256::new()
+                .chain_update(b"ottto-codex-start-response:v1\0")
+                .chain_update(native.id.as_bytes())
+                .finalize()
+                .into(),
+        )
+    })
+}
+
 impl OccurrenceReducer {
     /// Coverage disposition (first match wins); returns the money it adds.
     fn cover(&mut self, native: &NativeRecord) -> T6 {
