@@ -854,11 +854,13 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
     let extension = SessionStartState::codex_tokens_extension_for_test;
     let opaque = SessionStartState::codex_start_extension_for_test;
     let sealed = [
+        // This fixture logs no world state, so its chars (and so the
+        // group) are not sent; the sealed breakdown is.
         (
             "layout 1, sealed proven",
             extension("proven").1,
             Some((7, Some(3), None, None)),
-            Some("o200k_base_v1"),
+            None,
         ),
         (
             "layout 1, sealed unproven",

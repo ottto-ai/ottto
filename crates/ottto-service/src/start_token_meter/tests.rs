@@ -195,7 +195,10 @@ fn a_meter_has_no_second_copy() {
 }
 
 /// Worst-case inputs for the resource budget: thread CPU per count, with a
-/// ceiling of 2 s per input up to 1 MiB and 8 s for the 8 MiB run.
+/// ceiling of 2 s per input up to 1 MiB and 8 s for the 8 MiB run in an
+/// optimized build. Test builds leave this crate unoptimized, so there the
+/// ceiling is four times higher; the release ceiling is judged on the
+/// installed build.
 #[cfg(target_os = "linux")]
 #[test]
 fn worst_case_inputs_stay_within_the_cpu_ceiling() {
@@ -249,6 +252,11 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
             // The parity corpus's item 29: a backtracking engine fails here.
             assert_eq!(counted, Some(8194), "{name}");
         }
+        let ceiling = if cfg!(debug_assertions) {
+            ceiling * 4
+        } else {
+            ceiling
+        };
         assert!(
             took <= std::time::Duration::from_secs(ceiling),
             "{name} took {took:?}"

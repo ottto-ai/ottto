@@ -586,6 +586,7 @@ pub(crate) mod money_oracle {
             &mut differences,
         );
         let mut cold_normalized = cold.normalized.clone();
+        set_aside_counted_before_update(&mut cold_normalized, &other.normalized);
         if resumes_revision_one {
             set_aside_unknown_positions(&mut cold_normalized, &other.normalized);
         }
@@ -638,6 +639,48 @@ pub(crate) mod money_oracle {
 
     /// Each cold body whose counterpart in `other` carries no counted request
     /// position loses its own (a Tail on a revision-1 head knows none).
+    /// A Codex start a build that did not count began keeps what it sent
+    /// (`counted_before_update` and today's breakdown) on a route that
+    /// resumes or re-reads its stored state; a cold read derives it fresh.
+    /// That is the one start-token difference a route may show.
+    fn set_aside_counted_before_update(cold: &mut Value, other: &Value) {
+        let batches = cold.as_array_mut().into_iter().flatten();
+        for (batch, other) in batches.zip(other.as_array().into_iter().flatten()) {
+            let snapshots = batch.get_mut("snapshots").and_then(Value::as_array_mut);
+            let others = other.get("snapshots").and_then(Value::as_array);
+            for (snapshot, other) in snapshots
+                .into_iter()
+                .flatten()
+                .zip(others.into_iter().flatten())
+            {
+                let Some(other) = other.get("session_start").and_then(Value::as_object) else {
+                    continue;
+                };
+                if other
+                    .get("start_tokens_unavailable")
+                    .and_then(Value::as_str)
+                    != Some("counted_before_update")
+                {
+                    continue;
+                }
+                let Some(start) = snapshot
+                    .get_mut("session_start")
+                    .and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                start.retain(|key, _| {
+                    !key.starts_with("start_tokens_") && !key.starts_with("first_request_")
+                });
+                for (key, value) in other {
+                    if key.starts_with("start_tokens_") || key.starts_with("first_request_") {
+                        start.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+
     fn set_aside_unknown_positions(cold: &mut Value, other: &Value) {
         let batches = cold.as_array_mut().into_iter().flatten();
         for (batch, other) in batches.zip(other.as_array().into_iter().flatten()) {
