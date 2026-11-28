@@ -25,6 +25,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true
+fancy-regex.workspace = true
 flate2.workspace = true
 hmac.workspace = true
 getrandom.workspace = true
@@ -47,7 +48,6 @@ ring.workspace = true
 subtle.workspace = true
 regex = "1"
 thiserror.workspace = true
-tiktoken-rs.workspace = true
 time.workspace = true
 toml_edit.workspace = true
 unicode-normalization.workspace = true
@@ -58,6 +58,7 @@ zeroize.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+tiktoken-rs.workspace = true
 # Route bundled zstd allocations through the test counting allocator.
 zstd = { workspace = true, features = ["with-rust-allocator"] }
 ottto-core = { path = "../ottto-core", features = ["test-secret-store"] }
@@ -65,3 +66,5 @@ serial_test.workspace = true
 
 [build-dependencies]
 cc.workspace = true
+sha2.workspace = true
+tiktoken-rs.workspace = true

@@ -409,6 +409,56 @@ pub(crate) fn codex_start_fact(sealed: bool) {
     });
 }
 
+// Start-token meter since the last flush: builds, build microseconds, drops,
+// held milliseconds, build failures, count failures, panics, out of scope.
+process_static!(fn with_start_token_meter: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8]);
+const START_TOKEN_METER_KEYS: [&str; 8] = [
+    "builds",
+    "build_us",
+    "drops",
+    "held_ms",
+    "build_failed",
+    "count_failed",
+    "panicked",
+    "out_of_scope",
+];
+
+fn start_token_meter_add(index: usize, by: u64) {
+    with_start_token_meter(|counts| {
+        let _ = counts[index].try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(by)));
+    });
+}
+
+/// One meter built on a scan page, and how long the build took.
+pub(crate) fn start_token_meter_built(took: std::time::Duration) {
+    start_token_meter_add(0, 1);
+    start_token_meter_add(1, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+}
+
+/// One meter dropped, and how long it was held.
+pub(crate) fn start_token_meter_dropped(held: std::time::Duration) {
+    start_token_meter_add(2, 1);
+    start_token_meter_add(3, u64::try_from(held.as_millis()).unwrap_or(u64::MAX));
+}
+
+pub(crate) fn start_token_meter_event(event: crate::start_token_meter::MeterEvent) {
+    use crate::start_token_meter::MeterEvent;
+    start_token_meter_add(
+        match event {
+            MeterEvent::BuildFailed => 4,
+            MeterEvent::CountFailed => 5,
+            MeterEvent::Panicked => 6,
+            MeterEvent::OutOfScope => 7,
+        },
+        1,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn start_token_meter_counts_for_test() -> [u64; 8] {
+    with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].load(Relaxed)))
+}
+
 /// Counts only: inventory header reads decode every `.zst` once per walk, so
 /// `codex_zst_refused_flush` reports them as one per-walk row.
 pub(crate) fn codex_zst_input_header(counts: [u64; 6]) {
@@ -456,6 +506,19 @@ pub(crate) fn codex_zst_refused_flush() {
             "codex_start_fact",
             "codex",
             &BTreeMap::from([("v1", facts[0]), ("v2", facts[1])]),
+        );
+    }
+    let meter: [u64; 8] =
+        with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
+    if meter != [0; 8] {
+        traversal_point(
+            "start_token_meter",
+            "codex",
+            &START_TOKEN_METER_KEYS
+                .into_iter()
+                .zip(meter)
+                .filter(|(_, count)| *count != 0)
+                .collect::<BTreeMap<_, _>>(),
         );
     }
     if !unproven.is_empty() {

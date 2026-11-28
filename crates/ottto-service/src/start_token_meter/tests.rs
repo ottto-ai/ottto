@@ -1,0 +1,215 @@
+use super::*;
+
+fn reference() -> tiktoken_rs::CoreBPE {
+    tiktoken_rs::o200k_base().expect("o200k_base builds")
+}
+
+fn ours(text: &str) -> u64 {
+    count_for_test(text).expect("the meter counts")
+}
+
+/// Texts that exercise every pattern branch, contractions, digits, newline
+/// runs, trailing spaces, punctuation runs, multibyte letters and emoji.
+fn corpus() -> Vec<String> {
+    let mut texts: Vec<String> = [
+        "",
+        " ",
+        "a",
+        "Hello, world!",
+        "You're right; it's what we'd've done.",
+        "I'LL GO. They'RE here. WE'VE won.",
+        "12345 678901 3.14159 1e10 0x1F",
+        "line one\nline two\r\n\r\n\n  indented\n\t\ttabs\n",
+        "trailing spaces   \n   leading",
+        "    four spaces then text",
+        "punctuation!!! ??? ... --- /// \\\\ ### $$$",
+        "{\"key\": [1, 2, 3], \"nested\": {\"a\": null, \"b\": true}}",
+        "fn main() { println!(\"{}\", x + 1); } // comment",
+        "Ünïcödé façade naïve coöperate Straße ĲSSELMEER",
+        "Привет, мир! Как дела?",
+        "こんにちは世界。今日はいい天気ですね。",
+        "你好，世界！这是一个测试。",
+        "مرحبا بالعالم",
+        "שלום עולם",
+        "emoji 🙂🚀👩‍👩‍👧‍👦 flags 🇮🇱🇯🇵 and ZWJ",
+        "मानक हिन्दी देवनागरी",
+        "mixedCASEWordsAndCamelCaseIdentifiers_with_snake_case",
+        "https://example.com/path?query=1&b=2#frag",
+        "<|endoftext|> is ordinary text here",
+        "\u{feff}\u{200b}zero width\u{00a0}nbsp",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    texts.push("word ".repeat(2000));
+    texts.push("x".repeat(5000));
+    texts.push(" \n".repeat(3000));
+    texts.push("ab".repeat(4096) + "\n" + &"日本".repeat(1024));
+    texts
+}
+
+#[test]
+fn counts_equal_tiktoken_on_the_corpus() {
+    let bpe = reference();
+    for text in corpus() {
+        assert_eq!(
+            ours(&text),
+            bpe.encode_ordinary(&text).len() as u64,
+            "text of {} bytes",
+            text.len()
+        );
+    }
+}
+
+#[test]
+fn every_ascii_character_counts_like_tiktoken() {
+    let bpe = reference();
+    for byte in 0u8..128 {
+        let text = (byte as char).to_string();
+        assert_eq!(
+            ours(&text),
+            bpe.encode_ordinary(&text).len() as u64,
+            "byte {byte}"
+        );
+    }
+}
+
+#[test]
+fn the_table_holds_every_ordinary_rank() {
+    let bpe = reference();
+    let table = Table::open(TABLE).expect("the linked table is valid");
+    let ranks = le_u32(TABLE, 12).unwrap();
+    for rank in 0..ranks {
+        let bytes = bpe.decode_bytes(&[rank]).expect("an ordinary rank decodes");
+        assert_eq!(table.rank(&bytes), Some(rank), "rank {rank}");
+    }
+    assert!(
+        bpe.decode_bytes(&[ranks]).is_err(),
+        "no ordinary rank after the count"
+    );
+}
+
+#[test]
+fn the_max_rank_token_is_one_token() {
+    let bpe = reference();
+    let ranks = le_u32(TABLE, 12).unwrap();
+    let bytes = bpe.decode_bytes(&[ranks - 1]).unwrap();
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        assert_eq!(ours(text), bpe.encode_ordinary(text).len() as u64);
+    }
+}
+
+#[test]
+fn a_damaged_table_is_refused_without_a_panic() {
+    let mut bytes = TABLE.to_vec();
+    bytes[0] ^= 1;
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    assert!(Table::open(leaked).is_none());
+    let short: &'static [u8] = &TABLE[..TABLE.len() - 1];
+    assert!(Table::open(short).is_none());
+}
+
+#[test]
+fn the_pattern_is_tiktokens() {
+    assert_eq!(O200K_PATTERN, tiktoken_rs::O200K_BASE_PAT_STR);
+}
+
+#[test]
+fn a_lend_builds_once_and_drops_at_close() {
+    let before = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    let slot = {
+        let lend = Lend::open(MeterSlot::default());
+        assert_eq!(count("hello world"), Some(2));
+        assert_eq!(count("again"), Some(1));
+        assert_eq!(alive_for_test(), 1);
+        lend.close()
+    };
+    assert!(!slot.is_empty(), "a built meter returns to the page owner");
+    // The next step of the same page reuses it.
+    let lend = Lend::open(slot);
+    assert_eq!(count("hello"), Some(1));
+    drop(lend);
+    assert_eq!(alive_for_test(), 0, "an unclosed lend drops its meter");
+    let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(after[0] - before[0], 1, "one build for the page");
+    assert_eq!(after[2] - before[2], 1, "one drop");
+}
+
+#[test]
+fn counting_without_a_lend_is_unavailable() {
+    let before = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(count("hello"), None);
+    let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(after[7] - before[7], 1);
+    assert_eq!(alive_for_test(), 0);
+}
+
+/// Compile-time: `Meter` and `MeterSlot` are not `Clone` (the call below is
+/// ambiguous, so it fails to compile, if either ever implements it).
+#[test]
+fn a_meter_has_no_second_copy() {
+    trait AmbiguousIfClone<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: ?Sized + Clone> AmbiguousIfClone<u8> for T {}
+    <Meter as AmbiguousIfClone<_>>::probe();
+    <MeterSlot as AmbiguousIfClone<_>>::probe();
+}
+
+/// Worst-case inputs for the resource budget: thread CPU per count, with a
+/// ceiling of 2 s per input up to 1 MiB and 8 s for the 8 MiB run.
+#[cfg(target_os = "linux")]
+#[test]
+fn worst_case_inputs_stay_within_the_cpu_ceiling() {
+    fn thread_cpu() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes the timespec it is given.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+    const MIB: usize = 1024 * 1024;
+    let base64: String = (0..MIB)
+        .map(|i| {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(i * 7919) % 64]
+                as char
+        })
+        .collect();
+    let json = "{\"a\":[1,2,3],\"bb\":\"cc\",\"d\":{\"e\":null}}".repeat(MIB / 40);
+    let cjk = "汉字测试文本数据".repeat(256 * 1024 / 24);
+    let typical =
+        "Implement the change described below, then run the tests.\n".repeat(50 * 1024 / 60);
+    let inputs: Vec<(&str, String, u64)> = vec![
+        ("F1 256 KiB letter run", "a".repeat(256 * 1024), 2),
+        ("F2 1 MiB lowercase run", "q".repeat(MIB), 2),
+        ("F3 8 MiB lowercase run", "z".repeat(8 * MIB), 8),
+        (
+            "F4 1 MiB whitespace then a letter",
+            " ".repeat(MIB) + "a",
+            2,
+        ),
+        ("F5 1 MiB minified JSON", json, 2),
+        ("F6 1 MiB base64", base64, 2),
+        ("F7 256 KiB unpunctuated CJK", cjk, 2),
+        ("F8 50 KB typical request", typical, 2),
+    ];
+    let mut meter = Meter::build().expect("the meter builds");
+    for (name, text, ceiling) in inputs {
+        let started = thread_cpu();
+        let counted = meter.count(&text);
+        let took = thread_cpu() - started;
+        eprintln!(
+            "start_token_meter {name}: {} bytes, {:?} tokens, {:?} cpu",
+            text.len(),
+            counted,
+            took
+        );
+        assert!(
+            took <= std::time::Duration::from_secs(ceiling),
+            "{name} took {took:?}"
+        );
+    }
+}
