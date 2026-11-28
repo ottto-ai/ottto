@@ -1256,6 +1256,12 @@ fn handle_command(
                 }
             }
             if retry_relay_authorization {
+                // Report-only: the most start-token meters alive at once.
+                value["start_token_meter"] = serde_json::json!({
+                    "alive_high_water": crate::start_token_meter::lifetime_high_water(),
+                });
+            }
+            if retry_relay_authorization {
                 if let Some(conflict) = install_variant_conflict(detect_install_owner()) {
                     value["install_variants"] = conflict;
                 }

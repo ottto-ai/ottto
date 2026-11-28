@@ -246,19 +246,29 @@ thread_local! {
 /// and the continuation worker can each hold one, so at most two.
 /// Each test thread gets its own pair, so fixtures never see another
 /// test's meters.
-fn with_built<T>(f: impl FnOnce(&[AtomicUsize; 2]) -> T) -> T {
+fn with_built<T>(f: impl FnOnce(&[AtomicUsize; 3]) -> T) -> T {
     #[cfg(not(test))]
     {
-        static BUILT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        static BUILT: [AtomicUsize; 3] = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
         f(&BUILT)
     }
     #[cfg(test)]
     {
         thread_local! {
-            static BUILT: [AtomicUsize; 2] = const { [AtomicUsize::new(0), AtomicUsize::new(0)] };
+            static BUILT: [AtomicUsize; 3] = const { [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)] };
         }
         BUILT.with(f)
     }
+}
+
+/// The most meters ever alive at once in this process (support health;
+/// report-only: at most two are expected, the lane and the continuation).
+pub(crate) fn lifetime_high_water() -> usize {
+    with_built(|built| built[2].load(Relaxed))
 }
 
 /// The most meters alive at once since the last call, then reset to the
@@ -316,6 +326,7 @@ pub(crate) fn count(text: &str) -> Option<u64> {
                     with_built(|built| {
                         let alive = built[0].fetch_add(1, Relaxed) + 1;
                         built[1].fetch_max(alive, Relaxed);
+                        built[2].fetch_max(alive, Relaxed);
                     });
                     crate::local_resource_diagnostics::start_token_meter_built(started.elapsed());
                     slot.state = SlotState::Built(Box::new(meter), Instant::now());
