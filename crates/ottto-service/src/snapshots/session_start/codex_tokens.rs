@@ -220,9 +220,10 @@ pub(in crate::snapshots) enum Outcome {
 }
 
 /// The token state of one Codex start.
-// Inline by design: heap-free (no charged heap, no allocation per start),
-// held inside the boxed `SessionStartState`.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline by design: heap-free, no allocation per start, held in the boxed SessionStartState"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::snapshots) enum CodexStartTokens {
     /// This build has not read the start's first owned header.
