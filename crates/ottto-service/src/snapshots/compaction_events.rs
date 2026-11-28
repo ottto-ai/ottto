@@ -155,6 +155,20 @@ pub(crate) fn clear_counted_request_positions(item: &mut crate::snapshots::Snaps
         .fold(false, |present, leaf| leaf.take().is_some() | present)
 }
 
+/// Whether `item` carries a session-start token group or reason.
+pub(crate) fn has_start_tokens(item: &crate::snapshots::SnapshotItem) -> bool {
+    item.session_start
+        .as_deref()
+        .is_some_and(crate::snapshots::SnapshotSessionStart::has_start_tokens)
+}
+
+/// Drop `item`'s session-start token group and reason, whole.
+pub(crate) fn clear_start_tokens(item: &mut crate::snapshots::SnapshotItem) {
+    if let Some(start) = item.session_start.as_deref_mut() {
+        start.clear_start_tokens();
+    }
+}
+
 /// Whether `item` carries any counted request position.
 pub(crate) fn has_counted_request_positions(item: &crate::snapshots::SnapshotItem) -> bool {
     counted_request_leaves!(item; iter, as_deref; &).any(Option::is_some)

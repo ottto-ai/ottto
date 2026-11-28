@@ -980,6 +980,7 @@ impl SessionStartState {
             first_turn: Some(10),
             chars: Some([4; 7]),
             meter_failed: false,
+            legacy_d6: None,
         };
         let tokens = match kind {
             "open" => CodexStartTokens::Open(open),
@@ -1634,9 +1635,14 @@ impl SessionStartState {
         let kind = str_at(value, "type");
         let payload = value.get("payload").unwrap_or(&Value::Null);
         if kind == Some("session_meta") {
-            if self.codex_tokens == CodexStartTokens::Unknown {
-                self.codex_tokens = CodexStartTokens::Open(open_codex_tokens(payload, fork));
-            }
+            let prior = match self.codex_tokens {
+                CodexStartTokens::Unknown => codex_tokens::Prior::None,
+                CodexStartTokens::Seeded(prior) => prior,
+                _ => return,
+            };
+            let mut open = open_codex_tokens(payload, fork);
+            open.prior = prior;
+            self.codex_tokens = CodexStartTokens::Open(open);
             return;
         }
         let legacy_closed = self.codex_input_closed();
@@ -1669,11 +1675,20 @@ impl SessionStartState {
             ]
             .map(|part| parts[part as usize])
         });
+        let legacy_d6 = self.requests[0]
+            .filter(|r| {
+                r.parts_reconcile && r.context_tokens > 0 && Some(r.context_tokens) == first_turn
+            })
+            .map(|r| codex_tokens::D6 {
+                uncached_input: r.uncached_input_tokens,
+                cache_read: r.cache_read_tokens,
+            });
         let sealed = open.seal(&codex_tokens::SealInputs {
             request0: self.requests[0].map(|r| (r.context_tokens, r.cache_read_tokens)),
             first_turn,
             chars,
             meter_failed: false,
+            legacy_d6,
         });
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
     }
@@ -1682,8 +1697,20 @@ impl SessionStartState {
     pub(in crate::snapshots) fn codex_tokens_listening(&self) -> bool {
         matches!(
             self.codex_tokens,
-            CodexStartTokens::Unknown | CodexStartTokens::Open(_)
+            CodexStartTokens::Unknown | CodexStartTokens::Seeded(_) | CodexStartTokens::Open(_)
         )
+    }
+
+    pub(in crate::snapshots) fn codex_tokens_state(&self) -> CodexStartTokens {
+        self.codex_tokens
+    }
+
+    /// A Full read of a stored start: keep what the stored state says, so
+    /// the re-derivation never reconsiders a sent outcome (see `Prior`).
+    pub(in crate::snapshots) fn seed_codex_tokens(&mut self, stored: &CodexStartTokens) {
+        if self.codex_tokens == CodexStartTokens::Unknown {
+            self.codex_tokens = CodexStartTokens::Seeded(stored.prior());
+        }
     }
 
     /// Request-1 parts from the prelude parser: `None` unless request 1's
@@ -2579,6 +2606,27 @@ impl SnapshotSessionStart {
     }
 
     /// A fork or copied prefix keeps only the client version.
+    /// Whether the start carries a token group or reason.
+    pub(crate) fn has_start_tokens(&self) -> bool {
+        self.start_tokens_method.is_some() || self.start_tokens_unavailable.is_some()
+    }
+
+    /// Drops the whole token group and reason, together (size shedding:
+    /// they are the first optional leaves an item over its cap loses).
+    pub(crate) fn clear_start_tokens(&mut self) {
+        self.start_tokens_method = None;
+        [
+            self.start_tokens_system,
+            self.start_tokens_instructions,
+            self.start_tokens_skills,
+            self.start_tokens_mcp_names,
+            self.start_tokens_hooks_env,
+            self.start_tokens_prompt,
+            self.start_tokens_other,
+        ] = [None; 7];
+        self.start_tokens_unavailable = None;
+    }
+
     pub(crate) fn inherited(self) -> Option<Self> {
         SnapshotSessionStart {
             client_version: self.client_version,

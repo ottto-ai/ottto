@@ -32,6 +32,10 @@ fn passing() -> (Provisional, SealInputs) {
         first_turn: Some(1_000),
         chars: Some([400, 120, 80, 40, 160, 20, 60]),
         meter_failed: false,
+        legacy_d6: Some(D6 {
+            uncached_input: 400,
+            cache_read: 600,
+        }),
     };
     (open, inputs)
 }

@@ -174,6 +174,19 @@ pub(in crate::snapshots) struct Provisional {
     /// Token input closed (the earlier of the legacy close and this state's).
     pub(in crate::snapshots) input_closed: bool,
     pub(in crate::snapshots) pairing: Pairing,
+    /// What a Full read learned of the stored start before re-reading it.
+    pub(in crate::snapshots) prior: Prior,
+}
+
+/// The stored start a Full read re-derives (`seed`): a version 1 fact (a
+/// non-counting build began it, and it was sent as `counted_before_update`
+/// with today's breakdown), or this build's seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::snapshots) enum Prior {
+    #[default]
+    None,
+    V1,
+    Sealed(OpeningProof, Outcome),
 }
 
 /// The two request-1 usage halves and what may still fence them.
@@ -214,6 +227,9 @@ pub(in crate::snapshots) enum CodexStartTokens {
     Unknown,
     /// The prelude fact was version 1: a build that did not count began it.
     RestoredV1,
+    /// A Full read before its header: what it learned of the stored start.
+    /// Never stored.
+    Seeded(Prior),
     Open(Provisional),
     Sealed(Sealed),
 }
@@ -292,7 +308,37 @@ fn take_proof(d: &mut Dec<'_>) -> Result<OpeningProof, Corrupt> {
     })
 }
 
+fn put_outcome(e: &mut Enc<'_>, outcome: &Outcome) -> Result<(), Refuse> {
+    match outcome {
+        Outcome::Group(parts) => {
+            e.raw(&[KIND_GROUP])?;
+            put_parts(e, parts)
+        }
+        Outcome::Reason(reason) => e.raw(&[KIND_REASON, *reason as u8]),
+    }
+}
+
+fn take_outcome(kind: u8, d: &mut Dec<'_>) -> Result<Outcome, Corrupt> {
+    match kind {
+        KIND_GROUP => Ok(Outcome::Group(take_parts(d)?)),
+        KIND_REASON => Ok(Outcome::Reason(
+            Reason::from_id(d.raw(1)?[0]).ok_or(Corrupt)?,
+        )),
+        _ => Err(Corrupt),
+    }
+}
+
 impl CodexStartTokens {
+    /// What a Full read keeps of this stored state for its re-derivation.
+    pub(in crate::snapshots) fn prior(&self) -> Prior {
+        match self {
+            Self::RestoredV1 => Prior::V1,
+            Self::Sealed(sealed) => Prior::Sealed(sealed.proof, sealed.outcome),
+            Self::Open(open) => open.prior,
+            Self::Unknown | Self::Seeded(_) => Prior::None,
+        }
+    }
+
     /// Whether this state is written in the fact's extension (version 2).
     pub(in crate::snapshots) fn stored(&self) -> bool {
         matches!(self, Self::Open(_) | Self::Sealed(_))
@@ -307,7 +353,7 @@ impl CodexStartTokens {
                 Some(d6) => (1, 1, Some(d6)),
                 None => (1, 2, None),
             },
-            Self::Unknown | Self::RestoredV1 => {
+            Self::Unknown | Self::RestoredV1 | Self::Seeded(_) => {
                 return Err(Refuse::NonEmpty("CodexStartTokens.unstored"));
             }
         };
@@ -349,21 +395,26 @@ impl CodexStartTokens {
                     e.raw(&response)?;
                 }
                 pairing.turn.put(e)?;
-                pairing.fenced.put(e)
+                pairing.fenced.put(e)?;
+                match open.prior {
+                    Prior::None => e.raw(&[0]),
+                    Prior::V1 => e.raw(&[1]),
+                    Prior::Sealed(proof, outcome) => {
+                        e.raw(&[2])?;
+                        put_proof(e, &proof)?;
+                        put_outcome(e, &outcome)
+                    }
+                }
             }
             Self::Sealed(sealed) => {
-                match sealed.outcome {
-                    Outcome::Group(parts) => {
-                        e.raw(&[KIND_GROUP])?;
-                        put_parts(e, &parts)?;
-                    }
-                    Outcome::Reason(reason) => e.raw(&[KIND_REASON, reason as u8])?,
-                }
+                put_outcome(e, &sealed.outcome)?;
                 put_proof(e, &sealed.proof)?;
                 sealed.system_chars.put(e)?;
                 e.raw(&[sealed.system_source as u8])
             }
-            Self::Unknown | Self::RestoredV1 => Err(Refuse::NonEmpty("CodexStartTokens.unstored")),
+            Self::Unknown | Self::RestoredV1 | Self::Seeded(_) => {
+                Err(Refuse::NonEmpty("CodexStartTokens.unstored"))
+            }
         }
     }
 
@@ -416,6 +467,16 @@ impl CodexStartTokens {
                 };
                 let turn = Durable::take(&mut d)?;
                 let fenced = bool::take(&mut d)?;
+                let prior = match d.raw(1)?[0] {
+                    0 => Prior::None,
+                    1 => Prior::V1,
+                    2 => {
+                        let proof = take_proof(&mut d)?;
+                        let kind = d.raw(1)?[0];
+                        Prior::Sealed(proof, take_outcome(kind, &mut d)?)
+                    }
+                    _ => return Err(Corrupt),
+                };
                 Self::Open(Provisional {
                     reason,
                     counting,
@@ -434,17 +495,14 @@ impl CodexStartTokens {
                         turn,
                         fenced,
                     },
+                    prior,
                 })
             }
             (1, KIND_GROUP | KIND_REASON) => {
-                let outcome = if kind == KIND_GROUP {
-                    if d6.is_none() {
-                        return Err(Corrupt);
-                    }
-                    Outcome::Group(take_parts(&mut d)?)
-                } else {
-                    Outcome::Reason(Reason::from_id(d.raw(1)?[0]).ok_or(Corrupt)?)
-                };
+                if kind == KIND_GROUP && d6.is_none() {
+                    return Err(Corrupt);
+                }
+                let outcome = take_outcome(kind, &mut d)?;
                 let proof = take_proof(&mut d)?;
                 let system_chars = Durable::take(&mut d)?;
                 let system_source = match d.raw(1)?[0] {
@@ -501,7 +559,7 @@ impl CodexStartTokens {
                 ..
             }) => *reason,
             Self::RestoredV1 => Reason::CountedBeforeUpdate,
-            Self::Unknown | Self::Open(_) => return,
+            Self::Unknown | Self::Seeded(_) | Self::Open(_) => return,
         };
         start.start_tokens_unavailable = Some(reason.wire());
     }
@@ -519,6 +577,8 @@ pub(in crate::snapshots) struct SealInputs {
     pub(in crate::snapshots) chars: Option<[u64; TOKEN_PARTS]>,
     /// The meter failed at least once on this start.
     pub(in crate::snapshots) meter_failed: bool,
+    /// The breakdown today's rule sends for this prefix (a v1 prior keeps it).
+    pub(in crate::snapshots) legacy_d6: Option<D6>,
 }
 
 impl Provisional {
@@ -607,20 +667,39 @@ impl Provisional {
         if !group_valid {
             reason = worst(reason, Reason::InputNotSupported);
         }
-        let outcome = match reason {
+        let mut outcome = match reason {
             Some(reason) => Outcome::Reason(reason),
             None => Outcome::Group(parts),
         };
+        let proof = OpeningProof {
+            response: pairing.native.map_or([0; 32], |(_, _, response)| response),
+            first_turn: inputs.first_turn.unwrap_or(0),
+            chars: chars.unwrap_or_default(),
+            blocks: self.blocks,
+            route: self.route,
+        };
+        let mut d6 = d6;
+        match self.prior {
+            // The same opening, sealed before: a meter failure on this read
+            // re-sends the stored outcome instead of erasing it.
+            Prior::Sealed(stored, stored_outcome)
+                if stored == proof && outcome == Outcome::Reason(Reason::MeterUnavailable) =>
+            {
+                outcome = stored_outcome;
+            }
+            // Sent before as `counted_before_update` with today's breakdown:
+            // only a proven re-read may send a group; otherwise it stays as
+            // sent, its breakdown never newly omitted.
+            Prior::V1 if d6.is_none() || !matches!(outcome, Outcome::Group(_)) => {
+                outcome = Outcome::Reason(Reason::CountedBeforeUpdate);
+                d6 = inputs.legacy_d6;
+            }
+            _ => {}
+        }
         Sealed {
             d6,
             outcome,
-            proof: OpeningProof {
-                response: pairing.native.map_or([0; 32], |(_, _, response)| response),
-                first_turn: inputs.first_turn.unwrap_or(0),
-                chars: chars.unwrap_or_default(),
-                blocks: self.blocks,
-                route: self.route,
-            },
+            proof,
             system_chars,
             system_source,
         }
