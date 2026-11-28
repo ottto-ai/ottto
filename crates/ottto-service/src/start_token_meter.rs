@@ -136,9 +136,9 @@ impl Table {
             let k = next[j] as usize;
             self.rank(&piece[i..k]).unwrap_or(u32::MAX)
         };
-        for i in 0..n - 1 {
+        for (i, slot) in pair.iter_mut().enumerate().take(n - 1) {
             let rank = pair_rank(&next, i);
-            pair[i] = rank;
+            *slot = rank;
             if rank != u32::MAX {
                 heap.push(Reverse((rank, i as u32)));
             }
@@ -221,6 +221,7 @@ pub(crate) struct MeterSlot {
 }
 
 impl MeterSlot {
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.state, SlotState::Unbuilt)
     }

@@ -187,8 +187,8 @@ fn round_trip(tokens: CodexStartTokens) {
             uncached_input: u64::take(&mut d).unwrap(),
             cache_read: u64::take(&mut d).unwrap(),
         };
-        assert_eq!(<Option<u64>>::take(&mut d).unwrap(), None);
-        assert_eq!(<Option<u64>>::take(&mut d).unwrap(), None);
+        assert_eq!(<Option<u64> as Durable>::take(&mut d).unwrap(), None);
+        assert_eq!(<Option<u64> as Durable>::take(&mut d).unwrap(), None);
         d.finish().unwrap();
         d6
     });

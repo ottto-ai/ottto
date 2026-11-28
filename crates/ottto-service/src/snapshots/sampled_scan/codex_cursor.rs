@@ -10,8 +10,9 @@
 //! read. A held-singleton memo skips re-reading a file whose hold an append
 //! cannot cure. Nothing here retains transcript bytes or decoded rows beyond
 //! the paused parser's own bounded state; every resident byte is charged
-//! once in `SharedCache::heap_bound`, and a copy refusal never drops the
-//! paused job, the memo or the parked records.
+//! once in `SharedCache::heap_bound` (the start-token meter is its own
+//! MeterBound line and is never parked here), and a copy refusal never
+//! drops the paused job, the memo or the parked records.
 //!
 //! Large files take the slot in rotation (oldest waiter first, never-served
 //! files ahead of served ones), and a file whose attempt completed in this
