@@ -47,6 +47,7 @@ ring.workspace = true
 subtle.workspace = true
 regex = "1"
 thiserror.workspace = true
+tiktoken-rs.workspace = true
 time.workspace = true
 toml_edit.workspace = true
 unicode-normalization.workspace = true
