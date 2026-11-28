@@ -282,6 +282,7 @@ fn claude_layout() -> String {
         .replace("I mcp_schemas: Option<u64>;", "")
         // Stored in the Codex prelude fact (v2), never in a head.
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
+        .replace("I codex_tokens: CodexStartTokens;", "")
         // A live Desktop marker, set per scan and never stored.
         .replace("I claude_desktop_scheduled_task: bool;", "")
 }
@@ -303,6 +304,7 @@ fn codex_layout() -> String {
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
+        .replace("I codex_tokens: CodexStartTokens;", "")
 }
 
 // Revision 2 appends the counted-requests trailer extension.
@@ -329,10 +331,8 @@ fn the_codex_head_page_and_prelude_layout_is_pinned() {
 /// `Claude::REDUCTION_REVISION`, then update this pin.
 // The binding is an ignored head field stored in Workspace v2; existing head
 // bytes and Workspace v1 still decode without a reduction-revision change.
-// `SessionStartState.codex_tokens` is `I` (stored only in the Codex prelude
-// fact's extension): no head byte changes, so old heads still decode.
 const CLAUDE_LAYOUT_SHA256: &str =
-    "2eb25da3c4f8f1bf889a16827677ffecb148d2d3d296cd07d1106ee78e6fb3b6";
+    "1ea509a1ddeda988faff10eb18a284ed0f10373df2154429affb01bc4a593c35";
 
 /// [money] Any drift of the stored Claude head or page layout fails here.
 #[test]

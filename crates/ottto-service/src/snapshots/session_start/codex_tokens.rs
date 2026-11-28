@@ -690,7 +690,11 @@ impl Provisional {
             // Sent before as `counted_before_update` with today's breakdown:
             // only a proven re-read may send a group; otherwise it stays as
             // sent, its breakdown never newly omitted.
-            Prior::V1 if d6.is_none() || !matches!(outcome, Outcome::Group(_)) => {
+            // A start sealed as `counted_before_update` keeps that rule on
+            // every later re-read.
+            Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate))
+                if d6.is_none() || !matches!(outcome, Outcome::Group(_)) =>
+            {
                 outcome = Outcome::Reason(Reason::CountedBeforeUpdate);
                 d6 = inputs.legacy_d6;
             }
