@@ -20,14 +20,16 @@
 
 mod table_format;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 use table_format::*;
 
 /// The wire method these counts follow.
+#[allow(dead_code)] // TEMP: wired to the Codex start in the next commit.
 pub(crate) const METHOD: &str = "o200k_base_v1";
 
 static TABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/o200k_table.bin"));
@@ -223,16 +225,41 @@ impl MeterSlot {
 impl Drop for MeterSlot {
     fn drop(&mut self) {
         if let SlotState::Built(_, built) = std::mem::take(&mut self.state) {
-            ALIVE.with(|alive| alive.set(alive.get().saturating_sub(1)));
+            with_built(|built| built[0].fetch_sub(1, Relaxed));
             crate::local_resource_diagnostics::start_token_meter_dropped(built.elapsed());
         }
     }
 }
 
 thread_local! {
+    /// The slot lent to the step running on this thread, if any.
     static LENT: RefCell<Option<MeterSlot>> = const { RefCell::new(None) };
-    /// Meters alive on this thread; the save, upload and wait asserts read it.
-    static ALIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Built meters alive in the process (a parked page can move threads, so
+/// this is process-wide), and the most seen at once. Report-only: the lane
+/// and the continuation worker can each hold one, so at most two.
+/// Each test thread gets its own pair, so fixtures never see another
+/// test's meters.
+fn with_built<T>(f: impl FnOnce(&[AtomicUsize; 2]) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        static BUILT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        f(&BUILT)
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static BUILT: [AtomicUsize; 2] = const { [AtomicUsize::new(0), AtomicUsize::new(0)] };
+        }
+        BUILT.with(f)
+    }
+}
+
+/// The most meters alive at once since the last call, then reset to the
+/// current count.
+pub(crate) fn take_high_water() -> usize {
+    with_built(|built| built[1].swap(built[0].load(Relaxed), Relaxed))
 }
 
 /// One step's lend of the page owner's slot to this thread.
@@ -268,6 +295,7 @@ impl Drop for Lend {
     }
 }
 
+#[allow(dead_code)] // TEMP: wired to the Codex start in the next commit.
 /// Tokens of `text` under the lent meter, building it on first use.
 /// `None`: no lend open, or the meter is unavailable on this page.
 pub(crate) fn count(text: &str) -> Option<u64> {
@@ -281,7 +309,10 @@ pub(crate) fn count(text: &str) -> Option<u64> {
             let started = Instant::now();
             match catch_unwind(Meter::build) {
                 Ok(Some(meter)) => {
-                    ALIVE.with(|alive| alive.set(alive.get() + 1));
+                    with_built(|built| {
+                        let alive = built[0].fetch_add(1, Relaxed) + 1;
+                        built[1].fetch_max(alive, Relaxed);
+                    });
                     crate::local_resource_diagnostics::start_token_meter_built(started.elapsed());
                     slot.state = SlotState::Built(Box::new(meter), Instant::now());
                 }
@@ -320,21 +351,24 @@ pub(crate) enum MeterEvent {
     CountFailed,
     Panicked,
     OutOfScope,
+    LentAtBoundary,
 }
 
-/// No meter may be alive on this thread at `boundary` (a save, an upload,
-/// an upload wait, a continuation return).
+/// No step may hold a lent meter on this thread at `boundary` (the start of
+/// `finish_sync_source`, its upload, saves and waits, a continuation
+/// return, the end of a snapshot cycle). A meter parked with a Pending page
+/// is not lent and is covered by the process-wide high-water instead.
 pub(crate) fn assert_no_meter(boundary: &'static str) {
-    let alive = ALIVE.with(Cell::get);
-    debug_assert_eq!(alive, 0, "a start-token meter is alive at {boundary}");
-    if alive != 0 {
-        crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::OutOfScope);
+    let lent = LENT.with(|lent| lent.borrow().is_some());
+    debug_assert!(!lent, "a start-token meter is lent at {boundary}");
+    if lent {
+        crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::LentAtBoundary);
     }
 }
 
 #[cfg(test)]
-pub(crate) fn alive_for_test() -> usize {
-    ALIVE.with(Cell::get)
+pub(crate) fn lent_for_test() -> bool {
+    LENT.with(|lent| lent.borrow().is_some())
 }
 
 /// Runs `f` with a lend open, as a scan step does.

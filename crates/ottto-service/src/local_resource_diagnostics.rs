@@ -410,9 +410,10 @@ pub(crate) fn codex_start_fact(sealed: bool) {
 }
 
 // Start-token meter since the last flush: builds, build microseconds, drops,
-// held milliseconds, build failures, count failures, panics, out of scope.
-process_static!(fn with_start_token_meter: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8]);
-const START_TOKEN_METER_KEYS: [&str; 8] = [
+// held milliseconds, build failures, count failures, panics, out of scope,
+// lent at a boundary.
+process_static!(fn with_start_token_meter: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9]);
+const START_TOKEN_METER_KEYS: [&str; 9] = [
     "builds",
     "build_us",
     "drops",
@@ -421,6 +422,7 @@ const START_TOKEN_METER_KEYS: [&str; 8] = [
     "count_failed",
     "panicked",
     "out_of_scope",
+    "lent_at_boundary",
 ];
 
 fn start_token_meter_add(index: usize, by: u64) {
@@ -449,13 +451,14 @@ pub(crate) fn start_token_meter_event(event: crate::start_token_meter::MeterEven
             MeterEvent::CountFailed => 5,
             MeterEvent::Panicked => 6,
             MeterEvent::OutOfScope => 7,
+            MeterEvent::LentAtBoundary => 8,
         },
         1,
     );
 }
 
 #[cfg(test)]
-pub(crate) fn start_token_meter_counts_for_test() -> [u64; 8] {
+pub(crate) fn start_token_meter_counts_for_test() -> [u64; 9] {
     with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].load(Relaxed)))
 }
 
@@ -508,18 +511,19 @@ pub(crate) fn codex_zst_refused_flush() {
             &BTreeMap::from([("v1", facts[0]), ("v2", facts[1])]),
         );
     }
-    let meter: [u64; 8] =
+    let meter: [u64; 9] =
         with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
-    if meter != [0; 8] {
-        traversal_point(
-            "start_token_meter",
-            "codex",
-            &START_TOKEN_METER_KEYS
-                .into_iter()
-                .zip(meter)
-                .filter(|(_, count)| *count != 0)
-                .collect::<BTreeMap<_, _>>(),
-        );
+    let high_water = crate::start_token_meter::take_high_water() as u64;
+    if meter != [0; 9] || high_water != 0 {
+        let mut counts: BTreeMap<&str, u64> = START_TOKEN_METER_KEYS
+            .into_iter()
+            .zip(meter)
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        if high_water != 0 {
+            counts.insert("alive_high_water", high_water);
+        }
+        traversal_point("start_token_meter", "codex", &counts);
     }
     if !unproven.is_empty() {
         traversal_point(

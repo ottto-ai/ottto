@@ -14,7 +14,7 @@ use std::path::Path;
 /// Pinned: the number of ordinary o200k ranks and the generated table's
 /// SHA-256 (lowercase hex). Change both only with a new method id.
 const PINNED_RANKS: u32 = 199_998;
-const PINNED_SHA256: &str = "unpinned";
+const PINNED_SHA256: &str = "e9cc339ee314054a067c8b3337b7e180c4bf30bf26306334801539139df44e91";
 /// A bound on the walk; o200k's ordinary ranks end well below it.
 const PROBE_LIMIT: u32 = 210_000;
 

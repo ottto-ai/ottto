@@ -467,6 +467,10 @@ pub(crate) struct OwnedSourceScan {
     pub(in crate::snapshots) launch_events: Option<Arc<crate::launch_events::LaunchEventInventory>>,
     /// The walk gate held this pass (`walk_idle`): the step lists nothing.
     pub(in crate::snapshots) walk_idle: bool,
+    /// The page's start-token meter, lent to each step and dropped when the
+    /// page completes. Its own fixed MeterBound line, not PARKED_BUDGET or
+    /// heap_bound: it is never stored with the parked frame's state.
+    pub(in crate::snapshots) start_meter: crate::start_token_meter::MeterSlot,
 }
 pub(in crate::snapshots) struct OwnedActiveFile {
     pub(in crate::snapshots) first_read: Option<crate::local_resource_diagnostics::FirstRead>,
@@ -678,6 +682,7 @@ impl OwnedSourceScan {
             launch_events: None,
             codex_versions: None,
             walk_idle: false,
+            start_meter: Default::default(),
         }
     }
 
@@ -1544,6 +1549,7 @@ impl OwnedSourceScan {
             launch_events: None,
             codex_versions: None,
             walk_idle: false,
+            start_meter: Default::default(),
         }
     }
     pub(crate) fn with_launch_events(mut self, home: &Path) -> Self {

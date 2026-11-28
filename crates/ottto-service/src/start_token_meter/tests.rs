@@ -121,7 +121,7 @@ fn a_lend_builds_once_and_drops_at_close() {
         let lend = Lend::open(MeterSlot::default());
         assert_eq!(count("hello world"), Some(2));
         assert_eq!(count("again"), Some(1));
-        assert_eq!(alive_for_test(), 1);
+        assert!(lent_for_test());
         lend.close()
     };
     assert!(!slot.is_empty(), "a built meter returns to the page owner");
@@ -129,7 +129,10 @@ fn a_lend_builds_once_and_drops_at_close() {
     let lend = Lend::open(slot);
     assert_eq!(count("hello"), Some(1));
     drop(lend);
-    assert_eq!(alive_for_test(), 0, "an unclosed lend drops its meter");
+    assert!(
+        !lent_for_test(),
+        "an unclosed lend ends and drops its meter"
+    );
     let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
     assert_eq!(after[0] - before[0], 1, "one build for the page");
     assert_eq!(after[2] - before[2], 1, "one drop");
@@ -141,7 +144,7 @@ fn counting_without_a_lend_is_unavailable() {
     assert_eq!(count("hello"), None);
     let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
     assert_eq!(after[7] - before[7], 1);
-    assert_eq!(alive_for_test(), 0);
+    assert!(!lent_for_test());
 }
 
 /// Compile-time: `Meter` and `MeterSlot` are not `Clone` (the call below is
