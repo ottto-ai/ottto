@@ -48,6 +48,32 @@ fn corpus() -> Vec<String> {
     texts
 }
 
+/// Python tiktoken's counts (`o200k_base`, `encode_ordinary`) on the
+/// committed corpus: the wire method's reference.
+#[test]
+fn counts_equal_python_tiktoken_on_the_parity_corpus() {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("o200k_parity_corpus.json")).unwrap();
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("o200k_parity_counts.json")).unwrap();
+    let items = corpus["items"].as_array().unwrap();
+    let counts = golden["counts"].as_array().unwrap();
+    assert_eq!(items.len(), counts.len());
+    for (index, (item, count)) in items.iter().zip(counts).enumerate() {
+        let text = match item.get("text") {
+            Some(text) => text.as_str().unwrap().to_string(),
+            None => {
+                item["repeat"]
+                    .as_str()
+                    .unwrap()
+                    .repeat(item["times"].as_u64().unwrap() as usize)
+                    + item.get("suffix").and_then(|s| s.as_str()).unwrap_or("")
+            }
+        };
+        assert_eq!(Some(ours(&text)), count.as_u64(), "item {index}");
+    }
+}
+
 #[test]
 fn counts_equal_tiktoken_on_the_corpus() {
     let bpe = reference();
@@ -211,6 +237,10 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
             took
         );
         assert!(counted.is_some(), "{name} must count exactly");
+        if name.starts_with("F4") {
+            // The parity corpus's item 29: a backtracking engine fails here.
+            assert_eq!(counted, Some(8194), "{name}");
+        }
         assert!(
             took <= std::time::Duration::from_secs(ceiling),
             "{name} took {took:?}"

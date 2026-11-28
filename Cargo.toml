@@ -43,7 +43,6 @@ chunks_exact_to_as_chunks = "allow"
 anyhow = "1"
 base64 = "0.22"
 cc = "1"
-fancy-regex = "=0.19.2"
 flate2 = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"

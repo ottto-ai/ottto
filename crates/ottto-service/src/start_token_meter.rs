@@ -178,26 +178,45 @@ impl Table {
 /// One built meter. Not `Clone`: there is never a second copy.
 pub(crate) struct Meter {
     table: Table,
-    pattern: fancy_regex::Regex,
+    pattern: regex::Regex,
 }
 
 impl Meter {
     fn build() -> Option<Self> {
         let table = Table::open(TABLE)?;
-        let pattern = fancy_regex::Regex::new(O200K_PATTERN).ok()?;
+        let pattern = regex::Regex::new(O200K_PATTERN_LINEAR).ok()?;
         Some(Self { table, pattern })
     }
 
-    /// `encode_ordinary(text).len()`; `None` when the pattern engine fails
-    /// (backtrack or stack limits) or the count overflows.
+    /// `encode_ordinary(text).len()`, linear in the text; `None` only when
+    /// the count overflows.
     fn count(&mut self, text: &str) -> Option<u64> {
         let mut total: u64 = 0;
-        for found in self.pattern.find_iter(text) {
-            let piece = found.ok()?.as_str().as_bytes();
-            total = total.checked_add(self.table.piece_tokens(piece))?;
+        let mut at = 0;
+        while let Some(found) = self.pattern.find_at(text, at) {
+            let piece = lookahead_piece(text, found.start(), found.end());
+            total = total.checked_add(self.table.piece_tokens(&text.as_bytes()[piece.clone()]))?;
+            at = piece.end;
         }
         Some(total)
     }
+}
+
+/// The o200k piece at `start..end` of the linear pattern's match, with the
+/// lookahead alternative restored: a whitespace-only match (it came from
+/// `\s+`: one ending in a line break came from `\s*[\r\n]+`) followed by
+/// more text keeps all but its last character when it has two or more.
+fn lookahead_piece(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    let matched = &text[start..end];
+    if end < text.len()
+        && matched.chars().all(char::is_whitespace)
+        && !matched.ends_with(['\r', '\n'])
+    {
+        if let Some((last, _)) = matched.char_indices().last().filter(|(at, _)| *at > 0) {
+            return start..start + last;
+        }
+    }
+    start..end
 }
 
 #[derive(Default)]

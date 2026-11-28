@@ -816,7 +816,6 @@ dependencies = [
  "base64",
  "cc",
  "clap",
- "fancy-regex",
  "flate2",
  "getrandom 0.4.3",
  "hmac",

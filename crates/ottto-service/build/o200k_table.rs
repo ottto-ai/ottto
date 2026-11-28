@@ -24,6 +24,11 @@ pub(crate) fn generate(out_dir: &Path) {
         tiktoken_rs::O200K_BASE_PAT_STR,
         "the meter's o200k pattern must equal tiktoken-rs's"
     );
+    assert_eq!(
+        O200K_PATTERN.replacen(r"|\s+(?!\S)", "", 1),
+        O200K_PATTERN_LINEAR,
+        "the linear pattern is the o200k pattern less its lookahead alternative"
+    );
     let bpe = tiktoken_rs::o200k_base().expect("o200k_base builds");
     // Ordinary ranks run from 0 without a gap; the special tokens sit after
     // the first missing rank, so the walk stops there.

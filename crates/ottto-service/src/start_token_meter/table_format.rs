@@ -36,6 +36,7 @@ pub(crate) fn tag(h: u64) -> u16 {
 }
 
 /// The o200k_base pre-tokenizer pattern (tiktoken `o200k_base`), unchanged.
+/// The meter runs [`O200K_PATTERN_LINEAR`] instead; see there.
 pub(crate) const O200K_PATTERN: &str = concat!(
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     "|",
@@ -48,6 +49,26 @@ pub(crate) const O200K_PATTERN: &str = concat!(
     r"\s*[\r\n]+",
     "|",
     r"\s+(?!\S)",
+    "|",
+    r"\s+",
+);
+
+/// [`O200K_PATTERN`] without its one lookahead alternative, `\s+(?!\S)`, so
+/// a linear engine runs it (a backtracking engine fails on a whitespace run
+/// of about a million characters). The meter restores that alternative
+/// exactly: a whitespace-only match that does not end in a line break and
+/// is followed by more text gives back its last character when it has two
+/// or more (the lookahead form keeps every character but the last).
+pub(crate) const O200K_PATTERN_LINEAR: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    "|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    "|",
+    r"\p{N}{1,3}",
+    "|",
+    r" ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    "|",
+    r"\s*[\r\n]+",
     "|",
     r"\s+",
 );
