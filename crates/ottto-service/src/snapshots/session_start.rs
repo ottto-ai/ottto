@@ -2756,6 +2756,8 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
         .and_then(Value::as_object)
         .is_some_and(|start| {
             start.iter().any(|(key, value)| {
+                // Token counts and their reason never make a start measured
+                // on their own (a group always comes beside its chars).
                 !matches!(
                     key.as_str(),
                     "client_version"
@@ -2764,7 +2766,8 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
                         | "counted_request_10_context_tokens"
                         | "counted_request_20_context_tokens"
                         | "counted_request_50_context_tokens"
-                ) && !value.is_null()
+                ) && !key.starts_with("start_tokens_")
+                    && !value.is_null()
             })
         });
     if measured {

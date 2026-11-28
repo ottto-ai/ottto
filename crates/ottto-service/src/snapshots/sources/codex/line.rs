@@ -204,6 +204,15 @@ pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut Sn
         accumulator.session_start.note_codex_session_meta(value);
     }
     accumulator.configure_codex_ownership(value);
+    // The start's token state opens at the file's first header once its
+    // fork classification is known, whether or not ownership is decided yet,
+    // so every route (legacy bootstrap or not) opens it the same way.
+    if string_eq_at(value, &["type"], "session_meta") {
+        let fork = accumulator.codex_is_fork;
+        accumulator
+            .session_start
+            .observe_codex_tokens_row(value, fork, None);
+    }
     if !accumulator.codex_record_is_owned(value) {
         return;
     }
