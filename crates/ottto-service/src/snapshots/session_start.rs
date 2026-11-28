@@ -936,6 +936,70 @@ impl SessionStartState {
         Ok(())
     }
 
+    /// Replaces the start's token state (tests: a start as a non-counting
+    /// build left it, or a given state).
+    #[cfg(test)]
+    pub(in crate::snapshots) fn set_codex_tokens_for_test(&mut self, tokens: CodexStartTokens) {
+        self.codex_tokens = tokens;
+    }
+
+    #[cfg(test)]
+    pub(in crate::snapshots) fn codex_tokens_for_test(&self) -> CodexStartTokens {
+        self.codex_tokens
+    }
+
+    /// A real layout-1 extension as this build writes it: `"open"`,
+    /// `"proven"` (D6 7 uncached, 3 read, a group) or `"unproven"`.
+    #[cfg(test)]
+    pub(in crate::snapshots) fn codex_tokens_extension_for_test(
+        kind: &str,
+    ) -> (CodexStartTokens, Vec<u8>) {
+        use crate::durable_tail_codec::Enc;
+        let mut open = codex_tokens::Provisional {
+            counting: true,
+            metadata_tested: true,
+            parts: [0, 1, 1, 1, 1, 1, 1],
+            logged: Some(codex_tokens::SystemText {
+                digest: [1; 32],
+                units: 4,
+                tokens: Some(1),
+            }),
+            logged_copies: 1,
+            model: Some(0),
+            input_closed: true,
+            pairing: codex_tokens::Pairing {
+                ui: Some((10, 3)),
+                native: Some((10, 3, [2; 32])),
+                turn: Some(1),
+                fenced: false,
+            },
+            ..codex_tokens::Provisional::default()
+        };
+        let inputs = codex_tokens::SealInputs {
+            request0: Some((10, 3)),
+            first_turn: Some(10),
+            chars: Some([4; 7]),
+            meter_failed: false,
+        };
+        let tokens = match kind {
+            "open" => CodexStartTokens::Open(open),
+            "proven" => CodexStartTokens::Sealed(open.seal(&inputs)),
+            "unproven" => {
+                open.pairing.fenced = true;
+                CodexStartTokens::Sealed(open.seal(&inputs))
+            }
+            other => panic!("no {other} extension"),
+        };
+        let bytes = Enc::count_write(usize::MAX, |e| {
+            e.varint(CODEX_START_EXTENSION_LAYOUT)?;
+            tokens.put_header(e)?;
+            let state = Enc::count_write(usize::MAX, |e| tokens.put_state(e))?;
+            e.len_prefixed(&state)
+        })
+        .unwrap();
+        (tokens, bytes)
+    }
+
     /// A version 2 prelude fact's extension: `layout`, `seal`, `request1`
     /// and the breakdown as given, then `rest` (layout 1: the token state,
     /// length-prefixed).

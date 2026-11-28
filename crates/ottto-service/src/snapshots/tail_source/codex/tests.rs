@@ -779,20 +779,27 @@ fn codex_content_loads_back_from_its_session_facts() {
     );
 }
 
-/// [money] The Codex prelude fact is written as v1 unless it carries a
-/// sealed start a later build counted (v2: the v1 fields, then one
-/// length-prefixed extension). A sealed extension, of this layout or a later
-/// one, loads with no hold and no Full and is written back byte for byte,
-/// also after the file grows and this build reads on; the start sends the
-/// breakdown that build sealed, or none when it proved none. A provisional
-/// extension is dropped: the fact is written back as its v1 bytes and the
-/// start sends what it sends today. An extension outside its header rules is
-/// corrupt; a newer fact version holds.
+/// [money] The Codex prelude fact. A start a non-counting build began is
+/// version 1: it loads and saves back to its own bytes and sends today's
+/// breakdown, with `counted_before_update`. This build writes version 2 for
+/// a start it reads from its header: its layout-1 token state, open or
+/// sealed. A sealed one loads with no hold and no Full, is written back byte
+/// for byte, also after the file grows, and sends the breakdown it sealed
+/// (or none). A later layout's sealed extension is kept opaque with its
+/// breakdown; a later provisional one is dropped. An extension outside its
+/// rules is corrupt; a newer fact version holds.
 #[test]
 fn a_sealed_codex_start_survives_a_rollback_unchanged() {
-    use crate::snapshots::session_start::{SessionStartState, CODEX_PARTS_METHOD};
-    let (reduction, certificate) = parse(&lines(3));
+    use crate::snapshots::session_start::{
+        CodexStartTokens, SessionStartState, CODEX_PARTS_METHOD,
+    };
+    let (mut reduction, certificate) = parse(&lines(3));
     let page = (Collection::SessionFacts, 5);
+    // As a build that does not count wrote it.
+    reduction
+        .accumulator_for_test()
+        .session_start
+        .set_codex_tokens_for_test(CodexStartTokens::Unknown);
     let v1 = stage_reduction::<Codex>(&reduction, &certificate, &identity()).pages[&page].clone();
     assert_eq!(v1[..2], [5, 1], "kind 5, written as version 1");
     let staged = |version: u8, tail: &[u8]| {
@@ -805,7 +812,6 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
     };
     let len_prefixed =
         |bytes: &[u8]| Enc::count_write(usize::MAX, |e| e.len_prefixed(bytes)).unwrap();
-    // The fact page a save writes, and the request-1 breakdown the start sends.
     let saved = |acc: &SnapshotAccumulator| {
         super::super::fact_pages(acc)
             .unwrap()
@@ -814,18 +820,22 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
             .unwrap()
             .1
     };
-    let first_request = |acc: &SnapshotAccumulator| {
+    let sent = |acc: &SnapshotAccumulator| {
         SessionStartState::clone(&acc.session_start)
             .finish(true, Some(100), CODEX_PARTS_METHOD, None, None, None)
-            .and_then(|start| {
-                start.first_request_uncached_input_tokens.map(|uncached| {
-                    (
-                        uncached,
-                        start.first_request_cache_read_tokens,
-                        start.first_request_cache_write_5m_tokens,
-                        start.first_request_cache_write_1h_tokens,
-                    )
-                })
+            .map(|start| {
+                (
+                    start.first_request_uncached_input_tokens.map(|uncached| {
+                        (
+                            uncached,
+                            start.first_request_cache_read_tokens,
+                            start.first_request_cache_write_5m_tokens,
+                            start.first_request_cache_write_1h_tokens,
+                        )
+                    }),
+                    start.start_tokens_unavailable,
+                    start.start_tokens_method,
+                )
             })
     };
     let today = loaded(&staged(1, &[]));
@@ -834,29 +844,42 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
         v1,
         "v1 loads and saves back to its own bytes"
     );
-    let sent_today = first_request(&today);
-    assert!(sent_today.is_some(), "today's build sends a breakdown here");
-    let extension = SessionStartState::codex_start_extension_for_test;
-    let token_state = len_prefixed(b"token state");
-    let proven = (7, 3, Some(2), None);
+    assert_eq!(
+        today.session_start.codex_tokens_for_test(),
+        CodexStartTokens::RestoredV1
+    );
+    let sent_today = sent(&today).expect("a start");
+    assert!(sent_today.0.is_some(), "today's breakdown, unchanged");
+    assert_eq!(sent_today.1, Some("counted_before_update"));
+    let extension = SessionStartState::codex_tokens_extension_for_test;
+    let opaque = SessionStartState::codex_start_extension_for_test;
     let sealed = [
         (
-            "sealed proven",
-            extension(1, 1, 1, Some(proven), &token_state),
-            Some((7, Some(3), Some(2), None)),
+            "layout 1, sealed proven",
+            extension("proven").1,
+            Some((7, Some(3), None, None)),
+            Some("o200k_base_v1"),
         ),
         (
-            "sealed unproven",
-            extension(1, 1, 2, None, &token_state),
+            "layout 1, sealed unproven",
+            extension("unproven").1,
+            None,
             None,
         ),
         (
-            "later layout, sealed unproven",
-            extension(2, 1, 2, None, b"what a later layout appends"),
+            "later layout, sealed proven",
+            opaque(
+                2,
+                1,
+                1,
+                Some((7, 3, Some(2), None)),
+                b"what a later layout appends",
+            ),
+            Some((7, Some(3), Some(2), None)),
             None,
         ),
     ];
-    for (label, bytes, sends) in sealed {
+    for (label, bytes, d6, method) in sealed {
         let file = staged(2, &len_prefixed(&bytes));
         assert_eq!(cause(&file), None, "{label}: loads, no hold, no Full");
         let mut back = loaded(&file);
@@ -865,9 +888,9 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
             file.pages[&page],
             "{label}: saved byte for byte"
         );
-        assert_eq!(first_request(&back), sends, "{label}: the sealed breakdown");
-        // The file grows: this build reads on (its v1 part may change), and
-        // the sealed extension is written back unchanged.
+        let start = sent(&back).expect("a start");
+        assert_eq!(start.0, d6, "{label}: the sealed breakdown");
+        assert_eq!(start.2, method, "{label}");
         for line in turn(3) {
             apply_codex_line(&serde_json::from_str(&line).unwrap(), &mut back);
         }
@@ -877,67 +900,42 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
             grown.ends_with(&len_prefixed(&bytes)),
             "{label}: the extension is kept byte for byte"
         );
-        assert_eq!(first_request(&back), sends, "{label}: after growth");
+        assert_eq!(sent(&back).expect("a start").0, d6, "{label}: after growth");
     }
-    for (label, bytes) in [
-        ("provisional", extension(1, 0, 0, None, &token_state)),
-        (
-            "later layout, provisional",
-            extension(2, 0, 0, None, b"more"),
-        ),
-    ] {
-        let back = loaded(&staged(2, &len_prefixed(&bytes)));
-        assert_eq!(saved(&back), v1, "{label}: written back as v1");
-        assert_eq!(
-            first_request(&back),
-            sent_today,
-            "{label}: today's breakdown"
-        );
-    }
-    let mut trailing = extension(1, 1, 2, None, &token_state);
+    // An open start resumes from its stored state.
+    let (open, bytes) = extension("open");
+    let back = loaded(&staged(2, &len_prefixed(&bytes)));
+    assert_eq!(back.session_start.codex_tokens_for_test(), open);
+    assert_eq!(saved(&back), staged(2, &len_prefixed(&bytes)).pages[&page]);
+    // A later layout's provisional extension is dropped: v1 again.
+    let back = loaded(&staged(2, &len_prefixed(&opaque(2, 0, 0, None, b"more"))));
+    assert_eq!(saved(&back), v1, "later provisional: written back as v1");
+    assert_eq!(sent(&back), Some(sent_today));
+    let mut trailing = extension("unproven").1;
     trailing.push(0);
+    let unproven = extension("unproven").1;
+    let garbage_state = opaque(1, 1, 2, None, &len_prefixed(b"token state"));
     for (label, tail) in [
         ("no extension", Vec::new()),
         ("short", vec![4, 1]),
         (
             "after the extension",
-            [
-                len_prefixed(&extension(1, 1, 2, None, &token_state)),
-                vec![0],
-            ]
-            .concat(),
+            [len_prefixed(&unproven), vec![0]].concat(),
         ),
-        (
-            "layout 0",
-            len_prefixed(&extension(0, 1, 2, None, &token_state)),
-        ),
-        (
-            "seal 2",
-            len_prefixed(&extension(1, 2, 2, None, &token_state)),
-        ),
-        (
-            "request1 3",
-            len_prefixed(&extension(1, 1, 3, None, &token_state)),
-        ),
+        ("layout 0", len_prefixed(&opaque(0, 1, 2, None, &[]))),
+        ("seal 2", len_prefixed(&opaque(1, 2, 2, None, &[]))),
+        ("request1 3", len_prefixed(&opaque(1, 1, 3, None, &[]))),
         (
             "provisional with request1",
-            len_prefixed(&extension(1, 0, 2, None, &token_state)),
-        ),
-        (
-            "sealed without request1",
-            len_prefixed(&extension(1, 1, 0, None, &token_state)),
+            len_prefixed(&opaque(1, 0, 2, None, &[])),
         ),
         (
             "proven without breakdown",
-            len_prefixed(&extension(1, 1, 1, None, &token_state)),
+            len_prefixed(&opaque(1, 1, 1, None, &[])),
         ),
         (
-            "unproven with breakdown",
-            len_prefixed(&extension(1, 1, 2, Some(proven), &token_state)),
-        ),
-        (
-            "provisional with breakdown",
-            len_prefixed(&extension(1, 0, 0, Some(proven), &token_state)),
+            "layout 1, an unreadable token state",
+            len_prefixed(&garbage_state),
         ),
         (
             "layout 1, bytes after the token state",
