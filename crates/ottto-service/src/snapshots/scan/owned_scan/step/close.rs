@@ -773,6 +773,10 @@ impl OwnedSourceScan {
                 crate::local_resource_diagnostics::traversal_point("codex_side_only_reselect", self.source.api_slug(),
                     &serde_json::json!({"codex_side_only_reselect": context.codex_side_only_reselect}));
             }
+            if context.codex_side_only_reselect_incomplete_census > 0 {
+                crate::local_resource_diagnostics::traversal_point("codex_side_only_reselect_incomplete_census", self.source.api_slug(),
+                    &serde_json::json!({"codex_side_only_reselect_incomplete_census": context.codex_side_only_reselect_incomplete_census}));
+            }
             if context.codex_side_only_first_binding > 0 {
                 crate::local_resource_diagnostics::traversal_point("codex_side_only_first_binding", self.source.api_slug(),
                     &serde_json::json!({"codex_side_only_first_binding": context.codex_side_only_first_binding}));

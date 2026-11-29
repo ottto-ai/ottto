@@ -253,6 +253,11 @@ stored state, so it can verify the record. It also records `priority_full_replay
 `same_size_touch_proven` record counts same-size files whose moved mtime an
 unchanged write generation count proved a touch, so they continued from stored
 state instead of a `same_size_edit` Full. Values remain exact.
+A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
+same decisions made while the walk's side-file census is incomplete: the census
+flags are part of the binding, so every reached head moves with no real
+side-fact change, and read admission (which needs a complete census) then reads
+none of them. They are not counted in `codex_side_only_reselect`.
 A nonzero-only `codex_side_only_reselect` record counts selection decisions on
 physically unchanged Codex rollouts whose stored head binding (created thread,
 spawn family, identity conflict) no longer matches the current home side files,

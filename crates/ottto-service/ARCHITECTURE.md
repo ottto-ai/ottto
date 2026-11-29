@@ -63,7 +63,11 @@ file-system hint / periodic listing → select file → read new bytes from save
   wait is not read again. The freshness alarm ages unread transcript content; it carries no age
   for a side-only change. `codex_side_only_reselect` and `codex_side_only_first_binding` count
   selection decisions on unchanged rollouts whose stored head binding no longer matches; a held
-  created thread re-read because its hold memo's side facts moved is not counted there.
+  created thread re-read because its hold memo's side facts moved is not counted there. While the
+  walk's side-file census is incomplete the census flags (inside the binding) move every reached
+  head without a real side-fact change; those decisions count in
+  `codex_side_only_reselect_incomplete_census` instead, so `codex_side_only_reselect` stays 0
+  in a pass whose census is complete unless a real side fact moved.
 - **Selection.** Each pass picks files and a read mode (`transcript_acquisition.rs`). Tail, a read
   from the saved offset, is the normal mode, so bytes read track bytes appended. A Full read has a
   named cause (new or replaced file, missing or invalid saved result, a real edit) and is counted
