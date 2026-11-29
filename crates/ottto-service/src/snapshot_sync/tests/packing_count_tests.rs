@@ -567,9 +567,9 @@ fn mcp_roster_gives_up_wire_space_before_chart_positions() {
             .len(),
         128
     );
-    let start = shed.session_start.as_ref().unwrap();
-    assert!(start.start_mcp_servers.is_empty());
-    assert!(start.start_mcp_servers_method.is_none());
+    assert!(shed.session_start.as_ref().is_none_or(|start| {
+        start.start_mcp_servers.is_empty() && start.start_mcp_servers_method.is_none()
+    }));
     assert_eq!(shed.context_request_count, over.context_request_count);
     assert_eq!(shed.tool_usage, over.tool_usage);
     assert_eq!(shed.snapshot_fingerprint, over.snapshot_fingerprint);

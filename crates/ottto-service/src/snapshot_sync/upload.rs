@@ -1341,8 +1341,12 @@ pub(crate) fn preflight_snapshot_request<R>(
     .into_iter()
     .map(|index| {
         let mut item = request.snapshots[index].clone();
-        if let Some(start) = item.session_start.as_deref_mut() {
-            start.clear_mcp_servers();
+        if item
+            .session_start
+            .as_deref_mut()
+            .is_some_and(crate::snapshots::SnapshotSessionStart::clear_mcp_servers)
+        {
+            item.session_start = None;
         }
         (index, item)
     })

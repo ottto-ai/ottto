@@ -1905,18 +1905,20 @@ impl SessionStartState {
             let hash = crate::context_file_counts::salted_content_hash(salt, &material);
             start.start_config_fingerprint = Some(hash[..CONFIG_FINGERPRINT_LEN].to_string());
         }
-        // Only beside a start that is sent without them: they never make one.
+        // Only beside a start that is sent without them: neither a chart
+        // position nor roster-only evidence can make the position measured.
+        if start != SnapshotSessionStart::default() {
+            [
+                start.counted_request_10_context_tokens,
+                start.counted_request_20_context_tokens,
+                start.counted_request_50_context_tokens,
+            ] = counted_sizes.unwrap_or_default();
+        }
         if let Some(roster) = self.mcp_roster {
             (start.mcp_roster_rows, start.mcp_roster_changed) =
                 roster.into_rows(start.start_chars_mcp_schemas.is_some());
         }
-        let mut start = start.into_measured()?;
-        [
-            start.counted_request_10_context_tokens,
-            start.counted_request_20_context_tokens,
-            start.counted_request_50_context_tokens,
-        ] = counted_sizes.unwrap_or_default();
-        Some(start)
+        start.into_measured()
     }
 
     /// Path matching saw only part of the injected instruction text (its
@@ -2108,7 +2110,8 @@ crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_has
 crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
-    pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) {
+    /// Returns true when policy removed the only contents of this block.
+    pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) -> bool {
         let local = std::mem::take(&mut self.mcp_roster_rows);
         if names_enabled {
             if self.start_mcp_servers.is_empty() {
@@ -2116,15 +2119,21 @@ impl SnapshotSessionStart {
             }
             self.start_mcp_servers_method =
                 (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
+            false
         } else {
-            self.clear_mcp_servers();
-            self.mcp_roster_changed = false;
+            let local_present = !local.is_empty();
+            let wire_present =
+                self.start_mcp_servers_method.is_some() || !self.start_mcp_servers.is_empty();
+            self.clear_mcp_servers() && (local_present || wire_present)
         }
     }
 
-    pub(crate) fn clear_mcp_servers(&mut self) {
+    /// Returns true when this block has no other contents left.
+    pub(crate) fn clear_mcp_servers(&mut self) -> bool {
         self.start_mcp_servers = Vec::new();
         self.start_mcp_servers_method = None;
+        self.mcp_roster_changed = false;
+        *self == Self::default()
     }
 
     /// Picks each entry's identity under the current consent: a plain path
@@ -2322,5 +2331,5 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
 mod tests;
 
 #[cfg(test)]
-#[path = "session_start/mcp_roster_tests.rs"]
+#[path = "session_start/tests/mcp_roster.rs"]
 mod mcp_roster_tests;

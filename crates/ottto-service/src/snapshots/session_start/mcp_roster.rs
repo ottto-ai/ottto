@@ -88,11 +88,11 @@ impl Metrics {
     }
 
     fn add(&mut self, other: &Self) {
-        *self = Self::from_fields(std::array::from_fn(|i| {
-            match (self.fields()[i], other.fields()[i]) {
-                (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                (a, b) => a.or(b),
-            }
+        let left = self.fields();
+        let right = other.fields();
+        *self = Self::from_fields(std::array::from_fn(|i| match (left[i], right[i]) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
         }));
     }
 }
@@ -248,8 +248,11 @@ fn normalized(name: &str) -> String {
 
 fn row_position(rows: &[LocalRow], name: &str, instruction: bool) -> Option<usize> {
     rows.iter().position(|row| row.name == name).or_else(|| {
+        if name.starts_with('\0') || !instruction && !rows.iter().any(|row| row.instruction_only) {
+            return None;
+        }
         let key = normalized(name);
-        if key.is_empty() || name.starts_with('\0') {
+        if key.is_empty() {
             return None;
         }
         rows.iter().position(|row| {
@@ -504,10 +507,9 @@ impl McpRoster {
             .unwrap_or(false);
         let tools = state.get("tools");
         let map = tools.and_then(Value::as_object);
-        if map.is_none()
-            && !tools.is_some_and(Value::is_null)
-            && !(full && tools.is_none() && self.world_tools)
-        {
+        let whole_section_removed =
+            tools.is_some_and(Value::is_null) || (full && tools.is_none() && self.world_tools);
+        if map.is_none() && !whole_section_removed {
             return;
         }
         if !self.world_tools || opening && (full || map.is_none()) {
@@ -636,6 +638,10 @@ fn is_named(name: &str) -> bool {
 }
 
 impl LocalRosterRows {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     pub(crate) fn into_wire(self) -> Vec<McpServerRow> {
         let mut named = Vec::new();
         let mut unnamed = McpServerRow {
@@ -826,7 +832,28 @@ mod tests {
                 instruction_only: false,
             });
         }
+        let long = "m".repeat(200);
+        rows.push(LocalRow {
+            name: local_name(&long).into_owned(),
+            metrics: Metrics {
+                full_count: Some(1),
+                ..Metrics::default()
+            },
+            instruction_only: false,
+        });
+        unnamed += 1;
         let rows = LocalRosterRows { rows }.into_wire();
+        let body = serde_json::to_string(&rows).unwrap();
+        for vector in fixture["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["expect"] == "unnamed")
+        {
+            let label = serde_json::to_string(vector["name"].as_str().unwrap()).unwrap();
+            assert!(!body.contains(&label));
+        }
+        assert!(!body.contains(&long));
         let last = rows.last().unwrap();
         assert_eq!(last.group, Some("unnamed"));
         assert_eq!(last.servers, Some(unnamed));

@@ -173,6 +173,11 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
     assert!(finish(state.clone(), false, false, true)
         .get("start_mcp_servers")
         .is_none());
+    let mut inherited = state.clone();
+    inherited.note_inherited_prefix();
+    assert!(finish(inherited, true, false, true)
+        .get("start_mcp_servers")
+        .is_none());
     observe_system(&mut state, "Unpartitioned system.");
     state.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
     state.observe_claude_line(&closing_request(), 0, None);
@@ -191,6 +196,24 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
     assert!(finish(old, true, false, true)
         .get("start_mcp_servers")
         .is_none());
+
+    let mut roster_only = new_state();
+    deferred(&mut roster_only, 0, &["mcp__docs__fetch"]);
+    let mut start = roster_only
+        .finish(
+            true,
+            None,
+            "claude_wire_v1",
+            None,
+            None,
+            Some([Some(1), Some(2), Some(3)]),
+        )
+        .unwrap();
+    assert!(start.counted_request_10_context_tokens.is_none());
+    assert!(
+        start.apply_mcp_upload_policy(false),
+        "the empty block can be omitted"
+    );
 }
 
 /// [behaviour] Preserve every column under the wire roll-up. If the local

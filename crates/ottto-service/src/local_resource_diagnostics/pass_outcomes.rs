@@ -1,3 +1,5 @@
+//! Counts and display-only diagnostics recorded on the active source pass.
+
 use serde::Serialize;
 
 #[derive(Default, Serialize)]
@@ -9,6 +11,7 @@ pub(crate) struct PassOutcomes {
     pub(crate) mcp_rows_trimmed_items: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_roster_saturated: u64,
+    /// Measured request-1 rosters that exceeded the local server ceiling.
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_request_one_servers_over_limit: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
