@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/macos_release_paths.sh
 source "$SCRIPT_DIR/macos_release_paths.sh"
+# shellcheck source=scripts/macos_release_archive.sh
+source "$SCRIPT_DIR/macos_release_archive.sh"
 
 MANIFEST=""
 KEYCHAIN_PROFILE="${OTTTO_NOTARY_PROFILE:-}"
@@ -399,7 +401,8 @@ rebuild_dmg_from_app() {
   ditto "$app_bundle" "$staging/$(basename "$app_bundle")"
   ln -s /Applications "$staging/Applications"
   rm -f "$dmg_path"
-  hdiutil create -volname "Ottto" -srcfolder "$staging" -ov -format UDZO "$dmg_path" >/dev/null
+  # -mode: the volume root takes the private staging folder's 0700 otherwise.
+  hdiutil create -volname "Ottto" -srcfolder "$staging" -mode 0755 -ov -format UDZO "$dmg_path" >/dev/null
   rm -rf "$staging"
   codesign --force --timestamp --sign "$sign_identity" "$dmg_path"
 }
@@ -535,6 +538,9 @@ while IFS= read -r artifact; do
       # Staple the nested Sparkle helper bundles before rebuilding the DMG so the
       # shipped DMG carries an app whose copied-out updater passes Gatekeeper offline.
       staple_nested_sparkle "$verification_path"
+      # Signing and stapling created the seals and staple tickets under the
+      # build umask; set the shipped modes again (modes are not sealed).
+      ottto_release_normalize_modes "$verification_path"
       rebuild_dmg_from_app "$verification_path" "$path"
       if [[ "$PRIVACY_GATE" == "true" ]]; then
         privacy_seal "$role" "$manifest_dir"

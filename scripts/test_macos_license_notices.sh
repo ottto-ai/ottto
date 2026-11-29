@@ -167,6 +167,21 @@ fi
 expect_failure reused-stage "Archive staging directory already exists" \
   ottto_stage_license_archive "$repo" "$binary" "$stage"
 
+# [behaviour] The modes are set, not inherited: a build under umask 077 (the
+# release runner's) leaves the executable at 0700, and the stage still gets the
+# exact modes the release gate requires.
+binary700="$TMP_DIR/umask077/ottto"
+mkdir "$TMP_DIR/umask077"
+printf '#!/bin/sh\nexit 0\n' > "$binary700"
+chmod 0700 "$binary700"
+stage077="$TMP_DIR/stage-cli-umask077"
+(umask 077 && ottto_stage_license_archive "$repo" "$binary700" "$stage077")
+[[ "$(file_mode "$stage077")" == "755" ]] || fail "a umask 077 stage folder is not mode 0755"
+[[ "$(file_mode "$stage077/ottto")" == "755" ]] || fail "a umask 077 staged executable is not mode 0755"
+for name in LICENSE NOTICE LICENSE-THIRD-PARTY.html; do
+  [[ "$(file_mode "$stage077/$name")" == "644" ]] || fail "a umask 077 staged $name is not mode 0644"
+done
+
 # [behaviour] With real ditto, the files sit at the zip root with no wrapper
 # folder (AppleDouble entries are the archive step's concern).
 if command -v ditto >/dev/null 2>&1; then
