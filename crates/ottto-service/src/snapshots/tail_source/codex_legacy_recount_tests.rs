@@ -573,6 +573,9 @@ fn codex_legacy_growth_recounts_cold_v2() {
         .snapshots
         .iter()
         .any(crate::snapshots::has_counted_request_positions));
+    // The joined start is its first member's request 1.
+    let split = oracle::money_oracle::base_first_request_split(&group.path);
+    let _split = oracle::money_oracle::expect_v1_base_split(split);
     oracle::money_oracle::assert_equivalent(
         &group.cold(),
         &oracle::scan_money(SnapshotSource::Codex, &group.route.index, &scan),
@@ -580,6 +583,9 @@ fn codex_legacy_growth_recounts_cold_v2() {
 
     for paged in [false, true] {
         let mut group = LegacyFixture::accepted_group();
+        let _split = oracle::money_oracle::expect_v1_base_split(
+            oracle::money_oracle::base_first_request_split(&group.path),
+        );
         let continuation = fs::read_dir(&group.route.dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
