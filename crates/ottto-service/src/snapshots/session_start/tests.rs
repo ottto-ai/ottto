@@ -1767,7 +1767,7 @@ fn a_half_without_the_literal_cached_field_is_unproven() {
     assert_eq!(start.start_tokens_method, None);
 }
 
-fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> SnapshotSessionStart {
+fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSessionStart> {
     let path = write_codex(dir, name, rows);
     crate::start_token_meter::with_test_lend(|| {
         parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")

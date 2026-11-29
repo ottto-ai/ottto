@@ -789,6 +789,20 @@ impl GroupBoot {
             &mut parser.accumulator,
         )
         .map_err(|_| GroupEnd::Unavailable)?;
+        // Each later independent member re-reads its own stored start too, so
+        // a Full read never reconsiders a start it sent (`Prior`); only the
+        // token state is kept, for its own parser.
+        let mut member_seeds = Vec::new();
+        if independent {
+            for member in &members[1..] {
+                let mut stored = crate::snapshots::SnapshotAccumulator::new(
+                    crate::snapshots::SnapshotSource::Codex,
+                );
+                tail_source::seed_full_job_template(inputs.index, member, &[], &mut stored)
+                    .map_err(|_| GroupEnd::Unavailable)?;
+                member_seeds.push(stored.session_start.codex_tokens_state());
+            }
+        }
         let mut join = Box::new(if independent {
             StreamProof::independent(group.owner.clone(), members.len())
         } else {
@@ -850,6 +864,7 @@ impl GroupBoot {
                 independent,
                 contributions: Vec::new(),
                 job_template: None,
+                member_seeds,
             })),
         }))
     }
@@ -904,11 +919,14 @@ pub(in crate::snapshots) struct GroupJob {
     pub(in crate::snapshots) independent: bool,
     pub(in crate::snapshots) contributions: Vec<SnapshotItem>,
     pub(in crate::snapshots) job_template: Option<state_v2::JobUpdate>,
+    /// Independent groups: each later member's stored-start seed, in order
+    /// (`members[1..]`).
+    member_seeds: Vec<crate::snapshots::session_start::CodexStartTokens>,
 }
 crate::heap_layout_bound::fields!(GroupJob; key, owner, home, members, stamps, digests, current,
     finished, previous_receipts, receipt_scope, lines,
     charge, probe_bound, probe_limit_bound, own_page, dependencies, memo_digest, scope,
-    consumed_before, independent, contributions, job_template);
+    consumed_before, independent, contributions, job_template, member_seeds);
 
 /// Bytes the group consumed outside the current reader (completed members,
 /// header rechecks) since the last call.
@@ -1210,15 +1228,10 @@ fn independent_member_eof(
     let input = std::mem::replace(&mut active.parser.reader.reader, OpenedInput::plain(held));
     input.close();
     let mut parser = independent_fold::parser(file, &next, inputs.metadata, inputs.cache)?;
-    // A later member re-reads its own stored start too, so a Full read never
-    // reconsiders a start it sent (`Prior`); only the token state is taken.
-    let mut stored = SnapshotAccumulator::new(SnapshotSource::Codex);
-    tail_source::seed_full_job_template(inputs.index, &next, &[], &mut stored)
-        .map_err(|_| GroupEnd::Unavailable)?;
-    parser
-        .accumulator
-        .session_start
-        .take_codex_seed(&stored.session_start);
+    // The member's own stored-start seed, learned at job start.
+    if let Some(seed) = group.member_seeds.get(group.current) {
+        parser.accumulator.session_start.take_codex_seed(*seed);
+    }
     // The original member supplies the folded session's attribution.
     parser.accumulator.job_template = None;
     let mut old = std::mem::replace(&mut active.parser, parser);

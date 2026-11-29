@@ -1770,9 +1770,9 @@ impl SessionStartState {
 
     /// The stored-start seed another state learned (a later independent
     /// member's own Full-read seed).
-    pub(in crate::snapshots) fn take_codex_seed(&mut self, other: &Self) {
+    pub(in crate::snapshots) fn take_codex_seed(&mut self, seed: CodexStartTokens) {
         if let (CodexStartTokens::Unknown, CodexStartTokens::Seeded(prior)) =
-            (self.codex_tokens, other.codex_tokens)
+            (self.codex_tokens, seed)
         {
             self.codex_tokens = CodexStartTokens::Seeded(prior);
         }
@@ -2418,6 +2418,14 @@ fn codex_tokens_row(
                 if closed {
                     open.pairing.fenced = true;
                 } else if !codex_plain_input(payload) {
+                    unsupported(open);
+                }
+            }
+            Some("message") if str_at(payload, "role") != Some("assistant") => {
+                // A role this state does not know is not model output.
+                if closed {
+                    open.pairing.fenced = true;
+                } else {
                     unsupported(open);
                 }
             }
