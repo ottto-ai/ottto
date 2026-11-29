@@ -694,6 +694,11 @@ fi
 # Resources are final before signing: the listed Companion files and the
 # license files.
 ottto_macos_check_app_resources "$APP_RESOURCES"
+# Exact modes before the privacy gate records the files: the release runner's
+# umask 077 would otherwise ship 0700 executables and folders.
+if [[ "$PACKAGE_STAGE" != "finish" ]]; then
+  ottto_release_normalize_modes "$APP_BUNDLE" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"
+fi
 if [[ "$PACKAGE_STAGE" == "prepare" ]]; then
   # The dSYM UUID does not change when the app is signed.
   ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
@@ -708,6 +713,9 @@ sign_code "$OUTPUT_DIR/ottto"
 sign_code "$OUTPUT_DIR/ottto-service"
 sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
 sign_companion "$APP_BUNDLE"
+# codesign created _CodeSignature under the build umask; set the shipped modes
+# again (modes are not part of the seal, and the gate's record was already checked).
+ottto_release_normalize_modes "$APP_BUNDLE"
 expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
 if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
   echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
@@ -742,7 +750,8 @@ rm -rf "$DMG_STAGING"
 mkdir -p "$DMG_STAGING"
 ditto "$APP_BUNDLE" "$DMG_STAGING/Ottto.app"
 ln -s /Applications "$DMG_STAGING/Applications"
-hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -ov -format UDZO "$APP_DMG" >/dev/null
+# -mode: the volume root otherwise takes the staging folder's mode (0700 under umask 077).
+hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -mode 0755 -ov -format UDZO "$APP_DMG" >/dev/null
 sign_container "$APP_DMG"
 rm -rf "$DMG_STAGING"
 CLI_ZIP="$OUTPUT_DIR/ottto-macos-$ARCH.zip"
