@@ -33,6 +33,10 @@ use table_format::{
     SLOT_BYTES,
 };
 
+/// The longest pre-tokenizer piece the meter merges: 8 MiB (the resource
+/// budget's largest input), whose scratch is about 224 MiB.
+const MAX_PIECE_BYTES: usize = 8 * 1024 * 1024;
+
 /// The wire method these counts follow.
 pub(crate) const METHOD: &str = "o200k_base_v1";
 
@@ -227,6 +231,11 @@ impl Meter {
         let mut at = 0;
         while let Some(found) = self.pattern.find_at(text, at) {
             let piece = lookahead_piece(text, found.start(), found.end());
+            // A piece's merge scratch is about 28 bytes per byte: a piece over
+            // the bound is not counted (`meter_unavailable`), never allocated.
+            if piece.len() > MAX_PIECE_BYTES {
+                return None;
+            }
             total = total.checked_add(self.table.piece_tokens(&text.as_bytes()[piece.clone()]))?;
             at = piece.end;
         }

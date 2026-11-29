@@ -718,6 +718,7 @@ fn measured_codex_state(agents_md: &str, requests: usize) -> SessionStartState {
             CodexUiHalf {
                 literal: Some((10, 0)),
                 set_first_turn: true,
+                model: None,
             },
         );
     }
@@ -1401,6 +1402,7 @@ fn session_start_cost_receipt() {
                             CodexUiHalf {
                                 literal,
                                 set_first_turn: true,
+                                model: None,
                             },
                         );
                     }
@@ -1662,7 +1664,12 @@ fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
         codex_call("c1"),
         codex_native_usage(session, 1000, 800),
         json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
-        codex_token_count((1000, 800, 50), (1000, 800, 50)),
+        {
+            // The admitted row names the context's model.
+            let mut row = codex_token_count((1000, 800, 50), (1000, 800, 50));
+            row["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+            row
+        },
     ]
 }
 
@@ -1916,18 +1923,44 @@ fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
                 apply_codex_line(row, &mut acc);
             }
         });
-        acc.session_start.codex_tokens_for_test()
+        let state = acc.session_start.codex_tokens_for_test();
+        let first_turn = acc.first_turn_context_tokens;
+        let wire = (*std::mem::take(&mut acc.session_start))
+            .finish(true, first_turn, CODEX_PARTS_METHOD, None, None, None)
+            .expect("a start");
+        (state, wire)
     };
     let state_after = |rows: Vec<Value>| {
         let header = rows[0].clone();
         state_after_seed(rows, &header)
     };
+    // Today's (base) first-request split, from the rows alone: the first
+    // admitted request's input less its cached reads, and the reads.
+    let base = |rows: &[Value]| {
+        rows.iter()
+            .find_map(|row| {
+                let last = row.pointer("/payload/info/last_token_usage")?;
+                let input = last["input_tokens"].as_u64()?;
+                let cached = last["cached_input_tokens"].as_u64()?;
+                Some((Some(input - cached), Some(cached)))
+            })
+            .expect("a request")
+    };
+    let split = |wire: &SnapshotSessionStart| {
+        (
+            wire.first_request_uncached_input_tokens,
+            wire.first_request_cache_read_tokens,
+        )
+    };
     let session = "019e253c-7777-7000-9000-000000000008";
-    let proven = state_after(counted_codex_rows(session, "codex_exec"));
+    let rows = counted_codex_rows(session, "codex_exec");
+    let (proven, wire) = state_after(rows.clone());
     assert!(
         matches!(proven, CodexStartTokens::Sealed(_)),
         "a proven group: {proven:?}"
     );
+    assert_eq!(split(&wire), base(&rows), "the group keeps the base split");
+    assert_eq!(wire.start_tokens_method, Some("o200k_base_v1"));
     // Tool output before either half fences early; the UI half comes later.
     let mut rows = counted_codex_rows(session, "codex_exec");
     let native = rows
@@ -1938,14 +1971,34 @@ fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
         native,
         json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
     );
-    assert_eq!(state_after(rows.clone()), CodexStartTokens::RestoredV1);
+    let (fenced, wire) = state_after(rows.clone());
+    assert_eq!(fenced, CodexStartTokens::RestoredV1);
+    assert_eq!(wire.start_tokens_unavailable, Some("counted_before_update"));
+    assert_eq!(
+        split(&wire),
+        base(&rows),
+        "today's rule for the final prefix"
+    );
     // Another session's fact at the same path (same directory and start
-    // second): the seed is dropped and the start derives fresh.
+    // second): the seed is dropped and the fresh start, unproven, omits the
+    // split the base build sends for this prefix.
     let mut other = rows[0].clone();
     other["payload"]["id"] = json!("019e253c-7777-7000-9000-0000000000ff");
+    let (fresh, wire) = state_after_seed(rows.clone(), &other);
     assert!(
-        matches!(state_after_seed(rows, &other), CodexStartTokens::Sealed(_)),
+        matches!(fresh, CodexStartTokens::Sealed(_)),
         "a seed from another session does not apply"
+    );
+    assert_eq!(
+        base(&rows),
+        (Some(200), Some(800)),
+        "the base split is present"
+    );
+    assert_eq!(wire.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(
+        split(&wire),
+        (None, None),
+        "the fresh failing start omits it"
     );
 }
 

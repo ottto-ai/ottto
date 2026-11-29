@@ -475,6 +475,59 @@ impl RouteResult {
 
 pub(crate) mod money_oracle {
     use super::*;
+
+    thread_local! {
+        /// The base rule's request-1 split a kept v1 start's breakdown must
+        /// equal for the cold read to omit it (see `kept_v1_start_difference`).
+        static V1_BASE_SPLIT: Cell<Option<[u64; 2]>> = const { Cell::new(None) };
+    }
+
+    /// Resets the expected v1 split when dropped.
+    pub(crate) struct V1BaseSplit;
+    impl Drop for V1BaseSplit {
+        fn drop(&mut self) {
+            V1_BASE_SPLIT.with(|split| split.set(None));
+        }
+    }
+
+    /// Sets the split a kept v1 start's breakdown must equal, until the
+    /// returned guard drops.
+    pub(crate) fn expect_v1_base_split(split: Option<[u64; 2]>) -> V1BaseSplit {
+        V1_BASE_SPLIT.with(|cell| cell.set(split));
+        V1BaseSplit
+    }
+
+    /// The base rule's request-1 split of the rollout at `path`, derived from
+    /// its rows alone (not by the session-start code): the first `token_count`
+    /// with a positive last-usage input, as [input - cached, cached], the
+    /// cached reads by the money path's alias order.
+    pub(crate) fn base_first_request_split(path: &std::path::Path) -> Option<[u64; 2]> {
+        let text = std::fs::read_to_string(path).ok()?;
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|row| {
+                let last = row
+                    .pointer("/payload/info/last_token_usage")
+                    .filter(|_| row["payload"]["type"] == "token_count")?;
+                let input = last
+                    .get("input_tokens")?
+                    .as_u64()
+                    .filter(|input| *input > 0)?;
+                let cached = [
+                    "cache_read_tokens",
+                    "cached_input_tokens",
+                    "cachedInputTokens",
+                ]
+                .iter()
+                .find_map(|key| last.get(*key).and_then(Value::as_u64))
+                .or_else(|| {
+                    last.pointer("/input_tokens_details/cached_tokens")?
+                        .as_u64()
+                })
+                .unwrap_or(0);
+                Some([input.checked_sub(cached)?, cached])
+            })
+    }
     pub(crate) const FIELDS: &[&str] = &[
         "input_tokens",
         "output_tokens",
@@ -724,9 +777,14 @@ pub(crate) mod money_oracle {
             "first_request_cache_write_1h_tokens",
         ];
         let field = |key: &str| kept.get(key).and_then(Value::as_u64);
+        // Exactly the split the base rule gives for this rollout, derived
+        // independently from its rows (`expect_v1_base_split`); none set, no
+        // omission is allowed.
+        let expected = V1_BASE_SPLIT.with(Cell::get);
         let base_rule = match (field(BREAKDOWN[0]), field(BREAKDOWN[1]), first_turn) {
             (Some(uncached), Some(read), Some(total)) => {
-                uncached.checked_add(read) == Some(total)
+                expected == Some([uncached, read])
+                    && uncached.checked_add(read) == Some(total)
                     && !kept.contains_key(BREAKDOWN[2])
                     && !kept.contains_key(BREAKDOWN[3])
             }

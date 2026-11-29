@@ -1611,6 +1611,11 @@ impl SessionStartState {
                         .unwrap_or((usage.input_tokens, usage.cache_read_tokens)),
                 );
                 pairing.fenced |= half.literal.is_none() || !half.set_first_turn;
+                // The row's own model, when it names one, is request 1's.
+                if half.model.is_some_and(|model| open.model != Some(model)) {
+                    open.reason =
+                        codex_tokens::worst(open.reason, codex_tokens::Reason::ModelNotSupported);
+                }
                 // Usage before the opening's own close: the counted blocks and
                 // the chars twins would end at different rows.
                 if !legacy_closed {
@@ -2385,6 +2390,18 @@ pub(in crate::snapshots) struct CodexUiHalf {
     pub(in crate::snapshots) literal: Option<(u64, u64)>,
     /// This row set the item's first-turn total.
     pub(in crate::snapshots) set_first_turn: bool,
+    /// The model the row itself names, as an index into the supported
+    /// models (`u8::MAX` when unsupported); `None` when it names none.
+    pub(in crate::snapshots) model: Option<u8>,
+}
+
+/// A model's index among the models whose starts are counted, `u8::MAX`
+/// when it is not one.
+pub(in crate::snapshots) fn codex_model_index(model: &str) -> u8 {
+    codex_tokens::SUPPORTED_MODELS
+        .iter()
+        .position(|supported| *supported == model)
+        .map_or(u8::MAX, |index| index as u8)
 }
 
 pub(in crate::snapshots) fn codex_turn_hash(turn: &str) -> u64 {

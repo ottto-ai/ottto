@@ -193,6 +193,15 @@ fn counting_without_a_lend_is_unavailable() {
     assert!(!lent_for_test());
 }
 
+/// A piece over the merge bound is not counted, and nothing large is
+/// allocated for it; text of many short pieces is unaffected.
+#[test]
+fn a_piece_over_the_merge_bound_is_not_counted() {
+    let mut meter = Meter::build().expect("the meter builds");
+    assert_eq!(meter.count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
+    assert!(meter.count(&"word ".repeat(MAX_PIECE_BYTES / 4)).is_some());
+}
+
 /// Compile-time: `Meter` and `MeterSlot` are not `Clone` (the call below is
 /// ambiguous, so it fails to compile, if either ever implements it).
 #[test]
