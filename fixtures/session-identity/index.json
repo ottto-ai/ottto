@@ -16454,7 +16454,7 @@
     },
     "L-org-ambiguous": {
       "section": "lookup",
-      "title": "login+org, two logical subscriptions after DR-349 + blank-twin",
+      "title": "login+org, two logical subscriptions + blank-twin",
       "bodies": [
         "new-single-login"
       ],
