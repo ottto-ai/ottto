@@ -1772,9 +1772,11 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     crate::start_token_meter::with_test_lend(|| {
         parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
     })
-    .remove(0)
+    .into_iter()
+    .next()
+    .unwrap_or_else(|| panic!("{name}: no item"))
     .session_start
-    .expect("session_start")
+    .unwrap_or_else(|| panic!("{name}: no session_start"))
 }
 
 fn assert_unproven(start: &SnapshotSessionStart, label: &str) {
@@ -1818,6 +1820,8 @@ fn request_1_pairs_only_one_requests_literal_halves() {
     rows.insert(
         native,
         json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 0, "cached_input_tokens": 0,
+                "output_tokens": 0},
             "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0,
                 "output_tokens": 5}}}}),
     );

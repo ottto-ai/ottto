@@ -654,27 +654,65 @@ pub(crate) mod money_oracle {
                 .flatten()
                 .zip(others.into_iter().flatten())
             {
-                let Some(other) = other.get("session_start").and_then(Value::as_object) else {
-                    continue;
-                };
-                if other
-                    .get("start_tokens_unavailable")
-                    .and_then(Value::as_str)
-                    != Some("counted_before_update")
-                {
-                    continue;
-                }
-                let Some(start) = snapshot
-                    .get_mut("session_start")
-                    .and_then(Value::as_object_mut)
-                else {
-                    continue;
-                };
-                start.retain(|key, _| !key.starts_with("start_tokens_"));
-                for (key, value) in other {
-                    if key.starts_with("start_tokens_") {
-                        start.insert(key.clone(), value.clone());
-                    }
+                kept_v1_start_difference(snapshot, other);
+            }
+        }
+    }
+
+    /// A start an earlier build began keeps `counted_before_update` and today's
+    /// first-request rule (the base predicate) on a route that resumes or
+    /// re-reads its stored state; a cold read derives it fresh. Set aside the
+    /// reason; the breakdown stays compared, and the cold read may omit it only
+    /// where its own pairing failed and the kept one is the base rule's
+    /// (uncached + read == the first-turn total, no cache writes).
+    fn kept_v1_start_difference(cold: &mut Value, kept_snapshot: &Value) {
+        let Some(kept) = kept_snapshot
+            .get("session_start")
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        if kept.get("start_tokens_unavailable").and_then(Value::as_str)
+            != Some("counted_before_update")
+        {
+            return;
+        }
+        let first_turn = kept_snapshot
+            .get("first_turn_context_tokens")
+            .and_then(Value::as_u64);
+        let Some(start) = cold.get_mut("session_start").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let cold_unproven = start
+            .get("start_tokens_unavailable")
+            .and_then(Value::as_str)
+            == Some("request1_unproven");
+        start.retain(|key, _| !key.starts_with("start_tokens_"));
+        for (key, value) in kept {
+            if key.starts_with("start_tokens_") {
+                start.insert(key.clone(), value.clone());
+            }
+        }
+        const BREAKDOWN: [&str; 4] = [
+            "first_request_uncached_input_tokens",
+            "first_request_cache_read_tokens",
+            "first_request_cache_write_5m_tokens",
+            "first_request_cache_write_1h_tokens",
+        ];
+        let field = |key: &str| kept.get(key).and_then(Value::as_u64);
+        let base_rule = match (field(BREAKDOWN[0]), field(BREAKDOWN[1]), first_turn) {
+            (Some(uncached), Some(read), Some(total)) => {
+                uncached.checked_add(read) == Some(total)
+                    && !kept.contains_key(BREAKDOWN[2])
+                    && !kept.contains_key(BREAKDOWN[3])
+            }
+            _ => false,
+        };
+        let cold_has = BREAKDOWN.iter().any(|key| start.contains_key(*key));
+        if !cold_has && cold_unproven && base_rule {
+            for key in BREAKDOWN {
+                if let Some(value) = kept.get(key) {
+                    start.insert(key.to_string(), value.clone());
                 }
             }
         }
