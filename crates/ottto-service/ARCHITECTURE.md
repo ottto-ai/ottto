@@ -317,8 +317,11 @@ Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. Under item-size pressure the roster is shed
 before chart positions. The roster fact is written, empty if need be, for
 every Claude Code and Codex file read from byte zero. An earlier build that
-can read and skip this page keeps collecting. Builds older than that hold
-the files that carry the page, including files with no MCP servers.
+can read and skip this page keeps collecting. The skip-capable build drops
+the roster when it next writes that file's checkpoint. After upgrading
+again, the roster is unknown until the file is read from byte zero. Files
+whose checkpoints were left untouched keep their rosters. Builds older than
+that hold the files that carry the page, including files with no MCP servers.
 
 ## Codex sidecar facts
 
@@ -493,9 +496,9 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   read loads the committed head, checks identity and the file certificate, and streams the pages,
   session facts (title, first prompt, workspace, opening settings; Codex also stores its agent
   label and prelude) among them: no transcript byte is
-  read back for content. A refusal is a counted Full; only a newer build's
-  head holds. The MCP start-server roster is fact kind 6 version 1, decoded here; any
-  unknown fact kind or version holds the file. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
+  read back for content. Corrupt saved state triggers a counted Full. A newer head
+  format or unknown session-fact kind or version holds the file. This build decodes the
+  MCP start-server roster as fact kind 6 version 1. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension) for a start a later build counted and sealed. This build keeps a sealed
   extension of any layout (the header is the same in all), writes it back byte for byte
   on every save and sends the request-1 breakdown it sealed (none when it proved none);
