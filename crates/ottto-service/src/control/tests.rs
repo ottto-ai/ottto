@@ -4593,16 +4593,6 @@ fn scan_refresh(status: &str) -> &'static str {
     }).to_string().into_boxed_str())
 }
 const SCAN_DETAIL: &str = r#"{"run":{"id":"run_connected_setup","status":"completed","machine_id":null},"sources":[],"next_action":null,"next_question":null}"#;
-/// The shared setup-scan state, recovered if an earlier failed test poisoned it,
-/// so one failure cannot cascade into every later scan test (the background
-/// reconcile's `try_lock` skips a poisoned lock).
-fn setup_scan_state() -> std::sync::MutexGuard<'static, SetupScanReconcile> {
-    SETUP_SCAN.clear_poison();
-    SETUP_SCAN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn scan_fixture(base: String) -> (PathBuf, Vec<EnvVarGuard>, LocalDaemon, LocalDeviceBinding) {
     *setup_scan_state() = SetupScanReconcile::default();
     let (root, mut guards, daemon, device) = connected_binding_fixture("setup-scan", base);
@@ -4755,28 +4745,18 @@ fn background_setup_scan_refusal_backs_off_a_day() {
         let (_root, _guards, daemon, _) = scan_fixture(base);
         let before = Instant::now();
         reconcile_setup_scan_in_background(&daemon);
-        // The delay starts when the refusal arrives, somewhere between these
-        // two instants; a slow runner's request time must not count as delay.
-        let after = Instant::now();
-        let requests = server.join().unwrap();
-        assert!(requests.last().unwrap().contains(route));
+        let after = Instant::now(); // the delay starts at the reply, not the request
+        assert!(server.join().unwrap().last().unwrap().contains(route));
         assert!(FileConnectionStore::default()
             .setup_scan_settled_run_id()
             .unwrap()
             .is_none());
         let state = setup_scan_state();
         assert_eq!(state.failures, 1);
-        let next_due = state.next_due.unwrap();
-        let wait = next_due.saturating_duration_since(after);
-        if day {
-            assert!(
-                next_due >= before + SETUP_RECONCILE_REFUSED_RETRY,
-                "{route}: {wait:?}"
-            );
-            assert!(next_due < after + SETUP_RECONCILE_REFUSED_RETRY + jitter_ceiling);
-        } else {
-            assert!(next_due <= after + jitter_ceiling, "{route}: {wait:?}");
-        }
+        let due = state.next_due.unwrap();
+        let floor = SETUP_RECONCILE_REFUSED_RETRY * u32::from(day);
+        assert!(due >= before + floor, "{route}: {:?}", due - before);
+        assert!(due <= after + floor + jitter_ceiling, "{route}");
     }
 
     // A network failure keeps the jittered backoff.
@@ -17652,6 +17632,8 @@ fn test_machine() -> MachineIdentity {
 }
 
 mod claude_settings;
+mod scan_state;
+use scan_state::setup_scan_state;
 
 mod admission_matrix;
 
