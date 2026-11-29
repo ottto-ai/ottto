@@ -1906,8 +1906,11 @@ fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
     use crate::snapshots::{apply_codex_line, SnapshotAccumulator, SnapshotSource};
     let state_after = |rows: Vec<Value>| {
         let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
-        acc.session_start
-            .seed_codex_tokens(&CodexStartTokens::RestoredV1);
+        // The stored v1 fact of this same session.
+        let mut stored = SessionStartState::default();
+        stored.note_codex_session_meta(&rows[0]);
+        stored.set_codex_tokens_for_test(CodexStartTokens::RestoredV1);
+        acc.session_start.seed_codex_tokens_from(&stored);
         crate::start_token_meter::with_test_lend(|| {
             for row in &rows {
                 apply_codex_line(row, &mut acc);

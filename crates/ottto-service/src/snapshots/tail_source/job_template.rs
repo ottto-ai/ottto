@@ -53,8 +53,8 @@ pub(in crate::snapshots) fn seed_full_job_template(
         if let Some(bytes) = prelude.filter(|_| acc.source == SnapshotSource::Codex) {
             let mut stored = SnapshotAccumulator::new(SnapshotSource::Codex);
             if Fact::take(Fact::CodexPrelude as u64, &bytes, &mut stored).is_ok() {
-                let tokens = stored.session_start.codex_tokens_state();
-                acc.session_start.seed_codex_tokens(&tokens);
+                acc.session_start
+                    .seed_codex_tokens_from(&stored.session_start);
             }
         }
         restore_job(head, candidate, acc);

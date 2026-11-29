@@ -189,7 +189,9 @@ pub(in crate::snapshots) struct Provisional {
 pub(in crate::snapshots) enum Prior {
     #[default]
     None,
-    V1,
+    /// A version 1 fact, with its opening's identity digest (the session's
+    /// start time and directory): a seed for another session is dropped.
+    V1(u64),
     Sealed(OpeningProof, Outcome),
 }
 
@@ -340,7 +342,8 @@ impl CodexStartTokens {
     /// What a Full read keeps of this stored state for its re-derivation.
     pub(in crate::snapshots) fn prior(&self) -> Prior {
         match self {
-            Self::RestoredV1 => Prior::V1,
+            // Its identity is the session's (`SessionStartState::codex_seed`).
+            Self::RestoredV1 => Prior::V1(0),
             Self::Sealed(sealed) => Prior::Sealed(sealed.proof, sealed.outcome),
             Self::Open(open) => open.prior,
             Self::Unknown | Self::Seeded(_) => Prior::None,
@@ -406,7 +409,10 @@ impl CodexStartTokens {
                 pairing.fenced.put(e)?;
                 match open.prior {
                     Prior::None => e.raw(&[0]),
-                    Prior::V1 => e.raw(&[1]),
+                    Prior::V1(identity) => {
+                        e.raw(&[1])?;
+                        identity.put(e)
+                    }
                     Prior::Sealed(proof, outcome) => {
                         e.raw(&[2])?;
                         put_proof(e, &proof)?;
@@ -476,7 +482,7 @@ impl CodexStartTokens {
                 let fenced = bool::take(&mut d)?;
                 let prior = match d.raw(1)?[0] {
                     0 => Prior::None,
-                    1 => Prior::V1,
+                    1 => Prior::V1(u64::take(&mut d)?),
                     2 => {
                         let proof = take_proof(&mut d)?;
                         let kind = d.raw(1)?[0];
@@ -570,10 +576,10 @@ impl CodexStartTokens {
             // A start a non-counting build began, re-read and still pending:
             // it keeps the reason it was sent with until it seals.
             Self::Seeded(
-                Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate)),
+                Prior::V1(_) | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate)),
             )
             | Self::Open(Provisional {
-                prior: Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate)),
+                prior: Prior::V1(_) | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate)),
                 ..
             }) => Reason::CountedBeforeUpdate,
             Self::Unknown | Self::Seeded(_) | Self::Open(_) => return,
@@ -742,7 +748,7 @@ impl Provisional {
             // sent, its breakdown never newly omitted.
             // A start sealed as `counted_before_update` keeps that rule on
             // every later re-read.
-            Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate))
+            Prior::V1(_) | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate))
                 if breakdown.is_none() || !matches!(outcome, Outcome::Group(_)) =>
             {
                 outcome = Outcome::Reason(Reason::CountedBeforeUpdate);

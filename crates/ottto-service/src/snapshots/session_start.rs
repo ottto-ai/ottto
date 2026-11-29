@@ -1659,6 +1659,12 @@ impl SessionStartState {
         if kind == Some("session_meta") {
             let prior = match self.codex_tokens {
                 CodexStartTokens::Unknown => codex_tokens::Prior::None,
+                // A v1 seed applies only to the session that stored it.
+                CodexStartTokens::Seeded(codex_tokens::Prior::V1(identity))
+                    if identity != self.codex_opening_identity() =>
+                {
+                    codex_tokens::Prior::None
+                }
                 CodexStartTokens::Seeded(prior) => prior,
                 _ => return,
             };
@@ -1671,8 +1677,10 @@ impl SessionStartState {
         let CodexStartTokens::Open(open) = &mut self.codex_tokens else {
             return;
         };
-        codex_tokens_row(open, kind, payload, value, session);
+        // The opening's own close, as of the previous row, applies before
+        // this row is classified: input after it fences, never goes uncounted.
         open.input_closed |= legacy_closed;
+        codex_tokens_row(open, kind, payload, value, session);
     }
 
     /// Seals the start once request 1 is decided: both usage halves seen,
@@ -1707,7 +1715,7 @@ impl SessionStartState {
             });
         let from_v1 = matches!(
             open.prior,
-            codex_tokens::Prior::V1
+            codex_tokens::Prior::V1(_)
                 | codex_tokens::Prior::Sealed(
                     _,
                     codex_tokens::Outcome::Reason(codex_tokens::Reason::CountedBeforeUpdate)
@@ -1807,10 +1815,43 @@ impl SessionStartState {
 
     /// A Full read of a stored start: keep what the stored state says, so
     /// the re-derivation never reconsiders a sent outcome (see `Prior`).
-    pub(in crate::snapshots) fn seed_codex_tokens(&mut self, stored: &CodexStartTokens) {
+    /// A Full read's seed from the stored start's state (its token state, and
+    /// for a version 1 fact the opening's identity).
+    pub(in crate::snapshots) fn seed_codex_tokens_from(&mut self, stored: &Self) {
+        let prior = match stored.codex_tokens {
+            CodexStartTokens::RestoredV1 => {
+                codex_tokens::Prior::V1(stored.codex_opening_identity())
+            }
+            tokens => tokens.prior(),
+        };
         if self.codex_tokens == CodexStartTokens::Unknown {
-            self.codex_tokens = CodexStartTokens::Seeded(stored.prior());
+            self.codex_tokens = CodexStartTokens::Seeded(prior);
         }
+    }
+
+    /// The opening's identity as the prelude read it: the session's start
+    /// time and directory.
+    fn codex_opening_identity(&self) -> u64 {
+        let Some(parser) = self.codex_prelude.as_ref() else {
+            return 0;
+        };
+        let prelude = parser.prelude();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let started = prelude.started_at.map_or([0xff; 9], |at| {
+            let mut bytes = [0; 9];
+            bytes[1..].copy_from_slice(&at.to_le_bytes());
+            bytes
+        });
+        let cwd = prelude.cwd.as_deref().unwrap_or("");
+        for byte in started
+            .into_iter()
+            .chain((cwd.len() as u64).to_le_bytes())
+            .chain(cwd.bytes())
+        {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
     }
 
     /// Request-1 parts from the prelude parser: `None` unless request 1's
