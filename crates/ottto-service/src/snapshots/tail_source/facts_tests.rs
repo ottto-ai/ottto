@@ -295,8 +295,10 @@ fn session_facts_never_reach_diagnostics() {
     assert!(!all.contains(CANARY), "a session fact reached diagnostics");
 }
 
-/// [format] The roster page adds no head bytes. A build that does not know
-/// its kind must hold the file through the existing future-fact route.
+/// [format] The roster page adds no head bytes. An earlier build that can
+/// read and skip this page keeps collecting. Builds older than that hold the
+/// files that carry the page through the existing future-fact route, which
+/// an unknown kind exercises here.
 #[test]
 fn mcp_roster_uses_its_own_versioned_fact_page() {
     use crate::snapshots::tail_source::{fact_pages, read_fact_page};

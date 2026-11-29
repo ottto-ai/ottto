@@ -316,9 +316,9 @@ Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. Under item-size pressure the roster is shed
 before chart positions. The roster fact is written, empty if need be, for
-every Claude Code and Codex file read from byte zero. The first release
-writing it is the rollback floor for all of those files, including files
-with no MCP servers.
+every Claude Code and Codex file read from byte zero. An earlier build that
+can read and skip this page keeps collecting. Builds older than that hold
+the files that carry the page, including files with no MCP servers.
 
 ## Codex sidecar facts
 
