@@ -272,9 +272,13 @@ pub(in crate::snapshots) fn claude_compaction_events<'a>(
         return (Vec::new(), ClaudeIdLessNeighbours::default(), counted);
     }
     let mut id_less = ClaudeIdLessNeighbours::default();
+    let mut last_manual_cut = 0;
     for (_, observation) in &candidates {
         id_less.before += u64::from(observation.id_less_before);
         id_less.after += u64::from(observation.id_less_after);
+        if observation.trigger == Some(ClaudeCompactionTrigger::Manual) {
+            last_manual_cut = last_manual_cut.max(observation.response_count_before);
+        }
     }
 
     // Cut points between requests, ascending. Gap `g` holds the requests with
@@ -294,9 +298,11 @@ pub(in crate::snapshots) fn claude_compaction_events<'a>(
         }
         let gap = &mut gaps[cuts.partition_point(|cut| *cut <= request.sequence)];
         gap.counted += 1;
-        gap.latest_at = gap
-            .latest_at
-            .max(request.timestamp.as_deref().and_then(parse_rfc3339));
+        if request.sequence < last_manual_cut {
+            gap.latest_at = gap
+                .latest_at
+                .max(request.timestamp.as_deref().and_then(parse_rfc3339));
+        }
         if !matches!(gap.last, Some((sequence, _)) if sequence >= request.sequence) {
             gap.last = Some((request.sequence, request.effective_input_context));
         }
@@ -576,9 +582,8 @@ mod tests {
         format!("2026-10-21T10:{:02}:{:02}Z", index / 60, index % 60)
     }
 
-    /// The earlier `claude_compaction_events`, kept as the oracle: collect every
-    /// candidate, stable-sort by `at`, dedup (first in parse order wins), keep
-    /// the newest 64, then the same gap walk.
+    /// Collect every candidate, stable-sort by `at`, dedup and keep the newest
+    /// 64. Scan the counted requests directly for each event's latest time.
     fn round_two_claude_compaction_events<'a>(
         owned_observations: &[ClaudeCompactionObservation],
         own_requests: impl Iterator<Item = &'a ClaudeTranscriptUsageOccurrence>,
@@ -611,15 +616,12 @@ mod tests {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        let own_counted_requests = own_requests
+            .filter(|request| request.effective_input_context > 0)
+            .collect::<Vec<_>>();
         let mut gaps = vec![ClaudeRequestGap::default(); cuts.len() + 1];
-        for request in own_requests {
-            if request.effective_input_context == 0 {
-                continue;
-            }
+        for request in &own_counted_requests {
             let gap = &mut gaps[cuts.partition_point(|cut| *cut <= request.sequence)];
-            gap.latest_at = gap
-                .latest_at
-                .max(request.timestamp.as_deref().and_then(parse_rfc3339));
             if !matches!(gap.last, Some((sequence, _)) if sequence >= request.sequence) {
                 gap.last = Some((request.sequence, request.effective_input_context));
             }
@@ -628,11 +630,10 @@ mod tests {
             }
         }
         let mut before = Vec::new();
-        let (mut latest, mut latest_at) = (None, None);
+        let mut latest = None;
         for gap in &gaps[..cuts.len()] {
             latest = gap.last.or(latest);
-            latest_at = latest_at.max(gap.latest_at);
-            before.push((latest, latest_at));
+            before.push(latest);
         }
         let mut after = vec![None; cuts.len()];
         let mut earliest = None;
@@ -644,10 +645,14 @@ mod tests {
             .into_iter()
             .map(|(at, observation)| {
                 let cut = cuts.partition_point(|cut| *cut < observation.response_count_before);
-                let (before, latest_at) = before[cut];
+                let latest_at = own_counted_requests
+                    .iter()
+                    .filter(|request| request.sequence < observation.response_count_before)
+                    .filter_map(|request| request.timestamp.as_deref().and_then(parse_rfc3339))
+                    .max();
                 SnapshotCompactionEvent {
                     at: at.to_string(),
-                    before: before.map(|(_, context)| context),
+                    before: before[cut].map(|(_, context)| context),
                     after: after[cut].map(|(_, context)| context),
                     request_index: None,
                     trigger: claude_wire_trigger(observation.trigger, latest_at, at)
@@ -665,6 +670,7 @@ mod tests {
             .unwrap()
     }
 
+    /// [behaviour] Bounded selection agrees with the full oracle, including trigger labels.
     #[test]
     fn claude_streaming_selection_matches_round_two_on_a_long_stream() {
         // 5,000 owned markers in parse order: boundaries at out-of-order
@@ -706,7 +712,7 @@ mod tests {
                 legacy.trigger = None;
                 if index % 45 == 0 {
                     legacy.pair_key = None;
-                    legacy.timestamp = Some(claude_at(40_000 + index as i64));
+                    legacy.timestamp = Some(claude_at(28_000 + index as i64 / 2));
                 } else if index % 27 == 0 {
                     legacy.pair_key = None;
                     legacy.has_parent_link = false;
@@ -722,7 +728,8 @@ mod tests {
             if sequence % 13 == 0 {
                 continue;
             }
-            let timestamp = (sequence % 1_009 != 0).then(|| claude_at(sequence as i64 * 3 / 2));
+            let timestamp =
+                (sequence % 1_009 != 0).then(|| claude_at(15_000 + sequence as i64 * 3 / 2));
             occurrences.insert(
                 format!(
                     "req_{:08x}",
@@ -798,6 +805,11 @@ mod tests {
         assert!(events.iter().any(|event| event.before.is_some()));
         assert!(events.iter().any(|event| event.after.is_some()));
         assert!(events.iter().any(|event| event.trigger.is_none()));
+        for trigger in ["auto", "manual", "manual_after_break"] {
+            assert!(events
+                .iter()
+                .any(|event| event.trigger.as_deref() == Some(trigger)));
+        }
 
         // Points: the reference collected the own requests, sorted them by
         // sequence and pushed them in that order, which is exactly the
