@@ -240,3 +240,27 @@ fn a_state_that_disagrees_with_its_header_is_corrupt() {
     longer.push(0);
     assert_eq!(CodexStartTokens::take_state(0, None, &longer), Err(Corrupt));
 }
+
+#[test]
+fn a_meter_failure_re_sends_the_sealed_group_of_the_same_opening() {
+    let (open, inputs) = passing();
+    let sealed = open.seal(&inputs);
+    let mut again = open;
+    again.prior = Prior::Sealed(sealed.proof, sealed.outcome);
+    again.reason = Some(Reason::MeterUnavailable);
+    assert_eq!(again.seal(&inputs).outcome, sealed.outcome);
+    // A different opening is a new start: the failure stands.
+    let mut other = sealed.proof;
+    other.first_turn += 1;
+    again.prior = Prior::Sealed(other, sealed.outcome);
+    assert_eq!(
+        again.seal(&inputs).outcome,
+        Outcome::Reason(Reason::MeterUnavailable)
+    );
+    // No sealed group on record: the failure stands.
+    again.prior = Prior::None;
+    assert_eq!(
+        again.seal(&inputs).outcome,
+        Outcome::Reason(Reason::MeterUnavailable)
+    );
+}
