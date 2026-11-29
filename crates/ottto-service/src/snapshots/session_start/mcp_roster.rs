@@ -97,19 +97,21 @@ impl Metrics {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalRow {
     name: String,
     metrics: Metrics,
-    // Separate until an actual tool namespace proves the preferred spelling.
-    instruction_only: bool,
 }
 
-impl std::fmt::Debug for LocalRow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalRow")
-            .field("name_bytes", &self.name.len())
-            .finish_non_exhaustive()
+impl LocalRow {
+    /// Only an instruction attachment named this row, so a tool segment's
+    /// spelling may still replace its display name.
+    fn instruction_only(&self) -> bool {
+        let m = &self.metrics;
+        m.full_count.is_none()
+            && m.deferred_count.is_none()
+            && m.deferred_chars.is_none()
+            && m.late_count.is_none()
     }
 }
 
@@ -118,82 +120,75 @@ pub(crate) struct LocalRosterRows {
     rows: Vec<LocalRow>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct McpRoster {
     rows: LocalRosterRows,
     hashes: NameHashes,
     staged: Option<StagedShape>,
     names_saturated: bool,
     world_tools: bool,
-    // Reset by fact decode. Only changes made on this pass can be suppressed.
-    changed: bool,
+    /// Digest of the stored fact this roster was decoded from, never stored
+    /// itself. A roster built from byte zero has none.
+    stored: Option<u64>,
 }
+
+impl PartialEq for McpRoster {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.rows, &self.hashes, &self.staged) == (&other.rows, &other.hashes, &other.staged)
+            && (self.names_saturated, self.world_tools)
+                == (other.names_saturated, other.world_tools)
+    }
+}
+impl Eq for McpRoster {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StagedShape {
     rows: Vec<StagedRow>,
     names: Vec<StagedName>,
-    rows_saturated: bool,
+    /// Distinct request-1 servers that found no staging slot.
+    servers_over: u64,
     names_saturated: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StagedRow {
     name: String,
     count: u64,
     chars: u64,
 }
 
-impl std::fmt::Debug for StagedRow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StagedRow")
-            .field("name_bytes", &self.name.len())
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StagedName {
     hash: u64,
     row: usize,
     chars: u64,
 }
 
-impl std::fmt::Debug for StagedName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StagedName(..)")
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct NameHashes {
     hashes: Vec<u64>,
 }
 
-impl std::fmt::Debug for NameHashes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("NameHashes")
-            .field(&self.hashes.len())
-            .finish()
-    }
-}
-
 crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, metrics);
-crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, changed);
-crate::heap_layout_bound::fields!(StagedShape; rows, names, rows_saturated, names_saturated);
+crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored);
+crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
-crate::heap_layout_bound::fields!(LocalRow; name, metrics, instruction_only);
+crate::heap_layout_bound::fields!(LocalRow; name, metrics);
 crate::heap_layout_bound::fields!(LocalRosterRows; rows);
 crate::heap_layout_bound::fields!(NameHashes; hashes);
 crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, late_count, instructions_chars });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
-fn name_hash(name: &str) -> u64 {
+fn hash64(domain: &[u8], bytes: &[u8]) -> u64 {
     let raw = Sha256::new()
-        .chain_update(b"mcp-roster-name\0")
-        .chain_update(name)
+        .chain_update(domain)
+        .chain_update(bytes)
         .finalize();
     u64::from_le_bytes(raw[..8].try_into().expect("eight-byte prefix"))
+}
+
+fn name_hash(name: &str) -> u64 {
+    hash64(b"mcp-roster-name\0", name.as_bytes())
 }
 
 fn local_name(name: &str) -> Cow<'_, str> {
@@ -205,42 +200,20 @@ fn local_name(name: &str) -> Cow<'_, str> {
     Cow::Owned(format!("\0{:016x}", name_hash(name)))
 }
 
+/// The server's name fold for ASCII. A non-ASCII character is a separator,
+/// so a heading whose case fold is ASCII only on the server keeps its own row.
 fn normalized(name: &str) -> String {
     let mut key = String::new();
     let mut separator = false;
     for ch in name.chars() {
-        // Case-fold expansions with ASCII output matter to the server's
-        // ASCII comparison. Other non-ASCII code points become separators.
-        let folded: &[char] = match ch {
-            'ß' | 'ẞ' => &['s', 's'],
-            'ﬀ' => &['f', 'f'],
-            'ﬁ' => &['f', 'i'],
-            'ﬂ' => &['f', 'l'],
-            'ﬃ' => &['f', 'f', 'i'],
-            'ﬄ' => &['f', 'f', 'l'],
-            'ﬅ' | 'ﬆ' => &['s', 't'],
-            'ſ' => &['s'],
-            'K' => &['k'],
-            'İ' => &['i', '\u{307}'],
-            'ŉ' => &['\u{2bc}', 'n'],
-            'ǰ' => &['j', '\u{30c}'],
-            'ẖ' => &['h', '\u{331}'],
-            'ẗ' => &['t', '\u{308}'],
-            'ẘ' => &['w', '\u{30a}'],
-            'ẙ' => &['y', '\u{30a}'],
-            'ẚ' => &['a', '\u{2be}'],
-            _ => std::slice::from_ref(&ch),
-        };
-        for ch in folded {
-            if ch.is_ascii_alphanumeric() {
-                if separator && !key.is_empty() {
-                    key.push('_');
-                }
-                key.push(ch.to_ascii_lowercase());
-                separator = false;
-            } else {
-                separator = true;
+        if ch.is_ascii_alphanumeric() {
+            if separator && !key.is_empty() {
+                key.push('_');
             }
+            key.push(ch.to_ascii_lowercase());
+            separator = false;
+        } else {
+            separator = true;
         }
     }
     key
@@ -248,7 +221,7 @@ fn normalized(name: &str) -> String {
 
 fn row_position(rows: &[LocalRow], name: &str, instruction: bool) -> Option<usize> {
     rows.iter().position(|row| row.name == name).or_else(|| {
-        if name.starts_with('\0') || !instruction && !rows.iter().any(|row| row.instruction_only) {
+        if name.starts_with('\0') || !instruction && !rows.iter().any(LocalRow::instruction_only) {
             return None;
         }
         let key = normalized(name);
@@ -256,7 +229,7 @@ fn row_position(rows: &[LocalRow], name: &str, instruction: bool) -> Option<usiz
             return None;
         }
         rows.iter().position(|row| {
-            (instruction || row.instruction_only)
+            (instruction || row.instruction_only())
                 && !row.name.starts_with('\0')
                 && normalized(&row.name) == key
         })
@@ -272,52 +245,35 @@ impl McpRoster {
     fn saturate(&mut self) {
         if !self.names_saturated {
             self.names_saturated = true;
-            self.changed = true;
             crate::local_resource_diagnostics::pass_outcomes(|counts| {
                 counts.mcp_roster_saturated += 1
             });
         }
     }
 
-    fn distinct_rows(rows: &[LocalRow], staged: &StagedShape) -> usize {
-        rows.len()
-            + staged
-                .rows
-                .iter()
-                .filter(|row| row_position(rows, &row.name, false).is_none())
-                .count()
+    fn digest(&self) -> Option<u64> {
+        let bytes = Enc::count_write(usize::MAX, |e| self.put(e)).ok()?;
+        Some(hash64(b"mcp-roster-fact\0", &bytes))
     }
 
-    fn row(&mut self, name: &str, instruction: bool) -> Option<&mut LocalRow> {
-        let index = if let Some(index) = row_position(&self.rows.rows, name, instruction) {
-            let rows = &mut self.rows.rows;
-            if !instruction && rows[index].instruction_only {
-                rows[index].name = name.to_owned();
-                rows[index].instruction_only = false;
-                self.changed = true;
+    /// The row's index. A tool spelling replaces an instruction display name.
+    fn row(&mut self, name: &str, instruction: bool) -> Option<usize> {
+        if let Some(index) = row_position(&self.rows.rows, name, instruction) {
+            let row = &mut self.rows.rows[index];
+            if !instruction && row.instruction_only() {
+                row.name = name.to_owned();
             }
-            index
-        } else if self.rows.rows.len() == MAX_ROWS
-            || self.staged.as_ref().is_some_and(|staged| {
-                self.rows.rows.len() + staged.rows.len() >= MAX_ROWS
-                    && !staged.rows.iter().any(|row| row.name == name)
-                    && (staged.rows_saturated
-                        || Self::distinct_rows(&self.rows.rows, staged) >= MAX_ROWS)
-            })
-        {
+            return Some(index);
+        }
+        if self.rows.rows.len() == MAX_ROWS {
             self.saturate();
             return None;
-        } else {
-            self.changed = true;
-            let rows = &mut self.rows.rows;
-            rows.push(LocalRow {
-                name: name.to_owned(),
-                metrics: Metrics::default(),
-                instruction_only: instruction,
-            });
-            rows.len() - 1
-        };
-        Some(&mut self.rows.rows[index])
+        }
+        self.rows.rows.push(LocalRow {
+            name: name.to_owned(),
+            metrics: Metrics::default(),
+        });
+        Some(self.rows.rows.len() - 1)
     }
 
     pub(super) fn observe_claude(&mut self, attachment: &Value, opening: bool) {
@@ -339,11 +295,9 @@ impl McpRoster {
                     .zip(blocks)
                     .filter_map(|(name, block)| Some((name.as_str()?, block.as_str()?)))
                 {
-                    if let Some(row) = self.row(&local_name(name), true)
-                        && row.metrics.instructions_chars.is_none()
-                    {
-                        row.metrics.instructions_chars = Some(units(block));
-                        self.changed = true;
+                    if let Some(index) = self.row(&local_name(name), true) {
+                        let metrics = &mut self.rows.rows[index].metrics;
+                        metrics.instructions_chars.get_or_insert(units(block));
                     }
                 }
             }
@@ -368,49 +322,40 @@ impl McpRoster {
             self.saturate();
             return;
         }
-        let Some(row) = self.row(&local_name(server), false) else {
+        let Some(index) = self.row(&local_name(server), false) else {
             return;
         };
+        let metrics = &mut self.rows.rows[index].metrics;
         if opening {
-            add_to(&mut row.metrics.deferred_count, 1);
-            add_to(&mut row.metrics.deferred_chars, units(name));
+            add_to(&mut metrics.deferred_count, 1);
+            add_to(&mut metrics.deferred_chars, units(name));
         } else {
-            add_to(&mut row.metrics.late_count, 1);
+            add_to(&mut metrics.late_count, 1);
         }
         self.hashes.hashes.insert(position, hash);
-        self.changed = true;
     }
 
     pub(super) fn begin_shape(&mut self) {
         self.staged = Some(StagedShape::default());
     }
 
-    pub(super) fn stage_full(&mut self, name: &str, server: &str, chars: u64) {
+    /// False when the tool's server is new and every staging slot is taken.
+    pub(super) fn stage_full(&mut self, name: &str, server: &str, chars: u64) -> bool {
         let Some(staged) = &mut self.staged else {
-            return;
+            return true;
         };
-        let name_key = local_name(server);
-        let row = if let Some(index) = staged
-            .rows
-            .iter()
-            .position(|row| row.name == name_key.as_ref())
-        {
-            index
-        } else if staged.rows.len() == MAX_ROWS
-            || self.rows.rows.len() + staged.rows.len() >= MAX_ROWS
-                && row_position(&self.rows.rows, &name_key, false).is_none()
-                && (staged.rows_saturated
-                    || Self::distinct_rows(&self.rows.rows, staged) >= MAX_ROWS)
-        {
-            staged.rows_saturated = true;
-            return;
-        } else {
-            staged.rows.push(StagedRow {
-                name: name_key.into_owned(),
-                count: 0,
-                chars: 0,
-            });
-            staged.rows.len() - 1
+        let key = local_name(server);
+        let row = match staged.rows.iter().position(|row| row.name == key.as_ref()) {
+            Some(index) => index,
+            None if staged.rows.len() == MAX_ROWS => return false,
+            None => {
+                staged.rows.push(StagedRow {
+                    name: key.into_owned(),
+                    count: 0,
+                    chars: 0,
+                });
+                staged.rows.len() - 1
+            }
         };
         staged.rows[row].count += 1;
         staged.rows[row].chars += chars;
@@ -429,28 +374,42 @@ impl McpRoster {
                 );
             }
         }
+        true
+    }
+
+    /// Records the distinct servers `stage_full` refused in this shape.
+    pub(super) fn end_shape(&mut self, servers_over: usize) {
+        if let Some(staged) = &mut self.staged {
+            staged.servers_over = servers_over as u64;
+        }
     }
 
     pub(super) fn finish_shape(&mut self, measured: bool) {
         let Some(staged) = self.staged.take().filter(|_| measured) else {
             return;
         };
-        if staged.rows_saturated {
-            crate::local_resource_diagnostics::pass_outcomes(|counts| {
-                counts.mcp_request_one_servers_over_limit += 1
-            });
-        }
-        if staged.rows_saturated || staged.names_saturated {
+        if staged.names_saturated {
             self.saturate();
         }
-        let mut admitted = vec![None; staged.rows.len()];
-        for (i, full) in staged.rows.into_iter().enumerate() {
-            if let Some(row) = self.row(&full.name, false) {
-                row.metrics.full_count = Some(full.count);
-                row.metrics.full_chars = Some(full.chars);
-                admitted[i] = row_position(&self.rows.rows, &full.name, false);
-                self.changed = true;
+        let mut servers_over = staged.servers_over;
+        let mut admitted = Vec::with_capacity(staged.rows.len());
+        for full in staged.rows {
+            let index = self.row(&full.name, false);
+            match index {
+                Some(i) => {
+                    let metrics = &mut self.rows.rows[i].metrics;
+                    metrics.full_count = Some(full.count);
+                    metrics.full_chars = Some(full.chars);
+                }
+                None => servers_over += 1,
             }
+            admitted.push(index);
+        }
+        if servers_over > 0 {
+            self.saturate();
+            crate::local_resource_diagnostics::pass_outcomes(|counts| {
+                counts.mcp_request_one_servers_over_limit += servers_over
+            });
         }
         for entry in staged.names {
             match self.hashes.hashes.binary_search(&entry.hash) {
@@ -513,7 +472,6 @@ impl McpRoster {
             return;
         }
         if !self.world_tools || opening && (full || map.is_none()) {
-            let before = self.rows.rows.len();
             self.rows.rows.retain(|row| {
                 opening
                     && map.is_some_and(|map| {
@@ -522,22 +480,20 @@ impl McpRoster {
                         })
                     })
             });
-            self.changed |= before != self.rows.rows.len();
         }
         self.world_tools = true;
         let Some(map) = map else {
             return;
         };
+        // Removals first: a valid patch never needs more slots than its result.
         for (name, description) in map {
-            if !name.starts_with("mcp__") {
-                continue;
-            }
-            if description.is_null() && opening {
+            if opening && name.starts_with("mcp__") && description.is_null() {
                 let name = local_name(name);
-                let before = self.rows.rows.len();
                 self.rows.rows.retain(|row| row.name != name.as_ref());
-                self.changed |= before != self.rows.rows.len();
-            } else if description.is_string() {
+            }
+        }
+        for (name, description) in map {
+            if name.starts_with("mcp__") && description.is_string() {
                 self.codex_namespace(name, None, opening);
             }
         }
@@ -579,54 +535,69 @@ impl McpRoster {
         let name = local_name(name);
         let existing = self.rows.rows.iter().any(|row| row.name == name.as_ref());
         let world_tools = self.world_tools;
-        if let Some(row) = self.row(&name, false) {
-            if opening {
-                let chars = chars.or(row.metrics.deferred_chars).or(Some(0));
-                if row.metrics.deferred_chars.is_none() || world_tools {
-                    let changed = row.metrics.deferred_chars != chars;
-                    row.metrics.deferred_chars = chars;
-                    self.changed |= changed;
-                }
-            } else if !existing {
-                row.metrics.late_count = Some(1);
-                self.changed = true;
+        let Some(index) = self.row(&name, false) else {
+            return;
+        };
+        let metrics = &mut self.rows.rows[index].metrics;
+        if opening {
+            let chars = chars.or(metrics.deferred_chars).or(Some(0));
+            if metrics.deferred_chars.is_none() || world_tools {
+                metrics.deferred_chars = chars;
             }
+        } else if !existing {
+            metrics.late_count = Some(1);
         }
     }
 
+    /// The local rows, and whether they differ from the stored fact this
+    /// roster was decoded from. A roster read from byte zero has no stored
+    /// fact to compare, so it reports no change.
     pub(super) fn into_rows(
-        mut self,
+        self,
         full_measured: bool,
         instructions_total: Option<u64>,
     ) -> (LocalRosterRows, bool) {
+        let changed = !self.rows.rows.is_empty()
+            && self
+                .stored
+                .is_some_and(|stored| self.digest() != Some(stored));
+        let Self {
+            mut rows,
+            names_saturated,
+            ..
+        } = self;
+        let attributed = rows
+            .rows
+            .iter()
+            .filter_map(|row| row.metrics.instructions_chars)
+            .reduce(u64::saturating_add);
         // The attachments can precede an abandoned opening. When the
         // request's measured section is smaller, the per-server attribution
         // is unproven. A missing request alone does not disprove the deltas.
-        let instructions_conflict = instructions_total.is_some_and(|total| {
-            self.rows
-                .rows
-                .iter()
-                .filter_map(|row| row.metrics.instructions_chars)
-                .fold(0, u64::saturating_add)
-                > total
-        });
-        for row in &mut self.rows.rows {
+        let conflict = attributed
+            .zip(instructions_total)
+            .is_some_and(|(sum, total)| sum > total);
+        // A zero is measured only when instruction records were seen or the
+        // section itself is empty.
+        let instructions_known = attributed.is_some() || instructions_total == Some(0);
+        for row in &mut rows.rows {
             let metrics = &mut row.metrics;
             if full_measured {
                 metrics.full_count.get_or_insert(0);
                 metrics.full_chars.get_or_insert(0);
-                metrics.instructions_chars.get_or_insert(0);
+                if instructions_known {
+                    metrics.instructions_chars.get_or_insert(0);
+                }
             }
-            if instructions_conflict {
+            if conflict {
                 metrics.instructions_chars = None;
             }
-            if self.names_saturated {
+            if names_saturated {
                 metrics.deferred_count = None;
                 metrics.late_count = None;
             }
         }
-        let changed = self.changed && !self.rows.rows.is_empty();
-        (self.rows, changed)
+        (rows, changed)
     }
 }
 
@@ -724,7 +695,6 @@ impl Durable for Metrics {
 crate::durable_tail_codec::durable_struct!(LocalRow {
     L name: String,
     N metrics: Metrics,
-    N instruction_only: bool,
 });
 crate::durable_tail_codec::durable_struct!(StagedRow {
     L name: String,
@@ -734,7 +704,7 @@ crate::durable_tail_codec::durable_struct!(StagedRow {
 crate::durable_tail_codec::durable_struct!(StagedShape {
     N rows: Vec<StagedRow>,
     N names: Vec<StagedName>,
-    N rows_saturated: bool,
+    N servers_over: u64,
     N names_saturated: bool,
 });
 
@@ -796,7 +766,6 @@ impl Durable for McpRoster {
         let staged = <Option<StagedShape> as Durable>::take(d)?;
         if staged.as_ref().is_some_and(|staged| {
             staged.rows.len() > MAX_ROWS
-                || Self::distinct_rows(&rows, staged) > MAX_ROWS
                 || staged.names.len() + count > MAX_HASHES
                 || staged
                     .names
@@ -805,14 +774,16 @@ impl Durable for McpRoster {
         }) {
             return Err(Corrupt);
         }
-        Ok(Self {
+        let mut roster = Self {
             rows: LocalRosterRows { rows },
             hashes: NameHashes { hashes },
             staged,
             names_saturated: bool::take(d)?,
             world_tools: bool::take(d)?,
-            changed: false,
-        })
+            stored: None,
+        };
+        roster.stored = roster.digest();
+        Ok(roster)
     }
 
     fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
@@ -847,7 +818,6 @@ mod tests {
                     full_count: Some(1),
                     ..Metrics::default()
                 },
-                instruction_only: false,
             });
         }
         let long = "m".repeat(200);
@@ -857,7 +827,6 @@ mod tests {
                 full_count: Some(1),
                 ..Metrics::default()
             },
-            instruction_only: false,
         });
         unnamed += 1;
         let rows = LocalRosterRows { rows }.into_wire();

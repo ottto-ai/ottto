@@ -315,8 +315,10 @@ The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. Under item-size pressure the roster is shed
-before chart positions. The first release writing the roster fact is the
-rollback floor for files carrying it.
+before chart positions. The roster fact is written, empty if need be, for
+every Claude Code and Codex file read from byte zero. The first release
+writing it is the rollback floor for all of those files, including files
+with no MCP servers.
 
 ## Codex sidecar facts
 

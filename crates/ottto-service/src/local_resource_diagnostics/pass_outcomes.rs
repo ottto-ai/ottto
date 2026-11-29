@@ -11,13 +11,13 @@ pub(crate) struct PassOutcomes {
     pub(crate) mcp_rows_trimmed_items: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_roster_saturated: u64,
-    /// Measured request-1 rosters that exceeded the local server ceiling.
+    /// Distinct measured request-1 servers beyond the local 256-server roster.
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_request_one_servers_over_limit: u64,
+    /// Sessions suppressed as a no-op whose roster differs from its stored
+    /// fact, and the oldest such session's activity age.
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_roster_noop_sessions: u64,
-    #[serde(skip_serializing_if = "super::is_zero")]
-    pub(crate) mcp_roster_unsent_sessions: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mcp_roster_unsent_oldest_secs: Option<u64>,
     pub(crate) index_saved: u64,

@@ -435,7 +435,6 @@ pub fn finalize_scan_after_policy_with_body_witness(
             oldest_unsent.map(|at| (OffsetDateTime::now_utc() - at).whole_seconds().max(0) as u64);
         crate::local_resource_diagnostics::pass_outcomes(|counts| {
             counts.mcp_roster_noop_sessions += unsent;
-            counts.mcp_roster_unsent_sessions += unsent;
             counts.mcp_roster_unsent_oldest_secs = counts.mcp_roster_unsent_oldest_secs.max(oldest);
         });
     }

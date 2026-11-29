@@ -188,10 +188,19 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
     observe_system(&mut state, "Unpartitioned system.");
     observe_system(&mut unbound_instructions, "Unpartitioned system.");
     let shape = opening_shape(vec![json!({"name":"Read"})]);
-    for state in [&mut state, &mut unbound_instructions] {
+    // A measured section with no instruction record leaves attribution unknown.
+    let mut unseen = new_state();
+    deferred(&mut unseen, 0, &["mcp__docs__fetch"]);
+    let section = "# MCP Server Instructions\n\n## docs\nUse the search tool.";
+    observe_system(&mut unseen, section);
+    for state in [&mut state, &mut unbound_instructions, &mut unseen] {
         state.observe_claude_line(&shape, 0, None);
         state.observe_claude_line(&closing_request(), 0, None);
     }
+    let unseen = finish(unseen, true, false, true);
+    assert_eq!(unseen["start_chars_mcp_instructions"], units(section));
+    assert_eq!(named(&unseen, "docs")["full_count"], 0);
+    assert!(named(&unseen, "docs").get("instructions_chars").is_none());
     let mismatched = finish(unbound_instructions, true, false, true);
     assert_eq!(mismatched["start_chars_mcp_instructions"], 0);
     assert!(named(&mismatched, "docs")
@@ -226,19 +235,47 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
         )
         .unwrap();
     assert!(start.counted_request_10_context_tokens.is_none());
+    let mut sent = start.clone();
+    assert!(!sent.apply_mcp_upload_policy(true));
+    let mut item = crate::snapshots::cache_adapter_tests::cache_fixture_item();
+    item.session_start = Some(Box::new(sent));
+    assert_eq!(session_start_verdict(&item), StartVerdict::NotMeasured);
+    assert_eq!(uploaded_start_verdict(&item), StartVerdict::NotMeasured);
     assert!(
         start.apply_mcp_upload_policy(false),
         "the empty block can be omitted"
     );
 }
 
+/// [behaviour] The suppressed-roster signal compares with the stored fact.
+/// An unchanged decoded roster reports no change, a new late name does, and a
+/// roster read from byte zero has no stored fact to compare.
+#[test]
+fn roster_change_follows_the_stored_fact_bytes() {
+    let changed = |state: SessionStartState| {
+        state
+            .finish(true, None, "claude_wire_v1", None, None, None)
+            .unwrap()
+            .mcp_roster_changed
+    };
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__docs__fetch"]);
+    assert!(!changed(state.clone()));
+    let mut state = round_trip(&state);
+    deferred(&mut state, 5, &["mcp__docs__fetch"]);
+    assert!(!changed(state.clone()));
+    deferred(&mut state, 5, &["mcp__docs__late"]);
+    assert!(changed(state));
+}
+
 /// [behaviour] Preserve every column under the wire roll-up. If the local
 /// ceiling is exceeded, request-1's separately measured scalar remains whole.
 #[test]
 fn roster_ranks_and_rolls_up_rows_without_rewriting_the_scalar() {
-    for (servers, expected_other) in [(136, 8), (257, 128)] {
+    use crate::local_resource_diagnostics::{capture, source_finish, source_prepare};
+    for (servers, expected_other, over) in [(136, 8, 0), (258, 128, 2)] {
         let mut state = new_state();
-        let tools: Vec<Value> = (0..servers)
+        let mut tools: Vec<Value> = (0..servers)
             .map(|n| {
                 json!({
                     "name":format!("mcp__server-{n:03}__run"),
@@ -246,12 +283,32 @@ fn roster_ranks_and_rolls_up_rows_without_rewriting_the_scalar() {
                 })
             })
             .collect();
-        let scalar: u64 = tools.iter().map(json_units).sum();
         let retained: u64 = tools.iter().take(256).map(json_units).sum();
-        state.observe_claude_line(&opening_shape(tools), 0, None);
-        observe_system(&mut state, "System");
-        state.observe_claude_line(&closing_request(), 0, None);
-        let wire = finish(state, true, false, true);
+        if servers > 256 {
+            // A second tool of a server past the ceiling counts it once.
+            tools.push(json!({"name":format!("mcp__server-{:03}__again", servers - 1)}));
+        }
+        let scalar: u64 = tools.iter().map(json_units).sum();
+        let (wire, records) = capture(|| {
+            source_prepare("codex", || (), |_| false);
+            source_finish("codex", false, || {
+                state.observe_claude_line(&opening_shape(tools), 0, None);
+                observe_system(&mut state, "System");
+                state.observe_claude_line(&closing_request(), 0, None);
+                Ok(finish(state, true, false, true))
+            })
+            .unwrap()
+        });
+        let counts = &records
+            .iter()
+            .find(|record| record["stage"] == "source_finish")
+            .unwrap()["counts"]["pass"];
+        assert_eq!(
+            counts["mcp_request_one_servers_over_limit"]
+                .as_u64()
+                .unwrap_or(0),
+            over
+        );
         let rows = wire["start_mcp_servers"].as_array().unwrap();
         assert_eq!(rows.len(), 129);
         assert_eq!(rows[128]["group"], "other");
@@ -349,6 +406,20 @@ fn codex_world_state_keeps_omitted_rows_and_applies_patches() {
     );
     assert_eq!(named(&wire, "mcp__late")["late_count"], 1);
     assert!(named(&wire, "mcp__late").get("deferred_count").is_none());
+
+    // At the 256-row ceiling an opening patch that swaps one namespace keeps
+    // the addition, even when its key sorts before the removal.
+    let mut full = new_state();
+    let names = (0..256)
+        .map(|n| (format!("mcp__n{n:03}"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    world(&mut full, true, Value::Object(names));
+    world(&mut full, false, json!({"mcp__a":"", "mcp__n255":null}));
+    close_codex(&mut full);
+    let wire = finish(full, true, true, true);
+    assert_eq!(named(&wire, "mcp__a")["deferred_chars"], 0);
+    let rows = wire["start_mcp_servers"].as_array().unwrap();
+    assert_eq!(rows.last().unwrap()["servers"], 128);
 }
 
 fn codex_block(state: &mut SessionStartState, body: &str) {

@@ -1198,6 +1198,8 @@ impl SessionStartState {
             .sum();
         let mut tools = 0;
         let mut mcp_schemas = 0;
+        // Distinct servers that found no roster slot, for the local count.
+        let mut servers_over = std::collections::BTreeSet::new();
         if let Some(roster) = &mut self.mcp_roster {
             roster.begin_shape();
         }
@@ -1211,10 +1213,15 @@ impl SessionStartState {
             tools += chars;
             if let Some((name, server)) = mcp_schema_in_full(tool) {
                 mcp_schemas += chars;
-                if let Some(roster) = &mut self.mcp_roster {
-                    roster.stage_full(name, server, chars);
+                if let Some(roster) = &mut self.mcp_roster
+                    && !roster.stage_full(name, server, chars)
+                {
+                    servers_over.insert(server);
                 }
             }
+        }
+        if let Some(roster) = &mut self.mcp_roster {
+            roster.end_shape(servers_over.len());
         }
         let key = ClaudeRequestKey::shape(str_at(value, "shapeHash").unwrap_or(""));
         if !self.charge(std::mem::size_of::<ClaudeRequestKey>()) {
@@ -2221,7 +2228,8 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
     let SnapshotSessionStart {
         client_version: _,
         start_config_fingerprint: _,
-        // Roster-only evidence does not measure the first request's breakdown.
+        // Server rows go to their own table, as opening files do: roster-only
+        // evidence does not measure the first request.
         start_mcp_servers_method: _,
         start_mcp_servers: _,
         mcp_roster_rows: _,
@@ -2300,8 +2308,9 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
 }
 
 /// Test oracle from the uploaded bytes: the item's `session_start` object
-/// holds a non-null value outside the client version, the config fingerprint
-/// and the opening-file rows (those go to their own table).
+/// holds a non-null value outside the client version, the config fingerprint,
+/// the opening-file rows and the MCP server rows (those go to their own
+/// tables, so the server does not count them as a measured start).
 #[cfg(test)]
 pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> StartVerdict {
     let body = serde_json::to_value(item).expect("serialize item");
@@ -2315,6 +2324,8 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
                     "client_version"
                         | "start_config_fingerprint"
                         | "opening_files"
+                        | "start_mcp_servers"
+                        | "start_mcp_servers_method"
                         | "counted_request_10_context_tokens"
                         | "counted_request_20_context_tokens"
                         | "counted_request_50_context_tokens"

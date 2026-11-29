@@ -180,7 +180,7 @@ impl CodexPrelude {
         self.input_closed && !self.blocks_incomplete && self.world_state_seen
     }
 
-    fn system_prompt_chars(&self) -> u64 {
+    pub(crate) fn system_prompt_chars(&self) -> u64 {
         let deferred = if self.measured_start_blocks() {
             self.chars(BlockKind::DeferredTools)
         } else {

@@ -583,3 +583,116 @@ fn mcp_roster_gives_up_wire_space_before_chart_positions() {
         .unwrap()["counts"]["pass"];
     assert_eq!(counts["mcp_rows_trimmed_items"], 2);
 }
+
+/// [regress] One Codex start, every item disposition. The footprint drops
+/// the measured deferred block from System from the prelude alone, and the
+/// item keeps the block in its own scalar, so the block counts once: labels
+/// off, a preflight that sheds the roster, and a held or suppressed item that
+/// sends nothing on this pass leave the footprint value unchanged.
+#[test]
+fn codex_deferred_block_counts_once_for_every_item_disposition() {
+    use crate::codex_prelude_footprint::{parse_prelude, BlockKind};
+    use crate::snapshot_sync::upload::preflight_snapshot_request;
+    use crate::snapshots::{
+        apply_upload_policy, parse_codex_jsonl_file,
+        validate_snapshot_batch_request_with_item_limit,
+    };
+    let id = "019e253c-7777-7000-9000-cccccccccccc";
+    let block = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Find 🗂\n</tools>";
+    let message = |role: &str, kind: &str, text: &str| {
+        json!({"type":"response_item","payload":{"type":"message","role":role,
+            "content":[{"type":"input_text","text":text}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":[kind]}}})
+    };
+    let tokens = json!({"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50});
+    let body: String = [
+        json!({"type":"session_meta","payload":{"id":id,"cwd":"/w/repo",
+            "cli_version":"0.160.0","base_instructions":"BASE"}}),
+        message("developer", "tools.deferred_namespaces", block),
+        json!({"type":"world_state","payload":{"full":true,"state":{"tools":{"mcp__docs":"Find 🗂"}}}}),
+        message("user", "user.text", "go"),
+        json!({"type":"response_item","payload":{"type":"reasoning"}}),
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":tokens,"last_token_usage":tokens,"model":"gpt-5.5"}}}),
+    ]
+    .into_iter()
+    .map(|mut row| {
+        row["timestamp"] = json!("2026-10-18T10:00:00Z");
+        row.to_string() + "\n"
+    })
+    .collect();
+    let footprint = parse_prelude(std::io::Cursor::new(body.as_bytes())).unwrap();
+    let deferred = footprint.chars(BlockKind::DeferredTools);
+    let system = footprint.system_prompt_chars();
+    assert!(deferred > 0);
+    assert_eq!(
+        system + deferred,
+        footprint.base_instructions_chars + footprint.other_harness_chars
+    );
+
+    let dir = crate::test_scratch::ScratchDir::new("roster-codex-dispositions");
+    let path = dir.join(format!("rollout-2026-10-18T10-00-00-{id}.jsonl"));
+    std::fs::write(&path, &body).unwrap();
+    let item = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into())
+        .unwrap()
+        .remove(0);
+    let scalar = |item: &SnapshotItem| {
+        item.session_start
+            .as_ref()
+            .and_then(|start| start.start_chars_mcp_names)
+    };
+    let roster = |item: &SnapshotItem| {
+        item.session_start
+            .as_ref()
+            .map_or(0, |start| start.start_mcp_servers.len())
+    };
+    let sent = |policy| {
+        let mut item = item.clone();
+        apply_upload_policy(
+            SnapshotSource::Codex,
+            std::slice::from_mut(&mut item),
+            policy,
+        );
+        item
+    };
+    let open = sent(SnapshotUploadPolicy::default());
+    let private = sent(SnapshotUploadPolicy::MOST_PRIVATE);
+    assert_eq!((roster(&open), roster(&private)), (1, 0));
+
+    let smallest_cap = |item: &SnapshotItem| {
+        let (mut low, mut high) = (0, 1 << 20);
+        while low < high {
+            let mid = (low + high) / 2;
+            if validate_snapshot_batch_request_with_item_limit(&counted_request(vec![item]), mid)
+                .is_ok()
+            {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    };
+    let mut bare = open.clone();
+    bare.session_start
+        .as_deref_mut()
+        .unwrap()
+        .clear_mcp_servers();
+    let (with_roster, without) = (smallest_cap(&open), smallest_cap(&bare));
+    assert!(without < with_roster);
+    let preflight = |cap| {
+        preflight_snapshot_request(&counted_request(vec![&open]), cap, |request, _| {
+            Ok(request.snapshots[0].clone())
+        })
+    };
+    let trimmed = preflight(with_roster - 1).unwrap();
+    assert_eq!(roster(&trimmed), 0);
+    // Held: refused whole, nothing sent now; the scalar waits on the item.
+    assert!(preflight(without - 1).is_err());
+
+    for item in [&item, &open, &private, &trimmed] {
+        assert_eq!(scalar(item), Some(deferred));
+    }
+    let again = parse_prelude(std::io::Cursor::new(body.as_bytes())).unwrap();
+    assert_eq!(again.system_prompt_chars(), system);
+}
