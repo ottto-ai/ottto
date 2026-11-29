@@ -1825,9 +1825,10 @@ impl SessionStartState {
     /// for a version 1 fact the opening's identity).
     pub(in crate::snapshots) fn seed_codex_tokens_from(&mut self, stored: &Self) {
         let prior = match stored.codex_tokens {
-            CodexStartTokens::RestoredV1 => {
-                codex_tokens::Prior::V1(stored.codex_opening_identity())
-            }
+            // A v1 fact with no session id binds to nothing: derive fresh.
+            CodexStartTokens::RestoredV1 => stored
+                .codex_opening_identity()
+                .map_or(codex_tokens::Prior::None, codex_tokens::Prior::V1),
             tokens => tokens.prior(),
         };
         if self.codex_tokens == CodexStartTokens::Unknown {
