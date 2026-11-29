@@ -268,6 +268,19 @@ source_layout_report() {
   fi
 }
 
+# Added lines (and added paths) only, against the same base as the move
+# checks, so text already on the base never fails. Without a base (a staged
+# checkout) it is skipped.
+added_labels_check() {
+  local base
+  base="$(move_check_base)"
+  if [[ -z "$base" ]]; then
+    echo "public-surface-ci: no base commit; skipping the added-label check"
+    return 0
+  fi
+  env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_added_labels.py --base "$base" --head HEAD
+}
+
 run_step P "validate public schemas and generated registry" \
   bash -c 'jq empty connectors/registry.generated.json schemas/*.schema.json'
 run_step P "shellcheck public scripts" bash -c 'shellcheck scripts/*.sh'
@@ -289,6 +302,9 @@ run_step P "check that an absolutize change only makes super paths absolute" fil
 run_step P "check test IDs and never-retry decisions" \
   move_check scripts/check_test_id_map.py 'Move-only:|File-move:|Absolutize:'
 run_step P "report source layout and enforce the rules for new files" source_layout_report
+
+run_step P "test added-label check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_added_labels.py
+run_step P "check added lines for internal labels and private paths" added_labels_check
 
 run_step P "test public manifest derivation" bash scripts/test_public_repo_manifest.sh
 # PUBLIC_EXPORT_MANIFEST.json is derived from the commit tree
