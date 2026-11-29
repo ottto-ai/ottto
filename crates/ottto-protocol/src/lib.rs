@@ -1049,8 +1049,8 @@ pub struct ActiveSessionCompaction {
     pub before_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_tokens: Option<u64>,
-    /// Closed values `auto`, `manual` or `idle` when the source states them
-    /// (Claude Code). Codex states none. Apps must hide an unknown value.
+    /// Claude Code only: `auto`, `manual`, `idle` or `manual_after_break`. Hide unknown values.
+    /// `idle` means Claude Code reused a summary written while the user was away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
 }

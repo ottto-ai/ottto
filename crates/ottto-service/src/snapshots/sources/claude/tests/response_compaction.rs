@@ -312,6 +312,63 @@ fn full_item(rows: &[Value]) -> SnapshotItem {
         .expect("snapshot")
 }
 
+/// [behaviour] Claude compactions use the precomputed flag and the latest
+/// counted reply's timestamp to label breaks.
+#[test]
+fn claude_compaction_boundary_triggers() {
+    use ClaudeCompactionTrigger::{Auto, Idle, Manual};
+
+    // The boundary is at minute 70. Requests are listed in transcript order.
+    let cases = [
+        ("auto", true, &[0][..], Idle, "idle"),
+        ("manual", true, &[0], Idle, "idle"),
+        ("auto", false, &[0], Auto, "auto"),
+        ("manual", false, &[0], Manual, "manual_after_break"),
+        ("manual", false, &[10], Manual, "manual_after_break"),
+        ("manual", false, &[11], Manual, "manual"),
+        ("manual", false, &[], Manual, "manual"),
+        ("manual", false, &[60, 0], Manual, "manual"),
+    ];
+    for (raw_trigger, precomputed, minutes, observed, expected) in cases {
+        let mut rows = minutes
+            .iter()
+            .copied()
+            .chain([71])
+            .enumerate()
+            .map(|(index, minute)| {
+                json!({
+                    "type": "assistant", "sessionId": SESSION,
+                    "timestamp": at(minute * 60, 0), "requestId": format!("req_{index}"),
+                    "message": {"id": format!("msg_{index}"), "model": MODEL, "role": "assistant",
+                        "usage": {"input_tokens": 12 + index, "output_tokens": 7}},
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut boundary = json!({
+            "type": "system", "subtype": "compact_boundary", "sessionId": SESSION,
+            "timestamp": at(70 * 60, 0), "compactMetadata": {"trigger": raw_trigger},
+        });
+        if precomputed {
+            boundary["compactMetadata"]["precomputed"] = json!(true);
+        }
+        rows.insert(minutes.len(), boundary);
+        let item = full_item(&rows);
+        let boundaries = &item.claude_context_curve_boundaries;
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].trigger, Some(observed));
+        let (events, _, _) = compaction_events::claude_compaction_events(
+            boundaries,
+            &Default::default(),
+            item.claude_usage_occurrences.values(),
+        );
+        assert_eq!(events[0].trigger.as_deref(), Some(expected), "{minutes:?}");
+        assert_eq!(
+            events[0].before,
+            minutes.len().checked_sub(1).map(|i| 12 + i as u64)
+        );
+    }
+}
+
 fn speed_record(timestamp: Option<&str>, top_level: bool) -> Value {
     let mut usage = json!({"input_tokens": 12, "output_tokens": 7, "cache_read_input_tokens": 40});
     let mut row = json!({

@@ -324,8 +324,8 @@ pub(crate) struct ClaudeCompactionObservation {
     /// one that names a parent outside its boundary's chain is its own event,
     /// so only a summary without any link may pair by time.
     pub(in crate::snapshots) has_parent_link: bool,
-    /// `compactMetadata.trigger` of a current boundary; `None` for a legacy
-    /// summary or an unknown value. Fits the struct's existing padding.
+    /// Trigger of a current boundary, including precomputed summaries as `Idle`.
+    /// `None` for a legacy summary or an unknown marker. Fits existing padding.
     pub(in crate::snapshots) trigger: Option<ClaudeCompactionTrigger>,
     /// The response just before / just after this compaction had no request
     /// id, so it is never its size. Set when responses are resolved; read only
