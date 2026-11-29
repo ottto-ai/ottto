@@ -215,6 +215,16 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
         0
     );
 
+    // Measured from byte zero with no MCP: the empty roster sends neither field.
+    let mut empty = new_state();
+    observe_system(&mut empty, "Unpartitioned system.");
+    empty.observe_claude_line(&shape, 0, None);
+    empty.observe_claude_line(&closing_request(), 0, None);
+    let wire = finish(round_trip(&empty), true, false, true);
+    assert_eq!(wire["start_chars_mcp_schemas"], 0);
+    assert!(wire.get("start_mcp_servers").is_none());
+    assert!(wire.get("start_mcp_servers_method").is_none());
+
     let mut old = round_trip(&SessionStartState::default());
     deferred(&mut old, 5, &["mcp__docs__late"]);
     assert!(!old.has_mcp_roster());

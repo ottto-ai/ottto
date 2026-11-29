@@ -766,6 +766,10 @@ impl Durable for McpRoster {
         let staged = <Option<StagedShape> as Durable>::take(d)?;
         if staged.as_ref().is_some_and(|staged| {
             staged.rows.len() > MAX_ROWS
+                || staged
+                    .rows
+                    .iter()
+                    .any(|row| row.name.chars().count() > MAX_LABEL_CHARS)
                 || staged.names.len() + count > MAX_HASHES
                 || staged
                     .names
@@ -846,5 +850,131 @@ mod tests {
         assert_eq!(last.servers, Some(unnamed));
         assert_eq!(last.metrics.full_count, Some(unnamed));
         assert!(last.server.is_none());
+    }
+
+    fn restart(roster: &McpRoster) -> McpRoster {
+        let bytes = Enc::count_write(usize::MAX, |e| roster.put(e)).unwrap();
+        let mut d = Dec::new(&bytes);
+        let restored = McpRoster::take(&mut d).unwrap();
+        d.finish().unwrap();
+        restored
+    }
+
+    /// [regress] Request-1 staging is the only roster state between shape and
+    /// request. It survives a restart there; nothing staged survives the seal
+    /// or an abandoned request.
+    #[test]
+    fn staged_request_one_survives_restart_until_seal_or_abandon() {
+        let staged = |servers_over| {
+            let mut roster = McpRoster::default();
+            roster.begin_shape();
+            assert!(roster.stage_full("mcp__docs__lookup", "docs", 40));
+            roster.end_shape(servers_over);
+            restart(&roster)
+        };
+        let mut roster = staged(2);
+        let shape = roster.staged.as_ref().unwrap();
+        assert_eq!(
+            (shape.rows.len(), shape.names.len(), shape.servers_over),
+            (1, 1, 2)
+        );
+        roster.finish_shape(true);
+        let roster = restart(&roster);
+        assert!(roster.staged.is_none() && roster.names_saturated);
+        assert_eq!(roster.rows.rows[0].metrics.full_count, Some(1));
+        assert_eq!(roster.hashes.hashes, [name_hash("mcp__docs__lookup")]);
+        let mut abandoned = staged(0);
+        abandoned.finish_shape(false);
+        let abandoned = restart(&abandoned);
+        assert!(abandoned.staged.is_none() && abandoned.rows.is_empty());
+        assert!(abandoned.hashes.hashes.is_empty());
+    }
+
+    /// [format] The worst page the decoder admits: 256 rows of 128 four-byte
+    /// characters, an open request 1 with 256 staged rows and 4,096 staged
+    /// names, every varint at ten bytes. One more row, name or character
+    /// is corrupt.
+    #[test]
+    fn roster_fact_worst_case_bytes_are_bounded() {
+        let name = "\u{1F600}".repeat(MAX_LABEL_CHARS);
+        let max = Some(u64::MAX);
+        let mut roster = McpRoster {
+            rows: LocalRosterRows {
+                rows: vec![
+                    LocalRow {
+                        name: name.clone(),
+                        metrics: Metrics::from_fields([max; 6]),
+                    };
+                    MAX_ROWS
+                ],
+            },
+            staged: Some(StagedShape {
+                rows: vec![
+                    StagedRow {
+                        name: name.clone(),
+                        count: u64::MAX,
+                        chars: u64::MAX,
+                    };
+                    MAX_ROWS
+                ],
+                names: vec![
+                    StagedName {
+                        hash: 0,
+                        row: MAX_ROWS - 1,
+                        chars: u64::MAX,
+                    };
+                    MAX_HASHES
+                ],
+                servers_over: u64::MAX,
+                names_saturated: true,
+            }),
+            ..McpRoster::default()
+        };
+        let size = |roster: &McpRoster| {
+            let bytes = Enc::count_write(usize::MAX, |e| roster.put(e)).unwrap();
+            (bytes.len(), McpRoster::take(&mut Dec::new(&bytes)).is_ok())
+        };
+        // rows 2 + 256 x (2 + 512 + 6 x 10); hashes 1; staged 1 + (2 + 256 x
+        // (2 + 512 + 10 + 10)) + (2 + 4,096 x (8 + 2 + 10)) + 10 + 1; flags 2.
+        assert_eq!(size(&roster), (365_589, true));
+        let sealed = McpRoster {
+            hashes: NameHashes {
+                hashes: (0..MAX_HASHES as u64).collect(),
+            },
+            staged: None,
+            ..roster.clone()
+        };
+        // rows 146,946; hashes 2 + 4,096 x 8; staged 1; flags 2.
+        assert_eq!(size(&sealed), (179_719, true));
+        let shape = roster.staged.as_mut().unwrap();
+        shape.rows[0].name.push('x');
+        assert!(!size(&roster).1);
+        let shape = roster.staged.as_mut().unwrap();
+        shape.rows[0].name.pop();
+        shape.names.push(shape.names[0].clone());
+        assert!(!size(&roster).1);
+        roster.staged = None;
+        roster.rows.rows.push(roster.rows.rows[0].clone());
+        assert!(!size(&roster).1);
+    }
+
+    /// [format] An oversized label is stored only as a local marker: a hash
+    /// under a fixed domain separator, never the raw label, and the upload
+    /// label filter refuses it.
+    #[test]
+    fn oversized_label_marker_is_local_with_a_fixed_separator() {
+        assert_eq!(name_hash("mcp__docs__lookup"), 0x2553_b812_2a79_9047);
+        let long = "m".repeat(MAX_LABEL_CHARS + 1);
+        let marker = local_name(&long);
+        assert_eq!(marker, format!("\0{:016x}", name_hash(&long)));
+        assert!(!is_named(&marker));
+        let mut roster = McpRoster::default();
+        roster.note_claude_tool(&format!("mcp__{long}__lookup"), true);
+        let bytes = Enc::count_write(usize::MAX, |e| roster.put(e)).unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(marker.as_bytes()) && !has(long.as_bytes()));
+        let wire = serde_json::to_string(&roster.rows.into_wire()).unwrap();
+        assert!(!wire.contains(&long) && !wire.contains(&marker[1..]));
+        assert!(wire.contains("\"unnamed\""));
     }
 }
