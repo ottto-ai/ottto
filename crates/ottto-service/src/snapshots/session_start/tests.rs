@@ -710,10 +710,13 @@ fn measured_codex_state(agents_md: &str, requests: usize) -> SessionStartState {
     );
     state.note_user_turn();
     for _ in 0..requests {
-        state.note_codex_request(&UsageTotals {
-            input_tokens: 10,
-            ..UsageTotals::default()
-        });
+        state.note_codex_request(
+            &UsageTotals {
+                input_tokens: 10,
+                ..UsageTotals::default()
+            },
+            true,
+        );
     }
     state
 }
@@ -1387,7 +1390,10 @@ fn session_start_cost_receipt() {
                 if parser.codex_ownership_boundary == CodexOwnershipBoundary::AllLocal {
                     shadow.observe_codex_line(value, parser.workspace_path.as_deref());
                     if let Some(usage) = codex_last_usage(value) {
-                        shadow.note_codex_request(&usage);
+                        let paired = crate::snapshots::codex_last_usage_root(value).is_some_and(
+                            crate::snapshots::codex_usage_occurrence::codex_pairing_fields_present,
+                        );
+                        shadow.note_codex_request(&usage, paired);
                     }
                 }
             }
@@ -1706,4 +1712,48 @@ fn a_proven_codex_exec_start_sends_its_token_group_and_todays_breakdown() {
     assert_eq!(unproven.first_request_uncached_input_tokens, None);
     assert_eq!(unproven.start_tokens_unavailable, Some("request1_unproven"));
     assert_eq!(unproven.start_tokens_method, None);
+}
+
+/// [money] Request 1 is proven only when both halves carry `input_tokens`
+/// and `cached_input_tokens` literally. A renamed cached field is never read
+/// as 0 for pairing, even where the other spelling gives agreeing totals.
+#[test]
+fn a_half_without_the_literal_cached_field_is_unproven() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-cached-field");
+    let parse = |rows: Vec<Value>, name: &str| {
+        let path = write_codex(&dir, name, rows);
+        crate::start_token_meter::with_test_lend(|| {
+            parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
+        })
+        .remove(0)
+        .session_start
+        .expect("session_start")
+    };
+    let renamed = json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800},
+        "cache_write_input_tokens": 0, "output_tokens": 50, "reasoning_output_tokens": 0,
+        "total_tokens": 1050});
+    // The UI half: its last usage names the cached reads another way.
+    let ui = "019e253c-7777-7000-9000-eeeeeeeeeeee";
+    let mut rows = counted_codex_rows(ui, "codex_exec");
+    let last = rows.len() - 1;
+    rows[last]["payload"]["info"]["last_token_usage"] = renamed.clone();
+    let start = parse(rows, ui);
+    assert_eq!(start.first_request_uncached_input_tokens, None, "UI half");
+    assert_eq!(start.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(start.start_tokens_method, None);
+    // The native half: its usage lacks the literal cached field.
+    let native = "019e253c-7777-7000-9000-ffffffffffff";
+    let mut rows = counted_codex_rows(native, "codex_exec");
+    for row in &mut rows {
+        if row["type"] == "token_usage_record" {
+            row["payload"]["usage"] = renamed.clone();
+        }
+    }
+    let start = parse(rows, native);
+    assert_eq!(
+        start.first_request_uncached_input_tokens, None,
+        "native half"
+    );
+    assert_eq!(start.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(start.start_tokens_method, None);
 }

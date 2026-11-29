@@ -465,18 +465,47 @@ fn native_record(value: &Value, session: Option<&str>) -> Option<NativeRecord> {
     })
 }
 
+/// Whether a usage object carries the two request-1 pairing fields as
+/// literal non-negative integers. A missing field is never read as 0 here: a
+/// renamed cached field would otherwise price cached reads as full input
+/// while the totals still agree.
+pub(in crate::snapshots) fn codex_pairing_fields_present(usage: &Value) -> bool {
+    ["input_tokens", "cached_input_tokens"]
+        .iter()
+        .all(|name| usage.get(*name).and_then(Value::as_u64).is_some())
+}
+
+/// What one native usage line gives the request-1 pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::snapshots) enum NativePairing {
+    /// A strict native record of this session: (input, cached) and a digest
+    /// of its response id.
+    Half(u64, u64, [u8; 32]),
+    /// A native usage line of this session without both pairing fields: the
+    /// request cannot be proven.
+    Incomplete,
+}
+
 /// Request-1 pairing evidence of a native usage record, by the money path's
-/// own strict decoding (read-only): (input, cached) and a digest of its
-/// response id.
+/// own strict decoding (read-only). `None` for a line that is not this
+/// session's native record, or one with no input.
 pub(in crate::snapshots) fn codex_native_pairing(
     value: &Value,
     session: Option<&str>,
-) -> Option<(u64, u64, [u8; 32])> {
+) -> Option<NativePairing> {
     use sha2::Digest as _;
-    let native = native_record(value, session)?;
+    let Some(native) = native_record(value, session) else {
+        // This session's native line whose usage lacks a pairing field.
+        let payload = value.get("payload")?;
+        let thread = resolve_codex_identity(payload.get("thread_id")?.as_str()?);
+        let own = session.map(resolve_codex_identity).as_deref() == Some(thread.as_str());
+        let usage = payload.get("usage")?;
+        return (own && usage.is_object() && !codex_pairing_fields_present(usage))
+            .then_some(NativePairing::Incomplete);
+    };
     let (input, cached) = (native.usage[0], native.usage[1]);
     (input > 0).then(|| {
-        (
+        NativePairing::Half(
             input,
             cached,
             sha2::Sha256::new()

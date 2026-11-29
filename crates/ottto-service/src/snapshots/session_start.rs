@@ -1585,8 +1585,14 @@ impl SessionStartState {
         self.add_call_paths(call_id, paths, cwd, trust_relative);
     }
 
-    /// One admitted Codex usage record with a positive input.
-    pub(in crate::snapshots) fn note_codex_request(&mut self, usage: &UsageTotals) {
+    /// One admitted Codex usage record with a positive input. `paired_fields`:
+    /// its usage object carries `input_tokens` and `cached_input_tokens`
+    /// literally (a request-1 UI half without them is unproven).
+    pub(in crate::snapshots) fn note_codex_request(
+        &mut self,
+        usage: &UsageTotals,
+        paired_fields: bool,
+    ) {
         let index = usize::from(self.codex_requests);
         if usage.input_tokens == 0 {
             return;
@@ -1596,6 +1602,7 @@ impl SessionStartState {
             if index == 0 {
                 // The admitted row that fills `requests[0]`: the UI half.
                 pairing.ui = Some((usage.input_tokens, usage.cache_read_tokens));
+                pairing.fenced |= !paired_fields;
                 open.input_closed = true;
             } else if pairing.native.is_none() || pairing.ui.is_none() {
                 // A second admitted request before the pair completed.
@@ -2351,15 +2358,23 @@ fn codex_tokens_row(
             }
         }
         Some("token_usage_record") => {
-            if let Some(native) =
-                crate::snapshots::codex_usage_occurrence::codex_native_pairing(value, session)
-            {
-                open.input_closed = true;
-                if open.pairing.native.is_none() {
-                    open.pairing.native = Some(native);
-                } else {
+            use crate::snapshots::codex_usage_occurrence::{codex_native_pairing, NativePairing};
+            match codex_native_pairing(value, session) {
+                Some(NativePairing::Half(input, cached, response)) => {
+                    open.input_closed = true;
+                    if open.pairing.native.is_none() {
+                        open.pairing.native = Some((input, cached, response));
+                    } else {
+                        open.pairing.fenced = true;
+                    }
+                }
+                // Without both pairing fields the first native half cannot
+                // agree; a later one is a second native occurrence anyway.
+                Some(NativePairing::Incomplete) => {
+                    open.input_closed = true;
                     open.pairing.fenced = true;
                 }
+                None => {}
             }
         }
         _ => {}

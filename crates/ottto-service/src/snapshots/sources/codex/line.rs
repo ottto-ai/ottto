@@ -514,7 +514,12 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
             }
         }
         if let (Some(_), Some(last_usage)) = (admitted.as_ref(), last_usage.as_ref()) {
-            accumulator.session_start.note_codex_request(last_usage);
+            let paired_fields = codex_last_usage_root(value).is_some_and(
+                crate::snapshots::codex_usage_occurrence::codex_pairing_fields_present,
+            );
+            accumulator
+                .session_start
+                .note_codex_request(last_usage, paired_fields);
         }
         // A compaction's "after" is the first COUNTED request after it: exact
         // duplicates and re-emissions are not admitted. Same measure as
