@@ -1314,8 +1314,7 @@ fn name_from_path_or_text(raw: &str) -> Option<String> {
     let looks_pathy = trimmed.starts_with('/')
         || trimmed.starts_with('~')
         || trimmed.contains("\\")
-        || trimmed.to_ascii_lowercase().contains("/users/")
-        || trimmed.to_ascii_lowercase().contains("/home/");
+        || ottto_protocol::path_roots::contains_home_root(&trimmed.to_ascii_lowercase());
     if looks_pathy {
         let path = Path::new(trimmed);
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
@@ -1342,8 +1341,7 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
     if candidate.starts_with('/')
         || candidate.starts_with('~')
         || candidate.contains("..")
-        || candidate.to_ascii_lowercase().contains("/users/")
-        || candidate.to_ascii_lowercase().contains("/home/")
+        || ottto_protocol::path_roots::contains_home_root(&candidate.to_ascii_lowercase())
         || candidate.contains(":/")
         || candidate.contains(":\\")
     {
@@ -1358,9 +1356,8 @@ pub(crate) fn safe_text(raw: &str, max_len: usize) -> Option<String> {
         return None;
     }
     let lowered = normalized.to_ascii_lowercase();
-    if lowered.contains("/users/")
+    if ottto_protocol::path_roots::contains_home_root(&lowered)
         || lowered.contains("\\users\\")
-        || lowered.contains("/home/")
         || lowered.contains("\\home\\")
         || lowered.contains("file://")
         || lowered.contains("transcript_path")

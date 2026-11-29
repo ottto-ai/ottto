@@ -317,3 +317,46 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
         Err(ReconstructCause::INCOMPATIBLE)
     ));
 }
+
+/// `name` with 3 responses committed, plus one session-fact page at `page`,
+/// as a later build stores it.
+fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -> String {
+    let (mut tail, _native) = route.complete(name, &lines(3), None, |_| {});
+    let key = tail.key_for_test().to_owned();
+    let mut staged = tail.take_staged_for_test();
+    let replaced = staged
+        .pages
+        .insert((Collection::SessionFacts, page), bytes.to_vec());
+    if replaced.is_none() {
+        let facts = staged
+            .collections
+            .get_mut(&Collection::SessionFacts)
+            .unwrap();
+        facts.elements += 1;
+    }
+    state_v2::stage_tail(&route.path, &key, staged).unwrap();
+    route.save(false);
+    key
+}
+
+/// [format] An unknown fact version or kind holds the file as a newer
+/// build's: roster version 2 and kind 7.
+#[test]
+fn other_unknown_facts_still_hold() {
+    let mut route = route();
+    for (name, page, bytes) in [
+        ("v2.jsonl", 6, &[6, 2, 0, 0, 0, 0, 0][..]),
+        ("kind7.jsonl", 7, &[7, 1, 0][..]),
+    ] {
+        let key = committed_with_fact(&mut route, name, page, bytes);
+        let path = route.dir.join(name);
+        let before = counters::total("tail_held_newer_build", "fact");
+        let (load, records) = loaded(&route, &path, &key);
+        assert!(matches!(
+            load,
+            Load::Held(crate::snapshots::tail_source::load::HoldKind::NewerBuild)
+        ));
+        assert_eq!(counted(&records), ("held".into(), vec![]));
+        assert_eq!(counters::total("tail_held_newer_build", "fact"), before + 1);
+    }
+}
