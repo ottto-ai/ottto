@@ -2541,6 +2541,20 @@ def check_machine_name(gate, policy, label, line, span, expected_name):
             gate.finding(label, "host_runner_line", "machine_name")
 
 
+def command_scan_paths(args):
+    """Run the release gate's raw path scan without loading release configuration."""
+    gate = Gate(None, (), "scan-paths")
+    for index, path in enumerate(args.files):
+        try:
+            with open(path, "rb") as handle:
+                gate.scan_stream(handle, Representation("file", index))
+        except OSError:
+            raise Incomplete("file_read") from None
+    count = gate.findings.get("path", 0)
+    print("privacy-gate: class=path context=raw count=%d" % count, file=sys.stderr)
+    return EXIT_BLOCKED if count else EXIT_CLEAN
+
+
 def command_markers(args):
     path = args.store or DEFAULT_STORE
     markers, digest = parse_markers(read_store(path))
@@ -2694,6 +2708,8 @@ def main(argv=None):
     scan.add_argument("--run-id")
     scan.add_argument("--run-attempt")
     scan.add_argument("--job-record")
+    scan_paths = sub.add_parser("scan-paths", help="scan raw file bytes for generic paths")
+    scan_paths.add_argument("files", nargs="+")
     markers = sub.add_parser("markers")
     markers.add_argument("--store")
     markers.add_argument("--owner-store-v3", action="store_true")
@@ -2720,7 +2736,8 @@ def main(argv=None):
         if args.profile == "logs" and not (re.fullmatch(r"[1-9][0-9]{0,19}", args.run_id)
                                            and re.fullmatch(r"[1-9][0-9]{0,4}", args.run_attempt)):
             parser.error("--run-id and --run-attempt take digits")
-    handlers = {"scan": command_scan, "markers": command_markers, "policy": command_policy,
+    handlers = {"scan": command_scan, "scan-paths": command_scan_paths,
+                "markers": command_markers, "policy": command_policy,
                 "leaf": command_leaf, "register-masks": command_register_masks, "roles": command_roles,
                 "check-record": command_check_record}
     try:

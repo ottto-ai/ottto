@@ -173,6 +173,26 @@ jobs:
         if: matrix.shard == 1
         run: cargo test --manifest-path crates/Cargo.toml --workspace --locked
 
+      # ELF also packs adjacent Rust literals. Run once on the lighter shard;
+      # the macOS release gate still checks the actual shipped binaries.
+      - name: Release binary path scan
+        if: matrix.shard == 2 && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD -- crates/ .cargo/ Cargo.toml Cargo.lock rust-toolchain.toml \
+              .github/workflows/linux-tests.yml scripts/macos_app_binary.sh scripts/macos_privacy_gate.py)
+            if [ -z "$changed" ]; then
+              echo "No release build or path scan inputs changed"
+              exit 0
+            fi
+          fi
+          source scripts/macos_app_binary.sh
+          ottto_macos_release_build_env "$(pwd -P)"
+          cargo build --locked --release --target-dir target -p ottto-cli -p ottto-service
+          python3 -I scripts/macos_privacy_gate.py scan-paths target/release/ottto target/release/ottto-service
+
   rust-linux:
     # The single required name (merge guard, mac_batch.py, linux_check_state.sh).
     name: Rust tests (Linux)
