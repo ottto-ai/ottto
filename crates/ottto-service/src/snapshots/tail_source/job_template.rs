@@ -36,12 +36,26 @@ pub(in crate::snapshots) fn seed_full_job_template(
         Err(error) => return Err(error),
     };
     if let Some(head) = &head {
+        let mut prelude = None;
         if !head.metadata_only
-            && let Err(error) = load::check_fact_tags(index, &key, head, |_, _| {})
+            && let Err(error) = load::check_fact_tags(index, &key, head, |page, bytes| {
+                if page == Fact::CodexPrelude as u64 {
+                    prelude = Some(bytes);
+                }
+            })
             && error.downcast_ref::<state_v2::Hold>() == Some(&state_v2::Hold::Future)
         {
             load::count_newer_build(acc.source, "fact");
             return Err(error);
+        }
+        // A Full read never reconsiders a Codex start it sent: it learns the
+        // stored start before re-reading it (`Prior`).
+        if let Some(bytes) = prelude.filter(|_| acc.source == SnapshotSource::Codex) {
+            let mut stored = SnapshotAccumulator::new(SnapshotSource::Codex);
+            if Fact::take(Fact::CodexPrelude as u64, &bytes, &mut stored).is_ok() {
+                acc.session_start
+                    .seed_codex_tokens_from(&stored.session_start);
+            }
         }
         restore_job(head, candidate, acc);
         if acc.job_template.is_some() {

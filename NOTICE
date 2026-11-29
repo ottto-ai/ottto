@@ -13,6 +13,13 @@ Martin Algesten, dual-licensed MIT OR Apache-2.0 and used here under the Apache
 License, Version 2.0 (see LICENSE). The adaptation changes how connector errors
 are constructed.
 
+The start-token meter in crates/ottto-service embeds a table generated at build
+time from the o200k_base vocabulary of tiktoken (https://github.com/openai/tiktoken),
+Copyright (c) 2022 OpenAI, Shantanu Jain, under the MIT License, read through
+tiktoken-rs (https://github.com/zurawiki/tiktoken-rs), Copyright (c) 2023 Roger
+Zurawicki, under the MIT License. Its byte-pair merge follows tiktoken's merge
+order.
+
 Ottto and the Ottto logo are trademarks of Ron Shub.
 Use of the Ottto name and marks is governed by TRADEMARKS.md, which also gives
 the permission contact.

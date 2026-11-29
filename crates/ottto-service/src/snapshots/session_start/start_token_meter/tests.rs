@@ -1,0 +1,333 @@
+use super::*;
+
+#[cfg(target_os = "linux")]
+fn reference() -> tiktoken_rs::CoreBPE {
+    tiktoken_rs::o200k_base().expect("o200k_base builds")
+}
+
+#[cfg(target_os = "linux")]
+fn ours(text: &str) -> u64 {
+    count_for_test(text).expect("the meter counts")
+}
+
+#[cfg(target_os = "linux")]
+/// Texts that exercise every pattern branch, contractions, digits, newline
+/// runs, trailing spaces, punctuation runs, multibyte letters and emoji.
+fn corpus() -> Vec<String> {
+    let mut texts: Vec<String> = [
+        "",
+        " ",
+        "a",
+        "Hello, world!",
+        "You're right; it's what we'd've done.",
+        "I'LL GO. They'RE here. WE'VE won.",
+        "12345 678901 3.14159 1e10 0x1F",
+        "line one\nline two\r\n\r\n\n  indented\n\t\ttabs\n",
+        "trailing spaces   \n   leading",
+        "    four spaces then text",
+        "punctuation!!! ??? ... --- /// \\\\ ### $$$",
+        "{\"key\": [1, 2, 3], \"nested\": {\"a\": null, \"b\": true}}",
+        "fn main() { println!(\"{}\", x + 1); } // comment",
+        "Ünïcödé façade naïve coöperate Straße ĲSSELMEER",
+        "Привет, мир! Как дела?",
+        "こんにちは世界。今日はいい天気ですね。",
+        "你好，世界！这是一个测试。",
+        "مرحبا بالعالم",
+        "שלום עולם",
+        "emoji 🙂🚀👩‍👩‍👧‍👦 flags 🇮🇱🇯🇵 and ZWJ",
+        "मानक हिन्दी देवनागरी",
+        "mixedCASEWordsAndCamelCaseIdentifiers_with_snake_case",
+        "https://example.com/path?query=1&b=2#frag",
+        "<|endoftext|> is ordinary text here",
+        "\u{feff}\u{200b}zero width\u{00a0}nbsp",
+        // The restored lookahead: a run gives back its last character, and
+        // matching resumes at it.
+        "\t\tx",
+        "   .",
+        " 1",
+        "  \n  a",
+        "ends in spaces   ",
+        "\u{3000}\u{3000}\u{3000}word",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    texts.push("word ".repeat(2000));
+    texts.push("x".repeat(5000));
+    texts.push(" \n".repeat(3000));
+    texts.push("ab".repeat(4096) + "\n" + &"日本".repeat(1024));
+    texts
+}
+
+/// Python tiktoken's counts (`o200k_base`, `encode_ordinary`) on the
+/// committed corpus: the wire method's reference.
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_equal_python_tiktoken_on_the_parity_corpus() {
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/start_token_meter/o200k_parity_corpus.json"
+    ))
+    .unwrap();
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/start_token_meter/o200k_parity_counts.json"
+    ))
+    .unwrap();
+    let items = corpus["items"].as_array().unwrap();
+    let counts = golden["counts"].as_array().unwrap();
+    assert_eq!(items.len(), counts.len());
+    for (index, (item, count)) in items.iter().zip(counts).enumerate() {
+        let text = match item.get("text") {
+            Some(text) => text.as_str().unwrap().to_string(),
+            None => {
+                item["repeat"]
+                    .as_str()
+                    .unwrap()
+                    .repeat(item["times"].as_u64().unwrap() as usize)
+                    + item.get("suffix").and_then(|s| s.as_str()).unwrap_or("")
+            }
+        };
+        assert_eq!(Some(ours(&text)), count.as_u64(), "item {index}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_equal_tiktoken_on_the_corpus() {
+    let bpe = reference();
+    for text in corpus() {
+        assert_eq!(
+            ours(&text),
+            bpe.encode_ordinary(&text).len() as u64,
+            "text of {} bytes",
+            text.len()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_ascii_character_counts_like_tiktoken() {
+    let bpe = reference();
+    for byte in 0u8..128 {
+        let text = (byte as char).to_string();
+        assert_eq!(
+            ours(&text),
+            bpe.encode_ordinary(&text).len() as u64,
+            "byte {byte}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_table_holds_every_ordinary_rank() {
+    let bpe = reference();
+    let table = Table::open(TABLE).expect("the linked table is valid");
+    let ranks = le_u32(TABLE, 12).unwrap();
+    for rank in 0..ranks {
+        let bytes = bpe.decode_bytes(&[rank]).expect("an ordinary rank decodes");
+        assert_eq!(table.rank(&bytes), Some(rank), "rank {rank}");
+    }
+    assert!(
+        bpe.decode_bytes(&[ranks]).is_err(),
+        "no ordinary rank after the count"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_max_rank_token_is_one_token() {
+    let bpe = reference();
+    let ranks = le_u32(TABLE, 12).unwrap();
+    let bytes = bpe.decode_bytes(&[ranks - 1]).unwrap();
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        assert_eq!(ours(text), bpe.encode_ordinary(text).len() as u64);
+    }
+}
+
+#[test]
+fn a_damaged_table_is_refused_without_a_panic() {
+    let mut bytes = TABLE.to_vec();
+    bytes[0] ^= 1;
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    assert!(Table::open(leaked).is_none());
+    let short: &'static [u8] = &TABLE[..TABLE.len() - 1];
+    assert!(Table::open(short).is_none());
+}
+
+#[test]
+fn the_pattern_is_tiktokens() {
+    assert_eq!(O200K_PATTERN, tiktoken_rs::O200K_BASE_PAT_STR);
+}
+
+#[test]
+fn a_lend_builds_once_and_drops_at_close() {
+    let before = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    let slot = {
+        let lend = Lend::open(MeterSlot::default());
+        assert_eq!(count("hello world"), Some(2));
+        assert_eq!(count("again"), Some(1));
+        assert!(lent_for_test());
+        lend.close()
+    };
+    assert!(!slot.is_empty(), "a built meter returns to the page owner");
+    // The next step of the same page reuses it.
+    let lend = Lend::open(slot);
+    assert_eq!(count("hello"), Some(1));
+    drop(lend);
+    assert!(
+        !lent_for_test(),
+        "an unclosed lend ends and drops its meter"
+    );
+    let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(after[0] - before[0], 1, "one build for the page");
+    assert_eq!(after[2] - before[2], 1, "one drop");
+}
+
+#[test]
+fn counting_without_a_lend_is_unavailable() {
+    let before = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(count("hello"), None);
+    let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(after[7] - before[7], 1);
+    assert!(!lent_for_test());
+}
+
+/// A piece over the merge bound is not counted, and nothing large is
+/// allocated for it; text of many short pieces is unaffected.
+#[test]
+fn a_piece_over_the_merge_bound_is_not_counted() {
+    let mut meter = Meter::build().expect("the meter builds");
+    assert_eq!(meter.count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
+    assert!(meter.count(&"word ".repeat(MAX_PIECE_BYTES / 4)).is_some());
+}
+
+/// Compile-time: `Meter` and `MeterSlot` are not `Clone` (the call below is
+/// ambiguous, so it fails to compile, if either ever implements it).
+#[test]
+fn a_meter_has_no_second_copy() {
+    trait AmbiguousIfClone<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
+    <Meter as AmbiguousIfClone<_>>::probe();
+    <MeterSlot as AmbiguousIfClone<_>>::probe();
+}
+
+/// Compile-time: `Meter` and `MeterSlot` have no heap-bound impl, so no
+/// heap-bound field list can hold one (the call below is ambiguous if
+/// either ever implements it).
+#[test]
+fn a_meter_is_in_no_heap_bound_list() {
+    trait AmbiguousIfBound<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfBound<()> for T {}
+    impl<T: crate::heap_layout_bound::HeapLayoutBound> AmbiguousIfBound<u8> for T {}
+    <Meter as AmbiguousIfBound<_>>::probe();
+    <MeterSlot as AmbiguousIfBound<_>>::probe();
+}
+
+/// The worst-case inputs' counts are exact: tiktoken-rs on the inputs it
+/// handles at full size, and on shorter runs of the same letters (its merge
+/// is quadratic on one long piece; the 256 KiB runs are parity corpus items).
+#[cfg(target_os = "linux")]
+#[test]
+fn worst_case_inputs_count_like_tiktoken() {
+    const MIB: usize = 1024 * 1024;
+    let bpe = reference();
+    let base64: String = (0..MIB)
+        .map(|i| {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(i * 7919) % 64]
+                as char
+        })
+        .collect();
+    let json = "{\"a\":[1,2,3],\"bb\":\"cc\",\"d\":{\"e\":null}}".repeat(MIB / 40);
+    let typical =
+        "Implement the change described below, then run the tests.\n".repeat(50 * 1024 / 60);
+    for (name, text) in [
+        ("F2/F3 letter run", "q".repeat(4096)),
+        ("F3 letter run", "z".repeat(4096)),
+        ("F1 letter run", "a".repeat(4096)),
+        ("F5 minified JSON", json),
+        ("F6 base64", base64),
+        ("F8 typical request", typical),
+    ] {
+        assert_eq!(
+            ours(&text),
+            bpe.encode_ordinary(&text).len() as u64,
+            "{name}"
+        );
+    }
+}
+
+/// Worst-case inputs for the resource budget: thread CPU per count, with a
+/// ceiling of 2 s per input up to 1 MiB and 8 s for the 8 MiB run in an
+/// optimized build. Test builds leave this crate unoptimized, so there the
+/// ceiling is four times higher; the release ceiling is judged on the
+/// installed build.
+#[cfg(target_os = "linux")]
+#[test]
+fn worst_case_inputs_stay_within_the_cpu_ceiling() {
+    fn thread_cpu() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes the timespec it is given.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+    const MIB: usize = 1024 * 1024;
+    let base64: String = (0..MIB)
+        .map(|i| {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(i * 7919) % 64]
+                as char
+        })
+        .collect();
+    let json = "{\"a\":[1,2,3],\"bb\":\"cc\",\"d\":{\"e\":null}}".repeat(MIB / 40);
+    let cjk = "汉字测试文本数据".repeat(256 * 1024 / 24);
+    let typical =
+        "Implement the change described below, then run the tests.\n".repeat(50 * 1024 / 60);
+    let inputs: Vec<(&str, String, u64)> = vec![
+        ("F1 256 KiB letter run", "a".repeat(256 * 1024), 2),
+        ("F2 1 MiB lowercase run", "q".repeat(MIB), 2),
+        ("F3 8 MiB lowercase run", "z".repeat(8 * MIB), 8),
+        (
+            "F4 1 MiB whitespace then a letter",
+            " ".repeat(MIB) + "a",
+            2,
+        ),
+        ("F5 1 MiB minified JSON", json, 2),
+        ("F6 1 MiB base64", base64, 2),
+        ("F7 256 KiB unpunctuated CJK", cjk, 2),
+        ("F8 50 KB typical request", typical, 2),
+    ];
+    let mut meter = Meter::build().expect("the meter builds");
+    for (name, text, ceiling) in inputs {
+        let started = thread_cpu();
+        let counted = meter.count(&text);
+        let took = thread_cpu() - started;
+        eprintln!(
+            "start_token_meter {name}: {} bytes, {:?} tokens, {:?} cpu",
+            text.len(),
+            counted,
+            took
+        );
+        assert!(counted.is_some(), "{name} must count exactly");
+        if name.starts_with("F4") {
+            // The parity corpus's item 29: a backtracking engine fails here.
+            assert_eq!(counted, Some(8194), "{name}");
+        }
+        let ceiling = if cfg!(debug_assertions) {
+            ceiling * 4
+        } else {
+            ceiling
+        };
+        assert!(
+            took <= std::time::Duration::from_secs(ceiling),
+            "{name} took {took:?}"
+        );
+    }
+}

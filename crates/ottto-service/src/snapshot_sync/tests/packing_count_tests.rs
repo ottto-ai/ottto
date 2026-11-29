@@ -337,6 +337,9 @@ fn counted_cap_body(cache: bool, room: usize) -> SnapshotItem {
         item.cache_observations = None;
     }
     crate::snapshots::clear_counted_request_positions(&mut item);
+    // Sized without session-start token fields: they are shed first, and
+    // these cases measure the counted positions alone.
+    crate::snapshots::clear_start_tokens(&mut item);
     let pad = |item: &mut SnapshotItem, chars: usize| {
         item.session_display_name = Some("x".repeat(chars));
         item.snapshot_fingerprint =
@@ -346,6 +349,36 @@ fn counted_cap_body(cache: bool, room: usize) -> SnapshotItem {
     let bare = pad(&mut item, 0);
     assert_eq!(pad(&mut item, cap - room - bare), cap - room);
     item
+}
+
+/// [money] [behaviour] A body that fits the item cap only without its
+/// session-start token reason is sent without it, its counted positions
+/// kept; every other byte stays.
+#[test]
+fn start_tokens_shed_before_counted_positions_at_the_item_cap() {
+    let plain = with_counted_total(&counted_cap_body(true, 60));
+    let mut tokened = plain.clone();
+    tokened
+        .session_start
+        .get_or_insert_with(Default::default)
+        .start_tokens_unavailable = Some("request1_unproven");
+    let cap = crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
+    let refused = |item: &SnapshotItem| {
+        let request = counted_request(vec![item]);
+        crate::snapshots::snapshot_items_refused_at(&request, cap, |_| true)
+    };
+    assert!(refused(&plain).is_empty(), "the positions fit on their own");
+    assert_eq!(refused(&tokened), [0], "the token reason crosses the cap");
+    let (posts, _) = counted_pass(&[tokened.clone()], test_upload_progress());
+    assert_eq!(posts.len(), 1, "one POST, no refusal");
+    let sent = posts[0][0].clone();
+    assert!(!crate::snapshots::has_start_tokens(&sent));
+    assert!(crate::snapshots::has_counted_request_positions(&sent));
+    assert_eq!(
+        serde_json::to_value(&sent).unwrap(),
+        serde_json::to_value(&plain).unwrap(),
+        "every other byte stays"
+    );
 }
 
 /// `item` with a counted request total 45 wire bytes wide.
@@ -394,7 +427,9 @@ fn counted_pass(
                 // The bytes the POST carries: every body within the cap.
                 assert!(counted_wire_sizes(sent).iter().all(|bytes| *bytes <= cap));
                 posts.push(sent.snapshots.iter().copied().cloned().collect());
-                Ok(accept_batch_with(batch, |item| item.snapshot_fingerprint.as_str()))
+                Ok(accept_batch_with(batch, |item| {
+                    item.snapshot_fingerprint.as_str()
+                }))
             })
         },
         |_| Ok(()),
@@ -448,7 +483,10 @@ fn counted_positions_at_the_item_cap_never_refuse_or_offer() {
                 .clone()
         };
         let big = sent(&plain.snapshot_fingerprint);
-        assert!(!crate::snapshots::has_counted_request_positions(&big), "{label}");
+        assert!(
+            !crate::snapshots::has_counted_request_positions(&big),
+            "{label}"
+        );
         assert_eq!(
             serde_json::to_value(&big).unwrap(),
             serde_json::to_value(&plain).unwrap(),

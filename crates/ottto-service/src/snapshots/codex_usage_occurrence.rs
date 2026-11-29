@@ -465,6 +465,87 @@ fn native_record(value: &Value, session: Option<&str>) -> Option<NativeRecord> {
     })
 }
 
+/// Whether a usage object carries the two request-1 pairing fields as
+/// literal non-negative integers. A missing field is never read as 0 here: a
+/// renamed cached field would otherwise price cached reads as full input
+/// while the totals still agree.
+pub(in crate::snapshots) fn codex_pairing_literal(usage: &Value) -> Option<(u64, u64)> {
+    Some((
+        usage.get("input_tokens")?.as_u64()?,
+        usage.get("cached_input_tokens")?.as_u64()?,
+    ))
+}
+
+/// What one native usage line gives the request-1 pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::snapshots) enum NativePairing {
+    /// A strict native record of this session: (input, cached), a digest of
+    /// the whole occurrence (response id, turn id, usage and counter
+    /// interval: an exact replay digests alike, a conflicting same-id record
+    /// does not), and the hash of its turn id when it names one.
+    Half(u64, u64, [u8; 32], Option<u64>),
+    /// A native usage line of this session that the strict decoding refuses
+    /// (a pairing field missing, a bad counter interval or response id): the
+    /// request cannot be proven.
+    Incomplete,
+}
+
+/// Request-1 pairing evidence of a native usage record, by the money path's
+/// own strict decoding (read-only). `None` for a line that is not this
+/// session's native record, or one with no input.
+pub(in crate::snapshots) fn codex_native_pairing(
+    value: &Value,
+    session: Option<&str>,
+) -> Option<NativePairing> {
+    use sha2::Digest as _;
+    let Some(native) = native_record(value, session) else {
+        // A native line of another thread is not this start's; one of this
+        // session (or naming no thread) that the strict decoding refuses is.
+        let payload = value.get("payload");
+        let thread = payload
+            .and_then(|payload| payload.get("thread_id"))
+            .and_then(Value::as_str);
+        let other = match (thread, session) {
+            (Some(thread), Some(session)) => {
+                resolve_codex_identity(thread) != resolve_codex_identity(session)
+            }
+            _ => false,
+        };
+        // A record stating zero input is an estimate, as on the money path.
+        let zero_input = payload
+            .and_then(|payload| payload.get("usage"))
+            .and_then(|usage| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            == Some(0);
+        return (!other && !zero_input).then_some(NativePairing::Incomplete);
+    };
+    let (input, cached) = (native.usage[0], native.usage[1]);
+    (input > 0).then(|| {
+        NativePairing::Half(
+            input,
+            cached,
+            {
+                let mut digest = sha2::Sha256::new()
+                    .chain_update(b"ottto-codex-start-occurrence:v1\0")
+                    .chain_update((native.id.len() as u64).to_le_bytes())
+                    .chain_update(native.id.as_bytes());
+                let turn = native.turn_id.as_deref().unwrap_or("");
+                digest.update([u8::from(native.turn_id.is_some())]);
+                digest.update((turn.len() as u64).to_le_bytes());
+                digest.update(turn.as_bytes());
+                for value in native.usage.iter().chain(&native.after) {
+                    digest.update(value.to_le_bytes());
+                }
+                digest.finalize().into()
+            },
+            native
+                .turn_id
+                .as_deref()
+                .map(crate::snapshots::session_start::codex_turn_hash),
+        )
+    })
+}
+
 impl OccurrenceReducer {
     /// Coverage disposition (first match wins); returns the money it adds.
     fn cover(&mut self, native: &NativeRecord) -> T6 {

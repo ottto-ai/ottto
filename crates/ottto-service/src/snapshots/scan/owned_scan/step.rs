@@ -48,15 +48,22 @@ impl OwnedSourceScan {
     }
 
     fn step_inner(
-        self,
+        mut self,
         attribution_context: Option<&crate::session_attribution::SessionAttributionContext>,
     ) -> Result<OwnedSourceScanStep, crate::source_rotation::LocalRefusal> {
         let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(true);
         let _acquire_window = state_v2::telemetry::acquire_window(&self.index);
+        // The page's meter is lent to this step and handed back only to a
+        // Pending page; a completed, refused or unwound step drops it here.
+        let meter = crate::start_token_meter::Lend::open(std::mem::take(&mut self.start_meter));
         let mut result =
             crate::local_resource_diagnostics::jsonl::page(self.source.api_slug(), || {
                 self.step_inner_page(attribution_context)
             });
+        match &mut result {
+            Ok(OwnedSourceScanStep::Pending(scan)) => scan.start_meter = meter.close(),
+            _ => drop(meter),
+        }
         match &result {
             Ok(OwnedSourceScanStep::Pending(scan)) => state_v2::telemetry::acquired(&scan.index),
             Ok(OwnedSourceScanStep::Complete { index, .. }) => state_v2::telemetry::acquired(index),

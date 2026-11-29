@@ -63,7 +63,11 @@ file-system hint / periodic listing → select file → read new bytes from save
   wait is not read again. The freshness alarm ages unread transcript content; it carries no age
   for a side-only change. `codex_side_only_reselect` and `codex_side_only_first_binding` count
   selection decisions on unchanged rollouts whose stored head binding no longer matches; a held
-  created thread re-read because its hold memo's side facts moved is not counted there.
+  created thread re-read because its hold memo's side facts moved is not counted there. While the
+  walk's side-file census is incomplete the census flags (inside the binding) move every reached
+  head without a real side-fact change; those decisions count in
+  `codex_side_only_reselect_incomplete_census` instead, so `codex_side_only_reselect` stays 0
+  in a pass whose census is complete unless a real side fact moved.
 - **Selection.** Each pass picks files and a read mode (`transcript_acquisition.rs`). Tail, a read
   from the saved offset, is the normal mode, so bytes read track bytes appended. A Full read has a
   named cause (new or replaced file, missing or invalid saved result, a real edit) and is counted
@@ -101,7 +105,17 @@ file-system hint / periodic listing → select file → read new bytes from save
   ordinary first-read selection, reducer, modification-time age rules and decoded-byte page
   budget. Exact plaintext siblings win before either header opens. Decoder memory is funded
   inside the shared state-memory allowance; a refusal requeues the ordinary candidate with its
-  census and watcher flags. There is no separate archive queue, reservation, pacing or inventory
+  census and watcher flags. The start-token meter (`start_token_meter`) is not charged there:
+  it is its own fixed MeterBound line (build at most 48 MiB, held at most 40 MiB, at most two
+  per process: the sync lane and the continuation worker). Its o200k rank table is generated
+  at build time and linked as static bytes read in place; a lent meter holds only the
+  compiled pre-tokenizer pattern. A scan page lends it to each step, builds it on the first
+  count and drops it when the page completes. It is never stored in SharedCache, a cursor, a
+  Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its
+  upload, saves and waits, a continuation return or the end of a snapshot cycle. A meter in
+  a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
+  (about 28 bytes per piece byte, reserved up front) is freed when the count returns. A build or pattern failure
+  is token-only (`meter_unavailable`). There is no separate archive queue, reservation, pacing or inventory
   population/read-volume limit. A fresh-data page first fills up to half its slots with fresh
   plain rollouts in queue order, so a hinted archive backlog cannot hold recent sessions back;
   the remaining fresh work stays FIFO, archives included. Freshness and ordinary pages
@@ -489,11 +503,16 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   MCP start-server roster). The load skips its page and leaves it out of the stored fact
   count, and the next save drops it, so a later build then sees no roster for that file.
   Any other unknown fact kind or version still holds the file. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
-  extension) for a start a later build counted and sealed. This build keeps a sealed
-  extension of any layout (the header is the same in all), writes it back byte for byte
-  on every save and sends the request-1 breakdown it sealed (none when it proved none);
-  it drops a provisional one and writes v1. That build can therefore roll back to this one with no hold, no Full and no
-  change in what a sealed start sends. `codex_start_fact` counts staged v1 and v2 facts. An equal-size mtime move at or before the indexed read's nonzero ctime can
+  extension). This build writes v2 for every start it reads from its first owned header:
+  layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
+  breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.
+  A start a non-counting build began stays v1, sends today's breakdown and
+  `counted_before_update`. A later layout's sealed extension is kept opaque, byte for byte,
+  with its breakdown; a later provisional one is dropped. A Full read learns the stored
+  start first (`seed_full_job_template`) and never reconsiders a sent outcome: an equal
+  opening proof re-sends it if the meter fails, and a v1-begun start keeps its breakdown.
+  Rollback floor 0.1.265 (the first build that reads v2): rolling back to it or later holds
+  nothing and sends the same breakdown. `codex_start_fact` counts staged v1 and v2 facts. An equal-size mtime move at or before the indexed read's nonzero ctime can
   restore from that read's certificate when size and stored mtime bind it to the entry,
   births are known and equal, and both bounded sample digests match. This removes a
   whole-file read for retention touches; ordinary later writes still read Full. A first

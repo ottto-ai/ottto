@@ -204,6 +204,15 @@ pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut Sn
         accumulator.session_start.note_codex_session_meta(value);
     }
     accumulator.configure_codex_ownership(value);
+    // The start's token state opens at the file's first header once its
+    // fork classification is known, whether or not ownership is decided yet,
+    // so every route (legacy bootstrap or not) opens it the same way.
+    if string_eq_at(value, &["type"], "session_meta") {
+        let fork = accumulator.codex_is_fork;
+        accumulator
+            .session_start
+            .observe_codex_tokens_row(value, fork, None);
+    }
     if !accumulator.codex_record_is_owned(value) {
         return;
     }
@@ -215,6 +224,28 @@ pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut Sn
 }
 
 fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
+    // The start's token state sees the row before its opening content (so
+    // the input rules run before a block is counted) and seals after the
+    // row's usage admission.
+    let listening = accumulator.session_start.codex_tokens_listening();
+    if listening {
+        let fork = accumulator.codex_is_fork;
+        let session = string_eq_at(value, &["type"], "token_usage_record")
+            .then(|| accumulator.source_session_id.clone())
+            .flatten();
+        accumulator
+            .session_start
+            .observe_codex_tokens_row(value, fork, session.as_deref());
+    }
+    apply_codex_owned_row(value, accumulator);
+    if listening {
+        let first_turn = accumulator.first_turn_context_tokens;
+        accumulator.session_start.seal_codex_tokens(first_turn);
+    }
+}
+
+fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
+    let first_turn_unset = accumulator.first_turn_context_tokens.is_none();
     codex_opening_content(value, accumulator);
     if string_eq_at(value, &["type"], "turn_context") {
         if let Some(payload) = value.get("payload").and_then(Value::as_object) {
@@ -484,7 +515,25 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) 
             }
         }
         if let (Some(_), Some(last_usage)) = (admitted.as_ref(), last_usage.as_ref()) {
-            accumulator.session_start.note_codex_request(last_usage);
+            // Request 1's UI half: the literal pair, and whether this row
+            // is the one that set the first-turn total.
+            let literal = codex_last_usage_root(value)
+                .and_then(crate::snapshots::codex_usage_occurrence::codex_pairing_literal);
+            let set_first_turn =
+                first_turn_unset && accumulator.first_turn_context_tokens.is_some();
+            // The row's own model as usage admission reads it.
+            let model = string_at(value, &["token_count", "info", "model"])
+                .or_else(|| string_at(value, &["payload", "info", "model"]))
+                .or_else(|| string_at(value, &["payload", "model"]))
+                .map(|model| crate::snapshots::session_start::codex_model_index(&model));
+            accumulator.session_start.note_codex_request(
+                last_usage,
+                crate::snapshots::session_start::CodexUiHalf {
+                    literal,
+                    set_first_turn,
+                    model,
+                },
+            );
         }
         // A compaction's "after" is the first COUNTED request after it: exact
         // duplicates and re-emissions are not admitted. Same measure as

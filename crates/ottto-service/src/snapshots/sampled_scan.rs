@@ -194,6 +194,11 @@ pub(super) struct Context {
     /// (created thread, spawn family, identity conflict) moved since their
     /// last read, so this walk reads them again.
     pub(super) codex_side_only_reselect: usize,
+    /// The same while this walk's side-file census is incomplete: the
+    /// census flags are inside the binding, so every reached head moves
+    /// without a real side-fact change (admission then reads nothing).
+    /// Diagnostics only.
+    pub(super) codex_side_only_reselect_incomplete_census: usize,
     /// The same, for a head that stored no binding at all (for example one
     /// written before bindings were stored). Both count selection decisions.
     pub(super) codex_side_only_first_binding: usize,
@@ -201,7 +206,7 @@ pub(super) struct Context {
 }
 crate::heap_layout_bound::fields!(Context; cache, namespace,
     full_files, tail_files, unchanged_files, native_bytes, full_native_bytes, sample_bytes, full_reasons,
-    priority_replays, same_size_touch_proven, codex_side_only_reselect, codex_side_only_first_binding,
+    priority_replays, same_size_touch_proven, codex_side_only_reselect, codex_side_only_reselect_incomplete_census, codex_side_only_first_binding,
     admission);
 
 pub(super) struct Active {
@@ -298,6 +303,7 @@ impl OwnedSourceScan {
                 priority_replays: 0,
                 same_size_touch_proven: 0,
                 codex_side_only_reselect: 0,
+                codex_side_only_reselect_incomplete_census: 0,
                 codex_side_only_first_binding: 0,
                 admission: Default::default(),
             });

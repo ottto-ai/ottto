@@ -1197,6 +1197,8 @@ impl BaselineRelease {
 }
 impl Drop for BaselineRelease {
     fn drop(&mut self) {
+        // The end of a snapshot cycle, after every exit: nothing lent.
+        crate::start_token_meter::assert_no_meter("cycle end");
         if let Some((path, _)) = &self.0 {
             tail_route::discard_at_exit(path);
             let _ = with_state(path, |state| {

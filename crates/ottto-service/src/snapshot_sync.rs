@@ -1,4 +1,5 @@
 pub(crate) use self::lane::apply_source_control;
+// The money tests compare a kept v1 start's wire against a cold read.
 pub(crate) use self::lane::carry_snapshot_namespace;
 pub(crate) use self::lane::disable_snapshot_source;
 pub(crate) use self::lane::disable_sources_dropped_from_grant;
@@ -104,6 +105,8 @@ pub use self::telemetry_only::upload_local_health_projection_now;
 use self::telemetry_only::upload_local_health_projection_reporting;
 use self::telemetry_only::LocalHealthRefreshHeld;
 use self::telemetry_only::NoHeartbeatSource;
+#[cfg(test)]
+use crate::snapshots::sampled_scan::transition_fixture::money_oracle::kept_v1_pair;
 mod status;
 
 /// Rest-heap diagnostics: counted poison scopes and fingerprints, or None while busy.

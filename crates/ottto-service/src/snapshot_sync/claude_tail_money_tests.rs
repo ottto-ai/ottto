@@ -1319,7 +1319,7 @@ fn codex_case(legacy: bool, content: bool) {
         "a restarted Codex owner continues from the same committed heads"
     );
     assert!(tail_index.files.values().all(|e| e.codex_counting_v2));
-    let (a, b) = (other_wire(source, &tail), other_wire(source, &full));
+    let (a, b) = kept_v1_pair(legacy, other_wire(source, &tail), other_wire(source, &full));
     let d = other_wire(source, &restored);
     assert_eq!(a, b);
     assert_eq!(d, b, "restarted envelope differs from cold Full");

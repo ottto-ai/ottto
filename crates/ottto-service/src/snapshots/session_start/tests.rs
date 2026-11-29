@@ -4,9 +4,7 @@
 use super::*;
 use crate::codex_prelude_footprint;
 use crate::composition_kinds::shell::is_plain_path;
-use crate::session_attribution::{
-    SessionAttributionContext, SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
-};
+use crate::session_attribution::{SessionAttributionContext, SESSION_ATTRIBUTION_HMAC_KEY_VERSION};
 use crate::snapshots::{
     parse_claude_code_jsonl_file_with_title_metadata_and_attribution, parse_codex_jsonl_file,
     ClaudeTitleMetadata, SnapshotItem, SnapshotSource,
@@ -63,10 +61,7 @@ fn attribution_context(dir: &Path) -> SessionAttributionContext {
     .expect("attribution context")
 }
 
-fn parse_claude(
-    path: &Path,
-    attribution: Option<&SessionAttributionContext>,
-) -> Vec<SnapshotItem> {
+fn parse_claude(path: &Path, attribution: Option<&SessionAttributionContext>) -> Vec<SnapshotItem> {
     parse_claude_code_jsonl_file_with_title_metadata_and_attribution(
         path,
         "2026-10-18T10:05:00Z",
@@ -238,7 +233,11 @@ fn claude_mcp_fixture_lines() -> Vec<Value> {
 fn mcp_schemas_count_only_mcp_tools_sent_in_full() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-mcp");
     let path = dir.join("ss-claude-mcp.jsonl");
-    write_lines(&path, serde_json::from_str(CLAUDE_COMMON).unwrap(), claude_mcp_fixture_lines());
+    write_lines(
+        &path,
+        serde_json::from_str(CLAUDE_COMMON).unwrap(),
+        claude_mcp_fixture_lines(),
+    );
     let items = parse_claude(&path, Some(&attribution_context(&dir)));
     assert_start_verdict(&items[0], StartVerdict::Measured);
     let mut start = (*items[0].session_start.clone().expect("session_start")).clone();
@@ -295,7 +294,10 @@ fn mcp_schemas_are_unknown_without_a_recorded_request_one() {
         let path = dir.join(format!("ss-claude-{name}.jsonl"));
         write_lines(&path, serde_json::from_str(CLAUDE_COMMON).unwrap(), lines);
         let items = parse_claude(&path, None);
-        let start = items[0].session_start.clone().expect("the window is measured");
+        let start = items[0]
+            .session_start
+            .clone()
+            .expect("the window is measured");
         assert_eq!(start.start_chars_tools, None, "{name}");
         assert_eq!(start.start_chars_mcp_schemas, None, "{name}");
     }
@@ -327,12 +329,18 @@ fn mcp_schemas_survive_a_checkpoint_across_request_one() {
     let body = Enc::count_write(1 << 20, |e| staged.put(e)).unwrap();
     let mut without = staged.clone();
     without.mcp_schemas = None;
-    assert_eq!(Enc::count_write(1 << 20, |e| without.put(e)).unwrap(), body, "not in the body");
+    assert_eq!(
+        Enc::count_write(1 << 20, |e| without.put(e)).unwrap(),
+        body,
+        "not in the body"
+    );
     let restore = |fact: &[u8], with_mcp_schemas: bool| {
         let mut restored = SessionStartState::take(&mut Dec::new(&body)).unwrap();
         assert_eq!(restored.mcp_schemas, None);
         let mut d = Dec::new(fact);
-        restored.take_opening_fact(&mut d, with_mcp_schemas).unwrap();
+        restored
+            .take_opening_fact(&mut d, with_mcp_schemas)
+            .unwrap();
         d.finish().unwrap();
         observe(&mut restored, &lines[5..6]);
         restored
@@ -537,9 +545,8 @@ fn codex_fixture_yields_exact_session_start() {
             json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}),
         ],
     );
-    let items =
-        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "file-fingerprint".into())
-            .expect("parse");
+    let items = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "file-fingerprint".into())
+        .expect("parse");
     assert_start_verdict(&items[0], StartVerdict::Measured);
     let mut start = items[0].session_start.clone().expect("session_start");
     start.apply_upload_policy(true, false);
@@ -550,9 +557,10 @@ fn codex_fixture_yields_exact_session_start() {
         json!({
             "client_version": "0.160.0",
             "user_turn_count": 1,
-            // Codex input includes cached input; it logs no cache writes.
-            "first_request_uncached_input_tokens": 200,
-            "first_request_cache_read_tokens": 800,
+            // A tool output before request 1's first usage, and no native
+            // usage record: request 1 is unproven, so its breakdown is not
+            // sent (the signed change; before, 200 uncached and 800 read).
+            "start_tokens_unavailable": "request1_unproven",
             "opening_request_count": 3,
             "request_2_context_tokens": 1100,
             "request_3_context_tokens": 1200,
@@ -619,8 +627,8 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
         ];
         if malformed {
             let mut row = codex_message("user", &[("user.text", "x")]);
-            row["payload"]["internal_chat_message_metadata_passthrough"]
-                ["content_item_kinds"] = json!([7]);
+            row["payload"]["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
+                json!([7]);
             rows.insert(6, row);
         }
         rows
@@ -658,8 +666,7 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
         }
     );
     let path = write_codex(&dir, CODEX_SESSION, rows(false));
-    let items =
-        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse");
+    let items = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse");
     let mut start = items[0].session_start.clone().expect("session_start");
     assert_eq!(start.start_chars_system, Some(read.base_instructions_chars));
     assert_eq!(
@@ -687,8 +694,7 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
     assert!(read.blocks_incomplete);
     assert!(decoded(&rows(true)).blocks_incomplete);
     let path = write_codex(&dir, "019e253c-7777-7000-9000-bbbbbbbbbbbb", rows(true));
-    let items =
-        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse");
+    let items = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse");
     let start = items[0].session_start.clone().expect("session_start");
     assert_eq!(start.start_parts_method, None);
     assert_eq!(start.opening_request_count, Some(2));
@@ -704,10 +710,17 @@ fn measured_codex_state(agents_md: &str, requests: usize) -> SessionStartState {
     );
     state.note_user_turn();
     for _ in 0..requests {
-        state.note_codex_request(&UsageTotals {
-            input_tokens: 10,
-            ..UsageTotals::default()
-        });
+        state.note_codex_request(
+            &UsageTotals {
+                input_tokens: 10,
+                ..UsageTotals::default()
+            },
+            CodexUiHalf {
+                literal: Some((10, 0)),
+                set_first_turn: true,
+                model: None,
+            },
+        );
     }
     state
 }
@@ -716,6 +729,12 @@ fn measured_codex_state(agents_md: &str, requests: usize) -> SessionStartState {
 fn forks_and_copied_prefixes_keep_only_client_version() {
     let only_version = Some(SnapshotSessionStart {
         client_version: Some("0.160.0".to_string()),
+        ..SnapshotSessionStart::default()
+    });
+    // A Codex fork or copy also says why it has no token counts.
+    let not_fresh = Some(SnapshotSessionStart {
+        client_version: Some("0.160.0".to_string()),
+        start_tokens_unavailable: Some("not_fresh_start"),
         ..SnapshotSessionStart::default()
     });
     let fresh = measured_codex_state("", 1)
@@ -731,13 +750,13 @@ fn forks_and_copied_prefixes_keep_only_client_version() {
             Some(&SALT),
             None
         ),
-        only_version
+        not_fresh
     );
     let mut copied = measured_codex_state("", 1);
     copied.note_inherited_prefix();
     assert_eq!(
         copied.finish(true, None, CODEX_PARTS_METHOD, None, Some(&SALT), None),
-        only_version
+        not_fresh
     );
     assert_eq!(fresh.inherited(), only_version);
     // Nothing measured: the field is omitted.
@@ -808,14 +827,14 @@ fn full_parser_forks_keep_only_client_version() {
             .collect::<String>(),
     )
     .expect("write fork fixture");
-    let items =
-        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse");
+    let items = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse");
     assert!(!items.is_empty());
     for item in items {
         assert_eq!(
             item.session_start.as_deref(),
             Some(&SnapshotSessionStart {
                 client_version: Some("0.160.0".to_string()),
+                start_tokens_unavailable: Some("not_fresh_start"),
                 ..SnapshotSessionStart::default()
             })
         );
@@ -891,15 +910,15 @@ fn copied_codex_prelude_keeps_only_client_version() {
             codex_token_count((1000, 800, 50), (1000, 800, 50)),
         ],
     );
-    let items =
-        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "file-fingerprint".into())
-            .expect("parse");
+    let items = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "file-fingerprint".into())
+        .expect("parse");
     assert!(!items.is_empty());
     for item in items {
         assert_eq!(
             item.session_start.as_deref(),
             Some(&SnapshotSessionStart {
                 client_version: Some("0.160.0".to_string()),
+                start_tokens_unavailable: Some("not_fresh_start"),
                 ..SnapshotSessionStart::default()
             })
         );
@@ -927,9 +946,8 @@ fn codex_first_turn_without_cumulative_usage_omits_first_request_parts() {
                 "model": "gpt-5.5"}}}),
         ],
     );
-    let items =
-        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "file-fingerprint".into())
-            .expect("parse");
+    let items = parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "file-fingerprint".into())
+        .expect("parse");
     assert_eq!(items[0].first_turn_context_tokens, Some(100));
     let start = items[0].session_start.clone().expect("session_start");
     assert_eq!(start.opening_request_count, Some(1));
@@ -1057,8 +1075,7 @@ fn held_state_stays_within_its_capacity_budget() {
     let frozen = crate::heap_layout_bound::bound(&state, usize::MAX).expect("layout");
     assert!(
         frozen
-            <= MAX_HELD_COLLECTION_BYTES + MAX_HELD_INSTRUCTION_BYTES
-                - MAX_CODEX_AGENTS_MD_BYTES,
+            <= MAX_HELD_COLLECTION_BYTES + MAX_HELD_INSTRUCTION_BYTES - MAX_CODEX_AGENTS_MD_BYTES,
         "frozen {frozen}"
     );
 }
@@ -1148,9 +1165,7 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
             {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}})
     };
     let mut state = SessionStartState {
-        instructions: Some(
-            "Notes live in customer-plan.md, plan.md and docs/guide.md".to_string(),
-        ),
+        instructions: Some("Notes live in customer-plan.md, plan.md and docs/guide.md".to_string()),
         ..SessionStartState::default()
     };
     state.observe_claude_line(&bash("t1", "cat docs/guide.md"), 1, Some(cwd));
@@ -1379,14 +1394,23 @@ fn session_start_cost_receipt() {
                 if parser.codex_ownership_boundary == CodexOwnershipBoundary::AllLocal {
                     shadow.observe_codex_line(value, parser.workspace_path.as_deref());
                     if let Some(usage) = codex_last_usage(value) {
-                        shadow.note_codex_request(&usage);
+                        let literal = crate::snapshots::codex_last_usage_root(value).and_then(
+                            crate::snapshots::codex_usage_occurrence::codex_pairing_literal,
+                        );
+                        shadow.note_codex_request(
+                            &usage,
+                            CodexUiHalf {
+                                literal,
+                                set_first_turn: true,
+                                model: None,
+                            },
+                        );
                     }
                 }
             }
             total.shadow += started.elapsed();
             if !shadow.frozen {
-                peak =
-                    peak.max(crate::heap_layout_bound::bound(&shadow, usize::MAX).unwrap_or(0));
+                peak = peak.max(crate::heap_layout_bound::bound(&shadow, usize::MAX).unwrap_or(0));
             }
         }
         if source == SnapshotSource::ClaudeCode {
@@ -1397,9 +1421,10 @@ fn session_start_cost_receipt() {
                 .cloned()
                 .collect::<Vec<_>>();
             responses.sort_by_key(|response| response.sequence);
-            for response in responses.into_iter().filter_map(|response| {
-                response.resolve_with(&parser.claude_responses.selectors)
-            }) {
+            for response in responses
+                .into_iter()
+                .filter_map(|response| response.resolve_with(&parser.claude_responses.selectors))
+            {
                 shadow.note_claude_response(
                     response.sequence,
                     &response.usage,
@@ -1476,9 +1501,7 @@ fn opening_call_ids_are_the_only_l_span_and_request_keys_are_digests() {
     assert!(state.calls.contains_key("call_CANARYSPLITcx"));
     state.claude_blob(&json!({"hash": "blob-RAWKEY", "message": {"role": "user",
         "content": [{"type": "text", "text": "hello"}]}}));
-    state.claude_shape(
-        &json!({"shapeHash": "shape-RAWKEY", "shape": {"system": [], "tools": []}}),
-    );
+    state.claude_shape(&json!({"shapeHash": "shape-RAWKEY", "shape": {"system": [], "tools": []}}));
     assert!(state
         .claude_blobs
         .contains_key(&ClaudeRequestKey::blob("blob-RAWKEY")));
@@ -1582,19 +1605,19 @@ fn config_digest_is_content_and_never_reaches_a_record_body() {
             // The prelude is its own session fact: it round-trips in full.
             assert!(state.has_codex_prelude(), "{name}");
             assert!(decoded.codex_prelude.is_none(), "{name}: the body drops it");
-            let prelude =
-                Enc::count_write(1 << 20, |e| state.put_codex_prelude_fact(e)).unwrap();
+            let prelude = Enc::count_write(1 << 20, |e| state.put_codex_prelude_fact(e)).unwrap();
             let mut d = Dec::new(&prelude);
             decoded.take_codex_prelude_fact(&mut d).unwrap();
             d.finish().unwrap();
-            let again =
-                Enc::count_write(1 << 20, |e| decoded.put_codex_prelude_fact(e)).unwrap();
+            let again = Enc::count_write(1 << 20, |e| decoded.put_codex_prelude_fact(e)).unwrap();
             assert_eq!(again, prelude, "{name}");
         }
         assert!(state.has_opening_fact(), "{name}");
         let fact = Enc::count_write(1 << 20, |e| state.put_opening_fact(e)).unwrap();
         let mut d = Dec::new(&fact);
-        decoded.take_opening_fact(&mut d, state.has_mcp_schemas()).unwrap();
+        decoded
+            .take_opening_fact(&mut d, state.has_mcp_schemas())
+            .unwrap();
         d.finish().unwrap();
         assert_eq!(
             decoded.config_digest.map(ConfigDigest::to_bytes),
@@ -1605,4 +1628,471 @@ fn config_digest_is_content_and_never_reaches_a_record_body() {
         assert_eq!(again, fact, "{name}");
         assert_eq!(body(&decoded), encoded, "{name}");
     }
+}
+
+fn codex_native_usage(session: &str, input: u64, cached: u64) -> Value {
+    let usage = json!({"input_tokens": input, "cached_input_tokens": cached,
+        "cache_write_input_tokens": 0, "output_tokens": 50, "reasoning_output_tokens": 0,
+        "total_tokens": input + 50});
+    json!({"type": "token_usage_record", "payload": {"thread_id": session,
+        "response_id": "resp-1", "turn_id": "turn-1", "usage": usage,
+        "thread_token_usage": usage}})
+}
+
+/// A fresh `codex_exec` start on a counted model whose request 1 is proven
+/// by its native usage record and the admitted `token_count`.
+fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "session_meta", "payload": {"id": session, "cwd": "/w/repo",
+            "cli_version": "0.165.0", "originator": originator, "model_provider": "openai",
+            "base_instructions": {"text": "You are a coding agent."}}}),
+        json!({"type": "turn_context", "payload": {"turn_id": "turn-1", "model": "gpt-5.6-sol"}}),
+        codex_message(
+            "developer",
+            &[
+                (
+                    codex_prelude_footprint::BASE_INSTRUCTIONS_KIND,
+                    "You are a coding agent.",
+                ),
+                ("permissions.instructions", "<permissions>p</permissions>"),
+            ],
+        ),
+        codex_message("user", &[("user.text", "fix the failing test")]),
+        json!({"type": "world_state", "payload": {"full": true, "state": {
+            "agents_md": {"directory": "/w/repo", "text": "Use the repo's tests."}}}}),
+        json!({"type": "response_item", "payload": {"type": "reasoning", "summary": []}}),
+        codex_call("c1"),
+        codex_native_usage(session, 1000, 800),
+        json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
+        {
+            // The admitted row names the context's model.
+            let mut row = codex_token_count((1000, 800, 50), (1000, 800, 50));
+            row["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+            row
+        },
+    ]
+}
+
+/// [money] A proven `codex_exec` start sends the exact token group beside
+/// today's breakdown, which it keeps unchanged; a gated one sends today's
+/// breakdown and its reason; an unproven one sends the reason and no
+/// breakdown.
+#[test]
+fn a_proven_codex_exec_start_sends_its_token_group_and_todays_breakdown() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-tokens");
+    let parse = |rows: Vec<Value>, name: &str| {
+        let path = write_codex(&dir, name, rows);
+        crate::start_token_meter::with_test_lend(|| {
+            parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
+        })
+        .remove(0)
+        .session_start
+        .expect("session_start")
+    };
+    let counted = parse(
+        counted_codex_rows(CODEX_SESSION, "codex_exec"),
+        CODEX_SESSION,
+    );
+    assert_eq!(counted.first_request_uncached_input_tokens, Some(200));
+    assert_eq!(counted.first_request_cache_read_tokens, Some(800));
+    assert_eq!(counted.start_tokens_unavailable, None);
+    assert_eq!(counted.start_tokens_method, Some("o200k_base_v1"));
+    let system = crate::start_token_meter::count_for_test("You are a coding agent.").unwrap();
+    assert_eq!(counted.start_tokens_system, Some(system));
+    assert_eq!(
+        counted.start_tokens_prompt,
+        crate::start_token_meter::count_for_test("fix the failing test")
+    );
+    for part in [
+        counted.start_tokens_instructions,
+        counted.start_tokens_skills,
+        counted.start_tokens_mcp_names,
+        counted.start_tokens_hooks_env,
+        counted.start_tokens_other,
+    ] {
+        assert!(part.is_some(), "all seven or none");
+    }
+    // Desktop is gated: today's breakdown, and the reason.
+    let desktop = "019e253c-7777-7000-9000-cccccccccccc";
+    let gated = parse(counted_codex_rows(desktop, "Codex Desktop"), desktop);
+    assert_eq!(gated.first_request_uncached_input_tokens, Some(200));
+    assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
+    assert_eq!(gated.start_tokens_method, None);
+    // No native record before a second request: unproven, no breakdown.
+    let uncounted = "019e253c-7777-7000-9000-dddddddddddd";
+    let mut rows = counted_codex_rows(uncounted, "codex_exec");
+    rows.retain(|row| row["type"] != "token_usage_record");
+    rows.push(codex_call("c2"));
+    rows.push(codex_token_count((2100, 1800, 80), (1100, 1000, 30)));
+    let unproven = parse(rows, uncounted);
+    assert_eq!(unproven.first_request_uncached_input_tokens, None);
+    assert_eq!(unproven.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(unproven.start_tokens_method, None);
+}
+
+/// [money] Request 1 is proven only when both halves carry `input_tokens`
+/// and `cached_input_tokens` literally. A renamed cached field is never read
+/// as 0 for pairing, even where the other spelling gives agreeing totals.
+#[test]
+fn a_half_without_the_literal_cached_field_is_unproven() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-cached-field");
+    let parse = |rows: Vec<Value>, name: &str| {
+        let path = write_codex(&dir, name, rows);
+        crate::start_token_meter::with_test_lend(|| {
+            parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
+        })
+        .remove(0)
+        .session_start
+        .expect("session_start")
+    };
+    let renamed = json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800},
+        "cache_write_input_tokens": 0, "output_tokens": 50, "reasoning_output_tokens": 0,
+        "total_tokens": 1050});
+    // The UI half: its last usage names the cached reads another way.
+    let ui = "019e253c-7777-7000-9000-eeeeeeeeeeee";
+    let mut rows = counted_codex_rows(ui, "codex_exec");
+    let last = rows.len() - 1;
+    rows[last]["payload"]["info"]["last_token_usage"] = renamed.clone();
+    let start = parse(rows, ui);
+    assert_eq!(start.first_request_uncached_input_tokens, None, "UI half");
+    assert_eq!(start.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(start.start_tokens_method, None);
+    // The native half: its usage lacks the literal cached field.
+    let native = "019e253c-7777-7000-9000-ffffffffffff";
+    let mut rows = counted_codex_rows(native, "codex_exec");
+    for row in &mut rows {
+        if row["type"] == "token_usage_record" {
+            row["payload"]["usage"] = renamed.clone();
+        }
+    }
+    let start = parse(rows, native);
+    assert_eq!(
+        start.first_request_uncached_input_tokens, None,
+        "native half"
+    );
+    assert_eq!(start.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(start.start_tokens_method, None);
+}
+
+fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSessionStart> {
+    let path = write_codex(dir, name, rows);
+    crate::start_token_meter::with_test_lend(|| {
+        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
+    })
+    .into_iter()
+    .next()
+    .unwrap_or_else(|| panic!("{name}: no item"))
+    .session_start
+    .unwrap_or_else(|| panic!("{name}: no session_start"))
+}
+
+fn assert_unproven(start: &SnapshotSessionStart, label: &str) {
+    assert_eq!(start.first_request_uncached_input_tokens, None, "{label}");
+    assert_eq!(start.first_request_cache_read_tokens, None, "{label}");
+    assert_eq!(
+        start.start_tokens_unavailable,
+        Some("request1_unproven"),
+        "{label}"
+    );
+    assert_eq!(start.start_tokens_method, None, "{label}");
+    assert_eq!(start.start_tokens_prompt, None, "{label}");
+}
+
+/// [money] Request 1 pairs one request's two halves only: an alias cached
+/// value, a bare last-usage row that set the first-turn total, a new task,
+/// a native turn that is not the UI's, or a refused native record (with no
+/// tool output to fence it otherwise) each leave it unproven; an exact
+/// replay of the native record does not.
+#[test]
+fn request_1_pairs_only_one_requests_literal_halves() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-pairing-bounds");
+    let row_index = |rows: &[Value], kind: &str| {
+        rows.iter()
+            .position(|row| row["type"] == kind || row["payload"]["type"] == kind)
+            .unwrap()
+    };
+    // The literal cached value disagrees with the alias the money path reads.
+    let session = "019e253c-7777-7000-9000-000000000001";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let last = rows.len() - 1;
+    rows[last]["payload"]["info"]["last_token_usage"]["cache_read_tokens"] = json!(0);
+    // The native half agrees with the alias, not the literal: only the
+    // literal comparison catches it.
+    for row in &mut rows {
+        if row["type"] == "token_usage_record" {
+            row["payload"]["usage"]["cached_input_tokens"] = json!(0);
+            row["payload"]["thread_token_usage"]["cached_input_tokens"] = json!(0);
+        }
+    }
+    assert_unproven(
+        &parse_codex_start(&dir, session, rows),
+        "alias cached value",
+    );
+    // A bare last-usage row set the first-turn total before the admitted one.
+    let session = "019e253c-7777-7000-9000-000000000002";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = row_index(&rows, "token_usage_record");
+    rows.insert(
+        native,
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 0, "cached_input_tokens": 0,
+                "output_tokens": 0},
+            "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0,
+                "output_tokens": 5}}}}),
+    );
+    assert_unproven(
+        &parse_codex_start(&dir, session, rows),
+        "bare watermark row",
+    );
+    // The native record names another turn.
+    let session = "019e253c-7777-7000-9000-000000000004";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = row_index(&rows, "token_usage_record");
+    rows[native]["payload"]["turn_id"] = json!("turn-9");
+    assert_unproven(&parse_codex_start(&dir, session, rows), "native turn");
+    // A refused native record, then a valid one, and no tool output between.
+    let session = "019e253c-7777-7000-9000-000000000005";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    rows.retain(|row| row["payload"]["type"] != "function_call_output");
+    let native = row_index(&rows, "token_usage_record");
+    let mut refused = rows[native].clone();
+    refused["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    rows.insert(native, refused);
+    assert_unproven(&parse_codex_start(&dir, session, rows), "refused native");
+    // The same native record twice is one half: still proven.
+    let session = "019e253c-7777-7000-9000-000000000006";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = row_index(&rows, "token_usage_record");
+    let again = rows[native].clone();
+    rows.insert(native + 1, again);
+    let start = parse_codex_start(&dir, session, rows);
+    assert_eq!(
+        start.first_request_uncached_input_tokens,
+        Some(200),
+        "replay"
+    );
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "replay");
+}
+
+/// [money] A new task between the two halves fences request 1.
+#[test]
+fn a_new_task_between_the_halves_fences_request_1() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-task-fence");
+    let session = "019e253c-7777-7000-9000-000000000003";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let last = rows.len() - 1;
+    rows.insert(
+        last,
+        json!({"type": "event_msg", "payload": {"type": "task_started"}}),
+    );
+    assert_unproven(&parse_codex_start(&dir, session, rows), "task_started");
+}
+
+/// A group needs a supported model named before input closed.
+#[test]
+fn a_start_with_no_model_evidence_sends_no_group() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-model-evidence");
+    let session = "019e253c-7777-7000-9000-000000000007";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    rows.retain(|row| row["type"] != "turn_context");
+    let start = parse_codex_start(&dir, session, rows);
+    assert_eq!(start.start_tokens_method, None);
+    assert_eq!(start.start_tokens_unavailable, Some("model_not_supported"));
+    // The pairing itself is proven: today's breakdown stays.
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
+}
+
+/// [money] A start an earlier build began (a version 1 fact) leaves that
+/// state only for a proven group; an early fence keeps it, so finish sends
+/// today's rule for the final prefix, never a breakdown decided earlier.
+#[test]
+fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
+    use crate::snapshots::{apply_codex_line, SnapshotAccumulator, SnapshotSource};
+    let state_after_seed = |rows: Vec<Value>, stored_header: &Value| {
+        let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
+        // A stored v1 fact, of the session `stored_header` names.
+        let mut stored = SessionStartState::default();
+        stored.note_codex_session_meta(stored_header);
+        stored.set_codex_tokens_for_test(CodexStartTokens::RestoredV1);
+        acc.session_start.seed_codex_tokens_from(&stored);
+        crate::start_token_meter::with_test_lend(|| {
+            for row in &rows {
+                apply_codex_line(row, &mut acc);
+            }
+        });
+        let state = acc.session_start.codex_tokens_for_test();
+        let first_turn = acc.first_turn_context_tokens;
+        let wire = (*std::mem::take(&mut acc.session_start))
+            .finish(true, first_turn, CODEX_PARTS_METHOD, None, None, None)
+            .expect("a start");
+        (state, wire)
+    };
+    let state_after = |rows: Vec<Value>| {
+        let header = rows[0].clone();
+        state_after_seed(rows, &header)
+    };
+    // Today's (base) first-request split, from the rows alone: the first
+    // admitted request's input less its cached reads, and the reads.
+    let base = |rows: &[Value]| {
+        rows.iter()
+            .find_map(|row| {
+                let last = row.pointer("/payload/info/last_token_usage")?;
+                let input = last["input_tokens"].as_u64()?;
+                let cached = last["cached_input_tokens"].as_u64()?;
+                Some((Some(input - cached), Some(cached)))
+            })
+            .expect("a request")
+    };
+    let split = |wire: &SnapshotSessionStart| {
+        (
+            wire.first_request_uncached_input_tokens,
+            wire.first_request_cache_read_tokens,
+        )
+    };
+    let session = "019e253c-7777-7000-9000-000000000008";
+    let rows = counted_codex_rows(session, "codex_exec");
+    let (proven, wire) = state_after(rows.clone());
+    assert!(
+        matches!(proven, CodexStartTokens::Sealed(_)),
+        "a proven group: {proven:?}"
+    );
+    assert_eq!(split(&wire), base(&rows), "the group keeps the base split");
+    assert_eq!(wire.start_tokens_method, Some("o200k_base_v1"));
+    // Tool output before either half fences early; the UI half comes later.
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = rows
+        .iter()
+        .position(|row| row["type"] == "token_usage_record")
+        .unwrap();
+    rows.insert(
+        native,
+        json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
+    );
+    let (fenced, wire) = state_after(rows.clone());
+    assert_eq!(fenced, CodexStartTokens::RestoredV1);
+    assert_eq!(wire.start_tokens_unavailable, Some("counted_before_update"));
+    assert_eq!(
+        split(&wire),
+        base(&rows),
+        "today's rule for the final prefix"
+    );
+    // Another session's fact at the same path (same directory and start
+    // second): the seed is dropped and the fresh start, unproven, omits the
+    // split the base build sends for this prefix.
+    let mut other = rows[0].clone();
+    other["payload"]["id"] = json!("019e253c-7777-7000-9000-0000000000ff");
+    let (fresh, wire) = state_after_seed(rows.clone(), &other);
+    assert!(
+        matches!(fresh, CodexStartTokens::Sealed(_)),
+        "a seed from another session does not apply"
+    );
+    assert_eq!(
+        base(&rows),
+        (Some(200), Some(800)),
+        "the base split is present"
+    );
+    assert_eq!(wire.start_tokens_unavailable, Some("request1_unproven"));
+    assert_eq!(
+        split(&wire),
+        (None, None),
+        "the fresh failing start omits it"
+    );
+}
+
+/// A close only the opening saw (another thread's native record) is a
+/// disagreement: no group, and the proven breakdown stays.
+#[test]
+fn a_close_only_the_opening_saw_is_unsupported_input() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-close-disagreement");
+    let session = "019e253c-7777-7000-9000-00000000000c";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let reasoning = rows
+        .iter()
+        .position(|row| row["payload"]["type"] == "reasoning")
+        .unwrap();
+    let mut other = codex_native_usage("019e253c-7777-7000-9000-0000000000ee", 500, 0);
+    other["payload"]["response_id"] = json!("resp-other");
+    rows.insert(reasoning, other);
+    let start = parse_codex_start(&dir, session, rows);
+    assert_eq!(start.start_tokens_method, None);
+    assert_eq!(start.start_tokens_unavailable, Some("input_not_supported"));
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
+}
+
+/// [money] A native-first pair keeps its record's turn: a later context for
+/// another turn fences; and a second record with the same response id but
+/// different usage is a conflict, not a replay.
+#[test]
+fn a_native_turn_and_a_same_id_conflict_fence_request_1() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-native-turn");
+    // No turn id before close; the native record names turn-1; a later
+    // context names turn-2.
+    let session = "019e253c-7777-7000-9000-000000000009";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    for row in &mut rows {
+        if row["type"] == "turn_context" {
+            row["payload"].as_object_mut().unwrap().remove("turn_id");
+        }
+    }
+    let native = rows
+        .iter()
+        .position(|row| row["type"] == "token_usage_record")
+        .unwrap();
+    rows.insert(
+        native + 1,
+        json!({"type": "turn_context", "payload": {"turn_id": "turn-2", "model": "gpt-5.6-sol"}}),
+    );
+    assert_unproven(&parse_codex_start(&dir, session, rows), "late turn");
+    // The same response id again with another output count.
+    let session = "019e253c-7777-7000-9000-00000000000a";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = rows
+        .iter()
+        .position(|row| row["type"] == "token_usage_record")
+        .unwrap();
+    let mut conflict = rows[native].clone();
+    conflict["payload"]["usage"]["output_tokens"] = json!(51);
+    conflict["payload"]["usage"]["total_tokens"] = json!(1051);
+    conflict["payload"]["thread_token_usage"] = conflict["payload"]["usage"].clone();
+    rows.insert(native + 1, conflict);
+    assert_unproven(&parse_codex_start(&dir, session, rows), "same-id conflict");
+}
+
+/// [money] The production scan route lends the meter: a proven `codex_exec`
+/// start read by a Codex root scan (no direct parse, no test lend) sends its
+/// token group.
+#[test]
+fn a_root_scan_lends_the_meter_and_counts_a_proven_start() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-scan-route");
+    let sessions = dir.join(".codex/sessions");
+    let day = sessions.join("2026/10/18");
+    std::fs::create_dir_all(&day).expect("create sessions");
+    let session = "019e253c-7777-7000-9000-00000000000b";
+    write_codex(&day, session, counted_codex_rows(session, "codex_exec"));
+    let mut index = crate::snapshots::ScanIndex::default();
+    let scan = crate::snapshots::scan_source_roots_with_limit_and_attribution(
+        SnapshotSource::Codex,
+        std::slice::from_ref(&sessions),
+        &mut index,
+        "2026-10-18T10:05:00Z",
+        crate::snapshots::BACKFILL_WINDOW_DAYS,
+        crate::snapshots::MAX_BACKFILL_FILES_PER_SOURCE,
+        None,
+        None,
+        &[],
+        false,
+    )
+    .expect("scan the Codex root");
+    assert_eq!(scan.discovered_file_count, 1, "{scan:#?}");
+    let start = scan
+        .snapshots
+        .iter()
+        .find_map(|item| item.session_start.as_ref())
+        .unwrap_or_else(|| panic!("no session start: {scan:#?}"));
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
+    assert_eq!(start.start_tokens_unavailable, None);
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
 }
