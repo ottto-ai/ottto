@@ -222,6 +222,13 @@ fn normalized(name: &str) -> String {
             'ſ' => &['s'],
             'K' => &['k'],
             'İ' => &['i', '\u{307}'],
+            'ŉ' => &['\u{2bc}', 'n'],
+            'ǰ' => &['j', '\u{30c}'],
+            'ẖ' => &['h', '\u{331}'],
+            'ẗ' => &['t', '\u{308}'],
+            'ẘ' => &['w', '\u{30a}'],
+            'ẙ' => &['y', '\u{30a}'],
+            'ẚ' => &['a', '\u{2be}'],
             _ => std::slice::from_ref(&ch),
         };
         for ch in folded {
@@ -291,7 +298,8 @@ impl McpRoster {
             || self.staged.as_ref().is_some_and(|staged| {
                 self.rows.rows.len() + staged.rows.len() >= MAX_ROWS
                     && !staged.rows.iter().any(|row| row.name == name)
-                    && Self::distinct_rows(&self.rows.rows, staged) >= MAX_ROWS
+                    && (staged.rows_saturated
+                        || Self::distinct_rows(&self.rows.rows, staged) >= MAX_ROWS)
             })
         {
             self.saturate();
@@ -328,11 +336,11 @@ impl McpRoster {
                     .zip(blocks)
                     .filter_map(|(name, block)| Some((name.as_str()?, block.as_str()?)))
                 {
-                    if let Some(row) = self.row(&local_name(name), true) {
-                        if row.metrics.instructions_chars.is_none() {
-                            row.metrics.instructions_chars = Some(units(block));
-                            self.changed = true;
-                        }
+                    if let Some(row) = self.row(&local_name(name), true)
+                        && row.metrics.instructions_chars.is_none()
+                    {
+                        row.metrics.instructions_chars = Some(units(block));
+                        self.changed = true;
                     }
                 }
             }
@@ -388,7 +396,8 @@ impl McpRoster {
         } else if staged.rows.len() == MAX_ROWS
             || self.rows.rows.len() + staged.rows.len() >= MAX_ROWS
                 && row_position(&self.rows.rows, &name_key, false).is_none()
-                && Self::distinct_rows(&self.rows.rows, staged) >= MAX_ROWS
+                && (staged.rows_saturated
+                    || Self::distinct_rows(&self.rows.rows, staged) >= MAX_ROWS)
         {
             staged.rows_saturated = true;
             return;
@@ -473,10 +482,10 @@ impl McpRoster {
             {
                 if let Some(blocks) = crate::codex_prelude_footprint::labeled_message(payload) {
                     for (block, kind) in blocks.0.iter().zip(blocks.1) {
-                        if kind.as_str() == Some("tools.deferred_namespaces") {
-                            if let Some(text) = str_at(block, "text") {
-                                self.codex_block(text, opening);
-                            }
+                        if kind.as_str() == Some("tools.deferred_namespaces")
+                            && let Some(text) = str_at(block, "text")
+                        {
+                            self.codex_block(text, opening);
                         }
                     }
                 }
@@ -567,10 +576,11 @@ impl McpRoster {
     fn codex_namespace(&mut self, name: &str, chars: Option<u64>, opening: bool) {
         let name = local_name(name);
         let existing = self.rows.rows.iter().any(|row| row.name == name.as_ref());
+        let world_tools = self.world_tools;
         if let Some(row) = self.row(&name, false) {
             if opening {
                 let chars = chars.or(row.metrics.deferred_chars).or(Some(0));
-                if row.metrics.deferred_chars.is_none() || self.world_tools {
+                if row.metrics.deferred_chars.is_none() || world_tools {
                     let changed = row.metrics.deferred_chars != chars;
                     row.metrics.deferred_chars = chars;
                     self.changed |= changed;
@@ -759,7 +769,7 @@ impl Durable for McpRoster {
         if !hashes.windows(2).all(|window| window[0] < window[1]) {
             return Err(Corrupt);
         }
-        let staged = Option::<StagedShape>::take(d)?;
+        let staged = <Option<StagedShape> as Durable>::take(d)?;
         if staged.as_ref().is_some_and(|staged| {
             staged.rows.len() > MAX_ROWS
                 || Self::distinct_rows(&rows, staged) > MAX_ROWS
