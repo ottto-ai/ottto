@@ -1,0 +1,110 @@
+{
+  "schema": "mcp-start-server-names-v1",
+  "vectors": [
+    {
+      "name": "github",
+      "expect": "named",
+      "why": "plain word"
+    },
+    {
+      "name": "claude_ai_Slack",
+      "expect": "named",
+      "why": "claude.ai connector spelling, word after the prefix"
+    },
+    {
+      "name": "linear-server",
+      "expect": "named",
+      "why": "word with a dash"
+    },
+    {
+      "name": "Context7",
+      "expect": "named",
+      "why": "one digit, no hex run"
+    },
+    {
+      "name": "build2026release",
+      "expect": "named",
+      "why": "digits but no 12 hex run (r, l, s break it)"
+    },
+    {
+      "name": "abcdefabcdef",
+      "expect": "named",
+      "why": "12 hex letters with no digit"
+    },
+    {
+      "name": "acct-0a1b2c3d4e5",
+      "expect": "named",
+      "why": "an 11 hex run is too short"
+    },
+    {
+      "name": "claude_ai_0a1b2c3d4e5",
+      "expect": "named",
+      "why": "an 11 hex run after the prefix is too short"
+    },
+    {
+      "name": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "expect": "named",
+      "why": "128 characters, the longest named row"
+    },
+    {
+      "name": "3f2a9c1e-7b4d-4e2a-9f1c-0a1b2c3d4e5f",
+      "expect": "unnamed",
+      "why": "UUID with dashes"
+    },
+    {
+      "name": "claude_ai_3f2a9c1e-7b4d-4e2a-9f1c-0a1b2c3d4e5f",
+      "expect": "unnamed",
+      "why": "UUID after the claude_ai_ prefix"
+    },
+    {
+      "name": "claude_ai_3f2a9c1e_7b4d_4e2a_9f1c_0a1b2c3d4e5f",
+      "expect": "unnamed",
+      "why": "UUID with underscores"
+    },
+    {
+      "name": "conn-3F2A9C1E7B4D4E2A9F1C0A1B2C3D4E5F-prod",
+      "expect": "unnamed",
+      "why": "UUID with no separators inside a word, upper case"
+    },
+    {
+      "name": "conn_0a1b2c3d4e5f",
+      "expect": "unnamed",
+      "why": "a 12 hex run with digits"
+    },
+    {
+      "name": "claude_ai_0123456789ab",
+      "expect": "unnamed",
+      "why": "a 12 hex run after the prefix"
+    },
+    {
+      "name": "Server_A1B2C3D4E5F6",
+      "expect": "unnamed",
+      "why": "a 12 hex run in upper case"
+    },
+    {
+      "name": "deadbeef0000cafe",
+      "expect": "unnamed",
+      "why": "a 16 hex name"
+    },
+    {
+      "name": "/Users/someone/mcp/server",
+      "expect": "unnamed",
+      "why": "a path is not a safe label"
+    },
+    {
+      "name": "https://mcp.example.com/sse",
+      "expect": "unnamed",
+      "why": "a URL is not a safe label"
+    },
+    {
+      "name": "C:\\tools\\mcp",
+      "expect": "unnamed",
+      "why": "a Windows path is not a safe label"
+    },
+    {
+      "name": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "expect": "unnamed",
+      "why": "129 characters is too long"
+    }
+  ]
+}

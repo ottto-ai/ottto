@@ -31,6 +31,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+mod mcp_roster;
+
+pub(crate) use mcp_roster::McpServerRow;
+use mcp_roster::{LocalRosterRows, McpRoster};
+
 pub(crate) const MAX_OPENING_FILES: usize = 64;
 /// `start_config_fingerprint`: the first 16 hex digits of
 /// `context_file_counts::salted_content_hash` (64-hex SHA-256), copied exactly.
@@ -373,9 +378,10 @@ fn str_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 /// A request-1 `shape.tools` entry the model got in full: an MCP tool
 /// (`mcp__<server>__<tool>`) not marked `defer_loading: true`.
-fn mcp_schema_in_full(tool: &Value) -> bool {
-    let mcp = str_at(tool, "name").and_then(split_mcp_name).is_some();
-    mcp && tool.get("defer_loading").and_then(Value::as_bool) != Some(true)
+fn mcp_schema_in_full(tool: &Value) -> Option<(&str, &str)> {
+    let name = str_at(tool, "name")?;
+    let (server, _) = split_mcp_name(name)?;
+    (tool.get("defer_loading").and_then(Value::as_bool) != Some(true)).then_some((name, server))
 }
 
 /// Model-visible length of a tool result: text blocks (or a plain string).
@@ -537,6 +543,7 @@ pub(in crate::snapshots) struct SessionStartState {
     /// Codex: the one prelude parser, which also holds the AGENTS.md text
     /// for path matching.
     codex_prelude: Option<Box<CodexPreludeParser>>,
+    mcp_roster: Option<Box<McpRoster>>,
     /// Codex: a sealed start a later build counted, from the prelude fact.
     codex_sealed_start: Option<SealedCodexStart>,
     calls: BTreeMap<OpeningCallId, OpeningCall>,
@@ -602,7 +609,7 @@ crate::durable_tail_codec::durable_struct!(OpeningFileState {
     N client_loaded: [bool; 2],
     N truncated: [bool; 2],
 });
-crate::heap_layout_bound::fields!(SessionStartState; client_version, user_turns, inherited_prefix, frozen, requests, codex_requests, response_tool_calls, truncated_outputs, parts, parts_closed, parts_unmeasurable, codex_tools_logged, config_digest, claude_shape, mcp_schemas, claude_blobs, memory_units, instruction_load_cut, instructions, instructions_capped, codex_prelude, codex_sealed_start, calls, last_codex_call, files, files_untracked, held_bytes, shell_moved, collapsed_requests);
+crate::heap_layout_bound::fields!(SessionStartState; client_version, user_turns, inherited_prefix, frozen, requests, codex_requests, response_tool_calls, truncated_outputs, parts, parts_closed, parts_unmeasurable, codex_tools_logged, config_digest, claude_shape, mcp_schemas, claude_blobs, memory_units, instruction_load_cut, instructions, instructions_capped, codex_prelude, mcp_roster, codex_sealed_start, calls, last_codex_call, files, files_untracked, held_bytes, shell_moved, collapsed_requests);
 crate::durable_tail_codec::durable_struct!(SessionStartState {
     U client_version: Option<String>,
     N user_turns: u8,
@@ -626,6 +633,7 @@ crate::durable_tail_codec::durable_struct!(SessionStartState {
     X instructions: Option<String>,
     N instructions_capped: bool,
     X codex_prelude: Option<Box<CodexPreludeParser>>,
+    X mcp_roster: Option<Box<McpRoster>>,
     // Stored in the Codex prelude fact (v2), so no head byte changes.
     I codex_sealed_start: Option<SealedCodexStart>,
     D calls: BTreeMap<OpeningCallId, OpeningCall>,
@@ -815,6 +823,34 @@ impl SessionStartState {
 
     /// Whether the Codex prelude parser is held: content (`X`) a record body
     /// never carries, stored as the Codex prelude session fact.
+    pub(in crate::snapshots) fn enable_mcp_roster(&mut self) {
+        self.mcp_roster = Some(Box::default());
+    }
+
+    pub(in crate::snapshots) fn has_mcp_roster(&self) -> bool {
+        self.mcp_roster.is_some()
+    }
+
+    pub(in crate::snapshots) fn put_mcp_roster(
+        &self,
+        e: &mut crate::durable_tail_codec::Enc<'_>,
+    ) -> Result<(), crate::durable_tail_codec::Refuse> {
+        use crate::durable_tail_codec::{Durable, Refuse};
+        self.mcp_roster
+            .as_deref()
+            .ok_or(Refuse::NonEmpty("SessionStartState.mcp_roster"))?
+            .put(e)
+    }
+
+    pub(in crate::snapshots) fn take_mcp_roster(
+        &mut self,
+        d: &mut crate::durable_tail_codec::Dec<'_>,
+    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
+        use crate::durable_tail_codec::Durable;
+        self.mcp_roster = Some(Box::new(McpRoster::take(d)?));
+        Ok(())
+    }
+
     pub(in crate::snapshots) fn has_codex_prelude(&self) -> bool {
         self.codex_prelude.is_some()
     }
@@ -1044,6 +1080,14 @@ impl SessionStartState {
         {
             self.collapsed_requests = true;
         }
+        if let Some(roster) = &mut self.mcp_roster {
+            if let Some(attachment) = value.get("attachment") {
+                roster.observe_claude(attachment, responses == 0);
+            }
+            if responses != 0 {
+                roster.finish_shape(false);
+            }
+        }
         if self.frozen {
             return;
         }
@@ -1064,7 +1108,10 @@ impl SessionStartState {
                 self.claude_blob(value)
             }
             Some("api-request") if responses == 0 && !self.parts_closed => {
-                self.claude_request(value)
+                self.claude_request(value);
+                if let Some(roster) = &mut self.mcp_roster {
+                    roster.finish_shape(self.mcp_schemas.is_some());
+                }
             }
             Some("assistant") if responses >= 1 => {
                 self.claude_tool_uses(value, responses as u8, cwd)
@@ -1151,6 +1198,9 @@ impl SessionStartState {
             .sum();
         let mut tools = 0;
         let mut mcp_schemas = 0;
+        if let Some(roster) = &mut self.mcp_roster {
+            roster.begin_shape();
+        }
         for tool in shape
             .get("tools")
             .and_then(Value::as_array)
@@ -1159,8 +1209,11 @@ impl SessionStartState {
         {
             let chars = json_units(tool);
             tools += chars;
-            if mcp_schema_in_full(tool) {
+            if let Some((name, server)) = mcp_schema_in_full(tool) {
                 mcp_schemas += chars;
+                if let Some(roster) = &mut self.mcp_roster {
+                    roster.stage_full(name, server, chars);
+                }
             }
         }
         let key = ClaudeRequestKey::shape(str_at(value, "shapeHash").unwrap_or(""));
@@ -1376,6 +1429,10 @@ impl SessionStartState {
 
     /// One owned Codex line.
     pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
+        let opening = self.codex_requests == 0 && !self.codex_input_closed();
+        if let Some(roster) = &mut self.mcp_roster {
+            roster.observe_codex(value, opening);
+        }
         if self.frozen {
             return;
         }
@@ -1506,7 +1563,7 @@ impl SessionStartState {
     /// input is over, every block was labeled and `world_state` was logged.
     fn codex_parts(&self) -> Option<[u64; PARTS]> {
         let prelude = self.codex_prelude.as_ref()?.prelude();
-        if !prelude.input_closed || prelude.blocks_incomplete || !prelude.world_state_seen {
+        if !prelude.measured_start_blocks() {
             return None;
         }
         let mut parts = [0; PARTS];
@@ -1849,6 +1906,10 @@ impl SessionStartState {
             start.start_config_fingerprint = Some(hash[..CONFIG_FINGERPRINT_LEN].to_string());
         }
         // Only beside a start that is sent without them: they never make one.
+        if let Some(roster) = self.mcp_roster {
+            (start.mcp_roster_rows, start.mcp_roster_changed) =
+                roster.into_rows(start.start_chars_mcp_schemas.is_some());
+        }
         let mut start = start.into_measured()?;
         [
             start.counted_request_10_context_tokens,
@@ -2020,6 +2081,14 @@ pub struct SnapshotSessionStart {
     pub start_chars_other: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_config_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) start_mcp_servers_method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) start_mcp_servers: Vec<McpServerRow>,
+    #[serde(skip)]
+    pub(crate) mcp_roster_rows: LocalRosterRows,
+    #[serde(skip)]
+    pub(crate) mcp_roster_changed: bool,
     /// Local only until the upload policy picks each entry's identity; then
     /// released (only `opening_files` stays).
     #[serde(skip)]
@@ -2036,9 +2105,28 @@ pub struct SnapshotSessionStart {
 
 crate::heap_layout_bound::fields!(SnapshotOpeningFile; request, tool, repo_path, path_hash, ext, chars, reads, instruction_segments, client_loaded, truncated);
 crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_hash, ext);
-crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_config_fingerprint, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
+crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
+    pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) {
+        let local = std::mem::take(&mut self.mcp_roster_rows);
+        if names_enabled {
+            if self.start_mcp_servers.is_empty() {
+                self.start_mcp_servers = local.into_wire();
+            }
+            self.start_mcp_servers_method =
+                (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
+        } else {
+            self.clear_mcp_servers();
+            self.mcp_roster_changed = false;
+        }
+    }
+
+    pub(crate) fn clear_mcp_servers(&mut self) {
+        self.start_mcp_servers = Vec::new();
+        self.start_mcp_servers_method = None;
+    }
+
     /// Picks each entry's identity under the current consent: a plain path
     /// needs workspace labels, a hash needs attribution. Entries with neither
     /// are counted in `opening_file_overflow`, with those over the 64 guard.
@@ -2122,6 +2210,11 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
     let SnapshotSessionStart {
         client_version: _,
         start_config_fingerprint: _,
+        // Roster-only evidence does not measure the first request's breakdown.
+        start_mcp_servers_method: _,
+        start_mcp_servers: _,
+        mcp_roster_rows: _,
+        mcp_roster_changed: _,
         opening_files: _,
         file_candidates: _,
         files_over_guard: _,
@@ -2227,3 +2320,7 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
+
+#[cfg(test)]
+#[path = "session_start/mcp_roster_tests.rs"]
+mod mcp_roster_tests;

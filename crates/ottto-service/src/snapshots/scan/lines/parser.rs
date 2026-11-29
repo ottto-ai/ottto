@@ -319,6 +319,9 @@ impl OwnedJsonlParser {
         // today's defaults to cumulative historical usage would retroactively
         // rewrite old sessions and make a config edit a global replay trigger.
         let mut accumulator = SnapshotAccumulator::new(source);
+        if matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex) {
+            accumulator.session_start.enable_mcp_roster();
+        }
         if source == SnapshotSource::Codex {
             if let Some(metadata) = codex_title_metadata {
                 let file_metadata = match reader.get_ref().metadata() {

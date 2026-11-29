@@ -853,14 +853,16 @@ enum Fact {
     AgentLabel = 4,
     /// Codex: the session-start prelude parser, with its loaded texts.
     CodexPrelude = 5,
+    McpServers = 6,
 }
-const FACTS: [Fact; 6] = [
+const FACTS: [Fact; 7] = [
     Fact::Title,
     Fact::FirstPrompt,
     Fact::Workspace,
     Fact::OpeningSettings,
     Fact::AgentLabel,
     Fact::CodexPrelude,
+    Fact::McpServers,
 ];
 const FACT_VERSION: u64 = 1;
 const WORKSPACE_BINDING_VERSION: u64 = 2;
@@ -890,6 +892,7 @@ impl Fact {
             Self::OpeningSettings => acc.session_start.has_opening_fact(),
             Self::AgentLabel => acc.codex_agent_label.is_some(),
             Self::CodexPrelude => acc.session_start.has_codex_prelude(),
+            Self::McpServers => acc.session_start.has_mcp_roster(),
         }
     }
 
@@ -930,6 +933,7 @@ impl Fact {
             }
             Self::OpeningSettings => acc.session_start.put_opening_fact(e),
             Self::AgentLabel => acc.codex_agent_label.put(e),
+            Self::McpServers => acc.session_start.put_mcp_roster(e),
             Self::CodexPrelude => {
                 acc.session_start.put_codex_prelude_fact(e)?;
                 acc.session_start.put_sealed_codex_start(e)
@@ -983,6 +987,7 @@ impl Fact {
                 into.session_start.take_opening_fact(&mut d, mcp_schemas)?
             }
             Self::AgentLabel => into.codex_agent_label = <Option<String> as Durable>::take(&mut d)?,
+            Self::McpServers => into.session_start.take_mcp_roster(&mut d)?,
             Self::CodexPrelude => {
                 into.session_start.take_codex_prelude_fact(&mut d)?;
                 if version == CODEX_PRELUDE_EXTENSION_VERSION {

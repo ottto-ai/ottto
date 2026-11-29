@@ -403,14 +403,42 @@ pub fn finalize_scan_after_policy_with_body_witness(
     if source == SnapshotSource::ClaudeCode {
         index.note_claude_history_not_stamped();
     }
+    let mut unsent_rosters = BTreeSet::new();
+    let mut oldest_unsent = None;
     result.snapshots.retain(|snapshot| {
-        !carried_noop_entities.contains(&snapshot.snapshot_fingerprint)
+        let send = !carried_noop_entities.contains(&snapshot.snapshot_fingerprint)
             && snapshot
                 .source_file_fingerprint
                 .as_ref()
                 .map(|source_file| !noop_source_files.contains(source_file))
-                .unwrap_or(true)
+                .unwrap_or(true);
+        if !send
+            && snapshot
+                .session_start
+                .as_ref()
+                .is_some_and(|start| start.mcp_roster_changed)
+        {
+            unsent_rosters.insert(snapshot.source_session_id.clone());
+            let at = snapshot
+                .source_last_activity_at
+                .as_deref()
+                .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+            if let Some(at) = at {
+                oldest_unsent = Some(oldest_unsent.map_or(at, |old: OffsetDateTime| old.min(at)));
+            }
+        }
+        send
     });
+    if !unsent_rosters.is_empty() {
+        let unsent = unsent_rosters.len() as u64;
+        let oldest =
+            oldest_unsent.map(|at| (OffsetDateTime::now_utc() - at).whole_seconds().max(0) as u64);
+        crate::local_resource_diagnostics::pass_outcomes(|counts| {
+            counts.mcp_roster_noop_sessions += unsent;
+            counts.mcp_roster_unsent_sessions += unsent;
+            counts.mcp_roster_unsent_oldest_secs = counts.mcp_roster_unsent_oldest_secs.max(oldest);
+        });
+    }
 
     if result.census_complete {
         index.bounded_sweep_had_unsettled_upload = false;

@@ -176,6 +176,19 @@ pub(crate) struct CodexPrelude {
 }
 
 impl CodexPrelude {
+    pub(crate) fn measured_start_blocks(&self) -> bool {
+        self.input_closed && !self.blocks_incomplete && self.world_state_seen
+    }
+
+    fn system_prompt_chars(&self) -> u64 {
+        let deferred = if self.measured_start_blocks() {
+            self.chars(BlockKind::DeferredTools)
+        } else {
+            0
+        };
+        self.base_instructions_chars + self.other_harness_chars.saturating_sub(deferred)
+    }
+
     pub(crate) fn is_owned_fresh_start(&self) -> bool {
         self.complete && !self.is_fork && self.cwd.is_some()
     }
@@ -438,6 +451,20 @@ fn note_session_meta(prelude: &mut CodexPrelude, session_id: &mut Option<String>
     };
 }
 
+pub(crate) fn labeled_message(payload: &Value) -> Option<(&[Value], &[Value])> {
+    payload
+        .get("content")
+        .and_then(Value::as_array)
+        .zip(
+            payload
+                .get("internal_chat_message_metadata_passthrough")
+                .and_then(|meta| meta.get("content_item_kinds"))
+                .and_then(Value::as_array),
+        )
+        .filter(|(blocks, kinds)| blocks.len() == kinds.len())
+        .map(|(blocks, kinds)| (blocks.as_slice(), kinds.as_slice()))
+}
+
 /// Harness text outside `world_state`, by its `content_item_kinds` label.
 /// Every supported rollout labels its message blocks; unlabeled blocks are
 /// not counted. AGENTS.md and the skills listing come from `world_state`.
@@ -449,17 +476,7 @@ fn note_message(
     mut on_block: impl FnMut(BlockKind, &str),
 ) {
     let request_1 = !prelude.input_closed;
-    let labeled = payload
-        .get("content")
-        .and_then(Value::as_array)
-        .zip(
-            payload
-                .get("internal_chat_message_metadata_passthrough")
-                .and_then(|meta| meta.get("content_item_kinds"))
-                .and_then(Value::as_array),
-        )
-        .filter(|(blocks, kinds)| blocks.len() == kinds.len());
-    let Some((blocks, kinds)) = labeled else {
+    let Some((blocks, kinds)) = labeled_message(payload) else {
         prelude.blocks_incomplete |= request_1;
         return;
     };
@@ -1070,10 +1087,7 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         loading_mode: "always_on".to_string(),
     };
     let mut categories = vec![
-        category(
-            "System prompt",
-            prelude.base_instructions_chars + prelude.other_harness_chars,
-        ),
+        category("System prompt", prelude.system_prompt_chars()),
         category(
             "Memory files",
             memory_files.iter().map(|item| item.tokens).sum(),

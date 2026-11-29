@@ -1316,12 +1316,9 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
     Ok(length.bytes)
 }
 
-/// The item-size preflight before each POST, then `send`. Counted request
-/// positions are optional display leaves outside every digest: when the
-/// preflight refuses a request, each body it refuses that carries them is
-/// sent without them, so they never refuse a body that fit before they
-/// existed. Every other byte stays. Only a refused preflight measures
-/// again: a request that passes adds no serialization.
+/// Size preflight before each POST. An oversize item gives up its MCP roster
+/// first, then counted chart positions. Both are display data outside the
+/// item digests. A body that already fits adds no serialization.
 pub(crate) fn preflight_snapshot_request<R>(
     request: &SnapshotBatchRequest<&SnapshotItem>,
     item_cap: usize,
@@ -1332,26 +1329,54 @@ pub(crate) fn preflight_snapshot_request<R>(
         crate::snapshots::validate_snapshot_batch_request_with_item_limit(request, item_cap)
             .map_err(|reason| SnapshotBatchPreflightRejected { reason })
     };
-    let Err(refused) = preflight(request) else {
+    let Err(mut refused) = preflight(request) else {
         return send(request, 0);
     };
-    let omitted = snapshot_items_refused_at(request, item_cap, has_counted_request_positions)
+
+    let rosters = snapshot_items_refused_at(request, item_cap, |item| {
+        item.session_start
+            .as_ref()
+            .is_some_and(|start| !start.start_mcp_servers.is_empty())
+    })
+    .into_iter()
+    .map(|index| {
+        let mut item = request.snapshots[index].clone();
+        if let Some(start) = item.session_start.as_deref_mut() {
+            start.clear_mcp_servers();
+        }
+        (index, item)
+    })
+    .collect::<Vec<_>>();
+    let mut trimmed = request.clone();
+    for (index, item) in &rosters {
+        trimmed.snapshots[*index] = item;
+    }
+    if !rosters.is_empty() {
+        crate::local_resource_diagnostics::pass_outcomes(|counts| {
+            counts.mcp_rows_trimmed_items += rosters.len() as u64;
+        });
+        refused = match preflight(&trimmed) {
+            Ok(()) => return send(&trimmed, 0),
+            Err(refused) => refused,
+        };
+    }
+
+    let positions = snapshot_items_refused_at(&trimmed, item_cap, has_counted_request_positions)
         .into_iter()
         .map(|index| {
-            let mut item = request.snapshots[index].clone();
+            let mut item = trimmed.snapshots[index].clone();
             crate::snapshots::clear_counted_request_positions(&mut item);
             (index, item)
         })
         .collect::<Vec<_>>();
-    if omitted.is_empty() {
+    if positions.is_empty() {
         return Err(refused.into());
     }
-    let mut trimmed = request.clone();
-    for (index, item) in &omitted {
+    for (index, item) in &positions {
         trimmed.snapshots[*index] = item;
     }
     preflight(&trimmed)?;
-    send(&trimmed, omitted.len())
+    send(&trimmed, positions.len())
 }
 
 /// Cut one request-owned family (root first) into consecutive groups that

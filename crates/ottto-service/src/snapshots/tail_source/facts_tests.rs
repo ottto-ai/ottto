@@ -294,3 +294,24 @@ fn session_facts_never_reach_diagnostics() {
     let all = serde_json::to_string(&(records, &load_records.records)).unwrap();
     assert!(!all.contains(CANARY), "a session fact reached diagnostics");
 }
+
+/// [format] The roster page adds no head bytes. A build that does not know
+/// its kind must hold the file through the existing future-fact route.
+#[test]
+fn mcp_roster_uses_its_own_versioned_fact_page() {
+    use crate::snapshots::tail_source::{fact_pages, read_fact_page};
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    assert!(fact_pages(&acc).unwrap().iter().all(|(kind, _)| *kind != 6));
+    acc.session_start.enable_mcp_roster();
+    let facts = fact_pages(&acc).unwrap();
+    let (kind, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+    assert_eq!(data[..2], [6, 1]);
+    let mut restored = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    read_fact_page(*kind, data, &mut restored).unwrap();
+    assert!(restored.session_start.has_mcp_roster());
+    assert_eq!(fact_pages(&restored).unwrap(), facts);
+    assert!(matches!(
+        read_fact_page(7, data, &mut restored),
+        Err(ReconstructCause::INCOMPATIBLE)
+    ));
+}

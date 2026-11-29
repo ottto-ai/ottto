@@ -394,7 +394,9 @@ fn counted_pass(
                 // The bytes the POST carries: every body within the cap.
                 assert!(counted_wire_sizes(sent).iter().all(|bytes| *bytes <= cap));
                 posts.push(sent.snapshots.iter().copied().cloned().collect());
-                Ok(accept_batch_with(batch, |item| item.snapshot_fingerprint.as_str()))
+                Ok(accept_batch_with(batch, |item| {
+                    item.snapshot_fingerprint.as_str()
+                }))
             })
         },
         |_| Ok(()),
@@ -448,7 +450,10 @@ fn counted_positions_at_the_item_cap_never_refuse_or_offer() {
                 .clone()
         };
         let big = sent(&plain.snapshot_fingerprint);
-        assert!(!crate::snapshots::has_counted_request_positions(&big), "{label}");
+        assert!(
+            !crate::snapshots::has_counted_request_positions(&big),
+            "{label}"
+        );
         assert_eq!(
             serde_json::to_value(&big).unwrap(),
             serde_json::to_value(&plain).unwrap(),
@@ -501,4 +506,80 @@ fn counted_positions_never_hide_an_item_cap_refusal() {
     assert!(error
         .downcast_ref::<crate::snapshot_sync::upload::SnapshotBatchPreflightRejected>()
         .is_some());
+}
+
+/// [regress] The roster fits normally. An item that only fits without its
+/// roster keeps chart positions and its original money and witness.
+#[test]
+fn mcp_roster_gives_up_wire_space_before_chart_positions() {
+    use crate::snapshots::{
+        snapshot_fingerprint, snapshot_upload_body_witness, MAX_SNAPSHOT_ITEM_WIRE_BYTES,
+    };
+    let cap = MAX_SNAPSHOT_ITEM_WIRE_BYTES;
+    let make = |room| {
+        let mut item = with_counted_total(&counted_cap_body(true, room));
+        item.session_start
+            .get_or_insert_with(Default::default)
+            .start_mcp_servers = (0..128)
+            .map(|n| crate::snapshots::McpServerRow {
+                server: Some(format!("server-{n:03}{}", "x".repeat(118))),
+                ..Default::default()
+            })
+            .collect();
+        item.session_start
+            .as_mut()
+            .unwrap()
+            .start_mcp_servers_method = Some("mcp_servers_v1");
+        item
+    };
+    let send = |request: &SnapshotBatchRequest<&SnapshotItem>, chart_trimmed| {
+        assert_eq!(chart_trimmed, 0);
+        Ok(request.snapshots[0].clone())
+    };
+    let fits = make(48 * 1024);
+    let over = make(256);
+    let held = make(0);
+    let (sent, records) = crate::local_resource_diagnostics::capture(|| {
+        use crate::local_resource_diagnostics::{source_finish, source_prepare};
+        source_prepare("codex", || (), |_| false);
+        source_finish("codex", false, || {
+            let preflight = crate::snapshot_sync::upload::preflight_snapshot_request;
+            let normal = preflight(&counted_request(vec![&fits]), cap, send)?;
+            let shed = preflight(&counted_request(vec![&over]), cap, send)?;
+            let mut held = held.clone();
+            held.session_display_name
+                .as_mut()
+                .unwrap()
+                .push_str(&"x".repeat(128));
+            held.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::Codex, &held);
+            assert!(preflight(&counted_request(vec![&held]), cap, send).is_err());
+            Ok((normal, shed))
+        })
+        .unwrap()
+    });
+    let (normal, shed) = sent;
+    assert_eq!(
+        normal
+            .session_start
+            .as_ref()
+            .unwrap()
+            .start_mcp_servers
+            .len(),
+        128
+    );
+    let start = shed.session_start.as_ref().unwrap();
+    assert!(start.start_mcp_servers.is_empty());
+    assert!(start.start_mcp_servers_method.is_none());
+    assert_eq!(shed.context_request_count, over.context_request_count);
+    assert_eq!(shed.tool_usage, over.tool_usage);
+    assert_eq!(shed.snapshot_fingerprint, over.snapshot_fingerprint);
+    assert_eq!(
+        snapshot_upload_body_witness(&shed),
+        snapshot_upload_body_witness(&over)
+    );
+    let counts = &records
+        .iter()
+        .find(|record| record["stage"] == "source_finish")
+        .unwrap()["counts"]["pass"];
+    assert_eq!(counts["mcp_rows_trimmed_items"], 2);
 }

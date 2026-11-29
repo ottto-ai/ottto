@@ -311,6 +311,13 @@ loading holds no cache lock. Census, refusal, pruning and retry rules are unchan
 and callers without a shared cache load cold. The status lane keeps its separate
 Desktop metadata cache.
 
+The owned-line fold records session-start MCP evidence for Claude Code and
+Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
+Upload policy groups opaque names, ranks readable rows and omits the roster
+when Readable labels is off. Under item-size pressure the roster is shed
+before chart positions. The first release writing the roster fact is the
+rollback floor for files carrying it.
+
 ## Codex sidecar facts
 
 The process-owned transcript cache retains complete Codex home facts in RAM,

@@ -1468,3 +1468,79 @@ fn prelude_fact_pads_shorter_block_arrays_and_refuses_longer_arrays() {
         }
     }
 }
+
+/// [regress] Ownership of the deferred block follows the request-1 proof and
+/// does not depend on a session item being available to the footprint upload.
+/// A repeated footprint of the same composition has the same content digest.
+#[test]
+fn measured_deferred_block_has_one_owner_and_a_stable_footprint_digest() {
+    let workspace = ScratchDir::new("codex-deferred-footprint");
+    let codex_home = ScratchDir::new("codex-deferred-home");
+    let block = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Find 🗂\n</tools>";
+    let mut prelude = CodexPrelude {
+        cwd: Some(workspace.to_string_lossy().into_owned()),
+        complete: true,
+        started_at: Some(1_792_310_400),
+        first_input_tokens: Some(800),
+        context_window: Some(8_000),
+        base_instructions_chars: 77,
+        other_harness_chars: 32,
+        world_state_seen: true,
+        ..CodexPrelude::default()
+    };
+    note_message(
+        &mut prelude,
+        &json!({"content":[{"type":"input_text","text":block}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":["tools.deferred_namespaces"]}}),
+        |_, _| {},
+    );
+    let deferred = char_count(block);
+    assert_eq!(prelude.chars(BlockKind::DeferredTools), deferred);
+    prelude.input_closed = true;
+
+    for policy in [
+        SnapshotUploadPolicy::MOST_PRIVATE,
+        SnapshotUploadPolicy::default(),
+    ] {
+        let build = |prelude| {
+            let mut request = build_request(RequestInputs {
+                prelude,
+                workspace: &workspace,
+                identity: resolve_repository_identity(&workspace, policy.workspace()),
+                machine_id: "test",
+                labels_enabled: policy.workspace(),
+                codex_home: &codex_home,
+                home: &codex_home,
+                salt: None,
+            })
+            .unwrap();
+            filter_footprint(
+                &mut request,
+                FootprintRules {
+                    policy,
+                    names_withheld: false,
+                },
+            );
+            request
+        };
+        // Recreate the old System value without copying the retired formula.
+        let mut previous = prelude.clone();
+        previous.blocks_incomplete = true;
+        let old = build(&previous);
+        let corrected = build(&prelude);
+        assert_eq!(corrected.categories[0].tokens, 109);
+        assert_eq!(
+            old.categories[0].tokens - corrected.categories[0].tokens,
+            deferred
+        );
+        assert_ne!(old.config_hash, corrected.config_hash);
+        let mut another_start = prelude.clone();
+        another_start.started_at = Some(1_792_310_401);
+        let next = build(&another_start);
+        assert_eq!(corrected.config_hash, next.config_hash);
+        assert_eq!(
+            request_content_hash_for_request(&corrected).unwrap(),
+            request_content_hash_for_request(&next).unwrap(),
+        );
+    }
+}
