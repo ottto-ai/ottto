@@ -33,8 +33,20 @@ up, or reports it saved or ended, instead of creating another stack. Include
 event. The final result includes the attempt ID, a next action, resume
 arguments and a status command for the attempt. A delete command for a stack
 appears only after `ottto cloud cancel` (or a restart) has ended its attempt
-without saving. When status shows an attempt cancelled or expired, the CLI
-prints that cancel command first, because a save may still be finishing. If
+without saving. When an attempt reads as cancelled or expired, the CLI prints
+that cancel command first, because a save may still be finishing. The cancel
+command that `ottto cloud connect` prints carries its `--profile`, so the
+delete command the cancel prints does too. `ottto cloud status --attempt` takes
+no profile; add `--profile NAME` to its cancel command yourself if the stack's
+account needs one. A restart that ended an earlier setup reports that setup's
+stack as `predecessor_cleanup`, and also as `cleanup` when the new attempt has
+no cleanup of its own. Its delete command names your profile only when the
+earlier stack is in the same AWS account; otherwise the result names the
+account whose credentials it needs. If a resume cannot read its setup, it
+prints the same resume command again with the reason; if Ottto no longer has
+that setup, it prints no resume command. `--restart` is not a targeted fix for
+either: it ends whatever setup is current for this workspace on
+this Mac, so check `ottto cloud status --source bedrock` first. If
 command-line setup is unavailable, follow the URL, which opens the Ottto
 website this Mac is connected to, to complete it in the browser.
 
