@@ -12,7 +12,7 @@ use crate::{
 use ottto_protocol::{
     cloud_uuid, expected_local_control_protocol_version, CliError, CliErrorCode,
     CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit,
-    LocalControlCommand as Command,
+    LocalControlCommand as Command, LocalControlRequest,
 };
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -62,15 +62,10 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 source: args.source.slug(),
                 ..ResultState::default()
             };
-            let error = connect(&invocation, &args, deadline, &mut result).err();
-            let resume = error.as_ref().map(|error| {
-                let request_id = result
-                    .request_id
-                    .as_deref()
-                    .filter(|_| !ends_attempt(error, result.state.as_deref()));
-                let attempt_id = request_id.and(result.attempt_id.as_deref());
-                resume(&args, invocation.output_mode, error, request_id, attempt_id)
-            });
+            let mut error = connect(&invocation, &args, deadline, &mut result).err();
+            let resume = error
+                .as_mut()
+                .and_then(|error| resume_after(&args, invocation.output_mode, error, &result));
             result.finish(
                 &invocation,
                 error,
@@ -80,6 +75,19 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
             )
         }
         CloudCommand::Cancel(args) => {
+            if args
+                .profile
+                .as_deref()
+                .is_some_and(|profile| !aws::profile_valid(profile))
+            {
+                return ResultState::default().finish(
+                    &invocation,
+                    Some(invalid_profile()),
+                    None,
+                    None,
+                    None,
+                );
+            }
             let deadline = Instant::now() + CANCEL_TIMEOUT;
             let mut result = ResultState {
                 attempt_id: Some(args.attempt.clone()),
@@ -95,8 +103,12 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 result.account_id = string(&value, "account_id").map(str::to_owned);
                 result.state = string(&value, "state").map(str::to_owned);
                 result.web_url = web_url(&value);
-                result.cleanup =
-                    ended_cleanup(&value, None, Reply::Settled, invocation.output_mode);
+                result.cleanup = ended_cleanup(
+                    &value,
+                    args.profile.as_deref(),
+                    Reply::Settled,
+                    invocation.output_mode,
+                );
             });
             match settled {
                 Ok(()) => {
@@ -114,6 +126,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
                     argv.push(args.attempt);
+                    add_profile_flag(&mut argv, args.profile.as_deref());
                     add_output_flags(&mut argv, invocation.output_mode);
                     result.finish(&invocation, Some(error), Some(argv), None, None)
                 }
@@ -128,7 +141,11 @@ struct ResultState {
     attempt_id: Option<String>,
     account_id: Option<String>,
     state: Option<String>,
+    /// This attempt's own stack, once a settling write or a read says it ended.
     cleanup: Option<Value>,
+    /// The predecessor this request ended on restart: a different stack, kept apart so this
+    /// attempt ending in the same run never hides it.
+    predecessor_cleanup: Option<Value>,
     browser_url: Option<String>,
     known_stack: Option<String>,
     profile: Option<String>,
@@ -136,6 +153,9 @@ struct ResultState {
     request_id: Option<String>,
     /// The connections page on the web origin the service paired with this Mac's Ottto API.
     web_url: Option<String>,
+    /// A read of this run's attempt failed: the resumed run's first read (`--attempt`), or a
+    /// poll the server answered `attempt_not_found`.
+    read_failed: bool,
 }
 
 impl ResultState {
@@ -160,42 +180,13 @@ impl ResultState {
         status_payload: Option<&Value>,
     ) -> i32 {
         let exit_code = error.as_ref().map_or(0, exit_code);
-        // An unsettled attempt may still save its stack: point at its status, never at a delete.
-        let status_argv = error.as_ref().and(self.attempt_id.as_deref()).map(|id| {
-            let mut argv: Vec<String> = ["ottto", "cloud", "status", "--attempt", id]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            add_output_flags(&mut argv, invocation.output_mode);
-            argv
-        });
-        let action = error
-            .as_ref()
-            .map_or("none", |error| error.next_action.as_str());
-        let message = error.as_ref().map_or_else(
-            || message.unwrap_or_default(),
-            |error| error.message.as_ref(),
+        let payload = self.payload(
+            invocation.output_mode,
+            error.as_ref(),
+            resume,
+            message,
+            status_payload,
         );
-        let connect_url = self.connect_url(action, error.as_ref());
-        let payload = json!({
-            "schema_version": SCHEMA,
-            "status": self.state.as_deref().unwrap_or(if error.is_some() { "failed" } else { "connected" }),
-            "source": if self.source.is_empty() { "bedrock" } else { self.source },
-            "attempt_id": self.attempt_id,
-            "account_id": self.account_id,
-            "code": error.as_ref().map(|error| &error.code),
-            "reason": error.as_ref().and_then(|error| error.reason.as_ref()),
-            "retryable": error.as_ref().is_some_and(|error| error.retryable),
-            "retry_after_seconds": error.as_ref().and_then(|error| error.retry_after_seconds),
-            "next_action": action,
-            "message": message,
-            "connect_url": connect_url,
-            "resume": resume.map(|argv| json!({"argv": argv})),
-            "status_argv": status_argv,
-            "stack_id": self.known_stack,
-            "cleanup": self.cleanup,
-            "attempt": status_payload,
-        });
         match invocation.output_mode {
             OutputMode::Json => println!("{}", pretty_json(&payload)),
             OutputMode::Ndjson => println!(
@@ -207,6 +198,7 @@ impl ResultState {
                 ))
             ),
             OutputMode::Human => {
+                let message = payload["message"].as_str().unwrap_or_default();
                 println!("{}", sanitize_for_terminal(message));
                 if let Some(state) = payload["status"]
                     .as_str()
@@ -217,7 +209,7 @@ impl ResultState {
                 if let Some(id) = &self.attempt_id {
                     println!("Attempt      {}", sanitize_for_terminal(id));
                 }
-                if let Some(url) = connect_url {
+                if let Some(url) = payload["connect_url"].as_str() {
                     println!("{url}");
                 }
                 if let Some(command) = argv_line(&payload["resume"]["argv"]) {
@@ -226,17 +218,74 @@ impl ResultState {
                 if let Some(command) = argv_line(&payload["status_argv"]) {
                     println!("Check        {command}");
                 }
-                if let Some(command) = argv_line(&payload["cleanup"]["argv"]) {
-                    println!("Cleanup      {command}");
-                } else if let Some(message) = payload["cleanup"]["message"].as_str() {
-                    println!("{}", sanitize_for_terminal(message));
-                }
-                if let Some(command) = argv_line(&payload["cleanup"]["settle_argv"]) {
-                    println!("Settle       {command}");
+                print_cleanup(&payload["cleanup"], "Cleanup      ");
+                // Printed once when `cleanup` already carries it (see `payload`).
+                if payload["predecessor_cleanup"] != payload["cleanup"] {
+                    print_cleanup(&payload["predecessor_cleanup"], "Old setup    ");
                 }
             }
         }
         exit_code
+    }
+
+    /// The final result object every output mode is built from.
+    fn payload(
+        &self,
+        mode: OutputMode,
+        error: Option<&Failure>,
+        resume: Option<Vec<String>>,
+        message: Option<&str>,
+        status_payload: Option<&Value>,
+    ) -> Value {
+        // An unsettled attempt may still save its stack: point at its status, never at a delete.
+        let status_argv = error.and(self.attempt_id.as_deref()).map(|id| {
+            let mut argv: Vec<String> = ["ottto", "cloud", "status", "--attempt", id]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            add_output_flags(&mut argv, mode);
+            argv
+        });
+        let action = error.map_or("none", |error| error.next_action.as_str());
+        let message = error.map_or_else(
+            || message.unwrap_or_default(),
+            |error| error.message.as_ref(),
+        );
+        let connect_url = self.connect_url(action, error);
+        json!({
+            "schema_version": SCHEMA,
+            "status": self.state.as_deref().unwrap_or(if error.is_some() { "failed" } else { "connected" }),
+            "source": if self.source.is_empty() { "bedrock" } else { self.source },
+            "attempt_id": self.attempt_id,
+            "account_id": self.account_id,
+            "code": error.map(|error| &error.code),
+            "reason": error.and_then(|error| error.reason.as_ref()),
+            "retryable": error.is_some_and(|error| error.retryable),
+            "retry_after_seconds": error.and_then(|error| error.retry_after_seconds),
+            "next_action": action,
+            "message": message,
+            "connect_url": connect_url,
+            "resume": resume.map(|argv| json!({"argv": argv})),
+            "status_argv": status_argv,
+            "stack_id": self.known_stack,
+            // v1 compatibility: a reader that knows only `cleanup` still gets the predecessor's
+            // stack when this attempt has no cleanup of its own, as before `predecessor_cleanup`.
+            "cleanup": self.cleanup.as_ref().or(self.predecessor_cleanup.as_ref()),
+            "predecessor_cleanup": self.predecessor_cleanup,
+            "attempt": status_payload,
+        })
+    }
+}
+
+fn print_cleanup(cleanup: &Value, label: &str) {
+    if let Some(command) = argv_line(&cleanup["argv"]) {
+        println!("{label}{command}");
+    }
+    if let Some(message) = cleanup["message"].as_str() {
+        println!("{}", sanitize_for_terminal(message));
+    }
+    if let Some(command) = argv_line(&cleanup["settle_argv"]) {
+        println!("Settle       {command}");
     }
 }
 
@@ -255,19 +304,22 @@ fn call(
     deadline: Instant,
     command: impl Fn(u64) -> Command,
 ) -> Result<Value, Failure> {
-    let remaining = remaining(deadline)?.min(Duration::from_secs(90));
-    let mut request = invocation.request.clone();
-    request.command = command(remaining.as_millis().try_into().unwrap_or(90_000));
-    request.protocol_version = expected_local_control_protocol_version(&request.command);
-    let response = crate::request_with_autostart_timeout(invocation, &request, remaining).map_err(
-        |error| {
+    let (request, until) = budgeted(invocation, deadline, &command).ok_or_else(timed_out)?;
+    // A send after a cold auto-start rebuilds the request from what is left of the deadline.
+    let retry = || {
+        budgeted(invocation, deadline, &command)
+            .map(|(request, until)| (request, crate::ExchangeBound::Until(until)))
+    };
+    let bound = crate::ExchangeBound::Until(until);
+    let response =
+        crate::request_with_autostart_budget(invocation, &request, bound, Some(deadline), &retry)
+            .map_err(|error| {
             if Instant::now() >= deadline {
                 timed_out()
             } else {
                 daemon_failure(error)
             }
-        },
-    )?;
+        })?;
     if !response.ok {
         return Err(response.error.map_or_else(invalid_server, daemon_failure));
     }
@@ -280,6 +332,35 @@ fn call(
         return Err(normalize_error(error));
     }
     Ok(value)
+}
+
+/// The request for one send and the instant its exchange must end: the time left before
+/// `deadline`, at most 90 s, read from one clock reading, both as the command's own `timeout_ms`
+/// and as the absolute end of the exchange. `None` once the deadline passed.
+fn budgeted(
+    invocation: &Invocation,
+    deadline: Instant,
+    command: &impl Fn(u64) -> Command,
+) -> Option<(LocalControlRequest, Instant)> {
+    let now = Instant::now();
+    let remaining = deadline
+        .checked_duration_since(now)?
+        .min(Duration::from_secs(90));
+    if remaining.is_zero() {
+        return None;
+    }
+    let mut request = invocation.request.clone();
+    request.command = command(remaining.as_millis().try_into().unwrap_or(90_000));
+    request.protocol_version = expected_local_control_protocol_version(&request.command);
+    Some((request, now + remaining))
+}
+
+fn invalid_profile() -> Failure {
+    Failure::new(
+        "invalid_argument",
+        "Use a valid AWS CLI profile name.",
+        "fix_flags",
+    )
 }
 
 fn daemon_unavailable() -> Failure {
@@ -335,11 +416,7 @@ fn connect(
         .as_deref()
         .is_some_and(|profile| !aws::profile_valid(profile))
     {
-        return Err(Failure::new(
-            "invalid_argument",
-            "Use a valid AWS CLI profile name.",
-            "fix_flags",
-        ));
+        return Err(invalid_profile());
     }
     // A rerun with the same request ID and flags reads the same attempt back, whatever happened
     // to the first reply, so a retry never starts a second stack.
@@ -375,7 +452,8 @@ fn connect(
                 attempt_id: Some(id.clone()),
                 timeout_ms,
             }
-        })?;
+        })
+        .inspect_err(|_| result.read_failed = true)?;
         if matches!(
             attempt["state"].as_str(),
             Some("saved" | "expired" | "cancelled")
@@ -404,14 +482,15 @@ fn connect(
         result.attempt_id = Some(id.to_owned());
     }
     // The predecessor this request ended on restart is over and never saved, whatever became of
-    // the attempt it opened: report it on every reply, a saved readback included.
-    if let Some(cleanup) = ended_cleanup(
+    // the attempt it opened: report it on every reply, a saved readback included, in its own slot
+    // so this attempt's own cleanup later in the run never replaces it.
+    if let Some(cleanup) = predecessor_cleanup(
         &attempt,
         args.profile.as_deref(),
-        Reply::Ensure,
+        &account,
         invocation.output_mode,
     ) {
-        result.cleanup = Some(cleanup);
+        result.predecessor_cleanup = Some(cleanup);
     }
     match attempt["state"].as_str() {
         Some("connected" | "saved") => return Ok(()),
@@ -715,7 +794,10 @@ fn poll(
                     delay =
                         Duration::from_secs(error.retry_after_seconds.unwrap_or(3).clamp(1, 1200));
                 }
-                Err(error) => return Err(approval_timeout(result, error)),
+                Err(error) => {
+                    result.read_failed |= error.code == "attempt_not_found";
+                    return Err(approval_timeout(result, error));
+                }
             }
         }
     }
@@ -770,6 +852,8 @@ fn ended_cleanup(
                 .map(str::to_owned)
                 .collect();
             argv.push(reference.attempt_id);
+            // The cancel reply's delete command then names the profile this setup used.
+            add_profile_flag(&mut argv, profile);
             add_output_flags(&mut argv, mode);
             Some(json!({
                 "verified": false,
@@ -786,6 +870,78 @@ fn web_url(value: &Value) -> Option<String> {
     string(value, "connect_url")
         .filter(|url| url.starts_with("https://"))
         .map(str::to_owned)
+}
+
+/// The cleanup for the predecessor an ensure reply says this request ended. That stack may be in
+/// another AWS account than the one this run signed in to (`observed_account`): the chosen
+/// profile is named only when the accounts match, and otherwise the result names the account
+/// whose credentials the delete command needs.
+fn predecessor_cleanup(
+    attempt: &Value,
+    profile: Option<&str>,
+    observed_account: &str,
+    mode: OutputMode,
+) -> Option<Value> {
+    let account = attempt["ended_attempt_cleanup"]["account_id"].as_str();
+    let same_account = account == Some(observed_account);
+    let mut cleanup = ended_cleanup(
+        attempt,
+        profile.filter(|_| same_account),
+        Reply::Ensure,
+        mode,
+    )?;
+    if let Some(account) = account.filter(|_| !same_account && cleanup.get("argv").is_some()) {
+        cleanup["message"] = json!(format!(
+            "That stack is in AWS account {}. Run the command with credentials for that account.",
+            display_account(account)
+        ));
+    }
+    Some(cleanup)
+}
+
+/// A failed read of the attempt: a read that may succeed later keeps the same resume command
+/// (`repeat`), since the attempt may still be open and saving. Say so, and that `--restart` is
+/// not a targeted way out.
+fn explain_failed_read(error: &mut Failure, repeat: bool) {
+    let reason = error.message.trim_end().to_owned();
+    let resume = if repeat {
+        "Could not read the setup this command resumes, so the resume command is unchanged: run \
+         it again once the problem above is fixed."
+    } else {
+        "The setup this command was following can no longer be read, so there is no resume \
+         command."
+    };
+    error.message = format!(
+        "{reason} {resume} --restart does not target that setup: it ends whatever cloud setup is \
+         current for this workspace on this Mac and starts a new one. Check `ottto cloud status \
+         --source bedrock` first, and restart only after confirming that setup is the one to \
+         replace."
+    )
+    .trim_start()
+    .into();
+}
+
+/// The resume command for a failed connect, if any. After a failed read of the attempt (see
+/// `ResultState::read_failed`) it is never an untargeted `--restart`: a read that may succeed
+/// later repeats the same targeted resume, and a read that ended the attempt (`attempt_not_found`
+/// asks for a restart) gets none. Either way the message says how to restart safely.
+fn resume_after(
+    args: &CloudConnectArgs,
+    mode: OutputMode,
+    error: &mut Failure,
+    result: &ResultState,
+) -> Option<Vec<String>> {
+    let request_id = result
+        .request_id
+        .as_deref()
+        .filter(|_| !ends_attempt(error, result.state.as_deref()));
+    let attempt_id = request_id.and(result.attempt_id.as_deref());
+    if result.read_failed {
+        explain_failed_read(error, request_id.is_some());
+        // A read that ended the attempt gets no resume command.
+        request_id?;
+    }
+    Some(resume(args, mode, error, request_id, attempt_id))
 }
 
 /// Whether the outcome closed the attempt this request read, so a rerun must ask for a new one.
@@ -899,13 +1055,7 @@ fn resume(
     if restart || (args.restart && request_id.is_some()) {
         argv.push("--restart".into());
     }
-    if let Some(profile) = args
-        .profile
-        .as_deref()
-        .filter(|name| aws::profile_valid(name))
-    {
-        argv.push(format!("--profile={profile}"));
-    }
+    add_profile_flag(&mut argv, args.profile.as_deref());
     if args.timeout != 1200 {
         argv.extend(["--timeout".into(), args.timeout.to_string()]);
     }
@@ -921,6 +1071,12 @@ fn resume(
     }
     add_output_flags(&mut argv, mode);
     argv
+}
+
+fn add_profile_flag(argv: &mut Vec<String>, profile: Option<&str>) {
+    if let Some(profile) = profile.filter(|name| aws::profile_valid(name)) {
+        argv.push(format!("--profile={profile}"));
+    }
 }
 
 fn add_output_flags(argv: &mut Vec<String>, mode: OutputMode) {
@@ -1155,6 +1311,333 @@ mod tests {
         // A lapsed attempt asks for a fresh request, never a restart that would end another.
         let error = normalize_error(Failure::new("expired", "Expired.", "restart"));
         assert_eq!(error.next_action, "run_again");
+    }
+
+    /// [behaviour] A restart that ended a predecessor, then this attempt ending in the same run:
+    /// both stacks are reported, each in its own slot.
+    #[test]
+    fn predecessor_cleanup_survives_this_attempt_ending_in_the_same_run() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let old = "00000000-0000-4000-8000-000000000002";
+        let arn = |account: &str| {
+            format!("arn:aws:cloudformation:us-east-1:{account}:stack/ottto-read-b-abcde234/00000000-0000-0000-0000-000000000001")
+        };
+        let material = |owner: &str, account: &str| {
+            json!({"attempt_id": owner, "stack_name": "ottto-read-b-abcde234",
+                "account_id": account, "stack_id": arn(account)})
+        };
+        let ensure = json!({"attempt_id": id, "state": "cli_pending",
+            "ended_attempt_cleanup": material(old, "000000000002")});
+        let declined = json!({"attempt_id": id, "state": "cancelled", "code": "approval_declined",
+            "ended_attempt_cleanup": material(id, "000000000001")});
+        let result = ResultState {
+            attempt_id: Some(id.into()),
+            predecessor_cleanup: ended_cleanup(&ensure, None, Reply::Ensure, OutputMode::Json),
+            cleanup: ended_cleanup(&declined, None, Reply::Settled, OutputMode::Json),
+            ..ResultState::default()
+        };
+        let error = normalize_error(Failure::new("approval_declined", "Declined.", "none"));
+        let payload = result.payload(OutputMode::Json, Some(&error), None, None, None);
+        assert_eq!(
+            payload["predecessor_cleanup"]["argv"][4],
+            arn("000000000002")
+        );
+        assert_eq!(payload["cleanup"]["argv"][4], arn("000000000001"));
+
+        // A predecessor-only result also keeps it in `cleanup`, where v1 readers look.
+        let only = ResultState {
+            cleanup: None,
+            ..result
+        };
+        let payload = only.payload(OutputMode::Json, None, None, Some("Connected."), None);
+        assert_eq!(payload["cleanup"], payload["predecessor_cleanup"]);
+        assert_eq!(payload["cleanup"]["argv"][4], arn("000000000002"));
+    }
+
+    /// [behaviour] A restart that ended a setup in another AWS account: its delete command names no
+    /// profile of this run and says which account it needs. In the same account it keeps the
+    /// chosen profile.
+    #[test]
+    fn predecessor_cleanup_names_the_profile_only_for_the_same_account() {
+        let reply = |account: &str| {
+            json!({"attempt_id": "00000000-0000-4000-8000-000000000001", "state": "cli_pending",
+            "ended_attempt_cleanup": {
+                "attempt_id": "00000000-0000-4000-8000-000000000002",
+                "stack_name": "ottto-read-b-abcde234", "account_id": account,
+                "stack_id": format!("arn:aws:cloudformation:us-east-1:{account}:stack/ottto-read-b-abcde234/00000000-0000-0000-0000-000000000001"),
+            }})
+        };
+        let same = predecessor_cleanup(
+            &reply("000000000001"),
+            Some("work"),
+            "000000000001",
+            OutputMode::Json,
+        )
+        .unwrap();
+        assert_eq!(same["argv"][7], "--profile=work");
+        assert!(same.get("message").is_none());
+
+        let other = predecessor_cleanup(
+            &reply("000000000002"),
+            Some("work"),
+            "000000000001",
+            OutputMode::Json,
+        )
+        .unwrap();
+        let argv = argv_line(&other["argv"]).unwrap();
+        assert!(!argv.contains("--profile"), "{argv}");
+        assert!(argv.contains(":000000000002:stack/"), "{argv}");
+        assert!(other["message"]
+            .as_str()
+            .unwrap()
+            .contains("AWS account 0000 0000 0002"));
+    }
+
+    /// [behaviour] The settle step after a read keeps the AWS profile the user chose, so the delete
+    /// command the cancel reply prints runs under that profile too.
+    #[test]
+    fn settle_and_its_delete_command_keep_the_chosen_profile() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let arn = "arn:aws:cloudformation:us-east-1:000000000001:stack/ottto-read-b-abcde234/00000000-0000-0000-0000-000000000001";
+        let lapsed = json!({"attempt_id": id, "state": "expired", "ended_attempt_cleanup": {
+            "attempt_id": id, "stack_name": "ottto-read-b-abcde234",
+            "account_id": "000000000001", "stack_id": arn}});
+        let read = ended_cleanup(&lapsed, Some("work"), Reply::Read, OutputMode::Json).unwrap();
+        let settle: Vec<String> = serde_json::from_value(read["settle_argv"].clone()).unwrap();
+        assert_eq!(
+            settle,
+            [
+                "ottto",
+                "cloud",
+                "cancel",
+                "--attempt",
+                id,
+                "--profile=work",
+                "--json"
+            ]
+        );
+        // Without a chosen profile nothing is added.
+        let plain = ended_cleanup(&lapsed, None, Reply::Read, OutputMode::Human).unwrap();
+        assert!(argv_line(&plain["settle_argv"]).is_some_and(|line| !line.contains("--profile")));
+        // The settle command parses, and its cancel reply names the same profile.
+        let cli = Cli::try_parse_from(&settle).unwrap();
+        let crate::Command::Cloud(cloud) = cli.command else {
+            panic!("cloud command");
+        };
+        let CloudCommand::Cancel(cancel) = cloud.command else {
+            panic!("cancel command");
+        };
+        assert_eq!(cancel.profile.as_deref(), Some("work"));
+        let delete = ended_cleanup(
+            &lapsed,
+            cancel.profile.as_deref(),
+            Reply::Settled,
+            OutputMode::Json,
+        )
+        .unwrap();
+        assert_eq!(delete["argv"][4], arn);
+        assert_eq!(delete["argv"][7], "--profile=work");
+    }
+
+    /// [behaviour] A resume whose first read of its attempt failed repeats the same command, says
+    /// why, and says `--restart` ends whatever setup is current, so check status first.
+    #[test]
+    fn a_failed_resume_read_explains_the_repeat_and_the_restart() {
+        let attempt = "00000000-0000-4000-8000-000000000001";
+        let flag = format!("--attempt={attempt}");
+        let args = connect_args(&["--profile", "work", "--request-id=req.1", flag.as_str()]);
+        let read_failed = || ResultState {
+            request_id: Some("req.1".into()),
+            attempt_id: Some(attempt.into()),
+            read_failed: true,
+            ..ResultState::default()
+        };
+        let restart_warning =
+            "--restart does not target that setup: it ends whatever cloud setup is current";
+
+        // A transient failure: the same targeted resume, and the restart warning.
+        let mut error =
+            normalize_error(Failure::new("server_unavailable", "Ottto is down.", "none"));
+        let again = resume_after(&args, OutputMode::Json, &mut error, &read_failed()).unwrap();
+        assert!(again.contains(&"--request-id=req.1".to_owned()) && again.contains(&flag));
+        assert!(again.iter().all(|arg| arg != "--restart"), "{again:?}");
+        assert!(error
+            .message
+            .starts_with("Ottto is down. Could not read the setup"));
+        assert!(error.message.contains(restart_warning));
+        assert!(error
+            .message
+            .contains("`ottto cloud status --source bedrock` first"));
+        assert_eq!(error.next_action, "none");
+
+        // The server no longer has the attempt and asks for a restart: no resume command at all,
+        // never an untargeted --restart, and the same check-status-and-confirm guidance.
+        let mut error = normalize_error(Failure::new(
+            "attempt_not_found",
+            "This setup was not found.",
+            "restart",
+        ));
+        assert_eq!(error.next_action, "restart");
+        assert!(resume_after(&args, OutputMode::Json, &mut error, &read_failed()).is_none());
+        assert!(error.message.contains("there is no resume command"));
+        assert!(error.message.contains(restart_warning));
+        assert!(error
+            .message
+            .contains("`ottto cloud status --source bedrock` first"));
+
+        // A restart the server asks for after a successful read is unchanged.
+        let mut error = normalize_error(Failure::new("stack_failed", "Failed.", "restart"));
+        let state = ResultState {
+            read_failed: false,
+            ..read_failed()
+        };
+        let restart = resume_after(&args, OutputMode::Json, &mut error, &state).unwrap();
+        assert!(restart.iter().any(|arg| arg == "--restart"));
+        assert_eq!(error.message.as_ref(), "Failed.");
+    }
+
+    fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
+        Invocation {
+            socket,
+            request: LocalControlRequest {
+                request_id: "req_cloud_budget".into(),
+                protocol_version: 0,
+                token: None,
+                client_kind: None,
+                client_install_owner: None,
+                command: Command::CloudStatus { source: None },
+            },
+            output_mode: OutputMode::Json,
+            auto_start: false,
+        }
+    }
+
+    fn status(timeout_ms: u64) -> Command {
+        Command::CloudConnectStatus {
+            attempt_id: None,
+            timeout_ms,
+        }
+    }
+
+    fn budget(request: &LocalControlRequest) -> u64 {
+        match request.command {
+            Command::CloudConnectStatus { timeout_ms, .. } => timeout_ms,
+            _ => panic!("status command"),
+        }
+    }
+
+    fn absent_socket(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ottto-cc-{tag}-{}.sock", std::process::id()))
+    }
+
+    /// [behaviour] A cold auto-start can spend most of a minute in launchd and boot polling. The
+    /// send after it carries only what is left of the deadline, as both the command budget and
+    /// the exchange bound, and the wait stops at the deadline instead of polling on.
+    #[test]
+    fn a_send_after_a_cold_start_carries_only_the_time_left() {
+        let invocation = cloud_invocation(absent_socket("cold"));
+        let before = Instant::now();
+        let far = before + Duration::from_secs(600);
+        let (request, until) = budgeted(&invocation, far, &status).unwrap();
+        assert_eq!(budget(&request), 90_000);
+        // An absolute end, 90 s from the one clock reading behind the budget.
+        let after = Instant::now();
+        assert!(until >= before + Duration::from_secs(90));
+        assert!(until <= after + Duration::from_secs(90));
+        assert!(budgeted(&invocation, Instant::now(), &status).is_none());
+
+        let deadline = Instant::now() + Duration::from_millis(2_000);
+        let sends = std::cell::RefCell::new(Vec::new());
+        let retry = || {
+            let next = budgeted(&invocation, deadline, &status);
+            if let Some((request, until)) = &next {
+                // The exchange ends no later than the command's own deadline.
+                assert!(*until <= deadline);
+                sends.borrow_mut().push(budget(request));
+            }
+            next.map(|(request, until)| (request, crate::ExchangeBound::Until(until)))
+        };
+        let started = Instant::now();
+        // launchd takes a second before the first boot poll, and is told the command's deadline.
+        let kickstart = |given: Option<Instant>| {
+            assert_eq!(given, Some(deadline));
+            std::thread::sleep(Duration::from_millis(1_000));
+            anyhow::Ok(())
+        };
+        let error =
+            crate::autostart_and_retry(&invocation.socket, kickstart, Some(deadline), &retry)
+                .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("deadline passed"), "{error:#}");
+        let sends = sends.into_inner();
+        assert!(!sends.is_empty());
+        assert!(sends.iter().all(|ms| *ms <= 1_000), "{sends:?}");
+    }
+
+    /// [behaviour] A kickstart that uses up the whole budget: boot polling does not sleep past the
+    /// deadline and no send starts after it.
+    #[test]
+    fn an_over_budget_kickstart_ends_the_wait_at_the_deadline() {
+        let invocation = cloud_invocation(absent_socket("over"));
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let sends = std::cell::Cell::new(0);
+        let retry = || {
+            let next = budgeted(&invocation, deadline, &status);
+            sends.set(sends.get() + usize::from(next.is_some()));
+            next.map(|(request, until)| (request, crate::ExchangeBound::Until(until)))
+        };
+        let kickstart = |given: Option<Instant>| {
+            // launchd outlasts the command's budget.
+            std::thread::sleep(
+                given.unwrap().saturating_duration_since(Instant::now())
+                    + Duration::from_millis(100),
+            );
+            anyhow::Ok(())
+        };
+        let error =
+            crate::autostart_and_retry(&invocation.socket, kickstart, Some(deadline), &retry)
+                .unwrap_err();
+        let late = Instant::now().saturating_duration_since(deadline);
+        // The kickstart's own 100 ms overrun, and no 500 ms boot sleep after it.
+        assert!(late < Duration::from_millis(350), "{late:?}");
+        assert_eq!(sends.get(), 0);
+        assert!(error.to_string().contains("deadline passed"), "{error:#}");
+    }
+
+    /// [behaviour] A daemon that accepts the connection, then trickles its reply. Each byte would
+    /// reset a per-read timeout; the cloud call still ends at its deadline, as `timed_out`.
+    #[cfg(unix)]
+    #[test]
+    fn a_connected_exchange_that_stalls_ends_at_the_deadline() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path = absent_socket("stall");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind stall test socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept stall client");
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            for _ in 0..100 {
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let invocation = cloud_invocation(path.clone());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let error = call(&invocation, deadline, status).unwrap_err();
+        let late = Instant::now().saturating_duration_since(deadline);
+        assert!(late < Duration::from_millis(500), "{late:?}");
+        assert_eq!(error.code, "timed_out");
+        let _ = std::fs::remove_file(&path);
+        server.join().expect("stall test server joins");
     }
 
     #[test]

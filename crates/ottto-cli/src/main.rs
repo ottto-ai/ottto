@@ -5,10 +5,10 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use ottto_core::{
     client_control_token, compiled_release_version, default_socket_path, execute_local_uninstall,
     ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
-    load_or_create_control_token_unless_daemon_owns, local_lifecycle_home_dir,
-    request_unix_socket_with_timeout, TokenStoreError, UninstallExecutionOptions,
-    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME,
-    OTTTO_SOCKET_ENV,
+    kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
+    local_lifecycle_home_dir, request_unix_socket_until, request_unix_socket_with_timeout,
+    LocalRequestError, TokenStoreError, UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT,
+    LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
 };
 use ottto_protocol::{
     expected_local_control_protocol_version, AgentContextQuery, AgentCostsQuery,
@@ -195,6 +195,10 @@ struct CloudConnectArgs {
 struct CloudCancelArgs {
     #[arg(long, value_name = "ID", value_parser = cloud_connect::valid_attempt, help = "Cloud setup attempt UUID")]
     attempt: String,
+    /// Set by the printed settle command: the AWS CLI profile the setup used, named in the
+    /// delete command the cancel reply prints. Only output; cancel makes no AWS call.
+    #[arg(long, hide = true)]
+    profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1100,14 +1104,40 @@ fn request_with_autostart(
     )
 }
 
-/// [`request_with_autostart`] with a caller-chosen socket timeout, for commands that carry their
-/// own deadline.
+/// [`request_with_autostart`] with a caller-chosen socket timeout.
 fn request_with_autostart_timeout(
     invocation: &Invocation,
     request: &LocalControlRequest,
     timeout: Duration,
 ) -> Result<LocalControlResponse, CliError> {
-    match request_unix_socket_with_timeout(&invocation.socket, request, timeout) {
+    let bound = ExchangeBound::PerCall(timeout);
+    request_with_autostart_budget(invocation, request, bound, None, &|| {
+        Some((request.clone(), bound))
+    })
+}
+
+/// How long one control-socket exchange may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExchangeBound {
+    /// Each socket read and write separately (commands without a deadline).
+    PerCall(Duration),
+    /// The whole exchange, connect included, ends at this instant.
+    Until(Instant),
+}
+
+/// [`request_with_autostart_timeout`] for a command with its own absolute `deadline`. Each
+/// exchange ends at the instant its bound names, launchd gets only the time left before
+/// `deadline`, and boot polling never sleeps past it. Every send after a cold auto-start asks
+/// `retry` for the request and bound again, so it carries only the time left; `None` (the
+/// deadline passed) stops waiting for the daemon. Without a deadline the legacy path is unchanged.
+fn request_with_autostart_budget(
+    invocation: &Invocation,
+    request: &LocalControlRequest,
+    bound: ExchangeBound,
+    deadline: Option<Instant>,
+    retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
+) -> Result<LocalControlResponse, CliError> {
+    match send_local(&invocation.socket, request, bound) {
         Ok(response) => Ok(response),
         Err(error) => {
             // Only kickstart+retry when the daemon was not accepting
@@ -1115,7 +1145,11 @@ fn request_with_autostart_timeout(
             // busy (e.g. a slow multi-source agent-status refresh); restarting
             // it would interrupt healthy in-flight work and not help anyway.
             if invocation.auto_start && error.is_connect_failure() {
-                match autostart_and_retry(invocation, request, timeout) {
+                let kickstart = |deadline: Option<Instant>| match deadline {
+                    Some(deadline) => kickstart_macos_launch_agent_by(deadline),
+                    None => kickstart_macos_launch_agent(),
+                };
+                match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
                     Ok(response) => Ok(response),
                     Err(autostart_error) => Err(daemon_unavailable_error(
                         error.to_string(),
@@ -1136,16 +1170,38 @@ fn request_with_autostart_timeout(
     }
 }
 
-fn autostart_and_retry(
-    invocation: &Invocation,
+fn send_local(
+    socket: &Path,
     request: &LocalControlRequest,
-    timeout: Duration,
+    bound: ExchangeBound,
+) -> Result<LocalControlResponse, LocalRequestError> {
+    match bound {
+        ExchangeBound::PerCall(timeout) => {
+            request_unix_socket_with_timeout(socket, request, timeout)
+        }
+        ExchangeBound::Until(at) => request_unix_socket_until(socket, request, at),
+    }
+}
+
+fn autostart_and_retry(
+    socket: &Path,
+    kickstart: impl FnOnce(Option<Instant>) -> anyhow::Result<()>,
+    deadline: Option<Instant>,
+    retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
 ) -> anyhow::Result<LocalControlResponse> {
-    kickstart_macos_launch_agent()?;
+    kickstart(deadline)?;
     let mut last_error: Option<anyhow::Error> = None;
     for _ in 0..60 {
-        thread::sleep(Duration::from_millis(500));
-        match request_unix_socket_with_timeout(&invocation.socket, request, timeout) {
+        let pause = Duration::from_millis(500);
+        thread::sleep(deadline.map_or(pause, |deadline| {
+            pause.min(deadline.saturating_duration_since(Instant::now()))
+        }));
+        let Some((request, bound)) = retry() else {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("daemon did not accept local requests"))
+                .context("deadline passed while the daemon was starting"));
+        };
+        match send_local(socket, &request, bound) {
             Ok(response) => return Ok(response),
             // Keep waiting only while the freshly-kickstarted daemon is still
             // coming up (connect still failing). Once we can connect, a

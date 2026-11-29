@@ -204,12 +204,28 @@ Follow the final `next_action`:
 - `run_again` → Run `resume.argv` when the user is ready. Keep its
   `--request-id`: it resumes the same attempt instead of creating a new stack.
 - `restart` → Explain the change and ask before replacing the open setup.
+  `--restart` ends whatever cloud setup is current for this workspace on this
+  Mac, not a particular one: show the user
+  `ottto cloud status --source bedrock --json` first and restart only after
+  they confirm that setup is the one to replace.
 - For other actions, relay `message`.
 
-Show `cleanup.argv` when present; it appears only for a stack whose attempt
-Ottto ended without saving. Run it only if the user asks. When `cleanup` has
+Check `cleanup` and `predecessor_cleanup` independently, and show each one
+that is present: `predecessor_cleanup` is the stack of an earlier setup a
+restart ended, and `cleanup` is this attempt's stack. If both are equal, it is
+one stack, the earlier setup's (this attempt has no cleanup): show it once and
+call it the earlier setup's stack. Each has `argv` (a delete command) only for a stack whose attempt
+Ottto ended without saving, and may add a `message` (for example, which AWS
+account's credentials the command needs); relay it. Ask the user before running
+either delete command, and run it only if they agree. When a cleanup has
 `settle_argv` instead, the attempt may still be saving: run that cancel command
 before suggesting any cleanup. If the outcome is unclear, run `status_argv`.
+
+If `message` says the resume could not read the setup it resumes, run
+`resume.argv` again once the stated problem is fixed. Do not add `--restart` on
+your own: it ends whatever setup is current for this workspace on this Mac, not
+necessarily that one. Show `ottto cloud status --source bedrock --json` and
+restart only after the user confirms.
 Use `ottto cloud status --source bedrock --json` to find an attempt,
 `ottto cloud status --attempt ID --json` to read it, and
 `ottto cloud cancel --attempt ID --json` if the user asks to cancel.
