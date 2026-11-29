@@ -593,10 +593,7 @@ fn mcp_roster_gives_up_wire_space_before_chart_positions() {
 fn codex_deferred_block_counts_once_for_every_item_disposition() {
     use crate::codex_prelude_footprint::{parse_prelude, BlockKind};
     use crate::snapshot_sync::upload::preflight_snapshot_request;
-    use crate::snapshots::{
-        apply_upload_policy, parse_codex_jsonl_file,
-        validate_snapshot_batch_request_with_item_limit,
-    };
+    use crate::snapshots::{apply_upload_policy, parse_codex_jsonl_file};
     let id = "019e253c-7777-7000-9000-cccccccccccc";
     let block = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Find 🗂\n</tools>";
     let message = |role: &str, kind: &str, text: &str| {
@@ -659,46 +656,49 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     let private = sent(SnapshotUploadPolicy::MOST_PRIVATE);
     assert_eq!((roster(&open), roster(&private)), (1, 0));
 
-    let smallest_cap = |item: &SnapshotItem| {
-        let (mut low, mut high) = (0, 1 << 20);
-        while low < high {
-            let mid = (low + high) / 2;
-            if validate_snapshot_batch_request_with_item_limit(&counted_request(vec![item]), mid)
-                .is_ok()
-            {
-                high = mid;
-            } else {
-                low = mid + 1;
-            }
+    // The preflight refuses only a body over the default item cap. Carry the
+    // parsed start on the valid fixture item, padded so the body without its
+    // roster is `cap + over` wire bytes, with no chart positions.
+    let cap = crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
+    let bare = |item: &SnapshotItem| {
+        let mut item = item.clone();
+        if item
+            .session_start
+            .as_deref_mut()
+            .is_some_and(crate::snapshots::SnapshotSessionStart::clear_mcp_servers)
+        {
+            item.session_start = None;
         }
-        low
+        item
     };
-    // The preflight validates a whole body: carry the parsed start on the
-    // valid fixture item, with its fingerprint and no chart positions.
-    let open = {
+    let size = |item: &SnapshotItem| counted_wire_sizes(&counted_request(vec![item]))[0];
+    let carrier = |over: usize| {
         let mut carrier = crate::snapshots::cache_adapter_tests::cache_fixture_item();
         crate::snapshots::clear_counted_request_positions(&mut carrier);
         carrier.session_start = open.session_start.clone();
-        carrier.snapshot_fingerprint =
-            crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &carrier);
+        let pad = |item: &mut SnapshotItem, chars: usize| {
+            item.session_display_name = Some("x".repeat(chars));
+            item.snapshot_fingerprint =
+                crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, item);
+            size(&bare(item))
+        };
+        let unpadded = pad(&mut carrier, 0);
+        assert_eq!(pad(&mut carrier, cap + over - unpadded), cap + over);
         carrier
     };
-    let mut bare = open.clone();
-    bare.session_start
-        .as_deref_mut()
-        .unwrap()
-        .clear_mcp_servers();
-    let (with_roster, without) = (smallest_cap(&open), smallest_cap(&bare));
-    assert!(without < with_roster);
-    let preflight = |cap| {
-        preflight_snapshot_request(&counted_request(vec![&open]), cap, |request, _| {
+    let preflight = |item: &SnapshotItem| {
+        preflight_snapshot_request(&counted_request(vec![item]), cap, |request, _| {
             Ok(request.snapshots[0].clone())
         })
     };
-    let trimmed = preflight(with_roster - 1).unwrap();
+    // Fits only without its roster: the preflight sheds the roster.
+    let open = carrier(0);
+    assert!(size(&open) > cap);
+    let trimmed = preflight(&open).unwrap();
     assert_eq!(roster(&trimmed), 0);
-    // Held: refused whole, nothing sent now; the scalar waits on the item.
-    assert!(preflight(without - 1).is_err());
+    // Held: over the cap even without the roster, refused whole, nothing sent
+    // now; the scalar waits on the item.
+    assert!(preflight(&carrier(1)).is_err());
 
     for item in [&item, &open, &private, &trimmed] {
         assert_eq!(scalar(item), Some(deferred));
