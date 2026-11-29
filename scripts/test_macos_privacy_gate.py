@@ -269,6 +269,38 @@ class Matching(unittest.TestCase):
             self.assertEqual(set(gate.findings), set(expected))
 
 
+class ScanPaths(unittest.TestCase):
+    def scan(self, *paths):
+        env = dict(os.environ, **{g.POLICY_ENV: "invalid fixture", g.MARKERS_ENV: PRIVATE})
+        return subprocess.run([sys.executable, "-I", GATE, "scan-paths", *paths], env=env,
+                              capture_output=True, text=True)
+
+    def test_clean_and_blocked_raw_files(self):
+        clean = (HOME_ROOT + "Shared/lib\0" + HOME_ROOT + "\0" + PRIVATE).encode()
+        # Adjacent string literals in a binary can look like a home path.
+        packed = b"\x7fELF\0" + HOME_ROOT.encode() + b"fixture-user\0"
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = (os.path.join(tmp, name) for name in ("clean", "blocked"))
+            with open(first, "wb") as handle:
+                handle.write(clean)
+            result = self.scan(first)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (g.EXIT_CLEAN, "", "privacy-gate: class=path context=raw count=0\n"))
+            with open(first, "ab") as handle:
+                handle.write(packed)
+            with open(second, "wb") as handle:
+                handle.write(packed + b"x" + (TEMP_ROOT + "fixture").encode("utf-16-le"))
+            result = self.scan(first, second)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (g.EXIT_BLOCKED, "", "privacy-gate: class=path context=raw count=3\n"))
+
+    def test_missing_file_omits_the_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.scan(os.path.join(tmp, PRIVATE))
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (g.EXIT_INCOMPLETE, "", "privacy-gate: incomplete code=file_read\n"))
+
+
 class Formats(unittest.TestCase):
     def test_macho_policy(self):
         gate = make_gate()
