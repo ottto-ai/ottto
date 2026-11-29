@@ -1392,7 +1392,7 @@ fn assert_quiet_restart_traversal(fixture: &mut PipelineFixture, label: &str) {
 #[serial(source_manifests)]
 fn same_context_restart_rearms_no_file() {
     let _source_manifests = SourceManifestTestGuard::new();
-    let mut fixture = PipelineFixture::new("census-p2-quiet-restart");
+    let mut fixture = PipelineFixture::new("census-quiet-restart");
     fixture.baseline();
     assert_quiet_restart_traversal(&mut fixture, "restart");
 }
@@ -1406,7 +1406,7 @@ fn same_context_restart_rearms_no_file() {
 #[serial(source_manifests)]
 fn upgrade_with_owed_bits_reads_zero_transcript_bytes() {
     let _source_manifests = SourceManifestTestGuard::new();
-    let mut fixture = PipelineFixture::new("census-p2-upgrade-owed");
+    let mut fixture = PipelineFixture::new("census-upgrade-owed");
     fixture.baseline();
     let index = ScanIndex::load(&fixture.index_path).expect("load the baseline index");
     let mut legacy =
@@ -1582,15 +1582,14 @@ fn grown_listed_family(
 fn witnessed_listed_family_grows_held_never_smaller() {
     use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, scan_money};
     let _source_manifests = SourceManifestTestGuard::new();
-    let (_unwitnessed, _, _, control) =
-        grown_listed_family("census-p2-listed-grows-control", false);
+    let (_unwitnessed, _, _, control) = grown_listed_family("census-listed-grows-control", false);
     let cold = control
         .iter()
         .find(|page| page.parsed.contains(PIPELINE_HELD_SESSION))
         .map(|page| scan_money(SnapshotSource::ClaudeCode, &page.index, &page.scan))
         .unwrap();
     let (_witnessed, baseline, prior, pages) =
-        grown_listed_family("census-p2-listed-grows-held", true);
+        grown_listed_family("census-listed-grows-held", true);
     assert!(
         cold.snapshots[PIPELINE_HELD_SESSION]["request_count"].as_u64()
             > prior.accepted[PIPELINE_HELD_SESSION].body["request_count"].as_u64(),
@@ -1642,7 +1641,7 @@ fn witnessed_listed_family_grows_held_never_smaller() {
 #[serial(source_manifests)]
 fn listed_family_without_witness_uploads_transcript_only() {
     let _source_manifests = SourceManifestTestGuard::new();
-    let (_fixture, _, prior, pages) = grown_listed_family("census-p2-listed-unwitnessed", false);
+    let (_fixture, _, prior, pages) = grown_listed_family("census-listed-unwitnessed", false);
     assert!(pages.iter().all(|page| page.held.is_empty()));
     let page = pages
         .iter()
