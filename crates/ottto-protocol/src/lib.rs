@@ -12,6 +12,7 @@ pub use cloud_connect::{
 };
 
 mod credit_amount;
+pub mod path_roots;
 mod session_launch;
 pub use credit_amount::{scale_decimal, scale_minor, CreditAmount};
 pub use session_launch::*;
@@ -4888,9 +4889,9 @@ fn is_safe_backend_text_without_email_guard(value: &str) -> bool {
         return false;
     }
     let forbidden_fragments = [
-        "/users/",
+        path_roots::users(),
         "\\users\\",
-        "/home/",
+        path_roots::home(),
         "\\home\\",
         "/.codex",
         "\\.codex",

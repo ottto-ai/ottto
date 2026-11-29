@@ -79,11 +79,10 @@ fn is_repo_relative(path: &str) -> bool {
 }
 
 /// Admission's forbidden fragments for any plain path (from the server's
-/// footprint schema), matched case-insensitively.
-const PLAIN_PATH_FORBIDDEN_FRAGMENTS: [&str; 15] = [
-    "/users/",
+/// footprint schema), matched case-insensitively. The two forward-slash home
+/// roots are checked through `path_roots` (they are not stored as literals).
+const PLAIN_PATH_FORBIDDEN_FRAGMENTS: [&str; 13] = [
     "\\users\\",
-    "/home/",
     "\\home\\",
     "file://",
     "transcript_path",
@@ -115,6 +114,7 @@ pub(crate) fn is_plain_path(path: &str) -> bool {
         && !path
             .chars()
             .any(|ch| ch != ' ' && (ch.is_whitespace() || ch.is_control()))
+        && !ottto_protocol::path_roots::contains_home_root(&lowered)
         && !PLAIN_PATH_FORBIDDEN_FRAGMENTS
             .iter()
             .any(|fragment| lowered.contains(fragment))

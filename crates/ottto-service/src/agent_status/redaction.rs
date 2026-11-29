@@ -241,8 +241,7 @@ pub(super) fn looks_like_safe_model_id(value: &str) -> bool {
         return false;
     }
     let lower = value.to_ascii_lowercase();
-    !lower.contains("/users/")
-        && !lower.contains("/home/")
+    !ottto_protocol::path_roots::contains_home_root(&lower)
         && !lower.contains("/.codex")
         && !lower.contains("/.claude")
         && !lower.contains("/.pi/")
