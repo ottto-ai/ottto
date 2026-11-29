@@ -12,9 +12,10 @@ use sha2::Digest as _;
 use std::path::Path;
 
 /// Pinned: the number of ordinary o200k ranks and the generated table's
-/// SHA-256 (lowercase hex). Change both only with a new method id.
+/// SHA-256 (lowercase hex). A new vocabulary (rank count or token bytes)
+/// needs a new method id; a new table format moves only the digest.
 const PINNED_RANKS: u32 = 199_998;
-const PINNED_SHA256: &str = "e9cc339ee314054a067c8b3337b7e180c4bf30bf26306334801539139df44e91";
+const PINNED_SHA256: &str = "bb14eb751823bae926ae9068186aa3bef6ba62f8b6700348e5f3aff6ea7b30a3";
 /// A bound on the walk; o200k's ordinary ranks end well below it.
 const PROBE_LIMIT: u32 = 210_000;
 
@@ -44,21 +45,24 @@ pub(crate) fn generate(out_dir: &Path) {
     for (i, (rank, _)) in tokens.iter().enumerate() {
         assert_eq!(*rank as usize, i, "o200k ordinary ranks are contiguous");
     }
-    let slots = (tokens.len() * 4 / 3 + 1).next_power_of_two();
-    let mut slot_table = vec![(EMPTY, 0u16, 0u16); slots];
+    assert!(ranks <= RANK_MASK, "ranks fit the slot's rank bits");
+    // About 0.76 load: a quarter of the slots stay free.
+    let slots = (tokens.len() * 5 / 4).next_power_of_two();
+    let mut slot_table = vec![EMPTY; slots];
     let mut arena = Vec::new();
-    let mut offsets = Vec::with_capacity(tokens.len());
+    let mut offsets = Vec::with_capacity(tokens.len() + 1);
     for (rank, bytes) in &tokens {
         offsets.push(u32::try_from(arena.len()).expect("arena fits u32"));
         arena.extend_from_slice(bytes);
         let h = hash(bytes);
         let mut at = (h as usize) & (slots - 1);
-        while slot_table[at].0 != EMPTY {
+        while slot_table[at] != EMPTY {
             at = (at + 1) & (slots - 1);
         }
-        let len = u16::try_from(bytes.len()).expect("token length fits u16");
-        slot_table[at] = (*rank, tag(h), len);
+        slot_table[at] = slot(*rank, h);
+        assert_ne!(slot_table[at], EMPTY, "an occupied slot is never EMPTY");
     }
+    offsets.push(u32::try_from(arena.len()).expect("arena fits u32"));
     let mut table =
         Vec::with_capacity(HEADER_BYTES + slots * SLOT_BYTES + offsets.len() * 4 + arena.len());
     table.extend_from_slice(&MAGIC);
@@ -72,34 +76,25 @@ pub(crate) fn generate(out_dir: &Path) {
         table.extend_from_slice(&word.to_le_bytes());
     }
     assert_eq!(table.len(), HEADER_BYTES);
-    for (rank, tag, len) in &slot_table {
-        table.extend_from_slice(&rank.to_le_bytes());
-        table.extend_from_slice(&tag.to_le_bytes());
-        table.extend_from_slice(&len.to_le_bytes());
-    }
-    for offset in &offsets {
-        table.extend_from_slice(&offset.to_le_bytes());
+    for word in slot_table.iter().chain(&offsets) {
+        table.extend_from_slice(&word.to_le_bytes());
     }
     table.extend_from_slice(&arena);
     // Round trip: every token is found again at its own rank.
-    let view = |at: usize| {
-        let base = HEADER_BYTES + at * SLOT_BYTES;
-        (
-            u32::from_le_bytes(table[base..base + 4].try_into().unwrap()),
-            u16::from_le_bytes(table[base + 4..base + 6].try_into().unwrap()),
-            u16::from_le_bytes(table[base + 6..base + 8].try_into().unwrap()),
-        )
-    };
+    let word = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
+    let offsets_at = HEADER_BYTES + slots * SLOT_BYTES;
     for (rank, bytes) in &tokens {
         let h = hash(bytes);
         let mut at = (h as usize) & (slots - 1);
         loop {
-            let (found, found_tag, found_len) = view(at);
+            let found = word(HEADER_BYTES + at * SLOT_BYTES);
             assert_ne!(found, EMPTY, "rank {rank} lost from the table");
-            if found_tag == tag(h) && usize::from(found_len) == bytes.len() {
-                let offset = offsets[found as usize] as usize;
-                if &arena[offset..offset + bytes.len()] == bytes.as_slice() {
-                    assert_eq!(found, *rank, "token bytes map to one rank");
+            let found_rank = found & RANK_MASK;
+            if found & !RANK_MASK == tag(h) {
+                let start = word(offsets_at + found_rank as usize * 4) as usize;
+                let end = word(offsets_at + found_rank as usize * 4 + 4) as usize;
+                if &arena[start..end] == bytes.as_slice() {
+                    assert_eq!(found_rank, *rank, "token bytes map to one rank");
                     break;
                 }
             }

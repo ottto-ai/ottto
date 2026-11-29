@@ -409,11 +409,60 @@ pub(crate) fn codex_start_fact(sealed: bool) {
     });
 }
 
+// Full reads of a start restored from a version 1 fact since the last
+// flush: the breakdown kept, the breakdown removed.
+process_static!(fn with_codex_start_restored_v1: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]);
+
+/// One Full re-derivation of a version-1-restored start: whether today's
+/// breakdown was kept (`true`) or removed.
+pub(crate) fn codex_start_restored_v1_full_rederived(kept: bool) {
+    with_codex_start_restored_v1(|counts| {
+        let _ =
+            counts[usize::from(!kept)].try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
+    });
+}
+
+// Full reads of a start this build sealed before, since the last flush: same
+// outcome, a different outcome for the same opening, the stored group re-sent
+// after a meter failure, a different opening.
+process_static!(fn with_codex_start_rederived: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]);
+pub(crate) const CODEX_START_REDERIVED_KEYS: [&str; 4] =
+    ["same", "differs", "meter_reused", "new_generation"];
+
+pub(crate) fn codex_start_rederived(kind: usize) {
+    with_codex_start_rederived(|counts| {
+        let _ = counts[kind].try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
+    });
+}
+
+// Codex starts sealed since the last flush, by outcome: a token group, then
+// each `start_tokens_unavailable` reason by id (1..=9).
+process_static!(fn with_codex_start_sealed: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10]);
+const CODEX_START_SEALED_KEYS: [&str; 10] = [
+    "group",
+    "not_fresh_start",
+    "counted_before_update",
+    "request1_unproven",
+    "meter_unavailable",
+    "provider_not_supported",
+    "originator_gated",
+    "model_not_supported",
+    "system_mismatch",
+    "input_not_supported",
+];
+
+/// One sealed start: 0 a group, else the reason id.
+pub(crate) fn codex_start_sealed(outcome: usize) {
+    with_codex_start_sealed(|counts| {
+        let _ = counts[outcome.min(9)].try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
+    });
+}
+
 // Start-token meter since the last flush: builds, build microseconds, drops,
 // held milliseconds, build failures, count failures, panics, out of scope,
 // lent at a boundary.
-process_static!(fn with_start_token_meter: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9]);
-const START_TOKEN_METER_KEYS: [&str; 9] = [
+process_static!(fn with_start_token_meter: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10]);
+const START_TOKEN_METER_KEYS: [&str; 10] = [
     "builds",
     "build_us",
     "drops",
@@ -423,6 +472,7 @@ const START_TOKEN_METER_KEYS: [&str; 9] = [
     "panicked",
     "out_of_scope",
     "lent_at_boundary",
+    "alive_at_boundary",
 ];
 
 fn start_token_meter_add(index: usize, by: u64) {
@@ -462,13 +512,14 @@ pub(crate) fn start_token_meter_event(event: crate::start_token_meter::MeterEven
             MeterEvent::Panicked => 6,
             MeterEvent::OutOfScope => 7,
             MeterEvent::LentAtBoundary => 8,
+            MeterEvent::AliveAtBoundary => 9,
         },
         1,
     );
 }
 
 #[cfg(test)]
-pub(crate) fn start_token_meter_counts_for_test() -> [u64; 9] {
+pub(crate) fn start_token_meter_counts_for_test() -> [u64; 10] {
     with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].load(Relaxed)))
 }
 
@@ -521,7 +572,36 @@ pub(crate) fn codex_zst_refused_flush() {
             &BTreeMap::from([("v1", facts[0]), ("v2", facts[1])]),
         );
     }
-    let meter: [u64; 9] =
+    let rederived: [u64; 2] =
+        with_codex_start_restored_v1(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
+    if rederived != [0, 0] {
+        traversal_point(
+            "codex_start_restored_v1_full_rederived",
+            "codex",
+            &BTreeMap::from([("kept", rederived[0]), ("removed", rederived[1])]),
+        );
+    }
+    let rederived: [u64; 4] =
+        with_codex_start_rederived(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
+    if rederived != [0; 4] {
+        let counts: BTreeMap<&str, u64> = CODEX_START_REDERIVED_KEYS
+            .into_iter()
+            .zip(rederived)
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        traversal_point("codex_start_rederived", "codex", &counts);
+    }
+    let sealed: [u64; 10] =
+        with_codex_start_sealed(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
+    if sealed != [0; 10] {
+        let counts: BTreeMap<&str, u64> = CODEX_START_SEALED_KEYS
+            .into_iter()
+            .zip(sealed)
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        traversal_point("codex_start_sealed", "codex", &counts);
+    }
+    let meter: [u64; 10] =
         with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
     let high_water = crate::start_token_meter::take_high_water() as u64;
     let shed = with_codex_start_tokens_shed(|count| count.swap(0, Relaxed));
@@ -532,7 +612,7 @@ pub(crate) fn codex_zst_refused_flush() {
             &BTreeMap::from([("bodies", shed)]),
         );
     }
-    if meter != [0; 9] || high_water != 0 {
+    if meter != [0; 10] || high_water != 0 {
         let mut counts: BTreeMap<&str, u64> = START_TOKEN_METER_KEYS
             .into_iter()
             .zip(meter)

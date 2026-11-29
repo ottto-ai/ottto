@@ -253,6 +253,22 @@ stored state, so it can verify the record. It also records `priority_full_replay
 `same_size_touch_proven` record counts same-size files whose moved mtime an
 unchanged write generation count proved a touch, so they continued from stored
 state instead of a `same_size_edit` Full. Values remain exact.
+Codex session-start token counts write these nonzero-only `codex` records per
+pass:
+- `codex_start_sealed`: starts sealed, by outcome (`group`, or the
+  `start_tokens_unavailable` reason);
+- `codex_start_rederived`: Full reads of a start this build sealed before:
+  `same`, `differs` (same opening, another outcome), `meter_reused` (the
+  stored group re-sent after a meter failure), `new_generation` (a different
+  opening);
+- `codex_start_restored_v1_full_rederived`: Full reads of a start an earlier
+  build began, `kept` or `removed` (its first-request breakdown);
+- `codex_start_fact`: prelude facts staged, `v1` and `v2`;
+- `codex_start_tokens_shed`: bodies whose token fields were shed at the item
+  size cap;
+- `start_token_meter`: meter builds, build microseconds, drops, held
+  milliseconds, build and count failures, panics, counts outside a lend,
+  meters lent at a boundary, and the process's `alive_high_water`.
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real

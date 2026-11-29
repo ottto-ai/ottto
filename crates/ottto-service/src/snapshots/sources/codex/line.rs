@@ -245,6 +245,7 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) 
 }
 
 fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
+    let first_turn_unset = accumulator.first_turn_context_tokens.is_none();
     codex_opening_content(value, accumulator);
     if string_eq_at(value, &["type"], "turn_context") {
         if let Some(payload) = value.get("payload").and_then(Value::as_object) {
@@ -514,12 +515,19 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
             }
         }
         if let (Some(_), Some(last_usage)) = (admitted.as_ref(), last_usage.as_ref()) {
-            let paired_fields = codex_last_usage_root(value).is_some_and(
-                crate::snapshots::codex_usage_occurrence::codex_pairing_fields_present,
+            // Request 1's UI half: the literal pair, and whether this row
+            // is the one that set the first-turn total.
+            let literal = codex_last_usage_root(value)
+                .and_then(crate::snapshots::codex_usage_occurrence::codex_pairing_literal);
+            let set_first_turn =
+                first_turn_unset && accumulator.first_turn_context_tokens.is_some();
+            accumulator.session_start.note_codex_request(
+                last_usage,
+                crate::snapshots::session_start::CodexUiHalf {
+                    literal,
+                    set_first_turn,
+                },
             );
-            accumulator
-                .session_start
-                .note_codex_request(last_usage, paired_fields);
         }
         // A compaction's "after" is the first COUNTED request after it: exact
         // duplicates and re-emissions are not admitted. Same measure as

@@ -1242,12 +1242,12 @@ fn other_wire(source: SnapshotSource, scan: &SourceScanResult) -> Vec<u8> {
     validate_snapshot_batch_request(&wire).unwrap();
     canonical(&wire)
 }
-/// `cold` with each start's token reason and request-1 breakdown taken from
-/// `kept` where `kept` sends `counted_before_update`.
+/// `cold` with each start's token reason taken from `kept` where `kept`
+/// sends `counted_before_update`; the request-1 breakdown stays compared.
 fn kept_counted_before_update(kept: &[u8], cold: &[u8]) -> Vec<u8> {
     let kept: Value = serde_json::from_slice(kept).unwrap();
     let mut cold: Value = serde_json::from_slice(cold).unwrap();
-    let carried = |key: &str| key.starts_with("start_tokens_") || key.starts_with("first_request_");
+    let carried = |key: &str| key.starts_with("start_tokens_");
     let pairs = cold["snapshots"]
         .as_array_mut()
         .into_iter()

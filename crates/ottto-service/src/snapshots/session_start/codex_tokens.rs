@@ -5,7 +5,7 @@
 //!
 //! Every fresh Codex start this build reads from its first owned header gets
 //! a state. It stays `Open` until request 1 is decided, then seals once and
-//! is never recomputed: the sealed request-1 breakdown (D6) and the sealed
+//! is never recomputed: the sealed request-1 breakdown and the sealed
 //! group or reason are what every later body sends. The outcome is a pure
 //! function of the owned prefix bytes, so any route that re-reads those bytes
 //! seals the same outcome; a stored seal is reused only when the fresh read
@@ -114,13 +114,13 @@ pub(in crate::snapshots) fn metadata_system_tested(version: &str) -> bool {
 /// The request-1 breakdown a start sends (`first_request_*`): Codex logs no
 /// cache writes, so both stay `None`, as today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(in crate::snapshots) struct D6 {
+pub(in crate::snapshots) struct Breakdown {
     pub(in crate::snapshots) uncached_input: u64,
     pub(in crate::snapshots) cache_read: u64,
 }
 
 /// What identifies one opening, so a stored seal applies only to the same
-/// start: the paired native response, the sealed D6, the first-turn total,
+/// start: the paired native response, the sealed Breakdown, the first-turn total,
 /// the 7 chars twins (System as selected) and the route that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::snapshots) struct OpeningProof {
@@ -157,12 +157,16 @@ pub(in crate::snapshots) struct Provisional {
     pub(in crate::snapshots) reason: Option<Reason>,
     /// The header gates passed: the meter may count.
     pub(in crate::snapshots) counting: bool,
+    /// The meter failed on this start: `meter_unavailable` at seal (kept
+    /// apart from `reason`, so no gate reason hides behind it).
+    pub(in crate::snapshots) meter_failed: bool,
     pub(in crate::snapshots) metadata_tested: bool,
     pub(in crate::snapshots) route: u8,
     /// Tokens per part (System excluded: it is chosen at seal).
     pub(in crate::snapshots) parts: [u64; TOKEN_PARTS],
-    /// A running digest of every counted request-1 block's (part, UTF-16
-    /// units), in order: two readings of the same opening agree on it.
+    /// A running digest of every counted request-1 block's part, UTF-16
+    /// units and text bytes, in order: two readings of the same opening
+    /// agree on it, and a rewritten block of equal length does not.
     pub(in crate::snapshots) blocks: u64,
     pub(in crate::snapshots) metadata: Option<SystemText>,
     pub(in crate::snapshots) logged: Option<SystemText>,
@@ -206,7 +210,7 @@ pub(in crate::snapshots) struct Pairing {
 /// A decided start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::snapshots) struct Sealed {
-    pub(in crate::snapshots) d6: Option<D6>,
+    pub(in crate::snapshots) breakdown: Option<Breakdown>,
     pub(in crate::snapshots) outcome: Outcome,
     pub(in crate::snapshots) proof: OpeningProof,
     pub(in crate::snapshots) system_chars: u64,
@@ -349,12 +353,12 @@ impl CodexStartTokens {
     }
 
     /// The extension header bytes after the layout: `seal | request1 |
-    /// has_D6 | D6`. The rollback floor reads exactly these.
+    /// has_breakdown | Breakdown`. The rollback floor reads exactly these.
     pub(in crate::snapshots) fn put_header(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
-        let (seal, request1, d6) = match self {
+        let (seal, request1, breakdown) = match self {
             Self::Open(_) => (0u8, 0u8, None),
-            Self::Sealed(sealed) => match sealed.d6 {
-                Some(d6) => (1, 1, Some(d6)),
+            Self::Sealed(sealed) => match sealed.breakdown {
+                Some(breakdown) => (1, 1, Some(breakdown)),
                 None => (1, 2, None),
             },
             Self::Unknown | Self::RestoredV1 | Self::Seeded(_) => {
@@ -362,10 +366,10 @@ impl CodexStartTokens {
             }
         };
         e.raw(&[seal, request1])?;
-        d6.is_some().put(e)?;
-        if let Some(d6) = d6 {
-            d6.uncached_input.put(e)?;
-            d6.cache_read.put(e)?;
+        breakdown.is_some().put(e)?;
+        if let Some(breakdown) = breakdown {
+            breakdown.uncached_input.put(e)?;
+            breakdown.cache_read.put(e)?;
             None::<u64>.put(e)?;
             None::<u64>.put(e)?;
         }
@@ -379,7 +383,7 @@ impl CodexStartTokens {
                 e.raw(&[KIND_OPEN])?;
                 open.reason.map_or(0, |reason| reason as u8).put(e)?;
                 e.raw(&[
-                    u8::from(open.counting),
+                    u8::from(open.counting) | (u8::from(open.meter_failed) << 1),
                     u8::from(open.metadata_tested),
                     open.route,
                     open.logged_copies,
@@ -422,12 +426,12 @@ impl CodexStartTokens {
         }
     }
 
-    /// The state a layout-1 extension stored. `seal`, `request1` and the D6
+    /// The state a layout-1 extension stored. `seal`, `request1` and the Breakdown
     /// come from the header (already validated by the reader); the token
     /// state must agree with them and be consumed exactly.
     pub(in crate::snapshots) fn take_state(
         seal: u8,
-        d6: Option<D6>,
+        breakdown: Option<Breakdown>,
         state: &[u8],
     ) -> Result<Self, Corrupt> {
         let mut d = Dec::new(state);
@@ -444,13 +448,12 @@ impl CodexStartTokens {
                     1 => Ok(true),
                     _ => Err(Corrupt),
                 };
-                let (counting, metadata_tested, route, logged_copies, input_closed) = (
-                    flag(flags[0])?,
-                    flag(flags[1])?,
-                    flags[2],
-                    flags[3],
-                    flag(flags[4])?,
-                );
+                if flags[0] > 3 {
+                    return Err(Corrupt);
+                }
+                let (counting, meter_failed) = (flags[0] & 1 == 1, flags[0] & 2 == 2);
+                let (metadata_tested, route, logged_copies, input_closed) =
+                    (flag(flags[1])?, flags[2], flags[3], flag(flags[4])?);
                 if route > 2 {
                     return Err(Corrupt);
                 }
@@ -484,6 +487,7 @@ impl CodexStartTokens {
                 Self::Open(Provisional {
                     reason,
                     counting,
+                    meter_failed,
                     metadata_tested,
                     route,
                     parts,
@@ -503,7 +507,7 @@ impl CodexStartTokens {
                 })
             }
             (1, KIND_GROUP | KIND_REASON) => {
-                if kind == KIND_GROUP && d6.is_none() {
+                if kind == KIND_GROUP && breakdown.is_none() {
                     return Err(Corrupt);
                 }
                 let outcome = take_outcome(kind, &mut d)?;
@@ -515,7 +519,7 @@ impl CodexStartTokens {
                     _ => return Err(Corrupt),
                 };
                 Self::Sealed(Sealed {
-                    d6,
+                    breakdown,
                     outcome,
                     proof,
                     system_chars,
@@ -582,22 +586,21 @@ pub(in crate::snapshots) struct SealInputs {
     /// The meter failed at least once on this start.
     pub(in crate::snapshots) meter_failed: bool,
     /// The breakdown today's rule sends for this prefix (a v1 prior keeps it).
-    pub(in crate::snapshots) legacy_d6: Option<D6>,
+    pub(in crate::snapshots) legacy_breakdown: Option<Breakdown>,
 }
 
 impl Provisional {
     /// Folds one counted request-1 block into [`Self::blocks`].
-    pub(in crate::snapshots) fn note_block(&mut self, part: usize, units: u64) {
-        let mut h = self.blocks ^ 0xcbf2_9ce4_8422_2325;
-        for byte in (part as u64)
-            .to_le_bytes()
-            .into_iter()
-            .chain(units.to_le_bytes())
-        {
-            h ^= u64::from(byte);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.blocks = h;
+    pub(in crate::snapshots) fn note_block(&mut self, part: usize, units: u64, text: &str) {
+        self.blocks = fnv(
+            self.blocks ^ 0xcbf2_9ce4_8422_2325,
+            (part as u64)
+                .to_le_bytes()
+                .into_iter()
+                .chain(units.to_le_bytes())
+                .chain((text.len() as u64).to_le_bytes())
+                .chain(text.bytes()),
+        );
     }
 
     /// Seals the start. Request 1 is proven only when both halves agree with
@@ -620,9 +623,9 @@ impl Provisional {
             }
             _ => false,
         };
-        let d6 = proven.then(|| {
+        let breakdown = proven.then(|| {
             let (input, cached) = pairing.ui.expect("proven has the UI half");
-            D6 {
+            Breakdown {
                 uncached_input: input - cached,
                 cache_read: cached,
             }
@@ -630,6 +633,15 @@ impl Provisional {
         // System: a single logged copy (or identical copies) wins; metadata
         // only when no copy was logged and the version is cell-tested.
         let (system, system_source, mut reason) = self.select_system();
+        // A group needs a supported model named before input closed.
+        if self
+            .model
+            .is_none_or(|model| usize::from(model) >= SUPPORTED_MODELS.len())
+        {
+            reason = worst(reason, Reason::ModelNotSupported);
+        }
+        // Nothing but the meter stands between this start and a group.
+        let clean = proven && reason.is_none() && self.reason.is_none();
         if let Some(known) = self.reason {
             reason = worst(reason, known);
         }
@@ -640,7 +652,7 @@ impl Provisional {
             chars[SYSTEM] = system.units;
         }
         let system_chars = chars.map_or(0, |chars| chars[SYSTEM]);
-        if inputs.meter_failed {
+        if inputs.meter_failed || self.meter_failed {
             reason = worst(reason, Reason::MeterUnavailable);
         }
         if !proven {
@@ -679,15 +691,32 @@ impl Provisional {
             response: pairing.native.map_or([0; 32], |(_, _, response)| response),
             first_turn: inputs.first_turn.unwrap_or(0),
             chars: chars.unwrap_or_default(),
-            blocks: self.blocks,
+            // The ordered input, bound to the System chosen and the gate
+            // evidence (model, version), so a stored seal applies only to
+            // the same opening.
+            blocks: fnv(
+                self.blocks,
+                system
+                    .map_or([0; 32], |text| text.digest)
+                    .into_iter()
+                    .chain([
+                        system_source as u8,
+                        self.model.unwrap_or(0xfe),
+                        u8::from(self.metadata_tested),
+                    ]),
+            ),
             route: self.route,
         };
-        let mut d6 = d6;
+        let mut breakdown = breakdown;
         match self.prior {
-            // The same opening, sealed before: a meter failure on this read
-            // re-sends the stored outcome instead of erasing it.
-            Prior::Sealed(stored, stored_outcome)
-                if stored == proof && outcome == Outcome::Reason(Reason::MeterUnavailable) =>
+            // The same opening, sealed before as a group: a meter failure on
+            // this read re-sends that group instead of erasing it, but only
+            // when the pairing is proven again and no other reason applies.
+            Prior::Sealed(stored, stored_outcome @ Outcome::Group(_))
+                if self.meter_failed
+                    && clean
+                    && stored == proof
+                    && outcome == Outcome::Reason(Reason::MeterUnavailable) =>
             {
                 outcome = stored_outcome;
             }
@@ -697,15 +726,15 @@ impl Provisional {
             // A start sealed as `counted_before_update` keeps that rule on
             // every later re-read.
             Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate))
-                if d6.is_none() || !matches!(outcome, Outcome::Group(_)) =>
+                if breakdown.is_none() || !matches!(outcome, Outcome::Group(_)) =>
             {
                 outcome = Outcome::Reason(Reason::CountedBeforeUpdate);
-                d6 = inputs.legacy_d6;
+                breakdown = inputs.legacy_breakdown;
             }
             _ => {}
         }
         Sealed {
-            d6,
+            breakdown,
             outcome,
             proof,
             system_chars,
@@ -739,3 +768,12 @@ impl Provisional {
 
 #[cfg(test)]
 mod tests;
+
+/// 64-bit FNV-1a over `bytes`, continuing from `h`.
+fn fnv(mut h: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
+    for byte in bytes {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}

@@ -32,7 +32,7 @@ fn passing() -> (Provisional, SealInputs) {
         first_turn: Some(1_000),
         chars: Some([400, 120, 80, 40, 160, 20, 60]),
         meter_failed: false,
-        legacy_d6: Some(D6 {
+        legacy_breakdown: Some(Breakdown {
             uncached_input: 400,
             cache_read: 600,
         }),
@@ -45,8 +45,8 @@ fn a_proven_counted_start_seals_its_group_and_todays_d6() {
     let (open, inputs) = passing();
     let sealed = open.seal(&inputs);
     assert_eq!(
-        sealed.d6,
-        Some(D6 {
+        sealed.breakdown,
+        Some(Breakdown {
             uncached_input: 400,
             cache_read: 600
         })
@@ -68,7 +68,7 @@ fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_d6() {
             _ => open.pairing.native = None,
         }
         let sealed = open.seal(&inputs);
-        assert_eq!(sealed.d6, None, "change {change}");
+        assert_eq!(sealed.breakdown, None, "change {change}");
         assert_eq!(sealed.outcome, Outcome::Reason(Reason::Request1Unproven));
     }
 }
@@ -94,10 +94,10 @@ fn precedence_keeps_the_lowest_reason() {
         open.seal(&failed).outcome,
         Outcome::Reason(Reason::Request1Unproven)
     );
-    // A gated but paired start keeps today's D6.
+    // A gated but paired start keeps today's Breakdown.
     let (mut gated, inputs) = passing();
     gated.reason = Some(Reason::OriginatorGated);
-    assert!(gated.seal(&inputs).d6.is_some());
+    assert!(gated.seal(&inputs).breakdown.is_some());
 }
 
 #[test]
@@ -181,18 +181,21 @@ fn round_trip(tokens: CodexStartTokens) {
     let header = Enc::count_write(usize::MAX, |e| tokens.put_header(e)).unwrap();
     let state = Enc::count_write(usize::MAX, |e| tokens.put_state(e)).unwrap();
     let seal = header[0];
-    let d6 = (header[2] == 1).then(|| {
+    let breakdown = (header[2] == 1).then(|| {
         let mut d = Dec::new(&header[3..]);
-        let d6 = D6 {
+        let breakdown = Breakdown {
             uncached_input: u64::take(&mut d).unwrap(),
             cache_read: u64::take(&mut d).unwrap(),
         };
         assert_eq!(<Option<u64> as Durable>::take(&mut d).unwrap(), None);
         assert_eq!(<Option<u64> as Durable>::take(&mut d).unwrap(), None);
         d.finish().unwrap();
-        d6
+        breakdown
     });
-    assert_eq!(CodexStartTokens::take_state(seal, d6, &state), Ok(tokens));
+    assert_eq!(
+        CodexStartTokens::take_state(seal, breakdown, &state),
+        Ok(tokens)
+    );
 }
 
 #[test]
@@ -228,7 +231,7 @@ fn a_state_that_disagrees_with_its_header_is_corrupt() {
     let (open, inputs) = passing();
     let sealed = CodexStartTokens::Sealed(open.seal(&inputs));
     let state = Enc::count_write(usize::MAX, |e| sealed.put_state(e)).unwrap();
-    // A group with no D6, an open state under a sealed header, trailing bytes.
+    // A group with no Breakdown, an open state under a sealed header, trailing bytes.
     assert_eq!(CodexStartTokens::take_state(1, None, &state), Err(Corrupt));
     let open_state =
         Enc::count_write(usize::MAX, |e| CodexStartTokens::Open(open).put_state(e)).unwrap();
@@ -247,7 +250,7 @@ fn a_meter_failure_re_sends_the_sealed_group_of_the_same_opening() {
     let sealed = open.seal(&inputs);
     let mut again = open;
     again.prior = Prior::Sealed(sealed.proof, sealed.outcome);
-    again.reason = Some(Reason::MeterUnavailable);
+    again.meter_failed = true;
     assert_eq!(again.seal(&inputs).outcome, sealed.outcome);
     // A different opening is a new start: the failure stands.
     let mut other = sealed.proof;

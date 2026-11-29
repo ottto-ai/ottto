@@ -1,13 +1,16 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
 fn reference() -> tiktoken_rs::CoreBPE {
     tiktoken_rs::o200k_base().expect("o200k_base builds")
 }
 
+#[cfg(target_os = "linux")]
 fn ours(text: &str) -> u64 {
     count_for_test(text).expect("the meter counts")
 }
 
+#[cfg(target_os = "linux")]
 /// Texts that exercise every pattern branch, contractions, digits, newline
 /// runs, trailing spaces, punctuation runs, multibyte letters and emoji.
 fn corpus() -> Vec<String> {
@@ -58,6 +61,7 @@ fn corpus() -> Vec<String> {
 
 /// Python tiktoken's counts (`o200k_base`, `encode_ordinary`) on the
 /// committed corpus: the wire method's reference.
+#[cfg(target_os = "linux")]
 #[test]
 fn counts_equal_python_tiktoken_on_the_parity_corpus() {
     let corpus: serde_json::Value =
@@ -82,6 +86,7 @@ fn counts_equal_python_tiktoken_on_the_parity_corpus() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn counts_equal_tiktoken_on_the_corpus() {
     let bpe = reference();
@@ -95,6 +100,7 @@ fn counts_equal_tiktoken_on_the_corpus() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn every_ascii_character_counts_like_tiktoken() {
     let bpe = reference();
@@ -108,6 +114,7 @@ fn every_ascii_character_counts_like_tiktoken() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_table_holds_every_ordinary_rank() {
     let bpe = reference();
@@ -123,6 +130,7 @@ fn the_table_holds_every_ordinary_rank() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_max_rank_token_is_one_token() {
     let bpe = reference();
@@ -192,6 +200,53 @@ fn a_meter_has_no_second_copy() {
     impl<T: Clone> AmbiguousIfClone<u8> for T {}
     <Meter as AmbiguousIfClone<_>>::probe();
     <MeterSlot as AmbiguousIfClone<_>>::probe();
+}
+
+/// Compile-time: `Meter` and `MeterSlot` have no heap-bound impl, so no
+/// heap-bound field list can hold one (the call below is ambiguous if
+/// either ever implements it).
+#[test]
+fn a_meter_is_in_no_heap_bound_list() {
+    trait AmbiguousIfBound<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfBound<()> for T {}
+    impl<T: crate::heap_layout_bound::HeapLayoutBound> AmbiguousIfBound<u8> for T {}
+    <Meter as AmbiguousIfBound<_>>::probe();
+    <MeterSlot as AmbiguousIfBound<_>>::probe();
+}
+
+/// The worst-case inputs' counts are exact: tiktoken-rs on the inputs it
+/// handles at full size, and on shorter runs of the same letters (its merge
+/// is quadratic on one long piece; the 256 KiB runs are parity corpus items).
+#[cfg(target_os = "linux")]
+#[test]
+fn worst_case_inputs_count_like_tiktoken() {
+    const MIB: usize = 1024 * 1024;
+    let bpe = reference();
+    let base64: String = (0..MIB)
+        .map(|i| {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(i * 7919) % 64]
+                as char
+        })
+        .collect();
+    let json = "{\"a\":[1,2,3],\"bb\":\"cc\",\"d\":{\"e\":null}}".repeat(MIB / 40);
+    let typical =
+        "Implement the change described below, then run the tests.\n".repeat(50 * 1024 / 60);
+    for (name, text) in [
+        ("F2/F3 letter run", "q".repeat(4096)),
+        ("F3 letter run", "z".repeat(4096)),
+        ("F1 letter run", "a".repeat(4096)),
+        ("F5 minified JSON", json),
+        ("F6 base64", base64),
+        ("F8 typical request", typical),
+    ] {
+        assert_eq!(
+            ours(&text),
+            bpe.encode_ordinary(&text).len() as u64,
+            "{name}"
+        );
+    }
 }
 
 /// Worst-case inputs for the resource budget: thread CPU per count, with a

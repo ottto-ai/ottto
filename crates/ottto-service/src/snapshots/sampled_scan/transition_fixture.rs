@@ -639,10 +639,11 @@ pub(crate) mod money_oracle {
 
     /// Each cold body whose counterpart in `other` carries no counted request
     /// position loses its own (a Tail on a revision-1 head knows none).
-    /// A Codex start a build that did not count began keeps what it sent
-    /// (`counted_before_update` and today's breakdown) on a route that
-    /// resumes or re-reads its stored state; a cold read derives it fresh.
-    /// That is the one start-token difference a route may show.
+    /// A Codex start a build that did not count began keeps its reason
+    /// (`counted_before_update`) on a route that resumes or re-reads its
+    /// stored state; a cold read derives a reason fresh. That reason is the
+    /// one start-token difference a route may show: the request-1 breakdown
+    /// (`first_request_*`) is still compared exactly.
     fn set_aside_counted_before_update(cold: &mut Value, other: &Value) {
         let batches = cold.as_array_mut().into_iter().flatten();
         for (batch, other) in batches.zip(other.as_array().into_iter().flatten()) {
@@ -669,11 +670,9 @@ pub(crate) mod money_oracle {
                 else {
                     continue;
                 };
-                start.retain(|key, _| {
-                    !key.starts_with("start_tokens_") && !key.starts_with("first_request_")
-                });
+                start.retain(|key, _| !key.starts_with("start_tokens_"));
                 for (key, value) in other {
-                    if key.starts_with("start_tokens_") || key.starts_with("first_request_") {
+                    if key.starts_with("start_tokens_") {
                         start.insert(key.clone(), value.clone());
                     }
                 }

@@ -1133,6 +1133,14 @@ fn member_eof(
     group.consumed_before = group
         .consumed_before
         .saturating_add(cursor::swap_charge(&retained));
+    // Request 1 does not span members: a start still pending here seals
+    // unproven before the next member's rows reach it.
+    let first_turn = active.parser.accumulator.first_turn_context_tokens;
+    active
+        .parser
+        .accumulator
+        .session_start
+        .fence_codex_tokens(first_turn);
     group.current += 1;
     open_member(active, join, inputs)?;
     Ok(false)
@@ -1202,6 +1210,15 @@ fn independent_member_eof(
     let input = std::mem::replace(&mut active.parser.reader.reader, OpenedInput::plain(held));
     input.close();
     let mut parser = independent_fold::parser(file, &next, inputs.metadata, inputs.cache)?;
+    // A later member re-reads its own stored start too, so a Full read never
+    // reconsiders a start it sent (`Prior`); only the token state is taken.
+    let mut stored = SnapshotAccumulator::new(SnapshotSource::Codex);
+    tail_source::seed_full_job_template(inputs.index, &next, &[], &mut stored)
+        .map_err(|_| GroupEnd::Unavailable)?;
+    parser
+        .accumulator
+        .session_start
+        .take_codex_seed(&stored.session_start);
     // The original member supplies the folded session's attribution.
     parser.accumulator.job_template = None;
     let mut old = std::mem::replace(&mut active.parser, parser);

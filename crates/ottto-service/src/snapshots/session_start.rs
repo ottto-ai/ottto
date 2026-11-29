@@ -918,11 +918,11 @@ impl SessionStartState {
             }) {
                 return Err(Corrupt);
             }
-            let d6 = first_request.map(|first| codex_tokens::D6 {
+            let breakdown = first_request.map(|first| codex_tokens::Breakdown {
                 uncached_input: first.uncached_input,
                 cache_read: first.cache_read,
             });
-            self.codex_tokens = CodexStartTokens::take_state(seal, d6, state)?;
+            self.codex_tokens = CodexStartTokens::take_state(seal, breakdown, state)?;
             self.codex_sealed_start = None;
             return Ok(());
         }
@@ -949,7 +949,7 @@ impl SessionStartState {
     }
 
     /// A real layout-1 extension as this build writes it: `"open"`,
-    /// `"proven"` (D6 7 uncached, 3 read, a group) or `"unproven"`.
+    /// `"proven"` (Breakdown 7 uncached, 3 read, a group) or `"unproven"`.
     #[cfg(test)]
     pub(in crate::snapshots) fn codex_tokens_extension_for_test(
         kind: &str,
@@ -980,7 +980,7 @@ impl SessionStartState {
             first_turn: Some(10),
             chars: Some([4; 7]),
             meter_failed: false,
-            legacy_d6: None,
+            legacy_breakdown: None,
         };
         let tokens = match kind {
             "open" => CodexStartTokens::Open(open),
@@ -1585,13 +1585,12 @@ impl SessionStartState {
         self.add_call_paths(call_id, paths, cwd, trust_relative);
     }
 
-    /// One admitted Codex usage record with a positive input. `paired_fields`:
-    /// its usage object carries `input_tokens` and `cached_input_tokens`
-    /// literally (a request-1 UI half without them is unproven).
+    /// One admitted Codex usage record with a positive input, and what its
+    /// row says as request 1's UI half.
     pub(in crate::snapshots) fn note_codex_request(
         &mut self,
         usage: &UsageTotals,
-        paired_fields: bool,
+        half: CodexUiHalf,
     ) {
         let index = usize::from(self.codex_requests);
         if usage.input_tokens == 0 {
@@ -1601,8 +1600,15 @@ impl SessionStartState {
             let pairing = &mut open.pairing;
             if index == 0 {
                 // The admitted row that fills `requests[0]`: the UI half.
-                pairing.ui = Some((usage.input_tokens, usage.cache_read_tokens));
-                pairing.fenced |= !paired_fields;
+                // The literal pair, never an alias: it must agree with the
+                // admitted slot (seal) and the native half. A row without
+                // it, or one that did not set the first-turn total, cannot
+                // prove request 1.
+                pairing.ui = Some(
+                    half.literal
+                        .unwrap_or((usage.input_tokens, usage.cache_read_tokens)),
+                );
+                pairing.fenced |= half.literal.is_none() || !half.set_first_turn;
                 open.input_closed = true;
             } else if pairing.native.is_none() || pairing.ui.is_none() {
                 // A second admitted request before the pair completed.
@@ -1682,22 +1688,94 @@ impl SessionStartState {
             ]
             .map(|part| parts[part as usize])
         });
-        let legacy_d6 = self.requests[0]
+        let legacy_breakdown = self.requests[0]
             .filter(|r| {
                 r.parts_reconcile && r.context_tokens > 0 && Some(r.context_tokens) == first_turn
             })
-            .map(|r| codex_tokens::D6 {
+            .map(|r| codex_tokens::Breakdown {
                 uncached_input: r.uncached_input_tokens,
                 cache_read: r.cache_read_tokens,
             });
+        let from_v1 = matches!(
+            open.prior,
+            codex_tokens::Prior::V1
+                | codex_tokens::Prior::Sealed(
+                    _,
+                    codex_tokens::Outcome::Reason(codex_tokens::Reason::CountedBeforeUpdate)
+                )
+        );
         let sealed = open.seal(&codex_tokens::SealInputs {
             request0: self.requests[0].map(|r| (r.context_tokens, r.cache_read_tokens)),
             first_turn,
             chars,
             meter_failed: false,
-            legacy_d6,
+            legacy_breakdown,
         });
+        let outcome_id = match sealed.outcome {
+            codex_tokens::Outcome::Group(_) => 0,
+            codex_tokens::Outcome::Reason(reason) => reason as usize,
+        };
+        crate::local_resource_diagnostics::codex_start_sealed(outcome_id);
+        if let codex_tokens::Prior::Sealed(stored, stored_outcome) = open.prior {
+            let kind = if stored != sealed.proof {
+                3
+            } else if stored_outcome != sealed.outcome {
+                1
+            } else if open.meter_failed {
+                2
+            } else {
+                0
+            };
+            crate::local_resource_diagnostics::codex_start_rederived(kind);
+        }
+        if from_v1 {
+            // A start a non-counting build began: only a proven group (whose
+            // breakdown is today's) leaves it; otherwise it stays as that
+            // build stored it, and finish sends today's rule for the final
+            // prefix, never a breakdown decided earlier.
+            let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
+            crate::local_resource_diagnostics::codex_start_restored_v1_full_rederived(
+                !group || sealed.breakdown == legacy_breakdown,
+            );
+            if !group {
+                self.codex_tokens = CodexStartTokens::RestoredV1;
+                return;
+            }
+        }
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
+    }
+
+    /// A complete owned row that did not parse: while input is open the
+    /// opening cannot be counted; after it closes the pair is fenced.
+    pub(in crate::snapshots) fn note_codex_bad_row(&mut self) {
+        if let CodexStartTokens::Open(open) = &mut self.codex_tokens {
+            if open.input_closed {
+                open.pairing.fenced = true;
+            } else {
+                open.reason =
+                    codex_tokens::worst(open.reason, codex_tokens::Reason::InputNotSupported);
+                open.counting = false;
+            }
+        }
+    }
+
+    /// Ends request 1 at a boundary no half may cross (a continuous member
+    /// swap): a start still pending seals unproven.
+    pub(in crate::snapshots) fn fence_codex_tokens(&mut self, first_turn: Option<u64>) {
+        if let CodexStartTokens::Open(open) = &mut self.codex_tokens {
+            open.pairing.fenced = true;
+        }
+        self.seal_codex_tokens(first_turn);
+    }
+
+    /// The stored-start seed another state learned (a later independent
+    /// member's own Full-read seed).
+    pub(in crate::snapshots) fn take_codex_seed(&mut self, other: &Self) {
+        if let (CodexStartTokens::Unknown, CodexStartTokens::Seeded(prior)) =
+            (self.codex_tokens, other.codex_tokens)
+        {
+            self.codex_tokens = CodexStartTokens::Seeded(prior);
+        }
     }
 
     /// Whether owned rows can still change the start's token state.
@@ -1958,9 +2036,9 @@ impl SessionStartState {
         // proved, or none when it proved none.
         if let CodexStartTokens::Sealed(sealed) = &self.codex_tokens {
             // This build's seal: the breakdown it proved, or none.
-            if let Some(d6) = sealed.d6 {
-                start.first_request_uncached_input_tokens = Some(d6.uncached_input);
-                start.first_request_cache_read_tokens = Some(d6.cache_read);
+            if let Some(breakdown) = sealed.breakdown {
+                start.first_request_uncached_input_tokens = Some(breakdown.uncached_input);
+                start.first_request_cache_read_tokens = Some(breakdown.cache_read);
             }
         } else if let Some(sealed) = &self.codex_sealed_start {
             if let Some(first) = sealed.first_request {
@@ -2086,7 +2164,9 @@ impl SessionStartState {
         }
         // Only beside a start that is sent without them: they never make one.
         let mut start = start.into_measured()?;
-        if method == CODEX_PARTS_METHOD {
+        // A later build's sealed start, kept opaque, is that build's to
+        // state: this build sends no token field for it.
+        if method == CODEX_PARTS_METHOD && self.codex_sealed_start.is_none() {
             self.codex_tokens.emit(&mut start);
         }
         [
@@ -2142,7 +2222,7 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
         let tokens = if open.counting {
             let tokens = crate::start_token_meter::count(text);
             if tokens.is_none() {
-                open.reason = worst(open.reason, Reason::MeterUnavailable);
+                open.meter_failed = true;
                 open.counting = false;
             }
             tokens
@@ -2176,13 +2256,13 @@ fn codex_token_part(kind: BlockKind) -> usize {
 /// input is open). A logged System copy is kept apart; System is chosen at
 /// the seal.
 fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text: &str) {
-    use codex_tokens::{worst, Reason, SYSTEM};
+    use codex_tokens::SYSTEM;
     if open.input_closed {
         return;
     }
     let part = codex_token_part(kind);
     let block_units = units(text);
-    open.note_block(part, block_units);
+    open.note_block(part, block_units, text);
     if part == SYSTEM {
         let digest = codex_system_digest(text);
         match open.logged {
@@ -2200,7 +2280,7 @@ fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text
             None
         };
         if open.counting && tokens.is_none() {
-            open.reason = worst(open.reason, Reason::MeterUnavailable);
+            open.meter_failed = true;
             open.counting = false;
         }
         open.logged = Some(codex_tokens::SystemText {
@@ -2218,7 +2298,7 @@ fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text
     {
         Some(total) => open.parts[part] = total,
         None => {
-            open.reason = worst(open.reason, Reason::MeterUnavailable);
+            open.meter_failed = true;
             open.counting = false;
         }
     }
@@ -2241,6 +2321,20 @@ fn codex_plain_input(payload: &Value) -> bool {
             str_at(block, "type") == Some("input_text")
                 && block.get("text").is_some_and(Value::is_string)
         })
+}
+
+/// Request 1's UI half as its row states it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::snapshots) struct CodexUiHalf {
+    /// `input_tokens` and `cached_input_tokens` as literal non-negative
+    /// integers of the selected usage object.
+    pub(in crate::snapshots) literal: Option<(u64, u64)>,
+    /// This row set the item's first-turn total.
+    pub(in crate::snapshots) set_first_turn: bool,
+}
+
+pub(in crate::snapshots) fn codex_turn_hash(turn: &str) -> u64 {
+    turn_hash(turn)
 }
 
 fn turn_hash(turn: &str) -> u64 {
@@ -2277,10 +2371,19 @@ fn codex_tokens_row(
         Some("turn_context") => {
             let turn = str_at(payload, "turn_id").map(turn_hash);
             if closed {
-                if turn.is_some() && open.pairing.turn.is_some() && turn != open.pairing.turn {
-                    open.pairing.fenced = true;
+                match (turn, open.pairing.turn) {
+                    (Some(turn), Some(known)) if turn != known => open.pairing.fenced = true,
+                    (Some(turn), None) => open.pairing.turn = Some(turn),
+                    _ => {}
                 }
-                if open.model.is_none() {
+                let model = str_at(payload, "model");
+                let same = match (model, open.model) {
+                    (Some(model), Some(index)) => SUPPORTED_MODELS
+                        .get(usize::from(index))
+                        .is_some_and(|supported| *supported == model),
+                    _ => false,
+                };
+                if !same {
                     open.reason = worst(open.reason, Reason::ModelNotSupported);
                 }
                 return;
@@ -2353,19 +2456,29 @@ fn codex_tokens_row(
             }
         }
         Some("event_msg") => {
-            if closed && matches!(payload_type, Some("task_complete" | "turn_aborted")) {
+            if closed
+                && matches!(
+                    payload_type,
+                    Some("task_started" | "task_complete" | "turn_aborted")
+                )
+            {
                 open.pairing.fenced = true;
             }
         }
         Some("token_usage_record") => {
             use crate::snapshots::codex_usage_occurrence::{codex_native_pairing, NativePairing};
             match codex_native_pairing(value, session) {
-                Some(NativePairing::Half(input, cached, response)) => {
+                Some(NativePairing::Half(input, cached, response, turn)) => {
                     open.input_closed = true;
-                    if open.pairing.native.is_none() {
-                        open.pairing.native = Some((input, cached, response));
-                    } else {
+                    if turn.is_some_and(|turn| open.pairing.turn.is_some_and(|known| known != turn))
+                    {
                         open.pairing.fenced = true;
+                    }
+                    match open.pairing.native {
+                        None => open.pairing.native = Some((input, cached, response)),
+                        // The same record again (a replay) is the same half.
+                        Some(seen) if seen == (input, cached, response) => {}
+                        Some(_) => open.pairing.fenced = true,
                     }
                 }
                 // Without both pairing fields the first native half cannot

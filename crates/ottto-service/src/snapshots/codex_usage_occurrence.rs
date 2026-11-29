@@ -469,19 +469,21 @@ fn native_record(value: &Value, session: Option<&str>) -> Option<NativeRecord> {
 /// literal non-negative integers. A missing field is never read as 0 here: a
 /// renamed cached field would otherwise price cached reads as full input
 /// while the totals still agree.
-pub(in crate::snapshots) fn codex_pairing_fields_present(usage: &Value) -> bool {
-    ["input_tokens", "cached_input_tokens"]
-        .iter()
-        .all(|name| usage.get(*name).and_then(Value::as_u64).is_some())
+pub(in crate::snapshots) fn codex_pairing_literal(usage: &Value) -> Option<(u64, u64)> {
+    Some((
+        usage.get("input_tokens")?.as_u64()?,
+        usage.get("cached_input_tokens")?.as_u64()?,
+    ))
 }
 
 /// What one native usage line gives the request-1 pairing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::snapshots) enum NativePairing {
-    /// A strict native record of this session: (input, cached) and a digest
-    /// of its response id.
-    Half(u64, u64, [u8; 32]),
-    /// A native usage line of this session without both pairing fields: the
+    /// A strict native record of this session: (input, cached), a digest of
+    /// its response id, and the hash of its turn id when it names one.
+    Half(u64, u64, [u8; 32], Option<u64>),
+    /// A native usage line of this session that the strict decoding refuses
+    /// (a pairing field missing, a bad counter interval or response id): the
     /// request cannot be proven.
     Incomplete,
 }
@@ -495,13 +497,25 @@ pub(in crate::snapshots) fn codex_native_pairing(
 ) -> Option<NativePairing> {
     use sha2::Digest as _;
     let Some(native) = native_record(value, session) else {
-        // This session's native line whose usage lacks a pairing field.
-        let payload = value.get("payload")?;
-        let thread = resolve_codex_identity(payload.get("thread_id")?.as_str()?);
-        let own = session.map(resolve_codex_identity).as_deref() == Some(thread.as_str());
-        let usage = payload.get("usage")?;
-        return (own && usage.is_object() && !codex_pairing_fields_present(usage))
-            .then_some(NativePairing::Incomplete);
+        // A native line of another thread is not this start's; one of this
+        // session (or naming no thread) that the strict decoding refuses is.
+        let payload = value.get("payload");
+        let thread = payload
+            .and_then(|payload| payload.get("thread_id"))
+            .and_then(Value::as_str);
+        let other = match (thread, session) {
+            (Some(thread), Some(session)) => {
+                resolve_codex_identity(thread) != resolve_codex_identity(session)
+            }
+            _ => false,
+        };
+        // A record stating zero input is an estimate, as on the money path.
+        let zero_input = payload
+            .and_then(|payload| payload.get("usage"))
+            .and_then(|usage| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            == Some(0);
+        return (!other && !zero_input).then_some(NativePairing::Incomplete);
     };
     let (input, cached) = (native.usage[0], native.usage[1]);
     (input > 0).then(|| {
@@ -513,6 +527,10 @@ pub(in crate::snapshots) fn codex_native_pairing(
                 .chain_update(native.id.as_bytes())
                 .finalize()
                 .into(),
+            native
+                .turn_id
+                .as_deref()
+                .map(crate::snapshots::session_start::codex_turn_hash),
         )
     })
 }

@@ -881,7 +881,7 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
             None,
         ),
     ];
-    for (label, bytes, d6, method) in sealed {
+    for (label, bytes, breakdown, method) in sealed {
         let file = staged(2, &len_prefixed(&bytes));
         assert_eq!(cause(&file), None, "{label}: loads, no hold, no Full");
         let mut back = loaded(&file);
@@ -891,7 +891,7 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
             "{label}: saved byte for byte"
         );
         let start = sent(&back).expect("a start");
-        assert_eq!(start.0, d6, "{label}: the sealed breakdown");
+        assert_eq!(start.0, breakdown, "{label}: the sealed breakdown");
         assert_eq!(start.2, method, "{label}");
         for line in turn(3) {
             apply_codex_line(&serde_json::from_str(&line).unwrap(), &mut back);
@@ -902,7 +902,11 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
             grown.ends_with(&len_prefixed(&bytes)),
             "{label}: the extension is kept byte for byte"
         );
-        assert_eq!(sent(&back).expect("a start").0, d6, "{label}: after growth");
+        assert_eq!(
+            sent(&back).expect("a start").0,
+            breakdown,
+            "{label}: after growth"
+        );
     }
     // An open start resumes from its stored state.
     let (open, bytes) = extension("open");

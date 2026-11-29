@@ -5,20 +5,25 @@
 // Layout, all integers little-endian:
 // - header (`HEADER_BYTES`): `MAGIC`, then u32 `FORMAT`, u32 `HASH`,
 //   u32 rank count, u32 slot count (a power of two), u32 arena length;
-// - slots (slot count x `SLOT_BYTES`): u32 rank (`EMPTY` when free),
-//   u16 tag (the hash's top 16 bits), u16 token length;
-// - offsets (rank count x 4): u32 arena offset of each rank's bytes, by rank;
+// - slots (slot count x `SLOT_BYTES`): one u32 each, `EMPTY` when free,
+//   else the rank in the low `RANK_BITS` bits and the hash's top
+//   `32 - RANK_BITS` bits (the tag) above it;
+// - offsets ((rank count + 1) x 4): u32 arena offset of each rank's bytes, by
+//   rank, then the arena length (a rank's bytes end where the next begin);
 // - arena: every token's bytes, in rank order.
 //
 // A rank's slot is found by linear probing from `hash & (slots - 1)`.
 
 pub(crate) const MAGIC: [u8; 4] = *b"OTK1";
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 /// The hash id: 64-bit FNV-1a over the token bytes.
 pub(crate) const HASH: u32 = 1;
 pub(crate) const HEADER_BYTES: usize = 24;
-pub(crate) const SLOT_BYTES: usize = 8;
+pub(crate) const SLOT_BYTES: usize = 4;
 pub(crate) const EMPTY: u32 = u32::MAX;
+/// Ranks fit in the low bits of a slot (o200k has 199,998).
+pub(crate) const RANK_BITS: u32 = 18;
+pub(crate) const RANK_MASK: u32 = (1 << RANK_BITS) - 1;
 
 /// 64-bit FNV-1a: fixed, so every host builds the same table and the
 /// runtime probes it the same way.
@@ -31,8 +36,15 @@ pub(crate) fn hash(bytes: &[u8]) -> u64 {
     h
 }
 
-pub(crate) fn tag(h: u64) -> u16 {
-    (h >> 48) as u16
+/// The hash's top `32 - RANK_BITS` bits, placed above the rank in a slot.
+pub(crate) fn tag(h: u64) -> u32 {
+    ((h >> (32 + RANK_BITS)) as u32) << RANK_BITS
+}
+
+/// One occupied slot: the rank and its hash's tag.
+#[allow(dead_code, reason = "written by build.rs only")]
+pub(crate) fn slot(rank: u32, h: u64) -> u32 {
+    tag(h) | rank
 }
 
 /// The o200k_base pre-tokenizer pattern (tiktoken `o200k_base`), unchanged.

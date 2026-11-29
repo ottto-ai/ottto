@@ -46,10 +46,6 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
-}
-
 impl Table {
     /// The header, the sizes and every slot are checked, so lookups after
     /// this never index out of bounds. A mismatch is `None`, never a panic.
@@ -63,8 +59,11 @@ impl Table {
         if !slot_count.is_power_of_two() || slot_count <= ranks {
             return None;
         }
+        if ranks > RANK_MASK as usize {
+            return None;
+        }
         let slots_end = HEADER_BYTES.checked_add(slot_count.checked_mul(SLOT_BYTES)?)?;
-        let offsets_end = slots_end.checked_add(ranks.checked_mul(4)?)?;
+        let offsets_end = slots_end.checked_add(ranks.checked_add(1)?.checked_mul(4)?)?;
         if offsets_end.checked_add(arena_len)? != table.len() {
             return None;
         }
@@ -74,18 +73,46 @@ impl Table {
             arena: &table[offsets_end..],
             mask: slot_count - 1,
         };
-        for at in 0..slot_count {
-            let rank = le_u32(this.slots, at * SLOT_BYTES)?;
-            if rank == EMPTY {
-                continue;
-            }
-            let len = usize::from(le_u16(this.slots, at * SLOT_BYTES + 6)?);
-            let offset = le_u32(this.offsets, (rank as usize).checked_mul(4)?)? as usize;
-            if rank as usize >= ranks || len == 0 || offset.checked_add(len)? > arena_len {
+        // Offsets rise strictly (no empty token) and end at the arena's end.
+        let mut last = le_u32(this.offsets, 0)?;
+        if last != 0 {
+            return None;
+        }
+        for rank in 1..=ranks {
+            let offset = le_u32(this.offsets, rank * 4)?;
+            if offset <= last {
                 return None;
             }
+            last = offset;
+        }
+        if last as usize != arena_len {
+            return None;
+        }
+        // Every rank sits in exactly one slot, so free slots remain and a
+        // probe always ends.
+        let mut occupied = 0usize;
+        for at in 0..slot_count {
+            let word = le_u32(this.slots, at * SLOT_BYTES)?;
+            if word == EMPTY {
+                continue;
+            }
+            if (word & RANK_MASK) as usize >= ranks {
+                return None;
+            }
+            occupied += 1;
+        }
+        if occupied != ranks {
+            return None;
         }
         Some(this)
+    }
+
+    /// The bytes of one rank (bounds checked at `open`).
+    fn token(&self, rank: u32) -> Option<&'static [u8]> {
+        let at = rank as usize * 4;
+        let start = le_u32(self.offsets, at)? as usize;
+        let end = le_u32(self.offsets, at + 4)? as usize;
+        self.arena.get(start..end)
     }
 
     /// The rank of exactly these bytes, if they are one token.
@@ -94,16 +121,13 @@ impl Table {
         let want = tag(h);
         let mut at = (h as usize) & self.mask;
         loop {
-            let base = at * SLOT_BYTES;
-            let rank = le_u32(self.slots, base)?;
-            if rank == EMPTY {
+            let word = le_u32(self.slots, at * SLOT_BYTES)?;
+            if word == EMPTY {
                 return None;
             }
-            if le_u16(self.slots, base + 4)? == want
-                && usize::from(le_u16(self.slots, base + 6)?) == bytes.len()
-            {
-                let offset = le_u32(self.offsets, rank as usize * 4)? as usize;
-                if self.arena.get(offset..offset + bytes.len())? == bytes {
+            if word & !RANK_MASK == want {
+                let rank = word & RANK_MASK;
+                if self.token(rank)? == bytes {
                     return Some(rank);
                 }
             }
@@ -127,7 +151,9 @@ impl Table {
         // `DEAD` once the part was merged into its predecessor.
         const DEAD: u32 = u32::MAX - 1;
         let mut pair: Vec<u32> = vec![u32::MAX; n];
-        let mut heap = BinaryHeap::with_capacity(n);
+        // Each merge pushes at most two pairs for one pop: sized so the heap
+        // never grows (and never reallocates) during a count.
+        let mut heap = BinaryHeap::with_capacity(2 * n);
         let pair_rank = |next: &[u32], i: usize| -> u32 {
             let j = next[i] as usize;
             if j >= n {
@@ -394,6 +420,9 @@ pub(crate) enum MeterEvent {
     Panicked,
     OutOfScope,
     LentAtBoundary,
+    /// A built meter alive anywhere in the process at a boundary (the
+    /// continuation worker's own is allowed: report-only).
+    AliveAtBoundary,
 }
 
 /// No step may hold a lent meter on this thread at `boundary` (the start of
@@ -405,6 +434,9 @@ pub(crate) fn assert_no_meter(boundary: &'static str) {
     debug_assert!(!lent, "a start-token meter is lent at {boundary}");
     if lent {
         crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::LentAtBoundary);
+    }
+    if with_built(|built| built[0].load(Relaxed)) != 0 {
+        crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::AliveAtBoundary);
     }
 }
 

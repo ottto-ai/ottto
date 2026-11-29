@@ -715,7 +715,10 @@ fn measured_codex_state(agents_md: &str, requests: usize) -> SessionStartState {
                 input_tokens: 10,
                 ..UsageTotals::default()
             },
-            true,
+            CodexUiHalf {
+                literal: Some((10, 0)),
+                set_first_turn: true,
+            },
         );
     }
     state
@@ -1390,10 +1393,16 @@ fn session_start_cost_receipt() {
                 if parser.codex_ownership_boundary == CodexOwnershipBoundary::AllLocal {
                     shadow.observe_codex_line(value, parser.workspace_path.as_deref());
                     if let Some(usage) = codex_last_usage(value) {
-                        let paired = crate::snapshots::codex_last_usage_root(value).is_some_and(
-                            crate::snapshots::codex_usage_occurrence::codex_pairing_fields_present,
+                        let literal = crate::snapshots::codex_last_usage_root(value).and_then(
+                            crate::snapshots::codex_usage_occurrence::codex_pairing_literal,
                         );
-                        shadow.note_codex_request(&usage, paired);
+                        shadow.note_codex_request(
+                            &usage,
+                            CodexUiHalf {
+                                literal,
+                                set_first_turn: true,
+                            },
+                        );
                     }
                 }
             }
@@ -1756,4 +1765,154 @@ fn a_half_without_the_literal_cached_field_is_unproven() {
     );
     assert_eq!(start.start_tokens_unavailable, Some("request1_unproven"));
     assert_eq!(start.start_tokens_method, None);
+}
+
+fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> SnapshotSessionStart {
+    let path = write_codex(dir, name, rows);
+    crate::start_token_meter::with_test_lend(|| {
+        parse_codex_jsonl_file(&path, "2026-10-18T10:05:00Z", "fp".into()).expect("parse")
+    })
+    .remove(0)
+    .session_start
+    .expect("session_start")
+}
+
+fn assert_unproven(start: &SnapshotSessionStart, label: &str) {
+    assert_eq!(start.first_request_uncached_input_tokens, None, "{label}");
+    assert_eq!(start.first_request_cache_read_tokens, None, "{label}");
+    assert_eq!(
+        start.start_tokens_unavailable,
+        Some("request1_unproven"),
+        "{label}"
+    );
+    assert_eq!(start.start_tokens_method, None, "{label}");
+    assert_eq!(start.start_tokens_prompt, None, "{label}");
+}
+
+/// [money] Request 1 pairs one request's two halves only: an alias cached
+/// value, a bare last-usage row that set the first-turn total, a new task,
+/// a native turn that is not the UI's, or a refused native record (with no
+/// tool output to fence it otherwise) each leave it unproven; an exact
+/// replay of the native record does not.
+#[test]
+fn request_1_pairs_only_one_requests_literal_halves() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-pairing-bounds");
+    let row_index = |rows: &[Value], kind: &str| {
+        rows.iter()
+            .position(|row| row["type"] == kind || row["payload"]["type"] == kind)
+            .unwrap()
+    };
+    // The literal cached value disagrees with the alias the money path reads.
+    let session = "019e253c-7777-7000-9000-000000000001";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let last = rows.len() - 1;
+    rows[last]["payload"]["info"]["last_token_usage"]["cache_read_tokens"] = json!(0);
+    assert_unproven(
+        &parse_codex_start(&dir, session, rows),
+        "alias cached value",
+    );
+    // A bare last-usage row set the first-turn total before the admitted one.
+    let session = "019e253c-7777-7000-9000-000000000002";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = row_index(&rows, "token_usage_record");
+    rows.insert(
+        native,
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0,
+                "output_tokens": 5}}}}),
+    );
+    assert_unproven(
+        &parse_codex_start(&dir, session, rows),
+        "bare watermark row",
+    );
+    // A new task between the halves.
+    let session = "019e253c-7777-7000-9000-000000000003";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let last = rows.len() - 1;
+    rows.insert(
+        last,
+        json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-2"}}),
+    );
+    assert_unproven(&parse_codex_start(&dir, session, rows), "task_started");
+    // The native record names another turn.
+    let session = "019e253c-7777-7000-9000-000000000004";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = row_index(&rows, "token_usage_record");
+    rows[native]["payload"]["turn_id"] = json!("turn-9");
+    assert_unproven(&parse_codex_start(&dir, session, rows), "native turn");
+    // A refused native record, then a valid one, and no tool output between.
+    let session = "019e253c-7777-7000-9000-000000000005";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    rows.retain(|row| row["payload"]["type"] != "function_call_output");
+    let native = row_index(&rows, "token_usage_record");
+    let mut refused = rows[native].clone();
+    refused["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    rows.insert(native, refused);
+    assert_unproven(&parse_codex_start(&dir, session, rows), "refused native");
+    // The same native record twice is one half: still proven.
+    let session = "019e253c-7777-7000-9000-000000000006";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = row_index(&rows, "token_usage_record");
+    let again = rows[native].clone();
+    rows.insert(native + 1, again);
+    let start = parse_codex_start(&dir, session, rows);
+    assert_eq!(
+        start.first_request_uncached_input_tokens,
+        Some(200),
+        "replay"
+    );
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "replay");
+}
+
+/// A group needs a supported model named before input closed.
+#[test]
+fn a_start_with_no_model_evidence_sends_no_group() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-model-evidence");
+    let session = "019e253c-7777-7000-9000-000000000007";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    rows.retain(|row| row["type"] != "turn_context");
+    let start = parse_codex_start(&dir, session, rows);
+    assert_eq!(start.start_tokens_method, None);
+    assert_eq!(start.start_tokens_unavailable, Some("model_not_supported"));
+    // The pairing itself is proven: today's breakdown stays.
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
+}
+
+/// [money] A start an earlier build began (a version 1 fact) leaves that
+/// state only for a proven group; an early fence keeps it, so finish sends
+/// today's rule for the final prefix, never a breakdown decided earlier.
+#[test]
+fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
+    use crate::snapshots::{apply_codex_line, SnapshotAccumulator, SnapshotSource};
+    let state_after = |rows: Vec<Value>| {
+        let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
+        acc.session_start
+            .seed_codex_tokens(&CodexStartTokens::RestoredV1);
+        crate::start_token_meter::with_test_lend(|| {
+            for row in &rows {
+                apply_codex_line(row, &mut acc);
+            }
+        });
+        acc.session_start.codex_tokens_for_test()
+    };
+    let session = "019e253c-7777-7000-9000-000000000008";
+    let proven = state_after(counted_codex_rows(session, "codex_exec"));
+    assert!(
+        matches!(proven, CodexStartTokens::Sealed(_)),
+        "a proven group: {proven:?}"
+    );
+    // Tool output before either half fences early; the UI half comes later.
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = rows
+        .iter()
+        .position(|row| row["type"] == "token_usage_record")
+        .unwrap();
+    rows.insert(
+        native,
+        json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
+    );
+    assert_eq!(state_after(rows), CodexStartTokens::RestoredV1);
 }
