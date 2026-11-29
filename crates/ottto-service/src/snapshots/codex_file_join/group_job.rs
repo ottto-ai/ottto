@@ -798,9 +798,17 @@ impl GroupBoot {
                 let mut stored = crate::snapshots::SnapshotAccumulator::new(
                     crate::snapshots::SnapshotSource::Codex,
                 );
-                tail_source::seed_full_job_template(inputs.index, member, &[], &mut stored)
-                    .map_err(|_| GroupEnd::Unavailable)?;
-                member_seeds.push(stored.session_start.codex_tokens_state());
+                // A newer build's state holds the group, as for the first
+                // member; any other load error only leaves this member unseeded.
+                match tail_source::seed_full_job_template(inputs.index, member, &[], &mut stored) {
+                    Err(error)
+                        if error.downcast_ref::<state_v2::Hold>()
+                            == Some(&state_v2::Hold::Future) =>
+                    {
+                        return Err(GroupEnd::Unavailable);
+                    }
+                    _ => member_seeds.push(stored.session_start.codex_tokens_state()),
+                }
             }
         }
         let mut join = Box::new(if independent {

@@ -41,7 +41,7 @@ fn passing() -> (Provisional, SealInputs) {
 }
 
 #[test]
-fn a_proven_counted_start_seals_its_group_and_todays_d6() {
+fn a_proven_counted_start_seals_its_group_and_todays_breakdown() {
     let (open, inputs) = passing();
     let sealed = open.seal(&inputs);
     assert_eq!(
@@ -57,7 +57,7 @@ fn a_proven_counted_start_seals_its_group_and_todays_d6() {
 }
 
 #[test]
-fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_d6() {
+fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_breakdown() {
     for change in 0..5 {
         let (mut open, mut inputs) = passing();
         match change {
@@ -202,6 +202,11 @@ fn round_trip(tokens: CodexStartTokens) {
 fn every_stored_kind_round_trips() {
     let (open, inputs) = passing();
     round_trip(CodexStartTokens::Open(open));
+    round_trip(CodexStartTokens::Open(Provisional {
+        meter_failed: true,
+        counting: false,
+        ..open
+    }));
     round_trip(CodexStartTokens::Sealed(open.seal(&inputs)));
     let mut unproven = open;
     unproven.pairing.fenced = true;
@@ -242,6 +247,14 @@ fn a_state_that_disagrees_with_its_header_is_corrupt() {
     let mut longer = open_state.clone();
     longer.push(0);
     assert_eq!(CodexStartTokens::take_state(0, None, &longer), Err(Corrupt));
+    // The counting/meter flag byte (after the kind and reason bytes) holds
+    // two bits; any more is corrupt.
+    let mut flags = open_state.clone();
+    assert_eq!(flags[2], 1, "counting, no meter failure");
+    flags[2] = 3;
+    assert!(CodexStartTokens::take_state(0, None, &flags).is_ok());
+    flags[2] = 4;
+    assert_eq!(CodexStartTokens::take_state(0, None, &flags), Err(Corrupt));
 }
 
 #[test]

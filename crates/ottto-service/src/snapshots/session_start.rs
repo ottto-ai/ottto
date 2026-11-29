@@ -1720,37 +1720,41 @@ impl SessionStartState {
             meter_failed: false,
             legacy_breakdown,
         });
-        let outcome_id = match sealed.outcome {
-            codex_tokens::Outcome::Group(_) => 0,
-            codex_tokens::Outcome::Reason(reason) => reason as usize,
-        };
-        crate::local_resource_diagnostics::codex_start_sealed(outcome_id);
         if let codex_tokens::Prior::Sealed(stored, stored_outcome) = open.prior {
             let kind = if stored != sealed.proof {
                 3
+            } else if open.meter_failed {
+                // A meter event, reused or not, is not a determinism signal.
+                2
             } else if stored_outcome != sealed.outcome {
                 1
-            } else if open.meter_failed {
-                2
             } else {
                 0
             };
             crate::local_resource_diagnostics::codex_start_rederived(kind);
         }
         if from_v1 {
-            // A start a non-counting build began: only a proven group (whose
-            // breakdown is today's) leaves it; otherwise it stays as that
+            // A start a non-counting build began: only a proven group whose
+            // breakdown is today's leaves it; otherwise it stays as that
             // build stored it, and finish sends today's rule for the final
             // prefix, never a breakdown decided earlier.
             let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
+            let kept = group && sealed.breakdown == legacy_breakdown;
             crate::local_resource_diagnostics::codex_start_restored_v1_full_rederived(
-                !group || sealed.breakdown == legacy_breakdown,
+                kept || !group,
             );
-            if !group {
+            if !kept {
+                crate::local_resource_diagnostics::codex_start_sealed(
+                    codex_tokens::Reason::CountedBeforeUpdate as usize,
+                );
                 self.codex_tokens = CodexStartTokens::RestoredV1;
                 return;
             }
         }
+        crate::local_resource_diagnostics::codex_start_sealed(match sealed.outcome {
+            codex_tokens::Outcome::Group(_) => 0,
+            codex_tokens::Outcome::Reason(reason) => reason as usize,
+        });
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
     }
 

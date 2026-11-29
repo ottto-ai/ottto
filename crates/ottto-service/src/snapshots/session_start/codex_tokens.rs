@@ -567,6 +567,15 @@ impl CodexStartTokens {
                 ..
             }) => *reason,
             Self::RestoredV1 => Reason::CountedBeforeUpdate,
+            // A start a non-counting build began, re-read and still pending:
+            // it keeps the reason it was sent with until it seals.
+            Self::Seeded(
+                Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate)),
+            )
+            | Self::Open(Provisional {
+                prior: Prior::V1 | Prior::Sealed(_, Outcome::Reason(Reason::CountedBeforeUpdate)),
+                ..
+            }) => Reason::CountedBeforeUpdate,
             Self::Unknown | Self::Seeded(_) | Self::Open(_) => return,
         };
         start.start_tokens_unavailable = Some(reason.wire());

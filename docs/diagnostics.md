@@ -268,7 +268,9 @@ pass:
   size cap;
 - `start_token_meter`: meter builds, build microseconds, drops, held
   milliseconds, build and count failures, panics, counts outside a lend,
-  meters lent at a boundary, and the process's `alive_high_water`.
+  meters lent at a boundary, built meters alive at a boundary
+  (`alive_at_boundary`, report-only: the continuation worker may hold its
+  own), and the process's `alive_high_water`.
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real

@@ -1972,3 +1972,39 @@ fn a_native_turn_and_a_same_id_conflict_fence_request_1() {
     rows.insert(native + 1, conflict);
     assert_unproven(&parse_codex_start(&dir, session, rows), "same-id conflict");
 }
+
+/// [money] The production scan route lends the meter: a proven `codex_exec`
+/// start read by a Codex root scan (no direct parse, no test lend) sends its
+/// token group.
+#[test]
+fn a_root_scan_lends_the_meter_and_counts_a_proven_start() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-scan-route");
+    let sessions = dir.join(".codex/sessions");
+    let day = sessions.join("2026/10/18");
+    std::fs::create_dir_all(&day).expect("create sessions");
+    let session = "019e253c-7777-7000-9000-00000000000b";
+    write_codex(&day, session, counted_codex_rows(session, "codex_exec"));
+    let mut index = crate::snapshots::ScanIndex::default();
+    let scan = crate::snapshots::scan_source_roots_with_limit_and_attribution(
+        SnapshotSource::Codex,
+        std::slice::from_ref(&sessions),
+        &mut index,
+        "2026-10-18T10:05:00Z",
+        crate::snapshots::BACKFILL_WINDOW_DAYS,
+        crate::snapshots::MAX_BACKFILL_FILES_PER_SOURCE,
+        None,
+        None,
+        &[],
+        false,
+    )
+    .expect("scan the Codex root");
+    assert_eq!(scan.discovered_file_count, 1, "{scan:#?}");
+    let start = scan
+        .snapshots
+        .iter()
+        .find_map(|item| item.session_start.as_ref())
+        .unwrap_or_else(|| panic!("no session start: {scan:#?}"));
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
+    assert_eq!(start.start_tokens_unavailable, None);
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
+}
