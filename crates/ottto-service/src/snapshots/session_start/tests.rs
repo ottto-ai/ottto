@@ -1904,11 +1904,11 @@ fn a_start_with_no_model_evidence_sends_no_group() {
 #[test]
 fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
     use crate::snapshots::{apply_codex_line, SnapshotAccumulator, SnapshotSource};
-    let state_after = |rows: Vec<Value>| {
+    let state_after_seed = |rows: Vec<Value>, stored_header: &Value| {
         let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
-        // The stored v1 fact of this same session.
+        // A stored v1 fact, of the session `stored_header` names.
         let mut stored = SessionStartState::default();
-        stored.note_codex_session_meta(&rows[0]);
+        stored.note_codex_session_meta(stored_header);
         stored.set_codex_tokens_for_test(CodexStartTokens::RestoredV1);
         acc.session_start.seed_codex_tokens_from(&stored);
         crate::start_token_meter::with_test_lend(|| {
@@ -1917,6 +1917,10 @@ fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
             }
         });
         acc.session_start.codex_tokens_for_test()
+    };
+    let state_after = |rows: Vec<Value>| {
+        let header = rows[0].clone();
+        state_after_seed(rows, &header)
     };
     let session = "019e253c-7777-7000-9000-000000000008";
     let proven = state_after(counted_codex_rows(session, "codex_exec"));
@@ -1934,7 +1938,35 @@ fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
         native,
         json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
     );
-    assert_eq!(state_after(rows), CodexStartTokens::RestoredV1);
+    assert_eq!(state_after(rows.clone()), CodexStartTokens::RestoredV1);
+    // Another session's fact at the same path (same directory and start
+    // second): the seed is dropped and the start derives fresh.
+    let mut other = rows[0].clone();
+    other["payload"]["id"] = json!("019e253c-7777-7000-9000-0000000000ff");
+    assert!(
+        matches!(state_after_seed(rows, &other), CodexStartTokens::Sealed(_)),
+        "a seed from another session does not apply"
+    );
+}
+
+/// A close only the opening saw (another thread's native record) is a
+/// disagreement: no group, and the proven breakdown stays.
+#[test]
+fn a_close_only_the_opening_saw_is_unsupported_input() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-close-disagreement");
+    let session = "019e253c-7777-7000-9000-00000000000c";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let reasoning = rows
+        .iter()
+        .position(|row| row["payload"]["type"] == "reasoning")
+        .unwrap();
+    let mut other = codex_native_usage("019e253c-7777-7000-9000-0000000000ee", 500, 0);
+    other["payload"]["response_id"] = json!("resp-other");
+    rows.insert(reasoning, other);
+    let start = parse_codex_start(&dir, session, rows);
+    assert_eq!(start.start_tokens_method, None);
+    assert_eq!(start.start_tokens_unavailable, Some("input_not_supported"));
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
 }
 
 /// [money] A native-first pair keeps its record's turn: a later context for

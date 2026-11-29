@@ -1661,7 +1661,7 @@ impl SessionStartState {
                 CodexStartTokens::Unknown => codex_tokens::Prior::None,
                 // A v1 seed applies only to the session that stored it.
                 CodexStartTokens::Seeded(codex_tokens::Prior::V1(identity))
-                    if identity != self.codex_opening_identity() =>
+                    if Some(identity) != self.codex_opening_identity() =>
                 {
                     codex_tokens::Prior::None
                 }
@@ -1679,6 +1679,12 @@ impl SessionStartState {
         };
         // The opening's own close, as of the previous row, applies before
         // this row is classified: input after it fences, never goes uncounted.
+        // A close only the opening saw (a row this state does not take as
+        // request 1's end) is a disagreement: the input is not supported.
+        if legacy_closed && !open.input_closed {
+            open.reason = codex_tokens::worst(open.reason, codex_tokens::Reason::InputNotSupported);
+            open.counting = false;
+        }
         open.input_closed |= legacy_closed;
         codex_tokens_row(open, kind, payload, value, session);
     }
@@ -1829,29 +1835,20 @@ impl SessionStartState {
         }
     }
 
-    /// The opening's identity as the prelude read it: the session's start
-    /// time and directory.
-    fn codex_opening_identity(&self) -> u64 {
-        let Some(parser) = self.codex_prelude.as_ref() else {
-            return 0;
-        };
-        let prelude = parser.prelude();
+    /// The opening's identity: its session id as the prelude's first header
+    /// named it (normalized); `None` when it named none, which matches nothing.
+    fn codex_opening_identity(&self) -> Option<u64> {
+        let id = self.codex_prelude.as_ref()?.session_id()?;
+        if id.is_empty() {
+            return None;
+        }
+        let id = crate::snapshots::resolve_codex_identity(id);
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let started = prelude.started_at.map_or([0xff; 9], |at| {
-            let mut bytes = [0; 9];
-            bytes[1..].copy_from_slice(&at.to_le_bytes());
-            bytes
-        });
-        let cwd = prelude.cwd.as_deref().unwrap_or("");
-        for byte in started
-            .into_iter()
-            .chain((cwd.len() as u64).to_le_bytes())
-            .chain(cwd.bytes())
-        {
+        for byte in id.bytes() {
             h ^= u64::from(byte);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        h
+        Some(h)
     }
 
     /// Request-1 parts from the prelude parser: `None` unless request 1's

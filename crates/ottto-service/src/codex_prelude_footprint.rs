@@ -255,6 +255,11 @@ impl CodexPreludeParser {
         &self.prelude
     }
 
+    /// The session id the first header named (empty when it named none).
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     /// Drops the kept texts; every count stays.
     pub(crate) fn release_text(&mut self) {
         self.prelude.agents_md = None;
