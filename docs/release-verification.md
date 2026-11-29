@@ -26,9 +26,8 @@ sides of the comparison:
 ottto update --json   # {current_version, latest_version, update_available, channel}
 ```
 
-Do **not** read the current version from GitHub Releases: that is an optional,
-`stable`-only verification mirror (see below) that is opt-in per run and
-regularly lags the CDN by many releases.
+Always read the channel manifest for the current version when checking for
+updates. GitHub Releases provides release notes and verification copies.
 
 ## Release Manifest
 
@@ -144,22 +143,18 @@ Ottto 0.1.262 and earlier were built before this repository's history begins
 
 ## GitHub Release Verification Mirror
 
-The macOS stable release workflow can optionally publish a public GitHub Release
-as a **verification mirror only**. The mirror is opt-in per run via the
-`github_release_mirror` workflow input, runs for the `stable` channel only, and
-refuses to overwrite an existing `v<version>` release. The CDN at
-`install.ottto.net` remains the install and update source of truth; the GitHub
-Release never promotes a channel pointer and the workflow never writes to the
-CDN. Because the mirror is opt-in per run, the newest GitHub Release (and its
-`v<version>` tag) can trail the live CDN by many releases — never use it to
-determine the current version; read the channel release manifest instead (see
-[Current Release Version](#current-release-version)).
+The CDN at
+`install.ottto.net` remains the install and update source of truth. Starting
+with 0.1.267, the release operator publishes an immutable GitHub Release for
+every stable version after publishing it to the CDN. The GitHub Release is a
+**verification mirror only**. The operator copies the release notes from the
+manifest and marks the newest stable release as Latest.
 
-The mirror step is disabled for now and the input has no effect: the step would
-publish the runner's build before the release folder's privacy check. It comes
-back only together with a gate on the exact files it publishes.
+The workflow's mirror step stays disabled because it would publish the
+runner's build before the release folder's privacy check.
 
-A stable verification mirror is expected to carry exactly these assets:
+Each verification copy contains these seven files, byte-identical to the
+sealed CDN files:
 
 - `Ottto-macos-*.dmg`
 - `ottto-macos-*.zip`
@@ -175,10 +170,8 @@ the CDN. Stable-candidate builds are not mirrored, and installer helpers
 (`install-macos.sh`, `homebrew/ottto.rb`) and QA evidence files are intentionally
 not attached.
 
-GitHub immutable releases (which protect tags/assets and add release
-attestations) are desirable for this mirror, but are not a hard verification gate
-unless the feature is enabled on the repository. Record the release immutability
-state as informational evidence rather than requiring it.
+Versions 0.1.264 and 0.1.265 are notes-only backfills and are never marked
+Latest. Version 0.1.266 was never published to users and has no GitHub Release.
 
 ## Release Privacy Gate
 

@@ -1134,9 +1134,9 @@ release = release.replace(
     "bound to any local signing identity",
 )
 release = release.replace(
-    "The macOS stable release workflow can optionally publish a public GitHub Release\n"
-    "as a **verification mirror only**.",
-    "The macOS stable release workflow can publish GitHub Releases as an install source.",
+    "The GitHub Release is a\n"
+    "**verification mirror only**.",
+    "The GitHub Release is an install source.",
 )
 release = release.replace(
     "The CDN at\n"
