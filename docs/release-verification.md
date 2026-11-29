@@ -196,6 +196,14 @@ The gate prints fixed lines only: stage, role, finding class, error code and
 counts. It never prints a marker, an excerpt, a file name it did not expect,
 a raw path or tool output.
 
+On pull requests that change Rust crates or release build and scan inputs, the
+Linux tests workflow builds the CLI and service in the release profile with the
+packager's path remaps. `python3 -I scripts/macos_privacy_gate.py scan-paths FILE...`
+runs the same raw path matcher without loading markers or release policy. It
+reports only the class, context and count. ELF binaries can expose adjacent Rust
+string literals that form a path. The macOS release gate remains authoritative
+for the shipped files.
+
 ### Policy value
 
 The `macos-stable-release` environment holds one variable,
