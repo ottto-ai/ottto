@@ -544,11 +544,19 @@ pub(in crate::snapshots) fn apply_claude_code_line(
                 response_count_before: accumulator.claude_response_sequence,
                 pair_key: Some(pair_key),
                 has_parent_link: value.get("parentUuid").and_then(Value::as_str).is_some(),
-                trigger: ClaudeCompactionTrigger::from_marker(
-                    value
-                        .pointer("/compactMetadata/trigger")
-                        .and_then(Value::as_str),
-                ),
+                trigger: if value
+                    .pointer("/compactMetadata/precomputed")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    Some(ClaudeCompactionTrigger::Idle)
+                } else {
+                    ClaudeCompactionTrigger::from_marker(
+                        value
+                            .pointer("/compactMetadata/trigger")
+                            .and_then(Value::as_str),
+                    )
+                },
                 id_less_before: false,
                 id_less_after: false,
             });
