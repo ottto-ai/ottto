@@ -204,10 +204,18 @@ pub fn request_unix_socket_until(
     exchange().map_err(LocalRequestError::Transport)
 }
 
-/// A Unix stream connect that gives up at `deadline`. The socket is non-blocking while it
-/// connects: Linux answers a full listen queue with `EAGAIN` (retried, with pauses capped by the
-/// time left) where a blocking connect would wait for room, and an in-progress connect is polled
-/// for at most the time left. The returned stream is blocking again.
+/// A Unix stream connect that gives up at `deadline`. Hand-written on `libc` because the
+/// workspace has no socket crate with a deadline-bound connect.
+///
+/// - The path must be a non-empty pathname: an empty one (an empty `OTTTO_SERVICE_SOCKET`
+///   included) is refused before any socket exists, so it can never become a Linux abstract
+///   address that skips the daemon socket's filesystem permissions.
+/// - The socket is created close-on-exec (atomically where the platform allows), and on Apple
+///   platforms with `SO_NOSIGPIPE`, as std's own Unix stream would be.
+/// - It is non-blocking while it connects: Linux answers a full listen queue with `EAGAIN`
+///   (retried, with pauses capped by the time left) where a blocking connect would wait for
+///   room. An in-progress connect is polled until it completes or the deadline passes. The
+///   returned stream is blocking again.
 #[cfg(unix)]
 fn connect_until(
     path: &std::path::Path,
@@ -224,8 +232,9 @@ fn connect_until(
         );
         Ok(left)
     };
-    left()?;
     let bytes = path.as_os_str().as_bytes();
+    anyhow::ensure!(!bytes.is_empty(), "the socket path is empty");
+    left()?;
     // SAFETY: sockaddr_un is plain data; all-zero is a valid empty address.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     anyhow::ensure!(
@@ -247,14 +256,20 @@ fn connect_until(
     {
         address.sun_len = length as u8;
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
     // SAFETY: plain socket(2); the descriptor is owned (and closed) by `socket` below.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
     anyhow::ensure!(fd >= 0, "create socket: {}", io::Error::last_os_error());
     // SAFETY: `fd` is a new descriptor nothing else owns.
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = socket.as_raw_fd();
     let flags = |get: libc::c_int, set: libc::c_int, add: libc::c_int, on: bool| -> Result<()> {
         // SAFETY: fcntl on a descriptor this function owns.
-        let current = unsafe { libc::fcntl(socket.as_raw_fd(), get) };
+        let current = unsafe { libc::fcntl(fd, get) };
         anyhow::ensure!(
             current >= 0,
             "read socket flags: {}",
@@ -262,7 +277,7 @@ fn connect_until(
         );
         let next = if on { current | add } else { current & !add };
         // SAFETY: as above.
-        let done = unsafe { libc::fcntl(socket.as_raw_fd(), set, next) };
+        let done = unsafe { libc::fcntl(fd, set, next) };
         anyhow::ensure!(
             done >= 0,
             "set socket flags: {}",
@@ -270,13 +285,32 @@ fn connect_until(
         );
         Ok(())
     };
-    flags(libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC, true)?;
-    flags(libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK, true)?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // No SOCK_CLOEXEC here (std does the same on these platforms).
+        flags(libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC, true)?;
+        flags(libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK, true)?;
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: SO_NOSIGPIPE reads one c_int.
+        let set = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const on).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        anyhow::ensure!(set == 0, "set SO_NOSIGPIPE: {}", io::Error::last_os_error());
+    }
     loop {
         // SAFETY: `address` is a valid sockaddr_un of `length` bytes.
         let connected = unsafe {
             libc::connect(
-                socket.as_raw_fd(),
+                fd,
                 (&raw const address).cast::<libc::sockaddr>(),
                 length as libc::socklen_t,
             )
@@ -286,52 +320,91 @@ fn connect_until(
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
+            // An interrupted connect carries on; the retry reports EALREADY, EISCONN or the
+            // outcome.
             Some(libc::EINTR) => {}
             // The listen queue is full: try again until the deadline.
             Some(libc::EAGAIN) => std::thread::sleep(left()?.min(Duration::from_millis(10))),
-            Some(libc::EINPROGRESS) => {
-                let mut poll = libc::pollfd {
-                    fd: socket.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                let wait = libc::c_int::try_from(left()?.as_millis().max(1)).unwrap_or(i32::MAX);
-                // SAFETY: one valid pollfd.
-                let ready = unsafe { libc::poll(&mut poll, 1, wait) };
-                anyhow::ensure!(
-                    ready >= 0,
-                    "wait for connect: {}",
-                    io::Error::last_os_error()
-                );
-                anyhow::ensure!(ready > 0, "local request deadline passed while connecting");
-                let mut status: libc::c_int = 0;
-                let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: SO_ERROR writes one c_int into `status`.
-                let read = unsafe {
-                    libc::getsockopt(
-                        socket.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_ERROR,
-                        (&raw mut status).cast::<libc::c_void>(),
-                        &mut size,
-                    )
-                };
-                anyhow::ensure!(
-                    read == 0,
-                    "read connect status: {}",
-                    io::Error::last_os_error()
-                );
-                if status != 0 {
-                    return Err(io::Error::from_raw_os_error(status).into());
-                }
+            Some(libc::EINPROGRESS | libc::EALREADY) => {
+                wait_connected(fd, deadline)?;
                 break;
             }
+            // An earlier, interrupted attempt completed.
+            Some(libc::EISCONN) => break,
             _ => return Err(error.into()),
         }
         left()?;
     }
     flags(libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK, false)?;
     Ok(std::os::unix::net::UnixStream::from(socket))
+}
+
+/// Waits for an in-progress connect on `fd` until `deadline`. Polls again after an interrupt or
+/// a wake before the deadline, and accepts the connect only once the socket reports writable and
+/// `SO_ERROR` (read in full) is zero.
+#[cfg(unix)]
+fn wait_connected(fd: std::os::fd::RawFd, deadline: Instant) -> Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(
+            !left.is_zero(),
+            "local request deadline passed while connecting"
+        );
+        // Rounded up, so a wake never comes before the deadline only through rounding.
+        let wait =
+            libc::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX);
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, wait) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("wait for connect");
+        }
+        if ready == 0 {
+            continue;
+        }
+        anyhow::ensure!(
+            poll.revents & libc::POLLNVAL == 0,
+            "wait for connect: invalid socket"
+        );
+        let mut status: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: SO_ERROR writes at most `size` bytes into `status`.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut status).cast::<libc::c_void>(),
+                &mut size,
+            )
+        };
+        anyhow::ensure!(
+            read == 0,
+            "read connect status: {}",
+            io::Error::last_os_error()
+        );
+        anyhow::ensure!(
+            size as usize == std::mem::size_of::<libc::c_int>(),
+            "read connect status: unexpected option length {size}"
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status).into());
+        }
+        anyhow::ensure!(
+            poll.revents & libc::POLLOUT != 0,
+            "connect ended without a writable socket (revents {:#x})",
+            poll.revents
+        );
+        return Ok(());
+    }
 }
 
 #[cfg(not(unix))]
@@ -509,6 +582,43 @@ mod tests {
         assert!(error.is_connect_failure(), "{error:#}");
         drop(listener);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// [behaviour] An empty socket path (an empty `OTTTO_SERVICE_SOCKET` override resolves to
+    /// one) is refused before any socket exists. On Linux it would otherwise address the
+    /// unnamed abstract socket: a listener bound there never sees the request.
+    #[cfg(unix)]
+    #[test]
+    fn request_unix_socket_until_refuses_an_empty_socket_path() {
+        #[cfg(target_os = "linux")]
+        let abstract_listener = {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr, UnixListener};
+            SocketAddr::from_abstract_name(b"")
+                .and_then(|address| UnixListener::bind_addr(&address))
+                .ok()
+        };
+        let error = request_unix_socket_until(
+            std::path::Path::new(""),
+            &status_request(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect_err("an empty path is refused");
+        assert!(error.is_connect_failure(), "{error:#}");
+        assert!(
+            error.to_string().contains("the socket path is empty"),
+            "{error:#}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(listener) = abstract_listener {
+                listener.set_nonblocking(true).unwrap();
+                assert!(
+                    listener.accept().is_err(),
+                    "nothing reached the abstract socket"
+                );
+            }
+        }
     }
 
     /// [behaviour] With no time left the deadline-bound request does not connect at all.

@@ -43,7 +43,11 @@ fn hanging_command_is_bounded_killed_and_reaped() {
     let pid = child.id();
     let mut reap = Reap(child);
     let start = Instant::now();
-    let outcome = complete(&mut reap.0, Instant::now() + Duration::from_millis(50));
+    let outcome = complete(
+        &mut reap.0,
+        Instant::now() + Duration::from_millis(50),
+        false,
+    );
     assert!(
         outcome.is_err(),
         "busy-loop child ended before the deadline: {outcome:?}"
@@ -286,10 +290,50 @@ fn run_until_ends_a_hanging_command_at_the_callers_deadline() {
     let late = Instant::now().saturating_duration_since(deadline);
     assert!(late < Duration::from_secs(1), "{late:?}");
 
-    // A deadline already passed spawns, then ends at once.
+    // A deadline already passed spawns nothing: the command never runs.
+    let marker = fixture.0.join("started");
     let mut command = Command::new("/bin/sh");
-    command.args(["-c", "while :; do :; done"]);
-    let started = Instant::now();
-    assert!(lock.run_until(&mut command, started).is_err());
-    assert!(started.elapsed() < Duration::from_secs(1));
+    command
+        .arg("-c")
+        .arg(format!("touch '{}'", marker.display()));
+    let error = lock
+        .run_until(&mut command, Instant::now())
+        .expect_err("no time left");
+    assert!(
+        format!("{error:#}").contains("deadline passed before it started"),
+        "{error:#}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists(), "the command ran after its deadline");
+}
+
+/// [behaviour] A child that exited but is first seen after a deadline-bound run's deadline is an
+/// error, not a success, and is still reaped. Without a deadline the same exit is accepted.
+#[test]
+fn a_success_first_seen_after_the_deadline_is_refused_and_reaped() {
+    let fixture = Fixture::new();
+    let lock = fixture.lock();
+    let spawn_true = || {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let child = lock.spawn(command.stdout(Stdio::piped())).unwrap();
+        // Let it exit before the first status check.
+        std::thread::sleep(Duration::from_millis(200));
+        Reap(child)
+    };
+    let mut late = spawn_true();
+    let pid = late.0.id();
+    let outcome = complete(&mut late.0, Instant::now(), true);
+    assert!(format!("{:#}", outcome.expect_err("late success refused"))
+        .contains("finished after its deadline"));
+    let mut status = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) },
+        -1,
+        "reaped"
+    );
+
+    let mut legacy = spawn_true();
+    let (status, _) = complete(&mut legacy.0, Instant::now(), false).expect("legacy accepts");
+    assert!(status.success());
 }

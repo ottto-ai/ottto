@@ -146,8 +146,9 @@ impl ServiceLifecycleTransaction {
         run(self, command, None, timeout)
     }
 
-    /// [`Self::run`] for a caller with an absolute `deadline`: the clock is fixed before spawn,
-    /// so spawning and polling count against it, and no poll sleeps past it.
+    /// [`Self::run`] for a caller with an absolute `deadline`: nothing is spawned once it passed,
+    /// spawning and polling count against it, no poll sleeps past it, and an exit first seen
+    /// after it is an error (the child is still reaped).
     pub fn run_until(
         &self,
         command: &mut Command,
@@ -168,17 +169,25 @@ fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
+    if let Some(deadline) = deadline {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "service command deadline passed before it started"
+        );
+    }
     let mut child = lock
         .spawn(command)
         .context("spawn service lifecycle command")?;
-    complete(
-        &mut child,
-        deadline.unwrap_or_else(|| Instant::now() + timeout),
-    )
+    match deadline {
+        Some(deadline) => complete(&mut child, deadline, true),
+        None => complete(&mut child, Instant::now() + timeout, false),
+    }
 }
 
-fn complete(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
-    let outcome = collect(child, deadline);
+/// `strict`: an exit first seen at or after `deadline` is an error too (deadline-bound runs);
+/// otherwise an exit is accepted whenever it is seen, as before.
+fn complete(child: &mut Child, deadline: Instant, strict: bool) -> Result<(ExitStatus, Vec<u8>)> {
+    let outcome = collect(child, deadline, strict);
     if outcome.is_err() {
         // Kill before wait, and reap even on polling/output errors. The lock
         // stays held throughout. SIGKILL of this helper instead leaves the lock
@@ -199,7 +208,7 @@ fn complete(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>
     outcome.context("service lifecycle command did not complete; installation may be partial; reconcile launchd state before retrying")
 }
 
-fn collect(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
+fn collect(child: &mut Child, deadline: Instant, strict: bool) -> Result<(ExitStatus, Vec<u8>)> {
     let mut stdout = child
         .stdout
         .take()
@@ -231,6 +240,10 @@ fn collect(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)
             Err(error) => return Err(error.into()),
         }
         if let Some(status) = child.try_wait()? {
+            anyhow::ensure!(
+                !strict || Instant::now() < deadline,
+                "service command finished after its deadline"
+            );
             // Drain currently available bytes, capped above; no wait on EOF.
             loop {
                 match stdout.read(&mut buffer) {
