@@ -750,7 +750,8 @@ rm -rf "$DMG_STAGING"
 mkdir -p "$DMG_STAGING"
 ditto "$APP_BUNDLE" "$DMG_STAGING/Ottto.app"
 ln -s /Applications "$DMG_STAGING/Applications"
-hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -ov -format UDZO "$APP_DMG" >/dev/null
+# -mode: the volume root otherwise takes the staging folder's mode (0700 under umask 077).
+hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -mode 0755 -ov -format UDZO "$APP_DMG" >/dev/null
 sign_container "$APP_DMG"
 rm -rf "$DMG_STAGING"
 CLI_ZIP="$OUTPUT_DIR/ottto-macos-$ARCH.zip"

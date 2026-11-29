@@ -401,7 +401,8 @@ rebuild_dmg_from_app() {
   ditto "$app_bundle" "$staging/$(basename "$app_bundle")"
   ln -s /Applications "$staging/Applications"
   rm -f "$dmg_path"
-  hdiutil create -volname "Ottto" -srcfolder "$staging" -ov -format UDZO "$dmg_path" >/dev/null
+  # -mode: the volume root takes the private staging folder's 0700 otherwise.
+  hdiutil create -volname "Ottto" -srcfolder "$staging" -mode 0755 -ov -format UDZO "$dmg_path" >/dev/null
   rm -rf "$staging"
   codesign --force --timestamp --sign "$sign_identity" "$dmg_path"
 }

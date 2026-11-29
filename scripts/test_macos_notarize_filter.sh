@@ -384,6 +384,10 @@ if ! grep -q "hdiutil create -volname Ottto -srcfolder .* -ov -format UDZO .*Ott
   echo "Expected app DMG to be rebuilt after app stapling" >&2
   exit 1
 fi
+if ! grep -q "hdiutil create -volname Ottto -srcfolder .* -mode 0755 -ov -format UDZO .*Ottto-macos-arm64.dmg" "$APP_LOG"; then
+  echo "Expected the rebuilt app DMG's volume root to be mode 0755 (the staging folder is private)" >&2
+  exit 1
+fi
 if ! grep -q "codesign --force --timestamp --sign Developer ID Application: Test .*Ottto-macos-arm64.dmg" "$APP_LOG"; then
   echo "Expected rebuilt app DMG to be signed before notarization" >&2
   exit 1
