@@ -4594,7 +4594,7 @@ fn scan_refresh(status: &str) -> &'static str {
 }
 const SCAN_DETAIL: &str = r#"{"run":{"id":"run_connected_setup","status":"completed","machine_id":null},"sources":[],"next_action":null,"next_question":null}"#;
 fn scan_fixture(base: String) -> (PathBuf, Vec<EnvVarGuard>, LocalDaemon, LocalDeviceBinding) {
-    *SETUP_SCAN.lock().unwrap() = SetupScanReconcile::default();
+    *setup_scan_state() = SetupScanReconcile::default();
     let (root, mut guards, daemon, device) = connected_binding_fixture("setup-scan", base);
     guards.push(EnvVarGuard::set_path("HOME", &root));
     guards.push(EnvVarGuard::set_path(
@@ -4621,12 +4621,12 @@ fn background_setup_scan_repairs_offline_debt_once_without_app() {
         .setup_scan_settled_run_id()
         .unwrap()
         .is_none());
-    assert_eq!(SETUP_SCAN.lock().unwrap().failures, 1);
+    assert_eq!(setup_scan_state().failures, 1);
     script.lock().unwrap().refresh = (200, scan_refresh("scanning"));
-    SETUP_SCAN.lock().unwrap().next_due = None;
+    setup_scan_state().next_due = None;
     reconcile_setup_scan_in_background(&daemon);
     reconcile_setup_scan_in_background(&daemon);
-    assert_eq!(SETUP_SCAN.lock().unwrap().failures, 0);
+    assert_eq!(setup_scan_state().failures, 0);
     assert_eq!(
         calls
             .lock()
@@ -4676,7 +4676,7 @@ fn background_setup_scan_status_decisions() {
             !actions
         );
         if actions {
-            assert!(SETUP_SCAN.lock().unwrap().next_due.is_some());
+            assert!(setup_scan_state().next_due.is_some());
         }
     }
 }
@@ -4714,7 +4714,7 @@ fn background_setup_scan_uses_idle_poll_status() {
                 .as_deref(),
             settled.then_some("run_connected_setup"),
         );
-        let state = SETUP_SCAN.lock().unwrap();
+        let state = setup_scan_state();
         assert_eq!(state.failures, u32::from(!settled));
         assert_eq!(state.next_due.is_some(), !settled);
     }
@@ -4745,21 +4745,18 @@ fn background_setup_scan_refusal_backs_off_a_day() {
         let (_root, _guards, daemon, _) = scan_fixture(base);
         let before = Instant::now();
         reconcile_setup_scan_in_background(&daemon);
-        let requests = server.join().unwrap();
-        assert!(requests.last().unwrap().contains(route));
+        let after = Instant::now(); // the delay starts at the reply, not the request
+        assert!(server.join().unwrap().last().unwrap().contains(route));
         assert!(FileConnectionStore::default()
             .setup_scan_settled_run_id()
             .unwrap()
             .is_none());
-        let state = SETUP_SCAN.lock().unwrap();
+        let state = setup_scan_state();
         assert_eq!(state.failures, 1);
-        let wait = state.next_due.unwrap() - before;
-        if day {
-            assert!(wait >= SETUP_RECONCILE_REFUSED_RETRY, "{route}: {wait:?}");
-            assert!(wait < SETUP_RECONCILE_REFUSED_RETRY + jitter_ceiling);
-        } else {
-            assert!(wait <= jitter_ceiling, "{route}: {wait:?}");
-        }
+        let due = state.next_due.unwrap();
+        let floor = SETUP_RECONCILE_REFUSED_RETRY * u32::from(day);
+        assert!(due >= before + floor, "{route}: {:?}", due - before);
+        assert!(due <= after + floor + jitter_ceiling, "{route}");
     }
 
     // A network failure keeps the jittered backoff.
@@ -4768,11 +4765,11 @@ fn background_setup_scan_refusal_backs_off_a_day() {
         .local_addr()
         .unwrap();
     let (_root, _guards, daemon, _) = scan_fixture(format!("http://{closed}"));
-    let before = Instant::now();
     reconcile_setup_scan_in_background(&daemon);
-    let state = SETUP_SCAN.lock().unwrap();
+    let after = Instant::now();
+    let state = setup_scan_state();
     assert_eq!(state.failures, 1);
-    assert!(state.next_due.unwrap() - before <= jitter_ceiling);
+    assert!(state.next_due.unwrap() <= after + jitter_ceiling);
 }
 
 /// [behaviour] A new setup run is not held behind the old run's refusal backoff.
@@ -4793,18 +4790,18 @@ fn background_setup_scan_refusal_resets_on_new_setup_run() {
     let mut replacement = store.load().unwrap().unwrap();
     replacement.setup_run_id = "replacement-run".into();
     store.save(&replacement).unwrap();
-    let before = Instant::now();
     reconcile_setup_scan_in_background(&daemon);
+    let after = Instant::now();
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].contains("/replacement-run/local-client/refresh "));
-    let state = SETUP_SCAN.lock().unwrap();
+    let state = setup_scan_state();
     assert_eq!(
         state.binding,
         Some((replacement.api_base_url, "replacement-run".to_string()))
     );
     assert_eq!(state.failures, 1);
-    assert!(state.next_due.unwrap() - before <= Duration::from_secs(60));
+    assert!(state.next_due.unwrap() <= after + Duration::from_secs(60));
 }
 
 /// [privacy] The reconcile log names a route label, status and code; only a scan-result 400 is a refusal.
@@ -4889,7 +4886,7 @@ fn background_setup_scan_settles_after_one_action() {
             .as_deref(),
         Some("run_connected_setup"),
     );
-    let state = SETUP_SCAN.lock().unwrap();
+    let state = setup_scan_state();
     assert_eq!(state.failures, 0);
     assert!(state.next_due.is_none());
 }
@@ -4957,7 +4954,7 @@ fn persisted_setup_settlement_skips_restart_refresh_and_is_backward_compatible()
         store.setup_scan_settled_run_id().unwrap().as_deref(),
         Some(binding.setup_run_id.as_str())
     );
-    *SETUP_SCAN.lock().unwrap() = SetupScanReconcile::default();
+    *setup_scan_state() = SetupScanReconcile::default();
     reconcile_setup_scan_in_background(&daemon);
     assert_eq!(calls.lock().unwrap().len(), 1);
     let mut replacement = binding.clone();
@@ -12839,7 +12836,7 @@ fn assert_setup_denies_unauthorized_callers_before_scan_lock() {
         ),
     ] {
         thread::scope(|scope| {
-            let held = SETUP_SCAN.lock().unwrap();
+            let held = setup_scan_state();
             let (send, receive) = std::sync::mpsc::channel();
             let daemon = &daemon;
             let files = &files;
@@ -17635,6 +17632,8 @@ fn test_machine() -> MachineIdentity {
 }
 
 mod claude_settings;
+mod scan_state;
+use scan_state::setup_scan_state;
 
 mod admission_matrix;
 
