@@ -188,6 +188,10 @@ Show `cleanup.argv` when present; it appears only for a stack whose attempt
 Ottto ended without saving. Run it only if the user asks. When `cleanup` has
 `settle_argv` instead, the attempt may still be saving: run that cancel command
 before suggesting any cleanup. If the outcome is unclear, run `status_argv`.
+`predecessor_cleanup` has the same shape for the earlier setup a restart ended.
+When `restart_argv` is present, the resume could not read its setup: run
+`resume.argv` again once `message`'s problem is fixed, and offer `restart_argv`
+only if the setup is gone or the read keeps failing.
 Use `ottto cloud status --source bedrock --json` to find an attempt,
 `ottto cloud status --attempt ID --json` to read it, and
 `ottto cloud cancel --attempt ID --json` if the user asks to cancel.

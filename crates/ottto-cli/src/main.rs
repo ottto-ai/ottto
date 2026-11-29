@@ -195,6 +195,10 @@ struct CloudConnectArgs {
 struct CloudCancelArgs {
     #[arg(long, value_name = "ID", value_parser = cloud_connect::valid_attempt, help = "Cloud setup attempt UUID")]
     attempt: String,
+    /// Set by the printed settle command: the AWS CLI profile the setup used, named in the
+    /// delete command the cancel reply prints. Only output; cancel makes no AWS call.
+    #[arg(long, hide = true)]
+    profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1107,6 +1111,21 @@ fn request_with_autostart_timeout(
     request: &LocalControlRequest,
     timeout: Duration,
 ) -> Result<LocalControlResponse, CliError> {
+    request_with_autostart_budget(invocation, request, timeout, &|| {
+        Some((request.clone(), timeout))
+    })
+}
+
+/// [`request_with_autostart_timeout`] for a request whose budget comes from a deadline. A send
+/// after a cold auto-start asks `retry` for the request and socket timeout again, so it carries
+/// only the time left after launchd and the boot polling, never the budget computed before them;
+/// `None` (the deadline passed) stops waiting for the daemon.
+fn request_with_autostart_budget(
+    invocation: &Invocation,
+    request: &LocalControlRequest,
+    timeout: Duration,
+    retry: &dyn Fn() -> Option<(LocalControlRequest, Duration)>,
+) -> Result<LocalControlResponse, CliError> {
     match request_unix_socket_with_timeout(&invocation.socket, request, timeout) {
         Ok(response) => Ok(response),
         Err(error) => {
@@ -1115,7 +1134,7 @@ fn request_with_autostart_timeout(
             // busy (e.g. a slow multi-source agent-status refresh); restarting
             // it would interrupt healthy in-flight work and not help anyway.
             if invocation.auto_start && error.is_connect_failure() {
-                match autostart_and_retry(invocation, request, timeout) {
+                match autostart_and_retry(&invocation.socket, kickstart_macos_launch_agent, retry) {
                     Ok(response) => Ok(response),
                     Err(autostart_error) => Err(daemon_unavailable_error(
                         error.to_string(),
@@ -1137,15 +1156,20 @@ fn request_with_autostart_timeout(
 }
 
 fn autostart_and_retry(
-    invocation: &Invocation,
-    request: &LocalControlRequest,
-    timeout: Duration,
+    socket: &Path,
+    kickstart: impl FnOnce() -> anyhow::Result<()>,
+    retry: &dyn Fn() -> Option<(LocalControlRequest, Duration)>,
 ) -> anyhow::Result<LocalControlResponse> {
-    kickstart_macos_launch_agent()?;
+    kickstart()?;
     let mut last_error: Option<anyhow::Error> = None;
     for _ in 0..60 {
         thread::sleep(Duration::from_millis(500));
-        match request_unix_socket_with_timeout(&invocation.socket, request, timeout) {
+        let Some((request, timeout)) = retry() else {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("daemon did not accept local requests"))
+                .context("deadline passed while the daemon was starting"));
+        };
+        match request_unix_socket_with_timeout(socket, &request, timeout) {
             Ok(response) => return Ok(response),
             // Keep waiting only while the freshly-kickstarted daemon is still
             // coming up (connect still failing). Once we can connect, a

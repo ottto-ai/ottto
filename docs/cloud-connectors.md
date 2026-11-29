@@ -34,7 +34,12 @@ event. The final result includes the attempt ID, a next action, resume
 arguments and a status command for the attempt. A delete command for a stack
 appears only after `ottto cloud cancel` (or a restart) has ended its attempt
 without saving. When status shows an attempt cancelled or expired, the CLI
-prints that cancel command first, because a save may still be finishing. If
+prints that cancel command first, because a save may still be finishing; it
+carries your `--profile`, so the delete command it leads to does too. A restart
+that ended an earlier setup reports that setup's stack separately, as
+`predecessor_cleanup`. If a resume cannot read its setup, it prints the same
+resume command again with the reason, plus a `--restart` command for when the
+setup is gone or the read keeps failing. If
 command-line setup is unavailable, follow the URL, which opens the Ottto
 website this Mac is connected to, to complete it in the browser.
 
