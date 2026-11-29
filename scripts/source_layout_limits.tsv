@@ -15,7 +15,7 @@ crates/ottto-service/src/snapshot_sync/claude_money_e2_pipeline_tests.rs	7667
 crates/ottto-service/src/snapshot_sync/claude_tail_money_tests.rs	4546
 crates/ottto-service/src/snapshot_sync/copied_session_file_tests.rs	3286
 crates/ottto-service/src/snapshot_sync/once_credit_oracle_tests.rs	5108
-crates/ottto-service/src/snapshot_sync/tests/authority_proof_correction_pipeline_tests.rs	3603
+crates/ottto-service/src/snapshot_sync/tests/authority_proof_correction_pipeline_tests.rs	3602
 crates/ottto-service/src/snapshot_sync/tests/continuation_tests.rs	3044
 crates/ottto-service/src/snapshot_sync/tests/history_upgrade_pipeline_tests.rs	3247
 crates/ottto-service/src/snapshot_sync/tests/reason_reoffer_pipeline_tests.rs	3274
@@ -26,6 +26,7 @@ crates/ottto-service/src/snapshots/lenient_decode_tests.rs	3604
 crates/ottto-service/src/snapshots/sampled_scan/codex_cursor.rs	4980
 crates/ottto-service/src/snapshots/sampled_scan/codex_cursor_tests.rs	9199
 crates/ottto-service/src/snapshots/scan/lines/delivery/tests.rs	4089
+crates/ottto-service/src/snapshots/state_v2/runtime_tests.rs	3059
 crates/ottto-service/src/snapshots/tests.rs	23010
 crates/ottto-service/src/snapshots/tests/claude_request_identity_tests.rs	4364
 crates/ottto-service/src/snapshots/tests/claude_request_identity_window_tests.rs	3187
