@@ -834,8 +834,9 @@ fn read_shared_page(
 /// The session facts: content the head never carries, one element
 /// per page at the kind's position, `[kind][version][value]`. A slot is
 /// rewritten when its fact changes. An unknown kind or version holds its file
-/// as future state. Workspace accepts path-only v1 and v2 with a Git or non-Git
-/// binding independently of the other v1 facts, and opening settings accepts
+/// as future state, except `IGNORED_FACT`, which a load skips. Workspace
+/// accepts path-only v1 and v2 with a Git or non-Git binding independently of
+/// the other v1 facts, and opening settings accepts
 /// v1 and v2, which appends the request-1 MCP schema count. The Codex prelude
 /// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
 /// later build writes for a start it counted: this build keeps a sealed
@@ -1023,6 +1024,22 @@ fn fact_pages(acc: &SnapshotAccumulator) -> Result<Vec<(u64, Vec<u8>)>, Refuse> 
             ))
         })
         .collect()
+}
+
+/// A later build's fact this build reads as absent: the MCP start-server
+/// roster, kind 6 version 1 (`[6][1][roster]`). The load keeps its file live
+/// without decoding it and leaves it out of the stored fact count. The next
+/// write drops the page as obsolete (`DropsPrivate`), so a later build then
+/// reads that file as having no roster. Any other unknown kind or version
+/// still holds its file as future state.
+const IGNORED_FACT: (u64, u64) = (6, 1);
+
+/// Whether a stored session-fact page is the ignored later fact.
+fn ignored_fact(page: u64, bytes: &[u8]) -> bool {
+    let mut d = Dec::new(bytes);
+    page == IGNORED_FACT.0
+        && d.varint().ok() == Some(IGNORED_FACT.0)
+        && d.varint().ok() == Some(IGNORED_FACT.1)
 }
 
 /// One stored session-fact page into a decoded head's state.

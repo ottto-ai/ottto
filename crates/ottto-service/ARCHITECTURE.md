@@ -499,7 +499,10 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   session facts (title, first prompt, workspace, opening settings; Codex also stores its agent
   label and prelude) among them: no transcript byte is
   read back for content. A refusal is a counted Full; only a newer build's
-  head holds. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
+  head holds. One later fact is read as absent instead of held: kind 6 version 1 (the
+  MCP start-server roster). The load skips its page and leaves it out of the stored fact
+  count, and the next save drops it, so a later build then sees no roster for that file.
+  Any other unknown fact kind or version still holds the file. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.

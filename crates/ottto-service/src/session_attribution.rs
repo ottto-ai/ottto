@@ -50,7 +50,8 @@ pub(crate) const ATTRIBUTION_FORBIDDEN_FRAGMENTS: [&str; 4] =
 /// `_ARTIFACT_FORBIDDEN_FRAGMENTS`, separator-bearing forms included.
 pub(crate) fn backend_rejects_as_path(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
-    ["/users/", "\\users\\", "/home/", "\\home\\"]
+    use ottto_protocol::path_roots::{home, users};
+    [users(), "\\users\\", home(), "\\home\\"]
         .iter()
         .chain(ATTRIBUTION_FORBIDDEN_FRAGMENTS.iter())
         .any(|fragment| lowered.contains(fragment))
@@ -860,11 +861,10 @@ fn looks_like_local_path(token: &str) -> bool {
         || relative_path
         || comparable.starts_with("~/")
         || lowered.starts_with("file://")
-        || lowered.contains("/users/")
-        || lowered.contains("/home/")
+        || ottto_protocol::path_roots::contains_home_root(&lowered)
         || lowered.contains("/volumes/")
         || lowered.contains("/private/")
-        || lowered.contains("/var/folders/")
+        || lowered.contains(ottto_protocol::path_roots::var_folders())
         || lowered.contains("/tmp/")
         || ATTRIBUTION_FORBIDDEN_FRAGMENTS
             .iter()

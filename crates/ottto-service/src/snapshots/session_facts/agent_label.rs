@@ -51,8 +51,7 @@ pub(in crate::snapshots) fn safe_claude_agent_display_label(value: String) -> Op
     if crate::session_attribution::ATTRIBUTION_FORBIDDEN_FRAGMENTS
         .iter()
         .any(|fragment| lowered.contains(fragment))
-        || lowered.contains("/users/")
-        || lowered.contains("/home/")
+        || ottto_protocol::path_roots::contains_home_root(&lowered)
     {
         return None;
     }

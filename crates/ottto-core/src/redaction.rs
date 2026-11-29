@@ -443,8 +443,7 @@ fn looks_like_local_path(token: &str) -> bool {
     let normalized = trimmed_token(token);
     let value = token_value(normalized);
     let lower = value.to_ascii_lowercase();
-    lower.starts_with("/users/")
-        || lower.starts_with("/home/")
+    ottto_protocol::path_roots::starts_with_home_root(&lower)
         || lower.starts_with("/private/")
         || lower.starts_with("~/")
         || lower.starts_with("file:/")

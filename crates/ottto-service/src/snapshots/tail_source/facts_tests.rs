@@ -5,8 +5,9 @@
 use super::super::claude::tests::lines;
 use super::super::claude::Claude;
 use super::super::seam::tests::{route, Route};
-use super::tests::{cold_accumulator, committed, counted, loaded, read};
+use super::tests::{append, cold, cold_accumulator, committed, counted, len, loaded, read};
 use super::*;
+use crate::snapshots::sampled_jsonl::durable::test_finish_items;
 use crate::snapshots::state_v2::{Change, Collection};
 use crate::transcript_acquisition::ReadMode;
 
@@ -293,4 +294,95 @@ fn session_facts_never_reach_diagnostics() {
     );
     let all = serde_json::to_string(&(records, &load_records.records)).unwrap();
     assert!(!all.contains(CANARY), "a session fact reached diagnostics");
+}
+
+/// A later build's MCP start-server roster page, kind 6 version 1: the tag,
+/// then an empty roster as that build's `McpRoster` encoding writes it (no
+/// rows, no name hashes, no staged request, two false flags).
+const ROSTER_V1: [u8; 7] = [6, 1, 0, 0, 0, 0, 0];
+
+/// `name` with 3 responses committed, plus one session-fact page at `page`,
+/// as a later build stores it.
+fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -> String {
+    let (mut tail, _native) = route.complete(name, &lines(3), None, |_| {});
+    let key = tail.key_for_test().to_owned();
+    let mut staged = tail.take_staged_for_test();
+    staged
+        .pages
+        .insert((Collection::SessionFacts, page), bytes.to_vec());
+    let facts = staged
+        .collections
+        .get_mut(&Collection::SessionFacts)
+        .unwrap();
+    facts.elements += 1;
+    state_v2::stage_tail(&route.path, &key, staged).unwrap();
+    route.save(false);
+    key
+}
+
+/// [money] An earlier build reads a store a later build wrote with its
+/// roster page: the head is reused with no hold and no reconstruction, the
+/// read continues past the sealed offset only, and the body equals the cold
+/// Full's. The next write drops the page as obsolete and purges it.
+#[test]
+fn a_later_roster_fact_is_ignored_and_collection_continues() {
+    let mut route = route();
+    let key = committed_with_fact(&mut route, "a.jsonl", 6, &ROSTER_V1);
+    let path = route.dir.join("a.jsonl");
+    let sealed = len(&path);
+    append(&path, 3);
+    let held = counters::total("tail_held_newer_build", "fact");
+    let (Load::Reused(taken, Some(_)), records) = loaded(&route, &path, &key) else {
+        panic!("the committed head is reused with its base");
+    };
+    assert_eq!(counted(&records), ("hit".into(), vec![]));
+    assert_eq!(counters::total("tail_held_newer_build", "fact"), held);
+    let (parser, mode, start) = read(&route, &path, Some(taken));
+    assert!(matches!(mode, ReadMode::Tail), "no Full re-read");
+    assert_eq!(start, sealed);
+    assert_eq!(parser.reader.consumed_bytes(), len(&path) - sealed);
+    let warm = test_finish_items(parser, &path, SnapshotSource::ClaudeCode);
+    assert_eq!(warm, cold(&route, &path));
+
+    let (Load::Reused(taken, Some(base)), _) = loaded(&route, &path, &key) else {
+        panic!("the committed head is reused with its base");
+    };
+    let (parser, _, _) = read(&route, &path, Some(taken));
+    let (tail, native) = route.finish(&path, parser, Some(base), |_| {});
+    let staged = tail.staged_for_test().unwrap();
+    assert_eq!(staged.change, Change::DropsPrivate);
+    assert!(staged.obsolete.contains(&(Collection::SessionFacts, 6)));
+    assert!(tail.publish(&native));
+    route.save(false);
+    let head = route.head(&key).unwrap();
+    state_v2::load_tail(&route.index, &key, &head, |collection, page, _| {
+        assert_ne!((collection, page), (Collection::SessionFacts, 6));
+        Ok(())
+    })
+    .unwrap();
+    let (load, records) = loaded(&route, &path, &key);
+    assert!(matches!(load, Load::Reused(_, Some(_))));
+    assert_eq!(counted(&records), ("hit".into(), vec![]));
+}
+
+/// [format] Only kind 6 version 1 is ignored: its version 2, or another
+/// unknown kind, still holds the file as a newer build's.
+#[test]
+fn other_unknown_facts_still_hold() {
+    let mut route = route();
+    for (name, page, bytes) in [
+        ("v2.jsonl", 6, &[6, 2, 0, 0, 0, 0, 0][..]),
+        ("kind7.jsonl", 7, &[7, 1, 0][..]),
+    ] {
+        let key = committed_with_fact(&mut route, name, page, bytes);
+        let path = route.dir.join(name);
+        let before = counters::total("tail_held_newer_build", "fact");
+        let (load, records) = loaded(&route, &path, &key);
+        assert!(matches!(
+            load,
+            Load::Held(crate::snapshots::tail_source::load::HoldKind::NewerBuild)
+        ));
+        assert_eq!(counted(&records), ("held".into(), vec![]));
+        assert_eq!(counters::total("tail_held_newer_build", "fact"), before + 1);
+    }
 }
