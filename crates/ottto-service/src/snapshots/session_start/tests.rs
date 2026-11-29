@@ -1829,15 +1829,6 @@ fn request_1_pairs_only_one_requests_literal_halves() {
         &parse_codex_start(&dir, session, rows),
         "bare watermark row",
     );
-    // A new task between the halves.
-    let session = "019e253c-7777-7000-9000-000000000003";
-    let mut rows = counted_codex_rows(session, "codex_exec");
-    let last = rows.len() - 1;
-    rows.insert(
-        last,
-        json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-2"}}),
-    );
-    assert_unproven(&parse_codex_start(&dir, session, rows), "task_started");
     // The native record names another turn.
     let session = "019e253c-7777-7000-9000-000000000004";
     let mut rows = counted_codex_rows(session, "codex_exec");
@@ -1869,6 +1860,20 @@ fn request_1_pairs_only_one_requests_literal_halves() {
         "replay"
     );
     assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "replay");
+}
+
+/// [money] A new task between the two halves fences request 1.
+#[test]
+fn a_new_task_between_the_halves_fences_request_1() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-task-fence");
+    let session = "019e253c-7777-7000-9000-000000000003";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let last = rows.len() - 1;
+    rows.insert(
+        last,
+        json!({"type": "event_msg", "payload": {"type": "task_started"}}),
+    );
+    assert_unproven(&parse_codex_start(&dir, session, rows), "task_started");
 }
 
 /// A group needs a supported model named before input closed.
