@@ -1031,3 +1031,39 @@ fn codex_v2_staged_turn_charge_stays_within_the_stated_bound() {
     let charged = crate::heap_layout_bound::bound(counting, usize::MAX).unwrap();
     assert!(charged <= bound, "charged {charged} > stated bound {bound}");
 }
+
+/// [money] Native usage before the first turn context (a compaction record
+/// on a forked thread) is priced with the model the thread settings named,
+/// not the implicit model; tokens are unchanged. A model a turn context
+/// already named is never replaced by later thread settings.
+#[test]
+fn codex_usage_before_the_first_turn_context_takes_the_thread_settings_model() {
+    let at = "2026-09-01T10:00:00Z";
+    let usage = [100, 0, 0, 10, 1, 110];
+    let values = vec![
+        header(at),
+        thread_settings(Some(at), None),
+        started(at, "turn-0"),
+        native(at, "turn-0", "resp-0", usage, usage),
+        completed(at, "turn-0"),
+    ];
+    let run = run_price_source(&values);
+    let rows = &run.item.as_ref().expect("an item").model_usage;
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row.model == MODEL), "{rows:?}");
+    assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<u64>(), 100);
+
+    let mut later = thread_settings(Some(at), None);
+    later["payload"]["thread_settings"]["model"] = json!("gpt-6.1-sol");
+    let values = vec![
+        header(at),
+        started(at, "turn-1"),
+        context(at, "turn-1"),
+        later,
+        native(at, "turn-1", "resp-1", usage, usage),
+        completed(at, "turn-1"),
+    ];
+    let run = run_price_source(&values);
+    let rows = &run.item.as_ref().expect("an item").model_usage;
+    assert!(rows.iter().all(|row| row.model == MODEL), "{rows:?}");
+}

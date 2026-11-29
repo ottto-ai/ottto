@@ -863,6 +863,12 @@ impl SnapshotAccumulator {
         {
             return;
         }
+        // The thread's model, for usage before the first turn context (a
+        // compaction record on a forked thread): only while no model is known,
+        // so usage already attributed to a named model never moves.
+        if self.latest_model.is_none() {
+            self.set_model(string_at(value, &["payload", "thread_settings", "model"]));
+        }
         let requested = string_at(value, &["payload", "thread_settings", "service_tier"]);
         let tier = match requested.as_deref() {
             Some("fast" | "priority") => Some("priority"),
