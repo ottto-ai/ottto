@@ -480,7 +480,9 @@ pub(in crate::snapshots) fn codex_pairing_literal(usage: &Value) -> Option<(u64,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::snapshots) enum NativePairing {
     /// A strict native record of this session: (input, cached), a digest of
-    /// its response id, and the hash of its turn id when it names one.
+    /// the whole occurrence (response id, turn id, usage and counter
+    /// interval: an exact replay digests alike, a conflicting same-id record
+    /// does not), and the hash of its turn id when it names one.
     Half(u64, u64, [u8; 32], Option<u64>),
     /// A native usage line of this session that the strict decoding refuses
     /// (a pairing field missing, a bad counter interval or response id): the
@@ -522,11 +524,20 @@ pub(in crate::snapshots) fn codex_native_pairing(
         NativePairing::Half(
             input,
             cached,
-            sha2::Sha256::new()
-                .chain_update(b"ottto-codex-start-response:v1\0")
-                .chain_update(native.id.as_bytes())
-                .finalize()
-                .into(),
+            {
+                let mut digest = sha2::Sha256::new()
+                    .chain_update(b"ottto-codex-start-occurrence:v1\0")
+                    .chain_update((native.id.len() as u64).to_le_bytes())
+                    .chain_update(native.id.as_bytes());
+                let turn = native.turn_id.as_deref().unwrap_or("");
+                digest.update([u8::from(native.turn_id.is_some())]);
+                digest.update((turn.len() as u64).to_le_bytes());
+                digest.update(turn.as_bytes());
+                for value in native.usage.iter().chain(&native.after) {
+                    digest.update(value.to_le_bytes());
+                }
+                digest.finalize().into()
+            },
             native
                 .turn_id
                 .as_deref()

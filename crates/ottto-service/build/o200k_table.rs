@@ -7,7 +7,10 @@
 //! changes the vocabulary fails the build instead of changing counts that
 //! were already sealed under the same method id.
 
-use crate::table_format::*;
+use crate::table_format::{
+    hash, slot, tag, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC, O200K_PATTERN, O200K_PATTERN_LINEAR,
+    RANK_MASK, SLOT_BYTES,
+};
 use sha2::Digest as _;
 use std::path::Path;
 

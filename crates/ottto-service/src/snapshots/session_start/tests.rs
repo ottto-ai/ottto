@@ -1809,6 +1809,14 @@ fn request_1_pairs_only_one_requests_literal_halves() {
     let mut rows = counted_codex_rows(session, "codex_exec");
     let last = rows.len() - 1;
     rows[last]["payload"]["info"]["last_token_usage"]["cache_read_tokens"] = json!(0);
+    // The native half agrees with the alias, not the literal: only the
+    // literal comparison catches it.
+    for row in &mut rows {
+        if row["type"] == "token_usage_record" {
+            row["payload"]["usage"]["cached_input_tokens"] = json!(0);
+            row["payload"]["thread_token_usage"]["cached_input_tokens"] = json!(0);
+        }
+    }
     assert_unproven(
         &parse_codex_start(&dir, session, rows),
         "alias cached value",
@@ -1924,4 +1932,43 @@ fn a_v1_start_stays_v1_unless_a_full_read_proves_a_group() {
         json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}),
     );
     assert_eq!(state_after(rows), CodexStartTokens::RestoredV1);
+}
+
+/// [money] A native-first pair keeps its record's turn: a later context for
+/// another turn fences; and a second record with the same response id but
+/// different usage is a conflict, not a replay.
+#[test]
+fn a_native_turn_and_a_same_id_conflict_fence_request_1() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-native-turn");
+    // No turn id before close; the native record names turn-1; a later
+    // context names turn-2.
+    let session = "019e253c-7777-7000-9000-000000000009";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    for row in &mut rows {
+        if row["type"] == "turn_context" {
+            row["payload"].as_object_mut().unwrap().remove("turn_id");
+        }
+    }
+    let native = rows
+        .iter()
+        .position(|row| row["type"] == "token_usage_record")
+        .unwrap();
+    rows.insert(
+        native + 1,
+        json!({"type": "turn_context", "payload": {"turn_id": "turn-2", "model": "gpt-5.6-sol"}}),
+    );
+    assert_unproven(&parse_codex_start(&dir, session, rows), "late turn");
+    // The same response id again with another output count.
+    let session = "019e253c-7777-7000-9000-00000000000a";
+    let mut rows = counted_codex_rows(session, "codex_exec");
+    let native = rows
+        .iter()
+        .position(|row| row["type"] == "token_usage_record")
+        .unwrap();
+    let mut conflict = rows[native].clone();
+    conflict["payload"]["usage"]["output_tokens"] = json!(51);
+    conflict["payload"]["usage"]["total_tokens"] = json!(1051);
+    conflict["payload"]["thread_token_usage"] = conflict["payload"]["usage"].clone();
+    rows.insert(native + 1, conflict);
+    assert_unproven(&parse_codex_start(&dir, session, rows), "same-id conflict");
 }

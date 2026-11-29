@@ -1592,6 +1592,7 @@ impl SessionStartState {
         usage: &UsageTotals,
         half: CodexUiHalf,
     ) {
+        let legacy_closed = self.codex_input_closed();
         let index = usize::from(self.codex_requests);
         if usage.input_tokens == 0 {
             return;
@@ -1609,6 +1610,13 @@ impl SessionStartState {
                         .unwrap_or((usage.input_tokens, usage.cache_read_tokens)),
                 );
                 pairing.fenced |= half.literal.is_none() || !half.set_first_turn;
+                // Usage before the opening's own close: the counted blocks and
+                // the chars twins would end at different rows.
+                if !legacy_closed {
+                    open.reason =
+                        codex_tokens::worst(open.reason, codex_tokens::Reason::InputNotSupported);
+                    open.counting = false;
+                }
                 open.input_closed = true;
             } else if pairing.native.is_none() || pairing.ui.is_none() {
                 // A second admitted request before the pair completed.
@@ -1747,10 +1755,12 @@ impl SessionStartState {
 
     /// A complete owned row that did not parse: while input is open the
     /// opening cannot be counted; after it closes the pair is fenced.
-    pub(in crate::snapshots) fn note_codex_bad_row(&mut self) {
+    pub(in crate::snapshots) fn note_codex_bad_row(&mut self, first_turn: Option<u64>) {
         if let CodexStartTokens::Open(open) = &mut self.codex_tokens {
             if open.input_closed {
                 open.pairing.fenced = true;
+                // The fence is observed now: seal now, even at EOF.
+                self.seal_codex_tokens(first_turn);
             } else {
                 open.reason =
                     codex_tokens::worst(open.reason, codex_tokens::Reason::InputNotSupported);
@@ -2388,7 +2398,8 @@ fn codex_tokens_row(
                 }
                 return;
             }
-            if open.pairing.turn.is_none() {
+            // Request 1 belongs to the latest turn named before input closes.
+            if turn.is_some() {
                 open.pairing.turn = turn;
             }
             let model = str_at(payload, "model").map(|model| {
@@ -2478,9 +2489,12 @@ fn codex_tokens_row(
             match codex_native_pairing(value, session) {
                 Some(NativePairing::Half(input, cached, response, turn)) => {
                     open.input_closed = true;
-                    if turn.is_some_and(|turn| open.pairing.turn.is_some_and(|known| known != turn))
-                    {
-                        open.pairing.fenced = true;
+                    match (turn, open.pairing.turn) {
+                        (Some(turn), Some(known)) if turn != known => open.pairing.fenced = true,
+                        // No turn named yet: the native record's binds request 1,
+                        // and a later different turn fences.
+                        (Some(turn), None) => open.pairing.turn = Some(turn),
+                        _ => {}
                     }
                     match open.pairing.native {
                         None => open.pairing.native = Some((input, cached, response)),

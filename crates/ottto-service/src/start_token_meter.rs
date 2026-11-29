@@ -26,7 +26,12 @@ use std::collections::BinaryHeap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
-use table_format::*;
+#[cfg(test)]
+use table_format::O200K_PATTERN;
+use table_format::{
+    hash, tag, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC, O200K_PATTERN_LINEAR, RANK_MASK,
+    SLOT_BYTES,
+};
 
 /// The wire method these counts follow.
 pub(crate) const METHOD: &str = "o200k_base_v1";
@@ -88,8 +93,9 @@ impl Table {
         if last as usize != arena_len {
             return None;
         }
-        // Every rank sits in exactly one slot, so free slots remain and a
-        // probe always ends.
+        // As many occupied slots as ranks, all in range, so free slots remain
+        // and a probe always ends. (That every rank is present once is the
+        // build's round trip and pinned digest, not checked here.)
         let mut occupied = 0usize;
         for at in 0..slot_count {
             let word = le_u32(this.slots, at * SLOT_BYTES)?;

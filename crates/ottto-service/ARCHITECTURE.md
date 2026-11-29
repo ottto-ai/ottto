@@ -114,7 +114,7 @@ file-system hint / periodic listing → select file → read new bytes from save
   Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its
   upload, saves and waits, a continuation return or the end of a snapshot cycle. A meter in
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
-  (about 20 bytes per piece byte) is freed when the count returns. A build or pattern failure
+  (about 28 bytes per piece byte, reserved up front) is freed when the count returns. A build or pattern failure
   is token-only (`meter_unavailable`). There is no separate archive queue, reservation, pacing or inventory
   population/read-volume limit. A fresh-data page first fills up to half its slots with fresh
   plain rollouts in queue order, so a hinted archive backlog cannot hold recent sessions back;

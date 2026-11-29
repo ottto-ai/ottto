@@ -703,7 +703,15 @@ impl Provisional {
                         system_source as u8,
                         self.model.unwrap_or(0xfe),
                         u8::from(self.metadata_tested),
-                    ]),
+                    ])
+                    // The paired split, so a reused group never sits beside
+                    // another breakdown.
+                    .chain(pairing.ui.map_or([0; 16], |(input, cached)| {
+                        let mut bytes = [0; 16];
+                        bytes[..8].copy_from_slice(&input.to_le_bytes());
+                        bytes[8..].copy_from_slice(&cached.to_le_bytes());
+                        bytes
+                    })),
             ),
             route: self.route,
         };
