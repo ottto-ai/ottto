@@ -1,7 +1,7 @@
 use crate::{OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV};
 use anyhow::{Context, Result};
 use ottto_protocol::{LocalControlRequest, LocalControlResponse};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -133,11 +133,12 @@ pub fn request_unix_socket_with_timeout(
     exchange().map_err(LocalRequestError::Transport)
 }
 
-/// Like [`request_unix_socket_with_timeout`], but the whole connected exchange (write, then read)
-/// must finish by `deadline`. Each socket call gets only the time left, so a daemon that stalls or
-/// trickles its reply cannot stretch the exchange past the deadline, as a per-call timeout would
-/// allow. Errors classify the same way: connect failures are `Connect`, everything after is
-/// `Transport`.
+/// Like [`request_unix_socket_with_timeout`], but the whole exchange (connect, write, then read)
+/// must finish by `deadline`. The connect is non-blocking and retried or polled only until then,
+/// so a full listen queue cannot hold it; each later socket call gets only the time left, so a
+/// daemon that stalls or trickles its reply cannot stretch the exchange past the deadline, as a
+/// per-call timeout would allow. Errors classify the same way: failing to connect (by the deadline
+/// included) is `Connect`, everything after is `Transport`.
 #[cfg(unix)]
 pub fn request_unix_socket_until(
     path: &std::path::Path,
@@ -147,7 +148,7 @@ pub fn request_unix_socket_until(
     use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
 
-    let mut stream = UnixStream::connect(path)
+    let mut stream: UnixStream = connect_until(path, deadline)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     let retryable = |kind: ErrorKind| {
@@ -201,6 +202,136 @@ pub fn request_unix_socket_until(
     };
 
     exchange().map_err(LocalRequestError::Transport)
+}
+
+/// A Unix stream connect that gives up at `deadline`. The socket is non-blocking while it
+/// connects: Linux answers a full listen queue with `EAGAIN` (retried, with pauses capped by the
+/// time left) where a blocking connect would wait for room, and an in-progress connect is polled
+/// for at most the time left. The returned stream is blocking again.
+#[cfg(unix)]
+fn connect_until(
+    path: &std::path::Path,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let left = || -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(
+            !left.is_zero(),
+            "local request deadline passed before connecting"
+        );
+        Ok(left)
+    };
+    left()?;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is plain data; all-zero is a valid empty address.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    anyhow::ensure!(
+        !bytes.contains(&0) && bytes.len() < address.sun_path.len(),
+        "socket path cannot be a Unix socket address"
+    );
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        address.sun_len = length as u8;
+    }
+    // SAFETY: plain socket(2); the descriptor is owned (and closed) by `socket` below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    anyhow::ensure!(fd >= 0, "create socket: {}", io::Error::last_os_error());
+    // SAFETY: `fd` is a new descriptor nothing else owns.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let flags = |get: libc::c_int, set: libc::c_int, add: libc::c_int, on: bool| -> Result<()> {
+        // SAFETY: fcntl on a descriptor this function owns.
+        let current = unsafe { libc::fcntl(socket.as_raw_fd(), get) };
+        anyhow::ensure!(
+            current >= 0,
+            "read socket flags: {}",
+            io::Error::last_os_error()
+        );
+        let next = if on { current | add } else { current & !add };
+        // SAFETY: as above.
+        let done = unsafe { libc::fcntl(socket.as_raw_fd(), set, next) };
+        anyhow::ensure!(
+            done >= 0,
+            "set socket flags: {}",
+            io::Error::last_os_error()
+        );
+        Ok(())
+    };
+    flags(libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC, true)?;
+    flags(libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK, true)?;
+    loop {
+        // SAFETY: `address` is a valid sockaddr_un of `length` bytes.
+        let connected = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                (&raw const address).cast::<libc::sockaddr>(),
+                length as libc::socklen_t,
+            )
+        };
+        if connected == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            // The listen queue is full: try again until the deadline.
+            Some(libc::EAGAIN) => std::thread::sleep(left()?.min(Duration::from_millis(10))),
+            Some(libc::EINPROGRESS) => {
+                let mut poll = libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let wait = libc::c_int::try_from(left()?.as_millis().max(1)).unwrap_or(i32::MAX);
+                // SAFETY: one valid pollfd.
+                let ready = unsafe { libc::poll(&mut poll, 1, wait) };
+                anyhow::ensure!(
+                    ready >= 0,
+                    "wait for connect: {}",
+                    io::Error::last_os_error()
+                );
+                anyhow::ensure!(ready > 0, "local request deadline passed while connecting");
+                let mut status: libc::c_int = 0;
+                let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: SO_ERROR writes one c_int into `status`.
+                let read = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut status).cast::<libc::c_void>(),
+                        &mut size,
+                    )
+                };
+                anyhow::ensure!(
+                    read == 0,
+                    "read connect status: {}",
+                    io::Error::last_os_error()
+                );
+                if status != 0 {
+                    return Err(io::Error::from_raw_os_error(status).into());
+                }
+                break;
+            }
+            _ => return Err(error.into()),
+        }
+        left()?;
+    }
+    flags(libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK, false)?;
+    Ok(std::os::unix::net::UnixStream::from(socket))
 }
 
 #[cfg(not(unix))]
@@ -346,6 +477,55 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         server.join().expect("trickle test server joins");
+    }
+
+    /// [behaviour] A listener whose queue is full: a blocking Linux connect would wait for room
+    /// indefinitely. The deadline-bound connect gives up at the deadline, as a connect failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn request_unix_socket_until_gives_up_on_a_full_listen_queue_at_the_deadline() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let path =
+            std::env::temp_dir().join(format!("ottto-lc-backlog-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind backlog test socket");
+        // Room for one connection that is never accepted; a second finds the queue full.
+        // SAFETY: listen(2) on the listener's own descriptor.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&path).expect("first connection fits the queue");
+
+        let started = Instant::now();
+        let error = request_unix_socket_until(
+            &path,
+            &status_request(),
+            started + Duration::from_millis(300),
+        )
+        .expect_err("a full queue must end at the deadline");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(error.is_connect_failure(), "{error:#}");
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// [behaviour] With no time left the deadline-bound request does not connect at all.
+    #[cfg(unix)]
+    #[test]
+    fn request_unix_socket_until_with_no_time_left_never_connects() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("ottto-lc-late-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind late test socket");
+        listener.set_nonblocking(true).unwrap();
+        let error = request_unix_socket_until(&path, &status_request(), Instant::now())
+            .expect_err("no time left");
+        assert!(error.is_connect_failure(), "{error:#}");
+        assert!(listener.accept().is_err(), "nothing connected");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(unix)]

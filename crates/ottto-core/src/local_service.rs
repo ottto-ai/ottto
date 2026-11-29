@@ -47,29 +47,15 @@ pub fn install_owner_for_path(path: &Path) -> InstallOwner {
     InstallOwner::Unknown
 }
 
-/// How long an automatic start may spend in launchd.
-const KICKSTART_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
-
 pub fn kickstart_macos_launch_agent() -> Result<()> {
-    kickstart_macos_launch_agent_by(std::time::Instant::now() + KICKSTART_BUDGET)
-}
-
-/// [`kickstart_macos_launch_agent`] for a caller with its own deadline: every launchctl call
-/// gets at most the time left before the earlier of `deadline` and the usual 30 s budget, and
-/// none starts once it passed.
-pub fn kickstart_macos_launch_agent_by(deadline: std::time::Instant) -> Result<()> {
-    let deadline = deadline.min(std::time::Instant::now() + KICKSTART_BUDGET);
-    anyhow::ensure!(
-        std::time::Instant::now() < deadline,
-        "autostart deadline passed before launchd was asked to start ottto-service"
-    );
     if std::env::consts::OS != "macos" {
         anyhow::bail!("ottto-service autostart is only implemented for macOS");
     }
     #[cfg(unix)]
     {
         let principal = ServiceLifecyclePrincipal::current()?;
-        kickstart_with(&principal.home, principal.uid, |transaction, args| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        kickstart_with(&principal.home, principal.uid, None, |transaction, args| {
             let remaining = deadline.saturating_duration_since(Instant::now());
             anyhow::ensure!(
                 !remaining.is_zero(),
@@ -86,6 +72,44 @@ pub fn kickstart_macos_launch_agent_by(deadline: std::time::Instant) -> Result<(
     anyhow::bail!("ottto-service autostart requires Unix");
 }
 
+/// [`kickstart_macos_launch_agent`] for a caller with its own absolute `deadline`, used as is
+/// and capped at the usual 30 s. Each launchctl call runs against that instant (its clock fixed
+/// before spawn, at most the usual per-command bound), no call starts once it passed, and the
+/// bootstrap reconciliation never sleeps past it.
+pub fn kickstart_macos_launch_agent_by(deadline: std::time::Instant) -> Result<()> {
+    let deadline = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    anyhow::ensure!(
+        std::time::Instant::now() < deadline,
+        "autostart deadline passed before launchd was asked to start ottto-service"
+    );
+    if std::env::consts::OS != "macos" {
+        anyhow::bail!("ottto-service autostart is only implemented for macOS");
+    }
+    #[cfg(unix)]
+    {
+        let principal = ServiceLifecyclePrincipal::current()?;
+        kickstart_with(
+            &principal.home,
+            principal.uid,
+            Some(deadline),
+            |transaction, args| {
+                let now = Instant::now();
+                anyhow::ensure!(
+                    now < deadline,
+                    "autostart lifecycle deadline expired; state may be partial"
+                );
+                let mut command = Command::new("/bin/launchctl");
+                command.args(args);
+                transaction
+                    .run_until(&mut command, deadline.min(now + COMMAND_TIMEOUT))
+                    .map(|(status, _)| status)
+            },
+        )
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("ottto-service autostart requires Unix");
+}
+
 #[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 #[error("launchctl command failed with {0}")]
@@ -95,6 +119,7 @@ struct LaunchctlExitFailure(ExitStatus);
 fn kickstart_with(
     home: &Path,
     uid: u32,
+    deadline: Option<Instant>,
     mut execute: impl FnMut(&ServiceLifecycleTransaction, &[&str]) -> Result<ExitStatus>,
 ) -> Result<()> {
     let transaction = match ServiceLifecycleTransaction::acquire(home, Duration::ZERO) {
@@ -109,7 +134,7 @@ fn kickstart_with(
     let target = format!("{domain}/{MACOS_LAUNCH_AGENT_LABEL}");
     let plist = launch_agent_path_from_home(home);
     run_launchctl(&mut run, &["enable", &target])?;
-    ensure_launch_agent_loaded(&mut run, &plist, &domain, &target)?;
+    ensure_launch_agent_loaded(&mut run, &plist, &domain, &target, deadline)?;
     // A connected listener may still be starting after bootstrap released the
     // transaction. Ensure it runs without killing the newly loaded instance.
     // A failed automatic start never escalates to bootout/replacement.
@@ -122,11 +147,12 @@ fn ensure_launch_agent_loaded(
     plist_path: &Path,
     domain: &str,
     target: &str,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     if launch_agent_is_loaded(run, target)? || !plist_path.exists() {
         return Ok(());
     }
-    bootstrap_launch_agent(run, plist_path, domain, target)
+    bootstrap_launch_agent(run, plist_path, domain, target, deadline)
 }
 
 #[cfg(unix)]
@@ -135,6 +161,7 @@ fn bootstrap_launch_agent(
     plist_path: &Path,
     domain: &str,
     target: &str,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let plist = plist_path.display().to_string();
     match run_launchctl(run, &["bootstrap", domain, &plist]) {
@@ -143,7 +170,7 @@ fn bootstrap_launch_agent(
         // Indeterminate command errors never proceed as successful autostart.
         Err(error)
             if error.downcast_ref::<LaunchctlExitFailure>().is_some()
-                && wait_for_launch_agent_loaded(run, target)? =>
+                && wait_for_launch_agent_loaded(run, target, deadline)? =>
         {
             Ok(())
         }
@@ -172,15 +199,25 @@ fn launch_agent_is_loaded(
 }
 
 #[cfg(unix)]
+/// With a `deadline`, no pause sleeps past it, and the wait gives up once it passed.
 fn wait_for_launch_agent_loaded(
     run: &mut impl FnMut(&[&str]) -> Result<ExitStatus>,
     target: &str,
+    deadline: Option<Instant>,
 ) -> Result<bool> {
     for _ in 0..20 {
         if launch_agent_is_loaded(run, target)? {
             return Ok(true);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let pause = Duration::from_millis(100);
+        let pause = match deadline {
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => pause.min(left),
+                _ => return Ok(false),
+            },
+            None => pause,
+        };
+        std::thread::sleep(pause);
     }
     Ok(false)
 }
@@ -328,7 +365,7 @@ mod autostart_tests {
         let fixture = Fixture::new();
         let transaction = ServiceLifecycleTransaction::acquire(&fixture.0, Duration::ZERO).unwrap();
         let original = fs::read(launch_agent_path_from_home(&fixture.0)).unwrap();
-        kickstart_with(&fixture.0, current_uid(), |_, _| {
+        kickstart_with(&fixture.0, current_uid(), None, |_, _| {
             panic!("CLI issued launchctl while bootstrap owned the label")
         })
         .unwrap();
@@ -338,7 +375,7 @@ mod autostart_tests {
         );
         drop(transaction);
         let mut commands = Vec::new();
-        kickstart_with(&fixture.0, current_uid(), |_, args| {
+        kickstart_with(&fixture.0, current_uid(), None, |_, args| {
             commands.push(args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
             Ok(status(0))
         })
@@ -358,11 +395,35 @@ mod autostart_tests {
         );
     }
 
+    /// [behaviour] A bootstrap that exits non-zero is reconciled by polling `print`. With a
+    /// deadline that polling stops there instead of its usual two seconds.
+    #[test]
+    fn bootstrap_reconciliation_stops_at_the_callers_deadline() {
+        let fixture = Fixture::new();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut prints = 0;
+        let outcome = kickstart_with(&fixture.0, current_uid(), Some(deadline), |_, args| {
+            Ok(match args[0] {
+                "print" => {
+                    prints += 1;
+                    status(113)
+                }
+                "bootstrap" => status(5),
+                _ => status(0),
+            })
+        });
+        assert!(outcome.is_err(), "{outcome:?}");
+        let late = Instant::now().saturating_duration_since(deadline);
+        assert!(late < Duration::from_millis(100), "{late:?}");
+        // One print before bootstrap, then a few 100 ms polls before the deadline: not twenty.
+        assert!((2..=5).contains(&prints), "{prints}");
+    }
+
     #[test]
     fn cli_missing_job_bootstraps_the_existing_plist_under_ownership() {
         let fixture = Fixture::new();
         let mut seen = Vec::new();
-        kickstart_with(&fixture.0, current_uid(), |_, args| {
+        kickstart_with(&fixture.0, current_uid(), None, |_, args| {
             seen.push(args[0].to_owned());
             if args[0] == "print" {
                 Ok(status(113))
@@ -382,7 +443,7 @@ mod autostart_tests {
     fn cli_indeterminate_kickstart_never_boots_out_or_rebootstraps() {
         let fixture = Fixture::new();
         let mut seen = Vec::new();
-        assert!(kickstart_with(&fixture.0, current_uid(), |_, args| {
+        assert!(kickstart_with(&fixture.0, current_uid(), None, |_, args| {
             seen.push(args[0].to_owned());
             if args[0] == "kickstart" {
                 anyhow::bail!("injected command timeout");
@@ -398,7 +459,7 @@ mod autostart_tests {
         for failing in ["enable", "print"] {
             let fixture = Fixture::new();
             let mut seen = Vec::new();
-            assert!(kickstart_with(&fixture.0, current_uid(), |_, args| {
+            assert!(kickstart_with(&fixture.0, current_uid(), None, |_, args| {
                 seen.push(args[0].to_owned());
                 Ok(status(if args[0] == failing { 1 } else { 0 }))
             })
@@ -427,7 +488,7 @@ mod autostart_tests {
         let mut seen = Vec::new();
         for _ in 0..3 {
             assert!(!listener_ready);
-            kickstart_with(&fixture.0, current_uid(), |_, args| {
+            kickstart_with(&fixture.0, current_uid(), None, |_, args| {
                 seen.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
                 match args[0] {
                     "print" => return Ok(status(if loaded { 0 } else { 113 })),
@@ -456,7 +517,7 @@ mod autostart_tests {
         for kickoff_status in [7, 113] {
             let fixture = Fixture::new();
             let mut seen = Vec::new();
-            assert!(kickstart_with(&fixture.0, current_uid(), |_, args| {
+            assert!(kickstart_with(&fixture.0, current_uid(), None, |_, args| {
                 seen.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
                 Ok(status(if args[0] == "kickstart" {
                     kickoff_status

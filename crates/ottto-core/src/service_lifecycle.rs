@@ -143,13 +143,25 @@ impl ServiceLifecycleTransaction {
 impl ServiceLifecycleTransaction {
     /// Inherit transaction ownership, bound output/wait, kill and reap on error.
     pub fn run(&self, command: &mut Command, timeout: Duration) -> Result<(ExitStatus, Vec<u8>)> {
-        run(self, command, timeout)
+        run(self, command, None, timeout)
+    }
+
+    /// [`Self::run`] for a caller with an absolute `deadline`: the clock is fixed before spawn,
+    /// so spawning and polling count against it, and no poll sleeps past it.
+    pub fn run_until(
+        &self,
+        command: &mut Command,
+        deadline: Instant,
+    ) -> Result<(ExitStatus, Vec<u8>)> {
+        run(self, command, Some(deadline), Duration::ZERO)
     }
 }
 
+/// With `deadline` unset, `timeout` starts once the child is spawned.
 fn run(
     lock: &ServiceLifecycleTransaction,
     command: &mut Command,
+    deadline: Option<Instant>,
     timeout: Duration,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     command
@@ -159,11 +171,14 @@ fn run(
     let mut child = lock
         .spawn(command)
         .context("spawn service lifecycle command")?;
-    complete(&mut child, timeout)
+    complete(
+        &mut child,
+        deadline.unwrap_or_else(|| Instant::now() + timeout),
+    )
 }
 
-fn complete(child: &mut Child, timeout: Duration) -> Result<(ExitStatus, Vec<u8>)> {
-    let outcome = collect(child, timeout);
+fn complete(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
+    let outcome = collect(child, deadline);
     if outcome.is_err() {
         // Kill before wait, and reap even on polling/output errors. The lock
         // stays held throughout. SIGKILL of this helper instead leaves the lock
@@ -184,7 +199,7 @@ fn complete(child: &mut Child, timeout: Duration) -> Result<(ExitStatus, Vec<u8>
     outcome.context("service lifecycle command did not complete; installation may be partial; reconcile launchd state before retrying")
 }
 
-fn collect(child: &mut Child, timeout: Duration) -> Result<(ExitStatus, Vec<u8>)> {
+fn collect(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
     let mut stdout = child
         .stdout
         .take()
@@ -195,7 +210,6 @@ fn collect(child: &mut Child, timeout: Duration) -> Result<(ExitStatus, Vec<u8>)
         flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
         "configure service command output"
     );
-    let start = Instant::now();
     let mut output = Vec::new();
     loop {
         let mut buffer = [0; 8192];
@@ -232,12 +246,13 @@ fn collect(child: &mut Child, timeout: Duration) -> Result<(ExitStatus, Vec<u8>)
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error.into()),
                 }
-                anyhow::ensure!(start.elapsed() < timeout, "service command timed out");
+                anyhow::ensure!(Instant::now() < deadline, "service command timed out");
             }
             return Ok((status, output));
         }
-        anyhow::ensure!(start.elapsed() < timeout, "service command timed out");
-        std::thread::sleep(POLL);
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "service command timed out");
+        std::thread::sleep(POLL.min(left));
     }
 }
 

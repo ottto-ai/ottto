@@ -189,9 +189,10 @@ Follow the final `next_action`:
 - For other actions, relay `message`.
 
 Check `cleanup` and `predecessor_cleanup` independently, and show each one
-that is present: `cleanup` is this attempt's stack, `predecessor_cleanup` the
-stack of an earlier setup a restart ended. If both are equal, it is one stack:
-show it once. Each has `argv` (a delete command) only for a stack whose attempt
+that is present: `predecessor_cleanup` is the stack of an earlier setup a
+restart ended, and `cleanup` is this attempt's stack. If both are equal, it is
+one stack, the earlier setup's (this attempt has no cleanup): show it once and
+call it the earlier setup's stack. Each has `argv` (a delete command) only for a stack whose attempt
 Ottto ended without saving, and may add a `message` (for example, which AWS
 account's credentials the command needs); relay it. Ask the user before running
 either delete command, and run it only if they agree. When a cleanup has

@@ -43,7 +43,7 @@ fn hanging_command_is_bounded_killed_and_reaped() {
     let pid = child.id();
     let mut reap = Reap(child);
     let start = Instant::now();
-    let outcome = complete(&mut reap.0, Duration::from_millis(50));
+    let outcome = complete(&mut reap.0, Instant::now() + Duration::from_millis(50));
     assert!(
         outcome.is_err(),
         "busy-loop child ended before the deadline: {outcome:?}"
@@ -270,4 +270,26 @@ fn foreign_owned_directory_refuses_before_creating_any_lock_folders() {
     assert!(owned_lock_directory(&fixture.0, foreign_uid).is_err());
     assert!(!fixture.0.join("Library").exists());
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+}
+
+/// [behaviour] A deadline-bound run counts spawning against its deadline and never sleeps past
+/// it: a command that hangs ends at the caller's instant, not a fresh timeout from spawn.
+#[test]
+fn run_until_ends_a_hanging_command_at_the_callers_deadline() {
+    let fixture = Fixture::new();
+    let lock = fixture.lock();
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "while :; do :; done"]);
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let outcome = lock.run_until(&mut command, deadline);
+    assert!(outcome.is_err(), "{outcome:?}");
+    let late = Instant::now().saturating_duration_since(deadline);
+    assert!(late < Duration::from_secs(1), "{late:?}");
+
+    // A deadline already passed spawns, then ends at once.
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "while :; do :; done"]);
+    let started = Instant::now();
+    assert!(lock.run_until(&mut command, started).is_err());
+    assert!(started.elapsed() < Duration::from_secs(1));
 }

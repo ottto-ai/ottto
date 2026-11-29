@@ -1110,25 +1110,34 @@ fn request_with_autostart_timeout(
     request: &LocalControlRequest,
     timeout: Duration,
 ) -> Result<LocalControlResponse, CliError> {
-    request_with_autostart_budget(invocation, request, timeout, None, &|| {
-        Some((request.clone(), timeout))
+    let bound = ExchangeBound::PerCall(timeout);
+    request_with_autostart_budget(invocation, request, bound, None, &|| {
+        Some((request.clone(), bound))
     })
 }
 
-/// [`request_with_autostart_timeout`] for a command with its own `deadline`. The connected
-/// exchange has one wall-clock bound (`timeout` from the send), launchd gets only the time left
-/// before `deadline`, and boot polling never sleeps past it. Every send after a cold auto-start
-/// asks `retry` for the request and timeout again, so it carries only the time left; `None`
-/// (the deadline passed) stops waiting for the daemon. Without a deadline `timeout` bounds each
-/// socket read and write, as before.
+/// How long one control-socket exchange may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExchangeBound {
+    /// Each socket read and write separately (commands without a deadline).
+    PerCall(Duration),
+    /// The whole exchange, connect included, ends at this instant.
+    Until(Instant),
+}
+
+/// [`request_with_autostart_timeout`] for a command with its own absolute `deadline`. Each
+/// exchange ends at the instant its bound names, launchd gets only the time left before
+/// `deadline`, and boot polling never sleeps past it. Every send after a cold auto-start asks
+/// `retry` for the request and bound again, so it carries only the time left; `None` (the
+/// deadline passed) stops waiting for the daemon. Without a deadline the legacy path is unchanged.
 fn request_with_autostart_budget(
     invocation: &Invocation,
     request: &LocalControlRequest,
-    timeout: Duration,
+    bound: ExchangeBound,
     deadline: Option<Instant>,
-    retry: &dyn Fn() -> Option<(LocalControlRequest, Duration)>,
+    retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
 ) -> Result<LocalControlResponse, CliError> {
-    match send_local(&invocation.socket, request, timeout, deadline) {
+    match send_local(&invocation.socket, request, bound) {
         Ok(response) => Ok(response),
         Err(error) => {
             // Only kickstart+retry when the daemon was not accepting
@@ -1161,17 +1170,16 @@ fn request_with_autostart_budget(
     }
 }
 
-/// One control-socket exchange: bounded as a whole by `timeout` from now when the command has a
-/// deadline, else `timeout` per socket read and write.
 fn send_local(
     socket: &Path,
     request: &LocalControlRequest,
-    timeout: Duration,
-    deadline: Option<Instant>,
+    bound: ExchangeBound,
 ) -> Result<LocalControlResponse, LocalRequestError> {
-    match deadline {
-        Some(_) => request_unix_socket_until(socket, request, Instant::now() + timeout),
-        None => request_unix_socket_with_timeout(socket, request, timeout),
+    match bound {
+        ExchangeBound::PerCall(timeout) => {
+            request_unix_socket_with_timeout(socket, request, timeout)
+        }
+        ExchangeBound::Until(at) => request_unix_socket_until(socket, request, at),
     }
 }
 
@@ -1179,7 +1187,7 @@ fn autostart_and_retry(
     socket: &Path,
     kickstart: impl FnOnce(Option<Instant>) -> anyhow::Result<()>,
     deadline: Option<Instant>,
-    retry: &dyn Fn() -> Option<(LocalControlRequest, Duration)>,
+    retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
 ) -> anyhow::Result<LocalControlResponse> {
     kickstart(deadline)?;
     let mut last_error: Option<anyhow::Error> = None;
@@ -1188,12 +1196,12 @@ fn autostart_and_retry(
         thread::sleep(deadline.map_or(pause, |deadline| {
             pause.min(deadline.saturating_duration_since(Instant::now()))
         }));
-        let Some((request, timeout)) = retry() else {
+        let Some((request, bound)) = retry() else {
             return Err(last_error
                 .unwrap_or_else(|| anyhow::anyhow!("daemon did not accept local requests"))
                 .context("deadline passed while the daemon was starting"));
         };
-        match send_local(socket, &request, timeout, deadline) {
+        match send_local(socket, &request, bound) {
             Ok(response) => return Ok(response),
             // Keep waiting only while the freshly-kickstarted daemon is still
             // coming up (connect still failing). Once we can connect, a

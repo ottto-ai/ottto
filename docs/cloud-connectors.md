@@ -43,8 +43,9 @@ stack as `predecessor_cleanup`, and also as `cleanup` when the new attempt has
 no cleanup of its own. Its delete command names your profile only when the
 earlier stack is in the same AWS account; otherwise the result names the
 account whose credentials it needs. If a resume cannot read its setup, it
-prints the same resume command again with the reason. `--restart` is not a
-targeted fix for that: it ends whatever setup is current for this workspace on
+prints the same resume command again with the reason; if Ottto no longer has
+that setup, it prints no resume command. `--restart` is not a targeted fix for
+either: it ends whatever setup is current for this workspace on
 this Mac, so check `ottto cloud status --source bedrock` first. If
 command-line setup is unavailable, follow the URL, which opens the Ottto
 website this Mac is connected to, to complete it in the browser.

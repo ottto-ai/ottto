@@ -63,17 +63,9 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 ..ResultState::default()
             };
             let mut error = connect(&invocation, &args, deadline, &mut result).err();
-            let resume = error.as_mut().map(|error| {
-                let request_id = result
-                    .request_id
-                    .as_deref()
-                    .filter(|_| !ends_attempt(error, result.state.as_deref()));
-                let attempt_id = request_id.and(result.attempt_id.as_deref());
-                if result.resume_read_failed && request_id.is_some() {
-                    explain_failed_resume_read(error);
-                }
-                resume(&args, invocation.output_mode, error, request_id, attempt_id)
-            });
+            let resume = error
+                .as_mut()
+                .and_then(|error| resume_after(&args, invocation.output_mode, error, &result));
             result.finish(
                 &invocation,
                 error,
@@ -161,8 +153,9 @@ struct ResultState {
     request_id: Option<String>,
     /// The connections page on the web origin the service paired with this Mac's Ottto API.
     web_url: Option<String>,
-    /// A resumed run could not read the attempt it resumes (`--attempt`).
-    resume_read_failed: bool,
+    /// A read of this run's attempt failed: the resumed run's first read (`--attempt`), or a
+    /// poll the server answered `attempt_not_found`.
+    read_failed: bool,
 }
 
 impl ResultState {
@@ -311,18 +304,22 @@ fn call(
     deadline: Instant,
     command: impl Fn(u64) -> Command,
 ) -> Result<Value, Failure> {
-    let (request, timeout) = budgeted(invocation, deadline, &command).ok_or_else(timed_out)?;
+    let (request, until) = budgeted(invocation, deadline, &command).ok_or_else(timed_out)?;
     // A send after a cold auto-start rebuilds the request from what is left of the deadline.
-    let retry = || budgeted(invocation, deadline, &command);
+    let retry = || {
+        budgeted(invocation, deadline, &command)
+            .map(|(request, until)| (request, crate::ExchangeBound::Until(until)))
+    };
+    let bound = crate::ExchangeBound::Until(until);
     let response =
-        crate::request_with_autostart_budget(invocation, &request, timeout, Some(deadline), &retry)
+        crate::request_with_autostart_budget(invocation, &request, bound, Some(deadline), &retry)
             .map_err(|error| {
-                if Instant::now() >= deadline {
-                    timed_out()
-                } else {
-                    daemon_failure(error)
-                }
-            })?;
+            if Instant::now() >= deadline {
+                timed_out()
+            } else {
+                daemon_failure(error)
+            }
+        })?;
     if !response.ok {
         return Err(response.error.map_or_else(invalid_server, daemon_failure));
     }
@@ -337,18 +334,25 @@ fn call(
     Ok(value)
 }
 
-/// The request and socket timeout for one send: the time left before `deadline`, at most 90 s,
-/// both as the command's own `timeout_ms` and as the socket bound. `None` once it passed.
+/// The request for one send and the instant its exchange must end: the time left before
+/// `deadline`, at most 90 s, read from one clock reading, both as the command's own `timeout_ms`
+/// and as the absolute end of the exchange. `None` once the deadline passed.
 fn budgeted(
     invocation: &Invocation,
     deadline: Instant,
     command: &impl Fn(u64) -> Command,
-) -> Option<(LocalControlRequest, Duration)> {
-    let remaining = remaining(deadline).ok()?.min(Duration::from_secs(90));
+) -> Option<(LocalControlRequest, Instant)> {
+    let now = Instant::now();
+    let remaining = deadline
+        .checked_duration_since(now)?
+        .min(Duration::from_secs(90));
+    if remaining.is_zero() {
+        return None;
+    }
     let mut request = invocation.request.clone();
     request.command = command(remaining.as_millis().try_into().unwrap_or(90_000));
     request.protocol_version = expected_local_control_protocol_version(&request.command);
-    Some((request, remaining))
+    Some((request, now + remaining))
 }
 
 fn invalid_profile() -> Failure {
@@ -449,7 +453,7 @@ fn connect(
                 timeout_ms,
             }
         })
-        .inspect_err(|_| result.resume_read_failed = true)?;
+        .inspect_err(|_| result.read_failed = true)?;
         if matches!(
             attempt["state"].as_str(),
             Some("saved" | "expired" | "cancelled")
@@ -790,7 +794,10 @@ fn poll(
                     delay =
                         Duration::from_secs(error.retry_after_seconds.unwrap_or(3).clamp(1, 1200));
                 }
-                Err(error) => return Err(approval_timeout(result, error)),
+                Err(error) => {
+                    result.read_failed |= error.code == "attempt_not_found";
+                    return Err(approval_timeout(result, error));
+                }
             }
         }
     }
@@ -892,19 +899,50 @@ fn predecessor_cleanup(
     Some(cleanup)
 }
 
-/// A resume that could not read its attempt prints the same resume command again, since the
-/// attempt may still be open and saving. Say so, and that `--restart` is not a targeted way out.
-fn explain_failed_resume_read(error: &mut Failure) {
+/// A failed read of the attempt: a read that may succeed later keeps the same resume command
+/// (`repeat`), since the attempt may still be open and saving. Say so, and that `--restart` is
+/// not a targeted way out.
+fn explain_failed_read(error: &mut Failure, repeat: bool) {
     let reason = error.message.trim_end().to_owned();
+    let resume = if repeat {
+        "Could not read the setup this command resumes, so the resume command is unchanged: run \
+         it again once the problem above is fixed."
+    } else {
+        "The setup this command was following can no longer be read, so there is no resume \
+         command."
+    };
     error.message = format!(
-        "{reason} Could not read the setup this command resumes, so the resume command is \
-         unchanged: run it again once the problem above is fixed. --restart does not target that \
-         setup: it ends whatever cloud setup is current for this workspace on this Mac and \
-         starts a new one. Check `ottto cloud status --source bedrock` first, and restart only \
-         after confirming that setup is the one to replace."
+        "{reason} {resume} --restart does not target that setup: it ends whatever cloud setup is \
+         current for this workspace on this Mac and starts a new one. Check `ottto cloud status \
+         --source bedrock` first, and restart only after confirming that setup is the one to \
+         replace."
     )
     .trim_start()
     .into();
+}
+
+/// The resume command for a failed connect, if any. After a failed read of the attempt (see
+/// `ResultState::read_failed`) it is never an untargeted `--restart`: a read that may succeed
+/// later repeats the same targeted resume, and a read that ended the attempt (`attempt_not_found`
+/// asks for a restart) gets none. Either way the message says how to restart safely.
+fn resume_after(
+    args: &CloudConnectArgs,
+    mode: OutputMode,
+    error: &mut Failure,
+    result: &ResultState,
+) -> Option<Vec<String>> {
+    let request_id = result
+        .request_id
+        .as_deref()
+        .filter(|_| !ends_attempt(error, result.state.as_deref()));
+    let attempt_id = request_id.and(result.attempt_id.as_deref());
+    if result.read_failed {
+        explain_failed_read(error, request_id.is_some());
+        if request_id.is_none() {
+            return None;
+        }
+    }
+    Some(resume(args, mode, error, request_id, attempt_id))
 }
 
 /// Whether the outcome closed the attempt this request read, so a rerun must ask for a new one.
@@ -1409,29 +1447,54 @@ mod tests {
         let attempt = "00000000-0000-4000-8000-000000000001";
         let flag = format!("--attempt={attempt}");
         let args = connect_args(&["--profile", "work", "--request-id=req.1", flag.as_str()]);
+        let read_failed = || ResultState {
+            request_id: Some("req.1".into()),
+            attempt_id: Some(attempt.into()),
+            read_failed: true,
+            ..ResultState::default()
+        };
+        let restart_warning =
+            "--restart does not target that setup: it ends whatever cloud setup is current";
+
+        // A transient failure: the same targeted resume, and the restart warning.
         let mut error =
             normalize_error(Failure::new("server_unavailable", "Ottto is down.", "none"));
-        assert!(!ends_attempt(&error, None));
-        explain_failed_resume_read(&mut error);
+        let again = resume_after(&args, OutputMode::Json, &mut error, &read_failed()).unwrap();
+        assert!(again.contains(&"--request-id=req.1".to_owned()) && again.contains(&flag));
+        assert!(again.iter().all(|arg| arg != "--restart"), "{again:?}");
         assert!(error
             .message
             .starts_with("Ottto is down. Could not read the setup"));
-        // A restart is not targeted: the message says what it ends and to check first.
-        assert!(error.message.contains(
-            "--restart does not target that setup: it ends whatever cloud setup is current"
-        ));
+        assert!(error.message.contains(restart_warning));
         assert!(error
             .message
-            .contains("ottto cloud status --source bedrock"));
+            .contains("`ottto cloud status --source bedrock` first"));
         assert_eq!(error.next_action, "none");
-        let again = resume(
-            &args,
-            OutputMode::Json,
-            &error,
-            Some("req.1"),
-            Some(attempt),
-        );
-        assert!(again.contains(&"--request-id=req.1".to_owned()) && again.contains(&flag));
+
+        // The server no longer has the attempt and asks for a restart: no resume command at all,
+        // never an untargeted --restart, and the same check-status-and-confirm guidance.
+        let mut error = normalize_error(Failure::new(
+            "attempt_not_found",
+            "This setup was not found.",
+            "restart",
+        ));
+        assert_eq!(error.next_action, "restart");
+        assert!(resume_after(&args, OutputMode::Json, &mut error, &read_failed()).is_none());
+        assert!(error.message.contains("there is no resume command"));
+        assert!(error.message.contains(restart_warning));
+        assert!(error
+            .message
+            .contains("`ottto cloud status --source bedrock` first"));
+
+        // A restart the server asks for after a successful read is unchanged.
+        let mut error = normalize_error(Failure::new("stack_failed", "Failed.", "restart"));
+        let state = ResultState {
+            read_failed: false,
+            ..read_failed()
+        };
+        let restart = resume_after(&args, OutputMode::Json, &mut error, &state).unwrap();
+        assert!(restart.iter().any(|arg| arg == "--restart"));
+        assert_eq!(error.message.as_ref(), "Failed.");
     }
 
     fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
@@ -1474,23 +1537,26 @@ mod tests {
     #[test]
     fn a_send_after_a_cold_start_carries_only_the_time_left() {
         let invocation = cloud_invocation(absent_socket("cold"));
-        let far = Instant::now() + Duration::from_secs(600);
-        let (request, timeout) = budgeted(&invocation, far, &status).unwrap();
-        assert_eq!(
-            (budget(&request), timeout),
-            (90_000, Duration::from_secs(90))
-        );
+        let before = Instant::now();
+        let far = before + Duration::from_secs(600);
+        let (request, until) = budgeted(&invocation, far, &status).unwrap();
+        assert_eq!(budget(&request), 90_000);
+        // An absolute end, 90 s from the one clock reading behind the budget.
+        let after = Instant::now();
+        assert!(until >= before + Duration::from_secs(90));
+        assert!(until <= after + Duration::from_secs(90));
         assert!(budgeted(&invocation, Instant::now(), &status).is_none());
 
         let deadline = Instant::now() + Duration::from_millis(2_000);
         let sends = std::cell::RefCell::new(Vec::new());
         let retry = || {
             let next = budgeted(&invocation, deadline, &status);
-            if let Some((request, timeout)) = &next {
-                assert_eq!(u128::from(budget(request)), timeout.as_millis());
+            if let Some((request, until)) = &next {
+                // The exchange ends no later than the command's own deadline.
+                assert!(*until <= deadline);
                 sends.borrow_mut().push(budget(request));
             }
-            next
+            next.map(|(request, until)| (request, crate::ExchangeBound::Until(until)))
         };
         let started = Instant::now();
         // launchd takes a second before the first boot poll, and is told the command's deadline.
@@ -1523,7 +1589,7 @@ mod tests {
         let retry = || {
             let next = budgeted(&invocation, deadline, &status);
             sends.set(sends.get() + usize::from(next.is_some()));
-            next
+            next.map(|(request, until)| (request, crate::ExchangeBound::Until(until)))
         };
         let kickstart = |given: Option<Instant>| {
             // launchd outlasts the command's budget.
