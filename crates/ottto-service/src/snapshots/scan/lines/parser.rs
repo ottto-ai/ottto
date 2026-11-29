@@ -382,7 +382,19 @@ impl OwnedJsonlParser {
         observe: impl FnMut(&Value),
         on_line: Option<line_delivery::LineTap<'_>>,
     ) -> Result<bool> {
+        let bad = |report: &JsonlReadReport| {
+            report.malformed_json_line_count + report.invalid_utf8_line_count
+        };
+        let bad_before = bad(&self.reader.report);
         let step = self.with_line_sink(observe, |reader, sink| reader.step_lines(sink, on_line));
+        // A complete row the start never sees (bad JSON or bytes) cannot be
+        // ruled out as request-1 evidence.
+        if self.source == SnapshotSource::Codex && bad(&self.reader.report) > bad_before {
+            let first_turn = self.accumulator.first_turn_context_tokens;
+            self.accumulator
+                .session_start
+                .note_codex_bad_row(first_turn);
+        }
         Ok(matches!(step?, JsonlReaderStep::Complete(_)))
     }
 

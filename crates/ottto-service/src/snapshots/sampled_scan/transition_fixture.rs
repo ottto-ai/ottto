@@ -475,6 +475,59 @@ impl RouteResult {
 
 pub(crate) mod money_oracle {
     use super::*;
+
+    thread_local! {
+        /// The base rule's request-1 split a kept v1 start's breakdown must
+        /// equal for the cold read to omit it (see `kept_v1_start_difference`).
+        static V1_BASE_SPLIT: Cell<Option<[u64; 2]>> = const { Cell::new(None) };
+    }
+
+    /// Resets the expected v1 split when dropped.
+    pub(crate) struct V1BaseSplit;
+    impl Drop for V1BaseSplit {
+        fn drop(&mut self) {
+            V1_BASE_SPLIT.with(|split| split.set(None));
+        }
+    }
+
+    /// Sets the split a kept v1 start's breakdown must equal, until the
+    /// returned guard drops.
+    pub(crate) fn expect_v1_base_split(split: Option<[u64; 2]>) -> V1BaseSplit {
+        V1_BASE_SPLIT.with(|cell| cell.set(split));
+        V1BaseSplit
+    }
+
+    /// The base rule's request-1 split of the rollout at `path`, derived from
+    /// its rows alone (not by the session-start code): the first `token_count`
+    /// with a positive last-usage input, as [input - cached, cached], the
+    /// cached reads by the money path's alias order.
+    pub(crate) fn base_first_request_split(path: &std::path::Path) -> Option<[u64; 2]> {
+        let text = std::fs::read_to_string(path).ok()?;
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|row| {
+                let last = row
+                    .pointer("/payload/info/last_token_usage")
+                    .filter(|_| row["payload"]["type"] == "token_count")?;
+                let input = last
+                    .get("input_tokens")?
+                    .as_u64()
+                    .filter(|input| *input > 0)?;
+                let cached = [
+                    "cache_read_tokens",
+                    "cached_input_tokens",
+                    "cachedInputTokens",
+                ]
+                .iter()
+                .find_map(|key| last.get(*key).and_then(Value::as_u64))
+                .or_else(|| {
+                    last.pointer("/input_tokens_details/cached_tokens")?
+                        .as_u64()
+                })
+                .unwrap_or(0);
+                Some([input.checked_sub(cached)?, cached])
+            })
+    }
     pub(crate) const FIELDS: &[&str] = &[
         "input_tokens",
         "output_tokens",
@@ -586,6 +639,7 @@ pub(crate) mod money_oracle {
             &mut differences,
         );
         let mut cold_normalized = cold.normalized.clone();
+        set_aside_counted_before_update(&mut cold_normalized, &other.normalized);
         if resumes_revision_one {
             set_aside_unknown_positions(&mut cold_normalized, &other.normalized);
         }
@@ -638,6 +692,122 @@ pub(crate) mod money_oracle {
 
     /// Each cold body whose counterpart in `other` carries no counted request
     /// position loses its own (a Tail on a revision-1 head knows none).
+    /// A Codex start a build that did not count began keeps its reason
+    /// (`counted_before_update`) on a route that resumes or re-reads its
+    /// stored state; a cold read derives a reason fresh. That reason is the
+    /// one start-token difference a route may show: the request-1 breakdown
+    /// (`first_request_*`) is still compared exactly.
+    fn set_aside_counted_before_update(cold: &mut Value, other: &Value) {
+        let batches = cold.as_array_mut().into_iter().flatten();
+        for (batch, other) in batches.zip(other.as_array().into_iter().flatten()) {
+            let snapshots = batch.get_mut("snapshots").and_then(Value::as_array_mut);
+            let others = other.get("snapshots").and_then(Value::as_array);
+            for (snapshot, other) in snapshots
+                .into_iter()
+                .flatten()
+                .zip(others.into_iter().flatten())
+            {
+                kept_v1_start_difference(snapshot, other);
+            }
+        }
+    }
+
+    /// A start an earlier build began keeps `counted_before_update` and today's
+    /// first-request rule (the base predicate) on a route that resumes or
+    /// re-reads its stored state; a cold read derives it fresh. Set aside the
+    /// reason; the breakdown stays compared, and the cold read may omit it only
+    /// where its own pairing failed and the kept one is the base rule's
+    /// (uncached + read == the first-turn total, no cache writes).
+    /// Canonical wires (`kept`, `cold`) with [`kept_v1_start_difference`]
+    /// applied to `cold` per snapshot, for a start a non-counting build began
+    /// (`legacy`); every other byte must match.
+    pub(crate) fn kept_v1_pair(legacy: bool, kept: Vec<u8>, cold: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        if !legacy {
+            return (kept, cold);
+        }
+        let kept_bytes = kept;
+        let kept: Value = serde_json::from_slice(&kept_bytes).unwrap();
+        let mut cold: Value = serde_json::from_slice(&cold).unwrap();
+        let pairs = cold["snapshots"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .zip(kept["snapshots"].as_array().into_iter().flatten());
+        for (cold, kept) in pairs {
+            kept_v1_start_difference(cold, kept);
+        }
+        (
+            kept_bytes,
+            crate::canonical_json::canonicalize(&cold).unwrap(),
+        )
+    }
+
+    pub(crate) fn kept_v1_start_difference(cold: &mut Value, kept_snapshot: &Value) {
+        let Some(kept) = kept_snapshot
+            .get("session_start")
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        if kept.get("start_tokens_unavailable").and_then(Value::as_str)
+            != Some("counted_before_update")
+        {
+            return;
+        }
+        let first_turn = kept_snapshot
+            .get("first_turn_context_tokens")
+            .and_then(Value::as_u64);
+        let Some(start) = cold.get_mut("session_start").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let cold_unproven = start
+            .get("start_tokens_unavailable")
+            .and_then(Value::as_str)
+            == Some("request1_unproven");
+        start.retain(|key, _| !key.starts_with("start_tokens_"));
+        for (key, value) in kept {
+            if key.starts_with("start_tokens_") {
+                start.insert(key.clone(), value.clone());
+            }
+        }
+        const BREAKDOWN: [&str; 4] = [
+            "first_request_uncached_input_tokens",
+            "first_request_cache_read_tokens",
+            "first_request_cache_write_5m_tokens",
+            "first_request_cache_write_1h_tokens",
+        ];
+        let field = |key: &str| kept.get(key).and_then(Value::as_u64);
+        // Exactly the split the base rule gives for this rollout, derived
+        // independently from its rows (`expect_v1_base_split`); none set, no
+        // omission is allowed.
+        let expected = V1_BASE_SPLIT.with(Cell::get);
+        let base_rule = match (field(BREAKDOWN[0]), field(BREAKDOWN[1]), first_turn) {
+            (Some(uncached), Some(read), Some(total)) => {
+                expected == Some([uncached, read])
+                    && uncached.checked_add(read) == Some(total)
+                    && !kept.contains_key(BREAKDOWN[2])
+                    && !kept.contains_key(BREAKDOWN[3])
+            }
+            _ => false,
+        };
+        let cold_has = BREAKDOWN.iter().any(|key| start.contains_key(*key));
+        if !cold_has && cold_unproven {
+            assert!(
+                base_rule,
+                "a kept v1 split {:?} the cold read omits must be the base split {expected:?} \
+                 (first-turn total {first_turn:?})",
+                (field(BREAKDOWN[0]), field(BREAKDOWN[1]))
+            );
+        }
+        if !cold_has && cold_unproven && base_rule {
+            for key in BREAKDOWN {
+                if let Some(value) = kept.get(key) {
+                    start.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+    }
+
     fn set_aside_unknown_positions(cold: &mut Value, other: &Value) {
         let batches = cold.as_array_mut().into_iter().flatten();
         for (batch, other) in batches.zip(other.as_array().into_iter().flatten()) {

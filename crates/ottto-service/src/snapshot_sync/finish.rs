@@ -729,6 +729,7 @@ pub(super) fn save_index_and_publish_manifest(
     window_start: &str,
     window_end: &str,
 ) -> Result<()> {
+    crate::start_token_meter::assert_no_meter("save");
     // The server may already hold this pass's new entities. Keep the previous
     // process-cache witness withdrawn until the exact replacement index is
     // durable; a failed CAS/save or manifest derivation must not let a
@@ -1166,6 +1167,7 @@ pub(super) fn finish_sync_source(
     support_dir: &Path,
     daemon: &LocalDaemon,
 ) -> Result<()> {
+    crate::start_token_meter::assert_no_meter("finish_sync_source");
     let _diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::finish_decision(
         preparation.source == SnapshotSource::ClaudeCode,
     );
@@ -1766,6 +1768,7 @@ pub(super) fn finish_sync_source(
     } else {
         // Only this main page upload records or drains identity-503 custody.
         upload_progress.identity_503_pass = Some(BTreeSet::new());
+        crate::start_token_meter::assert_no_meter("upload");
         upload_resumable_batches_with_literal_families(
             &scan_result.snapshots,
             source.api_slug(),

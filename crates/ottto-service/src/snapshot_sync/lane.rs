@@ -167,6 +167,7 @@ impl continuation::LoopHost for ContinuationLoop<'_> {
         crate::scan_clock::now()
     }
     fn wait(&mut self, wait: Duration) -> bool {
+        crate::start_token_meter::assert_no_meter("cycle wait");
         collect_file_activity_for(wait, self.watcher, self.account_switch)
     }
     fn pending(&mut self) -> Option<(Instant, Duration)> {

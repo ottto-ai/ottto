@@ -532,13 +532,19 @@ fn codex_legacy_growth_recounts_cold_v2() {
         // The revision-1 Tail and its successor keep positions unknown.
         // The Legacy reconstruct starts at byte zero and compares exactly.
         let compare = |f: &LegacyFixture, scan: &SourceScanResult| {
+            let _split = oracle::money_oracle::expect_v1_base_split(
+                oracle::money_oracle::base_first_request_split(&f.path),
+            );
             let cold = f.cold();
             let actual = oracle::scan_money(SnapshotSource::Codex, &f.route.index, scan);
             if matches!(kind, Frozen::V2) {
                 assert_no_counted_request_positions(scan);
                 oracle::money_oracle::assert_equivalent_resuming_revision_one(&cold, &actual);
             } else {
-                assert!(scan.snapshots.iter().any(crate::snapshots::has_counted_request_positions));
+                assert!(scan
+                    .snapshots
+                    .iter()
+                    .any(crate::snapshots::has_counted_request_positions));
                 oracle::money_oracle::assert_equivalent(&cold, &actual);
             }
         };
@@ -563,7 +569,13 @@ fn codex_legacy_growth_recounts_cold_v2() {
     let (scan, _) = group.page(&E2ScanFixture::default());
     // A changed joined group reads from byte zero even with a legacy ACK.
     assert!(!scan.snapshots.is_empty());
-    assert!(scan.snapshots.iter().any(crate::snapshots::has_counted_request_positions));
+    assert!(scan
+        .snapshots
+        .iter()
+        .any(crate::snapshots::has_counted_request_positions));
+    // The joined start is its first member's request 1.
+    let split = oracle::money_oracle::base_first_request_split(&group.path);
+    let _split = oracle::money_oracle::expect_v1_base_split(split);
     oracle::money_oracle::assert_equivalent(
         &group.cold(),
         &oracle::scan_money(SnapshotSource::Codex, &group.route.index, &scan),
@@ -571,6 +583,9 @@ fn codex_legacy_growth_recounts_cold_v2() {
 
     for paged in [false, true] {
         let mut group = LegacyFixture::accepted_group();
+        let _split = oracle::money_oracle::expect_v1_base_split(
+            oracle::money_oracle::base_first_request_split(&group.path),
+        );
         let continuation = fs::read_dir(&group.route.dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -663,6 +678,9 @@ fn codex_legacy_growth_recounts_cold_v2() {
             .join("\n")
             + "\n"),
     );
+    let _split = oracle::money_oracle::expect_v1_base_split(
+        oracle::money_oracle::base_first_request_split(&paged.path),
+    );
     let scanner = E2ScanFixture::default();
     let before = counters::total("tail_reconstruct", "incompatible_counting_version");
     sampled_scan::codex_cursor::with_test_limits(2048, 1024, 64, || {
@@ -675,7 +693,10 @@ fn codex_legacy_growth_recounts_cold_v2() {
         for _ in 0..1000 {
             let (scan, _) = paged.page(&scanner);
             if !scan.snapshots.is_empty() {
-                assert!(scan.snapshots.iter().any(crate::snapshots::has_counted_request_positions));
+                assert!(scan
+                    .snapshots
+                    .iter()
+                    .any(crate::snapshots::has_counted_request_positions));
                 oracle::money_oracle::assert_equivalent(
                     &sampled_scan::codex_cursor::with_test_limits(
                         16 * 1024 * 1024,
@@ -849,6 +870,9 @@ fn codex_legacy_shrink_once() {
     assert_eq!(scan.snapshots.len(), 1);
     assert!(scan.snapshots[0].input_tokens < old.input_tokens);
     assert!(scan.snapshots[0].output_tokens > old.output_tokens);
+    let _split = oracle::money_oracle::expect_v1_base_split(
+        oracle::money_oracle::base_first_request_split(&f.path),
+    );
     oracle::money_oracle::assert_equivalent(
         &f.cold(),
         &oracle::scan_money(SnapshotSource::Codex, &f.route.index, &scan),

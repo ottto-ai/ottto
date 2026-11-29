@@ -1144,7 +1144,11 @@ fn on_worker<T: Send>(body: impl FnOnce() -> T + Send) -> std::result::Result<T,
         let worker = std::thread::Builder::new()
             .name("ottto-codex-continuation".to_string())
             .stack_size(SNAPSHOT_SYNC_WORKER_STACK_BYTES)
-            .spawn_scoped(scope, body)
+            .spawn_scoped(scope, || {
+                let end = body();
+                crate::start_token_meter::assert_no_meter("continuation return");
+                end
+            })
             .map_err(|_| WorkerFailure::Spawn)?;
         worker.join().map_err(|_| WorkerFailure::Panicked)
     })

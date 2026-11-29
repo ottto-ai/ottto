@@ -282,6 +282,7 @@ fn claude_layout() -> String {
         .replace("I mcp_schemas: Option<u64>;", "")
         // Stored in the Codex prelude fact (v2), never in a head.
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
+        .replace("I codex_tokens: CodexStartTokens;", "")
         // A live Desktop marker, set per scan and never stored.
         .replace("I claude_desktop_scheduled_task: bool;", "")
 }
@@ -303,6 +304,7 @@ fn codex_layout() -> String {
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
+        .replace("I codex_tokens: CodexStartTokens;", "")
 }
 
 // The roster is a separate fact, with no change to the Codex head or trailer bytes.

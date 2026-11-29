@@ -71,6 +71,7 @@ sha2 = "0.10"
 ring = "0.17.14"
 subtle = "2.6.1"
 thiserror = "2"
+tiktoken-rs = "=0.12.1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 toml_edit = "0.22"
 unicode-normalization = "0.1"

@@ -1,3 +1,8 @@
+#[path = "build/o200k_table.rs"]
+mod o200k_table;
+#[path = "src/snapshots/session_start/start_token_meter/table_format.rs"]
+mod table_format;
+
 fn main() {
     let compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let version = std::process::Command::new(compiler)
@@ -33,6 +38,16 @@ fn main() {
     // time (see `OTTTO_COMPANION_DEFAULT_TEAM_ID` in ottto-service/src/control.rs).
     // Without this, changing the build-time value would not rebuild the crate.
     println!("cargo:rerun-if-env-changed=OTTTO_COMPANION_DEFAULT_TEAM_ID");
+
+    // The start-token meter's o200k table: regenerated only when its
+    // generator or format changes (or the tiktoken-rs build dependency).
+    println!("cargo:rerun-if-changed=build/o200k_table.rs");
+    println!(
+        "cargo:rerun-if-changed=src/snapshots/session_start/start_token_meter/table_format.rs"
+    );
+    o200k_table::generate(std::path::Path::new(
+        &std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"),
+    ));
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()

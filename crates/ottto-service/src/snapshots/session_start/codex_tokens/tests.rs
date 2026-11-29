@@ -1,0 +1,282 @@
+use super::*;
+
+fn text(byte: u8, units: u64, tokens: u64) -> SystemText {
+    SystemText {
+        digest: [byte; 32],
+        units,
+        tokens: Some(tokens),
+    }
+}
+
+/// A counted, paired, tested start: every rule passes.
+fn passing() -> (Provisional, SealInputs) {
+    let open = Provisional {
+        counting: true,
+        metadata_tested: true,
+        parts: [0, 30, 20, 10, 40, 5, 15],
+        metadata: Some(text(7, 400, 100)),
+        logged: Some(text(7, 400, 100)),
+        logged_copies: 1,
+        model: Some(0),
+        input_closed: true,
+        pairing: Pairing {
+            ui: Some((1_000, 600)),
+            native: Some((1_000, 600, [9; 32])),
+            turn: Some(42),
+            fenced: false,
+        },
+        ..Provisional::default()
+    };
+    let inputs = SealInputs {
+        request0: Some((1_000, 600)),
+        first_turn: Some(1_000),
+        chars: Some([400, 120, 80, 40, 160, 20, 60]),
+        meter_failed: false,
+        legacy_breakdown: Some(Breakdown {
+            uncached_input: 400,
+            cache_read: 600,
+        }),
+    };
+    (open, inputs)
+}
+
+#[test]
+fn a_proven_counted_start_seals_its_group_and_todays_breakdown() {
+    let (open, inputs) = passing();
+    let sealed = open.seal(&inputs);
+    assert_eq!(
+        sealed.breakdown,
+        Some(Breakdown {
+            uncached_input: 400,
+            cache_read: 600
+        })
+    );
+    assert_eq!(sealed.outcome, Outcome::Group([100, 30, 20, 10, 40, 5, 15]));
+    assert_eq!(sealed.system_source, SystemSource::LoggedCopy);
+    assert_eq!(sealed.proof.response, [9; 32]);
+}
+
+#[test]
+fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_breakdown() {
+    for change in 0..5 {
+        let (mut open, mut inputs) = passing();
+        match change {
+            0 => open.pairing.fenced = true,
+            1 => open.pairing.native = Some((1_000, 599, [9; 32])),
+            2 => inputs.request0 = Some((1_001, 600)),
+            3 => inputs.first_turn = Some(999),
+            _ => open.pairing.native = None,
+        }
+        let sealed = open.seal(&inputs);
+        assert_eq!(sealed.breakdown, None, "change {change}");
+        assert_eq!(sealed.outcome, Outcome::Reason(Reason::Request1Unproven));
+    }
+}
+
+#[test]
+fn precedence_keeps_the_lowest_reason() {
+    let (mut open, inputs) = passing();
+    open.reason = Some(Reason::OriginatorGated);
+    assert_eq!(
+        open.seal(&inputs).outcome,
+        Outcome::Reason(Reason::OriginatorGated)
+    );
+    let mut failed = SealInputs {
+        meter_failed: true,
+        ..inputs
+    };
+    assert_eq!(
+        open.seal(&failed).outcome,
+        Outcome::Reason(Reason::MeterUnavailable)
+    );
+    failed.first_turn = None;
+    assert_eq!(
+        open.seal(&failed).outcome,
+        Outcome::Reason(Reason::Request1Unproven)
+    );
+    // A gated but paired start keeps today's Breakdown.
+    let (mut gated, inputs) = passing();
+    gated.reason = Some(Reason::OriginatorGated);
+    assert!(gated.seal(&inputs).breakdown.is_some());
+}
+
+#[test]
+fn system_is_chosen_once() {
+    // Differing logged copy and metadata: an observed conflict.
+    let (mut open, inputs) = passing();
+    open.metadata = Some(text(8, 400, 100));
+    assert_eq!(
+        open.seal(&inputs).outcome,
+        Outcome::Reason(Reason::SystemMismatch)
+    );
+    // No logged copy, tested version: metadata stands.
+    let (mut open, inputs) = passing();
+    open.logged = None;
+    open.logged_copies = 0;
+    let sealed = open.seal(&inputs);
+    assert_eq!(sealed.system_source, SystemSource::Metadata);
+    assert!(matches!(sealed.outcome, Outcome::Group(_)));
+    // No logged copy, untested version: not yet lab-tested.
+    open.metadata_tested = false;
+    assert_eq!(
+        open.seal(&inputs).outcome,
+        Outcome::Reason(Reason::InputNotSupported)
+    );
+    // A logged copy without metadata is System; its chars replace metadata's.
+    let (mut open, mut inputs) = passing();
+    open.metadata = None;
+    open.logged = Some(text(5, 300, 90));
+    inputs.chars.as_mut().unwrap()[SYSTEM] = 0;
+    let sealed = open.seal(&inputs);
+    assert_eq!(sealed.system_chars, 300);
+    assert!(matches!(sealed.outcome, Outcome::Group([90, ..])));
+    // Two differing logged copies.
+    let (mut open, inputs) = passing();
+    open.logged_copies = u8::MAX;
+    assert_eq!(
+        open.seal(&inputs).outcome,
+        Outcome::Reason(Reason::SystemMismatch)
+    );
+}
+
+#[test]
+fn a_group_must_pass_the_server_checks_before_it_seals() {
+    for change in 0..4 {
+        let (mut open, mut inputs) = passing();
+        match change {
+            // tokens > 0 where chars are 0
+            0 => inputs.chars.as_mut().unwrap()[PROMPT] = 0,
+            // tokens above 3x chars
+            1 => open.parts[OTHER] = 181,
+            // sum above the first-turn total
+            2 => open.parts[INSTRUCTIONS] = 900,
+            // chars not measurable
+            _ => inputs.chars = None,
+        }
+        assert_eq!(
+            open.seal(&inputs).outcome,
+            Outcome::Reason(Reason::InputNotSupported),
+            "change {change}"
+        );
+    }
+}
+
+#[test]
+fn metadata_system_is_tested_only_for_0_162_to_0_169() {
+    for (version, tested) in [
+        ("0.162.0", true),
+        ("0.169.12", true),
+        ("0.161.9", false),
+        ("0.170.0", false),
+        ("0.165.0-alpha.1", false),
+        ("0.165", false),
+        ("1.162.0", false),
+        ("", false),
+    ] {
+        assert_eq!(metadata_system_tested(version), tested, "{version}");
+    }
+}
+
+fn round_trip(tokens: CodexStartTokens) {
+    let header = Enc::count_write(usize::MAX, |e| tokens.put_header(e)).unwrap();
+    let state = Enc::count_write(usize::MAX, |e| tokens.put_state(e)).unwrap();
+    let seal = header[0];
+    let breakdown = (header[2] == 1).then(|| {
+        let mut d = Dec::new(&header[3..]);
+        let breakdown = Breakdown {
+            uncached_input: u64::take(&mut d).unwrap(),
+            cache_read: u64::take(&mut d).unwrap(),
+        };
+        assert_eq!(<Option<u64> as Durable>::take(&mut d).unwrap(), None);
+        assert_eq!(<Option<u64> as Durable>::take(&mut d).unwrap(), None);
+        d.finish().unwrap();
+        breakdown
+    });
+    assert_eq!(
+        CodexStartTokens::take_state(seal, breakdown, &state),
+        Ok(tokens)
+    );
+}
+
+#[test]
+fn every_stored_kind_round_trips() {
+    let (open, inputs) = passing();
+    round_trip(CodexStartTokens::Open(open));
+    round_trip(CodexStartTokens::Open(Provisional {
+        meter_failed: true,
+        counting: false,
+        ..open
+    }));
+    round_trip(CodexStartTokens::Sealed(open.seal(&inputs)));
+    let mut unproven = open;
+    unproven.pairing.fenced = true;
+    round_trip(CodexStartTokens::Sealed(unproven.seal(&inputs)));
+}
+
+#[test]
+fn the_header_matches_the_floor_readers_rules() {
+    let (open, inputs) = passing();
+    let header =
+        |tokens: CodexStartTokens| Enc::count_write(usize::MAX, |e| tokens.put_header(e)).unwrap();
+    assert_eq!(header(CodexStartTokens::Open(open)), vec![0, 0, 0]);
+    assert_eq!(
+        &header(CodexStartTokens::Sealed(open.seal(&inputs)))[..3],
+        &[1, 1, 1]
+    );
+    let mut unproven = open;
+    unproven.pairing.fenced = true;
+    assert_eq!(
+        header(CodexStartTokens::Sealed(unproven.seal(&inputs))),
+        vec![1, 2, 0]
+    );
+}
+
+#[test]
+fn a_state_that_disagrees_with_its_header_is_corrupt() {
+    let (open, inputs) = passing();
+    let sealed = CodexStartTokens::Sealed(open.seal(&inputs));
+    let state = Enc::count_write(usize::MAX, |e| sealed.put_state(e)).unwrap();
+    // A group with no Breakdown, an open state under a sealed header, trailing bytes.
+    assert_eq!(CodexStartTokens::take_state(1, None, &state), Err(Corrupt));
+    let open_state =
+        Enc::count_write(usize::MAX, |e| CodexStartTokens::Open(open).put_state(e)).unwrap();
+    assert_eq!(
+        CodexStartTokens::take_state(1, None, &open_state),
+        Err(Corrupt)
+    );
+    let mut longer = open_state.clone();
+    longer.push(0);
+    assert_eq!(CodexStartTokens::take_state(0, None, &longer), Err(Corrupt));
+    // The counting/meter flag byte (after the kind and reason bytes) holds
+    // two bits; any more is corrupt.
+    let mut flags = open_state.clone();
+    assert_eq!(flags[2], 1, "counting, no meter failure");
+    flags[2] = 3;
+    assert!(CodexStartTokens::take_state(0, None, &flags).is_ok());
+    flags[2] = 4;
+    assert_eq!(CodexStartTokens::take_state(0, None, &flags), Err(Corrupt));
+}
+
+#[test]
+fn a_meter_failure_re_sends_the_sealed_group_of_the_same_opening() {
+    let (open, inputs) = passing();
+    let sealed = open.seal(&inputs);
+    let mut again = open;
+    again.prior = Prior::Sealed(sealed.proof, sealed.outcome);
+    again.meter_failed = true;
+    assert_eq!(again.seal(&inputs).outcome, sealed.outcome);
+    // A different opening is a new start: the failure stands.
+    let mut other = sealed.proof;
+    other.first_turn += 1;
+    again.prior = Prior::Sealed(other, sealed.outcome);
+    assert_eq!(
+        again.seal(&inputs).outcome,
+        Outcome::Reason(Reason::MeterUnavailable)
+    );
+    // No sealed group on record: the failure stands.
+    again.prior = Prior::None;
+    assert_eq!(
+        again.seal(&inputs).outcome,
+        Outcome::Reason(Reason::MeterUnavailable)
+    );
+}

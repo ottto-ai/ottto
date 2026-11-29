@@ -170,7 +170,8 @@ mod compaction_events;
 pub(crate) use compaction_events::bounded_compaction_events;
 pub use compaction_events::SnapshotCompactionEvent;
 pub(crate) use compaction_events::{
-    clear_counted_request_positions, has_counted_request_positions,
+    clear_counted_request_positions, clear_start_tokens, has_counted_request_positions,
+    has_start_tokens,
 };
 use compaction_events::{ClaudeCompactionTrigger, CodexCompactionSizes, CountedRequests};
 #[cfg(test)]
@@ -191,6 +192,7 @@ mod claude_usage_iterations_tests;
 mod codex_usage_occurrence;
 mod context_curve;
 mod session_start;
+pub(crate) use session_start::start_token_meter;
 /// Tail state codecs: each source's head and pages in the state database.
 #[cfg(unix)]
 mod tail_source;

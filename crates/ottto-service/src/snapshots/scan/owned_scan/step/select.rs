@@ -98,6 +98,8 @@ impl OwnedSourceScan {
             if let Some((context, first)) = self.sampling.as_mut().zip(side_moved) {
                 if first {
                     context.codex_side_only_first_binding += 1;
+                } else if !self.sidecar_census_complete {
+                    context.codex_side_only_reselect_incomplete_census += 1;
                 } else {
                     context.codex_side_only_reselect += 1;
                 }

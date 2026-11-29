@@ -1,18 +1,16 @@
 //! The Codex half of the previous-release per-file carry check, run only by
 //! the carry harness. The target stores Codex Tail heads whose prelude fact
-//! is version 2, a sealed start as a later build writes it, and grows one
-//! transcript. After the previous release has run on that store, the target
+//! is version 2, each start sealed by this build itself (one with a proven
+//! request-1 breakdown), and grows transcripts. After the previous release has run on that store, the target
 //! resumes the files it held, and every sealed start is still there byte for
 //! byte.
 use super::{lines, SESSION};
 use crate::durable_tail_codec::{Dec, Enc};
 use crate::snapshots::e2_pipeline_scan_fixture::E2ScanFixture;
-use crate::snapshots::session_start::SessionStartState;
-use crate::snapshots::state_v2::{self, Change, Collection};
-use crate::snapshots::tail_source::{self, codex::Codex, seam::TailBase, HeadIdentity, TailSource};
+use crate::snapshots::state_v2::{self, Collection};
+use crate::snapshots::tail_source::{self, codex::Codex, TailSource};
 use crate::snapshots::{
-    finalize_scan_after_policy, local_index_key, PreFinalization, ScanIndex, SnapshotAccumulator,
-    SnapshotSource,
+    finalize_scan_after_policy, local_index_key, ScanIndex, SnapshotAccumulator, SnapshotSource,
 };
 use crate::transcript_acquisition::ReadMode;
 use serde::{Deserialize, Serialize};
@@ -58,11 +56,29 @@ fn rollout(root: &Path, session: &str) -> PathBuf {
     root.join(format!("rollout-2026-10-18T10-00-00-{session}.jsonl"))
 }
 
+/// The PROVEN file's first turn also logs its native usage record, before
+/// the tool output, so this build proves request 1; the others prove none.
 fn session_lines(session: &str, turns: usize) -> Vec<String> {
-    lines(turns)
+    let mut lines: Vec<String> = lines(turns)
         .into_iter()
         .map(|line| line.replace(SESSION, session))
-        .collect()
+        .collect();
+    if session == PROVEN && turns > 0 {
+        let usage = serde_json::json!({"input_tokens":100,"cached_input_tokens":0,
+            "cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,
+            "total_tokens":110});
+        let native = serde_json::json!({"timestamp":"2026-10-18T10:00:00Z",
+            "type":"token_usage_record","payload":{"thread_id":session,
+            "response_id":"resp-0000","turn_id":"turn-0000","usage":usage,
+            "thread_token_usage":usage}})
+        .to_string();
+        let call = lines
+            .iter()
+            .position(|line| line.contains("\"function_call\""))
+            .expect("turn 0 calls a tool");
+        lines.insert(call + 1, native);
+    }
+    lines
 }
 
 fn write_rollout(root: &Path, session: &str, turns: usize) -> PathBuf {
@@ -135,54 +151,27 @@ fn stored(index: &ScanIndex, key: &str) -> (Format, Vec<u8>) {
     (format, prelude)
 }
 
-/// Restage `path`'s committed reduction with its prelude fact as version 2:
-/// the version 1 fields, then `sealed`. This build decodes it as it would
-/// any later build's sealed start; nothing is read from the transcript.
-fn seal(index: &ScanIndex, path: &Path, root: &Path, sealed: &[u8]) {
-    let key = local_index_key(path);
-    let route = state_v2::tail_route_path(index).unwrap().unwrap();
-    let head = state_v2::load_head(index, &key, Codex::REDUCTION_REVISION)
+/// The length-prefixed extension `key`'s committed prelude fact ends with,
+/// as this build wrote it.
+fn native_seal(index: &ScanIndex, key: &str) -> Vec<u8> {
+    let head = state_v2::load_head(index, key, Codex::REDUCTION_REVISION)
         .unwrap()
-        .unwrap();
+        .expect("committed Codex Tail head");
     let mut accumulator = SnapshotAccumulator::new(SOURCE);
-    let decoded = Codex::decode_head(head.revision, &head.body, &mut accumulator).unwrap();
-    let capture = HeadIdentity::take(&mut Dec::new(&head.body))
-        .unwrap()
-        .capture;
-    let mut written = None;
-    state_v2::load_tail(index, &key, &head, |collection, page, mut bytes| {
-        if collection == Collection::SessionFacts && page == PRELUDE {
-            assert_eq!(
-                bytes[..2],
-                [5, 1],
-                "this build writes sealed Codex starts itself: seal the fixture's \
-                 starts natively and drop this splice"
-            );
-            bytes[1] = 2;
-            bytes.extend_from_slice(sealed);
-            written = Some(bytes.clone());
-        }
+    Codex::decode_head(head.revision, &head.body, &mut accumulator).unwrap();
+    state_v2::load_tail(index, key, &head, |collection, page, bytes| {
         Codex::decode_page(collection, page, &bytes, &mut accumulator).unwrap();
         Ok(())
     })
     .unwrap();
-    let written = written.expect("a Codex prelude fact");
-    let view = PreFinalization::new(&accumulator, &decoded.report, decoded.scalars);
-    let staged = TailBase::default()
-        .stage::<Codex>(
-            &view,
-            &decoded.certificate,
-            &HeadIdentity::new(&route, SOURCE, root, path, capture),
-            Change::Reset,
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        staged.pages[&(Collection::SessionFacts, PRELUDE)],
-        written,
-        "the sealed start restages byte for byte"
+    assert!(
+        accumulator.session_start.has_sealed_codex_start(),
+        "this build seals the start: {key}"
     );
-    state_v2::stage_tail(&route, &key, staged).unwrap();
+    Enc::count_write(usize::MAX, |e| {
+        accumulator.session_start.put_sealed_codex_start(e)
+    })
+    .unwrap()
 }
 
 #[test]
@@ -194,35 +183,14 @@ fn write_codex_per_file_carry_fixture() {
     fs::create_dir_all(&parent).unwrap();
     let corpus_root = dir.join("sessions");
     fs::create_dir(&corpus_root).unwrap();
-    let len_prefixed =
-        |bytes: &[u8]| Enc::count_write(usize::MAX, |e| e.len_prefixed(bytes)).unwrap();
-    let token_state = len_prefixed(b"token state");
-    let extension = SessionStartState::codex_start_extension_for_test;
-    // Each file: its session, closed turns, whether it grows before the
-    // previous release runs, and its sealed start. One grown file's start is
-    // sealed at a layout this build does not know, the other's with a proven
-    // request-1 breakdown; the quiet file's has no proven breakdown.
-    let files = [
-        (
-            GROWN,
-            3,
-            true,
-            extension(2, 1, 2, None, b"what a later layout appends"),
-        ),
-        (
-            PROVEN,
-            3,
-            true,
-            extension(1, 1, 1, Some((7, 3, Some(2), None)), &token_state),
-        ),
-        (QUIET, 2, false, extension(1, 1, 2, None, &token_state)),
-    ];
-    let (mut tail_keys, mut turns, mut sealed, mut growing) =
-        (Vec::new(), BTreeMap::new(), BTreeMap::new(), Vec::new());
-    for (session, count, grows, start) in files {
+    // Each file: its session, closed turns, and whether it grows before the
+    // previous release runs. This build seals every start itself; PROVEN's
+    // with a proven request-1 breakdown, the others' with none.
+    let files = [(GROWN, 3, true), (PROVEN, 3, true), (QUIET, 2, false)];
+    let (mut tail_keys, mut turns, mut growing) = (Vec::new(), BTreeMap::new(), Vec::new());
+    for (session, count, grows) in files {
         let key = local_index_key(&write_rollout(&corpus_root, session, count));
         turns.insert(key.clone(), count);
-        sealed.insert(key.clone(), len_prefixed(&start));
         if grows {
             growing.push(key.clone());
         }
@@ -235,22 +203,17 @@ fn write_codex_per_file_carry_fixture() {
         tail_keys,
         corpus_root,
         support,
-        sealed,
+        sealed: BTreeMap::new(),
     };
     let index =
         ScanIndex::load_for_snapshot_source(&manifest.index_path, SOURCE, &manifest.support)
             .unwrap();
     assert!(state_v2::published(&manifest.index_path).unwrap());
-    let mut index = scan_and_save(&E2ScanFixture::default(), &manifest, index);
-    for key in &manifest.tail_keys {
-        seal(
-            &index,
-            Path::new(key),
-            &manifest.corpus_root,
-            &manifest.sealed[key],
-        );
+    let index = scan_and_save(&E2ScanFixture::default(), &manifest, index);
+    for key in manifest.tail_keys.clone() {
+        let sealed = native_seal(&index, &key);
+        manifest.sealed.insert(key, sealed);
     }
-    index.save(&manifest.index_path).unwrap();
     let formats: BTreeMap<_, _> = manifest
         .tail_keys
         .iter()
