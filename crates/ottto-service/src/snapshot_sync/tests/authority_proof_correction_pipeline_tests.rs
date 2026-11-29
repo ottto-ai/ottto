@@ -3246,7 +3246,7 @@ fn sidecar_only_revision_move_then_a_held_page_keeps_no_op_members_owed() {
 /// account-hold release (no retained custody), restores the owner proof of
 /// `released` and runs one generation with `upload`. Returns that
 /// generation's pages and the first one that parsed every released member.
-fn apc_f1_hold_then_release(
+fn apc_hold_then_release(
     fixture: &ApcFixture,
     grant: &ApcGrant,
     held: &BTreeSet<String>,
@@ -3301,7 +3301,7 @@ fn apc_f1_hold_then_release(
 /// saved revision after its drain. Each stays owed under the same proof with
 /// its pre-drain pair in the saved index reloaded from disk (the restart),
 /// and the page is not fully settled.
-fn apc_f1_released_members_stay_owed(
+fn apc_released_members_stay_owed(
     page: &ApcPage,
     grant: &ApcGrant,
     released: &BTreeSet<String>,
@@ -3343,7 +3343,7 @@ fn apc_f1_released_members_stay_owed(
 /// without its prior body tuple, so the body may be offered again (this
 /// harness keeps no durable upload ledger between accepting pages), but only
 /// the same exact body: tokens and cost are unchanged.
-fn apc_f1_redrain(
+fn apc_redrain(
     fixture: &ApcFixture,
     hour: u32,
     later: &[ApcPage],
@@ -3410,20 +3410,19 @@ fn apc_f1_redrain(
 /// At the production `e2` gate (ON), on an owed pre-flip correction
 /// (`ApcFixture::pre_flip_grant`). With the wrong order, the restore runs
 /// before the release, carries the drain and clears the record, so
-/// `apc_f1_released_members_stay_owed` panics "the record is kept".
+/// `apc_released_members_stay_owed` panics "the record is kept".
 #[test]
 #[serial(source_manifests)]
-fn f1_released_account_hold_clear_keeps_the_last_owed_member_owed() {
+fn released_account_hold_clear_keeps_the_last_owed_member_owed() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
     let _legacy = crate::snapshots::claude_request_identity::PreCutoverEvidenceForTest::enter();
     let _source_manifests = SourceManifestTestGuard::new();
-    let fixture = ApcFixture::new("claude-authority-proof-correction-f1-last", true);
+    let fixture = ApcFixture::new("claude-authority-proof-correction-hold-last", true);
     let grant = fixture.pre_flip_grant();
     // Agent a's note after the delivery changed its body, so its correction
     // needs an exact ACK.
     let held = BTreeSet::from([apc_member_session(Some(APC_AGENTS[0]))]);
-    let (pages, release) =
-        apc_f1_hold_then_release(&fixture, &grant, &held, &held, ApcUpload::Accept);
+    let (pages, release) = apc_hold_then_release(&fixture, &grant, &held, &held, ApcUpload::Accept);
     let page = &pages[release];
     let transition = ApcFixture::check(page, "release page");
     assert!(transition.granted.is_none() && !transition.failed);
@@ -3441,13 +3440,13 @@ fn f1_released_account_hold_clear_keeps_the_last_owed_member_owed() {
         .and_then(|record| record.correction)
         .expect("owed before the release");
     assert_eq!(owed_before, held, "the released member is the last owed");
-    apc_f1_released_members_stay_owed(page, &grant, &held, "last owed");
+    apc_released_members_stay_owed(page, &grant, &held, "last owed");
     assert_eq!(
         page.record().and_then(|record| record.correction),
         Some((grant.proof.clone(), held.clone())),
         "the re-bound record owes only the released member"
     );
-    apc_f1_redrain(
+    apc_redrain(
         &fixture,
         grant.hour + 3,
         &pages[release + 1..],
@@ -3468,11 +3467,11 @@ fn f1_released_account_hold_clear_keeps_the_last_owed_member_owed() {
 /// The last-owed and permanent-refusal cases distinguish the ordering.
 #[test]
 #[serial(source_manifests)]
-fn f1_released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() {
+fn released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
     let _legacy = crate::snapshots::claude_request_identity::PreCutoverEvidenceForTest::enter();
     let _source_manifests = SourceManifestTestGuard::new();
-    let fixture = ApcFixture::new("claude-authority-proof-correction-f1-owed", true);
+    let fixture = ApcFixture::new("claude-authority-proof-correction-hold-owed", true);
     let grant = fixture.pre_flip_grant();
     let released = BTreeSet::from([apc_member_session(Some(APC_AGENTS[1]))]);
     let still_held = apc_member_session(None);
@@ -3482,7 +3481,7 @@ fn f1_released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() 
         .chain([still_held.clone()])
         .collect::<BTreeSet<_>>();
     let (pages, release) =
-        apc_f1_hold_then_release(&fixture, &grant, &held, &released, ApcUpload::Accept);
+        apc_hold_then_release(&fixture, &grant, &held, &released, ApcUpload::Accept);
     let page = &pages[release];
     let transition = ApcFixture::check(page, "release page");
     assert!(transition.granted.is_none() && !transition.failed);
@@ -3508,13 +3507,13 @@ fn f1_released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() 
         }
         accepted.extend(entities);
     }
-    apc_f1_released_members_stay_owed(page, &grant, &released, "no-op beside a held member");
+    apc_released_members_stay_owed(page, &grant, &released, "no-op beside a held member");
     let (_, owed) = page
         .record()
         .and_then(|record| record.correction)
         .expect("owed");
     assert!(owed.contains(&still_held), "the held member stays owed");
-    apc_f1_redrain(
+    apc_redrain(
         &fixture,
         grant.hour + 3,
         &pages[release + 1..],
@@ -3538,20 +3537,20 @@ fn f1_released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() 
 /// At the production `e2` gate (ON), on an owed pre-flip correction
 /// (`ApcFixture::pre_flip_grant`). With the wrong order, the drain never
 /// reaches the restore and clears the record, so
-/// `apc_f1_released_members_stay_owed` panics "the record is kept".
+/// `apc_released_members_stay_owed` panics "the record is kept".
 #[test]
 #[serial(source_manifests)]
 // A rejected entity records Poisoned in the shared client_report counters.
 #[serial(client_report)]
-fn f1_released_account_hold_clear_keeps_a_permanent_refusal_drain_owed() {
+fn released_account_hold_clear_keeps_a_permanent_refusal_drain_owed() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
     let _legacy = crate::snapshots::claude_request_identity::PreCutoverEvidenceForTest::enter();
     let _source_manifests = SourceManifestTestGuard::new();
-    let fixture = ApcFixture::new("claude-authority-proof-correction-f1-permanent", true);
+    let fixture = ApcFixture::new("claude-authority-proof-correction-hold-permanent", true);
     let grant = fixture.pre_flip_grant();
     // Agent a's changed body is offered, so the server can refuse it.
     let held = BTreeSet::from([apc_member_session(Some(APC_AGENTS[0]))]);
-    let (pages, release) = apc_f1_hold_then_release(
+    let (pages, release) = apc_hold_then_release(
         &fixture,
         &grant,
         &held,
@@ -3573,7 +3572,7 @@ fn f1_released_account_hold_clear_keeps_a_permanent_refusal_drain_owed() {
             .index
             .accepted_snapshot_fingerprint_recorded(fingerprint));
     }
-    apc_f1_released_members_stay_owed(page, &grant, &held, "permanent refusal");
+    apc_released_members_stay_owed(page, &grant, &held, "permanent refusal");
     let owes_held = |page: &ApcPage| {
         page.record()
             .and_then(|record| record.correction)
