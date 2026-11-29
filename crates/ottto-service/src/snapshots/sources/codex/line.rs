@@ -521,8 +521,10 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
                 .and_then(crate::snapshots::codex_usage_occurrence::codex_pairing_literal);
             let set_first_turn =
                 first_turn_unset && accumulator.first_turn_context_tokens.is_some();
+            // The row's own model as usage admission reads it.
             let model = string_at(value, &["token_count", "info", "model"])
                 .or_else(|| string_at(value, &["payload", "info", "model"]))
+                .or_else(|| string_at(value, &["payload", "model"]))
                 .map(|model| crate::snapshots::session_start::codex_model_index(&model));
             accumulator.session_start.note_codex_request(
                 last_usage,
