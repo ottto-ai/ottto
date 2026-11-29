@@ -594,13 +594,31 @@ impl McpRoster {
         }
     }
 
-    pub(super) fn into_rows(mut self, full_measured: bool) -> (LocalRosterRows, bool) {
+    pub(super) fn into_rows(
+        mut self,
+        full_measured: bool,
+        instructions_total: Option<u64>,
+    ) -> (LocalRosterRows, bool) {
+        // The attachments can precede an abandoned opening. When the
+        // request's measured section is smaller, the per-server attribution
+        // is unproven. A missing request alone does not disprove the deltas.
+        let instructions_conflict = instructions_total.is_some_and(|total| {
+            self.rows
+                .rows
+                .iter()
+                .filter_map(|row| row.metrics.instructions_chars)
+                .fold(0, u64::saturating_add)
+                > total
+        });
         for row in &mut self.rows.rows {
             let metrics = &mut row.metrics;
             if full_measured {
                 metrics.full_count.get_or_insert(0);
                 metrics.full_chars.get_or_insert(0);
                 metrics.instructions_chars.get_or_insert(0);
+            }
+            if instructions_conflict {
+                metrics.instructions_chars = None;
             }
             if self.names_saturated {
                 metrics.deferred_count = None;

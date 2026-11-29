@@ -1915,8 +1915,10 @@ impl SessionStartState {
             ] = counted_sizes.unwrap_or_default();
         }
         if let Some(roster) = self.mcp_roster {
-            (start.mcp_roster_rows, start.mcp_roster_changed) =
-                roster.into_rows(start.start_chars_mcp_schemas.is_some());
+            (start.mcp_roster_rows, start.mcp_roster_changed) = roster.into_rows(
+                start.start_chars_mcp_schemas.is_some(),
+                start.start_chars_mcp_instructions,
+            );
         }
         start.into_measured()
     }

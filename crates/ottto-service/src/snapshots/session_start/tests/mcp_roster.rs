@@ -178,9 +178,25 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
     assert!(finish(inherited, true, false, true)
         .get("start_mcp_servers")
         .is_none());
+    let mut unbound_instructions = state.clone();
+    attach(
+        &mut unbound_instructions,
+        0,
+        json!({"type":"mcp_instructions_delta",
+        "addedNames":["docs"], "addedBlocks":["## docs\nUse the search tool."]}),
+    );
     observe_system(&mut state, "Unpartitioned system.");
-    state.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
-    state.observe_claude_line(&closing_request(), 0, None);
+    observe_system(&mut unbound_instructions, "Unpartitioned system.");
+    let shape = opening_shape(vec![json!({"name":"Read"})]);
+    for state in [&mut state, &mut unbound_instructions] {
+        state.observe_claude_line(&shape, 0, None);
+        state.observe_claude_line(&closing_request(), 0, None);
+    }
+    let mismatched = finish(unbound_instructions, true, false, true);
+    assert_eq!(mismatched["start_chars_mcp_instructions"], 0);
+    assert!(named(&mismatched, "docs")
+        .get("instructions_chars")
+        .is_none());
     let wire = finish(state.clone(), true, false, false);
     assert!(wire.get("start_mcp_servers").is_none());
     assert!(wire.get("start_mcp_servers_method").is_none());
