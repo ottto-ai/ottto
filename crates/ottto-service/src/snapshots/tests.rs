@@ -10490,7 +10490,7 @@ fn claude_compaction_events_take_owned_sizes_and_trigger() {
         claude_sized_request("2026-10-20T10:03:00Z", "req_s3", 0),
         claude_sized_request("2026-10-20T10:04:00Z", "req_s4", 30_000),
         claude_sized_request("2026-10-20T10:05:00Z", "req_s5", 150_000),
-        // 55 idle minutes before an automatic compaction: idle.
+        // An automatic compaction keeps its trigger across a break.
         claude_sized_boundary("2026-10-20T11:00:00Z", "auto"),
         claude_sized_request("2026-10-20T11:00:30Z", "req_s6", 40_000),
         // Claude Code's own idle marker.
@@ -10534,7 +10534,7 @@ fn claude_compaction_events_take_owned_sizes_and_trigger() {
                 Some(150_000),
                 Some(40_000),
                 3,
-                Some("idle")
+                Some("auto")
             ),
             event(
                 "2026-10-20T11:01:00Z",

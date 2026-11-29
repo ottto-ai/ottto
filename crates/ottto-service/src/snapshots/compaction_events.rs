@@ -47,8 +47,8 @@ pub struct SnapshotCompactionEvent {
     /// the first one and wherever `before` is not proven to be the last one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_index: Option<u64>,
-    /// Closed values `auto`, `manual` or `idle` (Claude Code only). Codex
-    /// states no trigger, so its events never carry one.
+    /// Closed Claude Code values: `auto`, `manual`, `idle` or `manual_after_break`.
+    /// `idle` means Claude Code reused a summary written while the user was away.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
 }
@@ -185,14 +185,12 @@ pub(crate) fn bounded_compaction_events(
     }
 }
 
-/// Gap between a Claude Code automatic compaction and the last owned request
-/// before it that marks the compaction idle. Claude Code compacts an idle
-/// session shortly before its one-hour prompt cache expires (about 54 minutes
-/// observed); a transcript marker saying `idle` wins when present.
-const CLAUDE_IDLE_COMPACTION_GAP_SECONDS: i64 = 50 * 60;
+/// A `/compact` at least an hour after the latest reply re-reads the whole
+/// conversation because the one-hour prompt cache has expired.
+const CLAUDE_COMPACTION_BREAK_SECONDS: i64 = 60 * 60;
 
-/// `compactMetadata.trigger` of a Claude Code `compact_boundary`, read on the
-/// boundary line only. Unknown values stay `None`. Local: never uploaded
+/// Trigger observed on a Claude Code `compact_boundary`. A precomputed
+/// summary maps to `Idle`; otherwise unknown markers stay `None`. Never uploaded
 /// except where the upload contract already carries it (the closed string
 /// from `wire`); persisted only in the local durable-tail store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,25 +294,25 @@ pub(in crate::snapshots) fn claude_compaction_events<'a>(
         }
         let gap = &mut gaps[cuts.partition_point(|cut| *cut <= request.sequence)];
         gap.counted += 1;
-        if !matches!(gap.last, Some((sequence, ..)) if sequence >= request.sequence) {
-            gap.last = Some((
-                request.sequence,
-                request.effective_input_context,
-                request.timestamp.as_deref(),
-            ));
+        gap.latest_at = gap
+            .latest_at
+            .max(request.timestamp.as_deref().and_then(parse_rfc3339));
+        if !matches!(gap.last, Some((sequence, _)) if sequence >= request.sequence) {
+            gap.last = Some((request.sequence, request.effective_input_context));
         }
         if !matches!(gap.first, Some((sequence, _)) if sequence <= request.sequence) {
             gap.first = Some((request.sequence, request.effective_input_context));
         }
     }
-    // before[k]: the latest request at or before gap k, and how many requests
-    // those gaps hold; after[k]: the earliest request in gap k + 1 or later.
+    // before[k]: the last request by sequence, count and max timestamp through
+    // gap k; after[k]: the first request by sequence in gap k + 1 or later.
     let mut before = Vec::with_capacity(cuts.len());
-    let (mut latest, mut counted) = (None, 0_u64);
+    let (mut latest, mut counted, mut latest_at) = (None, 0_u64, None);
     for gap in &gaps[..cuts.len()] {
         latest = gap.last.or(latest);
         counted += gap.counted;
-        before.push((latest, counted));
+        latest_at = latest_at.max(gap.latest_at);
+        before.push((latest, counted, latest_at));
     }
     let total = counted + gaps[cuts.len()].counted;
     let mut after = vec![None; cuts.len()];
@@ -328,21 +326,13 @@ pub(in crate::snapshots) fn claude_compaction_events<'a>(
         .into_iter()
         .map(|(at, observation)| {
             let cut = cuts.partition_point(|cut| *cut < observation.response_count_before);
-            let (before, counted) = before[cut];
-            let trigger = match observation.trigger {
-                Some(ClaudeCompactionTrigger::Auto)
-                    if idle_gap(before.and_then(|(_, _, timestamp)| timestamp), at) =>
-                {
-                    Some(ClaudeCompactionTrigger::Idle)
-                }
-                trigger => trigger,
-            };
+            let (before, counted, latest_at) = before[cut];
             SnapshotCompactionEvent {
                 at: at.to_string(),
-                before: before.map(|(_, context, _)| context),
+                before: before.map(|(_, context)| context),
                 after: after[cut].map(|(_, context)| context),
                 request_index: (counted > 0).then_some(counted),
-                trigger: trigger.map(|trigger| trigger.wire().to_string()),
+                trigger: claude_wire_trigger(observation.trigger, latest_at, at).map(str::to_owned),
             }
         })
         .collect();
@@ -399,23 +389,38 @@ impl<'a, T> NewestDistinctAt<'a, T> {
     }
 }
 
-/// The owned requests of one gap between compactions that the sizes need:
-/// the last one (with its time, for the idle rule), the first one and how
-/// many there are.
+/// Counted owned requests in one gap: the first and last by sequence, the
+/// count, and the latest timestamp for the break rule.
 #[derive(Debug, Clone, Copy, Default)]
-struct ClaudeRequestGap<'a> {
-    last: Option<(u64, u64, Option<&'a str>)>,
+struct ClaudeRequestGap {
+    last: Option<(u64, u64)>,
     first: Option<(u64, u64)>,
     counted: u64,
+    latest_at: Option<OffsetDateTime>,
 }
 
-fn idle_gap(last_request_at: Option<&str>, compaction_at: &str) -> bool {
-    let parse = |value: &str| OffsetDateTime::parse(value, &Rfc3339).ok();
+fn claude_wire_trigger(
+    trigger: Option<ClaudeCompactionTrigger>,
+    last_request_at: Option<OffsetDateTime>,
+    at: &str,
+) -> Option<&'static str> {
+    match trigger? {
+        ClaudeCompactionTrigger::Manual if follows_break(last_request_at, at) => {
+            Some("manual_after_break")
+        }
+        trigger => Some(trigger.wire()),
+    }
+}
+
+fn parse_rfc3339(value: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339).ok()
+}
+
+fn follows_break(last_request_at: Option<OffsetDateTime>, compaction_at: &str) -> bool {
     last_request_at
-        .and_then(parse)
-        .zip(parse(compaction_at))
+        .zip(parse_rfc3339(compaction_at))
         .is_some_and(|(last, compaction)| {
-            (compaction - last).whole_seconds() >= CLAUDE_IDLE_COMPACTION_GAP_SECONDS
+            (compaction - last).whole_seconds() >= CLAUDE_COMPACTION_BREAK_SECONDS
         })
 }
 
@@ -612,22 +617,22 @@ mod tests {
                 continue;
             }
             let gap = &mut gaps[cuts.partition_point(|cut| *cut <= request.sequence)];
-            if !matches!(gap.last, Some((sequence, ..)) if sequence >= request.sequence) {
-                gap.last = Some((
-                    request.sequence,
-                    request.effective_input_context,
-                    request.timestamp.as_deref(),
-                ));
+            gap.latest_at = gap
+                .latest_at
+                .max(request.timestamp.as_deref().and_then(parse_rfc3339));
+            if !matches!(gap.last, Some((sequence, _)) if sequence >= request.sequence) {
+                gap.last = Some((request.sequence, request.effective_input_context));
             }
             if !matches!(gap.first, Some((sequence, _)) if sequence <= request.sequence) {
                 gap.first = Some((request.sequence, request.effective_input_context));
             }
         }
         let mut before = Vec::new();
-        let mut latest = None;
+        let (mut latest, mut latest_at) = (None, None);
         for gap in &gaps[..cuts.len()] {
             latest = gap.last.or(latest);
-            before.push(latest);
+            latest_at = latest_at.max(gap.latest_at);
+            before.push((latest, latest_at));
         }
         let mut after = vec![None; cuts.len()];
         let mut earliest = None;
@@ -639,21 +644,14 @@ mod tests {
             .into_iter()
             .map(|(at, observation)| {
                 let cut = cuts.partition_point(|cut| *cut < observation.response_count_before);
-                let before = before[cut];
-                let trigger = match observation.trigger {
-                    Some(ClaudeCompactionTrigger::Auto)
-                        if idle_gap(before.and_then(|(_, _, timestamp)| timestamp), at) =>
-                    {
-                        Some(ClaudeCompactionTrigger::Idle)
-                    }
-                    trigger => trigger,
-                };
+                let (before, latest_at) = before[cut];
                 SnapshotCompactionEvent {
                     at: at.to_string(),
-                    before: before.map(|(_, context, _)| context),
+                    before: before.map(|(_, context)| context),
                     after: after[cut].map(|(_, context)| context),
                     request_index: None,
-                    trigger: trigger.map(|trigger| trigger.wire().to_string()),
+                    trigger: claude_wire_trigger(observation.trigger, latest_at, at)
+                        .map(str::to_owned),
                 }
             })
             .collect();
@@ -949,18 +947,24 @@ mod tests {
         assert_eq!(events.last().unwrap().after, None);
     }
 
+    /// [behaviour] The wire event carries known triggers and omits missing fields.
     #[test]
     fn event_wire_omits_unknown_sizes_and_trigger() {
-        let event = SnapshotCompactionEvent {
-            at: at(1),
-            before: Some(240_000),
-            after: None,
-            request_index: None,
-            trigger: None,
-        };
-        assert_eq!(
-            serde_json::to_string(&event).unwrap(),
-            r#"{"at":"2026-10-21T10:00:01Z","before":240000}"#
-        );
+        for (trigger, expected) in [
+            (None, r#"{"at":"2026-10-21T10:00:01Z","before":240000}"#),
+            (
+                Some("manual_after_break"),
+                r#"{"at":"2026-10-21T10:00:01Z","before":240000,"trigger":"manual_after_break"}"#,
+            ),
+        ] {
+            let event = SnapshotCompactionEvent {
+                at: at(1),
+                before: Some(240_000),
+                after: None,
+                request_index: None,
+                trigger: trigger.map(str::to_owned),
+            };
+            assert_eq!(serde_json::to_string(&event).unwrap(), expected);
+        }
     }
 }
