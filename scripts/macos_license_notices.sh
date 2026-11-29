@@ -107,8 +107,10 @@ ottto_copy_app_license_notices() {
 }
 
 # ottto_stage_license_archive <repo-root> <executable> <new-stage-directory>
-# Fills a new directory with the executable (bytes and mode kept) and the
-# notices; zip its contents, not the directory, so they sit at the zip root.
+# Fills a new directory with the executable (bytes kept, mode set to 0755) and
+# the notices (0644); zip its contents, not the directory, so they sit at the
+# zip root. The modes are set here, not inherited, so the umask that built the
+# files never reaches the ZIP.
 ottto_stage_license_archive() {
   local root="$1"
   local executable="$2"
@@ -122,6 +124,8 @@ ottto_stage_license_archive() {
     return 1
   fi
   mkdir "$stage" &&
+    chmod 0755 "$stage" &&
     cp -p "$executable" "$stage/$(basename "$executable")" &&
+    chmod 0755 "$stage/$(basename "$executable")" &&
     ottto_copy_rust_license_notices "$root" "$stage"
 }

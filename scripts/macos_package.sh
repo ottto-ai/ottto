@@ -694,6 +694,11 @@ fi
 # Resources are final before signing: the listed Companion files and the
 # license files.
 ottto_macos_check_app_resources "$APP_RESOURCES"
+# Exact modes before the privacy gate records the files: the release runner's
+# umask 077 would otherwise ship 0700 executables and folders.
+if [[ "$PACKAGE_STAGE" != "finish" ]]; then
+  ottto_release_normalize_modes "$APP_BUNDLE" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"
+fi
 if [[ "$PACKAGE_STAGE" == "prepare" ]]; then
   # The dSYM UUID does not change when the app is signed.
   ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
