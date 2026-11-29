@@ -938,9 +938,8 @@ fn resume_after(
     let attempt_id = request_id.and(result.attempt_id.as_deref());
     if result.read_failed {
         explain_failed_read(error, request_id.is_some());
-        if request_id.is_none() {
-            return None;
-        }
+        // A read that ended the attempt gets no resume command.
+        request_id?;
     }
     Some(resume(args, mode, error, request_id, attempt_id))
 }
