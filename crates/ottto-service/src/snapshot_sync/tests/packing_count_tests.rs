@@ -673,6 +673,16 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
         }
         low
     };
+    // The preflight validates a whole body: carry the parsed start on the
+    // valid fixture item, with its fingerprint and no chart positions.
+    let open = {
+        let mut carrier = crate::snapshots::cache_adapter_tests::cache_fixture_item();
+        crate::snapshots::clear_counted_request_positions(&mut carrier);
+        carrier.session_start = open.session_start.clone();
+        carrier.snapshot_fingerprint =
+            crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &carrier);
+        carrier
+    };
     let mut bare = open.clone();
     bare.session_start
         .as_deref_mut()
