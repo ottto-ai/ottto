@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/macos_release_paths.sh
 source "$SCRIPT_DIR/macos_release_paths.sh"
+# shellcheck source=scripts/macos_release_archive.sh
+source "$SCRIPT_DIR/macos_release_archive.sh"
 
 MANIFEST=""
 KEYCHAIN_PROFILE="${OTTTO_NOTARY_PROFILE:-}"
@@ -535,6 +537,9 @@ while IFS= read -r artifact; do
       # Staple the nested Sparkle helper bundles before rebuilding the DMG so the
       # shipped DMG carries an app whose copied-out updater passes Gatekeeper offline.
       staple_nested_sparkle "$verification_path"
+      # Signing and stapling created the seals and staple tickets under the
+      # build umask; set the shipped modes again (modes are not sealed).
+      ottto_release_normalize_modes "$verification_path"
       rebuild_dmg_from_app "$verification_path" "$path"
       if [[ "$PRIVACY_GATE" == "true" ]]; then
         privacy_seal "$role" "$manifest_dir"

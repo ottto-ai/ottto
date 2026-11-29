@@ -713,6 +713,9 @@ sign_code "$OUTPUT_DIR/ottto"
 sign_code "$OUTPUT_DIR/ottto-service"
 sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
 sign_companion "$APP_BUNDLE"
+# codesign created _CodeSignature under the build umask; set the shipped modes
+# again (modes are not part of the seal, and the gate's record was already checked).
+ottto_release_normalize_modes "$APP_BUNDLE"
 expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
 if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
   echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
