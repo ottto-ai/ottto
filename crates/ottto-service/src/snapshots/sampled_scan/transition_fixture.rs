@@ -791,6 +791,14 @@ pub(crate) mod money_oracle {
             _ => false,
         };
         let cold_has = BREAKDOWN.iter().any(|key| start.contains_key(*key));
+        if !cold_has && cold_unproven {
+            assert!(
+                base_rule,
+                "a kept v1 split {:?} the cold read omits must be the base split {expected:?} \
+                 (first-turn total {first_turn:?})",
+                (field(BREAKDOWN[0]), field(BREAKDOWN[1]))
+            );
+        }
         if !cold_has && cold_unproven && base_rule {
             for key in BREAKDOWN {
                 if let Some(value) = kept.get(key) {
