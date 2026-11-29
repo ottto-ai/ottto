@@ -678,6 +678,9 @@ fn codex_legacy_growth_recounts_cold_v2() {
             .join("\n")
             + "\n"),
     );
+    let _split = oracle::money_oracle::expect_v1_base_split(
+        oracle::money_oracle::base_first_request_split(&paged.path),
+    );
     let scanner = E2ScanFixture::default();
     let before = counters::total("tail_reconstruct", "incompatible_counting_version");
     sampled_scan::codex_cursor::with_test_limits(2048, 1024, 64, || {
