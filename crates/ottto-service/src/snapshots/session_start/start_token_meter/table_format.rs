@@ -1,18 +1,18 @@
-// The o200k rank table's byte format, shared by `build.rs` (which writes it)
-// and the meter (which reads it in place). Both include this file, so the
-// hash and layout cannot drift apart.
-//
-// Layout, all integers little-endian:
-// - header (`HEADER_BYTES`): `MAGIC`, then u32 `FORMAT`, u32 `HASH`,
-//   u32 rank count, u32 slot count (a power of two), u32 arena length;
-// - slots (slot count x `SLOT_BYTES`): one u32 each, `EMPTY` when free,
-//   else the rank in the low `RANK_BITS` bits and the hash's top
-//   `32 - RANK_BITS` bits (the tag) above it;
-// - offsets ((rank count + 1) x 4): u32 arena offset of each rank's bytes, by
-//   rank, then the arena length (a rank's bytes end where the next begin);
-// - arena: every token's bytes, in rank order.
-//
-// A rank's slot is found by linear probing from `hash & (slots - 1)`.
+//! The o200k rank table's byte format, shared by `build.rs` (which writes it)
+//! and the meter (which reads it in place). Both include this file, so the
+//! hash and layout cannot drift apart.
+//!
+//! Layout, all integers little-endian:
+//! - header (`HEADER_BYTES`): `MAGIC`, then u32 `FORMAT`, u32 `HASH`,
+//!   u32 rank count, u32 slot count (a power of two), u32 arena length;
+//! - slots (slot count x `SLOT_BYTES`): one u32 each, `EMPTY` when free,
+//!   else the rank in the low `RANK_BITS` bits and the hash's top
+//!   `32 - RANK_BITS` bits (the tag) above it;
+//! - offsets ((rank count + 1) x 4): u32 arena offset of each rank's bytes, by
+//!   rank, then the arena length (a rank's bytes end where the next begin);
+//! - arena: every token's bytes, in rank order.
+//!
+//! A rank's slot is found by linear probing from `hash & (slots - 1)`.
 
 pub(crate) const MAGIC: [u8; 4] = *b"OTK1";
 pub(crate) const FORMAT: u32 = 2;

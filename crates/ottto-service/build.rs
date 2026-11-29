@@ -1,6 +1,6 @@
 #[path = "build/o200k_table.rs"]
 mod o200k_table;
-#[path = "src/start_token_meter/table_format.rs"]
+#[path = "src/snapshots/session_start/start_token_meter/table_format.rs"]
 mod table_format;
 
 fn main() {
@@ -42,7 +42,9 @@ fn main() {
     // The start-token meter's o200k table: regenerated only when its
     // generator or format changes (or the tiktoken-rs build dependency).
     println!("cargo:rerun-if-changed=build/o200k_table.rs");
-    println!("cargo:rerun-if-changed=src/start_token_meter/table_format.rs");
+    println!(
+        "cargo:rerun-if-changed=src/snapshots/session_start/start_token_meter/table_format.rs"
+    );
     o200k_table::generate(std::path::Path::new(
         &std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"),
     ));

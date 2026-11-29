@@ -27,6 +27,7 @@ use crate::composition_kinds::split_mcp_name;
 use crate::snapshots::UsageTotals;
 
 mod codex_tokens;
+pub(crate) mod start_token_meter;
 pub(in crate::snapshots) use codex_tokens::CodexStartTokens;
 use serde::Serialize;
 use serde_json::Value;

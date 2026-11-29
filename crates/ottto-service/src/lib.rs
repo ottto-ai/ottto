@@ -71,7 +71,7 @@ pub mod snapshot_sync;
 pub mod snapshot_watcher;
 pub mod snapshots;
 mod source_rotation;
-pub(crate) mod start_token_meter;
+pub(crate) use snapshots::start_token_meter;
 pub mod telemetry_attach;
 #[cfg(test)]
 mod test_effects;

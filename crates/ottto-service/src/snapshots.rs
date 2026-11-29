@@ -192,6 +192,7 @@ mod claude_usage_iterations_tests;
 mod codex_usage_occurrence;
 mod context_curve;
 mod session_start;
+pub(crate) use session_start::start_token_meter;
 /// Tail state codecs: each source's head and pages in the state database.
 #[cfg(unix)]
 mod tail_source;

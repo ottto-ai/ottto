@@ -1242,22 +1242,6 @@ fn other_wire(source: SnapshotSource, scan: &SourceScanResult) -> Vec<u8> {
     validate_snapshot_batch_request(&wire).unwrap();
     canonical(&wire)
 }
-/// `cold` with each start's token reason taken from `kept` where `kept`
-/// sends `counted_before_update` (see [`kept_v1_start_difference`]).
-fn kept_counted_before_update(kept: &[u8], cold: &[u8]) -> Vec<u8> {
-    let kept: Value = serde_json::from_slice(kept).unwrap();
-    let mut cold: Value = serde_json::from_slice(cold).unwrap();
-    let pairs = cold["snapshots"]
-        .as_array_mut()
-        .into_iter()
-        .flatten()
-        .zip(kept["snapshots"].as_array().into_iter().flatten());
-    for (cold, kept) in pairs {
-        kept_v1_start_difference(cold, kept);
-    }
-    canonical(&cold)
-}
-
 fn codex_case(legacy: bool, content: bool) {
     let name = match (legacy, content) {
         (true, false) => "codex_legacy_acked_sticky",
@@ -1335,17 +1319,8 @@ fn codex_case(legacy: bool, content: bool) {
         "a restarted Codex owner continues from the same committed heads"
     );
     assert!(tail_index.files.values().all(|e| e.codex_counting_v2));
-    let (a, b) = (other_wire(source, &tail), other_wire(source, &full));
+    let (a, b) = kept_v1_pair(legacy, other_wire(source, &tail), other_wire(source, &full));
     let d = other_wire(source, &restored);
-    // The historical (non-counting) head began this start: the routes that
-    // keep its stored state keep `counted_before_update` and today's
-    // breakdown, while this cold Full (no stored state) derives it fresh.
-    // That is the one difference allowed; every other byte must match.
-    let b = if legacy {
-        kept_counted_before_update(&a, &b)
-    } else {
-        b
-    };
     assert_eq!(a, b);
     assert_eq!(d, b, "restarted envelope differs from cold Full");
     assert_eq!(d, a, "restarted envelope differs from the RAM arm");
@@ -4568,62 +4543,4 @@ fn conflict_then_append() {
 
 mod forced_twin_tail_tests {
     include!("forced_twin_tail_tests.rs");
-}
-
-/// A start an earlier build began keeps `counted_before_update` and today's
-/// first-request rule (the base predicate) on a route that resumes or
-/// re-reads its stored state; a cold read derives it fresh. Set aside the
-/// reason; the breakdown stays compared, and the cold read may omit it only
-/// where its own pairing failed and the kept one is the base rule's
-/// (uncached + read == the first-turn total, no cache writes).
-fn kept_v1_start_difference(cold: &mut Value, kept_snapshot: &Value) {
-    let Some(kept) = kept_snapshot
-        .get("session_start")
-        .and_then(Value::as_object)
-    else {
-        return;
-    };
-    if kept.get("start_tokens_unavailable").and_then(Value::as_str) != Some("counted_before_update")
-    {
-        return;
-    }
-    let first_turn = kept_snapshot
-        .get("first_turn_context_tokens")
-        .and_then(Value::as_u64);
-    let Some(start) = cold.get_mut("session_start").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let cold_unproven = start
-        .get("start_tokens_unavailable")
-        .and_then(Value::as_str)
-        == Some("request1_unproven");
-    start.retain(|key, _| !key.starts_with("start_tokens_"));
-    for (key, value) in kept {
-        if key.starts_with("start_tokens_") {
-            start.insert(key.clone(), value.clone());
-        }
-    }
-    const BREAKDOWN: [&str; 4] = [
-        "first_request_uncached_input_tokens",
-        "first_request_cache_read_tokens",
-        "first_request_cache_write_5m_tokens",
-        "first_request_cache_write_1h_tokens",
-    ];
-    let field = |key: &str| kept.get(key).and_then(Value::as_u64);
-    let base_rule = match (field(BREAKDOWN[0]), field(BREAKDOWN[1]), first_turn) {
-        (Some(uncached), Some(read), Some(total)) => {
-            uncached.checked_add(read) == Some(total)
-                && !kept.contains_key(BREAKDOWN[2])
-                && !kept.contains_key(BREAKDOWN[3])
-        }
-        _ => false,
-    };
-    let cold_has = BREAKDOWN.iter().any(|key| start.contains_key(*key));
-    if !cold_has && cold_unproven && base_rule {
-        for key in BREAKDOWN {
-            if let Some(value) = kept.get(key) {
-                start.insert(key.to_string(), value.clone());
-            }
-        }
-    }
 }

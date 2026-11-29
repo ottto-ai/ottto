@@ -665,7 +665,31 @@ pub(crate) mod money_oracle {
     /// reason; the breakdown stays compared, and the cold read may omit it only
     /// where its own pairing failed and the kept one is the base rule's
     /// (uncached + read == the first-turn total, no cache writes).
-    fn kept_v1_start_difference(cold: &mut Value, kept_snapshot: &Value) {
+    /// Canonical wires (`kept`, `cold`) with [`kept_v1_start_difference`]
+    /// applied to `cold` per snapshot, for a start a non-counting build began
+    /// (`legacy`); every other byte must match.
+    pub(crate) fn kept_v1_pair(legacy: bool, kept: Vec<u8>, cold: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        if !legacy {
+            return (kept, cold);
+        }
+        let kept_bytes = kept;
+        let kept: Value = serde_json::from_slice(&kept_bytes).unwrap();
+        let mut cold: Value = serde_json::from_slice(&cold).unwrap();
+        let pairs = cold["snapshots"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .zip(kept["snapshots"].as_array().into_iter().flatten());
+        for (cold, kept) in pairs {
+            kept_v1_start_difference(cold, kept);
+        }
+        (
+            kept_bytes,
+            crate::canonical_json::canonicalize(&cold).unwrap(),
+        )
+    }
+
+    pub(crate) fn kept_v1_start_difference(cold: &mut Value, kept_snapshot: &Value) {
         let Some(kept) = kept_snapshot
             .get("session_start")
             .and_then(Value::as_object)

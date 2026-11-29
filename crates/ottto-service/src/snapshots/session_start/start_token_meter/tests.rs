@@ -64,10 +64,14 @@ fn corpus() -> Vec<String> {
 #[cfg(target_os = "linux")]
 #[test]
 fn counts_equal_python_tiktoken_on_the_parity_corpus() {
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("o200k_parity_corpus.json")).unwrap();
-    let golden: serde_json::Value =
-        serde_json::from_str(include_str!("o200k_parity_counts.json")).unwrap();
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/start_token_meter/o200k_parity_corpus.json"
+    ))
+    .unwrap();
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/start_token_meter/o200k_parity_counts.json"
+    ))
+    .unwrap();
     let items = corpus["items"].as_array().unwrap();
     let counts = golden["counts"].as_array().unwrap();
     assert_eq!(items.len(), counts.len());
