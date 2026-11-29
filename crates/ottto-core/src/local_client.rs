@@ -4,7 +4,7 @@ use ottto_protocol::{LocalControlRequest, LocalControlResponse};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Read/write bound for ordinary control-socket commands. These reply quickly,
 /// so a tight bound surfaces a wedged daemon fast.
@@ -133,6 +133,76 @@ pub fn request_unix_socket_with_timeout(
     exchange().map_err(LocalRequestError::Transport)
 }
 
+/// Like [`request_unix_socket_with_timeout`], but the whole connected exchange (write, then read)
+/// must finish by `deadline`. Each socket call gets only the time left, so a daemon that stalls or
+/// trickles its reply cannot stretch the exchange past the deadline, as a per-call timeout would
+/// allow. Errors classify the same way: connect failures are `Connect`, everything after is
+/// `Transport`.
+#[cfg(unix)]
+pub fn request_unix_socket_until(
+    path: &std::path::Path,
+    request: &LocalControlRequest,
+    deadline: Instant,
+) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(path)
+        .with_context(|| format!("connect socket {}", path.display()))
+        .map_err(LocalRequestError::Connect)?;
+    let retryable = |kind: ErrorKind| {
+        matches!(
+            kind,
+            ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+        )
+    };
+    let left = || -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "local request deadline passed");
+        Ok(left)
+    };
+    let mut exchange = || -> Result<LocalControlResponse> {
+        let request = serde_json::to_vec(request)?;
+        let mut sent = 0;
+        while sent < request.len() {
+            stream.set_write_timeout(Some(left()?))?;
+            match stream.write(&request[sent..]) {
+                Ok(0) => anyhow::bail!("socket closed during request {}", path.display()),
+                Ok(written) => sent += written,
+                // A timed-out call loops back to `left`, which ends the exchange at the deadline.
+                Err(error) if retryable(error.kind()) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("write socket request {}", path.display()))
+                }
+            }
+        }
+        stream
+            .shutdown(Shutdown::Write)
+            .with_context(|| format!("finish socket request {}", path.display()))?;
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let wait =
+                left().with_context(|| format!("read socket response {}", path.display()))?;
+            stream.set_read_timeout(Some(wait))?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => response.extend_from_slice(&chunk[..read]),
+                Err(error) if retryable(error.kind()) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("read socket response {}", path.display()))
+                }
+            }
+        }
+        serde_json::from_slice(&response)
+            .with_context(|| format!("parse socket response {}", path.display()))
+    };
+
+    exchange().map_err(LocalRequestError::Transport)
+}
+
 #[cfg(not(unix))]
 pub fn request_unix_socket(
     path: &std::path::Path,
@@ -146,6 +216,18 @@ pub fn request_unix_socket_with_timeout(
     path: &std::path::Path,
     _request: &LocalControlRequest,
     _timeout: Duration,
+) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+    Err(LocalRequestError::Connect(anyhow::anyhow!(
+        "unix socket transport is not supported: {}",
+        path.display()
+    )))
+}
+
+#[cfg(not(unix))]
+pub fn request_unix_socket_until(
+    path: &std::path::Path,
+    _request: &LocalControlRequest,
+    _deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
     Err(LocalRequestError::Connect(anyhow::anyhow!(
         "unix socket transport is not supported: {}",
@@ -218,6 +300,52 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         server.join().expect("timeout test server joins");
+    }
+
+    /// [behaviour] A daemon that accepts, then trickles whitespace forever, never trips a per-call
+    /// read timeout. The deadline-bound exchange still ends at its deadline as a transport failure.
+    #[cfg(unix)]
+    #[test]
+    fn request_unix_socket_until_bounds_a_trickling_reply_by_wall_clock() {
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let path =
+            std::env::temp_dir().join(format!("ottto-lc-trickle-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind trickle test socket");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept trickle client");
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            // One byte of JSON whitespace every 50 ms for up to 5 s: never a whole reply.
+            for _ in 0..100 {
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let started = Instant::now();
+        let error = request_unix_socket_until(
+            &path,
+            &status_request(),
+            started + Duration::from_millis(400),
+        )
+        .expect_err("a trickling reply must end at the deadline");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(
+            matches!(error, LocalRequestError::Transport(_)),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains("read socket response"),
+            "{error:#}"
+        );
+        let _ = std::fs::remove_file(&path);
+        server.join().expect("trickle test server joins");
     }
 
     #[cfg(unix)]

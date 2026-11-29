@@ -71,9 +71,6 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 let attempt_id = request_id.and(result.attempt_id.as_deref());
                 if result.resume_read_failed && request_id.is_some() {
                     explain_failed_resume_read(error);
-                    let restart = Failure::new("use_restart", "", "restart");
-                    result.restart_argv =
-                        Some(resume(&args, invocation.output_mode, &restart, None, None));
                 }
                 resume(&args, invocation.output_mode, error, request_id, attempt_id)
             });
@@ -166,8 +163,6 @@ struct ResultState {
     web_url: Option<String>,
     /// A resumed run could not read the attempt it resumes (`--attempt`).
     resume_read_failed: bool,
-    /// A fresh `--restart` command, offered beside a resume that repeats a failed read.
-    restart_argv: Option<Vec<String>>,
 }
 
 impl ResultState {
@@ -230,11 +225,11 @@ impl ResultState {
                 if let Some(command) = argv_line(&payload["status_argv"]) {
                     println!("Check        {command}");
                 }
-                if let Some(command) = argv_line(&payload["restart_argv"]) {
-                    println!("Start over   {command}");
-                }
                 print_cleanup(&payload["cleanup"], "Cleanup      ");
-                print_cleanup(&payload["predecessor_cleanup"], "Old setup    ");
+                // Printed once when `cleanup` already carries it (see `payload`).
+                if payload["predecessor_cleanup"] != payload["cleanup"] {
+                    print_cleanup(&payload["predecessor_cleanup"], "Old setup    ");
+                }
             }
         }
         exit_code
@@ -280,9 +275,10 @@ impl ResultState {
             "resume": resume.map(|argv| json!({"argv": argv})),
             "status_argv": status_argv,
             "stack_id": self.known_stack,
-            "cleanup": self.cleanup,
+            // v1 compatibility: a reader that knows only `cleanup` still gets the predecessor's
+            // stack when this attempt has no cleanup of its own, as before `predecessor_cleanup`.
+            "cleanup": self.cleanup.as_ref().or(self.predecessor_cleanup.as_ref()),
             "predecessor_cleanup": self.predecessor_cleanup,
-            "restart_argv": self.restart_argv,
             "attempt": status_payload,
         })
     }
@@ -291,7 +287,8 @@ impl ResultState {
 fn print_cleanup(cleanup: &Value, label: &str) {
     if let Some(command) = argv_line(&cleanup["argv"]) {
         println!("{label}{command}");
-    } else if let Some(message) = cleanup["message"].as_str() {
+    }
+    if let Some(message) = cleanup["message"].as_str() {
         println!("{}", sanitize_for_terminal(message));
     }
     if let Some(command) = argv_line(&cleanup["settle_argv"]) {
@@ -317,14 +314,15 @@ fn call(
     let (request, timeout) = budgeted(invocation, deadline, &command).ok_or_else(timed_out)?;
     // A send after a cold auto-start rebuilds the request from what is left of the deadline.
     let retry = || budgeted(invocation, deadline, &command);
-    let response = crate::request_with_autostart_budget(invocation, &request, timeout, &retry)
-        .map_err(|error| {
-            if Instant::now() >= deadline {
-                timed_out()
-            } else {
-                daemon_failure(error)
-            }
-        })?;
+    let response =
+        crate::request_with_autostart_budget(invocation, &request, timeout, Some(deadline), &retry)
+            .map_err(|error| {
+                if Instant::now() >= deadline {
+                    timed_out()
+                } else {
+                    daemon_failure(error)
+                }
+            })?;
     if !response.ok {
         return Err(response.error.map_or_else(invalid_server, daemon_failure));
     }
@@ -482,10 +480,10 @@ fn connect(
     // The predecessor this request ended on restart is over and never saved, whatever became of
     // the attempt it opened: report it on every reply, a saved readback included, in its own slot
     // so this attempt's own cleanup later in the run never replaces it.
-    if let Some(cleanup) = ended_cleanup(
+    if let Some(cleanup) = predecessor_cleanup(
         &attempt,
         args.profile.as_deref(),
-        Reply::Ensure,
+        &account,
         invocation.output_mode,
     ) {
         result.predecessor_cleanup = Some(cleanup);
@@ -867,14 +865,43 @@ fn web_url(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The cleanup for the predecessor an ensure reply says this request ended. That stack may be in
+/// another AWS account than the one this run signed in to (`observed_account`): the chosen
+/// profile is named only when the accounts match, and otherwise the result names the account
+/// whose credentials the delete command needs.
+fn predecessor_cleanup(
+    attempt: &Value,
+    profile: Option<&str>,
+    observed_account: &str,
+    mode: OutputMode,
+) -> Option<Value> {
+    let account = attempt["ended_attempt_cleanup"]["account_id"].as_str();
+    let same_account = account == Some(observed_account);
+    let mut cleanup = ended_cleanup(
+        attempt,
+        profile.filter(|_| same_account),
+        Reply::Ensure,
+        mode,
+    )?;
+    if let Some(account) = account.filter(|_| !same_account && cleanup.get("argv").is_some()) {
+        cleanup["message"] = json!(format!(
+            "That stack is in AWS account {}. Run the command with credentials for that account.",
+            display_account(account)
+        ));
+    }
+    Some(cleanup)
+}
+
 /// A resume that could not read its attempt prints the same resume command again, since the
-/// attempt may still be open and saving. Say so, and when a restart is the way out instead.
+/// attempt may still be open and saving. Say so, and that `--restart` is not a targeted way out.
 fn explain_failed_resume_read(error: &mut Failure) {
     let reason = error.message.trim_end().to_owned();
     error.message = format!(
         "{reason} Could not read the setup this command resumes, so the resume command is \
-         unchanged: run it again once the problem above is fixed. If the setup is gone or the \
-         read keeps failing, start over with --restart, which ends that setup and starts a new one."
+         unchanged: run it again once the problem above is fixed. --restart does not target that \
+         setup: it ends whatever cloud setup is current for this workspace on this Mac and \
+         starts a new one. Check `ottto cloud status --source bedrock` first, and restart only \
+         after confirming that setup is the one to replace."
     )
     .trim_start()
     .into();
@@ -1279,6 +1306,54 @@ mod tests {
             arn("000000000002")
         );
         assert_eq!(payload["cleanup"]["argv"][4], arn("000000000001"));
+
+        // A predecessor-only result also keeps it in `cleanup`, where v1 readers look.
+        let only = ResultState {
+            cleanup: None,
+            ..result
+        };
+        let payload = only.payload(OutputMode::Json, None, None, Some("Connected."), None);
+        assert_eq!(payload["cleanup"], payload["predecessor_cleanup"]);
+        assert_eq!(payload["cleanup"]["argv"][4], arn("000000000002"));
+    }
+
+    /// [behaviour] A restart that ended a setup in another AWS account: its delete command names no
+    /// profile of this run and says which account it needs. In the same account it keeps the
+    /// chosen profile.
+    #[test]
+    fn predecessor_cleanup_names_the_profile_only_for_the_same_account() {
+        let reply = |account: &str| {
+            json!({"attempt_id": "00000000-0000-4000-8000-000000000001", "state": "cli_pending",
+            "ended_attempt_cleanup": {
+                "attempt_id": "00000000-0000-4000-8000-000000000002",
+                "stack_name": "ottto-read-b-abcde234", "account_id": account,
+                "stack_id": format!("arn:aws:cloudformation:us-east-1:{account}:stack/ottto-read-b-abcde234/00000000-0000-0000-0000-000000000001"),
+            }})
+        };
+        let same = predecessor_cleanup(
+            &reply("000000000001"),
+            Some("work"),
+            "000000000001",
+            OutputMode::Json,
+        )
+        .unwrap();
+        assert_eq!(same["argv"][7], "--profile=work");
+        assert!(same.get("message").is_none());
+
+        let other = predecessor_cleanup(
+            &reply("000000000002"),
+            Some("work"),
+            "000000000001",
+            OutputMode::Json,
+        )
+        .unwrap();
+        let argv = argv_line(&other["argv"]).unwrap();
+        assert!(!argv.contains("--profile"), "{argv}");
+        assert!(argv.contains(":000000000002:stack/"), "{argv}");
+        assert!(other["message"]
+            .as_str()
+            .unwrap()
+            .contains("AWS account 0000 0000 0002"));
     }
 
     /// [behaviour] The settle step after a read keeps the AWS profile the user chose, so the delete
@@ -1327,8 +1402,8 @@ mod tests {
         assert_eq!(delete["argv"][7], "--profile=work");
     }
 
-    /// [behaviour] A resume whose first read of its attempt failed repeats the same command, and
-    /// says why and when to start over with `--restart` instead.
+    /// [behaviour] A resume whose first read of its attempt failed repeats the same command, says
+    /// why, and says `--restart` ends whatever setup is current, so check status first.
     #[test]
     fn a_failed_resume_read_explains_the_repeat_and_the_restart() {
         let attempt = "00000000-0000-4000-8000-000000000001";
@@ -1341,7 +1416,13 @@ mod tests {
         assert!(error
             .message
             .starts_with("Ottto is down. Could not read the setup"));
-        assert!(error.message.contains("--restart"));
+        // A restart is not targeted: the message says what it ends and to check first.
+        assert!(error.message.contains(
+            "--restart does not target that setup: it ends whatever cloud setup is current"
+        ));
+        assert!(error
+            .message
+            .contains("ottto cloud status --source bedrock"));
         assert_eq!(error.next_action, "none");
         let again = resume(
             &args,
@@ -1351,37 +1432,13 @@ mod tests {
             Some(attempt),
         );
         assert!(again.contains(&"--request-id=req.1".to_owned()) && again.contains(&flag));
-        let restart = resume(
-            &args,
-            OutputMode::Json,
-            &Failure::new("use_restart", "", "restart"),
-            None,
-            None,
-        );
-        assert_eq!(
-            restart,
-            [
-                "ottto",
-                "cloud",
-                "connect",
-                "--source",
-                "bedrock",
-                "--restart",
-                "--profile=work",
-                "--json"
-            ]
-        );
     }
 
-    /// [behaviour] A cold auto-start can spend most of a minute in launchd and boot polling. The
-    /// send after it carries only what is left of the deadline, as both the command budget and
-    /// the socket bound, and the wait stops at the deadline instead of polling on.
-    #[test]
-    fn a_send_after_a_cold_start_carries_only_the_time_left() {
-        let invocation = Invocation {
-            socket: std::env::temp_dir().join(format!("ottto-absent-{}.sock", std::process::id())),
+    fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
+        Invocation {
+            socket,
             request: LocalControlRequest {
-                request_id: "req_cloud_cold_start".into(),
+                request_id: "req_cloud_budget".into(),
                 protocol_version: 0,
                 token: None,
                 client_kind: None,
@@ -1389,16 +1446,34 @@ mod tests {
                 command: Command::CloudStatus { source: None },
             },
             output_mode: OutputMode::Json,
-            auto_start: true,
-        };
-        let status = |timeout_ms| Command::CloudConnectStatus {
+            auto_start: false,
+        }
+    }
+
+    fn status(timeout_ms: u64) -> Command {
+        Command::CloudConnectStatus {
             attempt_id: None,
             timeout_ms,
-        };
-        let budget = |request: &LocalControlRequest| match request.command {
+        }
+    }
+
+    fn budget(request: &LocalControlRequest) -> u64 {
+        match request.command {
             Command::CloudConnectStatus { timeout_ms, .. } => timeout_ms,
             _ => panic!("status command"),
-        };
+        }
+    }
+
+    fn absent_socket(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ottto-cc-{tag}-{}.sock", std::process::id()))
+    }
+
+    /// [behaviour] A cold auto-start can spend most of a minute in launchd and boot polling. The
+    /// send after it carries only what is left of the deadline, as both the command budget and
+    /// the exchange bound, and the wait stops at the deadline instead of polling on.
+    #[test]
+    fn a_send_after_a_cold_start_carries_only_the_time_left() {
+        let invocation = cloud_invocation(absent_socket("cold"));
         let far = Instant::now() + Duration::from_secs(600);
         let (request, timeout) = budgeted(&invocation, far, &status).unwrap();
         assert_eq!(
@@ -1418,12 +1493,15 @@ mod tests {
             next
         };
         let started = Instant::now();
-        // launchd takes a second before the first boot poll.
-        let kickstart = || {
+        // launchd takes a second before the first boot poll, and is told the command's deadline.
+        let kickstart = |given: Option<Instant>| {
+            assert_eq!(given, Some(deadline));
             std::thread::sleep(Duration::from_millis(1_000));
             anyhow::Ok(())
         };
-        let error = crate::autostart_and_retry(&invocation.socket, kickstart, &retry).unwrap_err();
+        let error =
+            crate::autostart_and_retry(&invocation.socket, kickstart, Some(deadline), &retry)
+                .unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -1433,6 +1511,68 @@ mod tests {
         let sends = sends.into_inner();
         assert!(!sends.is_empty());
         assert!(sends.iter().all(|ms| *ms <= 1_000), "{sends:?}");
+    }
+
+    /// [behaviour] A kickstart that uses up the whole budget: boot polling does not sleep past the
+    /// deadline and no send starts after it.
+    #[test]
+    fn an_over_budget_kickstart_ends_the_wait_at_the_deadline() {
+        let invocation = cloud_invocation(absent_socket("over"));
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let sends = std::cell::Cell::new(0);
+        let retry = || {
+            let next = budgeted(&invocation, deadline, &status);
+            sends.set(sends.get() + usize::from(next.is_some()));
+            next
+        };
+        let kickstart = |given: Option<Instant>| {
+            // launchd outlasts the command's budget.
+            std::thread::sleep(
+                given.unwrap().saturating_duration_since(Instant::now())
+                    + Duration::from_millis(100),
+            );
+            anyhow::Ok(())
+        };
+        let error =
+            crate::autostart_and_retry(&invocation.socket, kickstart, Some(deadline), &retry)
+                .unwrap_err();
+        let late = Instant::now().saturating_duration_since(deadline);
+        // The kickstart's own 100 ms overrun, and no 500 ms boot sleep after it.
+        assert!(late < Duration::from_millis(350), "{late:?}");
+        assert_eq!(sends.get(), 0);
+        assert!(error.to_string().contains("deadline passed"), "{error:#}");
+    }
+
+    /// [behaviour] A daemon that accepts the connection, then trickles its reply. Each byte would
+    /// reset a per-read timeout; the cloud call still ends at its deadline, as `timed_out`.
+    #[cfg(unix)]
+    #[test]
+    fn a_connected_exchange_that_stalls_ends_at_the_deadline() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path = absent_socket("stall");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind stall test socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept stall client");
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            for _ in 0..100 {
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let invocation = cloud_invocation(path.clone());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let error = call(&invocation, deadline, status).unwrap_err();
+        let late = Instant::now().saturating_duration_since(deadline);
+        assert!(late < Duration::from_millis(500), "{late:?}");
+        assert_eq!(error.code, "timed_out");
+        let _ = std::fs::remove_file(&path);
+        server.join().expect("stall test server joins");
     }
 
     #[test]

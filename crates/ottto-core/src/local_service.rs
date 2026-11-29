@@ -47,14 +47,28 @@ pub fn install_owner_for_path(path: &Path) -> InstallOwner {
     InstallOwner::Unknown
 }
 
+/// How long an automatic start may spend in launchd.
+const KICKSTART_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub fn kickstart_macos_launch_agent() -> Result<()> {
+    kickstart_macos_launch_agent_by(std::time::Instant::now() + KICKSTART_BUDGET)
+}
+
+/// [`kickstart_macos_launch_agent`] for a caller with its own deadline: every launchctl call
+/// gets at most the time left before the earlier of `deadline` and the usual 30 s budget, and
+/// none starts once it passed.
+pub fn kickstart_macos_launch_agent_by(deadline: std::time::Instant) -> Result<()> {
+    let deadline = deadline.min(std::time::Instant::now() + KICKSTART_BUDGET);
+    anyhow::ensure!(
+        std::time::Instant::now() < deadline,
+        "autostart deadline passed before launchd was asked to start ottto-service"
+    );
     if std::env::consts::OS != "macos" {
         anyhow::bail!("ottto-service autostart is only implemented for macOS");
     }
     #[cfg(unix)]
     {
         let principal = ServiceLifecyclePrincipal::current()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
         kickstart_with(&principal.home, principal.uid, |transaction, args| {
             let remaining = deadline.saturating_duration_since(Instant::now());
             anyhow::ensure!(
@@ -219,6 +233,14 @@ fn current_uid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [behaviour] A caller with no time left gets an error before any launchctl call.
+    #[test]
+    fn kickstart_with_no_time_left_runs_nothing() {
+        let error =
+            kickstart_macos_launch_agent_by(std::time::Instant::now()).expect_err("no time left");
+        assert!(error.to_string().contains("deadline passed"), "{error:#}");
+    }
 
     #[test]
     fn launch_agent_target_uses_current_user_domain() {

@@ -5,10 +5,10 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use ottto_core::{
     client_control_token, compiled_release_version, default_socket_path, execute_local_uninstall,
     ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
-    load_or_create_control_token_unless_daemon_owns, local_lifecycle_home_dir,
-    request_unix_socket_with_timeout, TokenStoreError, UninstallExecutionOptions,
-    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME,
-    OTTTO_SOCKET_ENV,
+    kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
+    local_lifecycle_home_dir, request_unix_socket_until, request_unix_socket_with_timeout,
+    LocalRequestError, TokenStoreError, UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT,
+    LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
 };
 use ottto_protocol::{
     expected_local_control_protocol_version, AgentContextQuery, AgentCostsQuery,
@@ -1104,29 +1104,31 @@ fn request_with_autostart(
     )
 }
 
-/// [`request_with_autostart`] with a caller-chosen socket timeout, for commands that carry their
-/// own deadline.
+/// [`request_with_autostart`] with a caller-chosen socket timeout.
 fn request_with_autostart_timeout(
     invocation: &Invocation,
     request: &LocalControlRequest,
     timeout: Duration,
 ) -> Result<LocalControlResponse, CliError> {
-    request_with_autostart_budget(invocation, request, timeout, &|| {
+    request_with_autostart_budget(invocation, request, timeout, None, &|| {
         Some((request.clone(), timeout))
     })
 }
 
-/// [`request_with_autostart_timeout`] for a request whose budget comes from a deadline. A send
-/// after a cold auto-start asks `retry` for the request and socket timeout again, so it carries
-/// only the time left after launchd and the boot polling, never the budget computed before them;
-/// `None` (the deadline passed) stops waiting for the daemon.
+/// [`request_with_autostart_timeout`] for a command with its own `deadline`. The connected
+/// exchange has one wall-clock bound (`timeout` from the send), launchd gets only the time left
+/// before `deadline`, and boot polling never sleeps past it. Every send after a cold auto-start
+/// asks `retry` for the request and timeout again, so it carries only the time left; `None`
+/// (the deadline passed) stops waiting for the daemon. Without a deadline `timeout` bounds each
+/// socket read and write, as before.
 fn request_with_autostart_budget(
     invocation: &Invocation,
     request: &LocalControlRequest,
     timeout: Duration,
+    deadline: Option<Instant>,
     retry: &dyn Fn() -> Option<(LocalControlRequest, Duration)>,
 ) -> Result<LocalControlResponse, CliError> {
-    match request_unix_socket_with_timeout(&invocation.socket, request, timeout) {
+    match send_local(&invocation.socket, request, timeout, deadline) {
         Ok(response) => Ok(response),
         Err(error) => {
             // Only kickstart+retry when the daemon was not accepting
@@ -1134,7 +1136,11 @@ fn request_with_autostart_budget(
             // busy (e.g. a slow multi-source agent-status refresh); restarting
             // it would interrupt healthy in-flight work and not help anyway.
             if invocation.auto_start && error.is_connect_failure() {
-                match autostart_and_retry(&invocation.socket, kickstart_macos_launch_agent, retry) {
+                let kickstart = |deadline: Option<Instant>| match deadline {
+                    Some(deadline) => kickstart_macos_launch_agent_by(deadline),
+                    None => kickstart_macos_launch_agent(),
+                };
+                match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
                     Ok(response) => Ok(response),
                     Err(autostart_error) => Err(daemon_unavailable_error(
                         error.to_string(),
@@ -1155,21 +1161,39 @@ fn request_with_autostart_budget(
     }
 }
 
+/// One control-socket exchange: bounded as a whole by `timeout` from now when the command has a
+/// deadline, else `timeout` per socket read and write.
+fn send_local(
+    socket: &Path,
+    request: &LocalControlRequest,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<LocalControlResponse, LocalRequestError> {
+    match deadline {
+        Some(_) => request_unix_socket_until(socket, request, Instant::now() + timeout),
+        None => request_unix_socket_with_timeout(socket, request, timeout),
+    }
+}
+
 fn autostart_and_retry(
     socket: &Path,
-    kickstart: impl FnOnce() -> anyhow::Result<()>,
+    kickstart: impl FnOnce(Option<Instant>) -> anyhow::Result<()>,
+    deadline: Option<Instant>,
     retry: &dyn Fn() -> Option<(LocalControlRequest, Duration)>,
 ) -> anyhow::Result<LocalControlResponse> {
-    kickstart()?;
+    kickstart(deadline)?;
     let mut last_error: Option<anyhow::Error> = None;
     for _ in 0..60 {
-        thread::sleep(Duration::from_millis(500));
+        let pause = Duration::from_millis(500);
+        thread::sleep(deadline.map_or(pause, |deadline| {
+            pause.min(deadline.saturating_duration_since(Instant::now()))
+        }));
         let Some((request, timeout)) = retry() else {
             return Err(last_error
                 .unwrap_or_else(|| anyhow::anyhow!("daemon did not accept local requests"))
                 .context("deadline passed while the daemon was starting"));
         };
-        match request_unix_socket_with_timeout(socket, &request, timeout) {
+        match send_local(socket, &request, timeout, deadline) {
             Ok(response) => return Ok(response),
             // Keep waiting only while the freshly-kickstarted daemon is still
             // coming up (connect still failing). Once we can connect, a

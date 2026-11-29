@@ -204,16 +204,27 @@ Follow the final `next_action`:
 - `run_again` → Run `resume.argv` when the user is ready. Keep its
   `--request-id`: it resumes the same attempt instead of creating a new stack.
 - `restart` → Explain the change and ask before replacing the open setup.
+  `--restart` ends whatever cloud setup is current for this workspace on this
+  Mac, not a particular one: show the user
+  `ottto cloud status --source bedrock --json` first and restart only after
+  they confirm that setup is the one to replace.
 - For other actions, relay `message`.
 
-Show `cleanup.argv` when present; it appears only for a stack whose attempt
-Ottto ended without saving. Run it only if the user asks. When `cleanup` has
+Check `cleanup` and `predecessor_cleanup` independently, and show each one
+that is present: `cleanup` is this attempt's stack, `predecessor_cleanup` the
+stack of an earlier setup a restart ended. If both are equal, it is one stack:
+show it once. Each has `argv` (a delete command) only for a stack whose attempt
+Ottto ended without saving, and may add a `message` (for example, which AWS
+account's credentials the command needs); relay it. Ask the user before running
+either delete command, and run it only if they agree. When a cleanup has
 `settle_argv` instead, the attempt may still be saving: run that cancel command
 before suggesting any cleanup. If the outcome is unclear, run `status_argv`.
-`predecessor_cleanup` has the same shape for the earlier setup a restart ended.
-When `restart_argv` is present, the resume could not read its setup: run
-`resume.argv` again once `message`'s problem is fixed, and offer `restart_argv`
-only if the setup is gone or the read keeps failing.
+
+If `message` says the resume could not read the setup it resumes, run
+`resume.argv` again once the stated problem is fixed. Do not add `--restart` on
+your own: it ends whatever setup is current for this workspace on this Mac, not
+necessarily that one. Show `ottto cloud status --source bedrock --json` and
+restart only after the user confirms.
 Use `ottto cloud status --source bedrock --json` to find an attempt,
 `ottto cloud status --attempt ID --json` to read it, and
 `ottto cloud cancel --attempt ID --json` if the user asks to cancel.
