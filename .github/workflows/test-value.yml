@@ -1,0 +1,156 @@
+name: Test value
+
+# Measures which ottto-service lib tests add coverage nobody else gives:
+# every selected test runs alone, its covered production lines are recorded,
+# and scripts/test_value.py lists the tests whose lines are all covered by other
+# tests of the same file. Dispatch only; never a required check. Results stay
+# in the step summary and in a 3-day artifact read by the jobs below.
+
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Test name prefix, for example tests:: for lib_tests.rs"
+        required: true
+      file:
+        description: Only tests defined in this repo-relative file (empty for all files)
+        default: ""
+      replay_commit:
+        description: A fix commit to revert for the regression replay (empty skips it)
+        default: ""
+      replay_path:
+        description: The production file of replay_commit to revert
+        default: ""
+      mutants:
+        description: Run the before/after mutation sample on the candidates
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  # Same as the Linux test jobs: full debuginfo exhausts the runner's memory.
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  measure:
+    name: Measure tests
+    timeout-minutes: 240
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rust setup
+        uses: ./.github/actions/rust-setup
+        with:
+          components: llvm-tools
+          linux-test-env: "true"
+          cache-key: linux-tests
+
+      - name: Build plain and coverage test binaries
+        run: |
+          set -euo pipefail
+          cargo test -p ottto-service --lib --locked --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/plain.jsonl"
+          RUSTFLAGS="-C instrument-coverage" CARGO_TARGET_DIR=target/cov \
+            LLVM_PROFILE_FILE="$RUNNER_TEMP/build-%p.profraw" \
+            cargo test -p ottto-service --lib --locked --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/cov.jsonl"
+
+      - name: Measure
+        env:
+          FILTER: ${{ inputs.filter }}
+          FILE: ${{ inputs.file }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test_value.py inventory --plain "$RUNNER_TEMP/plain.jsonl" --cov "$RUNNER_TEMP/cov.jsonl" \
+            --filter "$FILTER" --file "$FILE" --core scripts/test_value_core.tsv --out tv
+          python3 scripts/test_value.py run --in tv --out tv/measure --lanes 3 --repeat 2
+          python3 scripts/test_value.py analyze --in tv --measure tv/measure --out tv/value.csv --summary tv/summary.md
+          cat tv/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Regression replay
+        if: inputs.replay_commit != ''
+        env:
+          COMMIT: ${{ inputs.replay_commit }}
+          FIX_PATH: ${{ inputs.replay_path }}
+        run: |
+          set -euo pipefail
+          git show "$COMMIT" -- "$FIX_PATH" | git apply -R
+          cargo test -p ottto-service --lib --locked --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/replay.jsonl"
+          status=0
+          python3 scripts/test_value.py replay --value tv/value.csv --build "$RUNNER_TEMP/replay.jsonl" --summary tv/replay.md || status=$?
+          git checkout -- "$FIX_PATH"
+          cat tv/replay.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-value-${{ github.run_attempt }}
+          retention-days: 3
+          path: |
+            tv/*.jsonl
+            tv/*.json
+            tv/*.csv
+            tv/*.md
+            tv/*.txt
+            tv/measure/
+
+  mutants:
+    name: Mutation sample
+    needs: measure
+    if: inputs.mutants
+    timeout-minutes: 240
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
+
+      - name: Rust setup
+        uses: ./.github/actions/rust-setup
+        with:
+          linux-test-env: "true"
+          cache-key: linux-tests
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-value-${{ github.run_attempt }}
+          path: tv
+
+      - name: Sample before and after the cut
+        run: |
+          set -euo pipefail
+          top="$(cat tv/top_file.txt)"
+          [ -n "$top" ] || { echo "No round-1 candidates: nothing to sample." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          cargo mutants -p ottto-service --file "$top" --list --json > tv/mutants.json
+          python3 scripts/test_value.py mutants-plan --value tv/value.csv --measure tv/measure --list tv/mutants.json --out tv/mutants
+          re="$(cat tv/mutants/mutants.re)"
+          read -r -a cut <<< "$(cat tv/mutants/cut_tests.txt)"
+          read -r -a kept <<< "$(cat tv/mutants/survivor_tests.txt)"
+          # A missed mutant makes cargo-mutants exit non-zero; the comparison below decides.
+          cargo mutants -p ottto-service --file "$top" --re "$re" --output tv/before -- --lib -- --exact "${cut[@]}" || true
+          cargo mutants -p ottto-service --file "$top" --re "$re" --output tv/after -- --lib -- --exact "${kept[@]}" || true
+          status=0
+          python3 scripts/test_value.py mutants-compare --before tv/before/mutants.out/outcomes.json \
+            --after tv/after/mutants.out/outcomes.json --summary tv/mutants.md || status=$?
+          cat tv/mutants.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
