@@ -169,6 +169,14 @@ def test_only_spans(lexed) -> list[tuple[int, int]]:
 QUALIFIED_CALL = re.compile(r"\b(\w+)::(\w+)\s*(?:::<[^>]*>)?\s*\(")
 
 
+def impl_type(header: str) -> str | None:
+    """The self type of an `impl` header: `impl<T> Trait for path::Type<T>` -> `Type`."""
+    target = header.split(" for ", 1)[1] if " for " in header else header.removeprefix("impl")
+    target = re.sub(r"^\s*<[^>]*>", "", target)
+    names = re.findall(r"[A-Za-z_]\w*", re.sub(r"<.*", "", target))
+    return names[-1] if names else None
+
+
 def module_stem(path: str) -> str:
     """The module name a file defines: its stem, or its folder for mod.rs."""
     stem = Path(path).stem
@@ -177,20 +185,37 @@ def module_stem(path: str) -> str:
 
 class Readers:
     """Calls that reach a file-system read: by a crate-unique name, or as
-    `<module>::<name>(` naming the file that defines a reading fn, or a reading
+    `<module>::<name>(` or `<Type>::<name>(` naming the file or impl type that
+    defines a reading fn, or a reading
     helper of the same test file."""
 
-    def __init__(self, unique: set[str], qualified: set[tuple[str, str]], local: dict[str, set[str]]):
-        self.unique, self.qualified, self.local = unique, qualified, local
+    def __init__(self, unique: set[str], qualified: set[tuple[str, str]], local: dict[str, set[str]],
+                 by_file: dict[str, set[str]]):
+        self.unique, self.qualified, self.local, self.by_file = unique, qualified, local, by_file
         self._unique = calls_any(unique)
 
     def called_from(self, path: str, body: str, extra: set[str] = frozenset()) -> bool:
         if self._unique and self._unique.search(body):
             return True
-        if any((module, name) in self.qualified for module, name in QUALIFIED_CALL.findall(body)):
-            return True
-        local = calls_any(self.local.get(path, set()) | set(extra))
+        parent = parent_module_file(path, self.by_file)
+        for module, name in QUALIFIED_CALL.findall(body):
+            if (module, name) in self.qualified or (module == "super" and name in self.by_file.get(parent, set())):
+                return True
+        # A bare call to a reading fn of this file or of the module the test file belongs to.
+        nearby = self.local.get(path, set()) | self.by_file.get(path, set()) | self.by_file.get(parent, set())
+        local = calls_any(nearby | set(extra))
         return bool(local and local.search(body))
+
+
+def parent_module_file(path: str, known) -> str:
+    """For a test file `x/tests.rs`, `x/y_tests.rs` or `x/tests/z.rs`: the file of module `x`."""
+    folder = Path(path).parent
+    if folder.name == "tests":
+        folder = folder.parent
+    for candidate in (f"{folder}.rs", f"{folder}/mod.rs"):
+        if candidate in known:
+            return candidate
+    return f"{folder}.rs"
 
 
 def calls_any(names: set[str]) -> re.Pattern | None:
@@ -199,7 +224,7 @@ def calls_any(names: set[str]) -> re.Pattern | None:
     return re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(names)))})\s*(?:::<[^>]*>)?\s*\(")
 
 
-def file_readers(helpers: list[tuple[str, str, bool, str]]) -> Readers:
+def file_readers(helpers: list[tuple[str, str, bool, str, str | None]]) -> Readers:
     """Which helper fns read the file system. `helpers` is (file, name, in test
     code, body) for every non-test fn in the crate.
 
@@ -209,13 +234,18 @@ def file_readers(helpers: list[tuple[str, str, bool, str]]) -> Readers:
     - Test code: per file, a helper that reads directly, calls such a
       production reader, or calls another reading helper of the same file."""
     counts: dict[str, int] = {}
-    for _, name, _, _ in helpers:
+    for _, name, _, _, _ in helpers:
         counts[name] = counts.get(name, 0) + 1
-    direct = [(file, name) for file, name, in_test, body in helpers if not in_test and READS_FILES.search(body)]
-    readers = Readers({name for _, name in direct if counts[name] == 1},
-                      {(module_stem(file), name) for file, name in direct}, {})
+    direct = [(file, name, owner) for file, name, in_test, body, owner in helpers
+              if not in_test and READS_FILES.search(body)]
+    by_file: dict[str, set[str]] = {}
+    for file, name, _ in direct:
+        by_file.setdefault(file, set()).add(name)
+    readers = Readers({name for _, name, _ in direct if counts[name] == 1},
+                      {(module_stem(file), name) for file, name, _ in direct}
+                      | {(owner, name) for _, name, owner in direct if owner}, {}, by_file)
     by_file: dict[str, list[tuple[str, str]]] = {}
-    for file, name, in_test, body in helpers:
+    for file, name, in_test, body, _ in helpers:
         if in_test:
             by_file.setdefault(file, []).append((name, body))
     for file, fns in by_file.items():
@@ -268,20 +298,22 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
     tests: dict[str, dict] = {}
     test_ranges: dict[str, list[tuple[int, int]]] = {}
     found: list[tuple[str, tuple, object, object]] = []  # (path, module, lexed, item) of every test fn
-    helpers: list[tuple[str, str, int, str]] = []  # (file, name, line, body) of every non-test fn
+    helpers: list[tuple[str, str, int, str, str | None]] = []  # (file, name, line, body, impl type) of every non-test fn
 
-    def walk(path, lexed, items, module) -> None:
+    def walk(path, lexed, items, module, owner=None) -> None:
         for item in items:
             if test_only(item.attrs):
                 test_ranges.setdefault(path, []).append((lexed.line(item.start), lexed.line(item.end)))
-            if item.kind in ("mod", "impl") and item.members is not None:
-                walk(path, lexed, item.members, module + ((item.name,) if item.kind == "mod" else ()))
+            if item.kind == "mod" and item.members is not None:
+                walk(path, lexed, item.members, module + (item.name,))
+            elif item.kind == "impl" and item.members is not None:
+                walk(path, lexed, item.members, module, impl_type(item.name))
             elif item.kind == "fn":
                 if any(rst.is_test_attr(attr) for attr in item.attrs):
                     if module[0] == "crate":
                         found.append((path, module, lexed, item))
                 else:
-                    helpers.append((path, item.name, lexed.line(item.lead), fn_body(lexed, item)[1]))
+                    helpers.append((path, item.name, lexed.line(item.lead), fn_body(lexed, item)[1], owner))
 
     for path, contexts in sorted(tree.contexts.items()):
         lexed = source.lexed(path)
@@ -293,7 +325,7 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
     def in_test(path: str, line: int) -> bool:
         return any(lo <= line <= hi for lo, hi in test_ranges.get(path, []))
 
-    readers = file_readers([(f, n, in_test(f, line), b) for f, n, line, b in helpers])
+    readers = file_readers([(f, n, in_test(f, line), b, o) for f, n, line, b, o in helpers])
     for path, module, lexed, item in found:
         docs, body = fn_body(lexed, item)
         calls_reader = readers.called_from(path, body)
