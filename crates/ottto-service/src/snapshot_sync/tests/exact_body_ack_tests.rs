@@ -679,12 +679,18 @@ fn unrelated_refusal_never_blocks_a_healthy_exact_probe_page() {
     assert_eq!(ledger.permanent_rejections.len(), 1);
 }
 
-fn serve_batch_reply(body: String, attempts: usize) -> (String, std::thread::JoinHandle<()>) {
+/// A loopback receiver answering `attempts` POSTs with `body`; it returns the
+/// request bodies it received.
+fn serve_batch_reply(
+    body: String,
+    attempts: usize,
+) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
+        let mut posts = Vec::new();
         for _ in 0..attempts {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -705,10 +711,12 @@ fn serve_batch_reply(body: String, attempts: usize) -> (String, std::thread::Joi
                     length = value.trim().parse::<u64>().unwrap();
                 }
             }
+            let mut post = Vec::new();
             assert_eq!(
-                std::io::copy(&mut request.take(length), &mut std::io::sink()).unwrap(),
+                request.take(length).read_to_end(&mut post).unwrap() as u64,
                 length
             );
+            posts.push(post);
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -716,6 +724,7 @@ fn serve_batch_reply(body: String, attempts: usize) -> (String, std::thread::Joi
             )
             .unwrap();
         }
+        posts
     });
     (url, server)
 }
@@ -829,6 +838,7 @@ fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
 
         for attempt in 1..=attempts {
             let fail_save = case == "failed save" && attempt == 1;
+            crate::snapshot_client::BODY_WITNESS_REFUSALS.with(|lines| lines.borrow_mut().clear());
             // Settle one page so the retry driver's isolation of named items
             // cannot turn the original failed ACK into a successful retry.
             let outcome = attempt_snapshot_page(
@@ -890,6 +900,13 @@ fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
                     (case == "wrong witness").then_some(&[1][..]),
                     "{case}"
                 );
+                // One validation: one diagnostic for the one refused witness.
+                assert_eq!(
+                    crate::snapshot_client::BODY_WITNESS_REFUSALS
+                        .with(|lines| lines.borrow().len()),
+                    usize::from(case == "wrong witness"),
+                    "{case}"
+                );
             }
 
             let public = read(&dir, 10, None, None).unwrap();
@@ -945,6 +962,31 @@ fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
                     "{case}"
                 );
             }
+            if fail_save {
+                // The owed page is selected again from the reloaded ledger.
+                let mut offered_again = Vec::new();
+                let _ = upload_resumable_batches_with_body_witness(
+                    &offered,
+                    &crate::test_scratch::unique_name("exact-ack-boundary-probe"),
+                    &mut ledger.clone(),
+                    &mut 0,
+                    |item| item.snapshot_fingerprint.as_str(),
+                    snapshot_upload_body_witness,
+                    |batch| {
+                        offered_again
+                            .extend(batch.iter().map(|item| item.snapshot_fingerprint.clone()));
+                        Err(anyhow!("selection probe"))
+                    },
+                    |_| Ok(()),
+                );
+                assert_eq!(
+                    offered_again,
+                    offered
+                        .iter()
+                        .map(|item| item.snapshot_fingerprint.clone())
+                        .collect::<Vec<_>>()
+                );
+            }
         }
         if case == "failed save" {
             let outcome = upload_resumable_batches_with_body_witness(
@@ -961,7 +1003,10 @@ fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
             assert_eq!(outcome, ResumableUploadResult::Rejected { count: 1 });
             assert_eq!(accepted, mixed.accepted);
         }
-        server.join().unwrap();
+        let posts = server.join().unwrap();
+        if case == "failed save" {
+            assert_eq!(posts[0], posts[1], "the owed page is resent byte for byte");
+        }
     }
     retain_counted_poison_fingerprints(&poison_scope, &BTreeSet::new());
 }

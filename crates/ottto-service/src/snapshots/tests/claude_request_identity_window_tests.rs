@@ -1837,21 +1837,21 @@ fn twin_rows_with_distinct_keys_freeze_separately() {
         sticky_apply(&mut again, &proof(&[(&copy, 1), (&own, 2)]), state).unwrap();
         assert_eq!(count(&take_counts(), "accepted_share_changed"), 0);
         assert_eq!(again.request_identity_refusals, 0);
+        // The second row's authority changes: its own frozen share refuses it.
+        let mut moved = item.clone();
+        sticky_apply(&mut moved, &proof(&[(&copy, 3), (&own, 2)]), state).unwrap();
+        assert_eq!(count(&take_counts(), "accepted_share_changed"), 1);
+        assert_eq!(moved.request_identity_refusals, 1);
+        // No second row: the own row finds its unchanged key.
+        let mut own_only = item.clone();
+        own_only.usage_buckets[0].model_usage = vec![own.clone()];
+        own_only.model_usage = vec![own.clone()];
+        sticky_apply(&mut own_only, &proof(&[(&own, 2)]), state).unwrap();
+        let vanished = take_counts();
+        assert_eq!(count(&vanished, "accepted_share_changed"), 0);
+        assert_eq!(count(&vanished, "accepted_row_vanished"), 1);
+        assert_eq!(own_only.request_identity_refusals, 0);
     }
-    // The second row's authority changes: its own frozen share refuses it.
-    let mut moved = item.clone();
-    sticky_apply(&mut moved, &proof(&[(&copy, 3), (&own, 2)]), &state).unwrap();
-    assert_eq!(count(&take_counts(), "accepted_share_changed"), 1);
-    assert_eq!(moved.request_identity_refusals, 1);
-    // No second row: the own row finds its unchanged key.
-    let mut own_only = item.clone();
-    own_only.usage_buckets[0].model_usage = vec![own.clone()];
-    own_only.model_usage = vec![own.clone()];
-    sticky_apply(&mut own_only, &proof(&[(&own, 2)]), &state).unwrap();
-    let vanished = take_counts();
-    assert_eq!(count(&vanished, "accepted_share_changed"), 0);
-    assert_eq!(count(&vanished, "accepted_row_vanished"), 1);
-    assert_eq!(own_only.request_identity_refusals, 0);
 }
 
 #[test]
