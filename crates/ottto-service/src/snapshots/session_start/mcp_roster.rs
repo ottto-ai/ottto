@@ -684,9 +684,6 @@ impl Durable for Metrics {
         }
         Ok(Self::from_fields(fields))
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        Self::take(d).map(drop)
-    }
     fn shape(s: &mut Shape) {
         s.push("mcp-metrics:6varint");
     }
@@ -720,9 +717,6 @@ impl Durable for StagedName {
             row: usize::take(d)?,
             chars: u64::take(d)?,
         })
-    }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        Self::take(d).map(drop)
     }
     fn shape(s: &mut Shape) {
         s.push("mcp-staged-name:8bytes;varint;varint");
@@ -790,9 +784,6 @@ impl Durable for McpRoster {
         Ok(roster)
     }
 
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        Self::take(d).map(drop)
-    }
     fn shape(s: &mut Shape) {
         s.push("mcp-roster-v1");
     }

@@ -11,16 +11,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::session_attribution::SessionAttributionContext;
+#[cfg(test)]
+use crate::snapshots::{scan_source_roots_with_attribution_and_claude_effort_and_hints, ScanIndex};
 use crate::snapshots::{
-    scan_source_roots_with_attribution_and_claude_effort_and_hints, ScanIndex, SnapshotItem,
-    SnapshotSource, CLAUDE_CODE_SNAPSHOT_PARSER_VERSION, CODEX_SNAPSHOT_PARSER_VERSION,
-    PI_SNAPSHOT_PARSER_VERSION,
+    SnapshotItem, SnapshotSource, CLAUDE_CODE_SNAPSHOT_PARSER_VERSION,
+    CODEX_SNAPSHOT_PARSER_VERSION, PI_SNAPSHOT_PARSER_VERSION,
 };
 
 const BACKFILL_STATE_FILENAME: &str = "snapshot_backfill_state.json";
@@ -200,6 +201,7 @@ pub fn load_backfill_state(state_dir: &Path) -> BackfillState {
 // pre-list-read state cannot erase intent recorded by another local writer.
 static BACKFILL_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
 pub fn save_backfill_state(state_dir: &Path, state: &BackfillState) -> Result<()> {
     let _save = BACKFILL_SAVE_LOCK
         .lock()
@@ -711,6 +713,7 @@ pub fn bootstrap_pending_for_destination(
 
 /// Returns sources that need their first historical bootstrap or an explicit
 /// full replay. Parser-version drift alone is intentionally ignored.
+#[cfg(test)]
 pub fn pending_backfill_sources(state: &BackfillState) -> Vec<SnapshotSource> {
     [
         SnapshotSource::ClaudeCode,
@@ -823,69 +826,6 @@ pub fn mark_backfill_complete_for_destination(
         source.api_slug().to_string(),
         destination_namespace_hash.to_string(),
     );
-}
-
-/// Walks historical JSONLs for every source that needs reconciliation. Backend
-/// UPSERTs by `snapshot_fingerprint` so re-runs on partial failure are
-/// idempotent. This function does not write anything — caller is responsible
-/// for routing snapshots through the existing sync channel.
-pub fn run_backfill(
-    home_dir: &Path,
-    pending: &[SnapshotSource],
-    collected_at: &str,
-    attribution_context: Option<&SessionAttributionContext>,
-) -> Result<(Vec<SnapshotItem>, BackfillReport)> {
-    let mut snapshots = Vec::new();
-    let mut report = BackfillReport {
-        completed_at: collected_at.to_string(),
-        ..Default::default()
-    };
-    for source in pending {
-        let roots = source.default_roots(home_dir);
-        let mut index = ScanIndex::default();
-        let result = scan_source_roots_with_attribution_and_claude_effort_and_hints(
-            *source,
-            &roots,
-            &mut index,
-            collected_at,
-            u64::MAX,
-            attribution_context,
-            None,
-            &[],
-            false,
-        )?;
-        match source {
-            SnapshotSource::ClaudeCode => {
-                report.claude_code_session_count = result.scanned_session_count as u64;
-                report.claude_code_snapshot_count = result.snapshots.len() as u64;
-            }
-            SnapshotSource::Codex => {
-                report.codex_session_count = result.scanned_session_count as u64;
-                report.codex_snapshot_count = result.snapshots.len() as u64;
-            }
-            SnapshotSource::Pi => {
-                report.pi_session_count = result.scanned_session_count as u64;
-                report.pi_snapshot_count = result.snapshots.len() as u64;
-            }
-        }
-        snapshots.extend(result.snapshots);
-    }
-    Ok((snapshots, report))
-}
-
-/// RFC3339 timestamp string for "now"; useful when callers want a single
-/// `collected_at` shared across the backfill batch.
-pub fn now_rfc3339() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let datetime = time::OffsetDateTime::from_unix_timestamp(now).unwrap_or_else(|_| {
-        time::OffsetDateTime::from_unix_timestamp(0).expect("epoch is a valid timestamp")
-    });
-    datetime
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2104,33 +2044,6 @@ mod tests {
         let loaded = load_backfill_state(&dir);
         assert_eq!(loaded, state);
         fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn backfill_without_activity_hint_never_emits_context_curve() {
-        let home = temp_dir("curve-capability-absent");
-        let sessions = home.join(".codex").join("sessions");
-        fs::create_dir_all(&sessions).expect("create Codex session root");
-        fs::write(
-            sessions.join("rollout-2026-08-20T10-00-00-curve-capability.jsonl"),
-            concat!(
-                "{\"timestamp\":\"2026-08-20T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"backfill-curve-capability\"}}\n",
-                "{\"timestamp\":\"2026-08-20T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":2,\"request_count\":1},\"last_token_usage\":{\"input_tokens\":100,\"output_tokens\":2},\"model\":\"gpt-5.6\"}}}\n"
-            ),
-        )
-        .expect("write Codex transcript");
-
-        let (snapshots, _) = run_backfill(
-            &home,
-            &[SnapshotSource::Codex],
-            "2026-08-20T10:02:00Z",
-            None,
-        )
-        .expect("backfill succeeds");
-
-        assert_eq!(snapshots.len(), 1);
-        assert!(snapshots[0].context_curve.is_none());
-        fs::remove_dir_all(&home).ok();
     }
 }
 

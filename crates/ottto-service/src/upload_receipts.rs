@@ -591,6 +591,7 @@ pub fn append_success(
     )
 }
 
+#[cfg(test)]
 pub fn append_success_with_context(
     state_dir: &Path,
     source: SourceKind,
@@ -712,27 +713,6 @@ pub(crate) fn append_success_with_evidence_context(
             validated_evidence: evidence,
         },
         entity_count as u64,
-    )
-}
-
-pub fn append_http_failure(
-    state_dir: &Path,
-    source: SourceKind,
-    batch_item_count: usize,
-    outcome: UploadReceiptOutcomeV1,
-    http_status: u16,
-    server_request_id: Option<&str>,
-    retry_after_seconds: Option<u64>,
-) -> Result<()> {
-    append_http_failure_with_context(
-        state_dir,
-        source,
-        batch_item_count,
-        outcome,
-        http_status,
-        server_request_id,
-        retry_after_seconds,
-        &UploadReceiptContext::default(),
     )
 }
 

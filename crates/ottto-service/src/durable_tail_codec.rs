@@ -203,8 +203,6 @@ impl<'a> Dec<'a> {
         Ok(slice)
     }
     pub(crate) fn varint(&mut self) -> Result<u64, Corrupt> {
-        #[cfg(test)]
-        note_verify_visit(self.at, true);
         let mut value = 0_u64;
         for shift in (0..64).step_by(7) {
             let byte = self.raw(1)?[0];
@@ -277,9 +275,6 @@ impl Shape {
 pub(crate) trait Durable: Sized {
     fn put(&self, e: &mut Enc) -> Result<(), Refuse>;
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt>;
-    /// Walk the stored fields without constructing the value or allocating.
-    #[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt>;
     #[cfg_attr(not(test), allow(dead_code, reason = "shape walk: tests only"))]
     fn shape(s: &mut Shape);
 }
@@ -293,8 +288,6 @@ pub(crate) trait Durable: Sized {
 pub(crate) trait HDigest: Sized {
     fn put_h(&self, e: &mut Enc, path: &'static str) -> Result<(), Refuse>;
     fn take_h(d: &mut Dec<'_>) -> Result<Self, Corrupt>;
-    #[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt>;
     #[cfg_attr(not(test), allow(dead_code, reason = "shape walk: tests only"))]
     fn shape_h(s: &mut Shape);
 }
@@ -305,9 +298,6 @@ impl HDigest for [u8; 32] {
     }
     fn take_h(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         d.raw(32)?.try_into().map_err(|_| Corrupt)
-    }
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        d.raw(32).map(|_| ())
     }
     fn shape_h(s: &mut Shape) {
         s.push("digest32");
@@ -344,9 +334,6 @@ impl HDigest for String {
         }
         Ok(out)
     }
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        d.raw(32).map(|_| ())
-    }
     fn shape_h(s: &mut Shape) {
         s.push("hex64");
     }
@@ -366,17 +353,6 @@ impl<T: HDigest> HDigest for Option<T> {
         match d.varint()? {
             0 => Ok(None),
             1 => Ok(Some(T::take_h(d)?)),
-            _ => Err(Corrupt),
-        }
-    }
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        match d.varint()? {
-            0 => Ok(()),
-            1 => {
-                #[cfg(test)]
-                VERIFY_PRESENT_OPTIONS.with(|count| count.set(count.get() + 1));
-                T::verify_h(d)
-            }
             _ => Err(Corrupt),
         }
     }
@@ -401,9 +377,6 @@ impl<T: HDigestKey + Ord> HDigest for BTreeSet<T> {
             }
         }
         Ok(out)
-    }
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_entries(d, T::key_h, |_| Ok(()))
     }
     fn shape_h(s: &mut Shape) {
         s.push("BTreeSet<");
@@ -432,34 +405,12 @@ impl<K: HDigestKey + Ord, V: Durable> HDigest for BTreeMap<K, V> {
         }
         Ok(out)
     }
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_h_map::<K, V>(d, usize::MAX)
-    }
     fn shape_h(s: &mut Shape) {
         s.push("HKeyMap<");
         K::shape_h(s);
         V::shape(s);
         s.push(">");
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-pub(crate) fn verify_h_map<K: HDigestKey + Ord, V: Durable>(
-    d: &mut Dec<'_>,
-    max: usize,
-) -> Result<(), Corrupt> {
-    verify_entries_bounded(d, max, K::key_h, V::verify)
-}
-
-#[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-fn verify_seq(
-    d: &mut Dec<'_>,
-    mut item: impl FnMut(&mut Dec<'_>) -> Result<(), Corrupt>,
-) -> Result<(), Corrupt> {
-    for _ in 0..d.take_len()? {
-        item(d)?;
-    }
-    Ok(())
 }
 
 impl<T: HDigest + crate::heap_layout_bound::HeapLayoutBound> HDigest
@@ -477,9 +428,6 @@ impl<T: HDigest + crate::heap_layout_bound::HeapLayoutBound> HDigest
         }
         Ok(Self::from(out))
     }
-    fn verify_h(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_seq(d, T::verify_h)
-    }
     fn shape_h(s: &mut Shape) {
         s.push("OwnedVec<");
         T::shape_h(s);
@@ -487,24 +435,15 @@ impl<T: HDigest + crate::heap_layout_bound::HeapLayoutBound> HDigest
     }
 }
 
-/// Borrowed equality/order views for scalar and product keys. Collections are
-/// intentionally not keys: their decoded equality need not match wire order.
-pub(crate) trait DurableKey: Durable {
-    type View<'a>: Ord;
-    #[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-    fn key<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt>;
-}
-pub(crate) trait HDigestKey: HDigest {
-    type View<'a>: Ord;
-    #[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-    fn key_h<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt>;
-}
+/// Marks the types a durable set or map may use as keys: scalars, strings,
+/// and options and tuples of them. Collections are not keys.
+pub(crate) trait DurableKey: Durable {}
+/// Marks the `H` types a durable set or map may use as keys: 32-byte digests
+/// and options of them.
+pub(crate) trait HDigestKey: HDigest {}
 macro_rules! scalar_keys {
     ($($t:ty),*) => {$(
-        impl DurableKey for $t {
-            type View<'a> = Self;
-            fn key<'a>(d: &mut Dec<'a>) -> Result<Self, Corrupt> { Self::take(d) }
-        }
+        impl DurableKey for $t {}
     )*};
 }
 scalar_keys!(
@@ -520,118 +459,23 @@ scalar_keys!(
     bool,
     (),
     std::num::NonZeroU64,
-    &'static str
+    &'static str,
+    String
 );
-impl DurableKey for String {
-    type View<'a> = &'a str;
-    fn key<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt> {
-        std::str::from_utf8(d.len_prefixed()?).map_err(|_| Corrupt)
-    }
-}
-impl<T: DurableKey> DurableKey for Option<T> {
-    type View<'a> = Option<T::View<'a>>;
-    fn key<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt> {
-        #[cfg(test)]
-        note_verify_visit(d.at, false);
-        match d.raw(1)?[0] {
-            0 => Ok(None),
-            1 => T::key(d).map(Some),
-            _ => Err(Corrupt),
-        }
-    }
-}
-impl<A: DurableKey, B: DurableKey> DurableKey for (A, B) {
-    type View<'a> = (A::View<'a>, B::View<'a>);
-    fn key<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt> {
-        Ok((A::key(d)?, B::key(d)?))
-    }
-}
-impl<A: DurableKey, B: DurableKey, C: DurableKey> DurableKey for (A, B, C) {
-    type View<'a> = (A::View<'a>, B::View<'a>, C::View<'a>);
-    fn key<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt> {
-        Ok((A::key(d)?, B::key(d)?, C::key(d)?))
-    }
-}
+impl<T: DurableKey> DurableKey for Option<T> {}
+impl<A: DurableKey, B: DurableKey> DurableKey for (A, B) {}
+impl<A: DurableKey, B: DurableKey, C: DurableKey> DurableKey for (A, B, C) {}
 macro_rules! digest_keys {
     ($($t:ty),*) => {$(
-        impl HDigestKey for $t {
-            type View<'a> = &'a [u8];
-            fn key_h<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt> { d.raw(32) }
-        }
+        impl HDigestKey for $t {}
     )*};
 }
 digest_keys!(String, [u8; 32]);
-impl<T: HDigestKey> HDigestKey for Option<T> {
-    type View<'a> = Option<T::View<'a>>;
-    fn key_h<'a>(d: &mut Dec<'a>) -> Result<Self::View<'a>, Corrupt> {
-        match d.varint()? {
-            0 => Ok(None),
-            1 => T::key_h(d).map(Some),
-            _ => Err(Corrupt),
-        }
-    }
-}
-
-/// Canonically sorted entries take one linear walk. Decode also accepts
-/// unsorted unique entries: re-walk earlier borrowed keys in that case to
-/// reject duplicates exactly, using constant space (worst-case quadratic time).
-#[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-fn verify_entries<'a, K: Ord>(
-    d: &mut Dec<'a>,
-    key: impl Fn(&mut Dec<'a>) -> Result<K, Corrupt>,
-    value: impl Fn(&mut Dec<'a>) -> Result<(), Corrupt>,
-) -> Result<(), Corrupt> {
-    verify_entries_bounded(d, usize::MAX, key, value)
-}
-
-#[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-fn verify_entries_bounded<'a, K: Ord>(
-    d: &mut Dec<'a>,
-    max: usize,
-    key: impl Fn(&mut Dec<'a>) -> Result<K, Corrupt>,
-    value: impl Fn(&mut Dec<'a>) -> Result<(), Corrupt>,
-) -> Result<(), Corrupt> {
-    let len = d.take_len()?;
-    if len > max {
-        return Err(Corrupt);
-    }
-    let start = d.at;
-    let mut previous = None;
-    let mut sorted = true;
-    for i in 0..len {
-        let current = key(d)?;
-        if let Some(p) = previous.as_ref() {
-            sorted &= p < &current;
-        }
-        if !sorted {
-            let mut earlier = Dec::new(d.bytes);
-            earlier.at = start;
-            for _ in 0..i {
-                if key(&mut earlier)? == current {
-                    return Err(Corrupt);
-                }
-                value(&mut earlier)?;
-            }
-        }
-        value(d)?;
-        previous = Some(current);
-    }
-    Ok(())
-}
+impl<T: HDigestKey> HDigestKey for Option<T> {}
 
 /// The default value an `E` field must hold for the record to be written.
 pub(crate) trait DurableEmpty {
     fn durable_empty(&self) -> bool;
-}
-
-// Scalar validation stays identical to decode, including ranges and labels.
-macro_rules! scalar_verify {
-    ($($raw_tag:ident)?) => {
-        fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-            $(#[cfg(test)] $raw_tag(d.at, false);)?
-            Self::take(d).map(|_| ())
-        }
-    };
 }
 
 impl Durable for u64 {
@@ -641,7 +485,6 @@ impl Durable for u64 {
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         d.varint()
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("u64");
     }
@@ -654,7 +497,6 @@ impl Durable for usize {
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         Self::try_from(d.varint()?).map_err(|_| Corrupt)
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("usize");
     }
@@ -669,7 +511,6 @@ macro_rules! narrow_unsigned {
             fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
                 <$t>::try_from(d.varint()?).map_err(|_| Corrupt)
             }
-            scalar_verify!();
             fn shape(s: &mut Shape) {
                 s.push(stringify!($t));
             }
@@ -705,7 +546,6 @@ impl Durable for i64 {
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         take_signed(d)
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("i64");
     }
@@ -718,7 +558,6 @@ impl Durable for i32 {
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         Self::try_from(take_signed(d)?).map_err(|_| Corrupt)
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("i32");
     }
@@ -732,7 +571,6 @@ impl Durable for i128 {
         let bytes: [u8; 16] = d.raw(16)?.try_into().map_err(|_| Corrupt)?;
         Ok(Self::from_le_bytes(bytes))
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("i128");
     }
@@ -746,7 +584,6 @@ impl Durable for u128 {
         let bytes: [u8; 16] = d.raw(16)?.try_into().map_err(|_| Corrupt)?;
         Ok(Self::from_le_bytes(bytes))
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("u128");
     }
@@ -759,7 +596,6 @@ impl Durable for std::num::NonZeroU64 {
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         Self::new(d.varint()?).ok_or(Corrupt)
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("NonZeroU64");
     }
@@ -776,7 +612,6 @@ impl Durable for bool {
             _ => Err(Corrupt),
         }
     }
-    scalar_verify!(note_verify_visit);
     fn shape(s: &mut Shape) {
         s.push("bool");
     }
@@ -794,7 +629,6 @@ impl Durable for () {
     fn take(_: &mut Dec<'_>) -> Result<Self, Corrupt> {
         Ok(())
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("()");
     }
@@ -808,11 +642,6 @@ impl Durable for String {
         let bytes = d.len_prefixed()?;
         std::str::from_utf8(bytes)
             .map(str::to_string)
-            .map_err(|_| Corrupt)
-    }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        std::str::from_utf8(d.len_prefixed()?)
-            .map(|_| ())
             .map_err(|_| Corrupt)
     }
     fn shape(s: &mut Shape) {
@@ -835,9 +664,6 @@ impl Durable for std::path::PathBuf {
     }
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         String::take(d).map(Self::from)
-    }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        String::verify(d)
     }
     fn shape(s: &mut Shape) {
         s.push("PathBuf");
@@ -869,7 +695,6 @@ impl Durable for &'static str {
         let index = usize::try_from(d.varint()?).map_err(|_| Corrupt)?;
         STATIC_LABELS.get(index).copied().ok_or(Corrupt)
     }
-    scalar_verify!();
     fn shape(s: &mut Shape) {
         s.push("static_label");
         for label in STATIC_LABELS {
@@ -895,19 +720,6 @@ impl<T: Durable> Durable for Option<T> {
             _ => Err(Corrupt),
         }
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        #[cfg(test)]
-        note_verify_visit(d.at, false);
-        match d.raw(1)?[0] {
-            0 => Ok(()),
-            1 => {
-                #[cfg(test)]
-                VERIFY_PRESENT_OPTIONS.with(|count| count.set(count.get() + 1));
-                T::verify(d)
-            }
-            _ => Err(Corrupt),
-        }
-    }
     fn shape(s: &mut Shape) {
         s.push("Option<");
         T::shape(s);
@@ -926,9 +738,6 @@ impl<T: Durable> Durable for Box<T> {
     }
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         T::take(d).map(Box::new)
-    }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        T::verify(d)
     }
     fn shape(s: &mut Shape) {
         T::shape(s);
@@ -959,9 +768,6 @@ impl<T: Durable> Durable for Vec<T> {
         }
         Ok(out)
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_seq(d, T::verify)
-    }
     fn shape(s: &mut Shape) {
         s.push("Vec<");
         T::shape(s);
@@ -980,9 +786,6 @@ impl<T: Durable> Durable for VecDeque<T> {
     }
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         Vec::<T>::take(d).map(VecDeque::from)
-    }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        Vec::<T>::verify(d)
     }
     fn shape(s: &mut Shape) {
         s.push("VecDeque<");
@@ -1005,12 +808,6 @@ impl<T: Durable, const N: usize> Durable for [T; N] {
         }
         out.try_into().map_err(|_| Corrupt)
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        for _ in 0..N {
-            T::verify(d)?;
-        }
-        Ok(())
-    }
     fn shape(s: &mut Shape) {
         s.push(&format!("[{N}]"));
         T::shape(s);
@@ -1025,8 +822,6 @@ pub(crate) trait GrownArray: Sized {
     type Item;
     fn put_grown(&self, e: &mut Enc) -> Result<(), Refuse>;
     fn take_grown(d: &mut Dec<'_>, pad: impl FnMut() -> Self::Item) -> Result<Self, Corrupt>;
-    #[cfg_attr(not(test), allow(dead_code, reason = "verify walk: tests only"))]
-    fn verify_grown(d: &mut Dec<'_>) -> Result<(), Corrupt>;
     #[cfg_attr(not(test), allow(dead_code, reason = "shape walk: tests only"))]
     fn shape_grown(s: &mut Shape);
 }
@@ -1045,12 +840,6 @@ impl<T: Durable, const N: usize> GrownArray for [T; N] {
         }
         out.resize_with(N, pad);
         out.try_into().map_err(|_| Corrupt)
-    }
-    fn verify_grown(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        for _ in 0..grown_len::<N>(d)? {
-            T::verify(d)?;
-        }
-        Ok(())
     }
     fn shape_grown(s: &mut Shape) {
         // No `N`: appending a slot keeps stored records readable.
@@ -1094,9 +883,6 @@ impl<T: DurableKey + Ord> Durable for BTreeSet<T> {
         }
         Ok(out)
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_entries(d, T::key, |_| Ok(()))
-    }
     fn shape(s: &mut Shape) {
         s.push("BTreeSet<");
         T::shape(s);
@@ -1138,9 +924,6 @@ impl<K: DurableKey + Ord, V: Durable> Durable for BTreeMap<K, V> {
         }
         Ok(out)
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_entries(d, K::key, V::verify)
-    }
     fn shape(s: &mut Shape) {
         s.push("BTreeMap<");
         K::shape(s);
@@ -1162,9 +945,6 @@ impl<T: Durable + crate::heap_layout_bound::HeapLayoutBound> Durable
     }
     fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         Vec::<T>::take(d).map(Self::from)
-    }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        Vec::<T>::verify(d)
     }
     fn shape(s: &mut Shape) {
         s.push("OwnedVec<");
@@ -1198,9 +978,6 @@ where
         }
         Ok(out)
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        verify_entries(d, K::key, V::verify)
-    }
     fn shape(s: &mut Shape) {
         s.push("OwnedMap<");
         K::shape(s);
@@ -1223,10 +1000,6 @@ impl<A: Durable, B: Durable> Durable for (A, B) {
         let a = A::take(d)?;
         Ok((a, B::take(d)?))
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        A::verify(d)?;
-        B::verify(d)
-    }
     fn shape(s: &mut Shape) {
         s.push("(");
         A::shape(s);
@@ -1246,11 +1019,6 @@ impl<A: Durable, B: Durable, C: Durable> Durable for (A, B, C) {
         let b = B::take(d)?;
         Ok((a, b, C::take(d)?))
     }
-    fn verify(d: &mut Dec<'_>) -> Result<(), Corrupt> {
-        A::verify(d)?;
-        B::verify(d)?;
-        C::verify(d)
-    }
     fn shape(s: &mut Shape) {
         s.push("(");
         A::shape(s);
@@ -1263,6 +1031,10 @@ impl<A: Durable, B: Durable, C: Durable> Durable for (A, B, C) {
 /// One field of a persisted type, by class. Internal to the macros below.
 #[doc(hidden)]
 macro_rules! durable_field {
+    (key_class X) => { compile_error!("X/E/I fields cannot appear in durable keys"); };
+    (key_class E) => { compile_error!("X/E/I fields cannot appear in durable keys"); };
+    (key_class I) => { compile_error!("X/E/I fields cannot appear in durable keys"); };
+    (key_class $c:ident) => {};
     (put N, $e:ident, $f:ident, $ty:ty, $path:expr_2021) => {{
         let value: &$ty = $f;
         $crate::durable_tail_codec::Durable::put(value, $e)?;
@@ -1328,27 +1100,6 @@ macro_rules! durable_field {
     (take $other:ident, $d:ident, $ty:ty) => {
         <$ty as ::std::default::Default>::default()
     };
-    (verify H, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::HDigest>::verify_h($d)? };
-    (verify X, $d:ident, $ty:ty) => {};
-    (verify E, $d:ident, $ty:ty) => {};
-    (verify I, $d:ident, $ty:ty) => {};
-    (verify N, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::Durable>::verify($d)? };
-    (verify U, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::Durable>::verify($d)? };
-    (verify L, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::Durable>::verify($d)? };
-    (verify D, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::Durable>::verify($d)? };
-    (verify P, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::Durable>::verify($d)? };
-    (verify G, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::GrownArray>::verify_grown($d)? };
-    (verify $other:ident, $d:ident, $ty:ty) => { compile_error!("unknown durable field class in verify") };
-    (key_type X, $ty:ty, $lt:lifetime) => { compile_error!("X/E/I fields cannot appear in durable keys") };
-    (key_type E, $ty:ty, $lt:lifetime) => { compile_error!("X/E/I fields cannot appear in durable keys") };
-    (key_type I, $ty:ty, $lt:lifetime) => { compile_error!("X/E/I fields cannot appear in durable keys") };
-    (key X, $d:ident, $ty:ty) => { compile_error!("X/E/I fields cannot appear in durable keys") };
-    (key E, $d:ident, $ty:ty) => { compile_error!("X/E/I fields cannot appear in durable keys") };
-    (key I, $d:ident, $ty:ty) => { compile_error!("X/E/I fields cannot appear in durable keys") };
-    (key_type H, $ty:ty, $lt:lifetime) => { <$ty as $crate::durable_tail_codec::HDigestKey>::View<$lt> };
-    (key_type $c:ident, $ty:ty, $lt:lifetime) => { <$ty as $crate::durable_tail_codec::DurableKey>::View<$lt> };
-    (key H, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::HDigestKey>::key_h($d)? };
-    (key $c:ident, $d:ident, $ty:ty) => { <$ty as $crate::durable_tail_codec::DurableKey>::key($d)? };
     (shape X, $s:ident, $f:ident, $ty:ty) => {{
         $s.push(concat!("X ", stringify!($f)));
         <$ty as $crate::durable_tail_codec::Durable>::shape($s);
@@ -1386,12 +1137,8 @@ macro_rules! durable_struct {
         $crate::durable_tail_codec::durable_struct!(@key $t ($($c $f: $ty),*));
     };
     (@key $t:ident ( $($c:ident $f:ident : $ty:ty),* $(,)? )) => {
-        impl $crate::durable_tail_codec::DurableKey for $t {
-            type View<'a> = ($($crate::durable_tail_codec::durable_field!(key_type $c, $ty, 'a),)*);
-            fn key<'a>(d: &mut $crate::durable_tail_codec::Dec<'a>) -> Result<Self::View<'a>, $crate::durable_tail_codec::Corrupt> {
-                Ok(($($crate::durable_tail_codec::durable_field!(key $c, d, $ty),)*))
-            }
-        }
+        $($crate::durable_tail_codec::durable_field!(key_class $c);)*
+        impl $crate::durable_tail_codec::DurableKey for $t {}
     };
     ($t:ident { $($c:ident $f:ident : $ty:ty),* $(,)? }) => {
         impl $crate::durable_tail_codec::Durable for $t {
@@ -1411,11 +1158,6 @@ macro_rules! durable_struct {
                 d: &mut $crate::durable_tail_codec::Dec<'_>,
             ) -> Result<Self, $crate::durable_tail_codec::Corrupt> {
                 Ok(Self { $($f: $crate::durable_tail_codec::durable_field!(take $c, d, $ty)),* })
-            }
-            #[allow(unused_variables, reason = "unused when no field reads the decoder")]
-            fn verify(d: &mut $crate::durable_tail_codec::Dec<'_>) -> Result<(), $crate::durable_tail_codec::Corrupt> {
-                $($crate::durable_tail_codec::durable_field!(verify $c, d, $ty);)*
-                Ok(())
             }
             fn shape(s: &mut $crate::durable_tail_codec::Shape) {
                 if s.enter(stringify!($t)) {
@@ -1443,11 +1185,6 @@ macro_rules! durable_struct {
                 d: &mut $crate::durable_tail_codec::Dec<'_>,
             ) -> Result<Self, $crate::durable_tail_codec::Corrupt> {
                 Ok(Self($($crate::durable_tail_codec::durable_field!(take $c, d, $ty)),*))
-            }
-            #[allow(unused_variables, reason = "unused when no field reads the decoder")]
-            fn verify(d: &mut $crate::durable_tail_codec::Dec<'_>) -> Result<(), $crate::durable_tail_codec::Corrupt> {
-                $($crate::durable_tail_codec::durable_field!(verify $c, d, $ty);)*
-                Ok(())
             }
             fn shape(s: &mut $crate::durable_tail_codec::Shape) {
                 if s.enter(stringify!($t)) {
@@ -1503,16 +1240,6 @@ macro_rules! durable_enum {
                     _ => return Err($crate::durable_tail_codec::Corrupt),
                 })
             }
-            fn verify(d: &mut $crate::durable_tail_codec::Dec<'_>) -> Result<(), $crate::durable_tail_codec::Corrupt> {
-                match d.varint()? {
-                    $($tag => {
-                        $($($crate::durable_tail_codec::durable_field!(verify $tc, d, $tty);)*)?
-                        $($($crate::durable_tail_codec::durable_field!(verify $sc, d, $sty);)*)?
-                        Ok(())
-                    },)*
-                    _ => Err($crate::durable_tail_codec::Corrupt),
-                }
-            }
             fn shape(s: &mut $crate::durable_tail_codec::Shape) {
                 if s.enter(stringify!($t)) {
                     $(
@@ -1548,22 +1275,6 @@ pub(crate) fn note_l_span(e: &Enc, start: Option<usize>, path: &'static str) {
 #[cfg(test)]
 pub(crate) fn take_l_spans() -> Vec<(usize, usize, &'static str)> {
     L_SPANS.with(|spans| std::mem::take(&mut *spans.borrow_mut()))
-}
-
-// Optional test trace; disabled during allocation probes. Records every
-// varint (including tags/lengths) and every raw optional/bool tag visited.
-#[cfg(test)]
-thread_local! {
-    static VERIFY_PRESENT_OPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static VERIFY_VISITS: std::cell::RefCell<Option<Vec<(usize, bool)>>> = const { std::cell::RefCell::new(None) };
-}
-#[cfg(test)]
-fn note_verify_visit(at: usize, varint: bool) {
-    VERIFY_VISITS.with(|visits| {
-        if let Some(visits) = visits.borrow_mut().as_mut() {
-            visits.push((at, varint));
-        }
-    });
 }
 
 #[cfg(test)]
@@ -1636,12 +1347,6 @@ mod tests {
 
     fn round_bytes<T: Durable>(value: T) {
         let bytes = Enc::count_write(1 << 20, |e| value.put(e)).expect("encode");
-        let (result, stats) = crate::retry_allocation_probe::measure_caller_thread(|| {
-            let mut d = Dec::new(&bytes);
-            T::verify(&mut d).and_then(|()| d.finish())
-        });
-        assert_eq!(result, Ok(()));
-        assert_eq!(stats.allocations, 0, "{stats:?}");
         let mut d = Dec::new(&bytes);
         let restored = T::take(&mut d).expect("decode");
         d.finish().expect("consumed");
@@ -1651,12 +1356,6 @@ mod tests {
 
     fn round<T: Durable + PartialEq + std::fmt::Debug>(value: T) {
         let bytes = Enc::count_write(1 << 20, |e| value.put(e)).expect("encode");
-        let (result, stats) = crate::retry_allocation_probe::measure_caller_thread(|| {
-            let mut d = Dec::new(&bytes);
-            T::verify(&mut d).and_then(|()| d.finish())
-        });
-        assert_eq!(result, Ok(()));
-        assert_eq!(stats.allocations, 0, "{stats:?}");
         let mut d = Dec::new(&bytes);
         assert_eq!(T::take(&mut d).expect("decode"), value);
         d.finish().expect("consumed");
@@ -1718,46 +1417,49 @@ mod tests {
         );
     }
 
-    fn agrees<T: Durable>(bytes: &[u8]) {
+    /// Decodes the whole body, as a load does.
+    fn decodes<T: Durable>(bytes: &[u8]) -> Result<(), Corrupt> {
         let mut d = Dec::new(bytes);
-        let decoded = T::take(&mut d).and_then(|_| d.finish());
-        let (verified, stats) = crate::retry_allocation_probe::measure_caller_thread(|| {
-            let mut d = Dec::new(bytes);
-            T::verify(&mut d).and_then(|()| d.finish())
-        });
-        assert_eq!(verified, decoded, "bytes={bytes:?}");
-        assert_eq!(stats.allocations, 0, "{stats:?}");
+        T::take(&mut d).and_then(|_| d.finish())
     }
 
     #[test]
-    fn verifier_rejects_duplicates_but_preserves_unsorted_and_overlong_decode() {
-        for bytes in [
-            &[3, 3, 1, 2][..], // unsorted unique
-            &[3, 3, 1, 3],     // non-adjacent duplicate
-            &[2, 1, 0x81, 0],  // duplicate with overlong varint
-            &[1, 0x81, 0],     // overlong singleton is accepted by decode
-            &[0xff; 10],       // length overflow
+    fn decode_rejects_duplicates_but_accepts_unsorted_and_overlong_keys() {
+        for (bytes, expected) in [
+            (&[3, 3, 1, 2][..], Ok(())),      // unsorted unique
+            (&[3, 3, 1, 3], Err(Corrupt)),    // non-adjacent duplicate
+            (&[2, 1, 0x81, 0], Err(Corrupt)), // duplicate with overlong varint
+            (&[1, 0x81, 0], Ok(())),          // overlong singleton
+            (&[0xff; 10], Err(Corrupt)),      // length overflow
         ] {
-            agrees::<BTreeSet<u64>>(bytes);
+            assert_eq!(decodes::<BTreeSet<u64>>(bytes), expected, "bytes={bytes:?}");
         }
-        for bytes in [
-            &[3, 3, 0, 1, 0, 2, 0][..],
-            &[3, 3, 0, 1, 0, 3, 0],
-            &[2, 1, 0, 0x81, 0, 0],
+        for (bytes, expected) in [
+            (&[3, 3, 0, 1, 0, 2, 0][..], Ok(())),
+            (&[3, 3, 0, 1, 0, 3, 0], Err(Corrupt)),
+            (&[2, 1, 0, 0x81, 0, 0], Err(Corrupt)),
         ] {
-            agrees::<BTreeMap<u64, bool>>(bytes);
-            agrees::<crate::owned_heap::OwnedMap<u64, bool>>(bytes);
+            assert_eq!(
+                decodes::<BTreeMap<u64, bool>>(bytes),
+                expected,
+                "bytes={bytes:?}"
+            );
+            assert_eq!(
+                decodes::<crate::owned_heap::OwnedMap<u64, bool>>(bytes),
+                expected,
+                "bytes={bytes:?}"
+            );
         }
-        agrees::<String>(&[1, 0xff]); // invalid UTF-8
-        agrees::<std::path::PathBuf>(&[1, 0xff]);
-        agrees::<std::path::PathBuf>(&[1, b'a']);
-        agrees::<bool>(&[2]);
-        agrees::<Option<u8>>(&[2]);
-        agrees::<u8>(&[0x80, 2]);
-        agrees::<i32>(&[0xff; 10]);
-        agrees::<std::num::NonZeroU64>(&[0]);
-        agrees::<&'static str>(&[0x7f]);
-        agrees::<ProbeKind>(&[0x7f]);
+        assert_eq!(decodes::<String>(&[1, 0xff]), Err(Corrupt)); // invalid UTF-8
+        assert_eq!(decodes::<std::path::PathBuf>(&[1, 0xff]), Err(Corrupt));
+        assert_eq!(decodes::<std::path::PathBuf>(&[1, b'a']), Ok(()));
+        assert_eq!(decodes::<bool>(&[2]), Err(Corrupt));
+        assert_eq!(decodes::<Option<u8>>(&[2]), Err(Corrupt));
+        assert_eq!(decodes::<u8>(&[0x80, 2]), Err(Corrupt));
+        assert_eq!(decodes::<i32>(&[0xff; 10]), Err(Corrupt));
+        assert_eq!(decodes::<std::num::NonZeroU64>(&[0]), Err(Corrupt));
+        assert_eq!(decodes::<&'static str>(&[0x7f]), Err(Corrupt));
+        assert_eq!(decodes::<ProbeKind>(&[0x7f]), Err(Corrupt));
     }
 
     #[derive(Debug)]
@@ -1765,7 +1467,7 @@ mod tests {
     durable_struct!(HContainers(H hashes: crate::owned_heap::OwnedVec<Option<String>>));
 
     #[test]
-    fn verifier_walks_h_containers_and_rejects_duplicate_h_keys() {
+    fn h_containers_round_trip_and_take_rejects_duplicate_h_keys() {
         round_bytes(HContainers(crate::owned_heap::OwnedVec::from(vec![
             None,
             Some("a".repeat(64)),
@@ -1774,15 +1476,9 @@ mod tests {
         bytes.extend_from_slice(&[7; 64]);
         let mut d = Dec::new(&bytes);
         assert!(<BTreeSet<String> as HDigest>::take_h(&mut d).is_err());
-        let (result, stats) = crate::retry_allocation_probe::measure_caller_thread(|| {
-            <BTreeSet<String> as HDigest>::verify_h(&mut Dec::new(&bytes))
-        });
-        assert_eq!(result, Err(Corrupt));
-        assert_eq!(stats.allocations, 0);
         bytes[33..].fill(6); // unsorted, unique H keys remain accepted
         let mut d = Dec::new(&bytes);
         assert!(<BTreeSet<String> as HDigest>::take_h(&mut d).is_ok());
-        assert!(<BTreeSet<String> as HDigest>::verify_h(&mut Dec::new(&bytes)).is_ok());
     }
 
     #[test]
@@ -1909,7 +1605,6 @@ mod tests {
             !bytes.windows(6).any(|w| w == b"canary"),
             "X is never written"
         );
-        agrees::<Probe>(&bytes);
         let back = Probe::take(&mut Dec::new(&bytes)).expect("decode");
         assert_eq!(back.count, 7);
         assert_eq!(back.id, "req_local");

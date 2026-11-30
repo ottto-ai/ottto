@@ -74,11 +74,6 @@ impl<T: crate::durable_tail_codec::Durable + Neutral> crate::durable_tail_codec:
     ) -> Result<Self, crate::durable_tail_codec::Corrupt> {
         T::take(d).map(|_| Self::default())
     }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        T::verify(d)
-    }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         T::shape(s);
     }

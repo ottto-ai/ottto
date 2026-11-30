@@ -1672,11 +1672,6 @@ impl crate::durable_tail_codec::Durable for RetiredStartingMarker {
     ) -> Result<Self, crate::durable_tail_codec::Corrupt> {
         <Option<OrgMarker> as crate::durable_tail_codec::Durable>::take(d).map(|_| Self)
     }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        <Option<OrgMarker> as crate::durable_tail_codec::Durable>::verify(d)
-    }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         <Option<OrgMarker> as crate::durable_tail_codec::Durable>::shape(s);
     }
@@ -1697,11 +1692,6 @@ impl crate::durable_tail_codec::Durable for RetiredOverflow {
         }
         Ok(Self)
     }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        Self::take(d).map(|_| ())
-    }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         <bool as crate::durable_tail_codec::Durable>::shape(s);
     }
@@ -1718,11 +1708,6 @@ impl crate::durable_tail_codec::Durable for RetiredContextFlipPosition {
         d: &mut crate::durable_tail_codec::Dec<'_>,
     ) -> Result<Self, crate::durable_tail_codec::Corrupt> {
         <Option<u64> as crate::durable_tail_codec::Durable>::take(d).map(|_| Self)
-    }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        <Option<u64> as crate::durable_tail_codec::Durable>::verify(d)
     }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         <Option<u64> as crate::durable_tail_codec::Durable>::shape(s);
