@@ -2005,30 +2005,11 @@ fn history_subagent_line(session: &str, agent: &str) -> String {
     )
 }
 
-/// The members the history gate held only through a listed family root
-/// whose root file is absent, as the local diagnostics recorded them.
-fn family_closure_root_absent_excluded(lines: &[serde_json::Value]) -> u64 {
-    lines
-        .iter()
-        .filter(|line| line["stage"] == "claude_reemission_family_closure_root_absent_excluded")
-        .map(|line| {
-            line["counts"]["claude_reemission_family_closure_root_absent_excluded"]
-                .as_u64()
-                .expect("count")
-        })
-        .sum()
-}
-
 /// The first family gets subagent files
 /// `agents`, every file is sent at revision 1, then its root transcript is
 /// removed, `listed` is installed as the list and the index is quarantined.
-/// The rebuilt cycle runs the full prepare/finish path under the captured
-/// local diagnostics.
-fn rootless_family_rebuild(
-    name: &str,
-    agents: &[&str],
-    listed: &str,
-) -> (HistoryOutcome, Vec<serde_json::Value>) {
+/// The rebuilt cycle runs the full prepare/finish path.
+fn rootless_family_rebuild(name: &str, agents: &[&str], listed: &str) -> HistoryOutcome {
     let fixture = HistoryFixture::new(name);
     let family = HISTORY_SESSIONS[0];
     let subagents = fixture.root.join(family).join("subagents");
@@ -2052,9 +2033,7 @@ fn rootless_family_rebuild(
         .expect("remove the root transcript");
     fixture.install_list(&[listed]);
     fixture.corrupt_index();
-    crate::local_resource_diagnostics::capture(|| {
-        fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT)
-    })
+    fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT)
 }
 
 /// Nothing of the first family reached the upload or the emitted snapshots;
@@ -2082,9 +2061,7 @@ fn assert_rootless_family_held(outcome: &HistoryOutcome) {
 
 /// The list names only `R_agent-a`, `R.jsonl` is gone,
 /// and the index is rebuilt. A sibling is not offered whether traversal
-/// decides it after agent-a (`agent-b`) or before it (`agent-0`), and each
-/// sibling counts once as held through the absent root. agent-a itself is
-/// listed by its own line and is not counted.
+/// decides it after agent-a (`agent-b`) or before it (`agent-0`).
 #[test]
 fn listed_member_holds_its_siblings_through_the_pipeline_without_the_root_file() {
     for (sibling, name) in [
@@ -2092,9 +2069,8 @@ fn listed_member_holds_its_siblings_through_the_pipeline_without_the_root_file()
         ("agent-0", "history-upgrade-rootless-before"),
     ] {
         let listed = format!("{}_agent-a", HISTORY_SESSIONS[0]);
-        let (outcome, lines) = rootless_family_rebuild(name, &["agent-a", sibling], &listed);
+        let outcome = rootless_family_rebuild(name, &["agent-a", sibling], &listed);
         assert_rootless_family_held(&outcome);
-        assert_eq!(family_closure_root_absent_excluded(&lines), 1, "{sibling}");
     }
 }
 

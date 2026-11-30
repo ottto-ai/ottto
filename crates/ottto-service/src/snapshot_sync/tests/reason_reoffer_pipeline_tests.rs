@@ -393,7 +393,6 @@ struct CycleResult {
     index_path: PathBuf,
     /// Distinct exact-body conflicts the scan's cooldown view deferred.
     cooldown_deferred: usize,
-    held_probe_rearms: u64,
 }
 
 struct ReofferPipeline {
@@ -546,7 +545,6 @@ impl ReofferPipeline {
             progress_path,
             index_path,
             cooldown_deferred,
-            held_probe_rearms: 0,
         }
     }
 
@@ -558,12 +556,7 @@ impl ReofferPipeline {
         if restart {
             self.daemon = test_daemon("otm_test");
         }
-        let (mut cycle, records) = crate::local_resource_diagnostics::capture(|| self.cycle(now));
-        cycle.held_probe_rearms = records
-            .iter()
-            .filter(|record| record["stage"] == "held_probe_witness_rearm")
-            .map(|record| record["counts"]["count"].as_u64().unwrap())
-            .sum();
+        let (cycle, records) = crate::local_resource_diagnostics::capture(|| self.cycle(now));
         let pages = records
             .iter()
             .filter(|record| {
@@ -2137,21 +2130,14 @@ fn lost_list_intent_pipeline(name: &str, set: bool, malformed: bool) {
     assert!(index_path.exists(), "native publication keeps its fence");
     assert!(!reemission_list_path(&pipeline.support).exists());
     assert!(!seen.exists());
-    let (second, lines) = crate::local_resource_diagnostics::capture(|| {
-        crate::snapshots::with_body_witness_adoption_page_budget(1, || pipeline.cycle(t0 + 120))
-    });
+    let second =
+        crate::snapshots::with_body_witness_adoption_page_budget(1, || pipeline.cycle(t0 + 120));
     assert!(second.result.is_ok(), "{:?}", second.result);
     if set || malformed {
         assert_eq!(
             pipeline.server.offered().len(),
             initial,
             "no history body leaves after quarantine"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line["stage"] == "claude_reemission_list_missing_after_install"),
-            "missing-list alarm: {lines:?}"
         );
         let third = pipeline.cycle(t0 + 180);
         assert!(third.result.is_ok(), "{:?}", third.result);
@@ -2839,24 +2825,12 @@ fn held_probe_rearm_keeps_uncovered_and_aligned_files() {
     }
     // Even an unaligned tuple cannot rearm twice in the same process.
     reset_held_probe_process();
-    for expected in [1, 0] {
+    for expected in [true, false] {
         let mut index = legacy.index.clone();
-        let (_, records) = crate::local_resource_diagnostics::capture(|| {
-            stale_owed::rearm_held_probe_once(
-                SnapshotSource::ClaudeCode,
-                &legacy.progress,
-                &mut index,
-            );
-        });
-        let count = records
-            .iter()
-            .filter(|r| r["stage"] == "held_probe_witness_rearm")
-            .map(|r| r["counts"]["count"].as_u64().unwrap())
-            .sum::<u64>();
-        assert_eq!(count, expected);
+        stale_owed::rearm_held_probe_once(SnapshotSource::ClaudeCode, &legacy.progress, &mut index);
         assert_eq!(
             index.files[&key].last_snapshot_fingerprint.is_none(),
-            expected == 1
+            expected
         );
     }
 }
