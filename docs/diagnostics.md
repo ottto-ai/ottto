@@ -264,8 +264,6 @@ pass:
 - `codex_start_restored_v1_full_rederived`: Full reads of a start an earlier
   build began, `kept` or `removed` (its first-request breakdown);
 - `codex_start_fact`: prelude facts staged, `v1` and `v2`;
-- `codex_start_tokens_shed`: bodies whose token fields were shed at the item
-  size cap (after the MCP roster, before counted positions);
 - `start_token_meter`: meter builds, build microseconds, drops, held
   milliseconds, build and count failures, panics, counts outside a lend,
   meters lent at a boundary, built meters alive at a boundary

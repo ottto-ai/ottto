@@ -2784,27 +2784,6 @@ impl SnapshotSessionStart {
     }
 
     /// A fork or copied prefix keeps only the client version.
-    /// Whether the start carries a token group or reason.
-    pub(crate) fn has_start_tokens(&self) -> bool {
-        self.start_tokens_method.is_some() || self.start_tokens_unavailable.is_some()
-    }
-
-    /// Drops the whole token group and reason, together (size shedding:
-    /// an item over its cap loses them after its MCP roster).
-    pub(crate) fn clear_start_tokens(&mut self) {
-        self.start_tokens_method = None;
-        [
-            self.start_tokens_system,
-            self.start_tokens_instructions,
-            self.start_tokens_skills,
-            self.start_tokens_mcp_names,
-            self.start_tokens_hooks_env,
-            self.start_tokens_prompt,
-            self.start_tokens_other,
-        ] = [None; 7];
-        self.start_tokens_unavailable = None;
-    }
-
     pub(crate) fn inherited(self) -> Option<Self> {
         SnapshotSessionStart {
             client_version: self.client_version,

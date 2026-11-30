@@ -337,9 +337,9 @@ fn counted_cap_body(cache: bool, room: usize) -> SnapshotItem {
         item.cache_observations = None;
     }
     crate::snapshots::clear_counted_request_positions(&mut item);
-    // Sized without session-start token fields: they are shed first, and
-    // these cases measure the counted positions alone.
-    crate::snapshots::clear_start_tokens(&mut item);
+    // Sized without session-start token fields: a case that needs them adds
+    // its own.
+    clear_start_tokens(&mut item);
     let pad = |item: &mut SnapshotItem, chars: usize| {
         item.session_display_name = Some("x".repeat(chars));
         item.snapshot_fingerprint =
@@ -351,11 +351,35 @@ fn counted_cap_body(cache: bool, room: usize) -> SnapshotItem {
     item
 }
 
-/// [money] [behaviour] A body that fits the item cap only without its
-/// session-start token reason is sent without it, its counted positions
-/// kept; every other byte stays.
+/// Clears every session-start token field of `item`, so a case controls them.
+fn clear_start_tokens(item: &mut SnapshotItem) {
+    if let Some(start) = item.session_start.as_deref_mut() {
+        start.start_tokens_method = None;
+        [
+            start.start_tokens_system,
+            start.start_tokens_instructions,
+            start.start_tokens_skills,
+            start.start_tokens_mcp_names,
+            start.start_tokens_hooks_env,
+            start.start_tokens_prompt,
+            start.start_tokens_other,
+        ] = [None; 7];
+        start.start_tokens_unavailable = None;
+    }
+}
+
+/// The session-start token reason `item` carries.
+fn start_token_reason(item: &SnapshotItem) -> Option<&'static str> {
+    item.session_start
+        .as_ref()
+        .and_then(|start| start.start_tokens_unavailable)
+}
+
+/// [money] [behaviour] The session-start token reason is never shed at the
+/// item cap. A body that would fit only without it loses its counted
+/// positions instead and keeps the reason; every other byte stays.
 #[test]
-fn start_tokens_shed_before_counted_positions_at_the_item_cap() {
+fn start_token_reason_is_never_shed_at_the_item_cap() {
     let plain = with_counted_total(&counted_cap_body(true, 60));
     let mut tokened = plain.clone();
     tokened
@@ -372,11 +396,13 @@ fn start_tokens_shed_before_counted_positions_at_the_item_cap() {
     let (posts, _) = counted_pass(&[tokened.clone()], test_upload_progress());
     assert_eq!(posts.len(), 1, "one POST, no refusal");
     let sent = posts[0][0].clone();
-    assert!(!crate::snapshots::has_start_tokens(&sent));
-    assert!(crate::snapshots::has_counted_request_positions(&sent));
+    assert_eq!(start_token_reason(&sent), Some("request1_unproven"));
+    assert!(!crate::snapshots::has_counted_request_positions(&sent));
+    let mut expected = tokened.clone();
+    crate::snapshots::clear_counted_request_positions(&mut expected);
     assert_eq!(
         serde_json::to_value(&sent).unwrap(),
-        serde_json::to_value(&plain).unwrap(),
+        serde_json::to_value(&expected).unwrap(),
         "every other byte stays"
     );
 }
@@ -617,14 +643,15 @@ fn mcp_roster_gives_up_wire_space_before_chart_positions() {
     assert_eq!(counts["mcp_rows_trimmed_items"], 2);
 }
 
-/// [money] [behaviour] One shed order at the item cap: MCP roster, then the
-/// session-start token group, then counted positions, each only while the
-/// body is still refused, each with its own counter. Dropping the roster
-/// never drops the token group with it, and every other byte stays.
+/// [money] [behaviour] One shed order at the item cap: MCP roster, then
+/// counted positions, each only while the body is still refused, then hold.
+/// The session-start token group is never shed: not with the roster, not
+/// before or after the positions, not even when only it stands between a body
+/// and the cap. Every other byte stays.
 #[test]
-fn mcp_roster_sheds_before_start_tokens_then_positions() {
+fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     use crate::snapshots::{
-        has_counted_request_positions, has_start_tokens, snapshot_fingerprint,
+        clear_counted_request_positions, has_counted_request_positions, snapshot_fingerprint,
         snapshot_upload_body_witness, McpServerRow, SnapshotSessionStart,
         MAX_SNAPSHOT_ITEM_WIRE_BYTES,
     };
@@ -644,7 +671,7 @@ fn mcp_roster_sheds_before_start_tokens_then_positions() {
         ..Default::default()
     };
     assert!(!both.clear_mcp_servers(), "the token reason is left");
-    assert!(both.has_start_tokens());
+    assert_eq!(both.start_tokens_unavailable, Some("request1_unproven"));
     assert!(both.start_mcp_servers.is_empty());
     let mut roster_only = SnapshotSessionStart {
         start_mcp_servers: rows(),
@@ -685,29 +712,26 @@ fn mcp_roster_sheds_before_start_tokens_then_positions() {
             start.clear_mcp_servers();
         }
     };
-    let no_roster_or_tokens: fn(&mut SnapshotItem) = |item| {
+    let no_roster_or_positions: fn(&mut SnapshotItem) = |item| {
         if let Some(start) = item.session_start.as_deref_mut() {
             start.clear_mcp_servers();
-            start.clear_start_tokens();
         }
+        clear_counted_request_positions(item);
     };
-    // Sends `item` alone through the preflight: the body sent, the
-    // positions trimmed, and the roster and token shed counters.
+    // Sends `item` alone through the preflight: the body sent (or the
+    // refusal), the positions trimmed, and the roster shed counter.
     let shed = |item: &SnapshotItem| {
-        let ((sent, positions), records) = crate::local_resource_diagnostics::capture(|| {
+        let (sent, records) = crate::local_resource_diagnostics::capture(|| {
             use crate::local_resource_diagnostics::{source_finish, source_prepare};
             source_prepare("codex", || (), |_| false);
-            let sent = source_finish("codex", false, || {
-                crate::snapshot_sync::upload::preflight_snapshot_request(
+            source_finish("codex", false, || {
+                Ok(crate::snapshot_sync::upload::preflight_snapshot_request(
                     &counted_request(vec![item]),
                     cap,
                     |request, positions| Ok((request.snapshots[0].clone(), positions)),
-                )
+                ))
             })
-            .unwrap();
-            // Writes the token shed record the pass end writes.
-            crate::local_resource_diagnostics::codex_zst_refused_flush();
-            sent
+            .unwrap()
         });
         let rosters = records
             .iter()
@@ -718,12 +742,7 @@ fn mcp_roster_sheds_before_start_tokens_then_positions() {
                     .unwrap_or(0)
             })
             .sum::<u64>();
-        let tokens = records
-            .iter()
-            .filter(|record| record["stage"] == "codex_start_tokens_shed")
-            .map(|record| record["counts"]["bodies"].as_u64().unwrap_or(0))
-            .sum::<u64>();
-        (sent, positions, rosters, tokens)
+        (sent, rosters)
     };
     let unchanged = |sent: &SnapshotItem, item: &SnapshotItem| {
         assert_eq!(sent.snapshot_fingerprint, item.snapshot_fingerprint);
@@ -736,52 +755,57 @@ fn mcp_roster_sheds_before_start_tokens_then_positions() {
     // Roster and tokens, fits without the roster: tokens and positions kept.
     let item = body(true, no_roster, cap);
     assert!(size(&item) > cap);
-    let (sent, positions, rosters, tokens) = shed(&item);
+    let (sent, rosters) = shed(&item);
+    let (sent, positions) = sent.unwrap();
     assert!(!has_roster(&sent));
-    assert!(has_start_tokens(&sent), "the token group stays");
+    assert_eq!(start_token_reason(&sent), Some("request1_unproven"));
     assert!(has_counted_request_positions(&sent));
-    assert_eq!((positions, rosters, tokens), (0, 1, 0));
+    assert_eq!((positions, rosters), (0, 1));
     unchanged(&sent, &item);
 
-    // Still refused without the roster: the token group goes next.
-    let item = body(true, no_roster_or_tokens, cap);
-    let mut tokened = item.clone();
-    no_roster(&mut tokened);
-    assert!(
-        size(&tokened) > cap,
-        "the token reason alone crosses the cap"
-    );
-    let (sent, positions, rosters, tokens) = shed(&item);
+    // Still refused without the roster: the positions go next, never the
+    // token reason.
+    let item = body(true, no_roster_or_positions, cap);
+    let mut positioned = item.clone();
+    no_roster(&mut positioned);
+    assert!(size(&positioned) > cap, "the positions cross the cap");
+    let (sent, rosters) = shed(&item);
+    let (sent, positions) = sent.unwrap();
     assert!(!has_roster(&sent));
-    assert!(!has_start_tokens(&sent));
-    assert!(has_counted_request_positions(&sent));
-    assert_eq!((positions, rosters, tokens), (0, 1, 1));
+    assert_eq!(start_token_reason(&sent), Some("request1_unproven"));
+    assert!(!has_counted_request_positions(&sent));
+    assert_eq!((positions, rosters), (1, 1));
     unchanged(&sent, &item);
     let mut expected = item.clone();
-    no_roster_or_tokens(&mut expected);
+    no_roster_or_positions(&mut expected);
     assert_eq!(
         serde_json::to_value(&sent).unwrap(),
         serde_json::to_value(&expected).unwrap(),
         "every other byte stays"
     );
 
-    // Still refused without both: counted positions go last.
-    let item = body(true, no_roster_or_tokens, cap + 1);
-    let (sent, positions, rosters, tokens) = shed(&item);
-    assert!(!has_roster(&sent));
-    assert!(!has_start_tokens(&sent));
-    assert!(!has_counted_request_positions(&sent));
-    assert_eq!((positions, rosters, tokens), (1, 1, 1));
-    unchanged(&sent, &item);
+    // Still refused without both, though it would fit without the token
+    // reason too: held whole, the reason is not shed to make room.
+    let item = body(true, no_roster_or_positions, cap + 1);
+    let mut bare = item.clone();
+    no_roster_or_positions(&mut bare);
+    clear_start_tokens(&mut bare);
+    assert!(size(&bare) <= cap, "only the token reason stays over the cap");
+    let (sent, _) = shed(&item);
+    assert!(sent
+        .unwrap_err()
+        .downcast_ref::<crate::snapshot_sync::upload::SnapshotBatchPreflightRejected>()
+        .is_some());
 
-    // Roster only: the roster goes, no token shed is counted.
+    // Roster only: the roster goes and the measured start stays.
     let item = body(false, no_roster, cap);
     assert!(size(&item) > cap);
-    let (sent, positions, rosters, tokens) = shed(&item);
+    let (sent, rosters) = shed(&item);
+    let (sent, positions) = sent.unwrap();
     assert!(!has_roster(&sent));
     assert!(has_counted_request_positions(&sent));
     assert!(sent.session_start.is_some(), "the measured start stays");
-    assert_eq!((positions, rosters, tokens), (0, 1, 0));
+    assert_eq!((positions, rosters), (0, 1));
     unchanged(&sent, &item);
 }
 
@@ -859,12 +883,10 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
 
     // The preflight refuses only a body over the default item cap. Carry the
     // parsed start on the valid fixture item, padded so the body without its
-    // roster and start tokens is `cap + over` wire bytes, with no chart
-    // positions.
+    // roster is `cap + over` wire bytes, with no chart positions.
     let cap = crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
     let bare = |item: &SnapshotItem| {
         let mut item = item.clone();
-        crate::snapshots::clear_start_tokens(&mut item);
         if item
             .session_start
             .as_deref_mut()
@@ -899,7 +921,7 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     assert!(size(&open) > cap);
     let trimmed = preflight(&open).unwrap();
     assert_eq!(roster(&trimmed), 0);
-    // Held: over the cap even without the roster and tokens, refused whole,
+    // Held: over the cap even without the roster, refused whole,
     // nothing sent now; the scalar waits on the item.
     assert!(preflight(&carrier(1)).is_err());
 
