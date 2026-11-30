@@ -155,11 +155,11 @@ fn a_damaged_table_is_refused_without_a_panic() {
     assert!(Table::open(short).is_none());
 }
 
-/// The embedded table holds no raw copy of its own vocabulary: a spread
-/// sample of the longer tokens (long enough that a chance match inside the
-/// packed integers is negligible), decoded independently by tiktoken-rs,
-/// appears nowhere in the linked bytes, while each one is still found
-/// through the stored transform.
+/// The embedded table holds no raw copy of its own vocabulary: no token of
+/// six bytes or more (long enough that a chance match inside the packed
+/// integers is negligible), decoded independently by tiktoken-rs, appears
+/// anywhere in the linked bytes, across entry boundaries included, while
+/// each one is still found through the stored transform.
 #[test]
 fn the_table_holds_no_raw_vocabulary() {
     const PREFIX: usize = 6;
@@ -175,25 +175,23 @@ fn the_table_holds_no_raw_vocabulary() {
         })
         .filter(|(_, bytes)| bytes.len() >= PREFIX)
         .collect();
-    let step = (long.len() / 2_000).max(1);
-    let sample: Vec<&(u32, Vec<u8>)> = long.iter().step_by(step).collect();
-    assert!(sample.len() >= 1_000, "sample of {} tokens", sample.len());
+    assert!(long.len() >= 1_000, "{} long tokens", long.len());
     let mut by_prefix: std::collections::HashMap<&[u8], Vec<&[u8]>> =
         std::collections::HashMap::new();
-    for (rank, bytes) in &sample {
+    for (rank, bytes) in &long {
         assert_eq!(table.rank(bytes), Some(*rank), "rank {rank}");
         by_prefix.entry(&bytes[..PREFIX]).or_default().push(bytes);
     }
-    let raw = TABLE.windows(PREFIX).enumerate().find(|(at, window)| {
-        by_prefix
-            .get(window)
-            .is_some_and(|tokens| tokens.iter().any(|token| TABLE[*at..].starts_with(token)))
-    });
-    assert!(
-        raw.is_none(),
-        "a sampled token appears raw at table offset {:?}",
-        raw.map(|(at, _)| at)
-    );
+    let raw = TABLE
+        .windows(PREFIX)
+        .enumerate()
+        .filter(|(at, window)| {
+            by_prefix
+                .get(window)
+                .is_some_and(|tokens| tokens.iter().any(|token| TABLE[*at..].starts_with(token)))
+        })
+        .count();
+    assert_eq!(raw, 0, "tokens appear raw in the linked table");
 }
 
 #[test]
