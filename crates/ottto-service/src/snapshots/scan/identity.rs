@@ -289,7 +289,8 @@ pub const PI_SNAPSHOT_PARSER_VERSION: &str = "pi_jsonl:v13";
 // codex v34 revisits retained rollouts once for the v39 skill extractor and the
 // v2 capability marker; unchanged sessions then converge as semantic no-ops.
 pub const CODEX_SCAN_IDENTITY_VERSION: &str = "codex_jsonl:v34";
-/// Modification-time cutoff for the bounded Codex price-bucket revisit.
+/// Modification-time cutoff for the bounded Codex price-bucket revisit:
+/// 2026-09-01T00:00:00Z. Changing it changes Codex file fingerprints.
 pub(in crate::snapshots) const CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS: u64 =
     1_788_220_800_000_000_000;
 

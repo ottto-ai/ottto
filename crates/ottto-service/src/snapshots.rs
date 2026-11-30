@@ -295,7 +295,7 @@ pub const SNAPSHOT_STATUS_SCHEMA_VERSION: u16 = 5;
 // The per-request long-context price bucket (`provider_context_bucket`)
 // restates recent Codex history once. It rides the release's single bundled
 // parser-version bump rather than bumping here. Rollouts last modified on or
-// after the price-line effective date are revisited; older rollouts are never
+// after the revisit cutoff (2026-09-01) are revisited; older rollouts are never
 // re-read for it. That is file selection only, not a guaranteed superset: a
 // rollout copied or restored with an older preserved mtime is missed, and
 // compressed `.jsonl.zst` rollouts are never scanned at all, so recent history
