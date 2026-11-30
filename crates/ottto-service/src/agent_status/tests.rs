@@ -2833,7 +2833,6 @@ exit 1
             .iter()
             .any(|diagnostic| diagnostic.code == CLAUDE_OTTTO_SIGNED_IN));
     }
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -10342,12 +10341,10 @@ fn write_desktop_file(path: &Path, body: &str, modified_secs: u64) {
 /// Desktop session folders with exact, imported, tied, copied and
 /// non-UUID cases and agent-mode labels; every file long settled.
 fn write_claude_desktop_pairs_fixture(root: &Path) {
-    let _ = std::fs::remove_dir_all(root);
     let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let (current, other, imported, tied) = (uuid(1), uuid(2), uuid(3), uuid(4));
     let (org_x, org_y, org_z, org_w) = (uuid(11), uuid(12), uuid(13), uuid(14));
     let (contested, agent_copied) = (uuid(5), uuid(6));
-    std::fs::create_dir_all(root).expect("create root");
     std::fs::write(
         root.join("config.json"),
         format!(r#"{{"lastKnownAccountUuid":"{current}"}}"#),
