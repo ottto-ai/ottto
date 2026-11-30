@@ -71,6 +71,7 @@ fn wide() -> Window {
 }
 
 /// Totals of one or more files read in pieces.
+#[derive(Default)]
 struct Reading {
     agg: Aggregate,
     stats: LineStats,
@@ -80,18 +81,6 @@ struct Reading {
     /// File names resolved against this folder as a run does; paths as
     /// written when `None`.
     workspace: Option<PathBuf>,
-}
-
-impl Default for Reading {
-    fn default() -> Self {
-        Self {
-            agg: Aggregate::default(),
-            stats: LineStats::default(),
-            contributions: BTreeMap::new(),
-            copied_before: BTreeMap::new(),
-            workspace: None,
-        }
-    }
 }
 
 impl Reading {

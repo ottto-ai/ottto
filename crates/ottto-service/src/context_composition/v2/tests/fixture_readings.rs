@@ -172,7 +172,7 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
     reading
 }
 
-/// One read of every parity fixture gives its frozen value, and sess_b read
+/// [format] One read of every parity fixture gives its frozen value, and sess_b read
 /// across a stored checkpoint just before its compaction record gives the
 /// same.
 #[test]
