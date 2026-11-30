@@ -1,7 +1,7 @@
 //! Per-server evidence from the owned transcript. Only the upload policy turns
 //! these local rows into readable labels or groups.
 
-use super::{str_at, units};
+use super::{mcp_roster, str_at, units, SessionStartState, SnapshotSessionStart};
 use crate::composition_kinds::split_mcp_name;
 use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, Refuse, Shape};
 use serde::Serialize;
@@ -795,6 +795,64 @@ impl Durable for McpRoster {
     }
     fn shape(s: &mut Shape) {
         s.push("mcp-roster-v1");
+    }
+}
+
+impl SessionStartState {
+    pub(in crate::snapshots) fn enable_mcp_roster(&mut self) {
+        self.mcp_roster = Some(Box::default());
+    }
+
+    pub(in crate::snapshots) fn has_mcp_roster(&self) -> bool {
+        self.mcp_roster.is_some()
+    }
+
+    pub(in crate::snapshots) fn put_mcp_roster(
+        &self,
+        e: &mut crate::durable_tail_codec::Enc<'_>,
+    ) -> Result<(), crate::durable_tail_codec::Refuse> {
+        use crate::durable_tail_codec::{Durable, Refuse};
+        self.mcp_roster
+            .as_deref()
+            .ok_or(Refuse::NonEmpty("SessionStartState.mcp_roster"))?
+            .put(e)
+    }
+
+    pub(in crate::snapshots) fn take_mcp_roster(
+        &mut self,
+        d: &mut crate::durable_tail_codec::Dec<'_>,
+    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
+        use crate::durable_tail_codec::Durable;
+        self.mcp_roster = Some(Box::new(McpRoster::take(d)?));
+        Ok(())
+    }
+}
+
+impl SnapshotSessionStart {
+    /// Returns true when policy removed the only contents of this block.
+    pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) -> bool {
+        let local = std::mem::take(&mut self.mcp_roster_rows);
+        if names_enabled {
+            if self.start_mcp_servers.is_empty() {
+                self.start_mcp_servers = local.into_wire();
+            }
+            self.start_mcp_servers_method =
+                (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
+            false
+        } else {
+            let local_present = !local.is_empty();
+            let wire_present =
+                self.start_mcp_servers_method.is_some() || !self.start_mcp_servers.is_empty();
+            self.clear_mcp_servers() && (local_present || wire_present)
+        }
+    }
+
+    /// Returns true when this block has no other contents left.
+    pub(crate) fn clear_mcp_servers(&mut self) -> bool {
+        self.start_mcp_servers = Vec::new();
+        self.start_mcp_servers_method = None;
+        self.mcp_roster_changed = false;
+        *self == Self::default()
     }
 }
 

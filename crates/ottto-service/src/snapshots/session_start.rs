@@ -652,91 +652,6 @@ crate::durable_tail_codec::durable_struct!(SessionStartState {
     N collapsed_requests: bool,
 });
 
-#[cfg(test)]
-impl SessionStartState {
-    /// Distinct opening parts and three present requests, so their stored
-    /// bytes occur once in a head.
-    pub(in crate::snapshots) fn set_grown_for_test(&mut self) {
-        for (i, part) in self.parts.iter_mut().enumerate() {
-            *part = 7_000_001 + i as u64;
-        }
-        for (i, request) in self.requests.iter_mut().enumerate() {
-            *request = Some(OpeningRequest {
-                context_tokens: 9_000_001 + i as u64,
-                output_tokens: 8_000_001 + i as u64,
-                ..OpeningRequest::default()
-            });
-        }
-    }
-
-    pub(in crate::snapshots) fn parts_for_test(&self) -> Vec<u64> {
-        self.parts.to_vec()
-    }
-
-    pub(in crate::snapshots) fn set_mcp_schemas_for_test(&mut self, chars: Option<u64>) {
-        self.mcp_schemas = chars;
-    }
-
-    pub(in crate::snapshots) fn mcp_schemas_for_test(&self) -> Option<u64> {
-        self.mcp_schemas
-    }
-
-    pub(in crate::snapshots) fn requests_present_for_test(&self) -> Vec<bool> {
-        self.requests.iter().map(Option::is_some).collect()
-    }
-
-    /// `parts` and `requests` stored as a build with these lengths wrote them.
-    pub(in crate::snapshots) fn grown_bytes_for_test(
-        &self,
-        parts: usize,
-        requests: usize,
-    ) -> (Vec<u8>, Vec<u8>) {
-        (
-            crate::durable_tail_codec::grown_bytes_for_test(&self.parts, parts),
-            crate::durable_tail_codec::grown_bytes_for_test(&self.requests, requests),
-        )
-    }
-
-    /// `Part` in stored order. The match is exhaustive, so a new variant
-    /// must be listed here.
-    pub(in crate::snapshots) fn part_order_for_test() -> Vec<&'static str> {
-        let name = |part: Part| match part {
-            Part::Tools => "Tools",
-            Part::System => "System",
-            Part::Instructions => "Instructions",
-            Part::Memory => "Memory",
-            Part::Skills => "Skills",
-            Part::Agents => "Agents",
-            Part::McpNames => "McpNames",
-            Part::McpInstructions => "McpInstructions",
-            Part::HooksEnv => "HooksEnv",
-            Part::Prompt => "Prompt",
-            Part::Other => "Other",
-        };
-        let all = [
-            Part::Tools,
-            Part::System,
-            Part::Instructions,
-            Part::Memory,
-            Part::Skills,
-            Part::Agents,
-            Part::McpNames,
-            Part::McpInstructions,
-            Part::HooksEnv,
-            Part::Prompt,
-            Part::Other,
-        ];
-        assert_eq!(all.len(), PARTS);
-        all.iter()
-            .enumerate()
-            .map(|(i, part)| {
-                assert_eq!(*part as usize, i, "{part:?}");
-                name(*part)
-            })
-            .collect()
-    }
-}
-
 impl SessionStartState {
     pub(in crate::snapshots) fn client_version(&self) -> Option<&str> {
         self.client_version.as_deref()
@@ -830,34 +745,6 @@ impl SessionStartState {
 
     /// Whether the Codex prelude parser is held: content (`X`) a record body
     /// never carries, stored as the Codex prelude session fact.
-    pub(in crate::snapshots) fn enable_mcp_roster(&mut self) {
-        self.mcp_roster = Some(Box::default());
-    }
-
-    pub(in crate::snapshots) fn has_mcp_roster(&self) -> bool {
-        self.mcp_roster.is_some()
-    }
-
-    pub(in crate::snapshots) fn put_mcp_roster(
-        &self,
-        e: &mut crate::durable_tail_codec::Enc<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Refuse> {
-        use crate::durable_tail_codec::{Durable, Refuse};
-        self.mcp_roster
-            .as_deref()
-            .ok_or(Refuse::NonEmpty("SessionStartState.mcp_roster"))?
-            .put(e)
-    }
-
-    pub(in crate::snapshots) fn take_mcp_roster(
-        &mut self,
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        use crate::durable_tail_codec::Durable;
-        self.mcp_roster = Some(Box::new(McpRoster::take(d)?));
-        Ok(())
-    }
-
     pub(in crate::snapshots) fn has_codex_prelude(&self) -> bool {
         self.codex_prelude.is_some()
     }
@@ -2848,32 +2735,6 @@ crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_has
 crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
-    /// Returns true when policy removed the only contents of this block.
-    pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) -> bool {
-        let local = std::mem::take(&mut self.mcp_roster_rows);
-        if names_enabled {
-            if self.start_mcp_servers.is_empty() {
-                self.start_mcp_servers = local.into_wire();
-            }
-            self.start_mcp_servers_method =
-                (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
-            false
-        } else {
-            let local_present = !local.is_empty();
-            let wire_present =
-                self.start_mcp_servers_method.is_some() || !self.start_mcp_servers.is_empty();
-            self.clear_mcp_servers() && (local_present || wire_present)
-        }
-    }
-
-    /// Returns true when this block has no other contents left.
-    pub(crate) fn clear_mcp_servers(&mut self) -> bool {
-        self.start_mcp_servers = Vec::new();
-        self.start_mcp_servers_method = None;
-        self.mcp_roster_changed = false;
-        *self == Self::default()
-    }
-
     /// Picks each entry's identity under the current consent: a plain path
     /// needs workspace labels, a hash needs attribution. Entries with neither
     /// are counted in `opening_file_overflow`, with those over the 64 guard.
