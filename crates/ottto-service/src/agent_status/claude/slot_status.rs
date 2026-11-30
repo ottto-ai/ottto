@@ -613,6 +613,22 @@ pub(in crate::agent_status) fn exact_claude_slot_raw_identity(
     )
 }
 
+/// The default home's read for its remembered profile. On a split login the
+/// identity came from the registered slot proved to own the token, not from
+/// this home's own read, so its raw ids are not stored here; that slot keeps
+/// its own from its own verified read.
+pub(in crate::agent_status) fn claude_default_home_profile_read(
+    account: Option<&AgentAccountStatus>,
+    owner: Option<&ClaudeTokenOwner>,
+) -> Option<AgentAccountStatus> {
+    let mut account = account?.clone();
+    if owner.is_some_and(ClaudeTokenOwner::split_login) {
+        account.account_id = None;
+        account.organization_id = None;
+    }
+    Some(account)
+}
+
 pub(in crate::agent_status) fn remember_claude_slot_account_profile(
     status: &mut ClaudeConfigSlotCollectionStatusV1,
     account: Option<&AgentAccountStatus>,

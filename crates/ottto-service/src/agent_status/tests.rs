@@ -9778,6 +9778,17 @@ fn default_home_identity_follows_the_proven_token_owner() {
     let owner = resolve(&mut proven, known);
     assert!(owner.split_login());
     assert_eq!(proven.oauth_account, terminal);
+    // [regress] Those ids come from the owning slot's file, not this home's
+    // own read: the default home's profile stores none (the slot keeps its own).
+    let read = AgentAccountStatus {
+        account_id: Some("terminal-account".to_string()),
+        organization_id: Some("terminal-org".to_string()),
+        ..unsupported_account("anthropic")
+    };
+    let own = claude_default_home_profile_read(Some(&read), None).expect("own read");
+    assert_eq!(own.account_id, read.account_id);
+    let split = claude_default_home_profile_read(Some(&read), Some(&owner)).expect("split read");
+    assert_eq!((split.account_id, split.organization_id), (None, None));
     claude_account_from_local_metadata(&proven.oauth_account, &proven.credential)
         .expect("the known owner's identity, without a plan contradiction");
     let mut status = ClaudeConfigSlotCollectionStatusV1::default();
