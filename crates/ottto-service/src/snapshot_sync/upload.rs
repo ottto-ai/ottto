@@ -1317,11 +1317,12 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
 }
 
 /// Size preflight before each POST. A body the preflight refuses sheds, in
-/// this order and only while still refused: its MCP roster, then its
-/// session-start token group or reason (whole), then its counted request
-/// positions. All three are display leaves outside every digest and every
-/// other byte stays, so none of them refuses a body that fit before it
-/// existed. A request that passes adds no serialization.
+/// this order and only while still refused: its MCP roster, then its counted
+/// request positions. Both are display leaves outside every digest and every
+/// other byte stays, so neither refuses a body that fit before it existed. A
+/// body still refused is held. The session-start token group or reason is
+/// never shed: start cost relies on it. A request that passes adds no
+/// serialization.
 pub(crate) fn preflight_snapshot_request<R>(
     request: &SnapshotBatchRequest<&SnapshotItem>,
     item_cap: usize,
@@ -1361,23 +1362,6 @@ pub(crate) fn preflight_snapshot_request<R>(
         crate::local_resource_diagnostics::pass_outcomes(|counts| {
             counts.mcp_rows_trimmed_items += rosters.len() as u64;
         });
-        refused = match preflight(&trimmed) {
-            Ok(()) => return send(&trimmed, 0),
-            Err(refused) => refused,
-        };
-    }
-
-    let tokens = shed_refused_items(
-        &trimmed,
-        item_cap,
-        crate::snapshots::has_start_tokens,
-        crate::snapshots::clear_start_tokens,
-    );
-    for (index, item) in &tokens {
-        trimmed.snapshots[*index] = item;
-    }
-    if !tokens.is_empty() {
-        crate::local_resource_diagnostics::codex_start_tokens_shed(tokens.len() as u64);
         refused = match preflight(&trimmed) {
             Ok(()) => return send(&trimmed, 0),
             Err(refused) => refused,

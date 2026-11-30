@@ -329,8 +329,8 @@ The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. Under item-size pressure an oversize item
-sheds the roster first, then the Codex start-token group, then chart
-positions. The roster fact is written, empty if need be, for every Claude
+sheds the roster first, then chart positions, and is held if it is still
+too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
 skip this page keeps collecting. When it next writes a file's checkpoint, it
 drops the roster page and keeps every other page as stored. After upgrading
