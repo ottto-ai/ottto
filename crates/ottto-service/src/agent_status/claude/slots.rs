@@ -2,7 +2,6 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
-use crate::agent_status::adopt_remembered_claude_plan;
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_upkeep_result_receipt;
 use crate::agent_status::append_current_plan_observation;
@@ -63,6 +62,7 @@ use crate::agent_status::read_persisted_claude_slot_collection_state;
 use crate::agent_status::refine_claude_local_plan_metadata;
 use crate::agent_status::registered_claude_failure_status;
 use crate::agent_status::remember_claude_slot_account_profile;
+use crate::agent_status::remembered_claude_plan_observation;
 use crate::agent_status::require_claude_auth_identity_agreement;
 use crate::agent_status::retain_exact_claude_slot_binding;
 use crate::agent_status::retain_registered_claude_slot_binding;
@@ -79,6 +79,7 @@ use crate::agent_status::AgentQuotaWindowScope;
 use crate::agent_status::AgentStatusCollectionMethod;
 #[cfg(test)]
 use crate::agent_status::AgentStatusDiagnostic;
+use crate::agent_status::AgentStatusPlanObservation;
 use crate::agent_status::AgentStatusSnapshot;
 use crate::agent_status::AgentStatusState;
 use crate::agent_status::BTreeSet;
@@ -212,6 +213,8 @@ pub(in crate::agent_status) enum ClaudeSlotCollectionStep {
     Collected {
         snapshot: AgentStatusSnapshot,
         status: ClaudeConfigSlotCollectionStatusV1,
+        /// For the local source-health copy only, never uploaded.
+        remembered_plan: Option<AgentStatusPlanObservation>,
         account_identifier_hash: String,
         organization_identifier_hash: String,
     },
@@ -382,19 +385,22 @@ pub(in crate::agent_status) fn collect_registered_claude_slot_step(
         captured_at.to_string(),
         expires_at.to_string(),
     ) {
-        Ok((mut snapshot, mut status)) => {
-            if owner.is_some() {
-                // Proven token, other account cached: the pass read no plan.
-                adopt_remembered_claude_plan(
-                    &mut snapshot,
+        Ok((snapshot, mut status)) => {
+            // Proven token, other account cached: the pass read no plan.
+            let remembered_plan = if owner.is_some() {
+                remembered_claude_plan_observation(
+                    &snapshot,
                     previous.and_then(exact_claude_slot_account_profile),
-                );
-            }
+                )
+            } else {
+                None
+            };
             apply_claude_upkeep_observation(&mut status, upkeep.status);
             apply_claude_token_owner(&mut status, owner.as_ref());
             ClaudeSlotCollectionStep::Collected {
                 snapshot,
                 status,
+                remembered_plan,
                 account_identifier_hash: account_hash,
                 organization_identifier_hash: organization_hash,
             }
@@ -1089,9 +1095,9 @@ pub(in crate::agent_status) fn claude_slot_owner_rule(
 /// `owner` proves the stored token is the approved account that a stale
 /// `.claude.json` does not name: nothing comes from that file, and the
 /// credential's plan is dropped as for the default home's proven owner.
-/// Labels then come only from that account's own last profile: the collected
-/// snapshot's plan observation repeats it with its own date
-/// (`adopt_remembered_claude_plan`).
+/// Labels then come only from that account's own last profile: the local
+/// source-health copy repeats its plan with its own date
+/// (`remembered_claude_plan_observation`).
 pub(in crate::agent_status) fn resolve_registered_claude_slot_from_local(
     local: ClaudeSlotLocalRead,
     owner: Option<&ClaudeTokenOwner>,

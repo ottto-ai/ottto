@@ -150,61 +150,6 @@ pub(super) fn plan_observation_from_snapshot_account(
     })
 }
 
-/// Evidence method of a plan observation that repeats the plan an account's
-/// own registered slot last read, instead of a plan read this pass.
-pub(super) const CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD: &str = "claude_slot_remembered_profile";
-
-/// Give `snapshot`'s own plan observation the plan its registered slot last
-/// read for exactly this account and organization, when this pass read none.
-///
-/// A slot whose stored token is proven to be its approved account, while
-/// Claude Code's local account cache names another account, takes nothing
-/// from that cache, so the pass reads no plan. The slot still remembers the
-/// plan it last read for the same account and organization. Only the
-/// observation carries it, dated when that plan was read and marked as
-/// remembered, so it never reads as a plan seen now; the account itself keeps
-/// no plan. A profile of any other account or organization adds nothing.
-pub(super) fn adopt_remembered_claude_plan(
-    snapshot: &mut AgentStatusSnapshot,
-    profile: Option<&ClaudeConfigSlotAccountProfileV1>,
-) {
-    let Some(account) = snapshot.account.as_ref() else {
-        return;
-    };
-    if account.plan_type.is_some() || account.subscription_product.is_some() {
-        return;
-    }
-    let Some(identity) = claude_plan_identity_from_account(account) else {
-        return;
-    };
-    let Some(profile) = profile.filter(|profile| {
-        (profile.plan_type.is_some() || profile.subscription_product.is_some())
-            && claude_plan_identity(
-                Some(&profile.account_identifier_hash),
-                Some(&profile.organization_identifier_hash),
-            )
-            .as_ref()
-                == Some(&identity)
-    }) else {
-        return;
-    };
-    let Some(observation) = snapshot.plan_observations.iter_mut().find(|observation| {
-        claude_plan_identity_from_observation(observation).as_ref() == Some(&identity)
-    }) else {
-        return;
-    };
-    observation.plan_type = profile.plan_type.clone();
-    observation.subscription_product = profile.subscription_product.clone();
-    if observation.account_label.is_none() {
-        observation.account_label = profile.email.clone();
-    }
-    if observation.organization_label.is_none() {
-        observation.organization_label = profile.organization_label.clone();
-    }
-    observation.observed_at = Some(profile.captured_at.clone());
-    observation.evidence_method = Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string());
-}
-
 /// Most Claude accounts worth describing in one source-health snapshot. Slot
 /// capacity is already bounded well below this; the cap only keeps a corrupt
 /// registry from growing the payload without limit.
@@ -244,39 +189,116 @@ pub(super) fn append_registered_claude_plan_observations(
         let Some(account) = snapshot.account.as_ref() else {
             continue;
         };
+        if account.subscription_product.is_none() && account.plan_type.is_none() {
+            continue;
+        }
         let Some(identity) = claude_plan_identity_from_account(account) else {
             continue;
         };
-        let has_plan = account.subscription_product.is_some() || account.plan_type.is_some();
-        // A pass that read no plan may still carry the slot's remembered
-        // plan on the snapshot's own observation, with that plan's own date.
-        let remembered = if has_plan {
-            None
-        } else {
-            snapshot.plan_observations.iter().find(|observation| {
-                observation.evidence_method.as_deref()
-                    == Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD)
-                    && claude_plan_identity_from_observation(observation).as_ref()
-                        == Some(&identity)
-            })
-        };
-        if !has_plan && remembered.is_none() {
-            continue;
-        }
         if !described.insert(identity.clone()) {
             continue;
         }
         let is_current = current_identity.as_ref() == Some(&identity);
-        let observation = match remembered {
-            Some(remembered) => Some(AgentStatusPlanObservation {
-                is_current: Some(is_current),
-                ..remembered.clone()
-            }),
-            None => plan_observation_from_snapshot_account(snapshot, is_current),
-        };
-        if let Some(observation) = observation {
+        if let Some(observation) = plan_observation_from_snapshot_account(snapshot, is_current) {
             source_health_snapshot.plan_observations.push(observation);
         }
+    }
+}
+
+/// Evidence method of a plan observation that repeats the plan an account's
+/// own registered slot last read, instead of a plan read this pass.
+pub(super) const CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD: &str = "claude_slot_remembered_profile";
+
+/// `snapshot`'s own plan observation with the plan its registered slot last
+/// read for exactly this account and organization, when this pass read none.
+///
+/// A slot whose stored token is proven to be its approved account, while
+/// Claude Code's local account cache names another account, takes nothing
+/// from that cache, so the pass reads no plan. The slot still remembers the
+/// plan it last read for the same account and organization. The returned
+/// observation carries it, dated when that plan was read and marked as
+/// remembered, so it never reads as a plan seen now. `snapshot` is not
+/// changed: the uploaded snapshot keeps no plan. A profile of any other
+/// account or organization gives nothing.
+pub(super) fn remembered_claude_plan_observation(
+    snapshot: &AgentStatusSnapshot,
+    profile: Option<&ClaudeConfigSlotAccountProfileV1>,
+) -> Option<AgentStatusPlanObservation> {
+    let account = snapshot.account.as_ref()?;
+    if account.plan_type.is_some() || account.subscription_product.is_some() {
+        return None;
+    }
+    let identity = claude_plan_identity_from_account(account)?;
+    let profile = profile.filter(|profile| {
+        (profile.plan_type.is_some() || profile.subscription_product.is_some())
+            && claude_plan_identity(
+                Some(&profile.account_identifier_hash),
+                Some(&profile.organization_identifier_hash),
+            )
+            .as_ref()
+                == Some(&identity)
+    })?;
+    let mut observation = snapshot
+        .plan_observations
+        .iter()
+        .find(|observation| {
+            claude_plan_identity_from_observation(observation).as_ref() == Some(&identity)
+        })?
+        .clone();
+    observation.plan_type = profile.plan_type.clone();
+    observation.subscription_product = profile.subscription_product.clone();
+    if observation.account_label.is_none() {
+        observation.account_label = profile.email.clone();
+    }
+    if observation.organization_label.is_none() {
+        observation.organization_label = profile.organization_label.clone();
+    }
+    observation.observed_at = Some(profile.captured_at.clone());
+    observation.evidence_method = Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string());
+    Some(observation)
+}
+
+/// Describe, in the local source-health snapshot only, each uploaded Claude
+/// account that read no plan this pass but whose registered slot remembers
+/// its last plan (`remembered_claude_plan_observation`).
+///
+/// The app titles a Claude Code row from these observations; without one, a
+/// subscription seat reads as API usage. The uploaded snapshots are left as
+/// they are: the server keeps its own last plan for the account. An account
+/// already described with a plan keeps that observation.
+pub(super) fn append_remembered_claude_plan_observations(
+    source_health_snapshot: &mut AgentStatusSnapshot,
+    snapshots: &[AgentStatusSnapshot],
+    remembered: Vec<AgentStatusPlanObservation>,
+) {
+    let uploaded_without_plan = snapshots
+        .iter()
+        .take(CLAUDE_PLAN_OBSERVATION_ACCOUNT_LIMIT)
+        .filter_map(|snapshot| snapshot.account.as_ref())
+        .filter(|account| account.subscription_product.is_none() && account.plan_type.is_none())
+        .filter_map(claude_plan_identity_from_account)
+        .collect::<BTreeSet<_>>();
+    let current_identity = source_health_snapshot
+        .account
+        .as_ref()
+        .and_then(claude_plan_identity_from_account);
+    let mut described = source_health_snapshot
+        .plan_observations
+        .iter()
+        .filter(|observation| {
+            observation.subscription_product.is_some() || observation.plan_type.is_some()
+        })
+        .filter_map(claude_plan_identity_from_observation)
+        .collect::<BTreeSet<_>>();
+    for mut observation in remembered {
+        let Some(identity) = claude_plan_identity_from_observation(&observation) else {
+            continue;
+        };
+        if !uploaded_without_plan.contains(&identity) || !described.insert(identity.clone()) {
+            continue;
+        }
+        observation.is_current = Some(current_identity.as_ref() == Some(&identity));
+        source_health_snapshot.plan_observations.push(observation);
     }
 }
 

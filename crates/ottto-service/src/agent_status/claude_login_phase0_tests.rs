@@ -1092,7 +1092,7 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
     );
     assert_eq!(profile, first_profile, "a repeated plan is not re-dated");
     // The pass read no plan; the slot's own last plan for this exact pair
-    // is repeated on its observation, dated when that plan was read.
+    // is repeated locally, dated when that plan was read.
     let approved_pair = |hashes: (Option<&String>, Option<&String>)| {
         hashes == (Some(&approved.0), Some(&approved.1))
     };
@@ -1129,16 +1129,24 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
             })
             .collect::<Vec<_>>()
     };
-    let expected = vec![(
-        first_profile.plan_type.clone(),
-        first_profile.subscription_product.clone(),
-        Some(first_profile.captured_at.clone()),
-        Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string()),
-    )];
-    assert_eq!(remembered(&uploaded.plan_observations), expected);
+    // Uploaded as before: no plan, at this pass's time.
+    assert_eq!(
+        remembered(&uploaded.plan_observations),
+        vec![(
+            None,
+            None,
+            Some(uploaded.captured_at.clone()),
+            Some("cli_json".to_string()),
+        )]
+    );
     assert_eq!(
         remembered(&collection.source_health_snapshot.plan_observations),
-        expected
+        vec![(
+            first_profile.plan_type.clone(),
+            first_profile.subscription_product.clone(),
+            Some(first_profile.captured_at.clone()),
+            Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string()),
+        )]
     );
     assert_eq!(
         *PROFILE_TOKENS.lock().unwrap(),

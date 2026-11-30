@@ -596,10 +596,10 @@ use codex::quota::codex_app_server_credit_balances;
 use codex::quota::codex_app_server_quota_window;
 use codex::quota::codex_app_server_quota_windows;
 use codex::quota::codex_app_server_rate_limit_snapshots;
-use collect::adopt_remembered_claude_plan;
 use collect::append_codex_workspace_observations_at;
 use collect::append_current_plan_observation;
 use collect::append_registered_claude_plan_observations;
+use collect::append_remembered_claude_plan_observations;
 use collect::base_snapshot;
 use collect::billing_identity_evidence_for;
 pub(crate) use collect::claude_session_registrations;
@@ -612,6 +612,7 @@ use collect::home_path;
 use collect::not_installed_snapshot;
 #[cfg(test)]
 use collect::plan_observation_from_snapshot_account;
+use collect::remembered_claude_plan_observation;
 use collect::run_codex_home_command;
 use collect::run_command_capture;
 #[cfg(test)]

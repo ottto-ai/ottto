@@ -5,6 +5,7 @@
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_desktop_pairs_snapshot;
 use crate::agent_status::append_registered_claude_plan_observations;
+use crate::agent_status::append_remembered_claude_plan_observations;
 use crate::agent_status::apply_claude_quota_access_state;
 use crate::agent_status::apply_claude_slot_approval_notice;
 use crate::agent_status::apply_claude_token_owner;
@@ -240,6 +241,7 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
         slot_states.insert(descriptor.slot_id, capacity_exceeded_status(&captured_at));
     }
     let previous_states = read_persisted_claude_slot_collection_state();
+    let mut remembered_plans = Vec::new();
     for descriptor in custom_descriptors {
         match crate::claude_browser_auth::collection_suppression(&descriptor.slot_id) {
             Some(
@@ -282,9 +284,11 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
             ClaudeSlotCollectionStep::Collected {
                 mut snapshot,
                 status,
+                remembered_plan,
                 account_identifier_hash,
                 organization_identifier_hash,
             } => {
+                remembered_plans.extend(remembered_plan);
                 apply_claude_quota_access_state(&mut snapshot, &status);
                 if claude_slot_status_carries_meters(&status) {
                     let quality = claude_snapshot_candidate_rank(&snapshot)
@@ -585,6 +589,11 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
             ),
         ));
     append_registered_claude_plan_observations(&mut source_health_snapshot, &snapshots);
+    append_remembered_claude_plan_observations(
+        &mut source_health_snapshot,
+        &snapshots,
+        remembered_plans,
+    );
     source_health_snapshot.diagnostics.extend(signed_in.clone());
     for snapshot in &mut snapshots {
         snapshot.diagnostics.extend(signed_in.clone());
