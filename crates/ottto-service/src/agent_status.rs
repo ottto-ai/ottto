@@ -368,7 +368,6 @@ use claude::slot_status::clear_claude_slot_binding;
 #[cfg(test)]
 use claude::slot_status::degraded_claude_slot_snapshot;
 use claude::slot_status::degraded_claude_slot_snapshots;
-#[cfg(test)]
 use claude::slot_status::exact_claude_slot_account_profile;
 use claude::slot_status::inherit_claude_slot_account_profile;
 use claude::slot_status::local_claude_quota_snapshot;
