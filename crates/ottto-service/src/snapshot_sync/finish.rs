@@ -14,7 +14,6 @@ use super::cache_head_probe;
 use super::capture_codex_recovery_evidence;
 use super::capture_deferred_cache_head_identities;
 
-use super::claude_evidence_session_ids;
 use super::claude_replay_suppressed;
 use super::clear_shed_streak;
 use super::codex_scan_diagnostics;
@@ -1194,11 +1193,6 @@ pub(super) fn finish_sync_source(
         scan: _,
     } = preparation;
     let cache_full_replacement = cache_full_replacement_negotiated(source, &activity_hint);
-    // Telemetry retention keeps the sessions this page names, read before any
-    // page filter drops a snapshot.
-    let telemetry_named = claude_scan_roots
-        .as_ref()
-        .map(|_| claude_evidence_session_ids(&scan_result.snapshots));
     let scan_agent_status_collection =
         scan_agent_status_collection.context("a continuation preparation reached its finish")?;
     let identity_item_cap = crate::snapshots::claude_request_identity::effective_item_cap(
@@ -2221,19 +2215,11 @@ pub(super) fn finish_sync_source(
     scan_result.report_discovery_growth_after_save(&index);
     context_rearm_counts.emit(source);
     index.emit_upload_context_owed(source);
-    if let Some(((roots, removed), named)) = claude_scan_roots
-        .as_deref()
-        .zip(telemetry_removed.as_ref())
-        .zip(telemetry_named.as_deref())
+    if let Some(removed) = telemetry_removed
+        .as_ref()
         .filter(|_| upload_completed && upload_fully_settled)
     {
-        crate::snapshots::claude_telemetry_retention::retire_claude_telemetry(
-            support_dir,
-            &index,
-            roots,
-            removed,
-            named,
-        );
+        crate::snapshots::claude_telemetry_retention::count_held_telemetry(support_dir, removed);
     }
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("selected_save")?;

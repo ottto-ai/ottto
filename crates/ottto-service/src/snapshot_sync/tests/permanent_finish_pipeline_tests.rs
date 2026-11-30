@@ -1365,10 +1365,10 @@ fn ack_census_wait_count_resets_on_a_disabled_finish_between_capacity_stops() {
     ack_retention::note_capacity_stop_census(source, false, true);
 }
 
-/// [money] Claude telemetry retention on the real prepare/finish: a selected
+/// [money] Claude telemetry sweep on the real prepare/finish: a selected
 /// save that fails after a completed upload, and a page whose upload is held
-/// as a conflict (Deferred), never reach retention and unlink nothing, with a
-/// complete roster in place; an accepted page with a clean save reaches it.
+/// as a conflict (Deferred), never reach the sweep even with a complete
+/// roster in place. An accepted page with a clean save reaches the sweep.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
@@ -1394,7 +1394,7 @@ fn telemetry_retention_follows_only_a_completed_upload_and_saved_index() {
         let index_path = preparation.index_path.clone();
         crate::snapshots::money_freshness::walk_ended_for_test(
             SnapshotSource::ClaudeCode,
-            Some((u64::MAX / 2, BTreeMap::new())),
+            Some(BTreeSet::new()),
         );
         crate::snapshots::claude_telemetry_retention::take_runs_for_test();
         let competing_bytes = Arc::new(Mutex::new(None));
@@ -1433,11 +1433,14 @@ fn telemetry_retention_follows_only_a_completed_upload_and_saved_index() {
             "deferred" => assert_eq!(runs, 0, "{arm}: {result:?}"),
             _ => {
                 result.unwrap_or_else(|error| panic!("{arm}: {error:#}"));
-                assert_eq!(runs, 1, "{arm}: the completed page reaches retention");
+                assert_eq!(runs, 1, "{arm}: the completed page reaches the sweep");
             }
         }
         if arm != "completed" {
-            assert!(pair.iter().all(|path| path.exists()), "{arm}: zero unlinks");
+            assert!(
+                pair.iter().all(|path| path.exists()),
+                "{arm}: pairs survive"
+            );
         }
     }
 }
