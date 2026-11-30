@@ -15811,6 +15811,8 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
         ("claude-haiku-5-5-20261015", (100_000, tiered)),
         ("gpt-5.4-2026-03-05", (272_000, tiered)),
         ("openai/gpt-6.1-sol", (272_000, tiered)),
+        ("gpt-6.2-sol", (272_000, tiered)),
+        ("openai/gpt-6.2-astra-2026-11-17", (272_000, tiered)),
         (
             "us.anthropic.claude-opus-4-8-v1:0",
             (200_000, ProviderPriceLineKind::Analysis),
@@ -15862,12 +15864,9 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
         forward.and_then(rfc3339_unix_seconds),
         Some(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS)
     );
-    let gpt_6_2 = Some("2026-12-07T00:00:00Z");
     for (model, before, effective) in [
         ("gpt-6.1-terra", "2026-11-08T23:59:59Z", forward),
         ("gpt-6-rosalind", "2026-11-08T23:59:59Z", forward),
-        ("gpt-6.2-sol", "2026-12-06T23:59:59Z", gpt_6_2),
-        ("gpt-6.2-astra", "2026-12-06T23:59:59Z", gpt_6_2),
     ] {
         for (prompt, observed_at, bucket) in [
             (272_001, Some(before), None),
@@ -15882,6 +15881,14 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
                 "{model} {prompt} {observed_at:?}"
             );
         }
+    }
+    // GPT-6.2 lines stamp every measured request since the model shipped.
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        assert_eq!(
+            provider_context_bucket(model, 272_001, Some("2026-11-17T00:00:00Z")),
+            Some("long"),
+            "{model}"
+        );
     }
     // Flat Claude keeps its analysis stamp at any date.
     assert_eq!(

@@ -9,11 +9,6 @@ use crate::snapshots::rfc3339_unix_seconds;
 /// file's bytes on every read route, and earlier usage keeps its original row.
 pub(in crate::snapshots) const CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS: u64 = 1_794_182_400;
 
-/// 2026-12-07T00:00:00Z, the GPT-6.2 price lines' start, a 00:00Z expected
-/// on/after install on every machine: earlier GPT-6.2 requests keep the rows
-/// they were accepted with.
-pub(in crate::snapshots) const GPT_6_2_PRICE_LINE_FROM_UNIX_SECONDS: u64 = 1_796_601_600;
-
 /// `false` for a missing or unparsable timestamp.
 pub(in crate::snapshots) fn dated_on_or_after(
     timestamp: Option<&str>,
