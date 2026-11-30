@@ -1991,7 +1991,8 @@ fn output_profiles_preserve_account_and_icon_boundaries() {
 }
 
 /// [behaviour] A request for a removed command, valid when it was served, now
-/// gets the generic unknown-command rejection and changes no local state.
+/// gets the generic unknown-command rejection; local files and relay state stay
+/// equal to their snapshots.
 #[test]
 #[serial]
 fn removed_commands_are_rejected_as_unknown() {
