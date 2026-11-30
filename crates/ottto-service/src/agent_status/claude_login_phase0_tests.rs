@@ -1023,6 +1023,11 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
     let first = fixture.slot_collection(0);
     assert_eq!(first.state, ClaudeConfigSlotCollectionStateV1::Fresh);
     assert_eq!(profile_calls(), 0, "a matching account file needs no proof");
+    let first_profile = first.account_profile.clone().expect("first profile");
+    assert!(
+        first_profile.plan_type.is_some(),
+        "the read plan is remembered"
+    );
 
     fixture.write_identity(&dir, OTHER_ACCOUNT);
     fixture.item_token(&slot, -TimeDuration::hours(1), "token-slot-a-lapsed");
@@ -1084,6 +1089,56 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
     assert_eq!(
         profile.email.as_deref(),
         Some("account-slot-a@example.invalid")
+    );
+    assert_eq!(profile, first_profile, "a repeated plan is not re-dated");
+    // The pass read no plan; the slot's own last plan for this exact pair
+    // is repeated on its observation, dated when that plan was read.
+    let approved_pair = |hashes: (Option<&String>, Option<&String>)| {
+        hashes == (Some(&approved.0), Some(&approved.1))
+    };
+    let uploaded = collection
+        .snapshots
+        .iter()
+        .find(|snapshot| {
+            snapshot.account.as_ref().is_some_and(|account| {
+                approved_pair((
+                    account.account_identifier_hash.as_ref(),
+                    account.organization_identifier_hash.as_ref(),
+                ))
+            })
+        })
+        .expect("approved upload");
+    let account = uploaded.account.as_ref().expect("account");
+    assert_eq!((&account.plan_type, &account.email), (&None, &None));
+    let remembered = |observations: &[AgentStatusPlanObservation]| {
+        observations
+            .iter()
+            .filter(|observation| {
+                approved_pair((
+                    observation.account_identifier_hash.as_ref(),
+                    observation.organization_identifier_hash.as_ref(),
+                ))
+            })
+            .map(|observation| {
+                (
+                    observation.plan_type.clone(),
+                    observation.subscription_product.clone(),
+                    observation.observed_at.clone(),
+                    observation.evidence_method.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![(
+        first_profile.plan_type.clone(),
+        first_profile.subscription_product.clone(),
+        Some(first_profile.captured_at.clone()),
+        Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string()),
+    )];
+    assert_eq!(remembered(&uploaded.plan_observations), expected);
+    assert_eq!(
+        remembered(&collection.source_health_snapshot.plan_observations),
+        expected
     );
     assert_eq!(
         *PROFILE_TOKENS.lock().unwrap(),

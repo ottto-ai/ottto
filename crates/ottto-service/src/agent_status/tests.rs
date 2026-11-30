@@ -8995,6 +8995,110 @@ fn registered_claude_plan_observations_separate_organizations_of_one_login() {
     assert_eq!(products, vec!["claude_max_20x", "claude_team_premium"]);
 }
 
+/// A proven slot whose Claude Code cache names another account reads no plan
+/// this pass. Its own observation takes the plan the slot last read for the
+/// same account and organization, dated when it was read; the account keeps
+/// no plan, and the source-health copy keeps that date. Another account's or
+/// organization's profile adds nothing.
+#[test]
+fn proven_claude_slot_plan_observation_repeats_only_its_own_remembered_plan() {
+    let proven_pass = || {
+        let mut snapshot =
+            claude_account_snapshot("unused@example.invalid", "unused", "account-a", "org-team");
+        let account = snapshot.account.as_mut().expect("account");
+        account.email = None;
+        account.plan_type = None;
+        account.subscription_product = None;
+        append_current_plan_observation(&mut snapshot);
+        snapshot
+    };
+    let profile = |account: &str, organization: &str| ClaudeConfigSlotAccountProfileV1 {
+        account_identifier_hash: account.to_string(),
+        organization_identifier_hash: organization.to_string(),
+        captured_at: "2026-09-17T16:06:00Z".to_string(),
+        email: Some("team.member@example.invalid".to_string()),
+        organization_label: Some("Example Team".to_string()),
+        plan_type: Some("team_premium".to_string()),
+        subscription_product: Some("claude_team_premium".to_string()),
+    };
+
+    let mut snapshot = proven_pass();
+    adopt_remembered_claude_plan(&mut snapshot, Some(&profile("account-a", "org-team")));
+    let account = snapshot.account.as_ref().expect("account");
+    assert_eq!(
+        (
+            account.plan_type.clone(),
+            account.subscription_product.clone()
+        ),
+        (None, None),
+        "the account keeps no plan"
+    );
+    assert_eq!(snapshot.plan_observations.len(), 1);
+    let observation = &snapshot.plan_observations[0];
+    assert_eq!(
+        (
+            observation.subscription_product.as_deref(),
+            observation.plan_type.as_deref(),
+            observation.account_label.as_deref(),
+            observation.organization_label.as_deref(),
+            observation.observed_at.as_deref(),
+            observation.evidence_method.as_deref(),
+        ),
+        (
+            Some("claude_team_premium"),
+            Some("team_premium"),
+            Some("team.member@example.invalid"),
+            Some("Example Team"),
+            Some("2026-09-17T16:06:00Z"),
+            Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD),
+        ),
+        "the remembered plan with its own date, never the pass time"
+    );
+
+    let mut source_health = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-09-18T10:00:00Z".to_string(),
+        "2026-09-18T10:30:00Z".to_string(),
+    );
+    append_registered_claude_plan_observations(&mut source_health, std::slice::from_ref(&snapshot));
+    assert_eq!(
+        source_health.plan_observations,
+        vec![AgentStatusPlanObservation {
+            is_current: Some(false),
+            ..observation.clone()
+        }]
+    );
+
+    for (account, organization) in [("account-a", "org-personal"), ("account-b", "org-team")] {
+        let mut other = proven_pass();
+        let before = other.clone();
+        adopt_remembered_claude_plan(&mut other, Some(&profile(account, organization)));
+        assert_eq!(other, before, "{account}/{organization}: no plan");
+        let mut source_health = before.clone();
+        source_health.plan_observations.clear();
+        append_registered_claude_plan_observations(&mut source_health, &[other]);
+        assert!(source_health.plan_observations.is_empty());
+    }
+    let mut no_profile = proven_pass();
+    let before = no_profile.clone();
+    adopt_remembered_claude_plan(&mut no_profile, None);
+    assert_eq!(no_profile, before);
+
+    // A plan read this pass is never replaced by a remembered one.
+    let mut read_now = claude_account_snapshot(
+        "member@example.invalid",
+        "claude_max_20x",
+        "account-a",
+        "org-team",
+    );
+    append_current_plan_observation(&mut read_now);
+    let before = read_now.clone();
+    adopt_remembered_claude_plan(&mut read_now, Some(&profile("account-a", "org-team")));
+    assert_eq!(read_now, before);
+}
+
 #[test]
 fn claude_cli_account_identity_refuses_mismatched_metadata() {
     // `~/.claude.json` lagging behind an account switch must never stamp a

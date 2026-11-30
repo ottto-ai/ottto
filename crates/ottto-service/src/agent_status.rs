@@ -597,6 +597,7 @@ use codex::quota::codex_app_server_credit_balances;
 use codex::quota::codex_app_server_quota_window;
 use codex::quota::codex_app_server_quota_windows;
 use codex::quota::codex_app_server_rate_limit_snapshots;
+use collect::adopt_remembered_claude_plan;
 use collect::append_codex_workspace_observations_at;
 use collect::append_current_plan_observation;
 use collect::append_registered_claude_plan_observations;
@@ -616,6 +617,8 @@ use collect::run_codex_home_command;
 use collect::run_command_capture;
 #[cfg(test)]
 use collect::single_agent_status_collection;
+#[cfg(test)]
+use collect::CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD;
 #[cfg(test)]
 use pi::collect_pi_model_status_from_output;
 #[cfg(test)]

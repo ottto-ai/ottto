@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::adopt_remembered_claude_plan;
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_upkeep_result_receipt;
 use crate::agent_status::append_current_plan_observation;
@@ -42,6 +43,7 @@ use crate::agent_status::collection_paused_status;
 use crate::agent_status::current_unix_seconds;
 #[cfg(test)]
 use crate::agent_status::default_support_dir;
+use crate::agent_status::exact_claude_slot_account_profile;
 use crate::agent_status::fresh_slot_status;
 use crate::agent_status::home_dir;
 use crate::agent_status::inherit_claude_slot_account_profile;
@@ -380,7 +382,14 @@ pub(in crate::agent_status) fn collect_registered_claude_slot_step(
         captured_at.to_string(),
         expires_at.to_string(),
     ) {
-        Ok((snapshot, mut status)) => {
+        Ok((mut snapshot, mut status)) => {
+            if owner.is_some() {
+                // Proven token, other account cached: the pass read no plan.
+                adopt_remembered_claude_plan(
+                    &mut snapshot,
+                    previous.and_then(exact_claude_slot_account_profile),
+                );
+            }
             apply_claude_upkeep_observation(&mut status, upkeep.status);
             apply_claude_token_owner(&mut status, owner.as_ref());
             ClaudeSlotCollectionStep::Collected {
@@ -1080,7 +1089,9 @@ pub(in crate::agent_status) fn claude_slot_owner_rule(
 /// `owner` proves the stored token is the approved account that a stale
 /// `.claude.json` does not name: nothing comes from that file, and the
 /// credential's plan is dropped as for the default home's proven owner.
-/// Labels then come only from that account's own last profile.
+/// Labels then come only from that account's own last profile: the collected
+/// snapshot's plan observation repeats it with its own date
+/// (`adopt_remembered_claude_plan`).
 pub(in crate::agent_status) fn resolve_registered_claude_slot_from_local(
     local: ClaudeSlotLocalRead,
     owner: Option<&ClaudeTokenOwner>,
