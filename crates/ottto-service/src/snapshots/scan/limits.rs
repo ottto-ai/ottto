@@ -4,10 +4,9 @@
 use crate::snapshots::rfc3339_unix_seconds;
 
 /// 2026-11-09T00:00:00Z, a 00:00Z expected on/after install on every machine.
-/// Codex thread-settings tiers and
-/// `TieredForward` lines count only evidence and usage dated from here, so a
-/// request's row is a function of its file's bytes on every read route and
-/// usage accepted before the release keeps exactly the row it had.
+/// Codex thread-settings tiers and price lines tied to this date count only
+/// evidence and usage dated from here. A request's row is a function of its
+/// file's bytes on every read route, and earlier usage keeps its original row.
 pub(in crate::snapshots) const CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS: u64 = 1_794_182_400;
 
 /// `false` for a missing or unparsable timestamp.

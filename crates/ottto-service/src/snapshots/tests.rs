@@ -15723,6 +15723,9 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "gpt-6-sol",
     "gpt-6.1-sol",
     "gpt-6.1-sol-2026-09-30",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "openai/gpt-6.2-sol-2026-11-17",
     "gpt-5.4-mini",
     "gpt-5.4-nano",
     "gpt-5.3-codex",
@@ -15764,12 +15767,14 @@ fn provider_price_lines_artifact() -> Value {
         "contract_version": "provider_price_lines:v1",
         "comparison": "long_when_prompt_tokens_greater_than_line",
         "prompt_tokens": "uncached_input_plus_cache_read_plus_cache_write",
+        // The original tiered lines' cutoff. Per-line cutoffs are tested below.
         "tiered_effective_from_utc": "2026-09-01T00:00:00Z",
         "lines": lines,
         "aliases": aliases,
     })
 }
 
+/// [format] Pin the model lines and aliases consumed by the catalog parity check.
 #[test]
 fn provider_price_lines_artifact_pins_the_table_for_the_backend_catalog_check() {
     // Regenerate with OTTTO_PROVIDER_PRICE_LINES_OUT=<path>, then copy the
@@ -15796,34 +15801,22 @@ fn provider_price_lines_artifact_pins_the_table_for_the_backend_catalog_check() 
     assert_eq!(artifact, pinned, "provider price lines changed");
 }
 
+/// [regress] Stamp priced models only from their own request-time cutoff.
 #[test]
 fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
     let now = Some("2026-10-01T00:00:00Z");
+    let tiered = ProviderPriceLineKind::Tiered(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS);
+    let forward_tiered = ProviderPriceLineKind::Tiered(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS);
     for (model, line) in [
-        (
-            "claude-haiku-5-5-20261015",
-            (100_000, ProviderPriceLineKind::Tiered),
-        ),
-        (
-            "gpt-5.4-2026-03-05",
-            (272_000, ProviderPriceLineKind::Tiered),
-        ),
-        (
-            "openai/gpt-6.1-sol",
-            (272_000, ProviderPriceLineKind::Tiered),
-        ),
+        ("claude-haiku-5-5-20261015", (100_000, tiered)),
+        ("gpt-5.4-2026-03-05", (272_000, tiered)),
+        ("openai/gpt-6.1-sol", (272_000, tiered)),
         (
             "us.anthropic.claude-opus-4-8-v1:0",
             (200_000, ProviderPriceLineKind::Analysis),
         ),
-        (
-            "gpt-6.1-terra",
-            (272_000, ProviderPriceLineKind::TieredForward),
-        ),
-        (
-            "gpt-6-rosalind",
-            (272_000, ProviderPriceLineKind::TieredForward),
-        ),
+        ("gpt-6.1-terra", (272_000, forward_tiered)),
+        ("gpt-6-rosalind", (272_000, forward_tiered)),
     ] {
         assert_eq!(provider_price_line(model), Some(line), "{model}");
     }
@@ -15869,13 +15862,19 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
         forward.and_then(rfc3339_unix_seconds),
         Some(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS)
     );
-    for model in ["gpt-6.1-terra", "gpt-6-rosalind"] {
+    let gpt_6_2 = Some("2026-12-07T00:00:00Z");
+    for (model, before, effective) in [
+        ("gpt-6.1-terra", "2026-11-08T23:59:59Z", forward),
+        ("gpt-6-rosalind", "2026-11-08T23:59:59Z", forward),
+        ("gpt-6.2-sol", "2026-12-06T23:59:59Z", gpt_6_2),
+        ("gpt-6.2-astra", "2026-12-06T23:59:59Z", gpt_6_2),
+    ] {
         for (prompt, observed_at, bucket) in [
-            (400_000, Some("2026-11-08T23:59:59Z"), None),
-            (400_000, None, None),
-            (0, forward, None),
-            (272_000, forward, Some("short")),
-            (272_001, forward, Some("long")),
+            (272_001, Some(before), None),
+            (272_001, None, None),
+            (0, effective, None),
+            (272_000, effective, Some("short")),
+            (272_001, effective, Some("long")),
         ] {
             assert_eq!(
                 provider_context_bucket(model, prompt, observed_at),
