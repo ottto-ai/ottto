@@ -2436,7 +2436,7 @@ def check_install_docs_contracts() -> None:
                 "release verification docs must bind signatures to Ottto Developer ID identity",
             ),
             (
-                "The macOS stable release workflow can optionally publish a public GitHub Release\nas a **verification mirror only**.",
+                "The GitHub Release is a\n**verification mirror only**.",
                 "release verification docs must keep GitHub releases verification-only",
             ),
             (
