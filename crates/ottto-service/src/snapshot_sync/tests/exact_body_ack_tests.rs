@@ -679,6 +679,47 @@ fn unrelated_refusal_never_blocks_a_healthy_exact_probe_page() {
     assert_eq!(ledger.permanent_rejections.len(), 1);
 }
 
+fn serve_batch_reply(body: String, attempts: usize) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for _ in 0..attempts {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse::<u64>().unwrap();
+                }
+            }
+            assert_eq!(
+                std::io::copy(&mut request.take(length), &mut std::io::sink()).unwrap(),
+                length
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (url, server)
+}
+
 #[test]
 #[serial_test::serial(client_report)]
 fn malformed_http200_is_typed_backend_response_not_network_failure() {
@@ -686,47 +727,7 @@ fn malformed_http200_is_typed_backend_response_not_network_failure() {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = stream.read(&mut chunk).unwrap();
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..n]);
-            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                let header = String::from_utf8_lossy(&bytes[..end]);
-                let length = header
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
-        let body = br#"{"accepted":"secret /customer/path"}"#;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .unwrap();
-        stream.write_all(body).unwrap();
-    });
+    let (url, server) = serve_batch_reply(r#"{"accepted":"secret /customer/path"}"#.into(), 1);
     let client = SnapshotApiClient::new(url);
     let error = client
         .upload_batch("synthetic-only", &request(items(1)), false)
@@ -742,6 +743,227 @@ fn malformed_http200_is_typed_backend_response_not_network_failure() {
         upload_failure_diagnostic(&error),
         "kind=backend_response, detail=snapshot batch response could not be decoded"
     );
+}
+
+/// [regress] A decoded reply needs a valid ACK to return success, and a
+/// successful page needs a durable save to resume without reoffering its bodies.
+#[test]
+#[serial_test::serial(client_report)]
+fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
+    use crate::snapshots::start_verdict_store;
+    use crate::upload_receipts::{private_rows_for_test, read};
+    use ottto_protocol::UploadReceiptOutcomeV1::{Partial, Rejected};
+    use serde_json::{json, Value};
+
+    let _guard = SNAPSHOT_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let offered = items(3);
+    let mixed = response(&offered, 1);
+    let entity_json = |entity: &SnapshotEntityRef| {
+        json!({
+            "source_session_id": entity.source_session_id,
+            "snapshot_fingerprint": entity.snapshot_fingerprint,
+            "body_witness_version": entity.body_witness_version,
+            "body_witness_digest": entity.body_witness_digest,
+        })
+    };
+    let rejected = &mixed.rejected_entities[0];
+    let mixed_json = json!({
+        "accepted": mixed.accepted,
+        "disabled": false,
+        "entity_ack_contract": mixed.entity_ack_contract,
+        "accepted_entities": [entity_json(&mixed.accepted_entities[0])],
+        "unchanged_entities": [entity_json(&mixed.unchanged_entities[0])],
+        "rejected_entities": [{
+            "source_session_id": rejected.source_session_id,
+            "snapshot_fingerprint": rejected.snapshot_fingerprint,
+            "reason": rejected.reason,
+            "detail": rejected.detail,
+            "permanent": rejected.permanent,
+        }],
+    });
+    let mut wrong_witness = mixed_json.clone();
+    wrong_witness["unchanged_entities"][0]["body_witness_digest"] = json!("0".repeat(64));
+    let empty_disabled = json!({"accepted": 0, "disabled": true});
+    let mut disabled_with_outcomes = empty_disabled.clone();
+    disabled_with_outcomes["unchanged_entities"] = mixed_json["unchanged_entities"].clone();
+    let expected_credit = offered[..2]
+        .iter()
+        .map(|item| {
+            (
+                item.snapshot_fingerprint.clone(),
+                snapshot_upload_body_witness(item),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let no_credit = BTreeMap::new();
+    let machine_id = request(Vec::<SnapshotItem>::new()).machine_id;
+    let poison_scope = crate::test_scratch::unique_name("exact-ack-boundary");
+
+    for (case, body, receipt_outcome) in [
+        ("malformed", "{".into(), Rejected),
+        ("wrong witness", wrong_witness.to_string(), Partial),
+        ("mixed", mixed_json.to_string(), Partial),
+        ("disabled", empty_disabled.to_string(), Rejected),
+        (
+            "disabled with outcomes",
+            disabled_with_outcomes.to_string(),
+            Rejected,
+        ),
+        ("failed save", mixed_json.to_string(), Partial),
+    ] {
+        let dir = crate::test_scratch::ScratchDir::canonical("exact-ack-boundary");
+        let (_route, index_path, path, mut ledger) = routed_ledger(&dir, progress());
+        ledger.save(&path).unwrap();
+        let namespace = ledger.destination_namespace_hash.clone();
+        let attempts = if case == "failed save" { 2 } else { 1 };
+        let (url, server) = serve_batch_reply(body, attempts);
+        let destination = start_verdict_store::destination(&namespace, &url, &machine_id);
+        let client = SnapshotApiClient::new(url)
+            .with_receipt_state_dir(dir.to_path_buf())
+            .with_receipt_destination_namespace(namespace);
+        let mut accepted = 0;
+        let valid_mixed = matches!(case, "mixed" | "failed save");
+
+        for attempt in 1..=attempts {
+            let fail_save = case == "failed save" && attempt == 1;
+            // Settle one page so the retry driver's isolation of named items
+            // cannot turn the original failed ACK into a successful retry.
+            let outcome = attempt_snapshot_page(
+                &offered,
+                &[0, 1, 2],
+                &poison_scope,
+                &mut ledger,
+                &mut accepted,
+                &|item| item.snapshot_fingerprint.as_str(),
+                &snapshot_upload_body_witness,
+                &|item| Some(item.source_session_id.as_str()),
+                &mut |batch| client.upload_batch("synthetic-only", &request(batch.to_vec()), false),
+                &mut |state| {
+                    if fail_save {
+                        Err(anyhow!("synthetic checkpoint save failure"))
+                    } else {
+                        state.save(&path)
+                    }
+                },
+            );
+            if fail_save {
+                let error = outcome.unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<SnapshotLocalStateRejected>()
+                        .map(|error| error.operation),
+                    Some("save upload checkpoint")
+                );
+            } else if valid_mixed {
+                assert!(
+                    matches!(outcome, Ok(SnapshotPageOutcome::Settled { .. })),
+                    "{case}: {outcome:?}"
+                );
+            } else if case == "disabled" {
+                assert!(
+                    matches!(outcome, Ok(SnapshotPageOutcome::Disabled(None))),
+                    "{outcome:?}"
+                );
+            } else {
+                let error = outcome.expect_err(case);
+                let rejected = error
+                    .downcast_ref::<SnapshotAckRejected>()
+                    .unwrap_or_else(|| panic!("{case}: {error:?}"));
+                match case {
+                    "malformed" => assert_eq!(
+                        rejected.reason,
+                        "snapshot batch response could not be decoded"
+                    ),
+                    "disabled with outcomes" => assert_eq!(
+                        rejected.reason,
+                        "disabled snapshot response contains entity outcomes"
+                    ),
+                    _ => {}
+                }
+                assert_eq!(
+                    error
+                        .downcast_ref::<RefusedSnapshotIndexes>()
+                        .map(|named| named.0.as_slice()),
+                    (case == "wrong witness").then_some(&[1][..]),
+                    "{case}"
+                );
+            }
+
+            let public = read(&dir, 10, None, None).unwrap();
+            assert_eq!(public.receipts.len(), attempt, "{case}");
+            assert_eq!(public.receipts[0].outcome, receipt_outcome, "{case}");
+            assert_eq!(public.receipts[0].http_status, Some(200), "{case}");
+            let private = private_rows_for_test(&dir);
+            assert_eq!(private.len(), attempt, "{case}");
+            assert_eq!(
+                private
+                    .last()
+                    .unwrap()
+                    .get("validated_evidence")
+                    .is_some_and(Value::is_object),
+                valid_mixed,
+                "{case}"
+            );
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let verdicts = start_verdict_store::load(&dir, &destination, now);
+            for (index, item) in offered.iter().enumerate() {
+                assert_eq!(
+                    verdicts
+                        .lookup("codex", &item.source_session_id, now)
+                        .is_some(),
+                    valid_mixed && index < 2,
+                    "{case}, item {index}"
+                );
+            }
+
+            ledger = reload_ledger(
+                &index_path,
+                snapshot_quarantine_witness(SnapshotSource::Codex),
+            );
+            let settled = valid_mixed && !fail_save;
+            assert_eq!(accepted, if settled { mixed.accepted } else { 0 }, "{case}");
+            assert_eq!(
+                &ledger.accepted_body_witnesses,
+                if settled {
+                    &expected_credit
+                } else {
+                    &no_credit
+                },
+                "{case}"
+            );
+            // The saved permanent refusal also suppresses a reoffer.
+            for item in &offered {
+                assert_eq!(
+                    ledger.contains_body(
+                        &item.snapshot_fingerprint,
+                        &snapshot_upload_body_witness(item)
+                    ),
+                    settled,
+                    "{case}"
+                );
+            }
+        }
+        if case == "failed save" {
+            let outcome = upload_resumable_batches_with_body_witness(
+                &offered,
+                &poison_scope,
+                &mut ledger,
+                &mut accepted,
+                |item| item.snapshot_fingerprint.as_str(),
+                snapshot_upload_body_witness,
+                |_| panic!("the saved page must not be offered again"),
+                |state| state.save(&path),
+            )
+            .unwrap();
+            assert_eq!(outcome, ResumableUploadResult::Rejected { count: 1 });
+            assert_eq!(accepted, mixed.accepted);
+        }
+        server.join().unwrap();
+    }
+    retain_counted_poison_fingerprints(&poison_scope, &BTreeSet::new());
 }
 
 #[test]

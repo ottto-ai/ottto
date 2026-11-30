@@ -5031,11 +5031,11 @@ mod tests {
             1,
         ));
         conflict.validate_entity_ack(&request).unwrap();
-        client.record_composition_start_verdicts(&request, &conflict, false);
+        client.record_composition_start_verdicts(&request, &conflict);
         assert_eq!(get(), StartVerdict::NotMeasured);
         let mut disabled = entity_ack(0, vec![]);
         disabled.disabled = true;
-        client.record_composition_start_verdicts(&request, &disabled, false);
+        client.record_composition_start_verdicts(&request, &disabled);
         assert_eq!(get(), StartVerdict::NotMeasured);
         let accepted = entity_ack(
             1,
@@ -5046,13 +5046,13 @@ mod tests {
             )],
         );
         accepted.validate_entity_ack(&request).unwrap();
-        client.record_composition_start_verdicts(&request, &accepted, false);
+        client.record_composition_start_verdicts(&request, &accepted);
         assert_eq!(get(), StartVerdict::Measured);
         // A later final-body clear (including a payload-budget clear) must
         // replace the verdict, not retain the earlier folded start.
         let mut cleared = request.clone();
         cleared.snapshots[0].session_start = None;
-        client.record_composition_start_verdicts(&cleared, &accepted, false);
+        client.record_composition_start_verdicts(&cleared, &accepted);
         assert_eq!(get(), StartVerdict::NotMeasured);
         std::fs::remove_dir_all(support).unwrap();
     }
