@@ -62,6 +62,14 @@ fn census_records_keep_the_held_revision_and_cover_it_in_window() {
     // Covered in-window at the terminal of the same census window.
     assert!(last.scan.census_complete);
     assert_eq!(last.scan.census_window_end, first.scan.census_window_end);
+    assert!(
+        crate::snapshots::claude_request_census::claude_census_disjointness_complete(
+            &last.index,
+            &last.scan.census_window_end,
+            true,
+        ),
+        "every family key is covered in this window"
+    );
     assert!(last.index.claude_account_deferred_hold_count() <= 1);
     assert_eq!(
         last.index.claude_request_census_for_test().get(&held_key),

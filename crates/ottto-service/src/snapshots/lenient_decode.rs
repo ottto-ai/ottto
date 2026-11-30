@@ -413,7 +413,7 @@ pub(super) const FIELDS: &[&str] = &[
     "claude_usage_family_witnesses",
     "claude_usage_family_pending", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
     "claude_request_census",
-    "claude_request_census_shadow",
+    "claude_request_census_shadow", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
     "claude_usage_authority_quarantine",
     "claude_retired_family_tombstones", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
     "claude_retired_family_tombstones_initialized", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
