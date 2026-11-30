@@ -741,8 +741,7 @@ pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
     shares
 }
 
-/// A standalone record outside any call: an event's `payload.type`, or
-/// `compacted` for a compaction record.
+/// An event's payload type, or `compacted` for a rollout checkpoint.
 pub(crate) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {
     if !ctx.is_v1() {
         return v2::codex_event(ctx, event_type);
