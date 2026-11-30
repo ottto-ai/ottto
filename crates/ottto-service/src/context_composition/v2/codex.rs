@@ -212,17 +212,26 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state.copied_lines += 1;
         return;
     }
+    let line_type = view.kind.str();
+    let compacted = line_type.as_deref() == Some("compacted");
     let payload_owned: Option<String>;
     let payload: Option<CodexPayload> = match view.payload.text() {
-        Some(payload_text) if view.payload.is_object() => {
+        Some(payload_text) if !compacted && view.payload.is_object() => {
             decode_view!(payload_text, payload_owned, CodexPayload)
         }
         _ => None,
     };
+    let payload_type = payload.as_ref().and_then(|payload| payload.kind.str());
+    let payload_type = payload_type.as_deref().unwrap_or("");
+    if compacted || payload_type == "context_compacted" {
+        // Older rollouts can emit a companion event before any new context
+        // enters. Clearing the empty residency set then has no effect.
+        state.open.clear();
+        return;
+    }
     let Some(payload) = payload else {
         return;
     };
-    let line_type = view.kind.str();
     if state.copied == CopiedMode::UntilTrigger
         && line_type.as_deref() == Some("inter_agent_communication_metadata")
         && payload.trigger_turn.bool() == Some(true)
@@ -255,8 +264,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         Author::You
     };
     let ctx = out.ctx(state, cwd.as_deref().map(Path::new), false, author);
-    let payload_type = payload.kind.str();
-    let payload_type = payload_type.as_deref().unwrap_or("");
     match payload_type {
         "function_call" | "custom_tool_call" | "local_shell_call" => {
             if let Some(call_id) = payload.call_id.str() {
@@ -312,7 +319,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 out.request(state);
             }
         }
-        "context_compacted" => state.open.clear(),
         "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
             let call_id = payload.call_id.str();
             let call = call_id
