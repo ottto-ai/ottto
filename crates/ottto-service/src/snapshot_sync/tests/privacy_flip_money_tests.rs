@@ -274,6 +274,10 @@ fn assert_wire(route: &RouteResult, mode: Mode, prompt: &str, label: &str) {
         mode.cache,
         "{label}: cache observations"
     );
+    assert!(
+        !carried(&route.snapshots[RESUMED]["copy_unproven_counts"]),
+        "{label}: no copy disclosure on the wire"
+    );
 }
 
 fn assert_job_wire(route: &RouteResult, mode: Mode, expected: bool, label: &str) {

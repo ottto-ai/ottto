@@ -3178,7 +3178,7 @@ fn file_entity_stamps_require_the_active_ack_context() {
         BTreeSet::from(["entity".into(), "other".into()]),
     );
     let bodies = BTreeMap::from([("entity".into(), "body".into())]);
-    for context in [base, wrong_policy.clone(), active.clone()] {
+    for context in [base, wrong_policy, active.clone()] {
         index.stamp_entity_upload_context_acks(
             "destination",
             &bodies,
@@ -3213,7 +3213,11 @@ fn file_entity_stamps_require_the_active_ack_context() {
     index.stamp_entity_upload_context_acks(
         "destination",
         &bodies,
-        &BTreeMap::from([("entity".into(), wrong_policy)]),
+        &BTreeMap::from([(
+            "entity".into(),
+            crate::snapshot_sync::resumed_prefix_upload_context(active, true),
+        )]),
     );
+    // A same-family form that is not the exact active context never proves.
     assert!(!index.file_entity_stamp_proves("codex-shaped", "entity", "body"));
 }
