@@ -244,6 +244,12 @@ pub(super) struct CodexPayload<'a> {
     #[serde(borrow)]
     pub(super) content: Raw<'a>,
     #[serde(borrow)]
+    pub(super) message: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) replacement_history: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) encrypted_content: Raw<'a>,
+    #[serde(borrow)]
     pub(super) internal_chat_message_metadata_passthrough: Raw<'a>,
     #[serde(borrow)]
     pub(super) item: Raw<'a>,

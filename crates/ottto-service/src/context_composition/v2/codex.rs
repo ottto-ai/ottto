@@ -5,6 +5,8 @@
 //! while a call runs (`item_completed`: commands with their parsed reads,
 //! add-on calls, web searches) are kept with the open call and handed to the
 //! classifier with the call's output.
+//! A compaction checkpoint ends the previous window and enters the measured
+//! replacement history as one automatic addition.
 
 use super::super::codex::codex_mcp_result_text_and_images;
 use super::super::measure::{basename_stem, estimate_text_tokens, python_json_dumps};
@@ -214,19 +216,24 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     let line_type = view.kind.str();
     let compacted = line_type.as_deref() == Some("compacted");
+    if compacted {
+        state.open.clear();
+    }
     let payload_owned: Option<String>;
     let payload: Option<CodexPayload> = match view.payload.text() {
-        Some(payload_text) if !compacted && view.payload.is_object() => {
+        Some(payload_text) if view.payload.is_object() => {
             decode_view!(payload_text, payload_owned, CodexPayload)
         }
         _ => None,
     };
     let payload_type = payload.as_ref().and_then(|payload| payload.kind.str());
     let payload_type = payload_type.as_deref().unwrap_or("");
-    if compacted || payload_type == "context_compacted" {
-        // Older rollouts can emit a companion event before any new context
-        // enters. Clearing the empty residency set then has no effect.
-        state.open.clear();
+    if payload_type == "context_compacted" {
+        // The event message follows the checkpoint that installed the new
+        // history. The response-item marker is itself a boundary.
+        if line_type.as_deref() != Some("event_msg") {
+            state.open.clear();
+        }
         return;
     }
     let Some(payload) = payload else {
@@ -251,12 +258,22 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     } else {
         state.own_lines += 1;
     }
+    let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
+    if compacted {
+        if out.kinds == KindsVersion::V2 {
+            let (tokens, images) = compaction_size(&payload);
+            if tokens > 0 {
+                let slot = Slot::plain(Kind::AutomaticAdditions, Part::CompactionSummary);
+                out.record(state, day, slot, tokens, images, None, ts_secs, copied);
+            }
+        }
+        return;
+    }
     if let Some(cwd) = payload.cwd.str() {
         if state.cwd.as_deref() != Some(cwd.as_ref()) {
             state.cwd = Some(cwd.as_ref().into());
         }
     }
-    let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
     let cwd = state.cwd.clone();
     let author = if state.agent_author {
         Author::Agent
@@ -290,7 +307,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         {
             // Another agent's message to this thread is input to its next
             // request, never a response of its own.
-            let (chars, images) = agent_message_chars_and_images(payload.content);
+            let (chars, images) = text_and_image_blocks(payload.content);
             if chars > 0 {
                 if let Verdict::Count { kind, part } = kinds::codex_agent_message(&ctx) {
                     let slot = Slot::plain(kind, part);
@@ -476,9 +493,49 @@ pub(super) fn agent_message(payload: &CodexPayload, agent_path: Option<&str>) ->
     }
 }
 
-/// The plain text and images of an agent message's content blocks. An
-/// encrypted block has no readable size and is not counted.
-fn agent_message_chars_and_images(content: Raw) -> (usize, u64) {
+/// Measure the installed history. When Codex provides it, it already contains
+/// the summary, so the checkpoint's `message` field is only a fallback.
+fn compaction_size(payload: &CodexPayload) -> (u64, u64) {
+    let Some(history) = payload.replacement_history.elements() else {
+        let message = payload.message.str();
+        return (message.as_deref().map_or(0, estimate_text_tokens), 0);
+    };
+    let mut tokens = 0;
+    let mut images = 0;
+    for item in history {
+        let Some(text) = item.text() else {
+            continue;
+        };
+        let item_owned: Option<String>;
+        let Some(item) = decode_view!(text, item_owned, CodexPayload) else {
+            continue;
+        };
+        let kind = item.kind.str();
+        let (chars, item_images) = match kind.as_deref().unwrap_or("") {
+            "message" | "agent_message" => text_and_image_blocks(item.content),
+            kind @ ("function_call" | "custom_tool_call" | "local_shell_call") => {
+                (call_input(kind, &item).chars().count(), 0)
+            }
+            "function_call_output" | "custom_tool_call_output" => item.output.str().map_or_else(
+                || text_and_image_blocks(item.output),
+                |text| (text.chars().count(), 0),
+            ),
+            "compaction" | "context_compaction" => {
+                // Codex's estimate_compaction_content_length divides out the
+                // roughly threefold ciphertext and replay-cache overhead.
+                let encrypted = item.encrypted_content.str();
+                (encrypted.map_or(0, |text| text.len().div_ceil(3)), 0)
+            }
+            _ => continue,
+        };
+        tokens += tokens_for_chars(chars) + item_images * IMAGE_NOMINAL_TOKENS;
+        images += item_images;
+    }
+    (tokens, images)
+}
+
+/// Readable text and images in Codex content blocks.
+fn text_and_image_blocks(content: Raw) -> (usize, u64) {
     let Some(blocks) = content.elements() else {
         return (0, 0);
     };

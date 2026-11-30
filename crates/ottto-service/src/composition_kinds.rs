@@ -741,11 +741,10 @@ pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
     shares
 }
 
-/// A standalone record outside any call: an event's `payload.type`, or
-/// `compacted` for a compaction record.
+/// A standalone event outside any call, identified by its payload type.
 pub(crate) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {
     if !ctx.is_v1() {
-        return v2::codex_event(ctx, event_type);
+        return v2::codex_event(event_type);
     }
     match event_type {
         "web_search_end" => Verdict::v1(Kind::WebFetchSearch),

@@ -1490,13 +1490,10 @@ fn codex_messages_events_and_authors() {
         ids(codex_event(&codex(), "web_search_end")),
         "web_and_browser/web"
     );
-    assert_eq!(
-        ids(codex_event(&codex(), "compacted")),
-        "automatic_additions/compaction_summary"
-    );
     for event in [
         "mcp_tool_call_end",
         "agent_message",
+        "compacted",
         "context_compacted",
         "",
     ] {

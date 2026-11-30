@@ -700,11 +700,9 @@ pub(super) fn item_shares(item: &InnerItem) -> Vec<CallShare> {
     }
 }
 
-pub(super) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {
+pub(super) fn codex_event(event_type: &str) -> Verdict {
     match event_type {
         "web_search_end" => count(Part::Web),
-        // A `compacted` record's summary replaces the history.
-        "compacted" => request_1(ctx).unwrap_or_else(|| count(Part::CompactionSummary)),
         _ => Verdict::Skip(SkipReason::NotMeasured),
     }
 }
