@@ -1514,7 +1514,6 @@ fn deleted_sibling_lost_ack_settles_once() {
                     })
                     .collect();
                 response.accepted = 0;
-                response.sessions_reconciled = 0;
                 Ok(response)
             };
         let mut progress = e2_progress();
@@ -1527,7 +1526,6 @@ fn deleted_sibling_lost_ack_settles_once() {
             let entity = response.accepted_entities.pop().expect("one entity ACK");
             omitted.insert(entity.snapshot_fingerprint);
             response.accepted -= 1;
-            response.sessions_reconciled = response.accepted;
             Ok(response)
         });
         assert!(!omitted.is_empty());
@@ -3408,7 +3406,6 @@ fn ack_with_disposition(
             })
             .collect();
         response.accepted = 0;
-        response.sessions_reconciled = 0;
     }
     Ok(response)
 }
@@ -3618,7 +3615,7 @@ fn forked_root(c: &mut Corpus) -> PathBuf {
 fn under_cas(items: &[SnapshotItem], progress: &SnapshotUploadProgress) -> Vec<SnapshotItem> {
     let mut items = items.to_vec();
     for item in &mut items {
-        prepare_snapshot_cache_for_upload(item, progress, true, false);
+        prepare_snapshot_cache_for_upload(item, progress, true);
     }
     items
 }
@@ -3636,7 +3633,6 @@ fn refuse_root(
             continue;
         }
         response.accepted -= 1;
-        response.sessions_reconciled -= 1;
         reference.head_etag = None;
         reference.body_witness_version = None;
         reference.body_witness_digest = None;
@@ -3680,15 +3676,14 @@ fn answers(page: &Page, progress: &SnapshotUploadProgress, challenge: &str) {
 /// no cache patch beside the forked ROOT's patched body.
 const UNPATCHED: &str = "6338a80a-f36e-4cbc-a5bb-50fc66430ba5";
 
-/// The production prepare when the account requires head-CAS: a session with
-/// a saved head keeps its patch, one without a head travels unpatched.
-fn under_required_cas(
+/// The production prepare under the saved cache ledger.
+fn prepared_for_upload(
     items: &[SnapshotItem],
     progress: &SnapshotUploadProgress,
 ) -> Vec<SnapshotItem> {
     let mut items = items.to_vec();
     for item in &mut items {
-        prepare_snapshot_cache_for_upload(item, progress, true, true);
+        prepare_snapshot_cache_for_upload(item, progress, true);
     }
     items
 }
@@ -3713,7 +3708,7 @@ fn mixed_route_acked(
     crate::snapshots::sampled_scan::transition_fixture::RouteResult,
     SnapshotUploadProgress,
 ) {
-    let sent = under_required_cas(&page.scan.snapshots, progress);
+    let sent = prepared_for_upload(&page.scan.snapshots, progress);
     let mut progress = progress.clone();
     progress
         .accepted_identity_buckets
@@ -3829,7 +3824,7 @@ fn mixed_class_page_is_equal_and_class_pure_on_every_route() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = under_required_cas(&first.scan.snapshots, &progress);
+        let sent = prepared_for_upload(&first.scan.snapshots, &progress);
         assert!(sent
             .iter()
             .any(|item| item.source_session_id == ROOT && item.cache_observations.is_some()));
@@ -3959,7 +3954,7 @@ fn head_first_route(
         .bind_test_key(Some([0x42; 32]));
     let mut sent = page.scan.snapshots.clone();
     for item in &mut sent {
-        prepare_snapshot_cache_for_upload(item, &progress, true, false);
+        prepare_snapshot_cache_for_upload(item, &progress, true);
     }
     let mut store = crate::snapshot_sync::tests::class_split_tests::HeadStore::default();
     let mut posts = 0;
@@ -4267,7 +4262,7 @@ fn mixed_class_page_placement_survives_upgrade_and_restarts() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = under_required_cas(&first.scan.snapshots, &progress);
+        let sent = prepared_for_upload(&first.scan.snapshots, &progress);
         let (result, wire, _) = upload(&sent, &mut progress, ack);
         assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
         assert_eq!(wire.len(), 2, "one request per patch class");

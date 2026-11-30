@@ -181,7 +181,7 @@ fn hint_json() -> Value {
         "source":"claude_code", "server_time":AT, "record_count_15m":0,
         "record_count_24h":0, "local_usage_reconciliation_enabled":true,
         "backfill_window_days":30, "recommended_scan_after":AT,
-        "snapshot_head_cas_enabled":true, "snapshot_head_cas_required":false,
+        "snapshot_head_cas_enabled":true,
         "claude_otel_only_sessions_contract":"claude_otel_only_sessions:v1",
         "claude_otel_only_pairing_floor":"2026-08-02T06:00:00Z",
         "session_request_account_source_contract":"session_request_account_source:v1"
@@ -799,7 +799,7 @@ fn telemetry_growth_uses_saved_ack_then_rebuilds_to_answer_a_conflict_without_a_
                 append(&c, false, &trace("head-growth", ""));
                 let mut grown = build(&c, &mut p);
                 for item in &mut grown.scan.snapshots {
-                    prepare_snapshot_cache_for_upload(item, &p, cache_enabled, false);
+                    prepare_snapshot_cache_for_upload(item, &p, cache_enabled);
                     assert_eq!(item.cache_base_head_etag.as_ref(), Some(&first_head));
                     assert!(item.cache_observations.is_none());
                     assert!(item.cache_observations_state.is_none());
@@ -840,7 +840,7 @@ fn telemetry_growth_uses_saved_ack_then_rebuilds_to_answer_a_conflict_without_a_
                 );
                 assert_eq!(only(&rebuilt).request_count, 6);
                 for item in &mut rebuilt.scan.snapshots {
-                    prepare_snapshot_cache_for_upload(item, &p, cache_enabled, false);
+                    prepare_snapshot_cache_for_upload(item, &p, cache_enabled);
                 }
                 let mut projected = only(&rebuilt).clone();
                 let reserve = identity_cache_wire_reserve(&projected, &p, false);

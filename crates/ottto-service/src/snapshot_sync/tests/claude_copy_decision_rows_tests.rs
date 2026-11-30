@@ -67,7 +67,6 @@ impl Ack {
                         reference.head_challenge =
                             reference.head_etag.take().map(|_| "c".repeat(64));
                         reply.accepted -= 1;
-                        reply.sessions_reconciled -= 1;
                         reply.conflict_entities.push(reference);
                     } else {
                         reply.unchanged_entities.push(reference);

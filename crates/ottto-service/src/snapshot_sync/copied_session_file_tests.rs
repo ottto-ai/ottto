@@ -475,7 +475,6 @@ fn old_ack_does_not_own_new_request_after_holder_loss() {
                                 entity.snapshot_fingerprint != item.snapshot_fingerprint
                             });
                             response.accepted -= 1;
-                            response.sessions_reconciled -= 1;
                             response.rejected_entities.push(
                                 crate::snapshot_client::SnapshotEntityRejection {
                                     source_session_id: ROOT.into(),

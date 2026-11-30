@@ -199,10 +199,10 @@ fn settle(c: &Corpus, page: &mut Page, mode: Mode) {
     let progress = e2_progress();
     let disposition = page.disposition.clone();
     page.finish_with(|item| {
-        effective_snapshot_upload_body_witness(item, &progress, mode.cache, false, &disposition)
+        effective_snapshot_upload_body_witness(item, &progress, mode.cache, &disposition)
     });
     for snapshot in &mut page.scan.snapshots {
-        prepare_snapshot_cache_for_upload(snapshot, &progress, mode.cache, false);
+        prepare_snapshot_cache_for_upload(snapshot, &progress, mode.cache);
     }
 }
 fn carried(value: &serde_json::Value) -> bool {

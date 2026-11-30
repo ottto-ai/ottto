@@ -92,8 +92,6 @@ fn only_a_stored_body_ack_records_bucket_keys() {
                 Ok(crate::snapshot_client::SnapshotBatchResponse {
                     conflict_rescans: Default::default(),
                     accepted: u64::from(stored),
-                    sessions_reconciled: 0,
-                    session_ids: vec![],
                     disabled: false,
                     disabled_reason: None,
                     entity_ack_contract: Some(
@@ -143,7 +141,7 @@ fn identity_budget_reserves_predecessor_retractions_without_mutating_local_patch
     let reserved = identity_cache_wire_reserve(&item, &progress, false);
     assert_eq!(item.cache_observations, before);
     let mut projected = item.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, &progress, true, false);
+    prepare_snapshot_cache_for_upload(&mut projected, &progress, true);
     assert_eq!(
         projected
             .cache_observations
@@ -171,7 +169,7 @@ fn identity_budget_reserves_predecessor_retractions_without_mutating_local_patch
     let reserved = identity_cache_wire_reserve(&item, &progress, false);
     assert!(reserved > 64);
     let mut projected = item.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, &progress, true, false);
+    prepare_snapshot_cache_for_upload(&mut projected, &progress, true);
     assert_eq!(
         crate::snapshots::claude_request_identity::item_bytes(&projected),
         crate::snapshots::claude_request_identity::item_bytes(&item) + reserved,
@@ -337,8 +335,6 @@ fn stored_ack(progress: &mut SnapshotUploadProgress, item: &Value) {
             Ok(crate::snapshot_client::SnapshotBatchResponse {
                 conflict_rescans: Default::default(),
                 accepted: 1,
-                sessions_reconciled: 0,
-                session_ids: vec![],
                 disabled: false,
                 disabled_reason: None,
                 entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),

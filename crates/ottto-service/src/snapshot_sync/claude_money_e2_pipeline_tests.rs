@@ -1002,7 +1002,6 @@ pub(in crate::snapshot_sync) fn ack(
         response.accepted_entities.push(reference);
         response.accepted += 1;
     }
-    response.sessions_reconciled = response.accepted;
     Ok(response)
 }
 fn total(page: &Page) -> u64 {
@@ -2493,7 +2492,7 @@ fn ready_without_cache(
     let mut page = corpus.raw(scanner, index, limit, sampled, &[]);
     page.enrich(corpus);
     for snapshot in &mut page.scan.snapshots {
-        prepare_snapshot_cache_for_upload(snapshot, &e2_progress(), false, false);
+        prepare_snapshot_cache_for_upload(snapshot, &e2_progress(), false);
     }
     deliver_page(page)
 }

@@ -259,7 +259,6 @@ use self::upload::cache_head_probe;
 use self::upload::cache_head_probe_held;
 use self::upload::cache_head_selection_witness;
 pub(crate) use self::upload::cache_session_key;
-use self::upload::capture_deferred_cache_head_identities;
 use self::upload::effective_snapshot_upload_body_witness;
 use self::upload::identity_cache_wire_reserve;
 use self::upload::prepare_snapshot_cache_for_upload;

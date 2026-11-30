@@ -552,26 +552,14 @@ impl ApcFixture {
         exclude_held_effective_body_witness_revision(&mut index, &scan.snapshots, &disposition);
         let candidates =
             index.capture_claude_proof_corrections(&mut scan, &disposition, |snapshot| {
-                effective_snapshot_upload_body_witness(
-                    snapshot,
-                    &progress,
-                    false,
-                    false,
-                    &disposition,
-                )
+                effective_snapshot_upload_body_witness(snapshot, &progress, false, &disposition)
             });
         finalize_scan_after_policy_with_body_witness(
             SnapshotSource::ClaudeCode,
             &mut scan,
             &mut index,
             |snapshot| {
-                effective_snapshot_upload_body_witness(
-                    snapshot,
-                    &progress,
-                    false,
-                    false,
-                    &disposition,
-                )
+                effective_snapshot_upload_body_witness(snapshot, &progress, false, &disposition)
             },
         );
         index.advance_empty_claude_proof_corrections(&scan);
@@ -627,7 +615,7 @@ impl ApcFixture {
             };
         }
         for snapshot in &mut scan.snapshots {
-            prepare_snapshot_cache_for_upload(snapshot, &progress, false, false);
+            prepare_snapshot_cache_for_upload(snapshot, &progress, false);
         }
         let offered_bodies = scan
             .snapshots
@@ -673,8 +661,6 @@ impl ApcFixture {
                         let response = crate::snapshot_client::SnapshotBatchResponse {
                             conflict_rescans: Default::default(),
                             accepted: 0,
-                            sessions_reconciled: 0,
-                            session_ids: Vec::new(),
                             disabled: false,
                             disabled_reason: None,
                             entity_ack_contract: Some(

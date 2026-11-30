@@ -112,8 +112,6 @@ fn response_with_reason(
     SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: (items.len() - rejected) as u64,
-        sessions_reconciled: 0,
-        session_ids: Vec::new(),
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -1544,8 +1542,6 @@ fn probe_conflict_defers_without_source_abort_and_merges_count() {
                 _ => Ok(SnapshotBatchResponse {
                     conflict_rescans: Default::default(),
                     accepted: 0,
-                    sessions_reconciled: 0,
-                    session_ids: Vec::new(),
                     disabled: true,
                     disabled_reason: None,
                     entity_ack_contract: None,
@@ -1796,75 +1792,6 @@ fn persist_failure_after_cas_ack_certifies_nothing_and_resumes_cas_only() {
         0
     );
     assert_eq!(snapshots[0].cache_base_head_etag, Some("e".repeat(64)));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-#[serial_test::serial(client_report)]
-fn head_required_mode_has_no_probe_and_held_body_never_retires_pending_head() {
-    let _guard = SNAPSHOT_SYNC_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let probe = items(1).remove(0);
-    let item = with_cache(&probe);
-    let mut index = ScanIndex::default();
-    index.files.insert(
-        "synthetic/required.jsonl".into(),
-        index_entry(item.source_file_fingerprint.as_deref().unwrap()),
-    );
-    index.file_snapshot_fingerprints.insert(
-        "synthetic/required.jsonl".into(),
-        BTreeSet::from([item.snapshot_fingerprint.clone()]),
-    );
-    let mut ledger = progress();
-    assert!(ledger
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap());
-    // Required CAS strips the patch, so no probe forms and nothing bootstraps.
-    let mut projected = item.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, &ledger, true, true);
-    assert!(projected.cache_observations.is_none());
-    assert_eq!(
-        apply_bootstrapped_cache_heads("codex", std::slice::from_mut(&mut projected), &ledger)
-            .unwrap()
-            .len(),
-        0
-    );
-    let dir = std::env::temp_dir().join(format!(
-        "ottto-h360-required-{}-{}",
-        std::process::id(),
-        current_unix_seconds()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (_route, index_path, path, mut ledger) = routed_ledger(&dir, ledger);
-    ledger.save(&path).unwrap();
-    ledger.finish_cycle(&path).unwrap();
-    let mut restarted = reload_ledger(
-        &index_path,
-        snapshot_quarantine_witness(SnapshotSource::Codex),
-    );
-    assert_eq!(restarted.pending_cache_heads.len(), 1);
-    // A sibling-minted session head plus an exactly held probe is not enrichment.
-    restarted
-        .accepted_cache_heads
-        .insert(cache_session_key(&probe.source_session_id), "e".repeat(64));
-    restarted.quarantine_retryable_body(
-        &probe.snapshot_fingerprint,
-        &snapshot_upload_body_witness(&probe),
-        quarantine_retry_after(&probe.snapshot_fingerprint),
-    );
-    let mut carried = vec![item];
-    assert_eq!(
-        apply_bootstrapped_cache_heads("codex", &mut carried, &restarted)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(carried[0].cache_base_head_etag.is_none());
-    let witnesses = restarted.pending_cache_head_file_witnesses(&index);
-    restarted.retire_pending_cache_heads(&index, &carried, &BTreeSet::new(), true, &witnesses);
-    assert_eq!(restarted.pending_cache_heads.len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2136,7 +2063,7 @@ fn effective_witness_is_probe_only_while_probe_held() {
     let probe = cache_head_probe(&item);
     let p = snapshot_upload_body_witness(&probe);
     let witness = |ledger: &SnapshotUploadProgress, enabled| {
-        effective_snapshot_upload_body_witness(&item, ledger, enabled, false, &Default::default())
+        effective_snapshot_upload_body_witness(&item, ledger, enabled, &Default::default())
     };
     let w = witness(&permanent, true);
     assert_ne!(w, p);
@@ -2154,14 +2081,14 @@ fn effective_witness_is_probe_only_while_probe_held() {
         .accepted_cache_heads
         .insert(cache_session_key(&item.source_session_id), "e".repeat(64));
     let mut projected = item.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, &headed, true, false);
+    prepare_snapshot_cache_for_upload(&mut projected, &headed, true);
     assert_eq!(
         witness(&headed, true),
         snapshot_upload_body_witness(&projected)
     );
     assert!(projected.cache_base_head_etag.is_some());
     let mut stripped = item.clone();
-    prepare_snapshot_cache_for_upload(&mut stripped, &permanent, false, false);
+    prepare_snapshot_cache_for_upload(&mut stripped, &permanent, false);
     assert_eq!(
         witness(&permanent, false),
         snapshot_upload_body_witness(&stripped)

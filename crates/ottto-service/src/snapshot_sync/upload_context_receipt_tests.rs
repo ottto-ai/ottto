@@ -21,8 +21,6 @@ pub(crate) fn exact_acks(
             let response = crate::snapshot_client::SnapshotBatchResponse {
                 conflict_rescans: Default::default(),
                 accepted: batch.len() as u64,
-                sessions_reconciled: batch.len() as u64,
-                session_ids: Vec::new(),
                 disabled: false,
                 disabled_reason: None,
                 entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -471,8 +469,6 @@ impl Uploader {
                 let response = crate::snapshot_client::SnapshotBatchResponse {
                     conflict_rescans: Default::default(),
                     accepted: if refuse { 0 } else { batch.len() as u64 },
-                    sessions_reconciled: batch.len() as u64,
-                    session_ids: Vec::new(),
                     disabled: false,
                     disabled_reason: None,
                     entity_ack_contract: Some(

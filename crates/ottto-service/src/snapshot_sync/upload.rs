@@ -351,49 +351,6 @@ pub(crate) fn retained_refusal_settles_for_test(
     )
 }
 
-#[derive(Debug)]
-pub(super) struct DeferredCacheHeadIdentity {
-    pub(super) source_file_fingerprint: Option<String>,
-    pub(super) snapshot_fingerprint: String,
-    pub(super) session_key: String,
-}
-
-pub(super) fn capture_deferred_cache_head_identities(
-    source: SnapshotSource,
-    items: &[SnapshotItem],
-    progress: &SnapshotUploadProgress,
-    enabled: bool,
-    head_cas_required: bool,
-    disposition: &crate::snapshots::ClaudeUsageAuthorityDisposition,
-) -> Vec<DeferredCacheHeadIdentity> {
-    if !enabled {
-        return Vec::new();
-    }
-    let held = disposition.quarantined_fingerprints(items);
-    items
-        .iter()
-        .filter_map(|item| {
-            if item.cache_observations.is_none() || held.contains(&item.snapshot_fingerprint) {
-                return None;
-            }
-            // Use the same public semantic primitives as finalization after policy.
-            let fingerprint = crate::snapshots::snapshot_fingerprint_from_component_hashes(
-                source,
-                &item.source_session_id,
-                &crate::snapshots::snapshot_semantic_component_hashes(source, item),
-            );
-            let session_key = cache_session_key(&item.source_session_id);
-            (head_cas_required && !progress.accepted_cache_heads.contains_key(&session_key)).then(
-                || DeferredCacheHeadIdentity {
-                    source_file_fingerprint: item.source_file_fingerprint.clone(),
-                    snapshot_fingerprint: fingerprint,
-                    session_key,
-                },
-            )
-        })
-        .collect()
-}
-
 /// Both exact contracts, so Pi (no base cache contract) never marks a patch.
 pub(super) fn cache_full_replacement_negotiated(
     source: SnapshotSource,
@@ -411,7 +368,6 @@ pub(super) fn prepare_snapshot_cache_for_upload(
     snapshot: &mut SnapshotItem,
     progress: &SnapshotUploadProgress,
     enabled: bool,
-    head_cas_required: bool,
 ) {
     // Telemetry bodies use head CAS without negotiating cache evidence. Their
     // predecessor is the exact saved ACK, and they never carry a cache patch.
@@ -432,11 +388,6 @@ pub(super) fn prepare_snapshot_cache_for_upload(
     }
     let key = cache_session_key(&snapshot.source_session_id);
     snapshot.cache_base_head_etag = progress.accepted_cache_heads.get(&key).cloned();
-    if head_cas_required && snapshot.cache_base_head_etag.is_none() {
-        snapshot.cache_observations = None;
-        snapshot.cache_observations_state = None;
-        return;
-    }
     crate::snapshots::prepare_cache_observations(
         snapshot,
         progress.accepted_cache_states.get(&key),
@@ -444,7 +395,7 @@ pub(super) fn prepare_snapshot_cache_for_upload(
 }
 
 /// Reserve growth from the ACKed cache predecessor without changing the local
-/// patch. Missing-head fencing can only remove this projected material.
+/// patch.
 pub(super) fn identity_cache_wire_reserve(
     snapshot: &SnapshotItem,
     progress: &SnapshotUploadProgress,
@@ -459,7 +410,7 @@ pub(super) fn identity_cache_wire_reserve(
         return 0;
     }
     let mut projected = snapshot.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, progress, true, false);
+    prepare_snapshot_cache_for_upload(&mut projected, progress, true);
     // An owed answer can become eligible between admission and upload. Reserve
     // its framing even while paced, using the real attachment/size paths.
     attach_head_conflict_answers(
@@ -551,7 +502,6 @@ pub(super) fn effective_snapshot_upload_body_witness(
     snapshot: &SnapshotItem,
     progress: &SnapshotUploadProgress,
     enabled: bool,
-    head_cas_required: bool,
     local_authority: &crate::snapshots::ClaudeUsageAuthorityDisposition,
 ) -> String {
     if !local_authority
@@ -563,7 +513,7 @@ pub(super) fn effective_snapshot_upload_body_witness(
         return snapshot_upload_body_witness(snapshot);
     }
     let mut projected = snapshot.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, progress, enabled, head_cas_required);
+    prepare_snapshot_cache_for_upload(&mut projected, progress, enabled);
     snapshot_upload_body_witness(
         held_cache_head_probe(progress, &projected)
             .as_ref()

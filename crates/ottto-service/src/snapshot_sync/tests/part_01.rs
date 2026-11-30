@@ -899,7 +899,7 @@ fn cache_effective_wire_projection_matches_index_retractions_and_held_local_evid
         let mut wire_index = baseline.clone();
         if !held {
             for item in &mut wire_scan.snapshots {
-                prepare_snapshot_cache_for_upload(item, &progress, enabled, true);
+                prepare_snapshot_cache_for_upload(item, &progress, enabled);
             }
         }
         finalize_scan_after_policy(SnapshotSource::Codex, &mut wire_scan, &mut wire_index);
@@ -912,9 +912,7 @@ fn cache_effective_wire_projection_matches_index_retractions_and_held_local_evid
             SnapshotSource::Codex,
             &mut effective_scan,
             &mut effective_index,
-            |item| {
-                effective_snapshot_upload_body_witness(item, &progress, enabled, true, &disposition)
-            },
+            |item| effective_snapshot_upload_body_witness(item, &progress, enabled, &disposition),
         );
         let effective = effective_index.files.values().next().unwrap();
         assert_eq!(
@@ -985,262 +983,6 @@ fn cache_effective_wire_projection_matches_index_retractions_and_held_local_evid
 }
 
 #[test]
-fn cache_effective_wire_mandatory_head_obligation_survives_finalizer_noop() {
-    let root = cache_effective_wire_fixture_root();
-    let scan = |index: &mut ScanIndex| {
-        crate::snapshots::scan_source_roots_with_test_limit(
-            SnapshotSource::Codex,
-            std::slice::from_ref(&root),
-            index,
-            "2026-09-30T10:05:00Z",
-            crate::snapshots::BACKFILL_WINDOW_DAYS,
-            MAX_BACKFILL_FILES_PER_SOURCE,
-        )
-        .unwrap()
-    };
-    let response = |items: &[&SnapshotItem], enforce: bool, head: Option<String>| {
-        let request = SnapshotBatchRequest {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            source: "codex".into(),
-            machine_id: "a".repeat(64),
-            collector_version: Some(collector_version()),
-            snapshots: items.to_vec(),
-            upload_policy: SnapshotUploadPolicy::default(),
-            client_report: crate::client_report::ClientReport::empty(),
-        };
-        let item = &request.snapshots[0];
-        let mut ack = entity_ack_response(1);
-        ack.accepted_entities
-            .push(crate::snapshot_client::SnapshotEntityRef {
-                source_session_id: item.source_session_id.clone(),
-                snapshot_fingerprint: item.snapshot_fingerprint.clone(),
-                occurrence_count: 1,
-                body_witness_version: item.cache_observations.as_ref().map(|_| 14),
-                body_witness_digest: item
-                    .cache_observations
-                    .as_ref()
-                    .map(|_| snapshot_upload_body_witness(item)),
-                head_etag: head,
-                head_challenge: None,
-                unchanged_basis: None,
-                cache_observations_state: None,
-            });
-        ack.validate_entity_ack_with_head_cas(&request, enforce)?;
-        Ok(ack)
-    };
-    let mut index = ScanIndex::default();
-    index.activate_effective_upload_body_witness_revision(effective_upload_body_witness_revision(
-        SnapshotSource::Codex,
-    ));
-    index.activate_upload_context("cache-off".into());
-    let mut progress = test_upload_progress();
-    let mut off = scan(&mut index);
-    apply_upload_policy(
-        SnapshotSource::Codex,
-        &mut off.snapshots,
-        SnapshotUploadPolicy::default(),
-    );
-    finalize_scan_after_policy_with_body_witness(
-        SnapshotSource::Codex,
-        &mut off,
-        &mut index,
-        |item| {
-            effective_snapshot_upload_body_witness(
-                item,
-                &progress,
-                false,
-                false,
-                &crate::snapshots::ClaudeUsageAuthorityDisposition::default(),
-            )
-        },
-    );
-    for item in &mut off.snapshots {
-        prepare_snapshot_cache_for_upload(item, &progress, false, false);
-    }
-    let mut accepted = 0;
-    upload_resumable_batches_with_body_witness(
-        &off.snapshots,
-        &unique_poison_scope(),
-        &mut progress,
-        &mut accepted,
-        |item| item.snapshot_fingerprint.as_str(),
-        snapshot_upload_body_witness,
-        |items| response(items, false, None),
-        |_| Ok(()),
-    )
-    .unwrap();
-    assert!(progress.accepted_cache_heads.is_empty());
-    let index_path = root.join("index.json");
-    let progress_path = root.join("progress.json");
-    index.save_fixture(&index_path).unwrap();
-    progress.save_fixture(&progress_path).unwrap();
-    progress.finish_cycle_fixture(&progress_path).unwrap();
-    progress = SnapshotUploadProgress::load(
-        &progress_path,
-        &progress.destination_namespace_hash,
-        test_quarantine_witness(),
-    )
-    .unwrap();
-    index.activate_upload_context("cache-on-mandatory".into());
-    // Forward-only: the capability change alone reads nothing, although
-    // the accepted file holds no receipt under the new context.
-    assert!(
-        scan(&mut index.clone()).snapshots.is_empty(),
-        "a capability change reads nothing"
-    );
-    // Its next ordinary read carries the capability; a re-arm stands in.
-    for entry in index.files.values_mut() {
-        entry.source_file_fingerprint.clear();
-    }
-    let mut on = scan(&mut index);
-    apply_upload_policy(
-        SnapshotSource::Codex,
-        &mut on.snapshots,
-        SnapshotUploadPolicy::default(),
-    );
-    let disposition = crate::snapshots::ClaudeUsageAuthorityDisposition::default();
-    let identities = capture_deferred_cache_head_identities(
-        SnapshotSource::Codex,
-        &on.snapshots,
-        &progress,
-        true,
-        true,
-        &disposition,
-    );
-    assert_eq!(identities.len(), 1);
-    assert!(capture_deferred_cache_head_identities(
-        SnapshotSource::Codex,
-        &on.snapshots,
-        &progress,
-        false,
-        true,
-        &disposition
-    )
-    .is_empty());
-    let mut held = crate::snapshots::ClaudeUsageAuthorityDisposition::default();
-    held.defer_sessions(BTreeSet::from([on.snapshots[0].source_session_id.clone()]));
-    assert!(capture_deferred_cache_head_identities(
-        SnapshotSource::Codex,
-        &on.snapshots,
-        &progress,
-        true,
-        true,
-        &held
-    )
-    .is_empty());
-    finalize_scan_after_policy_with_body_witness(
-        SnapshotSource::Codex,
-        &mut on,
-        &mut index,
-        |item| effective_snapshot_upload_body_witness(item, &progress, true, true, &disposition),
-    );
-    // The new context owes even an equal ordinary body once: finalization
-    // keeps it for its exact ACK under that context, not as a no-op.
-    assert_eq!(
-        on.snapshots.len(),
-        1,
-        "the context change owes the unchanged accepted body once"
-    );
-    let groups = cache_head_file_groups(&index);
-    for identity in &identities {
-        assert!(progress
-            .record_pending_cache_head_identity(
-                identity.source_file_fingerprint.as_ref(),
-                &identity.snapshot_fingerprint,
-                &identity.session_key,
-                &groups,
-                true
-            )
-            .unwrap());
-    }
-    progress.save_fixture(&progress_path).unwrap(); // obligation before no-op index settlement
-    index.save_fixture(&index_path).unwrap();
-    progress.finish_cycle_fixture(&progress_path).unwrap();
-    let mut loaded = ScanIndex::load(&index_path).unwrap();
-    loaded.activate_upload_context("cache-on-mandatory".into());
-    loaded.activate_effective_upload_body_witness_revision(effective_upload_body_witness_revision(
-        SnapshotSource::Codex,
-    ));
-    let mut progress = SnapshotUploadProgress::load(
-        &progress_path,
-        &progress.destination_namespace_hash,
-        test_quarantine_witness(),
-    )
-    .unwrap();
-    assert_eq!(progress.pending_cache_heads.len(), 1);
-    assert_eq!(progress.reselect_pending_cache_heads(&mut loaded, true), 0);
-    // Missing authority remains explicitly pending; the file stays owed
-    // under the new context until its exact ACK.
-    assert_eq!(
-        crate::snapshots::e2_pipeline_scan_fixture::upload_context_unproven_files_for_test(&loaded),
-        1
-    );
-    // Existing exact ordinary CAS transport supplies the actual prerequisite;
-    // the marker itself neither schedules this probe nor invents head authority.
-    bootstrap_cache_heads(
-        &off.snapshots,
-        &unique_poison_scope(),
-        &mut progress,
-        |items, enforce| response(items, enforce, enforce.then(|| "e".repeat(64))),
-        |state| state.save_fixture(&progress_path),
-    )
-    .unwrap();
-    assert_eq!(progress.reselect_pending_cache_heads(&mut loaded, true), 1);
-    let mut enriched = scan(&mut loaded);
-    apply_upload_policy(
-        SnapshotSource::Codex,
-        &mut enriched.snapshots,
-        SnapshotUploadPolicy::default(),
-    );
-    finalize_scan_after_policy_with_body_witness(
-        SnapshotSource::Codex,
-        &mut enriched,
-        &mut loaded,
-        |item| effective_snapshot_upload_body_witness(item, &progress, true, true, &disposition),
-    );
-    assert_eq!(enriched.snapshots.len(), 1);
-    let witnesses = progress.pending_cache_head_file_witnesses(&loaded);
-    for item in &mut enriched.snapshots {
-        prepare_snapshot_cache_for_upload(item, &progress, true, true);
-    }
-    upload_resumable_batches_with_body_witness(
-        &enriched.snapshots,
-        &unique_poison_scope(),
-        &mut progress,
-        &mut accepted,
-        |item| item.snapshot_fingerprint.as_str(),
-        snapshot_upload_body_witness,
-        |items| response(items, true, Some("f".repeat(64))),
-        |state| state.save_fixture(&progress_path),
-    )
-    .unwrap();
-    assert_eq!(
-        progress.pending_cache_heads.len(),
-        1,
-        "ACK alone never retires index obligation"
-    );
-    loaded.record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
-    crate::snapshots::e2_pipeline_scan_fixture::accept_upload_context_acks_for_test(
-        &mut loaded,
-        &enriched.snapshots,
-        &progress.fresh_context_body_acks,
-    );
-    loaded.save_fixture(&index_path).unwrap();
-    progress.retire_pending_cache_heads(
-        &loaded,
-        &enriched.snapshots,
-        &BTreeSet::new(),
-        true,
-        &witnesses,
-    );
-    assert!(progress.pending_cache_heads.is_empty());
-    progress.finish_cycle_fixture(&progress_path).unwrap();
-    assert!(scan(&mut loaded).snapshots.is_empty());
-    std::fs::remove_dir_all(&root).unwrap();
-    crate::snapshots::state_v2::close_removed_routes_for_test();
-}
-
-#[test]
 fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
     let root = cache_effective_wire_fixture_root();
     let mut index = ScanIndex::default();
@@ -1273,14 +1015,14 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
         SnapshotSource::Codex,
         &mut off,
         &mut index,
-        |item| effective_snapshot_upload_body_witness(item, &progress, false, false, &held),
+        |item| effective_snapshot_upload_body_witness(item, &progress, false, &held),
     );
     assert!(
         off.snapshots[0].cache_observations.is_some(),
         "local consumers preserve authorized raw evidence"
     );
     for item in &mut off.snapshots {
-        prepare_snapshot_cache_for_upload(item, &progress, false, false);
+        prepare_snapshot_cache_for_upload(item, &progress, false);
     }
     let mut accepted = 0;
     upload_resumable_batches_with_body_witness(
@@ -1349,7 +1091,7 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
         SnapshotSource::Codex,
         &mut on,
         &mut index,
-        |item| effective_snapshot_upload_body_witness(item, &progress, true, false, &held),
+        |item| effective_snapshot_upload_body_witness(item, &progress, true, &held),
     );
     assert_eq!(
         on.snapshots.len(),
@@ -1359,7 +1101,7 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
     let semantic = on.snapshots[0].snapshot_fingerprint.clone();
     let mut local_item = on.snapshots[0].clone();
     assert!(progress.accepted_cache_states.is_empty());
-    prepare_snapshot_cache_for_upload(&mut local_item, &progress, true, false);
+    prepare_snapshot_cache_for_upload(&mut local_item, &progress, true);
     let prepared_body = snapshot_upload_body_witness(&local_item);
     let mut probe = local_item.clone();
     probe.cache_observations = None;
@@ -1406,7 +1148,7 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
         [true],
         "already settled ordinary bytes still require their exact CAS repeat"
     );
-    prepare_snapshot_cache_for_upload(&mut on.snapshots[0], &progress, true, false);
+    prepare_snapshot_cache_for_upload(&mut on.snapshots[0], &progress, true);
     assert_eq!(
         snapshot_upload_body_witness(&on.snapshots[0]),
         prepared_body,
@@ -2046,11 +1788,10 @@ fn cache_overcap_byte_trim_witness_network_and_ack_use_identical_completion() {
         &raw,
         &progress,
         true,
-        true,
         &crate::snapshots::ClaudeUsageAuthorityDisposition::default(),
     );
     let mut network = raw.clone();
-    prepare_snapshot_cache_for_upload(&mut network, &progress, true, true);
+    prepare_snapshot_cache_for_upload(&mut network, &progress, true);
     assert_eq!(witness, snapshot_upload_body_witness(&network));
     assert_eq!(
         progress.accepted_cache_states[&key], prior,

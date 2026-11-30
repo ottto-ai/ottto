@@ -11479,8 +11479,6 @@ fn paired_creator_cache_wire_corpus_matches_exact_ack() {
                     crate::snapshot_client::SnapshotBatchResponse {
                         conflict_rescans: Default::default(),
                         accepted: 1,
-                        sessions_reconciled: 0,
-                        session_ids: vec![],
                         disabled: false,
                         disabled_reason: None,
                         entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -12977,8 +12975,6 @@ fn claude_original_carrier_source_generated_wire_corpus() {
                     crate::snapshot_client::SnapshotBatchResponse {
                         conflict_rescans: Default::default(),
                         accepted: 1,
-                        sessions_reconciled: 0,
-                        session_ids: vec![],
                         disabled: false,
                         disabled_reason: None,
                         entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -21132,8 +21128,6 @@ fn codex_creator_upload_privacy_and_exact_ack_preserve_hashes_only() {
     let response = |version, digest| crate::snapshot_client::SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: 1,
-        sessions_reconciled: 0,
-        session_ids: vec![],
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
