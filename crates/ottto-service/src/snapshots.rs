@@ -196,6 +196,8 @@ pub(crate) use session_start::start_token_meter;
 /// Tail state codecs: each source's head and pages in the state database.
 #[cfg(unix)]
 mod tail_source;
+#[cfg(test)]
+pub(crate) use session_start::McpServerRow;
 pub(crate) use session_start::{session_start_verdict, StartVerdict};
 pub use session_start::{SnapshotOpeningFile, SnapshotSessionStart};
 mod disappearance_diagnostics;

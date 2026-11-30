@@ -257,7 +257,7 @@ fn verify_codex_per_file_carry_reupgrade() {
         serde_json::from_slice(&fs::read(dir.join("formats.json")).unwrap()).unwrap();
     let held: Vec<String> =
         serde_json::from_slice(&fs::read(dir.join("held.json")).unwrap()).unwrap();
-    let index = ScanIndex::load(&manifest.index_path).unwrap();
+    let mut index = ScanIndex::load(&manifest.index_path).unwrap();
     // The previous release kept every sealed start, whether it held the file
     // or read it on.
     for key in &manifest.tail_keys {
@@ -291,20 +291,42 @@ fn verify_codex_per_file_carry_reupgrade() {
     for key in continuations.keys() {
         grow(&mut manifest, key);
     }
+    // An older build can leave its scan generation open, and the upgraded
+    // build resumes that generation before it walks again. A file the open
+    // generation already listed as unchanged is read on the next walk, so
+    // allow up to three passes and check the reads across all of them.
     let scanner = E2ScanFixture::default();
-    let index = scan_and_save(&scanner, &manifest, index);
+    let mut resumed: BTreeMap<PathBuf, Vec<u64>> = BTreeMap::new();
+    for _ in 0..3 {
+        index = scan_and_save(&scanner, &manifest, index);
+        // Keep this pass's reads before the next pass.
+        for read in std::mem::take(&mut *scanner.acquisitions.lock().unwrap()) {
+            if matches!(read.mode, ReadMode::Tail) {
+                resumed.entry(read.path).or_default().push(read.start);
+            }
+        }
+        let pending = continuations.iter().any(|(key, offset)| {
+            offset.is_some_and(|offset| {
+                !resumed
+                    .get(Path::new(key))
+                    .is_some_and(|starts| starts.contains(&offset))
+            })
+        });
+        if !pending {
+            break;
+        }
+    }
     assert!(
         index.files.contains_key(&manifest.control_key),
         "control file was not collected"
     );
-    let acquisitions = scanner.acquisitions.lock().unwrap();
     for (key, offset) in continuations {
         let path = Path::new(&key);
         if let Some(offset) = offset {
             assert!(
-                acquisitions.iter().any(|read| {
-                    read.path == path && matches!(read.mode, ReadMode::Tail) && read.start == offset
-                }),
+                resumed
+                    .get(path)
+                    .is_some_and(|starts| starts.contains(&offset)),
                 "target did not resume the held Codex Tail checkpoint"
             );
         }

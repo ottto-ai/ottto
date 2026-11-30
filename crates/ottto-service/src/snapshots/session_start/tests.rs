@@ -2096,3 +2096,88 @@ fn a_root_scan_lends_the_meter_and_counts_a_proven_start() {
     assert_eq!(start.start_tokens_unavailable, None);
     assert_eq!(start.first_request_uncached_input_tokens, Some(200));
 }
+
+#[cfg(test)]
+impl SessionStartState {
+    /// Distinct opening parts and three present requests, so their stored
+    /// bytes occur once in a head.
+    pub(in crate::snapshots) fn set_grown_for_test(&mut self) {
+        for (i, part) in self.parts.iter_mut().enumerate() {
+            *part = 7_000_001 + i as u64;
+        }
+        for (i, request) in self.requests.iter_mut().enumerate() {
+            *request = Some(OpeningRequest {
+                context_tokens: 9_000_001 + i as u64,
+                output_tokens: 8_000_001 + i as u64,
+                ..OpeningRequest::default()
+            });
+        }
+    }
+
+    pub(in crate::snapshots) fn parts_for_test(&self) -> Vec<u64> {
+        self.parts.to_vec()
+    }
+
+    pub(in crate::snapshots) fn set_mcp_schemas_for_test(&mut self, chars: Option<u64>) {
+        self.mcp_schemas = chars;
+    }
+
+    pub(in crate::snapshots) fn mcp_schemas_for_test(&self) -> Option<u64> {
+        self.mcp_schemas
+    }
+
+    pub(in crate::snapshots) fn requests_present_for_test(&self) -> Vec<bool> {
+        self.requests.iter().map(Option::is_some).collect()
+    }
+
+    /// `parts` and `requests` stored as a build with these lengths wrote them.
+    pub(in crate::snapshots) fn grown_bytes_for_test(
+        &self,
+        parts: usize,
+        requests: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        (
+            crate::durable_tail_codec::grown_bytes_for_test(&self.parts, parts),
+            crate::durable_tail_codec::grown_bytes_for_test(&self.requests, requests),
+        )
+    }
+
+    /// `Part` in stored order. The match is exhaustive, so a new variant
+    /// must be listed here.
+    pub(in crate::snapshots) fn part_order_for_test() -> Vec<&'static str> {
+        let name = |part: Part| match part {
+            Part::Tools => "Tools",
+            Part::System => "System",
+            Part::Instructions => "Instructions",
+            Part::Memory => "Memory",
+            Part::Skills => "Skills",
+            Part::Agents => "Agents",
+            Part::McpNames => "McpNames",
+            Part::McpInstructions => "McpInstructions",
+            Part::HooksEnv => "HooksEnv",
+            Part::Prompt => "Prompt",
+            Part::Other => "Other",
+        };
+        let all = [
+            Part::Tools,
+            Part::System,
+            Part::Instructions,
+            Part::Memory,
+            Part::Skills,
+            Part::Agents,
+            Part::McpNames,
+            Part::McpInstructions,
+            Part::HooksEnv,
+            Part::Prompt,
+            Part::Other,
+        ];
+        assert_eq!(all.len(), PARTS);
+        all.iter()
+            .enumerate()
+            .map(|(i, part)| {
+                assert_eq!(*part as usize, i, "{part:?}");
+                name(*part)
+            })
+            .collect()
+    }
+}
