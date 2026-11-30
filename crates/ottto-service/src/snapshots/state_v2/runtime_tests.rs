@@ -2582,7 +2582,7 @@ mod per_file_carry {
             serde_json::from_slice(&fs::read(dir.join("formats.json")).unwrap()).unwrap();
         let held: Vec<String> =
             serde_json::from_slice(&fs::read(dir.join("held.json")).unwrap()).unwrap();
-        let index = ScanIndex::load(&manifest.index_path).unwrap();
+        let mut index = ScanIndex::load(&manifest.index_path).unwrap();
         let mut continuations = BTreeMap::new();
         for key in held {
             assert_eq!(
@@ -2601,22 +2601,43 @@ mod per_file_carry {
         for key in continuations.keys() {
             append(Path::new(key), 3);
         }
+        // An older build can leave its scan generation open (a held file it
+        // requeued keeps the census incomplete). The upgraded build resumes
+        // that generation before it walks again, and a file the open
+        // generation already listed as unchanged is read on the next walk.
+        // So allow up to three passes and check the reads across all of them.
         let scanner = E2ScanFixture::clocked_collection();
-        let index = scan_and_save(&scanner, &manifest, index);
+        let mut resumed: BTreeMap<PathBuf, Vec<u64>> = BTreeMap::new();
+        for _ in 0..3 {
+            index = scan_and_save(&scanner, &manifest, index);
+            // Each pass clears the recorded reads, so keep this pass's now.
+            for read in std::mem::take(&mut *scanner.acquisitions.lock().unwrap()) {
+                if matches!(read.mode, ReadMode::Tail) {
+                    resumed.entry(read.path).or_default().push(read.start);
+                }
+            }
+            let pending = continuations.iter().any(|(key, offset)| {
+                offset.is_some_and(|offset| {
+                    !resumed
+                        .get(Path::new(key))
+                        .is_some_and(|starts| starts.contains(&offset))
+                })
+            });
+            if !pending {
+                break;
+            }
+        }
         assert!(
             index.files.contains_key(&manifest.control_key),
             "control file was not collected"
         );
-        let acquisitions = scanner.acquisitions.lock().unwrap();
         for (key, offset) in continuations {
             let path = Path::new(&key);
             if let Some(offset) = offset {
                 assert!(
-                    acquisitions.iter().any(|read| {
-                        read.path == path
-                            && matches!(read.mode, ReadMode::Tail)
-                            && read.start == offset
-                    }),
+                    resumed
+                        .get(path)
+                        .is_some_and(|starts| starts.contains(&offset)),
                     "target did not resume the held Claude Tail checkpoint"
                 );
             }

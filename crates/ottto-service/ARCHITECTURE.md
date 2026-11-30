@@ -330,13 +330,17 @@ Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. Under item-size pressure an oversize item
 sheds the roster first, then the Codex start-token group, then chart
-positions. The roster fact is written, empty if need be, for
-every Claude Code and Codex file read from byte zero. An earlier build that
-can read and skip this page keeps collecting. The skip-capable build drops
-the roster when it next writes that file's checkpoint. After upgrading
-again, the roster is unknown until the file is read from byte zero. Files
-whose checkpoints were left untouched keep their rosters. Builds older than
-that hold the files that carry the page, including files with no MCP servers.
+positions. The roster fact is written, empty if need be, for every Claude
+Code and Codex file read from byte zero. An earlier build that can read and
+skip this page keeps collecting. When it next writes a file's checkpoint, it
+drops the roster page and keeps every other page as stored. After upgrading
+again, that file continues from its checkpoint with no re-read, and its
+roster is unknown until the file is read from byte zero. Files whose
+checkpoints were left untouched keep their rosters. Builds older than that
+hold each file that carries the page when it changes, including files with
+no MCP servers. They keep its checkpoint and facts as stored and update only
+its upload-debt record, as for any held file. After upgrading again, a held
+file continues from its checkpoint and collects what was deferred.
 
 ## Codex sidecar facts
 
