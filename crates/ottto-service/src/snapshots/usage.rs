@@ -9,7 +9,6 @@
 
 pub(crate) mod cache_observations;
 
-use super::scan::limits::{dated_on_or_after, CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS};
 use super::{usd_picos_string, SnapshotCost, SnapshotItem, SnapshotModelUsage};
 
 /// Effective per-turn input context (uncached input + cache reads + cache
@@ -30,9 +29,8 @@ pub const CLAUDE_CONTEXT_BUCKET_LONG_THRESHOLD_TOKENS: u64 = 200_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProviderPriceLineKind {
     /// Prompt-length tiered: a request strictly over the line bills ALL of
-    /// its tokens at the provider's long-context rate. The payload is the
-    /// first eligible request timestamp, in Unix seconds.
-    Tiered(u64),
+    /// its tokens at the provider's long-context rate.
+    Tiered,
     /// Flat price at every prompt length: the line only separates 1M-window
     /// usage for analysis (the Claude 200K boundary above).
     Analysis,
@@ -42,16 +40,11 @@ pub(super) enum ProviderPriceLineKind {
 impl ProviderPriceLineKind {
     pub(super) fn as_str(self) -> &'static str {
         match self {
-            Self::Tiered(_) => "tiered",
+            Self::Tiered => "tiered",
             Self::Analysis => "analysis",
         }
     }
 }
-
-const TIERED: ProviderPriceLineKind =
-    ProviderPriceLineKind::Tiered(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS);
-const CODEX_FORWARD_TIERED: ProviderPriceLineKind =
-    ProviderPriceLineKind::Tiered(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS);
 
 /// Provider prompt-length price lines: the one table every source stamps its
 /// per-request `context_bucket` from, keyed by the pricing catalog's canonical
@@ -66,23 +59,23 @@ const CODEX_FORWARD_TIERED: ProviderPriceLineKind =
 /// Change both together.
 pub(super) const PROVIDER_PRICE_LINES: &[(&str, u64, ProviderPriceLineKind)] = &[
     // OpenAI: 2x input and cache, 1.5x output for the whole request.
-    ("gpt-5-4", 272_000, TIERED),
-    ("gpt-5-4-pro", 272_000, TIERED),
-    ("gpt-5-5", 272_000, TIERED),
-    ("gpt-5-5-pro", 272_000, TIERED),
-    ("gpt-5-6-luna", 272_000, TIERED),
-    ("gpt-5-6-sol", 272_000, TIERED),
-    ("gpt-5-6-terra", 272_000, TIERED),
-    ("gpt-6-astra", 272_000, TIERED),
-    ("gpt-6-luna", 272_000, TIERED),
-    ("gpt-6-sol", 272_000, TIERED),
-    ("gpt-6-1-sol", 272_000, TIERED),
-    ("gpt-6-1-terra", 272_000, CODEX_FORWARD_TIERED),
-    ("gpt-6-2-sol", 272_000, TIERED),
-    ("gpt-6-2-astra", 272_000, TIERED),
-    ("gpt-6-rosalind", 272_000, CODEX_FORWARD_TIERED),
+    ("gpt-5-4", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-5-4-pro", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-5-5", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-5-5-pro", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-5-6-luna", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-5-6-sol", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-5-6-terra", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-astra", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-luna", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-sol", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-1-sol", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-1-terra", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-2-sol", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-2-astra", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-rosalind", 272_000, ProviderPriceLineKind::Tiered),
     // Anthropic: every Haiku 5.5 rate 5x above 100K.
-    ("claude-haiku-5-5", 100_000, TIERED),
+    ("claude-haiku-5-5", 100_000, ProviderPriceLineKind::Tiered),
     // Anthropic full 1M window at standard rates.
     (
         "claude-fable-5",
@@ -199,26 +192,11 @@ pub(super) fn provider_price_line(model: &str) -> Option<(u64, ProviderPriceLine
         .map(|&(_, tokens, kind)| (tokens, kind))
 }
 
-/// The original tiered price lines apply to requests dated on or after
-/// 2026-09-01T00:00:00Z (the start of the previous month at release). Earlier
-/// usage keeps exactly the rows it had, even when its file is re-read, so
-/// restating the price split never touches older history.
-pub(super) const PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS: u64 = 1_788_220_800;
-
-/// One request's bucket from its prompt size, its model and its own usage
-/// timestamp. `None` when the model has no catalog line. A tiered line also
-/// needs a known, non-zero prompt dated on or after the effective date: an
-/// unmeasured request is never silently short. Flat Claude analysis lines keep
-/// the stamp they always had (every request, any date).
-pub(crate) fn provider_context_bucket(
-    model: &str,
-    prompt_tokens: u64,
-    observed_at: Option<&str>,
-) -> Option<&'static str> {
+/// One request's bucket from its prompt size and model. Tiered lines require
+/// a non-zero prompt. Flat Claude analysis lines also bucket zero-token prompts.
+pub(crate) fn provider_context_bucket(model: &str, prompt_tokens: u64) -> Option<&'static str> {
     let (line, kind) = provider_price_line(model)?;
-    if let ProviderPriceLineKind::Tiered(effective_from) = kind
-        && (prompt_tokens == 0 || !dated_on_or_after(observed_at, effective_from))
-    {
+    if kind == ProviderPriceLineKind::Tiered && prompt_tokens == 0 {
         return None;
     }
     Some(if prompt_tokens > line {

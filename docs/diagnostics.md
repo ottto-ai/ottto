@@ -2087,9 +2087,9 @@ than retention failures.
 
 `codex_non_default_thread_tier` in `process_retained_cache_lifecycle_totals`
 counts each `thread_settings_applied` line whose `service_tier` is `fast`,
-`priority` or `flex`, whether or not its date makes it count for pricing; rereads
-count again. It is a cumulative saturating process total with no labelled log
-line and no path or session id, and it never affects money.
+`priority` or `flex`. Rereads count again. It is a cumulative saturating
+process total with no labelled log line and no path or session id. It never
+affects money.
 
 ## Claude usage iteration on another model
 

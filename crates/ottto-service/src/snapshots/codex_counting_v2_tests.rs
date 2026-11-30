@@ -266,16 +266,17 @@ fn assert_price_rows(run: &Run, expected: &PriceRows) {
     );
 }
 
+/// [behaviour] Native and UI usage agree on per-request price buckets.
 #[test]
 fn codex_v2_native_price_buckets_match_legacy_per_hour_model_and_dimension() {
     let model = "gpt-6.1-sol";
     let cases = [
-        // Own request time, immediately before and exactly at the effective date.
+        // Historical requests use the same price line.
         (
             "2026-08-31T23:59:59Z",
             model,
             [400_000, 0, 0, 10, 1, 400_010],
-            None,
+            Some("long"),
         ),
         (
             "2026-09-01T00:00:00Z",
@@ -360,9 +361,11 @@ fn codex_v2_native_price_buckets_match_legacy_per_hour_model_and_dimension() {
     }
 }
 
+/// [behaviour] A measured undated request is bucketed, and an explicit bucket wins.
 #[test]
-fn codex_v2_native_price_bucket_requires_own_time_and_preserves_explicit_line_bucket() {
-    for (own_time, explicit, bucket) in [(false, false, None), (true, true, Some("short"))] {
+fn codex_v2_native_price_bucket_handles_undated_usage_and_preserves_explicit_bucket() {
+    for (own_time, explicit, bucket) in [(false, false, Some("long")), (true, true, Some("short"))]
+    {
         let usage = [300_000, 290_000, 1_000, 10, 2, 300_010];
         let mut ctx = context(POST, "turn-price");
         ctx["payload"]["model"] = json!("gpt-6.1-sol");
@@ -468,34 +471,19 @@ fn input_by_tier(item: &SnapshotItem) -> BTreeMap<Option<String>, (u64, Option<S
 }
 
 const THREAD_TIER_SOURCE: &str = "derived_from_thread_settings";
-const AT_EPOCH: &str = "2026-11-09T00:00:00Z";
 
-/// [money] Requested tier for both counting versions: an in-epoch snapshot
-/// replaces the running tier, anything but an explicit `fast`, `priority` or
-/// `flex` clears it and adds no `service_tier`, and pre-epoch or undated
-/// evidence and requests keep exactly today's untiered row.
+/// [behaviour] A thread-settings snapshot sets or clears the requested tier at any date.
 #[test]
-fn codex_thread_settings_tier_counts_only_explicit_evidence_inside_the_epoch() {
-    let in_epoch = |minute: u64| format!("2026-11-09T00:{minute:02}:00Z");
+fn codex_thread_settings_tier_counts_explicit_evidence_at_any_date() {
+    let at_minute = |minute: u64| format!("2026-11-08T23:{minute:02}:00Z");
     let priority = || Some(json!("priority"));
-    let mut values = vec![header("2026-08-31T23:00:00Z")];
+    let mut values = vec![header(POST)];
     let mut total = [0; 6];
-    // A pre-epoch snapshot seeds nothing, before or at the boundary.
-    values.push(thread_settings(Some("2026-11-08T23:00:00Z"), priority()));
-    tier_turn(
-        &mut values,
-        &mut total,
-        "t1",
-        "2026-11-08T23:59:59Z",
-        true,
-        1,
-    );
-    tier_turn(&mut values, &mut total, "t2", AT_EPOCH, true, 2);
     for (index, (tier, input)) in [("fast", 8), ("priority", 16), ("flex", 32)]
         .into_iter()
         .enumerate()
     {
-        let at = in_epoch(1 + index as u64);
+        let at = at_minute(index as u64);
         values.push(thread_settings(Some(&at), Some(json!(tier))));
         tier_turn(&mut values, &mut total, tier, &at, true, input);
     }
@@ -509,7 +497,7 @@ fn codex_thread_settings_tier_counts_only_explicit_evidence_inside_the_epoch() {
     .into_iter()
     .enumerate()
     {
-        let at = in_epoch(10 + index as u64);
+        let at = at_minute(10 + index as u64);
         values.push(thread_settings(Some(&at), priority()));
         values.push(thread_settings(Some(&at), tier));
         tier_turn(
@@ -521,15 +509,15 @@ fn codex_thread_settings_tier_counts_only_explicit_evidence_inside_the_epoch() {
             input,
         );
     }
-    // An undated snapshot changes nothing; an undated request is never stamped.
-    let at = in_epoch(20);
-    values.push(thread_settings(Some(&at), priority()));
+    // Undated settings can set and clear the tier, including for undated usage.
+    let at = at_minute(20);
+    values.push(thread_settings(None, priority()));
+    tier_turn(&mut values, &mut total, "undated", &at, false, 512);
     values.push(thread_settings(None, None));
-    tier_turn(&mut values, &mut total, "kept", &at, true, 512);
-    tier_turn(&mut values, &mut total, "undated", &at, false, 1024);
+    tier_turn(&mut values, &mut total, "cleared", &at, true, 1024);
     let source = Some(THREAD_TIER_SOURCE.to_string());
     let expected = BTreeMap::from([
-        (None, (1 + 2 + 4 + 64 + 128 + 256 + 1024, None)),
+        (None, (4 + 64 + 128 + 256 + 1024, None)),
         (Some("priority".to_string()), (8 + 16 + 512, source.clone())),
         (Some("flex".to_string()), (32, source)),
     ]);
@@ -543,7 +531,7 @@ fn codex_thread_settings_tier_counts_only_explicit_evidence_inside_the_epoch() {
             apply_codex_line(value, &mut accumulator);
         }
     });
-    assert_eq!(counts.codex_non_default_thread_tier, 9);
+    assert_eq!(counts.codex_non_default_thread_tier, 8);
 }
 
 /// [money] An older build's logs-derived tier and its protected replay win over
@@ -597,14 +585,14 @@ fn codex_thread_tier_yields_to_the_protected_replay() {
     };
     let mut values = vec![
         header(POST),
-        thread_settings(Some(AT_EPOCH), Some(json!("flex"))),
+        thread_settings(Some("2026-11-08T23:00:00Z"), Some(json!("flex"))),
     ];
     let mut total = [0; 6];
     tier_turn(
         &mut values,
         &mut total,
         "fast-turn",
-        "2026-11-09T00:01:00Z",
+        "2026-11-08T23:01:00Z",
         true,
         100,
     );
@@ -612,7 +600,7 @@ fn codex_thread_tier_yields_to_the_protected_replay() {
         &mut values,
         &mut total,
         "next-turn",
-        "2026-11-09T00:02:00Z",
+        "2026-11-08T23:02:00Z",
         true,
         200,
     );

@@ -15767,8 +15767,6 @@ fn provider_price_lines_artifact() -> Value {
         "contract_version": "provider_price_lines:v1",
         "comparison": "long_when_prompt_tokens_greater_than_line",
         "prompt_tokens": "uncached_input_plus_cache_read_plus_cache_write",
-        // The original tiered lines' cutoff. Per-line cutoffs are tested below.
-        "tiered_effective_from_utc": "2026-09-01T00:00:00Z",
         "lines": lines,
         "aliases": aliases,
     })
@@ -15780,10 +15778,6 @@ fn provider_price_lines_artifact_pins_the_table_for_the_backend_catalog_check() 
     // Regenerate with OTTTO_PROVIDER_PRICE_LINES_OUT=<path>, then copy the
     // file to the backend's tests/fixtures/daemon_contract/.
     let artifact = provider_price_lines_artifact();
-    assert_eq!(
-        rfc3339_unix_seconds("2026-09-01T00:00:00Z"),
-        Some(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS)
-    );
     if let Ok(output) = std::env::var("OTTTO_PROVIDER_PRICE_LINES_OUT") {
         let mut body = serde_json::to_string_pretty(&artifact).unwrap();
         body.push('\n');
@@ -15801,12 +15795,10 @@ fn provider_price_lines_artifact_pins_the_table_for_the_backend_catalog_check() 
     assert_eq!(artifact, pinned, "provider price lines changed");
 }
 
-/// [regress] Stamp priced models only from their own request-time cutoff.
+/// [behaviour] Bucket measured prompts at the catalog line without a timestamp.
 #[test]
-fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
-    let now = Some("2026-10-01T00:00:00Z");
-    let tiered = ProviderPriceLineKind::Tiered(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS);
-    let forward_tiered = ProviderPriceLineKind::Tiered(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS);
+fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
+    let tiered = ProviderPriceLineKind::Tiered;
     for (model, line) in [
         ("claude-haiku-5-5-20261015", (100_000, tiered)),
         ("gpt-5.4-2026-03-05", (272_000, tiered)),
@@ -15817,8 +15809,8 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
             "us.anthropic.claude-opus-4-8-v1:0",
             (200_000, ProviderPriceLineKind::Analysis),
         ),
-        ("gpt-6.1-terra", (272_000, forward_tiered)),
-        ("gpt-6-rosalind", (272_000, forward_tiered)),
+        ("gpt-6.1-terra", (272_000, tiered)),
+        ("gpt-6-rosalind", (272_000, tiered)),
     ] {
         assert_eq!(provider_price_line(model), Some(line), "{model}");
     }
@@ -15835,67 +15827,30 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
         "é20260101",
     ] {
         assert_eq!(provider_price_line(model), None, "{model}");
-        assert_eq!(
-            provider_context_bucket(model, 400_000, now),
-            None,
-            "{model}"
-        );
+        assert_eq!(provider_context_bucket(model, 400_000), None, "{model}");
     }
-    // Strict `>`: the line itself is short.
-    assert_eq!(
-        provider_context_bucket("gpt-6.1-sol", 272_000, now),
-        Some("short")
-    );
-    assert_eq!(
-        provider_context_bucket("gpt-6.1-sol", 272_001, now),
-        Some("long")
-    );
-    // Older, undated or empty requests are never stamped on a tiered line.
-    assert_eq!(
-        provider_context_bucket("gpt-6.1-sol", 400_000, Some("2026-08-31T23:59:59Z")),
-        None
-    );
-    assert_eq!(provider_context_bucket("gpt-6.1-sol", 400_000, None), None);
-    assert_eq!(provider_context_bucket("gpt-6.1-sol", 0, now), None);
-    // Forward lines stamp nothing before their own later date, so a re-read
-    // never restates usage accepted without a bucket.
-    let forward = Some("2026-11-09T00:00:00Z");
-    assert_eq!(
-        forward.and_then(rfc3339_unix_seconds),
-        Some(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS)
-    );
-    for (model, before, effective) in [
-        ("gpt-6.1-terra", "2026-11-08T23:59:59Z", forward),
-        ("gpt-6-rosalind", "2026-11-08T23:59:59Z", forward),
+    for model in [
+        "gpt-5.4",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-rosalind",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
     ] {
-        for (prompt, observed_at, bucket) in [
-            (272_001, Some(before), None),
-            (272_001, None, None),
-            (0, effective, None),
-            (272_000, effective, Some("short")),
-            (272_001, effective, Some("long")),
-        ] {
+        for (prompt, bucket) in [(0, None), (272_000, Some("short")), (272_001, Some("long"))] {
             assert_eq!(
-                provider_context_bucket(model, prompt, observed_at),
+                provider_context_bucket(model, prompt),
                 bucket,
-                "{model} {prompt} {observed_at:?}"
+                "{model} {prompt}"
             );
         }
     }
-    // GPT-6.2 lines stamp every measured request since the model shipped.
-    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
-        assert_eq!(
-            provider_context_bucket(model, 272_001, Some("2026-11-17T00:00:00Z")),
-            Some("long"),
-            "{model}"
-        );
-    }
-    // Flat Claude keeps its analysis stamp at any date.
     assert_eq!(
-        provider_context_bucket("claude-opus-4-8", 250_000, Some("2026-05-29T09:05:00Z")),
+        provider_context_bucket("claude-opus-4-8", 250_000),
         Some("long")
     );
-    // Only rollouts modified from the effective date join the one-shot revisit.
+
+    // The bounded revisit still selects by rollout modification time.
     let from = CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS;
     assert_eq!(
         candidate_scan_identity(SnapshotSource::Codex, from - 1),
@@ -15911,19 +15866,22 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
     );
 }
 
+/// [regress] Historical requests use both their prompt price line and requested tier.
 #[test]
-fn codex_usage_splits_per_request_at_the_272k_price_line() {
-    // gpt-6.1-sol: a 300K prompt (mostly cached) bills the whole request
-    // long; a prompt exactly at 272K stays short; a pre-effective-date
-    // request keeps its unbucketed row.
+fn codex_historical_usage_splits_per_request_by_context_and_thread_tier() {
+    // Flex selects the discounted long rate and Fast selects the priority
+    // short rate. Cached input counts toward prompt length.
     let path = temp_file("codex-long-context-bucket");
     fs::write(
         &path,
         concat!(
             "{\"timestamp\":\"2026-08-31T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019ee443-4c18-71c3-843e-847232f69400\"}}\n",
-            "{\"timestamp\":\"2026-08-31T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.1-sol\"}}\n",
+            "{\"timestamp\":\"2026-08-31T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\"}}\n",
+            "{\"timestamp\":\"2026-08-31T10:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"flex\"}}}\n",
             "{\"timestamp\":\"2026-08-31T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":400000,\"cached_input_tokens\":0,\"output_tokens\":7},\"last_token_usage\":{\"input_tokens\":400000,\"cached_input_tokens\":0,\"output_tokens\":7}}}}\n",
+            "{\"timestamp\":\"2026-10-01T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"default\"}}}\n",
             "{\"timestamp\":\"2026-10-01T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":700000,\"cached_input_tokens\":290000,\"output_tokens\":107},\"last_token_usage\":{\"input_tokens\":300000,\"cached_input_tokens\":290000,\"output_tokens\":100}}}}\n",
+            "{\"timestamp\":\"2026-10-01T10:01:30Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"fast\"}}}\n",
             "{\"timestamp\":\"2026-10-01T10:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":972000,\"cached_input_tokens\":560000,\"output_tokens\":157},\"last_token_usage\":{\"input_tokens\":272000,\"cached_input_tokens\":270000,\"output_tokens\":50}}}}\n"
         ),
     )
@@ -15941,18 +15899,29 @@ fn codex_usage_splits_per_request_at_the_272k_price_line() {
     .expect("snapshot");
 
     assert_eq!(item.model_usage.len(), 3, "{:?}", item.model_usage);
-    let row = |bucket: Option<&str>| {
+    let row = |bucket: &str, tier: Option<&str>| {
         item.model_usage
             .iter()
-            .find(|row| bucket_of(row) == bucket)
-            .unwrap_or_else(|| panic!("row for {bucket:?}"))
+            .find(|row| {
+                bucket_of(row) == Some(bucket)
+                    && row.selector_context.get("service_tier").map(String::as_str) == tier
+            })
+            .unwrap_or_else(|| panic!("row for {bucket}, {tier:?}"))
     };
-    let (older, long, short) = (row(None), row(Some("long")), row(Some("short")));
-    assert_eq!((older.output_tokens, older.request_count), (7, 1));
+    let flex = row("long", Some("flex"));
+    let long = row("long", None);
+    let priority = row("short", Some("priority"));
+    assert_eq!((flex.output_tokens, flex.request_count), (7, 1));
     assert_eq!((long.output_tokens, long.request_count), (100, 1));
     assert_eq!(long.cache_read_tokens, 290_000);
-    assert_eq!((short.output_tokens, short.request_count), (50, 1));
-    for row in [long, short] {
+    assert_eq!((priority.output_tokens, priority.request_count), (50, 1));
+    for row in [flex, priority] {
+        assert_eq!(
+            row.selector_sources.get("service_tier").map(String::as_str),
+            Some("derived_from_thread_settings")
+        );
+    }
+    for row in [flex, long, priority] {
         assert_eq!(
             row.selector_sources
                 .get("context_bucket")

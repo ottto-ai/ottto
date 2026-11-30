@@ -818,7 +818,7 @@ impl SnapshotAccumulator {
                 self.latest_turn_id.as_deref(),
             )
         });
-        self.stamp_codex_thread_tier(&mut usage_selector, timestamp);
+        self.stamp_codex_thread_tier(&mut usage_selector);
         // Match the UI price stamp after tier replay, on this row only. Codex
         // input already includes cached input; price the original request's
         // prompt, even when coverage admits only part of its usage.
@@ -826,7 +826,7 @@ impl SnapshotAccumulator {
             if let Some(bucket) = model
                 .as_deref()
                 .or(self.latest_model.as_deref())
-                .and_then(|model| provider_context_bucket(model, native.usage[0], timestamp))
+                .and_then(|model| provider_context_bucket(model, native.usage[0]))
             {
                 usage_selector.insert(
                     "context_bucket",
