@@ -1153,7 +1153,7 @@ fn resumed_prefix_sidecar_receipt() {
 }
 
 // Codex rollout builders and the GPT-6.2 long-context fixture.
-include!("codex_long_context_money.rs");
+include!("tests/codex_long_context_money.rs");
 
 fn other_page(
     c: &Corpus,

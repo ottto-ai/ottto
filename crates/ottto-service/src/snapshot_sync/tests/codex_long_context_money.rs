@@ -124,6 +124,13 @@ fn codex_gpt_6_2_long_context() {
                 (1, input, cached, output),
                 "{model} {bucket}"
             );
+            assert_eq!(
+                row.selector_sources
+                    .get("context_bucket")
+                    .map(String::as_str),
+                Some("derived_from_native_usage"),
+                "{model} {bucket} is stamped on the native path"
+            );
         }
     }
     let (a, b) = (other_wire(source, &tail), other_wire(source, &full));
