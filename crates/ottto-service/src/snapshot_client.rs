@@ -3322,6 +3322,7 @@ fn bounded_snapshot_deadline_agent(deadline: Instant) -> Result<(ureq::Agent, Du
 /// deadline. Half the budget is reserved for DNS and the remainder for the
 /// request; neither phase can consume the other's allocation.
 fn cloud_session_deadline_agent(timeout: Duration) -> Result<(ureq::Agent, Duration)> {
+    let deadline = Instant::now() + timeout;
     let dns_timeout = timeout / 2;
     let request_timeout = timeout.saturating_sub(dns_timeout);
     if dns_timeout.is_zero() || request_timeout.is_zero() {
@@ -3330,7 +3331,7 @@ fn cloud_session_deadline_agent(timeout: Duration) -> Result<(ureq::Agent, Durat
     // Cloud-session requests carry either the long-lived device secret or
     // a relay bearer token. Never let ureq replay either credential to a
     // redirect target; a 3xx is handled as an ordinary non-success status.
-    let agent = crate::retry_tls::credential_agent_builder()
+    let agent = crate::retry_tls::cloud_session_agent_builder(deadline)
         .timeout_connect(SNAPSHOT_HTTP_CONNECT_TIMEOUT.min(request_timeout))
         .timeout_read(request_timeout)
         .timeout_write(SNAPSHOT_HTTP_WRITE_TIMEOUT.min(request_timeout))
