@@ -257,9 +257,19 @@ previous release's real source with test probes appended.
   for Claude and for Codex, one store each, and appends to a transcript in
   each. The Codex prelude facts are version 2 sealed starts, the format a
   later build writes. If the previous release can open a store, its scan
-  must collect a fresh transcript and hold each newer-format Tail file
-  untouched, even when that file has grown. The candidate then resumes the
-  preserved checkpoints and finds every sealed Codex start byte for byte.
+  must collect a fresh transcript. Each Tail file is judged by the previous
+  release's own session-fact decision. A file it holds, even one that has
+  grown, is not read, and only its upload-debt record may change: its
+  `tail.revision` rows, their `tail.frag` fragments, and the head's debt
+  summary, next revision id and revision membership. The reduction and every
+  page stay byte for byte. Rows compare as stored: each `records` row and each
+  `value_chunks` row by owner, position, chunk number and bytes, and every
+  chunk must belong to an out-of-line row with exactly its numbered chunks. A
+  refused store must stay byte for byte. A file it reads on must progress by a Tail read,
+  never a Full, may drop only the session-fact page it skips (fact kind 6,
+  version 1), and keeps every other session-fact page byte for byte. The
+  candidate then resumes the preserved checkpoints and finds every sealed
+  Codex start byte for byte.
   Both sources are probed even when one fails, and the job names each
   failing source.
 

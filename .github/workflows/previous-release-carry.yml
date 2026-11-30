@@ -2,9 +2,10 @@ name: Previous release carry
 
 # Rollback check against the previous release's source. On a writer-capability
 # raise, the previous release must refuse the target's stores without changing
-# a row. On every release, it must hold newer-format Claude and Codex Tail
-# files untouched while collecting other files if it can open the store. The
-# target then reads back the protected state. Dispatch it on the release candidate:
+# a row. On every release, if it can open the store, it must collect a fresh
+# file, leave each Claude and Codex Tail file it holds unchanged except for its
+# upload-debt record, and read on the files it can read by Tail. The target
+# then reads back the protected state. Dispatch it on the release candidate:
 #   gh workflow run previous-release-carry.yml -f target=<candidate sha>
 # `previous` defaults to the repository's first commit, the source of the last
 # release published before this repository's history began; pass the previous
@@ -28,6 +29,7 @@ on:
     paths:
       - .github/workflows/previous-release-carry.yml
       - scripts/previous_release_carry.py
+      - scripts/test_previous_release_carry.py
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target }}
@@ -62,8 +64,13 @@ jobs:
         with:
           persist-credentials: false
           path: harness
-          sparse-checkout: scripts/previous_release_carry.py
+          sparse-checkout: |
+            scripts/previous_release_carry.py
+            scripts/test_previous_release_carry.py
           sparse-checkout-cone-mode: false
+
+      - name: Harness unit tests
+        run: env PYTHONDONTWRITEBYTECODE=1 python3 harness/scripts/test_previous_release_carry.py
 
       # Two test builds (target and previous release) share the runner's disk.
       - name: Free runner disk
