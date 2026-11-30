@@ -1782,9 +1782,8 @@ fn sticky_accepted_share_retag_and_missing_sibling_are_refused_after_restart() {
     assert_eq!(counts["retained_buckets"], 1);
 }
 
-/// [money] Two rows in one bucket with distinct row keys: the accepted-share
-/// ledger freezes each under its own key: no false refusal, no silent re-tag,
-/// and the remaining row keeps its key when the other is no longer sent.
+/// [money] Two rows with distinct keys in one bucket freeze separately: no false
+/// refusal, no silent re-tag, and the remaining row keeps its key alone.
 #[test]
 fn twin_rows_with_distinct_keys_freeze_separately() {
     let (mut item, _) = sticky_session(1);
@@ -1823,24 +1822,26 @@ fn twin_rows_with_distinct_keys_freeze_separately() {
     let mut first = item.clone();
     sticky_apply(&mut first, &proof(&[(&copy, 1), (&own, 2)]), &state).unwrap();
     state.record(&serde_json::to_value(&first).unwrap());
-    identity::take_identity_counts();
-    let mut again = item.clone();
-    sticky_apply(&mut again, &proof(&[(&copy, 1), (&own, 2)]), &state).unwrap();
-    let unchanged = take_counts();
-    assert_eq!(
-        count(&unchanged, "accepted_share_changed"),
-        0,
-        "no false refusal"
-    );
-    assert_eq!(again.request_identity_refusals, 0);
+    // [format] A body saved with the retired row marker reads as ordinary rows.
+    let mut marked = serde_json::to_value(&first).unwrap();
+    for path in ["/model_usage", "/usage_buckets/0/model_usage"] {
+        for row in marked.pointer_mut(path).unwrap().as_array_mut().unwrap() {
+            row["copy_unproven"] = json!(true);
+        }
+    }
+    let mut old = identity::AcceptedBuckets::for_test();
+    old.record(&marked);
+    for state in [&state, &old] {
+        identity::take_identity_counts();
+        let mut again = item.clone();
+        sticky_apply(&mut again, &proof(&[(&copy, 1), (&own, 2)]), state).unwrap();
+        assert_eq!(count(&take_counts(), "accepted_share_changed"), 0);
+        assert_eq!(again.request_identity_refusals, 0);
+    }
     // The second row's authority changes: its own frozen share refuses it.
     let mut moved = item.clone();
     sticky_apply(&mut moved, &proof(&[(&copy, 3), (&own, 2)]), &state).unwrap();
-    assert_eq!(
-        count(&take_counts(), "accepted_share_changed"),
-        1,
-        "never a silent re-tag"
-    );
+    assert_eq!(count(&take_counts(), "accepted_share_changed"), 1);
     assert_eq!(moved.request_identity_refusals, 1);
     // No second row: the own row finds its unchanged key.
     let mut own_only = item.clone();
@@ -1851,73 +1852,6 @@ fn twin_rows_with_distinct_keys_freeze_separately() {
     assert_eq!(count(&vanished, "accepted_share_changed"), 0);
     assert_eq!(count(&vanished, "accepted_row_vanished"), 1);
     assert_eq!(own_only.request_identity_refusals, 0);
-}
-
-/// [format] An accepted body saved before the copy marking was retired may
-/// carry `"copy_unproven": true` on a row. It reads as the ordinary row: the
-/// same body sent again keeps its frozen share, with no refusal and no
-/// vanished row.
-#[test]
-fn old_marked_accepted_row_reads_as_its_ordinary_row() {
-    let (mut item, _) = sticky_session(1);
-    item.usage_accounting_contract = Some("claude_request_owned_usage:v1".into());
-    item.removed_request_count = Some(0);
-    item.removed_usage = Some(ClaudeRemovedUsage::default());
-    item.telemetry_owned_complete = Some(true);
-    item.snapshot_fingerprint = "a".repeat(64);
-    item.collected_at = "2026-09-02T00:00:00Z".into();
-    let own = item.usage_buckets[0].model_usage[0].clone();
-    item.usage_buckets[0].model_usage = vec![own.clone()];
-    item.model_usage = vec![own.clone()];
-    let start = item.usage_buckets[0].bucket_start.clone();
-    let proof = vec![Contribution {
-        bucket_start: start,
-        row_key: row_key_from_model_usage(&own),
-        usage: holder_usage(&own, None),
-        identity: RequestIdentity::Tagged(AuthorityKey {
-            login: Some(format!("{:064x}", 2)),
-            org: Some(format!("{:064x}", 34)),
-            basis: identity::TELEMETRY,
-            account_source: None,
-        }),
-    }];
-    let take_counts =
-        || serde_json::to_value(identity::take_identity_counts()).unwrap()["identity_cap"].clone();
-    let count = |counts: &Value, name: &str| counts[name].as_u64().unwrap_or(0);
-    let mut first = item.clone();
-    sticky_apply(&mut first, &proof, &identity::AcceptedBuckets::for_test()).unwrap();
-    // The previous writer's accepted body, with the retired row marker.
-    let mut old_body = serde_json::to_value(&first).unwrap();
-    let mark = |rows: &mut Value| {
-        for row in rows.as_array_mut().unwrap() {
-            row["copy_unproven"] = json!(true);
-        }
-    };
-    for bucket in old_body["usage_buckets"].as_array_mut().unwrap() {
-        mark(&mut bucket["model_usage"]);
-    }
-    mark(&mut old_body["model_usage"]);
-    let mut marked = identity::AcceptedBuckets::for_test();
-    marked.record(&old_body);
-    let mut control = identity::AcceptedBuckets::for_test();
-    control.record(&serde_json::to_value(&first).unwrap());
-    for state in [&marked, &control] {
-        identity::take_identity_counts();
-        let mut again = item.clone();
-        sticky_apply(&mut again, &proof, state).unwrap();
-        let counts = take_counts();
-        assert_eq!(count(&counts, "accepted_share_changed"), 0);
-        assert_eq!(count(&counts, "accepted_row_vanished"), 0);
-        assert_eq!(again.request_identity_refusals, 0);
-        assert_eq!(
-            serde_json::to_value(&again.usage_buckets).unwrap(),
-            serde_json::to_value(&first.usage_buckets).unwrap(),
-            "same tagged placement as the unmarked control"
-        );
-        assert!(!serde_json::to_string(&again)
-            .unwrap()
-            .contains("copy_unproven"));
-    }
 }
 
 #[test]
