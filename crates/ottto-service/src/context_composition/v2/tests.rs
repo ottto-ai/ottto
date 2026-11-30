@@ -583,6 +583,218 @@ fn codex_goldens_match_v1_and_any_split() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The daily rows, files and sessions of a reading as one compact JSON value.
+/// A row is `[day, kind, events, tokens, residency, images]`, in key order.
+fn golden_json(reading: &Reading) -> Value {
+    let rows: Vec<Value> = v2_rows(&reading.agg)
+        .into_iter()
+        .map(|((day, kind), (events, tokens, residency, images))| {
+            json!([day, kind, events, tokens, residency, images])
+        })
+        .collect();
+    json!({
+        "rows": rows,
+        "files": v2_files(&reading.agg),
+        "sessions": v2_sessions(&reading.agg),
+    })
+}
+
+fn print_golden(name: &str, reading: &Reading) {
+    println!("COMPOSITION_V2_GOLDEN {name} {}", golden_json(reading));
+}
+
+/// Read `path` in two pieces ending at `cut`, passing the parse state
+/// between them as the JSON bytes of its stored form.
+fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
+    let mut reading = Reading::default();
+    let len = fs::metadata(path).unwrap().len();
+    let mut state = new_parse_state(source, path, 0).0;
+    let mut offset = 0u64;
+    let mut skipping = false;
+    let base = Aggregate::default();
+    for end in [cut, len] {
+        let bytes = serde_json::to_vec(&StoredParse::from_state(&state)).unwrap();
+        state = serde_json::from_slice::<StoredParse>(&bytes)
+            .unwrap()
+            .into_state()
+            .unwrap();
+        let contribution = reading.contributions.entry(1).or_default();
+        let mut out = LineSink {
+            sink: Sink {
+                base: &base,
+                agg: &mut reading.agg,
+                contribution,
+                window: wide(),
+                generation: 1,
+            },
+            copied_before: None,
+            fallback_day: day_of(fallback_date()),
+            stats: &mut reading.stats,
+            kinds: reading.kinds,
+            names: Names::Raw,
+        };
+        let read = read_lines(
+            File::open(path).unwrap(),
+            offset,
+            end.max(offset),
+            skipping,
+            source,
+            &mut state,
+            &mut out,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        out.sink.session_start(&state.session, state.min_ts);
+        offset = read.offset;
+        skipping = read.skipping;
+    }
+    assert_eq!(offset, len, "every complete line is consumed");
+    reading
+}
+
+/// Prints the one-read results of every fixture the parity tests above
+/// compare, and of a compaction read across a stored checkpoint, as
+/// `COMPOSITION_V2_GOLDEN <name> <json>` lines. Each fixture first matches
+/// the kinds_version 1 reader as those tests require.
+#[test]
+fn composition_v2_fixture_goldens() {
+    let dir = scratch("composition-v2-fixture-goldens");
+
+    let paths = claude_fixture_paths(&dir);
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    assert_matches_v1(&v1_claude(&refs), &read_whole_v1(Source::Claude, &refs));
+    print_golden("claude_sess_abc", &read_whole(Source::Claude, &refs));
+    for (name, path) in ["sess_a", "sess_b", "sess_c"]
+        .into_iter()
+        .zip(refs.iter().copied())
+    {
+        print_golden(name, &read_whole(Source::Claude, &[path]));
+    }
+    // sess_b in two pieces, cut just before its compaction record.
+    let cut = body(&sess_b()[..6]).len() as u64;
+    let compaction = body(&sess_b()[6..7]);
+    assert!(fs::read(refs[1]).unwrap()[cut as usize..].starts_with(compaction.as_bytes()));
+    let continued = read_through_stored_json(Source::Claude, refs[1], cut);
+    print_golden("sess_b_continued", &continued);
+    assert_eq!(
+        continued.agg,
+        read_whole(Source::Claude, &[refs[1]]).agg,
+        "a stored checkpoint before the compaction changes nothing"
+    );
+
+    let fixtures: Vec<(&str, Vec<Value>)> = vec![
+        ("codex", codex_sess()),
+        (
+            "mcp",
+            vec![
+                json!({"type":"session_meta","payload":{"id":"cmcp"}}),
+                json!({"type":"response_item","payload":{"type":"mcp_tool_call_end",
+                    "invocation":{"server":"chrome_devtools","tool":"take_snapshot"},
+                    "result":{"Ok":{"content":[{"type":"text","text":"DOMDATA!!"}]}}}}),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"exec","call_id":"k1","arguments":"{}"}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"k1","output":"SH"}}),
+                json!({"type":"response_item","payload":{"type":"web_search_end","query":"q"}}),
+            ],
+        ),
+        (
+            "user",
+            vec![
+                json!({"type":"session_meta","payload":{"id":"cuser"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo"},
+                        {"type":"input_text","text":"typed"},{"type":"input_image","image_url":"x"}],
+                    "internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions","user.text","user.image"]}}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"<environment_context>x</environment_context>"},
+                    {"type":"input_text","text":"please"}]}}),
+                json!({"type":"response_item","payload":{"type":"agent_message","content":[]}}),
+            ],
+        ),
+        (
+            "ordinal-fork",
+            vec![
+                json!({"type":"session_meta","ordinal":0,"payload":{"id":"child","forked_from_id":"parent","thread_source":"subagent","subagent_history_start_ordinal":4}}),
+                json!({"type":"session_meta","ordinal":1,"payload":{"id":"parent"}}),
+                json!({"type":"response_item","ordinal":2,"payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"COPIEDDV"}]}}),
+                json!({"type":"response_item","ordinal":3,"payload":{"type":"agent_message","content":[]}}),
+                json!({"type":"response_item","ordinal":4,"payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"OWNDEVXX"}]}}),
+                json!({"type":"response_item","ordinal":5,"payload":{"type":"agent_message","content":[]}}),
+            ],
+        ),
+        (
+            "legacy-fork",
+            vec![
+                json!({"type":"session_meta","payload":{"id":"legacy","forked_from_id":"parent","thread_source":"subagent"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"COPIEDDV"}]}}),
+                json!({"type":"response_item","payload":{"type":"agent_message","content":[]}}),
+                json!({"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"OWNDEVXX"}]}}),
+                json!({"type":"response_item","payload":{"type":"agent_message","content":[]}}),
+            ],
+        ),
+        (
+            "user-fork",
+            vec![
+                json!({"type":"session_meta","payload":{"id":"userfork","forked_from_id":"parent","thread_source":"user"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"OWNDEVXX"}]}}),
+                json!({"type":"response_item","payload":{"type":"agent_message","content":[]}}),
+            ],
+        ),
+    ];
+    for (name, records) in fixtures {
+        let path = dir.join(format!("{name}.jsonl"));
+        write_records(&path, &records);
+        assert_matches_v1(&v1_codex(&[&path]), &read_whole_v1(Source::Codex, &[&path]));
+        let label = match name {
+            "codex" => "codex_sess".to_string(),
+            other => format!("codex_{other}"),
+        };
+        print_golden(&label, &read_whole(Source::Codex, &[&path]));
+    }
+
+    // Copied Claude records read in creation order.
+    let at = |second: u32| format!("2026-07-19T10:{:02}:{:02}Z", second / 60, second % 60);
+    let attachment = |uuid: &str, session: &str, second: u32| json!({"type":"attachment","uuid":uuid,"sessionId":session,"timestamp":at(second),"attachment":{"content":"same harness text"}});
+    let turn = |uuid: &str, session: &str, id: &str, second: u32| json!({"type":"assistant","uuid":uuid,"sessionId":session,"timestamp":at(second),"message":{"id":id,"content":[]}});
+    let original = dir.join("original.jsonl");
+    write_records(
+        &original,
+        &[attachment("u1", "A", 1), turn("u2", "A", "m1", 2)],
+    );
+    let resumed = dir.join("resumed.jsonl");
+    write_records(
+        &resumed,
+        &[
+            attachment("u1", "B", 1),
+            turn("u2", "B", "m1", 2),
+            attachment("u3", "B", 200),
+            turn("u4", "B", "m2", 201),
+        ],
+    );
+    let born = |second: i64| {
+        OffsetDateTime::parse(&at(0), &time::format_description::well_known::Rfc3339)
+            .unwrap()
+            .unix_timestamp()
+            + second
+    };
+    let refs = [original.as_path(), resumed.as_path()];
+    let births = [born(0), born(120)];
+    let copies = |new: fn() -> Reading| {
+        let mut reading = new();
+        for (index, path) in refs.iter().enumerate() {
+            let id = index as u32 + 1;
+            reading
+                .copied_before
+                .insert(id, births[index] - COPIED_SLACK_SECS);
+            reading.read(Source::Claude, path, id, &[]);
+        }
+        reading
+    };
+    assert_matches_v1(&v1_claude(&refs), &copies(Reading::v1));
+    print_golden("claude_copies_creation_order", &copies(Reading::default));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// [behaviour] A message another agent sent this Codex thread is input: its
 /// plain text counts as a prompt written by an agent (request 1's while that
 /// request is open), it never starts a request, and an encrypted block adds
