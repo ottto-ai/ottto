@@ -1241,7 +1241,7 @@ pub(super) fn finish_sync_source(
         validate_recovery_save()?;
         ensure_destination_authority()?;
     } else if scan_result.walk_idle {
-        // An idle pass took no census: the fenced one stays.
+        // An idle pass took no census: check authority without a fence row.
         ensure_authority()?;
     } else {
         codex_scan_diagnostics::observe_census_fence(

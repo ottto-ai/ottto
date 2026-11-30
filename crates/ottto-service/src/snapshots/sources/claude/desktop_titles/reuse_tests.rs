@@ -18,8 +18,15 @@ fn completed_title_facts_size_small_and_large_populated_caches() {
     let stamp = SourceStamp::capture_file(&path).unwrap();
     let fact = load_desktop_session_file_facts(&path).unwrap();
     let owner = SharedCache::default();
-    let index = ScanIndex::default();
-    let empty = owner.retained_heap_bytes(&index).totals["desktop_title_facts_bytes"].unwrap();
+    // Requested-layout bytes of the cached facts, measured under the cache lock.
+    let cached_bytes = |owner: &SharedCache| {
+        owner
+            .with_desktop_titles(|facts| {
+                crate::heap_layout_bound::completed_bound(&*facts, usize::MAX)
+            })
+            .unwrap()
+    };
+    let empty = cached_bytes(&owner);
     owner.with_desktop_titles(|facts| {
         for n in 0..1000 {
             facts
@@ -32,12 +39,12 @@ fn completed_title_facts_size_small_and_large_populated_caches() {
             "ordinary visit guard stays unchanged"
         );
     });
-    assert!(owner.retained_heap_bytes(&index).totals["desktop_title_facts_bytes"].unwrap() > empty);
+    assert!(cached_bytes(&owner) > empty);
     owner.with_desktop_titles(|facts| {
         facts.kept.clear();
         facts.kept.insert("synthetic".into(), (stamp, fact));
     });
-    assert!(owner.retained_heap_bytes(&index).totals["desktop_title_facts_bytes"].unwrap() > empty);
+    assert!(cached_bytes(&owner) > empty);
 }
 
 impl Store {

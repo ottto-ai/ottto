@@ -11,8 +11,8 @@ use super::*;
 /// `control`/`misc`/`map`/`scalar` are generated, `hook` is hand code, and
 /// `runtime`/`retired none` are never stored or read; hydrate names an
 /// earlier store's retired rows and the next save removes them.
-/// `own` heap has its own RetainedHeap
-/// category; `side` is summed into side_maps. The heap walk destructures every
+/// The trailing `own`/`side` heap marker is kept in the table but no longer
+/// read: no per-category retained-heap walk remains. The heap bound visits every
 /// field, so adding or deleting a ScanIndex slot fails to compile until its
 /// entry is chosen here.
 macro_rules! scan_index_fields {
