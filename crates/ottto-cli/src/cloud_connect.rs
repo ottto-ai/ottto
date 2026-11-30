@@ -389,19 +389,23 @@ fn daemon_unavailable() -> Failure {
 
 /// [`daemon_unavailable`] with what went wrong: `reason` is the failed step and how (for
 /// example `connect: connection refused (ECONNREFUSED)` or `read: timed out (deadline
-/// passed)`), and the message repeats it with any autostart error. A service that accepted the
-/// connection is running, so the user is asked to run the command again, not to start the app.
+/// passed)`), and the message repeats it with any autostart failure. All of these are path-free
+/// summaries (`add_cause_details`); the raw error text, which can name the socket or LaunchAgent
+/// path, is never copied here. A service that accepted the connection is running, so the user is
+/// asked to run the command again (retryable), not to start the app.
 fn daemon_unavailable_because(error: &CliError) -> Failure {
     let detail = |key: &str| match error.details.get(key) {
         Some(RedactedValue::String(value)) => Some(value.as_str()),
         _ => None,
     };
     let mut failure = if detail("stage").is_some_and(|stage| stage != "connect") {
-        Failure::new(
+        let mut failure = Failure::new(
             "daemon_unavailable",
             "The Ottto service is running but did not answer. Run this command again.",
             "run_again",
-        )
+        );
+        failure.retryable = true;
+        failure
     } else {
         daemon_unavailable()
     };
@@ -409,8 +413,8 @@ fn daemon_unavailable_because(error: &CliError) -> Failure {
         return failure;
     };
     let mut message = format!("{} Cause: {cause}.", failure.message);
-    if let Some(autostart) = detail("autostart_error") {
-        message.push_str(&format!(" Starting the service failed: {autostart}"));
+    if let Some(autostart) = detail("autostart") {
+        message.push_str(&format!(" Starting the service: {autostart}."));
     }
     failure.reason = Some(cause.into());
     failure.message = message.into();
@@ -1761,6 +1765,75 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    /// [behaviour] An autostart that fails names absolute paths (the LaunchAgent plist, the
+    /// socket). Cloud connect's `reason` and `message` keep only path-free summaries. When the
+    /// retry after autostart reached the service and it then stalled, the later `read` failure
+    /// is reported (retryable, run again), not the first connect failure.
+    #[test]
+    fn autostart_failures_reach_the_json_without_paths() {
+        let socket =
+            std::path::Path::new("/Users/someone/Library/Application Support/Ottto/s.sock");
+        let refused = ottto_core::LocalRequestError::Connect(
+            anyhow::Error::from(std::io::Error::from_raw_os_error(libc_econnrefused()))
+                .context(format!("connect socket {}", socket.display())),
+        );
+        let launchd = anyhow::anyhow!(
+            "cannot load /Users/someone/Library/LaunchAgents/com.example.service.plist"
+        )
+        .context("bootstrap LaunchAgent /Users/someone/Library/LaunchAgents/x.plist into gui/501");
+        let mut error = crate::daemon_unavailable_error(
+            refused.to_string(),
+            socket,
+            true,
+            Some(format!("{launchd:#}")),
+        );
+        crate::add_cause_details(&mut error, &refused, Some(&launchd));
+        let failure = daemon_failure(error);
+        let payload =
+            ResultState::default().payload(OutputMode::Json, Some(&failure), None, None, None);
+        let reason = payload["reason"].as_str().expect("a reason");
+        let message = payload["message"].as_str().expect("a message");
+        assert!(
+            reason.starts_with("connect: connection refused"),
+            "{reason}"
+        );
+        assert!(
+            message.contains("Starting the service: failed."),
+            "{message}"
+        );
+        for text in [reason, message] {
+            assert!(!text.contains('/'), "{text}");
+        }
+        assert_eq!(payload["next_action"], "open_app");
+
+        // The retry reached the service, which then stalled.
+        let stalled = ottto_core::LocalRequestError::Transport(
+            ottto_core::LocalRequestStage::Read,
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .context(format!("read socket response {}", socket.display())),
+        );
+        let autostart = anyhow::Error::new(stalled);
+        let mut error = crate::daemon_unavailable_error(refused.to_string(), socket, true, None);
+        crate::add_cause_details(&mut error, &refused, Some(&autostart));
+        let failure = daemon_failure(error);
+        assert_eq!(failure.next_action, "run_again");
+        assert!(failure.retryable);
+        assert!(failure
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("read: ")));
+        assert!(!failure.message.contains('/'), "{}", failure.message);
+    }
+
+    /// `ECONNREFUSED` on the platforms CI runs (no `libc` in this crate).
+    fn libc_econnrefused() -> i32 {
+        if cfg!(target_vendor = "apple") {
+            61
+        } else {
+            111
+        }
     }
 
     /// [behaviour] A kickstart that uses up the whole budget: boot polling does not sleep past the

@@ -104,6 +104,13 @@ impl std::fmt::Display for LocalRequestError {
 #[error("local request deadline passed{0}")]
 struct DeadlinePassed(&'static str);
 
+/// A short, path-free summary of how `error` failed: the errno name and text, a timeout, a bad
+/// response, or the innermost message only when it names no path. Used for local-request causes
+/// and for autostart failures in cloud connect output.
+pub fn failure_summary(error: &anyhow::Error) -> String {
+    describe_failure(error)
+}
+
 /// How `error` failed, without the path its context names.
 fn describe_failure(error: &anyhow::Error) -> String {
     for cause in error.chain() {
@@ -125,7 +132,14 @@ fn describe_failure(error: &anyhow::Error) -> String {
             };
         }
     }
-    error.root_cause().to_string()
+    // Only a message that names no path: contexts and some messages carry the socket path or
+    // the LaunchAgent plist path.
+    let root = error.root_cause().to_string();
+    if root.contains('/') || root.contains('\\') {
+        "failed".to_string()
+    } else {
+        root
+    }
 }
 
 /// The symbolic name of an errno a control-socket call can report.
@@ -264,11 +278,32 @@ pub fn request_unix_socket_until(
     request: &LocalControlRequest,
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+    request_unix_socket_until_retrying(path, request, deadline, REFUSED_CONNECT_RETRY)
+}
+
+/// [`request_unix_socket_until`] with no retry of a refused connect, for callers that already
+/// poll a starting daemon (the autostart boot loop) and must not add a window to every probe.
+#[cfg(unix)]
+pub fn request_unix_socket_until_once(
+    path: &std::path::Path,
+    request: &LocalControlRequest,
+    deadline: Instant,
+) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+    request_unix_socket_until_retrying(path, request, deadline, Duration::ZERO)
+}
+
+#[cfg(unix)]
+fn request_unix_socket_until_retrying(
+    path: &std::path::Path,
+    request: &LocalControlRequest,
+    deadline: Instant,
+    refused_retry: Duration,
+) -> std::result::Result<LocalControlResponse, LocalRequestError> {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
-    let mut stream: UnixStream = connect_until_accepting(path, deadline)
+    let mut stream: UnixStream = connect_until_accepting(path, deadline, refused_retry)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     let retryable = |kind: ErrorKind| {
@@ -298,7 +333,10 @@ pub fn request_unix_socket_until(
             // Safe to set: the daemon answers only once it has the whole request.
             stream.set_write_timeout(Some(left()?))?;
             match stream.write(&request[sent..]) {
-                Ok(0) => anyhow::bail!("socket closed during request {}", path.display()),
+                Ok(0) => {
+                    return Err(io::Error::from(ErrorKind::WriteZero))
+                        .with_context(|| format!("write socket request {}", path.display()));
+                }
                 Ok(written) => sent += written,
                 // A timed-out call loops back to `left`, which ends the exchange at the deadline.
                 Err(error) if retryable(error.kind()) => {}
@@ -348,31 +386,38 @@ pub fn request_unix_socket_until(
 const REFUSED_CONNECT_RETRY: Duration = Duration::from_secs(3);
 
 /// [`connect_until`], retrying a refused connect while `path` is a socket file, for at most
-/// [`REFUSED_CONNECT_RETRY`] and never past `deadline`. Any other failure, a missing socket file,
-/// or the end of that window returns the last error as is.
+/// `refused_retry` from the first attempt and never past `deadline`. Any other failure, a missing
+/// socket file, or the end of that window returns the last error as is; no attempt starts once
+/// the window has closed.
 #[cfg(unix)]
 fn connect_until_accepting(
     path: &std::path::Path,
     deadline: Instant,
+    refused_retry: Duration,
 ) -> Result<std::os::unix::net::UnixStream> {
     use std::os::unix::fs::FileTypeExt;
 
-    let give_up = deadline.min(Instant::now() + REFUSED_CONNECT_RETRY);
+    let give_up = deadline.min(Instant::now() + refused_retry);
     loop {
         let error = match connect_until(path, deadline) {
             Ok(stream) => return Ok(stream),
             Err(error) => error,
         };
+        let left = give_up.saturating_duration_since(Instant::now());
         let refused = error
             .chain()
             .filter_map(|cause| cause.downcast_ref::<io::Error>())
             .any(|cause| cause.raw_os_error() == Some(libc::ECONNREFUSED));
-        let listening = std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket());
-        let left = give_up.saturating_duration_since(Instant::now());
-        if !refused || !listening || left.is_zero() {
+        if left.is_zero()
+            || !refused
+            || !std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+        {
             return Err(error);
         }
         std::thread::sleep(left.min(Duration::from_millis(50)));
+        if Instant::now() >= give_up {
+            return Err(error);
+        }
     }
 }
 
@@ -609,14 +654,22 @@ pub fn request_unix_socket_with_timeout(
 
 #[cfg(not(unix))]
 pub fn request_unix_socket_until(
-    path: &std::path::Path,
+    _path: &std::path::Path,
     _request: &LocalControlRequest,
     _deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
     Err(LocalRequestError::Connect(anyhow::anyhow!(
-        "unix socket transport is not supported: {}",
-        path.display()
+        "unix socket transport is not supported"
     )))
+}
+
+#[cfg(not(unix))]
+pub fn request_unix_socket_until_once(
+    path: &std::path::Path,
+    request: &LocalControlRequest,
+    deadline: Instant,
+) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+    request_unix_socket_until(path, request, deadline)
 }
 
 #[cfg(test)]
