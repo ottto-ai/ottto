@@ -14,8 +14,15 @@ For every release, the target also publishes one store per source (Claude
 and Codex) with Tail heads and session facts, then grows a transcript. The
 Codex store's prelude facts are version 2 sealed starts, the format a later
 build writes. If the previous release can open a store, it must collect a
-fresh transcript and preserve every row for files whose Tail format it cannot
-read. Each source's probe runs even when the other fails, and the job reports
+fresh transcript. Each Tail file is judged by the previous release's own
+session-fact decision (`load::check_fact_tags` where that source has it):
+  * a file it holds is never read, and only its upload-debt record may change
+    (see HELD_DEBT_ROW_KINDS); the reduction and every page stay identical;
+  * a file it reads on progresses by a Tail read, never a Full, drops at most
+    the SKIPPED_FACT page and keeps every other session-fact page identical.
+The probe records rows and decisions; `check_per_file_report` judges them, so
+`scripts/test_previous_release_carry.py` tests the rules without a build.
+Each source's probe runs even when the other fails, and the job reports
 every failing source. The target then resumes those checkpoints and, for
 Codex, finds every sealed start unchanged.
 
@@ -197,16 +204,15 @@ mod previous_release_carry_probe_telemetry {
 PER_FILE_PROBE = r'''
 #[cfg(test)]
 mod previous_release_per_file_probe {
-    use super::{
-        claude::Claude, codex::Codex, read_fact_page, ReconstructCause, TailSource,
-    };
+    use super::{claude::Claude, codex::Codex, committed_sealed_offset, TailSource};
     use crate::snapshots::e2_pipeline_scan_fixture::E2ScanFixture;
-    use crate::snapshots::state_v2::{self, Collection, Hold};
+    use crate::snapshots::state_v2::{self, Hold, TailHead};
     use crate::snapshots::{
         finalize_scan_after_policy, ScanIndex, SnapshotAccumulator, SnapshotSource,
     };
     use rusqlite::{params, types::Value, Connection, OpenFlags};
     use serde::Deserialize;
+    use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::fs;
@@ -221,9 +227,28 @@ mod previous_release_per_file_probe {
         control_key: String,
     }
 
-    // Compare the stored values and their headers, including out-of-line
-    // bytes. File digests here follow the Tail fragment and set-aside keys.
-    fn rows(path: &Path, key: &str) -> [Vec<Vec<Value>>; 2] {
+    /// The Tail row value encodings: the row holds the value, or one zstd frame.
+    const INLINE: i64 = 1;
+    const ZSTD_INLINE: i64 = 3;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn cell(value: Value) -> serde_json::Value {
+        match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Integer(n) => n.into(),
+            Value::Real(x) => x.to_string().into(),
+            Value::Text(text) => text.into(),
+            Value::Blob(bytes) => format!("x'{}'", hex(&bytes)).into(),
+        }
+    }
+
+    // Every stored column of the file's Tail rows, with each value's bytes
+    // (inline or out of line) and a head's logical bytes. File digests here
+    // follow the Tail fragment and set-aside keys. The harness compares them.
+    fn rows(path: &Path, key: &str) -> Vec<serde_json::Value> {
         fn digest(domain: &[u8], key: &str) -> [u8; 32] {
             let mut hash = Sha256::new();
             hash.update(domain);
@@ -238,91 +263,153 @@ mod previous_release_per_file_probe {
         let file_key = "kind GLOB 'tail.*'
             AND (key_bytes = ?1 OR (kind = 'tail.frag' AND substr(key_bytes, 1, 32) = ?2)
                 OR (kind = 'tail.set_aside' AND key_bytes = ?3))";
-        [
-            format!("SELECT * FROM records WHERE {file_key} ORDER BY kind, key_bytes, position"),
-            format!(
-                "SELECT * FROM (
-                SELECT owner_kind AS kind, owner_key AS key_bytes, position, chunk_no, chunk
-                FROM value_chunks WHERE owner_table = 'records'
-            ) WHERE {file_key} ORDER BY kind, key_bytes, position, chunk_no"
-            ),
-        ]
-        .map(|query| {
+        let mut chunks: BTreeMap<(String, Vec<u8>, i64), Vec<u8>> = BTreeMap::new();
+        {
             let mut stmt = conn
-                .prepare(&query)
+                .prepare(&format!(
+                    "SELECT kind, key_bytes, position, chunk FROM (
+                    SELECT owner_kind AS kind, owner_key AS key_bytes, position, chunk_no, chunk
+                    FROM value_chunks WHERE owner_table = 'records'
+                ) WHERE {file_key} ORDER BY kind, key_bytes, position, chunk_no"
+                ))
                 .expect("previous-release per-file probe requires the Tail row schema");
-            let columns = stmt.column_count();
-            stmt.query_map(
-                params![key.as_bytes(), frag.as_slice(), set_aside.as_slice()],
-                |row| {
-                    (0..columns)
-                        .map(|column| row.get(column))
-                        .collect::<rusqlite::Result<Vec<Value>>>()
-                },
-            )
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-        })
+            let mut found = stmt
+                .query(params![key.as_bytes(), frag.as_slice(), set_aside.as_slice()])
+                .unwrap();
+            while let Some(row) = found.next().unwrap() {
+                let chunk: Vec<u8> = row.get(3).unwrap();
+                chunks
+                    .entry((row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap()))
+                    .or_default()
+                    .extend_from_slice(&chunk);
+            }
+        }
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT * FROM records WHERE {file_key} ORDER BY kind, key_bytes, position"
+            ))
+            .expect("previous-release per-file probe requires the Tail row schema");
+        let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+        let mut out = Vec::new();
+        let mut found = stmt
+            .query(params![key.as_bytes(), frag.as_slice(), set_aside.as_slice()])
+            .unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let mut columns = serde_json::Map::new();
+            for (n, name) in names.iter().enumerate() {
+                columns.insert(name.clone(), cell(row.get(n).unwrap()));
+            }
+            let kind: String = row.get("kind").unwrap();
+            let key_bytes: Vec<u8> = row.get("key_bytes").unwrap();
+            let position: i64 = row.get("position").unwrap();
+            let version: i64 = row.get("value_version").unwrap();
+            let inline: Option<Vec<u8>> = row.get("inline_value").unwrap();
+            let stored = inline.unwrap_or_else(|| {
+                chunks
+                    .remove(&(kind.clone(), key_bytes.clone(), position))
+                    .unwrap_or_default()
+            });
+            let head = match (kind.as_str(), version) {
+                ("tail.head", INLINE) => Some(hex(&stored)),
+                ("tail.head", ZSTD_INLINE) => Some(hex(
+                    &zstd::stream::decode_all(stored.as_slice())
+                        .expect("previous-release probe expands a zstd Tail head"),
+                )),
+                _ => None,
+            };
+            out.push(json!({
+                "kind": kind,
+                "key": hex(&key_bytes),
+                "position": position,
+                "columns": columns,
+                "value": hex(&stored),
+                "head": head,
+            }));
+        }
+        out
     }
 
-    fn newer_format<S: TailSource>(index: &ScanIndex, key: &str, name: &str) -> Option<String> {
-        let head = match state_v2::load_head(index, key, S::REDUCTION_REVISION) {
-            Ok(Some(head)) => head,
-            Err(error) if error.downcast_ref::<Hold>() == Some(&Hold::Future) => {
-                return Some("newer head".into());
+__FACT_PAGES__
+
+    /// What the previous release decides for one file: its session-fact pages
+    /// when it keeps reading the file, or why it holds it. Also the file's
+    /// length and committed sealed offset, so the harness can see progress.
+    fn facts<S: TailSource>(index: &ScanIndex, key: &str, name: &str) -> serde_json::Value {
+        let facts = match state_v2::load_head(index, key, S::REDUCTION_REVISION) {
+            Ok(Some(head)) => {
+                let mut acc = SnapshotAccumulator::new(S::SOURCE);
+                S::decode_head(head.revision, &head.body, &mut acc).unwrap_or_else(|error| {
+                    panic!("previous release decodes a supported {name} Tail head: {error:?}")
+                });
+                match fact_pages::<S>(index, key, &head, name) {
+                    Ok(pages) => {
+                        let pages: serde_json::Map<String, serde_json::Value> = pages
+                            .iter()
+                            .map(|(page, bytes)| (page.to_string(), hex(bytes).into()))
+                            .collect();
+                        json!({ "pages": pages })
+                    }
+                    Err(reason) => json!({ "held": reason }),
+                }
+            }
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<Hold>() == Some(&Hold::Future)) =>
+            {
+                json!({ "held": "newer head" })
             }
             Err(error) => {
                 panic!("previous release could not load the {name} Tail head: {error:#}")
             }
             Ok(None) => panic!("committed {name} Tail head missing"),
         };
-        let mut acc = SnapshotAccumulator::new(S::SOURCE);
-        S::decode_head(head.revision, &head.body, &mut acc)
-            .unwrap_or_else(|error| {
-                panic!("previous release decodes a supported {name} Tail head: {error:?}")
-            });
-        let mut reason = None;
-        state_v2::load_tail(index, key, &head, |collection, page, bytes| {
-            if collection == Collection::SessionFacts {
-                match read_fact_page(page, &bytes, &mut acc) {
-                    Ok(()) => {}
-                    Err(ReconstructCause::Incompatible(_)) => {
-                        reason = Some(format!("newer session fact at slot {page}"));
-                    }
-                    Err(error) => panic!("previous release could not decode {name} session fact {page}: {error:?}"),
-                }
-            }
-            Ok(())
-        }).unwrap_or_else(|error| {
-            panic!("previous release reads the committed {name} Tail pages: {error:#}")
-        });
-        reason
+        json!({
+            "facts": facts,
+            "sealed_offset": committed_sealed_offset(S::SOURCE, index, key),
+            "length": fs::metadata(key).ok().map(|metadata| metadata.len()),
+        })
     }
 
-    /// The previous release opens the target's store (or refuses it whole),
-    /// collects a fresh file, and leaves every file it cannot read as it was.
+    fn write_report(
+        root: &Path,
+        store_refused: bool,
+        files: serde_json::Map<String, serde_json::Value>,
+        read: &[PathBuf],
+        acquisitions: &[(PathBuf, String)],
+    ) {
+        let read: Vec<String> = read.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let acquisitions: Vec<(String, &str)> = acquisitions
+            .iter()
+            .map(|(p, mode)| (p.to_string_lossy().into_owned(), mode.as_str()))
+            .collect();
+        let report = json!({
+            "store_refused": store_refused,
+            "files": files,
+            "read": read,
+            "acquisitions": acquisitions,
+        });
+        fs::write(root.join("carry-report.json"), serde_json::to_vec(&report).unwrap()).unwrap();
+    }
+
+    /// The previous release opens the target's store (or refuses it whole) and
+    /// collects a fresh file. It records each file's rows and its own decision
+    /// before and after; the harness then checks them.
     fn holds_newer<S: TailSource>(
         name: &str,
         dir_var: &str,
         marker: &str,
-        scan: impl FnOnce(&Manifest, ScanIndex) -> (ScanIndex, Vec<PathBuf>),
+        scan: impl FnOnce(&Manifest, ScanIndex) -> (ScanIndex, Vec<PathBuf>, Vec<(PathBuf, String)>),
     ) {
         let root = PathBuf::from(std::env::var_os(dir_var).unwrap());
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
         let path = &manifest.index_path;
-        let before: BTreeMap<_, _> = manifest
+        let rows_before: BTreeMap<_, _> = manifest
             .tail_keys
             .iter()
             .map(|key| (key.as_str(), rows(path, key)))
             .collect();
-        let assert_untouched = |key: &str, reason: &str| {
-            assert!(
-                before[key] == rows(path, key),
-                "{name} ({reason}, {key}): the previous release rewrote a newer-format Tail file",
-            );
-        };
         let index = match ScanIndex::load(path) {
             Ok(index) => index,
             Err(error)
@@ -333,9 +420,14 @@ mod previous_release_per_file_probe {
                     )
                 }) =>
             {
-                for key in &manifest.tail_keys {
-                    assert_untouched(key, "store refused");
-                }
+                let files = rows_before
+                    .iter()
+                    .map(|(&key, before)| {
+                        let after = rows(path, key);
+                        (key.to_owned(), json!({ "before": { "rows": before }, "after": { "rows": after } }))
+                    })
+                    .collect();
+                write_report(&root, true, files, &[], &[]);
                 fs::write(
                     root.join("held.json"),
                     serde_json::to_vec(&manifest.tail_keys).unwrap(),
@@ -348,19 +440,11 @@ mod previous_release_per_file_probe {
                 panic!("previous release failed to open the {name} per-file carry store: {error:#}")
             }
         };
-        let held: BTreeMap<_, _> = before
+        let facts_before: BTreeMap<_, _> = rows_before
             .keys()
-            .copied()
-            .filter_map(|key| newer_format::<S>(&index, key, name).map(|reason| (key, reason)))
+            .map(|&key| (key, facts::<S>(&index, key, name)))
             .collect();
-        let (index, read) = scan(&manifest, index);
-        for (&key, reason) in &held {
-            assert_untouched(key, reason);
-            assert!(
-                !read.iter().any(|path| path == Path::new(key)),
-                "{name} ({reason}, {key}): the previous release read a newer-format Tail file"
-            );
-        }
+        let (index, read, acquisitions) = scan(&manifest, index);
         assert!(
             read.iter()
                 .any(|path| path == Path::new(&manifest.control_key)),
@@ -370,7 +454,19 @@ mod previous_release_per_file_probe {
             .expect("previous release can open the saved control checkpoint")
             .expect("previous release committed the control file's Tail head");
         assert!(!control.metadata_only);
-        let held_keys: Vec<_> = held.keys().copied().collect();
+        let mut files = serde_json::Map::new();
+        let mut held_keys = Vec::new();
+        for (&key, before) in &facts_before {
+            if before["facts"].get("held").is_some() {
+                held_keys.push(key);
+            }
+            let mut before = before.clone();
+            before["rows"] = json!(rows_before[key]);
+            let mut after = facts::<S>(&index, key, name);
+            after["rows"] = json!(rows(path, key));
+            files.insert(key.to_owned(), json!({ "before": before, "after": after }));
+        }
+        write_report(&root, false, files, &read, &acquisitions);
         fs::write(
             root.join("held.json"),
             serde_json::to_vec(&held_keys).unwrap(),
@@ -379,8 +475,18 @@ mod previous_release_per_file_probe {
         println!(
             "{marker}_HELD files_read={} files_held={}",
             read.len(),
-            held.len()
+            held_keys.len()
         );
+    }
+
+    fn acquisitions(scanner: &E2ScanFixture) -> Vec<(PathBuf, String)> {
+        scanner
+            .acquisitions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|read| (read.path.clone(), format!("{:?}", read.mode)))
+            .collect()
     }
 
     #[test]
@@ -406,7 +512,7 @@ mod previous_release_per_file_probe {
                 index
                     .save(&manifest.index_path)
                     .expect("previous release saves the completed per-file scan");
-                (index, scanner.paths())
+                (index, scanner.paths(), acquisitions(&scanner))
             },
         );
     }
@@ -433,18 +539,307 @@ mod previous_release_per_file_probe {
                 index
                     .save(&manifest.index_path)
                     .expect("previous release saves the completed per-file scan");
-                (index, scanner.paths())
+                (index, scanner.paths(), acquisitions(&scanner))
             },
         );
     }
 }
 '''
 
-# Each per-file leg: its label, the previous-release probe test, and its marker.
+# The previous release's own session-fact decision, `load::check_fact_tags`:
+# it keeps every page it reads or skips, and holds the file on any other
+# newer fact.
+FACT_PAGES_OWN_DECISION = r'''
+    fn fact_pages<S: TailSource>(
+        index: &ScanIndex,
+        key: &str,
+        head: &TailHead,
+        name: &str,
+    ) -> Result<BTreeMap<u64, Vec<u8>>, String> {
+        let mut pages = BTreeMap::new();
+        let checked = super::load::check_fact_tags(index, key, head, |page, bytes| {
+            pages.insert(page, bytes);
+        });
+        match checked {
+            Ok(()) => Ok(pages),
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<Hold>() == Some(&Hold::Future)) =>
+            {
+                Err("newer session fact".into())
+            }
+            Err(error) => {
+                panic!("previous release could not check the {name} session facts: {error:#}")
+            }
+        }
+    }
+'''
+
+# A source without `check_fact_tags` reads facts only through
+# `read_fact_page`, so a fact it cannot read holds the file.
+FACT_PAGES_READ = r'''
+    fn fact_pages<S: TailSource>(
+        index: &ScanIndex,
+        key: &str,
+        head: &TailHead,
+        name: &str,
+    ) -> Result<BTreeMap<u64, Vec<u8>>, String> {
+        let mut acc = SnapshotAccumulator::new(S::SOURCE);
+        S::decode_head(head.revision, &head.body, &mut acc).unwrap_or_else(|error| {
+            panic!("previous release decodes a supported {name} Tail head: {error:?}")
+        });
+        let mut pages = BTreeMap::new();
+        let mut held = None;
+        state_v2::load_tail(index, key, head, |collection, page, bytes| {
+            if collection == state_v2::Collection::SessionFacts {
+                match super::read_fact_page(page, &bytes, &mut acc) {
+                    Ok(()) => {}
+                    Err(super::ReconstructCause::Incompatible(_)) => {
+                        held = Some(format!("newer session fact at slot {page}"));
+                    }
+                    Err(error) => panic!(
+                        "previous release could not decode {name} session fact {page}: {error:?}"
+                    ),
+                }
+                pages.insert(page, bytes);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|error| {
+            panic!("previous release reads the committed {name} Tail pages: {error:#}")
+        });
+        held.map_or(Ok(pages), Err)
+    }
+'''
+
+# Each per-file leg: its label, the previous-release probe test, its marker and
+# the environment variable naming its carry folder.
 PER_FILE_LEGS = (
-    ("Claude", "holds_newer_tail_files", "PREVIOUS_RELEASE_PER_FILE"),
-    ("Codex", "holds_newer_codex_tail_files", "PREVIOUS_RELEASE_CODEX_PER_FILE"),
+    ("Claude", "holds_newer_tail_files", "PREVIOUS_RELEASE_PER_FILE",
+     "OTTTO_PER_FILE_CARRY_DIR"),
+    ("Codex", "holds_newer_codex_tail_files", "PREVIOUS_RELEASE_CODEX_PER_FILE",
+     "OTTTO_CODEX_PER_FILE_CARRY_DIR"),
 )
+
+# The one later session fact a skip-capable previous release reads past:
+# (fact kind, fact version). On its next checkpoint it drops that page.
+SKIPPED_FACT = (6, 1)
+
+# A held file keeps its reduction and every page. Its owner may still update
+# its upload-debt record, which writes only these, named in full:
+#   * rows of kind `tail.revision` (the revisions);
+#   * `tail.frag` rows whose owner is the revisions collection (a revision too
+#     long for one row);
+#   * inside `tail.head`, the parts in HEAD_DEBT_PARTS.
+# Every other row, including every `tail.page.*` row, and every other head part
+# (the reduction, its revision, every other membership entry, the
+# representation, inventory and job) must stay byte-identical.
+HELD_DEBT_ROW_KINDS = ("tail.revision",)
+# `Collection::Revisions` in state_v2/tail.rs, and its fragment owner id.
+REVISIONS_COLLECTION = 13
+REVISION_FRAGMENT_OWNER = REVISIONS_COLLECTION + 2
+HEAD_DEBT_PARTS = ("next_revision_id", "debt_summary", "revision_membership")
+HEAD_ENVELOPES = (1, 2)
+MEMBERSHIP_BYTES = 54
+DEBT_SUMMARY_BYTES = 15
+
+
+def decode_head(value):
+    """A Tail head's parts, from its logical bytes (state_v2/tail.rs
+    `encode_head`). Anything after the parts byte (inventory, job, write
+    generation, reduction) stays one opaque part."""
+    data = bytes.fromhex(value)
+    at = 0
+
+    def take(n):
+        nonlocal at
+        if at + n > len(data):
+            raise ValueError("short Tail head")
+        at += n
+        return data[at - n:at]
+
+    parts = {"revision": take(4).hex()}
+    membership = {}
+    for _ in range(take(1)[0]):
+        entry = take(MEMBERSHIP_BYTES)
+        if entry[0] in membership:
+            raise ValueError("repeated Tail membership entry")
+        membership[entry[0]] = entry.hex()
+    envelope = take(2)
+    if envelope[0] not in HEAD_ENVELOPES:
+        raise ValueError("unknown Tail head envelope")
+    parts["envelope"] = envelope.hex()
+    parts["next_revision_id"] = take(8).hex()
+    parts["debt_summary"] = take(DEBT_SUMMARY_BYTES).hex()
+    parts["parts"] = take(1).hex()
+    parts["rest"] = data[at:].hex()
+    parts["revision_membership"] = membership.pop(REVISIONS_COLLECTION, None)
+    parts["membership"] = membership
+    return parts
+
+
+def debt_row(row):
+    """Whether a row is upload-debt bookkeeping a held file may change."""
+    if row["kind"] in HELD_DEBT_ROW_KINDS:
+        return True
+    if row["kind"] != "tail.frag":
+        return False
+    # Fragment key: file digest (32), owner id (8), owner position (8).
+    key = bytes.fromhex(row["key"])
+    return len(key) == 48 and int.from_bytes(key[32:40], "big") == REVISION_FRAGMENT_OWNER
+
+
+def head_debt_only(old, new):
+    """None when two heads differ only in HEAD_DEBT_PARTS, else what differs."""
+    if not (old.get("head") and new.get("head")):
+        return ["undecoded head value"]
+    try:
+        old_parts, new_parts = decode_head(old["head"]), decode_head(new["head"])
+    except ValueError as error:
+        return [str(error)]
+    changed = [part for part in old_parts
+               if part not in HEAD_DEBT_PARTS and old_parts[part] != new_parts[part]]
+    return changed or None
+
+
+def row_changes(before, after, allow_debt):
+    """Rows that changed, as text, and how many debt rows changed. Without
+    `allow_debt` every row must be byte-identical."""
+    def identity(row):
+        return row["kind"], row["key"], row["position"]
+
+    old = {identity(row): row for row in before}
+    new = {identity(row): row for row in after}
+    changes, debt = [], 0
+    for at in sorted(set(old) | set(new)):
+        a, b = old.get(at), new.get(at)
+        if a is not None and b is not None and (a["columns"], a["value"]) == (b["columns"], b["value"]):
+            continue
+        label = f"{at[0]} key={at[1][:16]} position={at[2]}"
+        if allow_debt and debt_row(a or b):
+            debt += 1
+            continue
+        if allow_debt and at[0] == "tail.head" and a is not None and b is not None:
+            changed = head_debt_only(a, b)
+            if changed is None:
+                debt += 1
+                continue
+            changes.append(f"{label}: head parts changed beyond debt: {', '.join(changed)}")
+            continue
+        if a is None:
+            changes.append(f"{label}: added")
+        elif b is None:
+            changes.append(f"{label}: removed")
+        else:
+            changes.append(f"{label}: changed ({a['value'][:48]} -> {b['value'][:48]})")
+    return changes, debt
+
+
+def leb128_pair(value):
+    """The first two varints of a session-fact page: its kind and version."""
+    data, at, out = bytes.fromhex(value), 0, []
+    for _ in range(2):
+        number, shift = 0, 0
+        while True:
+            if at >= len(data) or shift > 63:
+                return None
+            byte = data[at]
+            at += 1
+            number |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                break
+        out.append(number)
+    return tuple(out)
+
+
+def skipped_fact(slot, value):
+    return int(slot) == SKIPPED_FACT[0] and leb128_pair(value) == SKIPPED_FACT
+
+
+def check_held(key, entry, read, modes):
+    """A held file: never read, and only its upload-debt record may change."""
+    problems = []
+    if key in read or modes:
+        problems.append(f"the previous release read a file it holds ({modes})")
+    changes, debt = row_changes(entry["before"]["rows"], entry["after"]["rows"], True)
+    return problems + changes, {"debt_rows_changed": debt}
+
+
+def check_kept(entry, modes):
+    """A file the previous release reads on: it progresses by a Tail read and
+    no Full, drops at most the skipped fact's page, and keeps every other
+    session-fact page byte-identical. A file it did not need to read changes
+    no more than a held file."""
+    before, after = entry["before"], entry["after"]
+    problems, counts = [], {"skipped_fact_pages_dropped": 0, "debt_rows_changed": 0}
+    old_pages = before["facts"]["pages"]
+    new_pages = after["facts"].get("pages")
+    if new_pages is None:
+        problems.append(f"held after the scan ({after['facts'].get('held')})")
+        new_pages = old_pages
+    for slot in sorted(set(old_pages) - set(new_pages), key=int):
+        if skipped_fact(slot, old_pages[slot]):
+            counts["skipped_fact_pages_dropped"] += 1
+        else:
+            problems.append(f"dropped session-fact page {slot} (kind, version "
+                            f"{leb128_pair(old_pages[slot])})")
+    for slot in sorted(set(new_pages) - set(old_pages), key=int):
+        problems.append(f"added session-fact page {slot}")
+    for slot in sorted(set(old_pages) & set(new_pages), key=int):
+        if old_pages[slot] != new_pages[slot]:
+            problems.append(f"changed session-fact page {slot}")
+    if any(mode.startswith("Full") for mode in modes):
+        problems.append(f"read in full ({modes})")
+    length, sealed = before.get("length"), before.get("sealed_offset")
+    grew = length is not None and (sealed is None or length > sealed)
+    if grew:
+        if not modes or any(mode != "Tail" for mode in modes):
+            problems.append(f"grew but was not read by Tail ({modes})")
+        progressed = after.get("sealed_offset")
+        if progressed is None or (sealed is not None and progressed <= sealed):
+            problems.append(f"checkpoint did not progress ({sealed} -> {progressed})")
+    else:
+        changes, counts["debt_rows_changed"] = row_changes(before["rows"], after["rows"], True)
+        problems.extend(changes)
+    return problems, counts
+
+
+def check_per_file_report(report):
+    """Every problem in one leg's report, and its counts."""
+    read = set(report["read"])
+    modes = {}
+    for path, mode in report["acquisitions"]:
+        modes.setdefault(path, []).append(mode)
+    failures = []
+    summary = {"files_held": 0, "files_kept": 0, "files_refused": 0,
+               "skipped_fact_pages_dropped": 0, "debt_rows_changed": 0}
+    for key, entry in sorted(report["files"].items()):
+        name = Path(key).name
+        if report["store_refused"]:
+            summary["files_refused"] += 1
+            problems, _ = row_changes(entry["before"]["rows"], entry["after"]["rows"], False)
+            counts = {}
+        elif "held" in entry["before"]["facts"]:
+            summary["files_held"] += 1
+            problems, counts = check_held(key, entry, read, modes.get(key, []))
+        else:
+            summary["files_kept"] += 1
+            problems, counts = check_kept(entry, modes.get(key, []))
+        for count, n in counts.items():
+            summary[count] += n
+        failures.extend(f"{name}: {problem}" for problem in problems)
+    return failures, summary
+
+
+def per_file_probe(old):
+    """The probe for the previous release's source, with how it decides a hold."""
+    load = old / "crates/ottto-service/src/snapshots/tail_source/load.rs"
+    if load.is_file() and re.search(r"\bfn check_fact_tags\b", load.read_text()):
+        return PER_FILE_PROBE.replace("__FACT_PAGES__", FACT_PAGES_OWN_DECISION), "check_fact_tags"
+    return PER_FILE_PROBE.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
+
 
 CAPABILITY = re.compile(r"\(\s*(\d+),")
 LAYOUT = re.compile(r"\(\s*(\d+|[A-Z_]+_LAYOUT),")
@@ -562,14 +957,16 @@ def main():
         tail_source = old / "crates/ottto-service/src/snapshots/tail_source.rs"
         if not tail_source.is_file():
             raise RuntimeError("previous-release per-file probe requires snapshots/tail_source.rs")
-        tail_source.write_text(tail_source.read_text() + PER_FILE_PROBE)
+        probe, classifier = per_file_probe(old)
+        print(f"per-file hold decision: the previous release's {classifier}", flush=True)
+        tail_source.write_text(tail_source.read_text() + probe)
         old_channel = channel(old)
         if old_channel != channel(repo):
             run(["rustup", "toolchain", "install", old_channel, "--profile", "minimal"])
         old_target = root / "old-target"
         old_env = dict(env, CARGO_TARGET_DIR=str(old_target), RUSTUP_TOOLCHAIN=old_channel)
         failed = []
-        for label, test, marker in PER_FILE_LEGS:
+        for label, test, marker, dir_var in PER_FILE_LEGS:
             try:
                 output = cargo_test(old, f"previous_release_per_file_probe::{test}", old_env, [])
             except subprocess.CalledProcessError as error:
@@ -582,6 +979,14 @@ def main():
                 continue
             if not re.search(rf"{marker}_(?:HELD|STORE_REFUSED)\b", output):
                 print(f"PER_FILE_LEG_FAILED {label}: no hold or refusal reported", flush=True)
+                failed.append(label)
+                continue
+            report = json.loads((Path(env[dir_var]) / "carry-report.json").read_text())
+            problems, summary = check_per_file_report(report)
+            print(f"PER_FILE_CHECK {label} " + " ".join(f"{k}={v}" for k, v in summary.items()),
+                  flush=True)
+            if problems:
+                print(f"PER_FILE_LEG_FAILED {label}:\n  " + "\n  ".join(problems), flush=True)
                 failed.append(label)
         if failed:
             raise RuntimeError("previous-release per-file probe failed for: " + ", ".join(failed))
@@ -603,8 +1008,9 @@ def main():
                    ["PER_FILE_CARRY_REUPGRADE_VERIFIED"], ignored=True)
         cargo_test(repo, "verify_codex_per_file_carry_reupgrade", env,
                    ["CODEX_PER_FILE_CARRY_REUPGRADE_VERIFIED"], ignored=True)
-        checks.extend(["per_file_hold_untouched", "per_file_reupgrade",
-                       "codex_per_file_hold_untouched", "codex_per_file_reupgrade"])
+        checks.extend(["per_file_hold_debt_only", "per_file_read_on_progress", "per_file_reupgrade",
+                       "codex_per_file_hold_debt_only", "codex_per_file_read_on_progress",
+                       "codex_per_file_reupgrade"])
         print(json.dumps({
             "status": "VERIFIED",
             "previous": args.previous,

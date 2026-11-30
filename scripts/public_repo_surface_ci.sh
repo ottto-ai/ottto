@@ -277,6 +277,7 @@ run_step P "test local autoreview helper" env PYTHONDONTWRITEBYTECODE=1 python3 
 run_step P "test money equivalence decoded-body comparison" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_money_equivalence.py
 run_step P "test runtime test split" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_ci_runtime_tests.py
 run_step P "test flaky test report" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_flaky_tests.py
+run_step P "test previous-release carry checks" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_previous_release_carry.py
 run_step P "test PR merge guard" bash scripts/test_pr_merge_when_mac_green.sh
 run_step P "test Mac batch helper" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_mac_batch.py
 run_step P "test move ledger check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_move_ledger.py
