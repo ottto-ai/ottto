@@ -3684,6 +3684,21 @@ fn mixed_route(
     mixed_route_acked(page, progress, mode, ack).0
 }
 
+/// A mixed page as it travels: ROOT patched under its saved head, and
+/// UNPATCHED as the scan emits a Claude file with no admitted content birth,
+/// with no cache rows (`reported_usage.rs` cache gate). The real prepare then
+/// leaves it headless and unpatched: class 0.
+fn mixed_sent(items: &[SnapshotItem], progress: &SnapshotUploadProgress) -> Vec<SnapshotItem> {
+    let mut scanned = items.to_vec();
+    for item in &mut scanned {
+        if item.source_session_id == UNPATCHED {
+            item.cache_observations = None;
+            item.cache_observations_state = None;
+        }
+    }
+    under_cas(&scanned, progress)
+}
+
 /// `mixed_route` against the receiver `respond`; also returns the ledger.
 fn mixed_route_acked(
     page: &Page,
@@ -3694,7 +3709,7 @@ fn mixed_route_acked(
     crate::snapshots::sampled_scan::transition_fixture::RouteResult,
     SnapshotUploadProgress,
 ) {
-    let sent = under_cas(&page.scan.snapshots, progress);
+    let sent = mixed_sent(&page.scan.snapshots, progress);
     let mut progress = progress.clone();
     progress
         .accepted_identity_buckets
@@ -3801,8 +3816,8 @@ fn mixed_class_page_is_equal_and_class_pure_on_every_route() {
         let warm = E2ScanFixture::capturing_identity();
         disk.begin(&warm, SnapshotSource::ClaudeCode);
         let mut progress = e2_progress();
-        // ROOT already holds a server head; UNPATCHED has none yet, so under
-        // a required head-CAS its body travels without cache rows.
+        // ROOT already holds a server head; UNPATCHED has none and travels
+        // as a class-0 body without cache rows.
         progress
             .accepted_cache_heads
             .insert(cache_session_key(ROOT), "d".repeat(64));
@@ -3810,7 +3825,7 @@ fn mixed_class_page_is_equal_and_class_pure_on_every_route() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = under_cas(&first.scan.snapshots, &progress);
+        let sent = mixed_sent(&first.scan.snapshots, &progress);
         assert!(sent
             .iter()
             .any(|item| item.source_session_id == ROOT && item.cache_observations.is_some()));
@@ -4248,7 +4263,7 @@ fn mixed_class_page_placement_survives_upgrade_and_restarts() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = under_cas(&first.scan.snapshots, &progress);
+        let sent = mixed_sent(&first.scan.snapshots, &progress);
         let (result, wire, _) = upload(&sent, &mut progress, ack);
         assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
         assert_eq!(wire.len(), 2, "one request per patch class");
