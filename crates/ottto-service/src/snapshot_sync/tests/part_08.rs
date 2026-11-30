@@ -362,7 +362,8 @@ fn codex_union_native_transport_restart(priority: bool, lose_member_after_ack: b
     let ack = serde_json::json!({"accepted":1,"sessions_reconciled":1,"session_ids":[],"disabled":false,
         "disabled_reason":null,"entity_ack_contract":"snapshot_entity_ack:v1","accepted_entities":[{
             "source_session_id":representative.source_session_id,"snapshot_fingerprint":representative.snapshot_fingerprint,
-            "occurrence_count":1,"body_witness_version":version,"body_witness_digest":snapshot_upload_body_witness(representative)}],
+            "occurrence_count":1,"body_witness_version":version,
+            "body_witness_digest":version.map(|_| snapshot_upload_body_witness(representative))}],
         "unchanged_entities":[],"rejected_entities":[],"conflict_entities":[]}).to_string();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();

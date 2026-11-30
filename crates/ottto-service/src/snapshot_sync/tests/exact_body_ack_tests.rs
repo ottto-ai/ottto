@@ -979,13 +979,14 @@ fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
                     },
                     |_| Ok(()),
                 );
-                assert_eq!(
-                    offered_again,
-                    offered
-                        .iter()
-                        .map(|item| item.snapshot_fingerprint.clone())
-                        .collect::<Vec<_>>()
-                );
+                // The uploader orders bodies by batch class; the set is what counts.
+                let mut expected = offered
+                    .iter()
+                    .map(|item| item.snapshot_fingerprint.clone())
+                    .collect::<Vec<_>>();
+                expected.sort();
+                offered_again.sort();
+                assert_eq!(offered_again, expected);
             }
         }
         if case == "failed save" {
