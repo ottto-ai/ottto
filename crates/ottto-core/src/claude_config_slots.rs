@@ -422,6 +422,23 @@ impl FileClaudeConfigSlotSettingsStore {
         )
     }
 
+    /// Admit a previously-created provisional managed root under its already
+    /// journaled opaque slot id. Browser authentication persists strong local
+    /// identity under this id before this atomic registry exposure.
+    pub fn register_managed_path_with_slot_id(
+        &self,
+        schema_version: u16,
+        slot_id: String,
+        config_dir: String,
+    ) -> Result<ClaudeAccountsStatusV1, ClaudeConfigSlotSettingsError> {
+        self.register_managed_path_with_slot_id_and_binding(
+            schema_version,
+            slot_id,
+            config_dir,
+            None,
+        )
+    }
+
     /// Same admission, also recording the verified account+organization the
     /// new slot is approved for in the same registry transaction.
     pub fn register_managed_path_with_slot_id_and_binding(
@@ -473,7 +490,6 @@ impl FileClaudeConfigSlotSettingsStore {
     /// daemon-owned transaction. Repeating an operation id returns the same
     /// slot and exact launch command, repairing a missing empty directory but
     /// never selecting a new path.
-    #[cfg(test)]
     pub fn prepare_managed_account(
         &self,
         schema_version: u16,
@@ -716,7 +732,6 @@ impl FileClaudeConfigSlotSettingsStore {
     /// custom slot. Unlike managed prepare, this never allocates or creates a
     /// path. The immutable operation binding makes restart, stop, and check
     /// use the same descriptor without relying on a caller-supplied path.
-    #[cfg(test)]
     pub fn begin_registered_slot_reconnect(
         &self,
         schema_version: u16,
