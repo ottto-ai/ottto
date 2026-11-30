@@ -1417,6 +1417,51 @@ mod tests {
         );
     }
 
+    /// Decodes the whole body, as a load does.
+    fn decodes<T: Durable>(bytes: &[u8]) -> Result<(), Corrupt> {
+        let mut d = Dec::new(bytes);
+        T::take(&mut d).and_then(|_| d.finish())
+    }
+
+    #[test]
+    fn decode_rejects_duplicates_but_accepts_unsorted_and_overlong_keys() {
+        for (bytes, expected) in [
+            (&[3, 3, 1, 2][..], Ok(())),      // unsorted unique
+            (&[3, 3, 1, 3], Err(Corrupt)),    // non-adjacent duplicate
+            (&[2, 1, 0x81, 0], Err(Corrupt)), // duplicate with overlong varint
+            (&[1, 0x81, 0], Ok(())),          // overlong singleton
+            (&[0xff; 10], Err(Corrupt)),      // length overflow
+        ] {
+            assert_eq!(decodes::<BTreeSet<u64>>(bytes), expected, "bytes={bytes:?}");
+        }
+        for (bytes, expected) in [
+            (&[3, 3, 0, 1, 0, 2, 0][..], Ok(())),
+            (&[3, 3, 0, 1, 0, 3, 0], Err(Corrupt)),
+            (&[2, 1, 0, 0x81, 0, 0], Err(Corrupt)),
+        ] {
+            assert_eq!(
+                decodes::<BTreeMap<u64, bool>>(bytes),
+                expected,
+                "bytes={bytes:?}"
+            );
+            assert_eq!(
+                decodes::<crate::owned_heap::OwnedMap<u64, bool>>(bytes),
+                expected,
+                "bytes={bytes:?}"
+            );
+        }
+        assert_eq!(decodes::<String>(&[1, 0xff]), Err(Corrupt)); // invalid UTF-8
+        assert_eq!(decodes::<std::path::PathBuf>(&[1, 0xff]), Err(Corrupt));
+        assert_eq!(decodes::<std::path::PathBuf>(&[1, b'a']), Ok(()));
+        assert_eq!(decodes::<bool>(&[2]), Err(Corrupt));
+        assert_eq!(decodes::<Option<u8>>(&[2]), Err(Corrupt));
+        assert_eq!(decodes::<u8>(&[0x80, 2]), Err(Corrupt));
+        assert_eq!(decodes::<i32>(&[0xff; 10]), Err(Corrupt));
+        assert_eq!(decodes::<std::num::NonZeroU64>(&[0]), Err(Corrupt));
+        assert_eq!(decodes::<&'static str>(&[0x7f]), Err(Corrupt));
+        assert_eq!(decodes::<ProbeKind>(&[0x7f]), Err(Corrupt));
+    }
+
     #[derive(Debug)]
     struct HContainers(crate::owned_heap::OwnedVec<Option<String>>);
     durable_struct!(HContainers(H hashes: crate::owned_heap::OwnedVec<Option<String>>));
