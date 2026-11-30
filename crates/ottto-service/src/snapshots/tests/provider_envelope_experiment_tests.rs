@@ -224,36 +224,6 @@ fn recovery_priority_scan(
 }
 
 #[test]
-fn recovery_selection_preserves_ordinary_order_and_page_limit() {
-    let fixture = SelectionFixture::new();
-    let mut rearmed = fixture.previous.clone();
-    let key = local_index_key(&fixture.paths[0]);
-    rearmed
-        .files
-        .get_mut(&key)
-        .unwrap()
-        .source_file_fingerprint
-        .clear();
-    rearmed.save_fixture(&fixture.index_path).unwrap();
-    let rearmed = ScanIndex::load(&fixture.index_path).unwrap();
-    assert!(rearmed.files[&key].source_file_fingerprint.is_empty());
-    let base = fixture.prepare(rearmed, 1);
-    assert_eq!(base.identified_candidates.len(), 1);
-    assert_eq!(base.identified_candidates[0].path, fixture.paths[1]);
-    let (index, scan) = finish(base);
-    assert_eq!(scan.scanned_file_count, 1);
-    assert_eq!(scan.snapshots.len(), 1);
-    assert!(index.files[&key].source_file_fingerprint.is_empty());
-    assert!(index
-        .traversal
-        .as_ref()
-        .unwrap()
-        .pending_candidates
-        .iter()
-        .any(|entry| entry.path == fixture.paths[0]));
-}
-
-#[test]
 fn recovery_priority_requires_scope_queued_debt_and_remaining_budget() {
     let fixture = SelectionFixture::new();
     let mut rearmed = fixture.previous.clone();
@@ -906,10 +876,13 @@ fn default_constructor_keeps_durable_recovery_debt_under_ordinary_census_order()
         .clear();
     index.save_fixture(&fixture.index_path).unwrap();
     let index = ScanIndex::load(&fixture.index_path).unwrap();
+    assert!(index.files[&key].source_file_fingerprint.is_empty());
     let base = fixture.prepare(index, 1);
+    assert_eq!(base.identified_candidates.len(), 1);
     assert_eq!(base.identified_candidates[0].path, fixture.paths[1]);
     let (mut index, scan) = finish(base);
     assert_eq!(scan.scanned_file_count, 1);
+    assert_eq!(scan.snapshots.len(), 1);
     assert!(index.files[&key].source_file_fingerprint.is_empty());
     assert!(index
         .traversal

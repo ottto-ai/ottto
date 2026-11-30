@@ -272,6 +272,13 @@ pub fn apply_upload_policy(
         item.session_artifacts
             .retain(crate::snapshots::session_artifact_accepted);
         fingerprint_needs_refresh |= item.session_artifacts.len() != links;
+        if item
+            .session_start
+            .as_deref_mut()
+            .is_some_and(|start| start.apply_mcp_upload_policy(policy.names()))
+        {
+            item.session_start = None;
+        }
         if !policy.names() {
             fingerprint_needs_refresh |= hide_names(item);
         }

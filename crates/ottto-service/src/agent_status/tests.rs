@@ -1278,11 +1278,8 @@ fn claude_worker_receipt_reconciliation_success_changes_only_existing_metadata_p
 #[test]
 #[serial]
 fn claude_worker_receipt_survives_next_blocked_collection_roundtrip() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-worker-receipt-{}",
-        std::process::id()
-    ));
-    fs::create_dir(&root).expect("new isolated fixture root");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-receipt");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
@@ -1314,7 +1311,6 @@ fn claude_worker_receipt_survives_next_blocked_collection_roundtrip() {
     );
     assert_eq!(status.access_expires_at, slot.collection.access_expires_at);
     assert_eq!(status.state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1476,11 +1472,8 @@ fn claude_worker_receipt_blocked_retention_requires_complete_fence_and_local_clo
 #[serial]
 fn claude_worker_receipt_stale_clone_worker_batch_interleaving_is_fenced_at_lock_time() {
     use ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION;
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-worker-interleaving-{}",
-        std::process::id()
-    ));
-    fs::create_dir(&root).unwrap();
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-interleaving");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
@@ -1566,18 +1559,14 @@ fn claude_worker_receipt_stale_clone_worker_batch_interleaving_is_fenced_at_lock
         "unavailable registration is surfaced, never unsafe retention success"
     );
     assert_eq!(read_persisted_claude_slot_collection_state().slots, before);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 #[serial]
 fn claude_worker_receipt_publication_respects_controls_rebind_and_removal() {
     use ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION;
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-worker-publication-{}",
-        std::process::id()
-    ));
-    fs::create_dir(&root).expect("new isolated fixture root");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-publication");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
@@ -1662,7 +1651,6 @@ fn claude_worker_receipt_publication_respects_controls_rebind_and_removal() {
         serde_json::to_value(read_persisted_claude_slot_collection_state()).unwrap(),
         serde_json::to_value(removed).unwrap()
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// An admitted fresh login whose first quota read is unavailable must still
@@ -1900,12 +1888,8 @@ fn snapshot_selection_follows_health_first_canonical_anchor() {
 #[serial]
 fn claude_worker_needs_login_receipt_presents_saved_needs_login_through_real_paths() {
     use ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION;
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-worker-needs-login-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir(&root).expect("new isolated fixture root");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-needs-login");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
@@ -2013,21 +1997,17 @@ fn claude_worker_needs_login_receipt_presents_saved_needs_login_through_real_pat
     );
     persist_one_claude_slot_collection_state(&slot.slot_id, &blocked).unwrap();
     assert_eq!(saved().state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 #[serial]
 fn claude_valid_access_reconciliation_uses_locked_current_state_and_cannot_recreate_removed_slot() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-valid-access-reconcile-{}",
-        std::process::id()
-    ));
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-valid-access-reconcile");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
     );
-    fs::create_dir_all(&root).unwrap();
     let (slot, upkeep, proof, now) = valid_access_reconciliation_fixture();
     persist_one_claude_slot_collection_state(&slot.slot_id, &slot.collection).unwrap();
     let update = |previous: Option<&ClaudeConfigSlotCollectionStatusV1>| {
@@ -2063,7 +2043,6 @@ fn claude_valid_access_reconciliation_uses_locked_current_state_and_cannot_recre
     assert!(!read_persisted_claude_slot_collection_state()
         .slots
         .contains_key(&slot.slot_id));
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// Synthetic Claude and Codex agent-status snapshots exactly as the
@@ -2178,9 +2157,8 @@ fn raw_provider_id_backend_wire_fixture_matches_collector_upload() {
 #[test]
 #[serial]
 fn claude_registered_slots_fan_out_full_usage_without_cross_account_mixing() {
-    let root =
-        std::env::temp_dir().join(format!("ottto-claude-multi-account-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-multi-account");
+    let root = scratch_dir.to_path_buf();
     let home = root.join("home");
     let support = root.join("support");
     let bin = root.join("bin");
@@ -2855,15 +2833,13 @@ exit 1
             .iter()
             .any(|diagnostic| diagnostic.code == CLAUDE_OTTTO_SIGNED_IN));
     }
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 #[serial]
 fn claude_default_and_custom_rotation_during_auth_fail_closed() {
-    let root =
-        std::env::temp_dir().join(format!("ottto-claude-slot-rotation-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-slot-rotation");
+    let root = scratch_dir.to_path_buf();
     let home = root.join("home");
     let support = root.join("support");
     let custom = root.join("custom");
@@ -3005,16 +2981,13 @@ exit 44
         fs::read_to_string(claude_slot_collection_state_path()).expect("read rotation local state");
     assert!(!persisted.contains("test-captured-value"));
     assert!(!persisted.contains(root.to_string_lossy().as_ref()));
-
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 #[serial]
 fn run_command_capture_drains_large_stdout_before_waiting() {
-    let dir = std::env::temp_dir().join(format!("ottto-command-capture-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-command-capture");
+    let dir = scratch_dir.to_path_buf();
     let executable = dir.join("large-output");
     std::fs::write(
         &executable,
@@ -3032,19 +3005,13 @@ fn run_command_capture_drains_large_stdout_before_waiting() {
 
     assert!(output.success, "{output:?}");
     assert_eq!(output.stdout.len(), 200000);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 #[serial]
 fn run_command_capture_timeout_does_not_wait_on_inherited_pipe() {
-    let dir = std::env::temp_dir().join(format!(
-        "ottto-command-capture-held-pipe-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-command-capture-held-pipe");
+    let dir = scratch_dir.to_path_buf();
     let executable = dir.join("held-pipe");
     std::fs::write(&executable, "#!/bin/sh\n(sh -c 'sleep 2') &\nsleep 30\n")
         .expect("write executable");
@@ -3063,8 +3030,6 @@ fn run_command_capture_timeout_does_not_wait_on_inherited_pipe() {
         started.elapsed() < Duration::from_secs(2),
         "timeout path must not block on a descendant-held stdout pipe"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -5591,9 +5556,8 @@ for line in sys.stdin:
 #[test]
 #[serial]
 fn codex_app_server_reader_keeps_stdin_open_until_async_response() {
-    let dir = std::env::temp_dir().join(format!("ottto-app-server-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-app-server");
+    let dir = scratch_dir.to_path_buf();
     write_fake_codex_app_server(&dir);
 
     let _guard = EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", dir.as_os_str().to_os_string());
@@ -5612,8 +5576,6 @@ fn codex_app_server_reader_keeps_stdin_open_until_async_response() {
     );
     let refreshes = std::fs::read_to_string(dir.join("refresh.log")).expect("refresh log");
     assert_eq!(refreshes.lines().collect::<Vec<_>>(), ["false"]);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// [regress] The limits probe never forces a token refresh: on a registered
@@ -5623,9 +5585,8 @@ fn codex_app_server_reader_keeps_stdin_open_until_async_response() {
 #[test]
 #[serial]
 fn codex_probe_never_forces_a_refresh_on_any_home() {
-    let dir = std::env::temp_dir().join(format!("ottto-app-server-refresh-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-app-server-refresh");
+    let dir = scratch_dir.to_path_buf();
     write_fake_codex_app_server(&dir);
     // While `dir/hang` exists the fake logs `account/read` and never answers.
     let helper = dir.join("fake_codex.py");
@@ -5700,7 +5661,6 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
         ["false"; 5],
         "lapsed slot, live slot, default home, timed out, after the timeout"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A fake Codex whose `debug models --bundled` prints `dir/bundled.json`,
@@ -6405,9 +6365,8 @@ fn codex_probe_runs_count_sent_provider_requests_even_when_they_fail() {
 #[test]
 #[serial]
 fn codex_slots_pin_sqlite_home_and_drop_all_ambient_credentials() {
-    let dir = std::env::temp_dir().join(format!("ottto-codex-exact-home-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-codex-exact-home");
+    let dir = scratch_dir.to_path_buf();
     let executable = dir.join("codex");
     std::fs::write(
         &executable,
@@ -6455,7 +6414,6 @@ fn codex_slots_pin_sqlite_home_and_drop_all_ambient_credentials() {
         default_style_output.stdout,
         format!("{}|{}|", second_home.display(), second_home.display())
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -10225,12 +10183,8 @@ fn claude_max_tier_ignores_non_max_plans_and_orgs() {
 
 #[test]
 fn claude_desktop_metadata_observations_split_current_desktop_account() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-desktop-profile-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("create root");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-profile");
+    let root = scratch_dir.to_path_buf();
     std::fs::write(
         root.join("config.json"),
         r#"{"lastKnownAccountUuid":"desktop-account-current"}"#,
@@ -10343,8 +10297,6 @@ fn claude_desktop_metadata_observations_split_current_desktop_account() {
         })
         .expect("old desktop observation");
     assert_eq!(old.is_current, Some(false));
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -10389,12 +10341,10 @@ fn write_desktop_file(path: &Path, body: &str, modified_secs: u64) {
 /// Desktop session folders with exact, imported, tied, copied and
 /// non-UUID cases and agent-mode labels; every file long settled.
 fn write_claude_desktop_pairs_fixture(root: &Path) {
-    let _ = std::fs::remove_dir_all(root);
     let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let (current, other, imported, tied) = (uuid(1), uuid(2), uuid(3), uuid(4));
     let (org_x, org_y, org_z, org_w) = (uuid(11), uuid(12), uuid(13), uuid(14));
     let (contested, agent_copied) = (uuid(5), uuid(6));
-    std::fs::create_dir_all(root).expect("create root");
     std::fs::write(
         root.join("config.json"),
         format!(r#"{{"lastKnownAccountUuid":"{current}"}}"#),
@@ -10492,8 +10442,8 @@ fn write_claude_desktop_pairs_fixture(root: &Path) {
 
 #[test]
 fn claude_desktop_pairs_are_exact_native_uuid_folders() {
-    let root =
-        std::env::temp_dir().join(format!("ottto-claude-desktop-pairs-{}", std::process::id()));
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-pairs");
+    let root = scratch_dir.to_path_buf();
     write_claude_desktop_pairs_fixture(&root);
     let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let (current, other) = (uuid(1), uuid(2));
@@ -10552,8 +10502,6 @@ fn claude_desktop_pairs_are_exact_native_uuid_folders() {
         .observations
         .iter()
         .any(|observation| observation.account_id.as_deref() == Some("legacy-account")));
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Scans `root` through `cache`, asserts the result equals a scan with an
@@ -10591,28 +10539,22 @@ fn claude_desktop_cached_scan_reads(
 /// [regress] Every Claude status pass read every Desktop session file whole.
 #[test]
 fn claude_desktop_metadata_cache_unchanged_pass_reads_zero_bytes() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-desktop-cache-unchanged-{}",
-        std::process::id()
-    ));
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-cache-unchanged");
+    let root = scratch_dir.to_path_buf();
     write_claude_desktop_pairs_fixture(&root);
     let mut cache = ClaudeDesktopMetadataCache::default();
 
     let (attempts, bytes) = claude_desktop_cached_scan_reads(&root, &mut cache);
     assert!(attempts > 0 && bytes > 0);
     assert_eq!(claude_desktop_cached_scan_reads(&root, &mut cache), (0, 0));
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 /// [behaviour] Only new or changed Desktop session files are read again;
 /// deleted files and files written too recently to compare are not kept.
 #[test]
 fn claude_desktop_metadata_cache_rereads_only_changed_files() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-desktop-cache-changed-{}",
-        std::process::id()
-    ));
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-cache-changed");
+    let root = scratch_dir.to_path_buf();
     write_claude_desktop_pairs_fixture(&root);
     let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let file = |account: u32, org: u32, name: &str| {
@@ -10654,8 +10596,6 @@ fn claude_desktop_metadata_cache_rereads_only_changed_files() {
     assert_eq!(claude_desktop_cached_scan_reads(&root, &mut cache).0, 1);
     assert_eq!(claude_desktop_cached_scan_reads(&root, &mut cache).0, 1);
     assert!(!cache.code.contains_key(&new_file));
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -11141,12 +11081,9 @@ fn claude_oauth_usage_cache_is_not_served_across_accounts() {
     // second account replaced the first while the machine-global cache kept
     // the first account's numbers. Account A's weekly window rendered under account
     // B's Team subscription, complete with A's reset boundary.
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-usage-cache-account-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir =
+        crate::test_scratch::ScratchDir::new("ottto-claude-oauth-usage-cache-account");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11243,19 +11180,13 @@ fn claude_oauth_usage_cache_is_not_served_across_accounts() {
         claude_oauth_usage_cache_path(&account_a, organization_a),
         claude_oauth_usage_cache_path(&account_b, organization_b)
     );
-
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 #[test]
 #[serial]
 fn same_account_two_organizations_have_independent_state_and_admission() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-composite-state-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-composite-state");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11288,18 +11219,14 @@ fn same_account_two_organizations_have_independent_state_and_admission() {
     );
     assert!(read_claude_oauth_usage_breaker(account, organization_a, fingerprint).is_some());
     assert!(read_claude_oauth_usage_breaker(account, organization_b, fingerprint).is_none());
-    let _ = fs::remove_dir_all(support_dir);
 }
 
 #[test]
 #[serial]
 fn missing_token_serves_exact_two_hour_cache_stale_past_open_breaker() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-no-token-stale-cache-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir =
+        crate::test_scratch::ScratchDir::new("ottto-claude-oauth-no-token-stale-cache");
+    let support_dir = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11363,7 +11290,6 @@ fn missing_token_serves_exact_two_hour_cache_stale_past_open_breaker() {
         calls_before,
         "a missing token must never admit a provider call"
     );
-    let _ = fs::remove_dir_all(support_dir);
 }
 
 #[test]
@@ -11619,12 +11545,8 @@ fn concurrent_legacy_cache_migration_is_single_copy_and_owner_only() {
 #[test]
 #[serial]
 fn cache_and_breaker_writes_are_atomic_owner_only_and_symlink_safe() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-state-atomic-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-state-atomic");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11707,18 +11629,14 @@ fn cache_and_breaker_writes_are_atomic_owner_only_and_symlink_safe() {
             .into_owned();
         assert!(!name.contains(".tmp."), "orphaned atomic temp file: {name}");
     }
-    let _ = fs::remove_dir_all(support_dir);
 }
 
 #[test]
 #[serial]
 fn concurrent_cache_writes_leave_one_complete_account_document() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-cache-concurrent-write-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir =
+        crate::test_scratch::ScratchDir::new("ottto-claude-oauth-cache-concurrent-write");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11752,7 +11670,6 @@ fn concurrent_cache_writes_leave_one_complete_account_document() {
         cache.next_refresh_after_epoch_seconds,
         cache.observed_at_epoch_seconds + 100
     );
-    let _ = fs::remove_dir_all(support_dir);
 }
 
 #[test]
@@ -11805,12 +11722,8 @@ fn claude_oauth_usage_breaker_opens_on_each_trigger_class() {
 #[test]
 #[serial]
 fn claude_oauth_usage_breaker_state_is_scoped_and_resettable() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-breaker-state-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-breaker-state");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11844,19 +11757,13 @@ fn claude_oauth_usage_breaker_state_is_scoped_and_resettable() {
     assert!(
         read_claude_oauth_usage_breaker("account-a", "organization-a", "fingerprint-a").is_none()
     );
-
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 #[test]
 #[serial]
 fn concurrent_breaker_failures_are_one_account_transaction_without_lost_updates() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-breaker-concurrent-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-breaker-concurrent");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11887,18 +11794,13 @@ fn concurrent_breaker_failures_are_one_account_transaction_without_lost_updates(
     .expect("concurrent breaker");
     assert_eq!(breaker.auth_failures, WORKERS as u32);
     assert_eq!(emitted.len(), 1, "open transition should emit exactly once");
-    let _ = fs::remove_dir_all(support_dir);
 }
 
 #[test]
 #[serial]
 fn claude_oauth_usage_breaker_alerts_once_and_then_skips_the_network() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-breaker-alert-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-breaker-alert");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -11952,8 +11854,6 @@ fn claude_oauth_usage_breaker_alerts_once_and_then_skips_the_network() {
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code == "claude_oauth_usage_circuit_open"));
-
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 #[test]
@@ -11992,12 +11892,8 @@ fn claude_oauth_usage_transient_errors_do_not_count_toward_the_breaker() {
 #[test]
 #[serial]
 fn claude_oauth_usage_sentinel_disables_the_network_read() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-off-switch-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-off-switch");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -12077,19 +11973,13 @@ fn claude_oauth_usage_sentinel_disables_the_network_read() {
         provider_calls_before,
         "the off-switch and cache-only resume must never admit a provider call"
     );
-
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 #[test]
 #[serial]
 fn refreshed_credential_clears_only_the_auth_breaker() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-auth-breaker-clear-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-auth-breaker-clear");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -12131,8 +12021,6 @@ fn refreshed_credential_clears_only_the_auth_breaker() {
     let rate_limited = read_claude_oauth_usage_breaker(&account, "organization-rate", &fingerprint)
         .expect("a sustained 429 is about the endpoint and keeps its cool-down");
     assert!(claude_oauth_usage_breaker_is_open(&rate_limited, now));
-
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 fn single_caller_test_support_dir(name: &str) -> PathBuf {
@@ -13417,12 +13305,8 @@ fn claude_statusline_sample_refuses_unknown_resolution() {
 #[test]
 #[serial]
 fn claude_statusline_quota_is_not_served_across_accounts() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-statusline-account-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-statusline-account");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -13502,8 +13386,6 @@ fn claude_statusline_quota_is_not_served_across_accounts() {
         collect_claude_statusline_quota_windows(&account_a, &[]).expect("collect"),
         ClaudeStatusLineQuota::NotObserved
     );
-
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 #[test]
@@ -15830,12 +15712,8 @@ fn claude_slot_with_fresh_meters_stays_fresh_when_a_credit_section_is_stale() {
 #[test]
 #[serial]
 fn claude_status_lane_wakes_for_a_reset_read_behind_the_spacing_gate() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-reset-read-wake-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&support_dir);
-    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-reset-read-wake");
+    let support_dir = scratch_dir.to_path_buf();
     let _guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         support_dir.as_os_str().to_os_string(),
@@ -15899,7 +15777,6 @@ fn claude_status_lane_wakes_for_a_reset_read_behind_the_spacing_gate() {
         claude_next_reset_read_at(&collection, reset + delay + 200),
         None
     );
-    let _ = std::fs::remove_dir_all(&support_dir);
 }
 
 #[test]
@@ -16237,16 +16114,12 @@ fn degraded_claude_slot_witness_is_meterless_planless_and_account_deduplicated()
 #[test]
 #[serial]
 fn degraded_claude_slot_witness_retains_only_the_same_slots_strong_binding() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-quota-access-witness-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-quota-access-witness");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
     );
-    fs::create_dir_all(&root).expect("support root");
     let config_dir = root.join("exact-config");
     fs::create_dir_all(&config_dir).expect("config dir");
     let write_identity = |account: &str, organization: &str| {
@@ -16449,7 +16322,6 @@ fn degraded_claude_slot_witness_retains_only_the_same_slots_strong_binding() {
     );
     assert_eq!(default_failed.account_identifier_hash, None);
     assert_eq!(default_failed.organization_identifier_hash, None);
-    let _ = fs::remove_dir_all(root);
 }
 
 /// [regress] Approved A, then a race: ending on A keeps A and only retries;
@@ -16457,9 +16329,8 @@ fn degraded_claude_slot_witness_retains_only_the_same_slots_strong_binding() {
 #[test]
 #[serial]
 fn claude_race_keeps_the_same_owner_and_flags_a_switch() {
-    let root =
-        std::env::temp_dir().join(format!("ottto-claude-race-switch-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-race-switch");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
@@ -16514,7 +16385,6 @@ fn claude_race_keeps_the_same_owner_and_flags_a_switch() {
     );
     assert_eq!(switched.account_identifier_hash, None);
     assert_eq!(switched.organization_identifier_hash, None);
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -16744,16 +16614,12 @@ fn advisory_upkeep_never_overwrites_a_successful_fresh_collection() {
 #[test]
 #[serial]
 fn paused_upkeep_retains_previous_safe_deadlines_without_a_credential_read() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-paused-deadlines-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-paused-deadlines");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
     );
-    fs::create_dir_all(&root).expect("support root");
     let slot_id = "claude_slot_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     write_persisted_claude_slot_collection_state(&PersistedClaudeSlotCollectionStateV1 {
         schema_version: CLAUDE_CONFIG_SLOT_COLLECTION_STATE_SCHEMA_VERSION,
@@ -16799,22 +16665,17 @@ fn paused_upkeep_retains_previous_safe_deadlines_without_a_credential_read() {
         status.state,
         ClaudeConfigSlotCollectionStateV1::CollectionPaused
     );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 #[serial]
 fn exact_full_slot_persistence_atomically_clears_matching_unresolved_account() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-unresolved-clear-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-unresolved-clear");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
     );
-    fs::create_dir_all(&root).expect("support root");
     write_persisted_claude_slot_collection_state(&PersistedClaudeSlotCollectionStateV1 {
         schema_version: CLAUDE_CONFIG_SLOT_COLLECTION_STATE_SCHEMA_VERSION,
         slots: BTreeMap::new(),
@@ -16850,22 +16711,17 @@ fn exact_full_slot_persistence_atomically_clears_matching_unresolved_account() {
             .is_empty(),
         "the same Complete response must not retain a stale unresolved warning"
     );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 #[serial]
 fn stale_bulk_persistence_cannot_resurrect_exactly_resolved_account() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-unresolved-stale-bulk-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-unresolved-stale-bulk");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
     );
-    fs::create_dir_all(&root).expect("support root");
     let config_dir = root.join("registered-account");
     fs::create_dir_all(&config_dir).expect("registered config dir");
     let status = FileClaudeConfigSlotSettingsStore::default()
@@ -16920,7 +16776,6 @@ fn stale_bulk_persistence_cannot_resurrect_exactly_resolved_account() {
             .is_empty(),
         "a delayed bulk writer must subtract newer full proof under its lock"
     );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -16951,12 +16806,8 @@ fn claude_collection_attempt_lock_child() {
 #[test]
 #[serial]
 fn claude_collection_attempt_lock_is_cross_process_and_account_scoped() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-attempt-process-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("root");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-attempt-process");
+    let root = scratch_dir.to_path_buf();
     let ready = root.join("ready");
     let release = root.join("release");
     let executable = std::env::current_exe().expect("test executable");
@@ -16989,18 +16840,14 @@ fn claude_collection_attempt_lock_is_cross_process_and_account_scoped() {
     assert!(contender.success());
     fs::write(&release, b"release").expect("release holder");
     assert!(holder.wait().expect("wait holder").success());
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 #[serial]
 fn scheduled_collection_and_exact_check_share_one_account_provider_admission() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let root = std::env::temp_dir().join(format!(
-        "ottto-claude-attempt-shared-paths-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-attempt-shared-paths");
+    let root = scratch_dir.to_path_buf();
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
         root.as_os_str().to_os_string(),
@@ -17027,7 +16874,6 @@ fn scheduled_collection_and_exact_check_share_one_account_provider_admission() {
     release_tx.send(()).expect("release scheduled");
     scheduled.join().expect("join scheduled");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
-    let _ = fs::remove_dir_all(root);
 }
 
 /// One registered slot on throwaway HOME/support dirs with a fake `claude`

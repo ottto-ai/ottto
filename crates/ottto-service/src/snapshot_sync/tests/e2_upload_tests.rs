@@ -159,38 +159,13 @@ fn e2_family_byte_boundary_is_one_batch_at_two_mib_and_split_above() {
     );
 }
 
+/// [behaviour] Items with no literal family pack like the plain packer:
+/// fifty per batch, and the upload completes.
 #[test]
-fn e2_gate_off_batches_equal_the_plain_packer() {
-    // No literal family: the family-aware packer is the plain packer.
+fn items_without_a_family_pack_fifty_per_batch() {
     let items = (0..120).rev().map(plain_item).collect::<Vec<_>>();
     let (result, batches) = upload_families(&items, &mut test_upload_progress(), accept_all);
     assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-    let mut plain = Vec::new();
-    let mut accepted = 0;
-    upload_resumable_batches_with_literal_families(
-        &items,
-        &unique_poison_scope(),
-        &mut test_upload_progress(),
-        &mut accepted,
-        |item| item.fingerprint.as_str(),
-        |item| item.fingerprint.clone(),
-        |item| Some(item.session.as_str()),
-        |item| item.class,
-        |_| None,
-        &mut InplaceRetryBudget::default(),
-        |batch| {
-            plain.push(
-                batch
-                    .iter()
-                    .map(|item| item.session.clone())
-                    .collect::<Vec<_>>(),
-            );
-            Ok(accept_batch_with(batch, |item| item.fingerprint.as_str()))
-        },
-        |_| Ok(()),
-    )
-    .unwrap();
-    assert_eq!(batches, plain);
     assert_eq!(
         batches.iter().map(Vec::len).collect::<Vec<_>>(),
         vec![50, 50, 20]

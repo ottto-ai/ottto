@@ -420,9 +420,6 @@ pub(super) fn check_fact_tags(
         |_, page, bytes| {
             match super::Fact::tag(page, &mut super::Dec::new(&bytes)) {
                 Ok(_) => keep(page, bytes),
-                Err(ReconstructCause::Incompatible(_)) if super::ignored_fact(page, &bytes) => {
-                    keep(page, bytes)
-                }
                 Err(ReconstructCause::Incompatible(_)) => return Err(Hold::Future.into()),
                 Err(_) => corrupt = true,
             }
@@ -514,19 +511,9 @@ fn stored<S: TailSource>(
     let mut base = TailBase::new(&head.body).with_write_generation(head.write_generation);
     let mut failed = None;
     let mut page_bytes = 0u64;
-    // A later build's fact this build skips: observed in the base, so the
-    // next write drops it, and left out of the stored fact count.
-    let mut ignored = 0u64;
     let mut visit = |collection, page, bytes: Vec<u8>| {
         page_bytes = page_bytes.saturating_add(bytes.len() as u64);
-        let skip = collection == Collection::SessionFacts && super::ignored_fact(page, &bytes);
-        ignored += u64::from(skip);
-        let decoded = if skip {
-            Ok(())
-        } else {
-            S::decode_page(collection, page, &bytes, &mut acc)
-        };
-        decoded
+        S::decode_page(collection, page, &bytes, &mut acc)
             .and_then(|()| base.observe::<S>(collection, page, &bytes))
             .map_err(|cause| {
                 failed = Some(cause);
@@ -558,13 +545,7 @@ fn stored<S: TailSource>(
         .table
         .iter()
         .filter(|(c, _)| **c != state_v2::Collection::Revisions)
-        .map(|(c, m)| {
-            let mut meta = m.meta;
-            if *c == Collection::SessionFacts {
-                meta.elements = meta.elements.saturating_sub(ignored);
-            }
-            (*c, meta)
-        })
+        .map(|(c, m)| (*c, m.meta))
         .collect();
     S::validate_loaded(&acc, &table).map_err(Miss::Reconstruct)?;
     super::job_template::restore_job(&head, fresh, &mut acc);

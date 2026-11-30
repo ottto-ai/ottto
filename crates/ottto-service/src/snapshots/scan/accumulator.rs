@@ -847,17 +847,9 @@ impl SnapshotAccumulator {
         self.dropped_usage_record_count = self.dropped_usage_record_count.saturating_add(1);
     }
 
-    /// Replace the running requested tier from one in-epoch thread-settings
-    /// snapshot. Only an explicit non-default tier sets it; anything else
-    /// clears it, adds no `service_tier` and prices as standard, so an earlier
-    /// Fast never outlives its replacement. Pre-epoch and undated events change
-    /// nothing: a record saved before the release holds no tier, so counting
-    /// them would make a Full differ from its restored Tail.
-    pub(in crate::snapshots) fn note_codex_thread_settings(
-        &mut self,
-        value: &Value,
-        timestamp: Option<&str>,
-    ) {
+    /// Replace the running requested tier from one thread-settings snapshot.
+    /// An explicit non-default tier sets it. Other snapshots clear it.
+    pub(in crate::snapshots) fn note_codex_thread_settings(&mut self, value: &Value) {
         if !string_eq_at(value, &["type"], "event_msg")
             || !string_eq_at(value, &["payload", "type"], "thread_settings_applied")
         {
@@ -872,9 +864,6 @@ impl SnapshotAccumulator {
         if tier.is_some() {
             crate::local_resource_diagnostics::codex_non_default_thread_tier();
         }
-        if !in_codex_forward_evidence_epoch(timestamp) {
-            return;
-        }
         let context = &mut self.current_selector.context;
         match tier {
             Some(tier) => {
@@ -886,19 +875,14 @@ impl SnapshotAccumulator {
         }
     }
 
-    /// Stamp one in-epoch request with its requested-tier estimate. Runs after
+    /// Stamp a request with its requested-tier estimate. Runs after
     /// the protected replay, whose tier wins; the replay never sees this stamp,
     /// so it files no applied-tier receipt.
-    pub(in crate::snapshots) fn stamp_codex_thread_tier(
-        &self,
-        selector: &mut SelectorCapture,
-        timestamp: Option<&str>,
-    ) {
+    pub(in crate::snapshots) fn stamp_codex_thread_tier(&self, selector: &mut SelectorCapture) {
         let Some(tier) = self.current_selector.context.get(CODEX_THREAD_TIER) else {
             return;
         };
-        if in_codex_forward_evidence_epoch(timestamp)
-            && !selector.context.contains_key("service_tier")
+        if !selector.context.contains_key("service_tier")
             && !self.current_selector.context.contains_key("service_tier")
         {
             selector.insert("service_tier", tier.clone(), "derived_from_thread_settings");

@@ -342,7 +342,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
     codex_workspace_content(value, accumulator);
     let selector = codex_selector_from_line(value);
     accumulator.set_selector(selector.clone());
-    accumulator.note_codex_thread_settings(value, timestamp.as_deref());
+    accumulator.note_codex_thread_settings(value);
     if let Some(effort) = codex_reasoning_effort(value) {
         accumulator.latest_reasoning_effort = Some(effort);
     }
@@ -468,7 +468,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
                 accumulator.latest_turn_id.as_deref(),
             )
         });
-        accumulator.stamp_codex_thread_tier(&mut usage_selector, timestamp.as_deref());
+        accumulator.stamp_codex_thread_tier(&mut usage_selector);
         // Stamp this response's long-context price bucket on the same per-line
         // selector, after the tier replay key above (which must not change): a
         // prompt over the model's provider line bills the whole request at the
@@ -479,9 +479,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
                 .as_deref()
                 .or(accumulator.latest_model.as_deref())
                 .zip(context_tokens)
-                .and_then(|(model, prompt_tokens)| {
-                    provider_context_bucket(model, prompt_tokens, timestamp.as_deref())
-                });
+                .and_then(|(model, prompt_tokens)| provider_context_bucket(model, prompt_tokens));
             if let Some(bucket) = bucket {
                 usage_selector.insert(
                     "context_bucket",

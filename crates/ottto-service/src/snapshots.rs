@@ -170,8 +170,7 @@ mod compaction_events;
 pub(crate) use compaction_events::bounded_compaction_events;
 pub use compaction_events::SnapshotCompactionEvent;
 pub(crate) use compaction_events::{
-    clear_counted_request_positions, clear_start_tokens, has_counted_request_positions,
-    has_start_tokens,
+    clear_counted_request_positions, has_counted_request_positions,
 };
 use compaction_events::{ClaudeCompactionTrigger, CodexCompactionSizes, CountedRequests};
 #[cfg(test)]
@@ -196,6 +195,8 @@ pub(crate) use session_start::start_token_meter;
 /// Tail state codecs: each source's head and pages in the state database.
 #[cfg(unix)]
 mod tail_source;
+#[cfg(test)]
+pub(crate) use session_start::McpServerRow;
 pub(crate) use session_start::{session_start_verdict, StartVerdict};
 pub use session_start::{SnapshotOpeningFile, SnapshotSessionStart};
 mod disappearance_diagnostics;
@@ -294,7 +295,7 @@ pub const SNAPSHOT_STATUS_SCHEMA_VERSION: u16 = 5;
 // The per-request long-context price bucket (`provider_context_bucket`)
 // restates recent Codex history once. It rides the release's single bundled
 // parser-version bump rather than bumping here. Rollouts last modified on or
-// after the price-line effective date are revisited; older rollouts are never
+// after the revisit cutoff (2026-09-01) are revisited; older rollouts are never
 // re-read for it. That is file selection only, not a guaranteed superset: a
 // rollout copied or restored with an older preserved mtime is missed, and
 // compressed `.jsonl.zst` rollouts are never scanned at all, so recent history
@@ -318,20 +319,17 @@ pub use scan::identity::{
     CODEX_SCAN_IDENTITY_VERSION, CODEX_SNAPSHOT_PARSER_VERSION, PI_SCAN_IDENTITY_VERSION,
     PI_SNAPSHOT_PARSER_VERSION,
 };
-#[cfg(test)]
-use scan::limits::CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS;
 pub(crate) use scan::limits::LISTING_INTERVAL_SECONDS;
-use scan::limits::{
-    in_codex_forward_evidence_epoch, LISTING_OWED_PACE_SECONDS, UNHEALTHY_SCAN_RETRY_BASE_SECONDS,
-    UNHEALTHY_SCAN_RETRY_MAX_ATTEMPTS, UNHEALTHY_SCAN_RETRY_MAX_SECONDS,
-};
 pub use scan::limits::{
     BACKFILL_WINDOW_DAYS, MAX_BACKFILL_FILES_PER_SOURCE, MAX_SCAN_DIRECTORY_ENTRIES_PER_TICK,
     MAX_WATCHER_HINTED_FILES_PER_TICK,
 };
+use scan::limits::{
+    LISTING_OWED_PACE_SECONDS, UNHEALTHY_SCAN_RETRY_BASE_SECONDS,
+    UNHEALTHY_SCAN_RETRY_MAX_ATTEMPTS, UNHEALTHY_SCAN_RETRY_MAX_SECONDS,
+};
 pub(crate) use usage::provider_context_bucket;
 pub use usage::CLAUDE_CONTEXT_BUCKET_LONG_THRESHOLD_TOKENS;
-use usage::PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS;
 #[cfg(test)]
 use usage::{
     provider_price_line, provider_price_line_model_key, ProviderPriceLineKind, PROVIDER_PRICE_LINES,

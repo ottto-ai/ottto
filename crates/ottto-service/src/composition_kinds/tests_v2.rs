@@ -1485,6 +1485,7 @@ fn codex_messages_events_and_authors() {
             )),
             expected
         );
+        assert_eq!(ids(codex_event(&ctx, "compacted")), expected);
     }
     assert_eq!(
         ids(codex_event(&codex(), "web_search_end")),

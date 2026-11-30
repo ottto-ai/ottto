@@ -1316,73 +1316,97 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
     Ok(length.bytes)
 }
 
-/// The item-size preflight before each POST, then `send`. Session-start
-/// token counts, then counted request positions, are optional display
-/// leaves outside every digest: when the preflight refuses a request, each
-/// body it refuses first loses its token group or reason (whole); a body
-/// still refused then loses its counted positions as before. So neither
-/// refuses a body that fit before it existed. Every other byte stays. Only a
-/// refused preflight measures again: a request that passes adds no
+/// Size preflight before each POST. A body the preflight refuses sheds, in
+/// this order and only while still refused: its MCP roster, then its counted
+/// request positions. Both are display leaves outside every digest and every
+/// other byte stays, so neither refuses a body that fit before it existed. A
+/// body still refused is held. The session-start token group or reason is
+/// never shed: start cost relies on it. A request that passes adds no
 /// serialization.
 pub(crate) fn preflight_snapshot_request<R>(
     request: &SnapshotBatchRequest<&SnapshotItem>,
     item_cap: usize,
     send: impl FnOnce(&SnapshotBatchRequest<&SnapshotItem>, usize) -> Result<R>,
 ) -> Result<R> {
-    use crate::snapshots::snapshot_items_refused_at;
     let preflight = |request: &SnapshotBatchRequest<&SnapshotItem>| {
         crate::snapshots::validate_snapshot_batch_request_with_item_limit(request, item_cap)
             .map_err(|reason| SnapshotBatchPreflightRejected { reason })
     };
-    let Err(refused) = preflight(request) else {
+    let Err(mut refused) = preflight(request) else {
         return send(request, 0);
     };
-    let shed = snapshot_items_refused_at(request, item_cap, crate::snapshots::has_start_tokens);
-    let request = if shed.is_empty() {
-        request
-    } else {
-        crate::local_resource_diagnostics::codex_start_tokens_shed(shed.len() as u64);
-        let items = shed
-            .into_iter()
-            .map(|index| {
-                let mut item = request.snapshots[index].clone();
-                crate::snapshots::clear_start_tokens(&mut item);
-                (index, item)
-            })
-            .collect::<Vec<_>>();
-        let mut shed_request = request.clone();
-        for (index, item) in &items {
-            shed_request.snapshots[*index] = item;
-        }
-        if preflight(&shed_request).is_ok() {
-            return send(&shed_request, 0);
-        }
-        // Still refused: today's counted-position shedding applies on top.
-        return preflight_counted_positions(&shed_request, item_cap, refused, send);
-    };
-    preflight_counted_positions(request, item_cap, refused, send)
+
+    let rosters = shed_refused_items(
+        request,
+        item_cap,
+        |item| {
+            item.session_start
+                .as_ref()
+                .is_some_and(|start| !start.start_mcp_servers.is_empty())
+        },
+        |item| {
+            if item
+                .session_start
+                .as_deref_mut()
+                .is_some_and(crate::snapshots::SnapshotSessionStart::clear_mcp_servers)
+            {
+                item.session_start = None;
+            }
+        },
+    );
+    let mut trimmed = request.clone();
+    for (index, item) in &rosters {
+        trimmed.snapshots[*index] = item;
+    }
+    if !rosters.is_empty() {
+        crate::local_resource_diagnostics::pass_outcomes(|counts| {
+            counts.mcp_rows_trimmed_items += rosters.len() as u64;
+        });
+        refused = match preflight(&trimmed) {
+            Ok(()) => return send(&trimmed, 0),
+            Err(refused) => refused,
+        };
+    }
+    preflight_counted_positions(&trimmed, item_cap, refused, send)
 }
 
-/// Today's shedding of counted request positions from refused bodies.
+/// Copies of the bodies `request` refuses at `item_cap` that carry a leaf
+/// (`has`), each with that leaf cleared, by request index.
+fn shed_refused_items(
+    request: &SnapshotBatchRequest<&SnapshotItem>,
+    item_cap: usize,
+    has: impl Fn(&SnapshotItem) -> bool,
+    clear: impl Fn(&mut SnapshotItem),
+) -> Vec<(usize, SnapshotItem)> {
+    crate::snapshots::snapshot_items_refused_at(request, item_cap, has)
+        .into_iter()
+        .map(|index| {
+            let mut item = request.snapshots[index].clone();
+            clear(&mut item);
+            (index, item)
+        })
+        .collect()
+}
+
+/// The last shed: counted request positions from bodies still refused.
 fn preflight_counted_positions<R>(
     request: &SnapshotBatchRequest<&SnapshotItem>,
     item_cap: usize,
     refused: SnapshotBatchPreflightRejected,
     send: impl FnOnce(&SnapshotBatchRequest<&SnapshotItem>, usize) -> Result<R>,
 ) -> Result<R> {
-    use crate::snapshots::{has_counted_request_positions, snapshot_items_refused_at};
     let preflight = |request: &SnapshotBatchRequest<&SnapshotItem>| {
         crate::snapshots::validate_snapshot_batch_request_with_item_limit(request, item_cap)
             .map_err(|reason| SnapshotBatchPreflightRejected { reason })
     };
-    let omitted = snapshot_items_refused_at(request, item_cap, has_counted_request_positions)
-        .into_iter()
-        .map(|index| {
-            let mut item = request.snapshots[index].clone();
-            crate::snapshots::clear_counted_request_positions(&mut item);
-            (index, item)
-        })
-        .collect::<Vec<_>>();
+    let omitted = shed_refused_items(
+        request,
+        item_cap,
+        crate::snapshots::has_counted_request_positions,
+        |item| {
+            crate::snapshots::clear_counted_request_positions(item);
+        },
+    );
     if omitted.is_empty() {
         return Err(refused.into());
     }

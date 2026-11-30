@@ -834,9 +834,8 @@ fn read_shared_page(
 /// The session facts: content the head never carries, one element
 /// per page at the kind's position, `[kind][version][value]`. A slot is
 /// rewritten when its fact changes. An unknown kind or version holds its file
-/// as future state, except `IGNORED_FACT`, which a load skips. Workspace
-/// accepts path-only v1 and v2 with a Git or non-Git binding independently of
-/// the other v1 facts, and opening settings accepts
+/// as future state. Workspace accepts path-only v1 and v2 with a Git or non-Git
+/// binding independently of the other v1 facts, and opening settings accepts
 /// v1 and v2, which appends the request-1 MCP schema count. The Codex prelude
 /// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
 /// later build writes for a start it counted: this build keeps a sealed
@@ -854,14 +853,16 @@ enum Fact {
     AgentLabel = 4,
     /// Codex: the session-start prelude parser, with its loaded texts.
     CodexPrelude = 5,
+    McpServers = 6,
 }
-const FACTS: [Fact; 6] = [
+const FACTS: [Fact; 7] = [
     Fact::Title,
     Fact::FirstPrompt,
     Fact::Workspace,
     Fact::OpeningSettings,
     Fact::AgentLabel,
     Fact::CodexPrelude,
+    Fact::McpServers,
 ];
 const FACT_VERSION: u64 = 1;
 const WORKSPACE_BINDING_VERSION: u64 = 2;
@@ -891,6 +892,7 @@ impl Fact {
             Self::OpeningSettings => acc.session_start.has_opening_fact(),
             Self::AgentLabel => acc.codex_agent_label.is_some(),
             Self::CodexPrelude => acc.session_start.has_codex_prelude(),
+            Self::McpServers => acc.session_start.has_mcp_roster(),
         }
     }
 
@@ -931,6 +933,7 @@ impl Fact {
             }
             Self::OpeningSettings => acc.session_start.put_opening_fact(e),
             Self::AgentLabel => acc.codex_agent_label.put(e),
+            Self::McpServers => acc.session_start.put_mcp_roster(e),
             Self::CodexPrelude => {
                 acc.session_start.put_codex_prelude_fact(e)?;
                 acc.session_start.put_sealed_codex_start(e)
@@ -984,6 +987,7 @@ impl Fact {
                 into.session_start.take_opening_fact(&mut d, mcp_schemas)?
             }
             Self::AgentLabel => into.codex_agent_label = <Option<String> as Durable>::take(&mut d)?,
+            Self::McpServers => into.session_start.take_mcp_roster(&mut d)?,
             Self::CodexPrelude => {
                 into.session_start.take_codex_prelude_fact(&mut d)?;
                 if version == CODEX_PRELUDE_EXTENSION_VERSION {
@@ -1024,22 +1028,6 @@ fn fact_pages(acc: &SnapshotAccumulator) -> Result<Vec<(u64, Vec<u8>)>, Refuse> 
             ))
         })
         .collect()
-}
-
-/// A later build's fact this build reads as absent: the MCP start-server
-/// roster, kind 6 version 1 (`[6][1][roster]`). The load keeps its file live
-/// without decoding it and leaves it out of the stored fact count. The next
-/// write drops the page as obsolete (`DropsPrivate`), so a later build then
-/// reads that file as having no roster. Any other unknown kind or version
-/// still holds its file as future state.
-const IGNORED_FACT: (u64, u64) = (6, 1);
-
-/// Whether a stored session-fact page is the ignored later fact.
-fn ignored_fact(page: u64, bytes: &[u8]) -> bool {
-    let mut d = Dec::new(bytes);
-    page == IGNORED_FACT.0
-        && d.varint().ok() == Some(IGNORED_FACT.0)
-        && d.varint().ok() == Some(IGNORED_FACT.1)
 }
 
 /// One stored session-fact page into a decoded head's state.

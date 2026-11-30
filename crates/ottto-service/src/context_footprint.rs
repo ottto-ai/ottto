@@ -1227,7 +1227,7 @@ fn parse_mcp_tool_row(cells: &[String]) -> Option<ContextFootprintMcpToolInput> 
     })
 }
 
-fn safe_mcp_identity(raw: &str) -> Option<String> {
+pub(crate) fn safe_mcp_identity(raw: &str) -> Option<String> {
     let value = safe_text(raw, 256)?;
     if value.starts_with('/')
         || value.starts_with('\\')

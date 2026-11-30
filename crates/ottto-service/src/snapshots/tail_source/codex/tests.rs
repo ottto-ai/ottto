@@ -727,8 +727,8 @@ fn install_live_labels_each_incompatible_check() {
 
 /// [format] Codex's content is session facts in the shared slot collection:
 /// title, first prompt, workspace, the agent label (kind 4) and the prelude
-/// parser (kind 5) each load back from its own page, and the head stores none
-/// of them. A kind this build does not know is incompatible.
+/// parser (kind 5) and MCP roster (kind 6) each load from its own page. The
+/// head stores none of them. A kind this build does not know is incompatible.
 #[test]
 fn codex_content_loads_back_from_its_session_facts() {
     let (mut reduction, certificate) = parse(&lines(3));
@@ -748,7 +748,7 @@ fn codex_content_loads_back_from_its_session_facts() {
         .filter(|(collection, _)| *collection == Collection::SessionFacts)
         .map(|(_, page)| *page)
         .collect();
-    for kind in [0, 1, 2, 4, 5] {
+    for kind in [0, 1, 2, 4, 5, 6] {
         assert!(facts.contains(&kind), "fact kind {kind} is stored");
     }
     let head = String::from_utf8_lossy(&staged.head);
@@ -764,17 +764,18 @@ fn codex_content_loads_back_from_its_session_facts() {
     assert_eq!(back.workspace_path, Some(PathBuf::from("/tmp/tail-codex")));
     assert_eq!(back.codex_agent_label.as_deref(), Some("explorer"));
     assert!(back.session_start.has_codex_prelude());
+    assert!(back.session_start.has_mcp_roster());
     assert_reencodes(&reduction, &certificate, &staged);
 
     let mut into = SnapshotAccumulator::new(SnapshotSource::Codex);
     Codex::decode_head(staged.revision, &staged.head, &mut into).unwrap();
     let unknown = Enc::count_write(usize::MAX, |e| {
-        e.varint(6)?;
+        e.varint(7)?;
         e.varint(1)
     })
     .unwrap();
     assert_eq!(
-        Codex::decode_page(Collection::SessionFacts, 6, &unknown, &mut into).err(),
+        Codex::decode_page(Collection::SessionFacts, 7, &unknown, &mut into).err(),
         Some(ReconstructCause::INCOMPATIBLE)
     );
 }

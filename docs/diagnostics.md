@@ -264,8 +264,6 @@ pass:
 - `codex_start_restored_v1_full_rederived`: Full reads of a start an earlier
   build began, `kept` or `removed` (its first-request breakdown);
 - `codex_start_fact`: prelude facts staged, `v1` and `v2`;
-- `codex_start_tokens_shed`: bodies whose token fields were shed at the item
-  size cap;
 - `start_token_meter`: meter builds, build microseconds, drops, held
   milliseconds, build and count failures, panics, counts outside a lend,
   meters lent at a boundary, built meters alive at a boundary
@@ -2089,9 +2087,9 @@ than retention failures.
 
 `codex_non_default_thread_tier` in `process_retained_cache_lifecycle_totals`
 counts each `thread_settings_applied` line whose `service_tier` is `fast`,
-`priority` or `flex`, whether or not its date makes it count for pricing; rereads
-count again. It is a cumulative saturating process total with no labelled log
-line and no path or session id, and it never affects money.
+`priority` or `flex`. Rereads count again. It is a cumulative saturating
+process total with no labelled log line and no path or session id. It never
+affects money.
 
 ## Claude usage iteration on another model
 
