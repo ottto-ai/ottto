@@ -102,18 +102,7 @@ pub fn extract_fence_lines(body: &str) -> Option<Vec<String>> {
     }
 }
 
-pub fn upsert_fence(path: &Path, body: &str) -> AgentConfigResult<FenceWriteResult> {
-    upsert_fence_with_validator(path, body, |_| Ok(()))
-}
-
-pub fn upsert_would_change(path: &Path, body: &str) -> AgentConfigResult<bool> {
-    upsert_would_change_with_validator(path, body, |_| Ok(()))
-}
-
-pub fn remove_fence(path: &Path) -> AgentConfigResult<FenceWriteResult> {
-    remove_fence_with_validator(path, |_| Ok(()))
-}
-
+#[cfg(test)]
 pub(crate) fn upsert_fence_with_validator(
     path: &Path,
     body: &str,
@@ -132,24 +121,6 @@ pub(crate) fn upsert_fence_with_validator(
         changed: true,
         created,
     })
-}
-
-pub(crate) fn upsert_would_change_with_validator(
-    path: &Path,
-    body: &str,
-    validator: impl Fn(&str) -> Result<(), String>,
-) -> AgentConfigResult<bool> {
-    let (existing, next) = planned_upsert(path, body)?;
-    if next == existing {
-        return Ok(false);
-    }
-    if let Err(message) = validator(&next) {
-        return Err(AgentConfigError::ValidationFailed {
-            path: path.to_path_buf(),
-            message,
-        });
-    }
-    Ok(true)
 }
 
 /// The text between the markers of the single Ottto fence in `body`, or
@@ -188,33 +159,7 @@ pub(crate) fn remove_fence_checked(
     })
 }
 
-pub(crate) fn remove_fence_with_validator(
-    path: &Path,
-    validator: impl Fn(&str) -> Result<(), String>,
-) -> AgentConfigResult<FenceWriteResult> {
-    if !path.exists() {
-        return Ok(FenceWriteResult {
-            changed: false,
-            created: false,
-        });
-    }
-    let existing = read_existing(path)?;
-    let Some(range) = find_fence(&existing, path)? else {
-        return Ok(FenceWriteResult {
-            changed: false,
-            created: false,
-        });
-    };
-    let mut next = String::with_capacity(existing.len() - (range.end - range.start));
-    next.push_str(&existing[..range.start]);
-    next.push_str(&existing[range.end..]);
-    write_atomic_validated(path, &next, validator)?;
-    Ok(FenceWriteResult {
-        changed: true,
-        created: false,
-    })
-}
-
+#[cfg(test)]
 fn planned_upsert(path: &Path, body: &str) -> AgentConfigResult<(String, String)> {
     validate_body(body)?;
     let existing = read_existing(path)?;
@@ -299,6 +244,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
     path.with_file_name(temp_name)
 }
 
+#[cfg(test)]
 fn validate_body(body: &str) -> AgentConfigResult<()> {
     for line in body_lines(body) {
         if line == FENCE_START || line == FENCE_END {
@@ -310,6 +256,7 @@ fn validate_body(body: &str) -> AgentConfigResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn render_block(body: &str, eol: &str) -> String {
     let normalized_body = normalize_body_eol(body, eol);
     let mut block = String::new();
@@ -324,12 +271,14 @@ fn render_block(body: &str, eol: &str) -> String {
     block
 }
 
+#[cfg(test)]
 fn normalize_body_eol(body: &str, eol: &str) -> String {
     body.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', eol)
 }
 
+#[cfg(test)]
 fn detect_line_ending(body: &str) -> Option<&'static str> {
     let bytes = body.as_bytes();
     for index in 0..bytes.len() {
@@ -436,6 +385,7 @@ fn line_ranges(body: &str) -> Vec<LineRange<'_>> {
     ranges
 }
 
+#[cfg(test)]
 fn body_lines(body: &str) -> Vec<&str> {
     line_ranges(body)
         .into_iter()
@@ -477,42 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn upsert_replaces_existing_fence() {
-        let path = test_path("replace");
-        write(&path, "# ottto:start\nold=1\n# ottto:end\nuser=true\n");
-
-        upsert_fence(&path, "new=1").expect("upsert");
-
-        assert_eq!(
-            read(&path),
-            "# ottto:start\nnew=1\n# ottto:end\nuser=true\n"
-        );
-    }
-
-    #[test]
-    fn upsert_noops_when_body_matches() {
-        let path = test_path("noop-upsert");
-        write(
-            &path,
-            "# ottto:start\nmanaged=true\n# ottto:end\nuser=true\n",
-        );
-
-        let result = upsert_fence(&path, "managed=true").expect("upsert");
-
-        assert!(!result.changed);
-        assert!(!result.created);
-    }
-
-    #[test]
-    fn body_marker_line_is_rejected() {
-        let path = test_path("body-marker");
-        let error = upsert_fence(&path, "safe\n# ottto:start\nunsafe").expect_err("reject");
-
-        assert!(matches!(error, AgentConfigError::InvalidBody { .. }));
-        assert!(!path.exists());
-    }
-
-    #[test]
     fn missing_end_marker_is_rejected() {
         for original in [
             "# ottto:start\nmanaged=true\n",
@@ -521,8 +435,8 @@ mod tests {
             let path = test_path("ambiguous-markers");
             write(&path, original);
             for error in [
-                upsert_fence(&path, "new=true").unwrap_err(),
-                remove_fence(&path).unwrap_err(),
+                fence_inner(original, &path).unwrap_err(),
+                remove_fence_checked(&path, original).unwrap_err(),
             ] {
                 assert!(matches!(error, AgentConfigError::AmbiguousFence { .. }));
                 assert_eq!(read(&path), original);
@@ -556,23 +470,5 @@ mod tests {
             })
             .count();
         assert_eq!(temp_count, 0);
-    }
-
-    #[test]
-    fn property_sequence_preserves_lf_outside_fence() {
-        for original in [
-            "alpha=1\n# user comment\nbeta=2\n",
-            "alpha=1\r\n# user comment\r\nbeta=2\r\n",
-            "alpha=1\nbeta=2",
-            "echo before\nvalue='# ottto:start'\necho after",
-        ] {
-            let path = test_path("property-sequence");
-            write(&path, original);
-            for body in ["one=1", "two=2", "three=3"] {
-                upsert_fence(&path, body).expect("upsert");
-                remove_fence(&path).expect("remove");
-            }
-            assert_eq!(read(&path), original);
-        }
     }
 }

@@ -2378,28 +2378,6 @@ impl AgentStatusDiagnostic {
         }
     }
 
-    /// Diagnostic attributed to a specific account/subscription. Reserved for
-    /// future per-account diagnostics — today every daemon diagnostic is
-    /// provider-wide (see `source`).
-    pub fn for_account(
-        code: impl Into<String>,
-        severity: AgentDiagnosticSeverity,
-        message: impl Into<String>,
-        account_label: impl Into<String>,
-    ) -> Self {
-        Self {
-            code: code.into(),
-            severity,
-            message: message.into(),
-            observed_at: None,
-            retry_after: None,
-            account_identifier_hash: None,
-            organization_identifier_hash: None,
-            account_label: Some(account_label.into()),
-            scope: Some(AgentDiagnosticScope::Account),
-        }
-    }
-
     pub fn with_observed_at(mut self, observed_at: Option<Rfc3339Timestamp>) -> Self {
         self.observed_at = observed_at;
         self
