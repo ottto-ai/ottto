@@ -52,6 +52,21 @@ fn temp_file(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{unique}.jsonl"))
 }
 
+/// Writes `jsonl` to a fresh temp file, parses it as one Claude Code
+/// transcript collected at `collected_at`, removes the file and returns the
+/// single snapshot.
+fn parse_one_claude_jsonl(name: &str, jsonl: &str, collected_at: &str) -> SnapshotItem {
+    let path = temp_file(name);
+    fs::write(&path, jsonl).expect("write fixture");
+    let item = parse_claude_code_jsonl_file(&path, collected_at, "file-fingerprint".to_string())
+        .expect("parse")
+        .into_iter()
+        .next()
+        .expect("snapshot");
+    let _ = fs::remove_file(path);
+    item
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let path = crate::test_scratch::unique_path(&format!("ottto-{name}"));
     fs::create_dir_all(&path).expect("create temp dir");
@@ -5169,9 +5184,8 @@ fn claude_code_parser_derives_turn_duration_latency_per_session() {
     // The duration is measured once per API response, deduped exactly like
     // token usage, so the several content-block records of one response
     // contribute a single sample.
-    let path = temp_file("claude-turn-duration");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-turn-duration",
         concat!(
             // Real user prompt at T+0.
             "{\"timestamp\":\"2026-06-30T12:00:00.000Z\",\"type\":\"user\",\"sessionId\":\"claude-latency-1\",\"message\":{\"role\":\"user\",\"content\":\"do the thing\"}}\n",
@@ -5187,18 +5201,8 @@ fn claude_code_parser_derives_turn_duration_latency_per_session() {
             // the tool_result (not the original prompt) = 6000ms.
             "{\"timestamp\":\"2026-06-30T12:00:09.000Z\",\"type\":\"assistant\",\"sessionId\":\"claude-latency-1\",\"requestId\":\"req_B\",\"message\":{\"id\":\"msg_B\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T12:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     // Session-level average across the two turns: (2000 + 6000) / 2 = 4000.
     assert_eq!(item.avg_duration_ms, Some(4000));
@@ -5214,8 +5218,6 @@ fn claude_code_parser_derives_turn_duration_latency_per_session() {
     assert_eq!(item.input_tokens, 150);
     assert_eq!(item.output_tokens, 30);
     assert_eq!(item.request_count, 2);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -9810,26 +9812,15 @@ fn claude_code_duplicate_content_block_records_count_usage_once() {
     // Claude Code writes one JSONL record per assistant content block. All
     // records of one API response share message.id + requestId and resolve
     // to one terminal usage occurrence.
-    let path = temp_file("claude-dedup-same-response");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-dedup-same-response",
         concat!(
             "{\"timestamp\":\"2026-06-30T10:01:00Z\",\"sessionId\":\"claude-dedup-1\",\"requestId\":\"req_011AAA\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":3}}}\n",
             "{\"timestamp\":\"2026-06-30T10:01:01Z\",\"sessionId\":\"claude-dedup-1\",\"requestId\":\"req_011AAA\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":3}}}\n",
             "{\"timestamp\":\"2026-06-30T10:01:02Z\",\"sessionId\":\"claude-dedup-1\",\"requestId\":\"req_011AAA\",\"isSidechain\":true,\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":3}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T10:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 10);
     assert_eq!(item.output_tokens, 5);
@@ -9842,15 +9833,12 @@ fn claude_code_duplicate_content_block_records_count_usage_once() {
         item.origin.expect("origin forwarded").is_sidechain,
         Some(true)
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn claude_out_of_order_progressive_response_uses_provider_time() {
-    let path = temp_file("claude-progressive-provider-time");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-progressive-provider-time",
         concat!(
             "{\"timestamp\":\"2026-09-11T08:31:20Z\",\"sessionId\":\"claude-progressive-order\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"work\"}}\n",
             // Fable appends the terminal observations first, then replays
@@ -9860,18 +9848,8 @@ fn claude_out_of_order_progressive_response_uses_provider_time() {
             "{\"timestamp\":\"2026-09-11T08:31:22.985Z\",\"sessionId\":\"claude-progressive-order\",\"type\":\"assistant\",\"requestId\":\"req_progressive_order\",\"message\":{\"id\":\"msg_progressive_order\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":6006}}}}\n",
             "{\"timestamp\":\"2026-09-11T08:31:29.473Z\",\"sessionId\":\"claude-progressive-order\",\"type\":\"assistant\",\"requestId\":\"req_progressive_order\",\"message\":{\"id\":\"msg_progressive_order\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":6006}}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-09-11T08:32:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
     assert_eq!(item.input_tokens, 32);
     assert_eq!(item.output_tokens, 1_026);
     assert_eq!(item.cache_read_tokens, 960_010);
@@ -9894,31 +9872,19 @@ fn claude_out_of_order_progressive_response_uses_provider_time() {
             .map(String::as_str),
         Some("standard")
     );
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn claude_mixed_timestamp_progressive_response_preserves_physical_order() {
-    let path = temp_file("claude-progressive-mixed-time");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-progressive-mixed-time",
         concat!(
             "{\"timestamp\":\"2026-09-11T08:31:20Z\",\"sessionId\":\"claude-progressive-mixed-time\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"work\"}}\n",
             "{\"sessionId\":\"claude-progressive-mixed-time\",\"type\":\"assistant\",\"requestId\":\"req_progressive_mixed_time\",\"message\":{\"id\":\"msg_progressive_mixed_time\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":1}}}\n",
             "{\"timestamp\":\"2026-09-11T08:31:29Z\",\"sessionId\":\"claude-progressive-mixed-time\",\"type\":\"assistant\",\"requestId\":\"req_progressive_mixed_time\",\"message\":{\"id\":\"msg_progressive_mixed_time\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":32,\"output_tokens\":5,\"cache_read_input_tokens\":100}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-09-11T08:32:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
     assert_eq!(
         (
             item.input_tokens,
@@ -9930,7 +9896,6 @@ fn claude_mixed_timestamp_progressive_response_preserves_physical_order() {
     );
     assert_eq!(item.first_turn_context_tokens, Some(132));
     assert_eq!(item.peak_context_fill_tokens, Some(132));
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10141,32 +10106,19 @@ fn claude_fork_of_fork_counts_only_the_leaf_owned_response() {
 fn claude_code_usage_without_ids_counts_each_line() {
     // No message.id and no requestId: nothing to dedup on, so identical
     // usage on consecutive lines still counts per line (legacy behavior).
-    let path = temp_file("claude-dedup-no-ids");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-dedup-no-ids",
         concat!(
             "{\"timestamp\":\"2026-06-30T12:01:00Z\",\"sessionId\":\"claude-dedup-3\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
             "{\"timestamp\":\"2026-06-30T12:02:00Z\",\"sessionId\":\"claude-dedup-3\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T12:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 20);
     assert_eq!(item.output_tokens, 10);
     assert_eq!(item.request_count, 2);
     assert_eq!(item.usage_accounting_contract, None);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10252,31 +10204,18 @@ fn claude_resume_appends_owned_responses_to_the_same_session_once() {
 fn claude_code_same_message_id_different_request_id_counts_separately() {
     // Conservative pair-keying: identical message.id under different
     // requestIds is treated as two distinct API responses (e.g. a retry).
-    let path = temp_file("claude-dedup-pair-key");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-dedup-pair-key",
         concat!(
             "{\"timestamp\":\"2026-06-30T13:01:00Z\",\"sessionId\":\"claude-dedup-4\",\"requestId\":\"req_011AAA\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
             "{\"timestamp\":\"2026-06-30T13:02:00Z\",\"sessionId\":\"claude-dedup-4\",\"requestId\":\"req_011BBB\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T13:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 20);
     assert_eq!(item.output_tokens, 10);
     assert_eq!(item.request_count, 2);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10288,27 +10227,16 @@ fn claude_code_context_posture_reads_iterations_when_top_level_is_zero() {
     // the top-level formula returns 1,684, which is POSITIVE and therefore
     // was accepted as the session's first-turn baseline. The prompt the
     // model actually saw is in `iterations[0]`: 2 + 894,911 + 1,684.
-    let path = temp_file("claude-posture-iterations-zero-top-level");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-posture-iterations-zero-top-level",
         concat!(
             "{\"timestamp\":\"2026-08-11T09:00:00Z\",\"sessionId\":\"d0d65dac-58ed-4efc-98a9-26a455bc2a5f\",\"requestId\":\"req_011ZERO\",\"message\":{\"id\":\"msg_011ZERO\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":1684,\"ephemeral_5m_input_tokens\":0},\"iterations\":[{\"input_tokens\":2,\"output_tokens\":312,\"cache_read_input_tokens\":894911,\"cache_creation_input_tokens\":1684,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":1684},\"type\":\"message\"}]}}}\n",
             // A later, smaller healthy turn: the peak must stay on the
             // iterations-derived value above, not fall to this one.
             "{\"timestamp\":\"2026-08-11T09:01:00Z\",\"sessionId\":\"d0d65dac-58ed-4efc-98a9-26a455bc2a5f\",\"requestId\":\"req_011NEXT\",\"message\":{\"id\":\"msg_011NEXT\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":4,\"output_tokens\":90,\"cache_read_input_tokens\":900000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":2000},\"iterations\":[{\"input_tokens\":4,\"output_tokens\":90,\"cache_read_input_tokens\":900000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":2000},\"type\":\"message\"}]}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-08-11T09:05:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(896_597));
     // The exact figure this session used to report.
@@ -10323,8 +10251,6 @@ fn claude_code_context_posture_reads_iterations_when_top_level_is_zero() {
     assert_eq!(item.cache_creation_1h_tokens, 3_684);
     assert_eq!(item.output_tokens, 402);
     assert_eq!(item.request_count, 2);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10337,22 +10263,11 @@ fn claude_code_context_posture_takes_max_iteration_not_the_sum() {
     // The watermark models ONE prompt, so the answer is the largest
     // iteration. Summing would post 1,588,417 — past the 1M window for a
     // response whose biggest prompt was 879,891.
-    let path = temp_file("claude-posture-multi-iteration");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-posture-multi-iteration",
         "{\"timestamp\":\"2026-08-12T09:00:00Z\",\"sessionId\":\"claude-posture-multi\",\"requestId\":\"req_011MULTI\",\"message\":{\"id\":\"msg_011MULTI\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":3,\"output_tokens\":210,\"cache_read_input_tokens\":706730,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"iterations\":[{\"input_tokens\":5,\"output_tokens\":120,\"cache_read_input_tokens\":875886,\"cache_creation\":{\"ephemeral_5m_input_tokens\":4000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"},{\"input_tokens\":3,\"output_tokens\":90,\"cache_read_input_tokens\":706523,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"}]}}}\n",
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-08-12T09:05:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(879_891));
     assert_eq!(item.peak_context_fill_tokens, Some(879_891));
@@ -10366,8 +10281,6 @@ fn claude_code_context_posture_takes_max_iteration_not_the_sum() {
     assert_eq!(item.cache_read_tokens, 1_582_409);
     assert_eq!(item.cache_creation_5m_tokens, 6_000);
     assert_eq!(item.request_count, 1);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10376,28 +10289,15 @@ fn claude_code_context_posture_keeps_the_larger_top_level_over_iterations() {
     // reports 104,266 while the two iterations report 82,241 and 82,222. The
     // reconciliation is a MAX against the top level, not a replacement of
     // it, so the larger top-level figure survives.
-    let path = temp_file("claude-posture-top-level-wins");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-posture-top-level-wins",
         "{\"timestamp\":\"2026-08-13T09:00:00Z\",\"sessionId\":\"claude-posture-top-wins\",\"requestId\":\"req_011TOP\",\"message\":{\"id\":\"msg_011TOP\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":6,\"output_tokens\":140,\"cache_read_input_tokens\":102260,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"iterations\":[{\"input_tokens\":5,\"output_tokens\":70,\"cache_read_input_tokens\":80236,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"},{\"input_tokens\":4,\"output_tokens\":70,\"cache_read_input_tokens\":80218,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"}]}}}\n",
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-08-13T09:05:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(104_266));
     assert_eq!(item.peak_context_fill_tokens, Some(104_266));
     assert_ne!(item.peak_context_fill_tokens, Some(82_241));
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -14885,25 +14785,14 @@ fn claude_custom_title_rejects_identifiers_and_secret_shapes() {
 
 #[test]
 fn claude_code_parser_preserves_speed_region_and_batch_selectors() {
-    let path = temp_file("claude-selectors");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-selectors",
         concat!(
             "{\"timestamp\":\"2026-05-19T10:00:00Z\",\"sessionId\":\"claude-selector\",\"message\":{\"model\":\"claude-opus-4-7\",\"usage\":{\"input_tokens\":100,\"output_tokens\":30,\"speed\":\"fast\",\"inference_geo\":\"us\"}}}\n",
             "{\"timestamp\":\"2026-05-19T10:05:00Z\",\"sessionId\":\"claude-selector\",\"message\":{\"model\":\"claude-opus-4-7\",\"usage\":{\"input_tokens\":200,\"output_tokens\":60,\"speed\":\"standard\",\"batch_mode\":true,\"context_bucket\":\"long\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-05-19T10:10:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.model_usage.len(), 2);
     let fast = item
@@ -14933,8 +14822,6 @@ fn claude_code_parser_preserves_speed_region_and_batch_selectors() {
             .map(String::as_str),
         Some("long")
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
