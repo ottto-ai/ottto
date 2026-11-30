@@ -30,10 +30,13 @@ pub(crate) const RANK_MASK: u32 = (1 << RANK_BITS) - 1;
 const ARENA_SEED: u32 = 0x9E37_79B9;
 
 /// The key an arena byte at offset `at` is stored XORed with: murmur3's
-/// 32-bit finalizer of the seeded offset, low byte. The embedded vocabulary
-/// is stored transformed, so release scanning never sees raw dictionary
-/// words. A key that depends on the offset (not one constant) also leaves no
-/// ordered run of single-byte tokens readable. XOR is its own inverse.
+/// 32-bit finalizer of the seeded offset, low byte, with its low bit set so
+/// no key is zero and no stored byte equals its raw byte. The embedded
+/// vocabulary is stored transformed, so release scanning never sees raw
+/// dictionary words: no token of six bytes or more appears anywhere in the
+/// table (tested). A key that depends on the offset (not one constant) also
+/// leaves no ordered run of single-byte tokens readable. XOR is its own
+/// inverse.
 pub(crate) fn arena_key(at: usize) -> u8 {
     let mut x = (at as u32) ^ ARENA_SEED;
     x ^= x >> 16;
@@ -41,7 +44,7 @@ pub(crate) fn arena_key(at: usize) -> u8 {
     x ^= x >> 13;
     x = x.wrapping_mul(0xC2B2_AE35);
     x ^= x >> 16;
-    x as u8
+    (x as u8) | 1
 }
 
 /// Whether the `stored` arena bytes starting at arena offset `at` are

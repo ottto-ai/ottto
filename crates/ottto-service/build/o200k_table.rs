@@ -22,7 +22,7 @@ use std::path::Path;
 /// SHA-256 (lowercase hex). A new vocabulary (rank count or token bytes)
 /// needs a new method id; a new table format moves only the digest.
 const PINNED_RANKS: u32 = 199_998;
-const PINNED_SHA256: &str = "8534adc1e21ee9fd22061f72289463414e64476d701cd0ca90d59705de9acecf";
+const PINNED_SHA256: &str = "7f54f4e49fe69b12539d3f58fbd275341df9d0c9bdd844272a5edaf67351e92e";
 /// A bound on the walk; o200k's ordinary ranks end well below it.
 const PROBE_LIMIT: u32 = 210_000;
 
