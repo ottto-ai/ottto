@@ -246,9 +246,10 @@ mod previous_release_per_file_probe {
     }
 
     // Every stored column of the file's Tail rows, with each value's bytes
-    // (inline or out of line) and a head's logical bytes. File digests here
+    // (inline or out of line) and a head's logical bytes, and every stored
+    // chunk row under the file's keys, whatever its owner. File digests here
     // follow the Tail fragment and set-aside keys. The harness compares them.
-    fn rows(path: &Path, key: &str) -> Vec<serde_json::Value> {
+    fn rows(path: &Path, key: &str) -> serde_json::Value {
         fn digest(domain: &[u8], key: &str) -> [u8; 32] {
             let mut hash = Sha256::new();
             hash.update(domain);
@@ -263,11 +264,13 @@ mod previous_release_per_file_probe {
         let file_key = "kind GLOB 'tail.*'
             AND (key_bytes = ?1 OR (kind = 'tail.frag' AND substr(key_bytes, 1, 32) = ?2)
                 OR (kind = 'tail.set_aside' AND key_bytes = ?3))";
+        // Each stored chunk row as it is, and each owner's joined bytes.
+        let mut chunk_rows = Vec::new();
         let mut chunks: BTreeMap<(String, Vec<u8>, i64), Vec<u8>> = BTreeMap::new();
         {
             let mut stmt = conn
                 .prepare(&format!(
-                    "SELECT kind, key_bytes, position, chunk FROM (
+                    "SELECT kind, key_bytes, position, chunk_no, chunk FROM (
                     SELECT owner_kind AS kind, owner_key AS key_bytes, position, chunk_no, chunk
                     FROM value_chunks WHERE owner_table = 'records'
                 ) WHERE {file_key} ORDER BY kind, key_bytes, position, chunk_no"
@@ -277,9 +280,20 @@ mod previous_release_per_file_probe {
                 .query(params![key.as_bytes(), frag.as_slice(), set_aside.as_slice()])
                 .unwrap();
             while let Some(row) = found.next().unwrap() {
-                let chunk: Vec<u8> = row.get(3).unwrap();
+                let kind: String = row.get(0).unwrap();
+                let key_bytes: Vec<u8> = row.get(1).unwrap();
+                let position: i64 = row.get(2).unwrap();
+                let chunk_no: i64 = row.get(3).unwrap();
+                let chunk: Vec<u8> = row.get(4).unwrap();
+                chunk_rows.push(json!({
+                    "kind": kind.clone(),
+                    "key": hex(&key_bytes),
+                    "position": position,
+                    "chunk_no": chunk_no,
+                    "chunk": hex(&chunk),
+                }));
                 chunks
-                    .entry((row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap()))
+                    .entry((kind, key_bytes, position))
                     .or_default()
                     .extend_from_slice(&chunk);
             }
@@ -306,7 +320,8 @@ mod previous_release_per_file_probe {
             let inline: Option<Vec<u8>> = row.get("inline_value").unwrap();
             let stored = inline.unwrap_or_else(|| {
                 chunks
-                    .remove(&(kind.clone(), key_bytes.clone(), position))
+                    .get(&(kind.clone(), key_bytes.clone(), position))
+                    .cloned()
                     .unwrap_or_default()
             });
             let head = match (kind.as_str(), version) {
@@ -326,7 +341,7 @@ mod previous_release_per_file_probe {
                 "head": head,
             }));
         }
-        out
+        json!({ "rows": out, "chunks": chunk_rows })
     }
 
 __FACT_PAGES__
@@ -424,7 +439,7 @@ __FACT_PAGES__
                     .iter()
                     .map(|(&key, before)| {
                         let after = rows(path, key);
-                        (key.to_owned(), json!({ "before": { "rows": before }, "after": { "rows": after } }))
+                        (key.to_owned(), json!({ "before": before, "after": after }))
                     })
                     .collect();
                 write_report(&root, true, files, &[], &[]);
@@ -461,9 +476,13 @@ __FACT_PAGES__
                 held_keys.push(key);
             }
             let mut before = before.clone();
-            before["rows"] = json!(rows_before[key]);
+            let stored = &rows_before[key];
+            before["rows"] = stored["rows"].clone();
+            before["chunks"] = stored["chunks"].clone();
             let mut after = facts::<S>(&index, key, name);
-            after["rows"] = json!(rows(path, key));
+            let stored = rows(path, key);
+            after["rows"] = stored["rows"].clone();
+            after["chunks"] = stored["chunks"].clone();
             files.insert(key.to_owned(), json!({ "before": before, "after": after }));
         }
         write_report(&root, false, files, &read, &acquisitions);
@@ -703,15 +722,48 @@ def head_debt_only(old, new):
     return changed or None
 
 
-def row_changes(before, after, allow_debt):
-    """Rows that changed, as text, and how many debt rows changed. Without
-    `allow_debt` every row must be byte-identical."""
-    def identity(row):
-        return row["kind"], row["key"], row["position"]
+def row_id(row):
+    """A stored row's primary key: kind, key and position."""
+    return row["kind"], row["key"], row["position"]
 
-    old = {identity(row): row for row in before}
-    new = {identity(row): row for row in after}
-    changes, debt = [], 0
+
+def chunk_shape(snapshot):
+    """Chunk rows the store reader rejects: a chunk with no owner row, a chunk
+    under an inline owner, or an out-of-line owner whose chunk numbers are not
+    exactly 0 to its chunk count minus one."""
+    owners = {row_id(row): row for row in snapshot["rows"]}
+    numbers = {}
+    for chunk in snapshot["chunks"]:
+        numbers.setdefault(row_id(chunk), []).append(chunk["chunk_no"])
+    problems = []
+    for at in sorted(set(owners) | set(numbers)):
+        owner, found = owners.get(at), sorted(numbers.get(at, []))
+        label = f"{at[0]} key={at[1][:16]} position={at[2]}"
+        if owner is None:
+            problems.append(f"{label}: chunk rows {found} with no owner row")
+        elif owner["columns"].get("inline_value") is not None:
+            if found:
+                problems.append(f"{label}: chunk rows {found} under an inline row")
+        elif found != list(range(owner["columns"].get("chunk_count", len(found)))) or not found:
+            problems.append(f"{label}: chunk numbers {found} do not match the row")
+    return problems
+
+
+def shape_problems(before, after):
+    return [f"{side}: {problem}" for side, snapshot in (("before", before), ("after", after))
+            for problem in chunk_shape(snapshot)]
+
+
+def row_changes(before, after, allow_debt):
+    """Stored rows that changed, as text, and how many debt rows changed.
+    Compares every `records` row and every physical `value_chunks` row
+    (owner, key, position, chunk number and bytes). Without `allow_debt`
+    every row must be byte-identical; with it, only the permitted debt rows
+    and the chunk rows they own may change."""
+    changes = shape_problems(before, after)
+    old = {row_id(row): row for row in before["rows"]}
+    new = {row_id(row): row for row in after["rows"]}
+    debt, permitted = 0, set()
     for at in sorted(set(old) | set(new)):
         a, b = old.get(at), new.get(at)
         if a is not None and b is not None and (a["columns"], a["value"]) == (b["columns"], b["value"]):
@@ -719,11 +771,13 @@ def row_changes(before, after, allow_debt):
         label = f"{at[0]} key={at[1][:16]} position={at[2]}"
         if allow_debt and debt_row(a or b):
             debt += 1
+            permitted.add(at)
             continue
         if allow_debt and at[0] == "tail.head" and a is not None and b is not None:
             changed = head_debt_only(a, b)
             if changed is None:
                 debt += 1
+                permitted.add(at)
                 continue
             changes.append(f"{label}: head parts changed beyond debt: {', '.join(changed)}")
             continue
@@ -733,6 +787,20 @@ def row_changes(before, after, allow_debt):
             changes.append(f"{label}: removed")
         else:
             changes.append(f"{label}: changed ({a['value'][:48]} -> {b['value'][:48]})")
+
+    def chunk_id(chunk):
+        return row_id(chunk) + (chunk["chunk_no"],)
+
+    old = {chunk_id(chunk): chunk["chunk"] for chunk in before["chunks"]}
+    new = {chunk_id(chunk): chunk["chunk"] for chunk in after["chunks"]}
+    for at in sorted(set(old) | set(new)):
+        if old.get(at) == new.get(at):
+            continue
+        if at[:3] in permitted:
+            debt += 1
+            continue
+        state = "added" if at not in old else "removed" if at not in new else "changed"
+        changes.append(f"chunk {at[0]} key={at[1][:16]} position={at[2]} chunk_no={at[3]}: {state}")
     return changes, debt
 
 
@@ -763,7 +831,7 @@ def check_held(key, entry, read, modes):
     problems = []
     if key in read or modes:
         problems.append(f"the previous release read a file it holds ({modes})")
-    changes, debt = row_changes(entry["before"]["rows"], entry["after"]["rows"], True)
+    changes, debt = row_changes(entry["before"], entry["after"], True)
     return problems + changes, {"debt_rows_changed": debt}
 
 
@@ -800,8 +868,9 @@ def check_kept(entry, modes):
         progressed = after.get("sealed_offset")
         if progressed is None or (sealed is not None and progressed <= sealed):
             problems.append(f"checkpoint did not progress ({sealed} -> {progressed})")
+        problems.extend(shape_problems(before, after))
     else:
-        changes, counts["debt_rows_changed"] = row_changes(before["rows"], after["rows"], True)
+        changes, counts["debt_rows_changed"] = row_changes(before, after, True)
         problems.extend(changes)
     return problems, counts
 
@@ -819,7 +888,7 @@ def check_per_file_report(report):
         name = Path(key).name
         if report["store_refused"]:
             summary["files_refused"] += 1
-            problems, _ = row_changes(entry["before"]["rows"], entry["after"]["rows"], False)
+            problems, _ = row_changes(entry["before"], entry["after"], False)
             counts = {}
         elif "held" in entry["before"]["facts"]:
             summary["files_held"] += 1

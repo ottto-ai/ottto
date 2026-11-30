@@ -262,7 +262,10 @@ previous release's real source with test probes appended.
   grown, is not read, and only its upload-debt record may change: its
   `tail.revision` rows, their `tail.frag` fragments, and the head's debt
   summary, next revision id and revision membership. The reduction and every
-  page stay byte for byte. A file it reads on must progress by a Tail read,
+  page stay byte for byte. Rows compare as stored: each `records` row and each
+  `value_chunks` row by owner, position, chunk number and bytes, and every
+  chunk must belong to an out-of-line row with exactly its numbered chunks. A
+  refused store must stay byte for byte. A file it reads on must progress by a Tail read,
   never a Full, may drop only the session-fact page it skips (fact kind 6,
   version 1), and keeps every other session-fact page byte for byte. The
   candidate then resumes the preserved checkpoints and finds every sealed

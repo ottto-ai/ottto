@@ -43,6 +43,21 @@ def row(kind, value, key=FILE_KEY, position=0, logical_head=None):
     }
 
 
+def chunked(kind, pieces, key=FILE_KEY, position=0):
+    """An out-of-line row and its chunk rows, numbered from 0 unless given."""
+    numbered = pieces if isinstance(pieces, dict) else dict(enumerate(pieces))
+    value = "".join(numbered[n] for n in sorted(numbered))
+    owner = row(kind, value, key=key, position=position)
+    owner["columns"] = dict(owner["columns"], inline_value=None, chunk_count=len(numbered))
+    return owner, [chunk(kind, n, piece, key=key, position=position)
+                   for n, piece in sorted(numbered.items())]
+
+
+def chunk(kind, chunk_no, piece, key=FILE_KEY, position=0):
+    return {"kind": kind, "key": key, "position": position, "chunk_no": chunk_no,
+            "chunk": piece}
+
+
 def head_row(**parts):
     logical = head(**parts)
     return row("tail.head", logical, logical_head=logical)
@@ -64,11 +79,11 @@ def rows(**head_parts):
     ]
 
 
-def held_report(after_rows, modes=()):
+def held_report(after_rows, modes=(), after_chunks=(), before_rows=None, before_chunks=()):
     before = {"facts": {"held": "newer session fact"}, "sealed_offset": 10, "length": 20,
-              "rows": rows()}
+              "rows": before_rows or rows(), "chunks": list(before_chunks)}
     after = {"facts": {"held": "newer session fact"}, "sealed_offset": 10, "length": 20,
-             "rows": after_rows}
+             "rows": after_rows, "chunks": list(after_chunks)}
     return {
         "store_refused": False,
         "files": {FILE: {"before": before, "after": after}},
@@ -87,11 +102,13 @@ def debt_only_rows():
     return after
 
 
-def kept_report(after_pages, modes=("Tail",), sealed_after=20, grew=True, after_rows=None):
+def kept_report(after_pages, modes=("Tail",), sealed_after=20, grew=True, after_rows=None,
+                after_chunks=()):
     before = {"facts": {"pages": dict(PAGES)}, "sealed_offset": 10,
-              "length": 20 if grew else 10, "rows": rows()}
+              "length": 20 if grew else 10, "rows": rows(), "chunks": []}
     after = {"facts": {"pages": after_pages}, "sealed_offset": sealed_after,
-             "length": before["length"], "rows": after_rows or rows()}
+             "length": before["length"], "rows": after_rows or rows(),
+             "chunks": list(after_chunks)}
     return {
         "store_refused": False,
         "files": {FILE: {"before": before, "after": after}},
@@ -171,6 +188,107 @@ class HeldFileRows(unittest.TestCase):
         problems, summary = check_per_file_report(report)
         self.assertEqual(summary["files_refused"], 1)
         self.assertEqual(len(problems), 3)
+
+
+class ChunkRows(unittest.TestCase):
+    """Every physical chunk row compares exactly: owner, key, position,
+    chunk number and bytes, not only the joined value."""
+
+    def money_rows(self, pieces):
+        owner, chunks = chunked("tail.page.usage_hours", pieces)
+        stored = rows()
+        stored[1] = owner
+        return stored, chunks
+
+    def report(self, before_pieces, after_pieces, refused=False):
+        before_rows, before_chunks = self.money_rows(before_pieces)
+        after_rows, after_chunks = self.money_rows(after_pieces)
+        if not refused:
+            after_rows = debt_only_rows()
+            after_rows[1] = self.money_rows(after_pieces)[0]
+        report = held_report(after_rows, after_chunks=after_chunks, before_rows=before_rows,
+                             before_chunks=before_chunks)
+        report["store_refused"] = refused
+        return report
+
+    def test_unchanged_chunks_pass(self):
+        self.assertEqual(check_per_file_report(self.report(["aa", "bb"], ["aa", "bb"]))[0], [])
+        self.assertEqual(
+            check_per_file_report(self.report(["aa", "bb"], ["aa", "bb"], refused=True))[0], [])
+
+    def test_renumbered_chunk_with_same_joined_bytes_fails(self):
+        for refused in (True, False):
+            report = self.report(["aa", "bb"], {0: "aa", 2: "bb"}, refused=refused)
+            problems, _ = check_per_file_report(report)
+            self.assertTrue(any("chunk numbers [0, 2]" in problem for problem in problems))
+            self.assertTrue(any("chunk_no=1: removed" in problem for problem in problems))
+            self.assertTrue(any("chunk_no=2: added" in problem for problem in problems))
+
+    def test_moved_chunk_boundary_with_same_joined_bytes_fails(self):
+        for refused in (True, False):
+            report = self.report(["aabb", "cc"], ["aa", "bbcc"], refused=refused)
+            entry = report["files"][FILE]
+            self.assertEqual(entry["before"]["rows"][1]["value"], entry["after"]["rows"][1]["value"])
+            problems, _ = check_per_file_report(report)
+            self.assertTrue(any("chunk_no=0: changed" in problem for problem in problems))
+            self.assertTrue(any("chunk_no=1: changed" in problem for problem in problems))
+
+    def test_extra_chunk_under_inline_row_fails(self):
+        for kind in ("tail.page.session_facts", "tail.revision"):
+            report = held_report(debt_only_rows(), after_chunks=[chunk(kind, 0, "ee")])
+            if kind == "tail.revision":
+                report["files"][FILE]["after"]["chunks"][0]["position"] = 1
+            problems, _ = check_per_file_report(report)
+            self.assertTrue(any("under an inline row" in problem for problem in problems), kind)
+        report = held_report(rows(), after_chunks=[chunk("tail.page.session_facts", 0, "ee")])
+        report["store_refused"] = True
+        self.assertTrue(any("under an inline row" in problem
+                            for problem in check_per_file_report(report)[0]))
+
+    def test_orphan_chunk_fails(self):
+        orphan = chunk("tail.page.requests", 0, "ee", position=9)
+        problems, _ = check_per_file_report(held_report(debt_only_rows(), after_chunks=[orphan]))
+        self.assertTrue(any("with no owner row" in problem for problem in problems))
+        self.assertTrue(any("chunk_no=0: added" in problem for problem in problems))
+        grown = kept_report(without(PAGES, "6"), after_chunks=[orphan])
+        problems, _ = check_per_file_report(grown)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("with no owner row", problems[0])
+
+    def test_out_of_line_row_without_chunks_fails(self):
+        owner, _ = chunked("tail.page.usage_hours", ["aa", "bb"])
+        after = debt_only_rows()
+        after[1] = owner
+        problems, _ = check_per_file_report(held_report(after))
+        self.assertTrue(any("chunk numbers [] do not match" in problem for problem in problems))
+
+    def test_debt_owned_chunk_changes_pass(self):
+        fragment_key = DIGEST + REVISION_FRAGMENT_OWNER.to_bytes(8, "big").hex() + "00" * 8
+        before_frag, before_frag_chunks = chunked("tail.frag", ["10", "11"], key=fragment_key)
+        before_rev, before_rev_chunks = chunked("tail.revision", ["20", "21"], position=1)
+        after_frag, after_frag_chunks = chunked("tail.frag", ["12", "13", "14"], key=fragment_key)
+        after_rev, after_rev_chunks = chunked("tail.revision", ["22", "23"], position=1)
+        before_rows = rows()
+        before_rows[3] = before_rev
+        after_rows = debt_only_rows()
+        after_rows[3] = after_rev
+        after_rows[-1] = after_frag
+        report = held_report(after_rows, before_rows=before_rows + [before_frag],
+                             before_chunks=before_frag_chunks + before_rev_chunks,
+                             after_chunks=after_frag_chunks + after_rev_chunks)
+        problems, summary = check_per_file_report(report)
+        self.assertEqual(problems, [])
+        # Head, two revision rows, the fragment row and their five changed chunks.
+        self.assertEqual(summary["debt_rows_changed"], 9)
+        report["store_refused"] = True
+        self.assertTrue(any("chunk tail.frag" in problem
+                            for problem in check_per_file_report(report)[0]))
+
+    def test_debt_exception_does_not_cover_other_owners_chunks(self):
+        report = self.report(["aa", "bb"], ["aa", "bc"])
+        problems, _ = check_per_file_report(report)
+        self.assertTrue(any("chunk tail.page.usage_hours" in problem and "chunk_no=1: changed"
+                            in problem for problem in problems))
 
 
 class KeptFile(unittest.TestCase):
