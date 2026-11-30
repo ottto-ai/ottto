@@ -248,9 +248,10 @@ pub fn request_unix_socket_with_timeout(
 
 /// Like [`request_unix_socket_with_timeout`], but the whole exchange (connect, write, then read)
 /// must finish by `deadline`. The connect is non-blocking and retried or polled only until then,
-/// so a full listen queue cannot hold it; each later socket call gets only the time left, so a
-/// daemon that stalls or trickles its reply cannot stretch the exchange past the deadline, as a
-/// per-call timeout would allow. Errors classify the same way: failing to connect (by the deadline
+/// so a full listen queue cannot hold it; each write gets only the time left, and each read
+/// starts only once `poll` (bounded by the time left) reports something to read, so a daemon that
+/// stalls or trickles its reply cannot stretch the exchange past the deadline, as a per-call
+/// timeout would allow. Errors classify the same way: failing to connect (by the deadline
 /// included) is `Connect`, everything after is `Transport`.
 ///
 /// A connect refused while the socket file is there is retried for up to
@@ -264,6 +265,7 @@ pub fn request_unix_socket_until(
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
     use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     let mut stream: UnixStream = connect_until_accepting(path, deadline)
@@ -284,9 +286,16 @@ pub fn request_unix_socket_until(
     };
     let mut stage = LocalRequestStage::Write;
     let mut exchange = || -> Result<LocalControlResponse> {
+        // The only read timeout, set before the daemon can answer: a backstop, since each read
+        // below starts only once `poll` reports something to read. Never set after the daemon
+        // may have answered: when it closes, XNU marks this socket unable to send or receive and
+        // refuses `setsockopt` with EINVAL, even with the answer still unread, so a per-read
+        // timeout failed answers that a fast daemon had sent in full.
+        stream.set_read_timeout(Some(left()?))?;
         let request = serde_json::to_vec(request)?;
         let mut sent = 0;
         while sent < request.len() {
+            // Safe to set: the daemon answers only once it has the whole request.
             stream.set_write_timeout(Some(left()?))?;
             match stream.write(&request[sent..]) {
                 Ok(0) => anyhow::bail!("socket closed during request {}", path.display()),
@@ -299,16 +308,19 @@ pub fn request_unix_socket_until(
                 }
             }
         }
-        stream
-            .shutdown(Shutdown::Write)
-            .with_context(|| format!("finish socket request {}", path.display()))?;
+        match stream.shutdown(Shutdown::Write) {
+            // The daemon parsed the request, answered and closed first; its answer is read below.
+            Err(error) if error.kind() == ErrorKind::NotConnected => {}
+            other => {
+                other.with_context(|| format!("finish socket request {}", path.display()))?;
+            }
+        }
         stage = LocalRequestStage::Read;
         let mut response = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
-            let wait =
-                left().with_context(|| format!("read socket response {}", path.display()))?;
-            stream.set_read_timeout(Some(wait))?;
+            poll_until(stream.as_raw_fd(), libc::POLLIN, deadline, "")
+                .with_context(|| format!("read socket response {}", path.display()))?;
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(read) => response.extend_from_slice(&chunk[..read]),
@@ -498,22 +510,27 @@ fn connect_until(
     Ok(std::os::unix::net::UnixStream::from(socket))
 }
 
-/// Waits for an in-progress connect on `fd` until `deadline`. Polls again after an interrupt or
-/// a wake before the deadline, and accepts the connect only once the socket reports writable and
-/// `SO_ERROR` (read in full) is zero.
+/// Polls `fd` for `events` until it reports any event or `deadline` passes, and returns what it
+/// reported. Polls again after an interrupt or a wake before the deadline (the wait is rounded up
+/// to whole milliseconds, so rounding alone never wakes it early), and refuses `POLLNVAL`.
+/// `waiting` completes the deadline error, such as `" while connecting"`.
 #[cfg(unix)]
-fn wait_connected(fd: std::os::fd::RawFd, deadline: Instant) -> Result<()> {
+fn poll_until(
+    fd: std::os::fd::RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    waiting: &'static str,
+) -> Result<libc::c_short> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(DeadlinePassed(" while connecting").into());
+            return Err(DeadlinePassed(waiting).into());
         }
-        // Rounded up, so a wake never comes before the deadline only through rounding.
         let wait =
             libc::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX);
         let mut poll = libc::pollfd {
             fd,
-            events: libc::POLLOUT,
+            events,
             revents: 0,
         };
         // SAFETY: one valid pollfd.
@@ -523,46 +540,51 @@ fn wait_connected(fd: std::os::fd::RawFd, deadline: Instant) -> Result<()> {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(error).context("wait for connect");
+            return Err(error.into());
         }
         if ready == 0 {
             continue;
         }
-        anyhow::ensure!(
-            poll.revents & libc::POLLNVAL == 0,
-            "wait for connect: invalid socket"
-        );
-        let mut status: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: SO_ERROR writes at most `size` bytes into `status`.
-        let read = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                (&raw mut status).cast::<libc::c_void>(),
-                &mut size,
-            )
-        };
-        anyhow::ensure!(
-            read == 0,
-            "read connect status: {}",
-            io::Error::last_os_error()
-        );
-        anyhow::ensure!(
-            size as usize == std::mem::size_of::<libc::c_int>(),
-            "read connect status: unexpected option length {size}"
-        );
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status).into());
-        }
-        anyhow::ensure!(
-            poll.revents & libc::POLLOUT != 0,
-            "connect ended without a writable socket (revents {:#x})",
-            poll.revents
-        );
-        return Ok(());
+        anyhow::ensure!(poll.revents & libc::POLLNVAL == 0, "invalid socket");
+        return Ok(poll.revents);
     }
+}
+
+/// Waits for an in-progress connect on `fd` until `deadline` (see [`poll_until`]), and accepts
+/// the connect only once the socket reports writable and `SO_ERROR` (read in full) is zero.
+#[cfg(unix)]
+fn wait_connected(fd: std::os::fd::RawFd, deadline: Instant) -> Result<()> {
+    let revents =
+        poll_until(fd, libc::POLLOUT, deadline, " while connecting").context("wait for connect")?;
+    let mut status: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: SO_ERROR writes at most `size` bytes into `status`.
+    let read = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut status).cast::<libc::c_void>(),
+            &mut size,
+        )
+    };
+    anyhow::ensure!(
+        read == 0,
+        "read connect status: {}",
+        io::Error::last_os_error()
+    );
+    anyhow::ensure!(
+        size as usize == std::mem::size_of::<libc::c_int>(),
+        "read connect status: unexpected option length {size}"
+    );
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status).into());
+    }
+    anyhow::ensure!(
+        revents & libc::POLLOUT != 0,
+        "connect ended without a writable socket (revents {revents:#x})"
+    );
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -756,6 +778,60 @@ mod tests {
         stream
             .write_all(&serde_json::to_vec(&response).expect("response serializes"))
             .expect("write response");
+    }
+
+    /// [behaviour] A daemon that answers as soon as the request parses, as the real one does,
+    /// then closes with much of a large answer still unread. On macOS the closed socket refuses
+    /// `setsockopt` (EINVAL), so a read timeout reset per read failed this exchange; the client
+    /// waits in `poll` instead and reads the whole answer.
+    #[cfg(unix)]
+    #[test]
+    fn request_unix_socket_until_reads_an_answer_the_daemon_closed_after_sending() {
+        use std::os::unix::net::UnixListener;
+
+        let path =
+            std::env::temp_dir().join(format!("ottto-lc-closed-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind closed-answer test socket");
+        let blob = "x".repeat(256 * 1024);
+        let answer = serde_json::to_vec(&LocalControlResponse {
+            request_id: "req_local_client_status".to_string(),
+            ok: true,
+            payload: Some(serde_json::json!({ "blob": blob })),
+            error: None,
+        })
+        .expect("response serializes");
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while serde_json::from_slice::<serde_json::Value>(&request).is_err() {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    assert!(read > 0, "the request ended before it parsed");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(&answer).expect("write answer");
+                // Dropped here: closed right after the last byte is queued.
+            }
+        });
+        for _ in 0..3 {
+            let response = request_unix_socket_until(
+                &path,
+                &status_request(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .expect("the whole answer is read");
+            assert_eq!(
+                response
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload["blob"].as_str()),
+                Some(blob.as_str())
+            );
+        }
+        server.join().expect("closed-answer test server joins");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// [behaviour] A daemon whose accept loop is behind, with its listen queue full. macOS
