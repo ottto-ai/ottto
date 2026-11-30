@@ -777,27 +777,31 @@ mod tests {
         let backlog = if cfg!(target_vendor = "apple") { 1 } else { 0 };
         // SAFETY: listen(2) on the listener's own descriptor.
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), backlog) }, 0);
-        #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
-        let mut queued = vec![UnixStream::connect(&path).expect("first connection fits the queue")];
+        let first = UnixStream::connect(&path).expect("first connection fits the queue");
+        #[cfg(not(target_vendor = "apple"))]
+        let queued = vec![first];
         #[cfg(target_vendor = "apple")]
-        loop {
-            // The condition this test reproduces: a plain connect is refused, as if the daemon
-            // were not running.
-            match UnixStream::connect(&path) {
-                Ok(stream) => {
-                    queued.push(stream);
-                    assert!(queued.len() < 64, "the listen queue never filled");
-                }
-                Err(refused) => {
-                    assert_eq!(
-                        refused.raw_os_error(),
-                        Some(libc::ECONNREFUSED),
-                        "{refused}"
-                    );
-                    break;
+        let queued = {
+            let mut queued = vec![first];
+            loop {
+                // The condition this test reproduces: a plain connect is refused, as if the
+                // daemon were not running.
+                match UnixStream::connect(&path) {
+                    Ok(stream) => {
+                        queued.push(stream);
+                        assert!(queued.len() < 64, "the listen queue never filled");
+                    }
+                    Err(refused) => {
+                        assert_eq!(
+                            refused.raw_os_error(),
+                            Some(libc::ECONNREFUSED),
+                            "{refused}"
+                        );
+                        break queued;
+                    }
                 }
             }
-        }
+        };
         let waiting = queued.len();
         let server = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
