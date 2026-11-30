@@ -438,7 +438,7 @@ fn never_counted_records_are_recognised_at_the_top_level_only() {
     assert!(codex(
         r#"{"timestamp":"t","type":"token_usage_record","payload":{}}"#
     ));
-    assert!(codex(
+    assert!(!codex(
         r#"{"timestamp":"t","type":"compacted","payload":{}}"#
     ));
     assert!(codex(
@@ -4616,7 +4616,7 @@ mod a34;
 
 #[path = "tests/a2.rs"]
 mod a2;
+mod codex_compaction;
+mod details;
 #[path = "tests/upload_policy_tests.rs"]
 mod upload_policy_tests;
-
-mod details;
