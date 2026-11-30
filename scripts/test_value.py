@@ -49,8 +49,11 @@ CRATE = "crates/ottto-service"
 LIB_TARGET = "ottto_service"
 TAGS = re.compile(r"\[(money|regress|format|off=main|behaviour)\]")
 PROTECTED_TAGS = {"money", "regress", "format", "off=main"}
-READS_FILES = re.compile(r"include_str!|include_bytes!|read_to_string|read_dir|fs::read\b|File::open|fixtures/")
+READS_FILES = re.compile(
+    r"include_str!|include_bytes!|read_to_string|read_to_end|read_exact|read_dir|fs::read\b|File::open|OpenOptions|fixtures/"
+)
 CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
+ONE_FAILED = re.compile(r"^test result: FAILED\. 0 passed; 1 failed;", re.MULTILINE)
 BROAD_MODULES = frozenset({"snapshots", "snapshot_sync"})
 IGNORE_FILES = r"/\.cargo/|/rustc/|/tests/|_tests\.rs$|/tests\.rs$|fixture|test_scratch\.rs$"
 
@@ -117,6 +120,52 @@ def test_only(attrs) -> bool:
     return False
 
 
+def test_only_spans(lexed) -> list[tuple[int, int]]:
+    """Line spans of every construct under a test-only `#[cfg(...)]`, at any depth:
+    items, impl members and statements inside function bodies. The construct ends
+    at the first `;` or `,` at its own depth, or at a closing `}` not followed by
+    `else`, `.`, `?` or `;`."""
+    tokens, spans = lexed.tokens, []
+    index = 0
+    while index < len(tokens):
+        if not (lexed.is_punct(index, "#") and lexed.is_punct(lexed.next_code(index + 1), "[")):
+            index += 1
+            continue
+        open_at = lexed.next_code(index + 1)
+        close_at = lexed.match[open_at]
+        attr = lexed.text[tokens[index].start:tokens[close_at].end]
+        if not test_only([attr]):
+            index = close_at + 1
+            continue
+        cursor = lexed.next_code(close_at + 1)
+        while lexed.is_punct(cursor, "#"):  # further attributes on the same construct
+            cursor = lexed.next_code(lexed.match[lexed.next_code(cursor + 1)] + 1)
+        end = cursor
+        while cursor < len(tokens):
+            if tokens[cursor].kind == "punct" and lexed.text[tokens[cursor].start] in ";,":
+                end = cursor
+                break
+            if cursor in lexed.match:
+                closer = lexed.match[cursor]
+                end = closer
+                following = lexed.next_code(closer + 1)
+                if lexed.text[tokens[cursor].start] == "{" and not (
+                    lexed.is_ident(following, "else")
+                    or any(lexed.is_punct(following, char) for char in ".?;")
+                ):
+                    break
+                cursor = following
+                continue
+            if tokens[cursor].kind == "punct" and lexed.text[tokens[cursor].start] in ")]}":
+                break  # the enclosing construct closed first
+            end = cursor
+            cursor = lexed.next_code(cursor + 1)
+        last = tokens[min(end, len(tokens) - 1)]
+        spans.append((lexed.line(tokens[index].start), lexed.line(last.end)))
+        index = close_at + 1
+    return spans
+
+
 def fn_body(lexed, item) -> tuple[str, str]:
     """(doc lines, signature and body) of a fn item."""
     text = lexed.text[item.start:item.end]
@@ -154,6 +203,7 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
         lexed = source.lexed(path)
         if contexts and all(test_only(context.chain) for context in contexts):
             test_ranges.setdefault(path, []).append((1, lexed.line(len(lexed.text))))
+        test_ranges.setdefault(path, []).extend(test_only_spans(lexed))
         for context in contexts:
             walk(path, lexed, lexed.items, context.module)
     for path, module, lexed, item in found:
@@ -237,11 +287,13 @@ def cmd_inventory(args) -> int:
         info = tests.get(name)
         if info is None:
             # Macro-generated: libtest runs it, the source scan cannot place it.
-            # It stays in as a protected survivor so the scope is never smaller
-            # than what libtest selected.
+            # Without a file filter it stays in as a protected survivor of its own
+            # group (never a witness for a mapped file). With a file filter its
+            # file is unknown, so it is left out and reported.
             unmapped.append(name)
-            info = {"file": "<unmapped>", "line": 0, "tags": [], "reads_files": False}
-            rows.append({"id": name, **info, "serial": False, "protected": ["unmapped"]})
+            if not args.file:
+                info = {"file": "<unmapped>", "line": 0, "tags": [], "reads_files": False}
+                rows.append({"id": name, **info, "serial": False, "protected": ["unmapped"]})
             continue
         if args.file and info["file"] != args.file:
             continue
@@ -252,9 +304,10 @@ def cmd_inventory(args) -> int:
             "protected": protection(name, info, **kw),
         })
     if unmapped:
-        print(f"note: {len(unmapped)} selected tests have no source item (macro-generated), kept as protected: "
-              f"{unmapped[:5]}")
-    if not [row for row in rows if row["file"] != "<unmapped>"]:
+        where = "left out: their file is unknown" if args.file else "kept as protected"
+        print(f"note: {len(unmapped)} selected tests have no source item (macro-generated), {where}: {unmapped[:5]}")
+    (out / "unmapped.json").write_text(json.dumps({"file_filter": args.file, "names": unmapped}), encoding="utf-8")
+    if not rows:
         raise SystemExit(f"no tests selected by filter {args.filter!r} and file {args.file!r}")
     write_jsonl(out / "inventory.jsonl", rows)
     (out / "binaries.json").write_text(json.dumps({"plain": plain, "cov": cov}), encoding="utf-8")
@@ -462,6 +515,7 @@ def cmd_analyze(args) -> int:
             f"{sum(bool(r['protected']) for r in inventory.values())}; round-1 candidates: {len(cuts)}."
         ),
         f"Wall ms p50/max: {wall[len(wall) // 2] if wall else '-'} / {wall[-1] if wall else '-'}.",
+        unmapped_note(data),
         "",
         "| Candidate | File | Wall ms | Prod lines |",
         "|---|---|---:|---:|",
@@ -476,8 +530,18 @@ def cmd_analyze(args) -> int:
                 weight[file] = weight.get(file, 0) + sum(hi - lo + 1 for lo, hi in spans)
     top = max(sorted(weight), key=weight.get) if weight else ""
     Path(args.out).with_name("top_file.txt").write_text(top, encoding="utf-8")
+    Path(args.out).with_name("cuts.txt").write_text(str(len(cuts)), encoding="utf-8")
     print("\n".join(summary[:4]))
     return 0
+
+
+def unmapped_note(data: Path) -> str:
+    path = data / "unmapped.json"
+    found = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"names": []}
+    if not found["names"]:
+        return "Scope: every selected test is mapped to its source file."
+    how = "left out (file filter set, file unknown)" if found.get("file_filter") else "kept as protected"
+    return f"Scope: {len(found['names'])} macro-generated tests matched the filter and were {how}."
 
 
 def value_rows(path: str) -> list[dict]:
@@ -501,7 +565,9 @@ def cmd_replay(args) -> int:
                               capture_output=True, text=True, timeout=args.timeout, check=False)
         result = libtest_log.results(done.stdout.splitlines()).get(row["id"])
         outcome = {"ok": "ok", "FAILED": "failed", "ignored": "ignored"}.get(result or "", "missing")
-        if outcome == "missing" and done.returncode not in (0, 101):
+        if outcome == "failed" and not (done.returncode == 101 and ONE_FAILED.search(done.stdout)):
+            outcome = "crashed"  # a FAILED line without libtest's closing one-failure summary
+        elif outcome == "missing" and done.returncode not in (0, 101):
             outcome = "crashed"
         side = "candidate" if row["round1_cut"] == "True" else "survivor"
         seen[side].setdefault(outcome, []).append(row["id"])

@@ -143,7 +143,14 @@ jobs:
         run: |
           set -euo pipefail
           top="$(cat tv/top_file.txt)"
-          [ -n "$top" ] || { echo "No round-1 candidates: nothing to sample." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          if [ -z "$top" ]; then
+            if [ "$(cat tv/cuts.txt)" = 0 ]; then
+              echo "No round-1 candidates: nothing to sample." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Round-1 candidates cover no ottto-service source line: nothing to sample." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
           cargo mutants -p ottto-service --file "$top" --list --json > tv/mutants.json
           python3 scripts/test_value.py mutants-plan --value tv/value.csv --measure tv/measure --list tv/mutants.json --out tv/mutants
           if [ "$(cat tv/mutants/planned.json)" = "[]" ]; then
