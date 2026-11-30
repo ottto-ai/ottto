@@ -2378,8 +2378,7 @@ fn real_scan_ordinary_codex_group_precedes_context_group_under_read_cap() {
     let (((scan, _), reads), group_bytes) = terminal_contract_retry::group_body_bytes(|| {
         terminal_contract_retry::source_acquisitions(|| f.walk_with_file_limit(true, 4, false))
     });
-    // One parser reads the changed continuous pair; the unchanged pair reads nothing.
-    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert_eq!(reads.len(), 1, "one parser for the changed pair: {reads:?}");
     assert!(reads
         .keys()
         .all(|path| [f.root.join("c.jsonl"), f.root.join("d.jsonl")].contains(path)));
