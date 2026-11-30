@@ -15,6 +15,9 @@ on:
       file:
         description: Only tests defined in this repo-relative file (empty for all files)
         default: ""
+      must_protect:
+        description: Space-separated test ids that must come out protected (acceptance check; fails the run otherwise)
+        default: ""
       replay_commit:
         description: A fix commit to revert for the regression replay (empty skips it)
         default: ""
@@ -69,13 +72,16 @@ jobs:
         env:
           FILTER: ${{ inputs.filter }}
           FILE: ${{ inputs.file }}
+          MUST_PROTECT: ${{ inputs.must_protect }}
         run: |
           set -euo pipefail
           python3 scripts/test_value.py inventory --plain "$RUNNER_TEMP/plain.jsonl" --cov "$RUNNER_TEMP/cov.jsonl" \
-            --filter "$FILTER" --file "$FILE" --core scripts/test_value_core.tsv --out tv
+            --filter "$FILTER" --file "$FILE" --must-protect "$MUST_PROTECT" --core scripts/test_value_core.tsv --out tv
           python3 scripts/test_value.py run --in tv --out tv/measure --lanes 3 --repeat 2
-          python3 scripts/test_value.py analyze --in tv --measure tv/measure --out tv/value.csv --summary tv/summary.md
+          status=0
+          python3 scripts/test_value.py analyze --in tv --measure tv/measure --out tv/value.csv --summary tv/summary.md || status=$?
           cat tv/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Regression replay
         if: inputs.replay_commit != ''

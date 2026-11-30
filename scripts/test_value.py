@@ -21,8 +21,10 @@ Runs only inside the dispatch-only `Test value` workflow. Subcommands:
 A test is never a candidate when it is protected: a class tag ([money],
 [regress], [format], [off=main]), a money suite or oracle module, a
 --require-pass receipt, a money_equivalence fixture name, a name listed in
---core, a test that reads source or fixture files, or a test covering fewer
-than --min-lines production lines (coverage cannot judge a guard or data test).
+--core, a test that reads the file system (its own body does, or its measured
+coverage runs a production or test-helper fn whose body does; reads made by a
+child process are not seen), or a test covering fewer than --min-lines
+production lines (coverage cannot judge a guard or data test).
 """
 
 from __future__ import annotations
@@ -49,12 +51,15 @@ CRATE = "crates/ottto-service"
 LIB_TARGET = "ottto_service"
 TAGS = re.compile(r"\[(money|regress|format|off=main|behaviour)\]")
 PROTECTED_TAGS = {"money", "regress", "format", "off=main"}
-# Reads from the file system (not sockets): direct std::fs calls, file opens,
-# compile-time includes and fixture paths.
-READS_FILES = re.compile(r"include_str!|include_bytes!|\bfs::read\w*|\bread_dir\b|File::open|OpenOptions|fixtures/")
+# Reads from the file system (not sockets): direct std::fs calls, file and
+# SQLite opens, compile-time includes and fixture paths.
+READS_FILES = re.compile(
+    r"include_str!|include_bytes!|\bfs::read\w*|\bread_dir\b|File::open|OpenOptions|Connection::open\w*|fixtures/"
+)
 CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 ONE_FAILED = re.compile(r"^test result: FAILED\. 0 passed; 1 failed;", re.MULTILINE)
 BROAD_MODULES = frozenset({"snapshots", "snapshot_sync"})
+OUTSIDE_FILES = r"/\.cargo/|/rustc/"
 IGNORE_FILES = r"/\.cargo/|/rustc/|/tests/|_tests\.rs$|/tests\.rs$|fixture|test_scratch\.rs$"
 
 
@@ -166,102 +171,6 @@ def test_only_spans(lexed) -> list[tuple[int, int]]:
     return spans
 
 
-QUALIFIED_CALL = re.compile(r"\b(\w+)::(\w+)\s*(?:::<[^>]*>)?\s*\(")
-
-
-def impl_type(header: str) -> str | None:
-    """The self type of an `impl` header: `impl<T> Trait for path::Type<T>` -> `Type`."""
-    target = header.split(" for ", 1)[1] if " for " in header else header.removeprefix("impl")
-    target = re.sub(r"^\s*<[^>]*>", "", target)
-    names = re.findall(r"[A-Za-z_]\w*", re.sub(r"<.*", "", target))
-    return names[-1] if names else None
-
-
-def module_stem(path: str) -> str:
-    """The module name a file defines: its stem, or its folder for mod.rs."""
-    stem = Path(path).stem
-    return Path(path).parent.name if stem == "mod" else stem
-
-
-class Readers:
-    """Calls that reach a file-system read: by a crate-unique name, or as
-    `<module>::<name>(` or `<Type>::<name>(` naming the file or impl type that
-    defines a reading fn, or a reading
-    helper of the same test file."""
-
-    def __init__(self, unique: set[str], qualified: set[tuple[str, str]], local: dict[str, set[str]],
-                 by_file: dict[str, set[str]]):
-        self.unique, self.qualified, self.local, self.by_file = unique, qualified, local, by_file
-        self._unique = calls_any(unique)
-
-    def called_from(self, path: str, body: str, extra: set[str] = frozenset()) -> bool:
-        if self._unique and self._unique.search(body):
-            return True
-        parent = parent_module_file(path, self.by_file)
-        for module, name in QUALIFIED_CALL.findall(body):
-            if (module, name) in self.qualified or (module == "super" and name in self.by_file.get(parent, set())):
-                return True
-        # A bare call to a reading fn of this file or of the module the test file belongs to.
-        nearby = self.local.get(path, set()) | self.by_file.get(path, set()) | self.by_file.get(parent, set())
-        local = calls_any(nearby | set(extra))
-        return bool(local and local.search(body))
-
-
-def parent_module_file(path: str, known) -> str:
-    """For a test file `x/tests.rs`, `x/y_tests.rs` or `x/tests/z.rs`: the file of module `x`."""
-    folder = Path(path).parent
-    if folder.name == "tests":
-        folder = folder.parent
-    for candidate in (f"{folder}.rs", f"{folder}/mod.rs"):
-        if candidate in known:
-            return candidate
-    return f"{folder}.rs"
-
-
-def calls_any(names: set[str]) -> re.Pattern | None:
-    if not names:
-        return None
-    return re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(names)))})\s*(?:::<[^>]*>)?\s*\(")
-
-
-def file_readers(helpers: list[tuple[str, str, bool, str, str | None]]) -> Readers:
-    """Which helper fns read the file system. `helpers` is (file, name, in test
-    code, body) for every non-test fn in the crate.
-
-    - Production: a fn whose body reads directly, reached by a crate-unique name
-      or by a `<module>::<name>(` call naming its file (a shared bare name such
-      as `new` or `open` cannot be told apart, so it is not followed).
-    - Test code: per file, a helper that reads directly, calls such a
-      production reader, or calls another reading helper of the same file."""
-    counts: dict[str, int] = {}
-    for _, name, _, _, _ in helpers:
-        counts[name] = counts.get(name, 0) + 1
-    direct = [(file, name, owner) for file, name, in_test, body, owner in helpers
-              if not in_test and READS_FILES.search(body)]
-    by_file: dict[str, set[str]] = {}
-    for file, name, _ in direct:
-        by_file.setdefault(file, set()).add(name)
-    readers = Readers({name for _, name, _ in direct if counts[name] == 1},
-                      {(module_stem(file), name) for file, name, _ in direct}
-                      | {(owner, name) for _, name, owner in direct if owner}, {}, by_file)
-    by_file: dict[str, list[tuple[str, str]]] = {}
-    for file, name, in_test, body, _ in helpers:
-        if in_test:
-            by_file.setdefault(file, []).append((name, body))
-    for file, fns in by_file.items():
-        found: set[str] = set()
-        while True:
-            grown = found | {
-                name for name, body in fns
-                if READS_FILES.search(body) or readers.called_from(file, body, found)
-            }
-            if grown == found:
-                break
-            found = grown
-        readers.local[file] = found
-    return readers
-
-
 def cfg_test_blocks(lexed) -> list[tuple[int, int]]:
     """Line spans of `if cfg!(test) { ... }` blocks: they run only in test builds."""
     tokens, spans = lexed.tokens, []
@@ -289,31 +198,38 @@ def fn_body(lexed, item) -> tuple[str, str]:
     return docs, text[signature.start():] if signature else text
 
 
-def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]]]:
-    """Lib test id -> {file, line, tags, reads_files}, and per file the line
-    ranges that never build into production: files reached only through a
-    test-only module, and test-only items (impl members included)."""
+def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]], list[list]]:
+    """Lib test id -> {file, line, tags, reads_files}; per file the line ranges
+    that never build into production (files reached only through a test-only
+    module, test-only items and statements, `if cfg!(test)` blocks); and the
+    [file, first line, last line] span of every non-test fn, production or test
+    helper, whose own body reads the file system. A test whose measured
+    coverage touches one of those spans reads files through it, however long
+    the call chain."""
     source = rst.DirSource(root)
     tree = rst.crate_tree(source, CRATE)
     tests: dict[str, dict] = {}
     test_ranges: dict[str, list[tuple[int, int]]] = {}
-    found: list[tuple[str, tuple, object, object]] = []  # (path, module, lexed, item) of every test fn
-    helpers: list[tuple[str, str, int, str, str | None]] = []  # (file, name, line, body, impl type) of every non-test fn
+    reader_spans: list[list] = []
 
-    def walk(path, lexed, items, module, owner=None) -> None:
+    def walk(path, lexed, items, module) -> None:
         for item in items:
             if test_only(item.attrs):
                 test_ranges.setdefault(path, []).append((lexed.line(item.start), lexed.line(item.end)))
-            if item.kind == "mod" and item.members is not None:
-                walk(path, lexed, item.members, module + (item.name,))
-            elif item.kind == "impl" and item.members is not None:
-                walk(path, lexed, item.members, module, impl_type(item.name))
+            if item.kind in ("mod", "impl") and item.members is not None:
+                walk(path, lexed, item.members, module + ((item.name,) if item.kind == "mod" else ()))
             elif item.kind == "fn":
-                if any(rst.is_test_attr(attr) for attr in item.attrs):
-                    if module[0] == "crate":
-                        found.append((path, module, lexed, item))
-                else:
-                    helpers.append((path, item.name, lexed.line(item.lead), fn_body(lexed, item)[1], owner))
+                docs, body = fn_body(lexed, item)
+                if not any(rst.is_test_attr(attr) for attr in item.attrs):
+                    if READS_FILES.search(body):
+                        reader_spans.append([path, lexed.line(item.lead), lexed.line(item.end)])
+                elif module[0] == "crate":
+                    tests["::".join(module[1:] + (item.name,))] = {
+                        "file": path,
+                        "line": lexed.line(item.lead),
+                        "tags": sorted(set(TAGS.findall(docs))),
+                        "reads_files": bool(READS_FILES.search(body)),
+                    }
 
     for path, contexts in sorted(tree.contexts.items()):
         lexed = source.lexed(path)
@@ -322,20 +238,7 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
         test_ranges.setdefault(path, []).extend(test_only_spans(lexed) + cfg_test_blocks(lexed))
         for context in contexts:
             walk(path, lexed, lexed.items, context.module)
-    def in_test(path: str, line: int) -> bool:
-        return any(lo <= line <= hi for lo, hi in test_ranges.get(path, []))
-
-    readers = file_readers([(f, n, in_test(f, line), b, o) for f, n, line, b, o in helpers])
-    for path, module, lexed, item in found:
-        docs, body = fn_body(lexed, item)
-        calls_reader = readers.called_from(path, body)
-        tests["::".join(module[1:] + (item.name,))] = {
-            "file": path,
-            "line": lexed.line(item.lead),
-            "tags": sorted(set(TAGS.findall(docs))),
-            "reads_files": bool(READS_FILES.search(body)) or calls_reader,
-        }
-    return tests, test_ranges
+    return tests, test_ranges, reader_spans
 
 
 def money_fixture_names(root: Path) -> set[str]:
@@ -392,8 +295,12 @@ def cmd_inventory(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     plain, cov = lib_test_binary(Path(args.plain)), lib_test_binary(Path(args.cov))
     listed = runner.listed_tests(runner.capture([plain, "--list", "--format", "terse"]))
-    selected = [name for name in listed if name.startswith(args.filter)]
-    tests, test_ranges = source_tests(root)
+    must = set(args.must_protect.split())
+    missing = sorted(must - set(listed))
+    if missing:
+        raise SystemExit(f"--must-protect names that libtest does not list: {missing}")
+    selected = [name for name in listed if name.startswith(args.filter) or name in must]
+    tests, test_ranges, reader_spans = source_tests(root)
     serial = runner.serial_test_functions(root / CRATE / "src")
     kw = {
         "required": require_pass_names(root),
@@ -414,13 +321,14 @@ def cmd_inventory(args) -> int:
                 info = {"file": "<unmapped>", "line": 0, "tags": [], "reads_files": False}
                 rows.append({"id": name, **info, "serial": False, "protected": ["unmapped"]})
             continue
-        if args.file and info["file"] != args.file:
+        if args.file and info["file"] != args.file and name not in must:
             continue
         rows.append({
             "id": name,
             **info,
             "serial": name.rsplit("::", 1)[-1] in serial,
             "protected": protection(name, info, **kw),
+            "must_protect": name in must,
         })
     if unmapped:
         where = "left out: their file is unknown" if args.file else "kept as protected"
@@ -431,6 +339,7 @@ def cmd_inventory(args) -> int:
     write_jsonl(out / "inventory.jsonl", rows)
     (out / "binaries.json").write_text(json.dumps({"plain": plain, "cov": cov}), encoding="utf-8")
     (out / "test_ranges.json").write_text(json.dumps(test_ranges), encoding="utf-8")
+    (out / "reader_spans.json").write_text(json.dumps(reader_spans), encoding="utf-8")
     print(f"selected {len(rows)} tests ({sum(r['serial'] for r in rows)} serial, "
           f"{sum(bool(r['protected']) for r in rows)} protected)")
     return 0
@@ -462,8 +371,11 @@ def passed(output: str, name: str) -> bool:
     return f"test {name} ... ok" in output and "1 passed" in output
 
 
-def lcov_lines(text: str, root: str, test_ranges: dict[str, list[tuple[int, int]]]) -> dict[str, set[int]]:
-    """Covered production lines per repo-relative file from an LCOV export."""
+def lcov_lines(text: str, root: str, test_ranges: dict[str, list[tuple[int, int]]],
+               reader_spans: list[list]) -> tuple[dict[str, set[int]], set[str]]:
+    """From an LCOV export of every crate file: the covered production lines per
+    repo-relative file (no test files, no test-only ranges), and the reading
+    fns (`file:line` of each span in reader_spans) whose body ran."""
     covered: dict[str, set[int]] = {}
     current = None
     for line in text.splitlines():
@@ -474,11 +386,18 @@ def lcov_lines(text: str, root: str, test_ranges: dict[str, list[tuple[int, int]
             number, count = line[3:].split(",")[:2]
             if int(count) > 0:
                 covered.setdefault(current, set()).add(int(number))
-    for path, ranges in test_ranges.items():
-        lines = covered.get(path)
-        if lines:
-            lines.difference_update(n for lo, hi in ranges for n in range(lo, hi + 1))
-    return {path: lines for path, lines in covered.items() if lines}
+    readers = {
+        f"{file}:{lo}" for file, lo, hi in reader_spans
+        if any(lo <= n <= hi for n in covered.get(file, ()))
+    }
+    production: dict[str, set[int]] = {}
+    for path, lines in covered.items():
+        if re.search(IGNORE_FILES, "/" + path):
+            continue
+        masked = {n for lo, hi in test_ranges.get(path, []) for n in range(lo, hi + 1)}
+        if lines - masked:
+            production[path] = lines - masked
+    return production, readers
 
 
 def as_ranges(lines: set[int]) -> list[list[int]]:
@@ -496,7 +415,7 @@ def from_ranges(ranges: dict[str, list[list[int]]]) -> dict[str, set[int]]:
 
 
 def coverage_run(binary: str, name: str, env: dict[str, str], cwd: str, tools: tuple[str, str],
-                 test_ranges, timeout: float) -> tuple[bool, dict[str, set[int]], int]:
+                 test_ranges, reader_spans, timeout: float) -> tuple[bool, dict[str, set[int]], set[str], int]:
     profdata, cov = tools
     with tempfile.TemporaryDirectory() as work:
         run_env = dict(env, LLVM_PROFILE_FILE=f"{work}/%p-%m.profraw")
@@ -505,17 +424,19 @@ def coverage_run(binary: str, name: str, env: dict[str, str], cwd: str, tools: t
         profiles = sorted(Path(work).glob("*.profraw"))
         ok = (passed(done.stdout, name) if name else done.returncode == 0) and bool(profiles)
         if not profiles:
-            return False, {}, 0
+            return False, {}, set(), 0
         subprocess.run([profdata, "merge", "-sparse", *map(str, profiles), "-o", f"{work}/t.profdata"], check=True)
         export = subprocess.run(
+            # Test files stay in the export: a test helper that reads files counts too.
             [cov, "export", "-format=lcov", f"-instr-profile={work}/t.profdata", binary,
-             f"-ignore-filename-regex={IGNORE_FILES}"],
+             f"-ignore-filename-regex={OUTSIDE_FILES}"],
             check=True, capture_output=True, text=True,
         )
-        return ok, lcov_lines(export.stdout, str(repo_root()) + "/", test_ranges), len(profiles)
+        lines, readers = lcov_lines(export.stdout, str(repo_root()) + "/", test_ranges, reader_spans)
+        return ok, lines, readers, len(profiles)
 
 
-def measure(row: dict, binaries: dict, env, cwd, tools, test_ranges, baseline, args) -> dict:
+def measure(row: dict, binaries: dict, env, cwd, tools, test_ranges, reader_spans, baseline, args) -> dict:
     name = row["id"]
     start = time.monotonic()
     try:
@@ -523,7 +444,7 @@ def measure(row: dict, binaries: dict, env, cwd, tools, test_ranges, baseline, a
                                capture_output=True, text=True, timeout=args.timeout, check=False)
         wall_ms = int((time.monotonic() - start) * 1000)
         plain_ok = passed(plain.stdout, name)
-        runs = [coverage_run(binaries["cov"], name, env, cwd, tools, test_ranges, args.timeout)
+        runs = [coverage_run(binaries["cov"], name, env, cwd, tools, test_ranges, reader_spans, args.timeout)
                 for _ in range(args.repeat)]
     except subprocess.TimeoutExpired:
         return {"id": name, "status": "timeout"}
@@ -533,15 +454,19 @@ def measure(row: dict, binaries: dict, env, cwd, tools, test_ranges, baseline, a
         status = "failed"
     elif any(other != lines[0] for other in lines[1:]):
         status = "unstable"
-    covered = {path: spans - baseline.get(path, set()) for path, spans in lines[0].items()}
+    base_lines, base_readers = baseline
+    covered = {path: spans - base_lines.get(path, set()) for path, spans in lines[0].items()}
     covered = {path: spans for path, spans in covered.items() if spans}
+    # Any run that reached a reading fn counts: protection errs towards keeping.
+    readers = set().union(*(r[2] for r in runs)) - base_readers
     return {
         "id": name,
         "status": status,
         "wall_ms": wall_ms,
-        "profiles": min(r[2] for r in runs),
+        "profiles": min(r[3] for r in runs),
         "prod_lines": sum(map(len, covered.values())),
         "lines": {path: as_ranges(spans) for path, spans in covered.items()},
+        "file_readers": sorted(readers),
     }
 
 
@@ -551,11 +476,14 @@ def cmd_run(args) -> int:
     rows = runner.shard_of(read_jsonl(data / "inventory.jsonl"), args.shard)
     binaries = json.loads((data / "binaries.json").read_text(encoding="utf-8"))
     test_ranges = json.loads((data / "test_ranges.json").read_text(encoding="utf-8"))
+    reader_spans = json.loads((data / "reader_spans.json").read_text(encoding="utf-8"))
     env, cwd = test_env(), str(repo_root() / CRATE)
     tools = (llvm_tool("llvm-profdata"), llvm_tool("llvm-cov"))
-    _, baseline, _ = coverage_run(binaries["cov"], "", env, cwd, tools, test_ranges, args.timeout)
+    _, base_lines, base_readers, _ = coverage_run(binaries["cov"], "", env, cwd, tools, test_ranges, reader_spans,
+                                                  args.timeout)
+
     def job(row: dict) -> dict:
-        return measure(row, binaries, env, cwd, tools, test_ranges, baseline, args)
+        return measure(row, binaries, env, cwd, tools, test_ranges, reader_spans, (base_lines, base_readers), args)
 
     serial = [row for row in rows if row["serial"]]
     parallel = [row for row in rows if not row["serial"]]
@@ -598,8 +526,11 @@ def cmd_analyze(args) -> int:
         for test_id in order:
             row, result = inventory[test_id], measured.get(test_id, {})
             reason = None
-            if row["protected"]:
-                reason = "protected:" + ",".join(row["protected"])
+            protected = list(row["protected"])
+            if result.get("file_readers") and "reads_files" not in protected:
+                protected.append("reads_files_covered")
+            if protected:
+                reason = "protected:" + ",".join(protected)
             elif result.get("status") != "measured":
                 reason = "unmeasured:" + result.get("status", "missing")
             elif result.get("prod_lines", 0) < args.min_lines:
@@ -615,12 +546,13 @@ def cmd_analyze(args) -> int:
     with open(args.out, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["id", "file", "line", "tags", "protected", "serial", "status", "wall_ms",
-                         "prod_lines", "round1_cut", "reason"])
+                         "prod_lines", "file_readers", "round1_cut", "reason"])
         for test_id, row in sorted(inventory.items()):
             result = measured.get(test_id, {})
             writer.writerow([test_id, row["file"], row["line"], " ".join(row["tags"]), " ".join(row["protected"]),
                              row["serial"], result.get("status", "missing"), result.get("wall_ms", ""),
-                             result.get("prod_lines", ""), decisions[test_id]["cut"], decisions[test_id]["reason"]])
+                             result.get("prod_lines", ""), " ".join(result.get("file_readers", [])),
+                             decisions[test_id]["cut"], decisions[test_id]["reason"]])
     cuts = sorted(i for i, d in decisions.items() if d["cut"])
     statuses: dict[str, int] = {}
     for result in measured.values():
@@ -640,6 +572,17 @@ def cmd_analyze(args) -> int:
         "|---|---|---:|---:|",
         *[f"| `{i}` | {inventory[i]['file']} | {measured[i]['wall_ms']} | {measured[i]['prod_lines']} |" for i in cuts],
     ]
+    # Acceptance: every --must-protect test must come out protected (not merely unmeasured).
+    must = sorted(i for i, row in inventory.items() if row.get("must_protect"))
+    failing = [i for i in must if not decisions[i]["reason"].startswith("protected:")]
+    if must:
+        summary += [
+            "",
+            "## Acceptance: tests that must come out protected",
+            "",
+            f"Result: {'PASS' if not failing else 'FAIL'} ({len(must) - len(failing)} of {len(must)}).",
+            *[f"- `{i}`: {decisions[i]['reason']}" for i in must],
+        ]
     Path(args.summary).write_text("\n".join(summary) + "\n", encoding="utf-8")
     # The production file the candidates cover most: where the mutation sample goes.
     weight: dict[str, int] = {}
@@ -651,6 +594,9 @@ def cmd_analyze(args) -> int:
     Path(args.out).with_name("top_file.txt").write_text(top, encoding="utf-8")
     Path(args.out).with_name("cuts.txt").write_text(str(len(cuts)), encoding="utf-8")
     print("\n".join(summary[:4]))
+    if failing:
+        print(f"acceptance FAILED: {failing}")
+        return 3
     return 0
 
 
@@ -810,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--filter", default="")
     p.add_argument("--file", default="")
     p.add_argument("--core")
+    p.add_argument("--must-protect", default="", help="space-separated test ids that must come out protected")
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_inventory)
     p = sub.add_parser("run")
