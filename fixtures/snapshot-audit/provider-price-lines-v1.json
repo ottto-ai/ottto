@@ -85,6 +85,24 @@
       "tokens": 272000
     },
     {
+      "kind": "tiered",
+      "model": "gpt-6-2-sol",
+      "raw_model": "gpt-6.2-sol",
+      "tokens": 272000
+    },
+    {
+      "kind": "tiered",
+      "model": "gpt-6-2-astra",
+      "raw_model": "gpt-6.2-astra",
+      "tokens": 272000
+    },
+    {
+      "kind": "tiered",
+      "model": "gpt-6-2-sol",
+      "raw_model": "openai/gpt-6.2-sol-2026-11-17",
+      "tokens": 272000
+    },
+    {
       "kind": null,
       "model": "gpt-5-4-mini",
       "raw_model": "gpt-5.4-mini",
@@ -242,6 +260,16 @@
     {
       "kind": "tiered",
       "model": "gpt-6-1-terra",
+      "tokens": 272000
+    },
+    {
+      "kind": "tiered",
+      "model": "gpt-6-2-sol",
+      "tokens": 272000
+    },
+    {
+      "kind": "tiered",
+      "model": "gpt-6-2-astra",
       "tokens": 272000
     },
     {
