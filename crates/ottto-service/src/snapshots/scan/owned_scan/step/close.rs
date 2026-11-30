@@ -13,10 +13,6 @@ impl OwnedSourceScan {
         active_file: Option<Box<OwnedActiveFile>>,
         _codex_cursor_lease: Option<sampled_scan::codex_cursor::CursorLease>,
     ) -> OwnedSourceScanStep {
-        // Flush the context budget. A continuation-only page returns here
-        // with its ticket and evidence.
-        self.context_read_budget
-            .flush(&mut self.index, &self.selected_flags);
         if self.codex_page.continuation() {
             if let Some(traversal) = self.index.traversal.as_mut() {
                 traversal.counts.caps.drain(self.source.api_slug());
@@ -476,10 +472,6 @@ impl OwnedSourceScan {
             pending_work: !traversal.pending_directories.is_empty()
                 || !traversal.pending_candidates.is_empty(),
             retryable_problem: traversal.has_retryable_problems(),
-            transport_reservation_refused: self
-                .index
-                .context_read_counts
-                .transport_reservation_refused,
             // Completeness also falls on identity conflicts: require
             // an actual failed loader, not just a false gate.
             state_loader_failed: self.source == SnapshotSource::Codex

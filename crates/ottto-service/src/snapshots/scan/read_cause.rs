@@ -45,11 +45,6 @@ impl ScanIndex {
         changed_nanos: u64,
     ) -> (Token, AdminCause) {
         use CandidateParseReason as R;
-        let delivered = || {
-            self.files
-                .get(key)
-                .is_some_and(|entry| entry.upload_context_receipt.is_some())
-        };
         let token = match reason {
             Some(R::TranscriptChanged) => Token::Append,
             Some(R::NewFile) => {
@@ -63,9 +58,6 @@ impl ScanIndex {
                 return (self.revision_change_reason(key), AdminCause::Adoption);
             }
             Some(R::Rearmed) => return (Token::AdminOther, AdminCause::Rearm),
-            Some(R::UploadContext) if delivered() && counts::privacy_off(source.api_slug()) => {
-                Token::PrivacyOffErase
-            }
             Some(R::SourceChanged) => {
                 return match source_change {
                     Some(SourceChange::CopyRemoval) => (Token::CopyOwnership, AdminCause::Other),
@@ -166,40 +158,6 @@ mod tests {
                 tail,
                 "operator_repair",
             ),
-            (
-                R::UploadContext,
-                |index| {
-                    let inputs = || UploadContextInputs::new(b"{}", None, false, false, true);
-                    index.activate_upload_context("b".repeat(64));
-                    index.note_upload_context_inputs(
-                        SnapshotSource::ClaudeCode,
-                        inputs(),
-                        SnapshotUploadPolicy::default(),
-                    );
-                    index.activate_upload_context("c".repeat(64));
-                    index.note_upload_context_inputs(
-                        SnapshotSource::ClaudeCode,
-                        inputs(),
-                        SnapshotUploadPolicy {
-                            session_titles_enabled: false,
-                            ..SnapshotUploadPolicy::default()
-                        },
-                    );
-                    index
-                        .files
-                        .get_mut("/synthetic/one.jsonl")
-                        .unwrap()
-                        .upload_context_receipt = Some(upload_context_receipt::Receipt {
-                        context_fingerprint: "b".repeat(64),
-                        replay_generation: 0,
-                        source_witness: "d".repeat(64),
-                        body_witness: "e".repeat(64),
-                    });
-                },
-                tail,
-                "privacy_off_erase",
-            ),
-            (R::UploadContext, none, tail, "admin_other"),
         ];
         let changes = [
             (SourceChange::CopyRemoval, "copy_ownership"),
@@ -316,7 +274,6 @@ mod tests {
         index.note_upload_context_inputs(
             SnapshotSource::Codex,
             UploadContextInputs::new(b"{}", None, false, true, true),
-            SnapshotUploadPolicy::default(),
         );
         let new = serde_json::to_value(&index.upload_context_proof).unwrap();
         assert!(new.get("direction").is_none());

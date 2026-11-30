@@ -367,13 +367,14 @@ impl Candidate {
 pub(crate) struct RearmCounts {
     pub files: u64,
     pub bytes: u64,
+    // The legacy native-read counter serializes as zero.
     pub local_bytes: u64,
     /// Files left owed after this pass deferred part of their ACK set.
     pub context_split_files: u64,
 }
 impl RearmCounts {
     pub(crate) fn emit(&self, source: SnapshotSource) {
-        if self.files > 0 || self.local_bytes > 0 || self.context_split_files > 0 {
+        if self.files > 0 || self.context_split_files > 0 {
             crate::local_resource_diagnostics::traversal_point(
                 "upload_context_rearm",
                 source.api_slug(),
@@ -827,10 +828,7 @@ impl ScanIndex {
         fresh_acks: &BTreeMap<String, String>,
         covered: &BTreeMap<String, String>,
     ) -> RearmCounts {
-        let mut counts = RearmCounts {
-            local_bytes: self.context_read_counts.local_bytes,
-            ..RearmCounts::default()
-        };
+        let mut counts = RearmCounts::default();
         // Joined file aliases can earn separate receipts for one wire entity.
         let mut counted_entities = BTreeSet::new();
         for candidate in candidates {
@@ -901,11 +899,7 @@ impl ScanIndex {
             }
         }
         counts.files += self.reconcile_joined_member_receipts();
-        // A split file stays owed by its missing receipt until its last body
-        // is exact. Only a file this pass advanced returns to the queue now;
-        // one whose whole tail was deferred waits, as before, so pressure
-        // cannot loop. The next generation's context scan selects the rest.
-        let mut progressed = Vec::new();
+        // A split file stays owed until an ordinary read offers the missing bodies.
         for candidate in candidates.iter().filter(|candidate| candidate.split) {
             if self
                 .files
@@ -915,15 +909,7 @@ impl ScanIndex {
                 continue;
             }
             counts.context_split_files += 1;
-            if candidate
-                .bodies
-                .iter()
-                .any(|(entity, body)| fresh_acks.get(entity) == Some(body))
-            {
-                progressed.push(candidate.key.as_str());
-            }
         }
-        self.requeue_split_context_reads(progressed.into_iter());
         counts
     }
 
@@ -1109,7 +1095,6 @@ impl ScanIndex {
         &mut self,
         source: SnapshotSource,
         inputs: ContextInputs,
-        policy: SnapshotUploadPolicy,
     ) {
         if let Some(previous) = self
             .upload_context_proof
@@ -1139,20 +1124,6 @@ impl ScanIndex {
             );
         }
         self.upload_context_proof.inputs = Some(inputs);
-        let policy = [
-            policy.session_titles_enabled,
-            policy.workspace_labels_enabled,
-            policy.session_artifacts_enabled,
-            policy.session_attribution_enabled,
-            policy.session_attribution_labels_enabled,
-        ];
-        crate::local_resource_diagnostics::change_reason::upload_policy(
-            source.api_slug(),
-            policy
-                .iter()
-                .enumerate()
-                .fold(0u8, |bits, (bit, on)| bits | (u8::from(*on) << bit)),
-        );
     }
 
     /// Count-only: whether a file without its own proof still owes nothing.

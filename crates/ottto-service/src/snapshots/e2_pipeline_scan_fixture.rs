@@ -440,7 +440,6 @@ fn carry_runtime(from: &ScanIndex, into: &mut ScanIndex) {
     into.copy_prefix_base_upload_context = from.copy_prefix_base_upload_context.clone();
     into.active_quarantine_witness = from.active_quarantine_witness.clone();
     into.active_upload_context_fingerprint = from.active_upload_context_fingerprint.clone();
-    into.context_read_counts = from.context_read_counts.clone();
     into.active_effective_upload_body_witness_revision =
         from.active_effective_upload_body_witness_revision;
     into.active_effective_upload_body_witness_revision_monotone =

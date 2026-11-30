@@ -137,16 +137,8 @@ impl OwnedSourceScan {
                     .into_values()
                     .map(|group| (own_page(&group), group))
                     .collect::<Vec<_>>();
-                // Context-only groups spend only the file allowance left by
-                // ordinary groups. Partition before admission can defer a
-                // group; sorting the admitted queue would be too late.
                 groups.sort_by_key(|(own, group)| {
                     (
-                        self.index.file_upload_context_enabled()
-                            && group
-                                .members
-                                .iter()
-                                .all(|member| self.index.context_only_read(member)),
                         !*own,
                         !sampled_scan::codex_cursor::census_member(
                             &self.selected_flags,
@@ -159,7 +151,6 @@ impl OwnedSourceScan {
                             .then(|| first_read_order::newest_member(&group.members)),
                     )
                 });
-                let mut ordinary_singleton_slots = None;
                 for (own, group) in groups {
                     if group
                         .members
@@ -302,38 +293,7 @@ impl OwnedSourceScan {
                             waiting > 0
                                 && (own || used + group.members.len() + waiting > self.file_limit)
                         };
-                    // Ordinary groups have already spent their slots. Before
-                    // the first context group, reserve the remaining ordinary
-                    // singletons too; catch-up must never evict one below.
-                    let context_group = self.index.file_upload_context_enabled()
-                        && group
-                            .members
-                            .iter()
-                            .all(|member| self.index.context_only_read(member));
-                    let waiting_ordinary = if context_group {
-                        *ordinary_singleton_slots.get_or_insert_with(|| {
-                            self.identified_candidates
-                                .iter()
-                                .filter(|candidate| {
-                                    !grouped_paths.contains(&local_index_key(&candidate.path))
-                                        && !self.index.context_only_read(candidate)
-                                        && self.index.candidate_decision_with_reason(candidate).0
-                                            != CandidateDecision::Skip
-                                })
-                                .count()
-                        })
-                    } else {
-                        0
-                    };
-                    let context_crowds_ordinary = !fenced
-                        && waiting_ordinary > 0
-                        && (own
-                            || used
-                                .saturating_add(group.members.len())
-                                .saturating_add(waiting_ordinary)
-                                > self.file_limit);
-                    if context_crowds_ordinary
-                        || rereads_crowd_members
+                    if rereads_crowd_members
                         || (!fenced
                             && used > 0
                             && (own || used + group.members.len() > self.file_limit))
@@ -430,14 +390,13 @@ impl OwnedSourceScan {
                     && used + self.identified_candidates.len() > self.file_limit
                 {
                     // Re-reads leave before any census member.
-                    let context_evict = self
+                    let skipped_evict = self
                         .index
                         .file_upload_context_enabled()
                         .then(|| {
                             let disposable = |candidate: &CandidateFile| {
-                                self.index.context_only_read(candidate)
-                                    || self.index.candidate_decision_with_reason(candidate).0
-                                        == CandidateDecision::Skip
+                                self.index.candidate_decision_with_reason(candidate).0
+                                    == CandidateDecision::Skip
                             };
                             self.identified_candidates
                                 .iter()
@@ -451,7 +410,7 @@ impl OwnedSourceScan {
                                 .or_else(|| self.identified_candidates.iter().rposition(disposable))
                         })
                         .flatten();
-                    let evict = context_evict
+                    let evict = skipped_evict
                         .or_else(|| {
                             self.identified_candidates.iter().rposition(|candidate| {
                                 !sampled_scan::codex_cursor::selected_census_member(
@@ -478,16 +437,6 @@ impl OwnedSourceScan {
                     }
                 }
             }
-            if self.index.file_upload_context_enabled() {
-                self.codex_join_groups
-                    .make_contiguous()
-                    .sort_by_cached_key(|group| {
-                        group
-                            .members
-                            .iter()
-                            .all(|candidate| self.index.context_only_read(candidate))
-                    });
-            }
             self.codex_join_prepared = true;
             return true;
         }
@@ -504,17 +453,6 @@ impl OwnedSourceScan {
         codex_cursor_lease: &mut Option<sampled_scan::codex_cursor::CursorLease>,
     ) -> bool {
         if let Some(mut boot) = self.codex_join_active.take() {
-            if boot
-                .group
-                .members
-                .iter()
-                .any(|candidate| self.context_read_budget.is_admitted(candidate))
-            {
-                // The group's cursor shares the room left by ordinary
-                // native reads, just like a singleton or resumed cursor.
-                self.context_read_budget
-                    .charge_cursor_ordinary(&mut self.codex_page);
-            }
             // R2-N2: a group larger than the singleton budget asks for
             // the cursor before its first header read; one that would
             // wait (or is fenced) reads no header or probe this page.
@@ -876,17 +814,11 @@ impl OwnedSourceScan {
                     && (!self.codex_page.continuation() || self.codex_census_valid)
                     && (!self.index.file_upload_context_enabled()
                         || !self.identified_candidates.iter().any(|candidate| {
-                            !self.index.context_only_read(candidate)
-                                && self.index.candidate_decision_with_reason(candidate).0
-                                    == CandidateDecision::Parse
+                            self.index.candidate_decision_with_reason(candidate).0
+                                == CandidateDecision::Parse
                         }))
                     && (!self.index.file_upload_context_enabled()
-                        || !self.codex_join_groups.iter().any(|group| {
-                            group
-                                .members
-                                .iter()
-                                .any(|candidate| !self.index.context_only_read(candidate))
-                        }))
+                        || self.codex_join_groups.is_empty())
                     && self.codex_page.claim_resume()
             }) {
                 // Continuing the paused job is the highest scheduling class.
@@ -908,33 +840,6 @@ impl OwnedSourceScan {
                     targets!(self),
                 ) {
                     sampled_scan::codex_cursor::Resumed::Active(job, lease) => {
-                        if self.index.context_only_read(&job.candidate) {
-                            let admitted = if job.aliases.is_empty() {
-                                self.context_read_budget.admit(
-                                    self.source,
-                                    &mut self.index,
-                                    &job.candidate,
-                                    &self.snapshots,
-                                )
-                            } else {
-                                self.context_read_budget.admit_unit(
-                                    self.source,
-                                    &mut self.index,
-                                    &job.aliases,
-                                    &self.snapshots,
-                                )
-                            };
-                            if !admitted {
-                                // Return the intact parser and lease, never restart a Full.
-                                drop(sampled_scan::codex_cursor::ActiveFrame::new(
-                                    Some(job),
-                                    Some(lease),
-                                ));
-                                return true;
-                            }
-                            self.context_read_budget
-                                .charge_cursor_ordinary(&mut self.codex_page);
-                        }
                         *codex_cursor_lease = Some(lease);
                         *active_file = Some(job);
                         return true;
@@ -969,11 +874,9 @@ impl OwnedSourceScan {
         false
     }
 
-    /// Start booting the next planned group, unless this page's census
-    /// singletons or context reads go first. The popped group can instead
-    /// be deferred with the rest of the page, requeued when the context
-    /// read budget refuses it, left under a decode hold or skipped as
-    /// fenced; each of those pauses the page too.
+    /// With upload context disabled, census singletons go before re-read
+    /// groups. A popped group can still defer with the page, stay under a
+    /// decode hold or be skipped as fenced.
     #[inline(never)]
     fn start_next_codex_group(&mut self, active_file: &Option<Box<OwnedActiveFile>>) -> bool {
         // A group whose selected members are all re-reads
@@ -983,11 +886,7 @@ impl OwnedSourceScan {
         // the next group is a re-read.
         let rereads_wait = || {
             self.codex_join_groups.front().is_some_and(|group| {
-                (!self.index.file_upload_context_enabled()
-                    || group
-                        .members
-                        .iter()
-                        .all(|candidate| self.index.context_only_read(candidate)))
+                !self.index.file_upload_context_enabled()
                     && !sampled_scan::codex_cursor::census_member(
                         &self.selected_flags,
                         group.members.iter().map(|member| member.path.as_path()),
@@ -999,19 +898,7 @@ impl OwnedSourceScan {
                 )
             })
         };
-        let context_group_waits = self.index.file_upload_context_enabled()
-            && self.codex_join_groups.front().is_some_and(|group| {
-                group
-                    .members
-                    .iter()
-                    .all(|candidate| self.index.context_only_read(candidate))
-            })
-            && self.identified_candidates.iter().any(|candidate| {
-                !self.index.context_only_read(candidate)
-                    && self.index.candidate_decision_with_reason(candidate).0
-                        == CandidateDecision::Parse
-            });
-        if active_file.is_none() && !rereads_wait() && !context_group_waits {
+        if active_file.is_none() && !rereads_wait() {
             if let Some(group) = self.codex_join_groups.pop_front() {
                 if !self.history_upgrade.resident_can_start() {
                     let mut members = group.members;
@@ -1030,25 +917,6 @@ impl OwnedSourceScan {
                         &mut self.index,
                         &self.selected_flags,
                         &mut self.identified_candidates,
-                    );
-                    return true;
-                }
-                if self.index.file_upload_context_enabled()
-                    && group
-                        .members
-                        .iter()
-                        .all(|candidate| self.index.context_only_read(candidate))
-                    && !self.context_read_budget.admit_unit(
-                        self.source,
-                        &mut self.index,
-                        &group.members,
-                        &self.snapshots,
-                    )
-                {
-                    scan::owned_scan::requeue_members(
-                        &mut self.index,
-                        &self.selected_flags,
-                        &group.members,
                     );
                     return true;
                 }

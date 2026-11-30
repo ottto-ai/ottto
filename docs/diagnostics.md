@@ -1190,12 +1190,10 @@ gate, cap and upload nothing.
 
 - **Causes:** `append` (growth, or a new file in a known index), `finalizer_revision`,
   `account_evidence`, `copy_ownership`, `parser_revision`, `ack_recovery`,
-  `head_conflict`, `privacy_off_erase`, `source_reset`, `destination_bootstrap`,
-  `admin_other`, `operator_repair`, and `unattributed` (a tag lost to a restart or
-  a changed body with no tag; never guessed). `privacy_off_erase` is an
-  upload-context read of a delivered file after the latest sharing-policy change
-  this daemon process saw turned a flag off. No direction is persisted, so after
-  a restart such reads count as `admin_other`.
+  `head_conflict`, `source_reset`, `destination_bootstrap`, `admin_other`,
+  `operator_repair`, and `unattributed` (a tag lost to a restart or a changed
+  body with no tag; never guessed). Sharing-policy changes apply on the next
+  ordinary read.
 - **`upload`** (per entity, once per page): `entities`, `accepted` (stored or
   unchanged ACK), `usage_identical`, `money_changed_or_unknown` (`accepted` minus
   `usage_identical`), `placement_y`/`placement_n`/`placement_u` and `upload_bytes`.
@@ -1235,7 +1233,8 @@ using `unattributed` for no reason.
 Buckets: `listing_unchanged`, `same_size_moved_mtime`, `size_changed`, `no_baseline`
 (new/missing entry or mtime). Frozen at selection, including Codex tier replay;
 group replay is excluded. Equal stamps do not prove equal bytes.
-`full_by_parse_reason` keeps its shape and now covers Codex and Pi.
+`full_by_parse_reason` keeps its shape and now covers Codex and Pi. The
+Claude and Codex text census lines omit the retired `upload_context=0` slot.
 
 ## Usage Gap Counters
 

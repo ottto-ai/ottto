@@ -526,7 +526,6 @@ pub struct SnapshotSourceManifest {
 pub(crate) struct CensusStatus {
     pub pending_work: bool,
     pub retryable_problem: bool,
-    pub transport_reservation_refused: bool,
     pub state_loader_failed: bool,
     pub reconciliation_incomplete: bool,
     pub retry_attempt: u8,
@@ -2039,7 +2038,7 @@ impl crate::heap_layout_bound::HeapLayoutBound for fn(&Value, &mut SnapshotAccum
 crate::heap_layout_bound::unit_enum!(true;
     CandidateDecision: Skip | Migrate | Parse | ReconcileLegacy;
     CandidateParseReason: TerminalDisposition | NewFile | AuthorityQuarantine
-        | BodyWitnessAdoption | UploadContext | ActivityOrQuarantineRetry | TranscriptChanged
+        | BodyWitnessAdoption | ActivityOrQuarantineRetry | TranscriptChanged
         | CodexCapture | UnknownOutcome | LegacyActivity | LegacyIdentity | Rearmed
         | SourceChanged | ForcedFamily;
     ClaudeCompactionKind: LegacySummary | CurrentBoundary;

@@ -7,6 +7,7 @@ use serde_json::Value;
 #[path = "tests/privacy_flip_tail_tests.rs"]
 mod tail_rows;
 
+const COLLECTED_AT: &str = "2026-10-29T12:00:00Z";
 const SOURCES: [SnapshotSource; 3] = [
     SnapshotSource::ClaudeCode,
     SnapshotSource::Codex,
@@ -100,7 +101,7 @@ impl Fixture {
             self.source,
             std::slice::from_ref(&self.root),
             index,
-            "2026-10-29T12:00:00Z",
+            COLLECTED_AT,
             BACKFILL_WINDOW_DAYS,
             10,
             None,
@@ -169,6 +170,48 @@ impl Fixture {
             && walked.bytes == 0
             && walked.scan.snapshots.is_empty()
     }
+    fn assert_flip_quiet(&mut self, mode: Mode, label: &str) {
+        let attribution = mode
+            .policy
+            .session_attribution_enabled
+            .then(|| attribution(self.source, &self.root, mode.key));
+        let previous = self.index.clone();
+        let ((walked, io), group_bytes) = terminal_contract_retry::group_body_bytes(|| {
+            OwnedSourceScan::observe_oracle_io(|| self.flip_walk(mode.policy, attribution.as_ref()))
+        });
+        let activity = io.parse_activity.unwrap();
+        assert_eq!(
+            (
+                activity.header_reads,
+                activity.decoders,
+                activity.jsonl_parses
+            ),
+            (0, 0, 0),
+            "{label}"
+        );
+        assert_eq!(
+            (io.anchor_reads, io.cheap_checks, io.other_reads),
+            (Some(0), Some(0), Some(0)),
+            "{label}"
+        );
+        assert_eq!(
+            (io.consumed, walked.bytes, group_bytes),
+            (0, 0, 0),
+            "{label}"
+        );
+        assert_eq!((walked.modes.0, walked.modes.1), (0, 0), "{label}");
+        assert!(walked.scan.snapshots.is_empty(), "{label}");
+        let before = self.uploader.posts.len();
+        self.uploader
+            .send(
+                self.source,
+                &mut self.index,
+                &previous,
+                &walked.scan.snapshots,
+            )
+            .unwrap();
+        assert_eq!(self.uploader.posts.len(), before, "{label}: no POST");
+    }
     fn debt(&self) -> bool {
         self.index
             .file_upload_context_requires_adoption(&self.key())
@@ -226,17 +269,46 @@ fn flip_reads_and_sends_nothing_on_unchanged_files() {
                 let label = format!("{source:?}/{}/{start}", bit.0);
                 let before = mode(start);
                 let after = flipped(before, bit);
-                let mut f = settled(source, before);
+                let (mut f, consumed) =
+                    sampled_scan::transition_fixture::observe_consumed(|| settled(source, before));
+                assert!(
+                    consumed > 0,
+                    "{label}: the initial settled scan reads the transcript"
+                );
+                let receipt = f.entry().upload_context_receipt.clone().unwrap();
                 let context = f.index.active_upload_context_fingerprint.clone();
+                // Start from a settled walk between listings, with no queued
+                // ordinary candidate or validation work due.
+                e2_pipeline_scan_fixture::retain_indexed_walk_for_test(
+                    &mut f.index,
+                    source,
+                    std::slice::from_ref(&f.root),
+                    COLLECTED_AT,
+                    BACKFILL_WINDOW_DAYS,
+                );
+                let saved = f.index.clone();
                 f.flip_to(after);
-                let changed = f.index.active_upload_context_fingerprint != context;
-                if changed && bit.0 != "copy" {
-                    assert!(f.debt(), "{label}: the flip owes delivery");
-                }
-                assert!(f.reads_nothing(), "{label}");
+                let expects_debt =
+                    f.index.active_upload_context_fingerprint != context && bit.0 != "copy";
+                f.assert_flip_quiet(after, &label);
+                assert_eq!(f.debt(), expects_debt, "{label}");
+                assert_eq!(
+                    f.entry().upload_context_receipt.as_ref(),
+                    Some(&receipt),
+                    "{label}"
+                );
                 f.assert_quiet();
+
+                f.index = saved;
                 f.restart(after);
-                assert!(f.reads_nothing(), "{label}: after a restart");
+                let label = format!("{label} after restart");
+                f.assert_flip_quiet(after, &label);
+                assert_eq!(f.debt(), expects_debt, "{label}");
+                assert_eq!(
+                    f.entry().upload_context_receipt.as_ref(),
+                    Some(&receipt),
+                    "{label}"
+                );
                 f.assert_quiet();
             }
         }

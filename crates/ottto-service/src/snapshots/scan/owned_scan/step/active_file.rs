@@ -67,17 +67,6 @@ impl OwnedSourceScan {
             } else {
                 active.parser.step()
             };
-            self.context_read_budget.record(
-                &mut self.index,
-                &active.candidate,
-                active.cursor.is_some(),
-                active
-                    .parser
-                    .reader
-                    .consumed_bytes()
-                    .saturating_sub(before_body_read),
-            );
-
             self.note_claude_first_body_read(&active, before_body_read);
             if self.source == SnapshotSource::Codex {
                 let consumed = active.parser.reader.consumed_bytes();

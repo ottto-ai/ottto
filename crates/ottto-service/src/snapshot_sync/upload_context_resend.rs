@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct ResendCounts {
     pub entities: u64,
     pub bytes: u64,
+    // Legacy native-read counters serialize as zero.
     pub files: u64,
     pub local_bytes: u64,
     pub identical: u64,
@@ -131,7 +132,6 @@ impl Cycle {
             .filter(|(entities, _)| !entities.is_disjoint(&self.not_stored))
             .collect();
         if self.counts.entities > 0
-            || self.counts.local_bytes > 0
             || self.counts.budget_deferred > 0
             || self.counts.server_conflicts > 0
             || !held.is_empty()
@@ -180,8 +180,6 @@ impl SnapshotUploadProgress {
         previous: &ScanIndex,
         items: &[SnapshotItem],
     ) {
-        self.context_resend.counts.files = index.context_read_counts.files;
-        self.context_resend.counts.local_bytes = index.context_read_counts.local_bytes;
         self.context_receipt_candidates =
             index.file_upload_context_ack_candidates(items, &self.covered_stale_bodies());
         self.context_resend

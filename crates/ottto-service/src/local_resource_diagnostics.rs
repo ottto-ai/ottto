@@ -4348,7 +4348,6 @@ mod tests {
             NewFile,
             AuthorityQuarantine,
             BodyWitnessAdoption,
-            UploadContext,
             ActivityOrQuarantineRetry,
             TranscriptChanged,
             CodexCapture,

@@ -994,7 +994,6 @@ pub(super) fn prepare_sync_source_inner(
             copy_unproven_enabled,
             claude,
         ),
-        upload_policy,
     );
     // Read before this cycle's replay claims a generation in the upload
     // ledger: only a generation an earlier cycle left there is evidence.
