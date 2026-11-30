@@ -395,8 +395,7 @@ impl OwnedSourceScan {
                         .file_upload_context_enabled()
                         .then(|| {
                             let disposable = |candidate: &CandidateFile| {
-                                self.index.candidate_decision_with_reason(candidate).0
-                                    == CandidateDecision::Skip
+                                self.index.candidate_decision(candidate) == CandidateDecision::Skip
                             };
                             self.identified_candidates
                                 .iter()
@@ -813,12 +812,9 @@ impl OwnedSourceScan {
                     && self.codex_join_inventory.is_some()
                     && (!self.codex_page.continuation() || self.codex_census_valid)
                     && (!self.index.file_upload_context_enabled()
-                        || !self.identified_candidates.iter().any(|candidate| {
-                            self.index.candidate_decision_with_reason(candidate).0
-                                == CandidateDecision::Parse
-                        }))
-                    && (!self.index.file_upload_context_enabled()
-                        || self.codex_join_groups.is_empty())
+                        || (!self.identified_candidates.iter().any(|candidate| {
+                            self.index.candidate_decision(candidate) == CandidateDecision::Parse
+                        }) && self.codex_join_groups.is_empty()))
                     && self.codex_page.claim_resume()
             }) {
                 // Continuing the paused job is the highest scheduling class.

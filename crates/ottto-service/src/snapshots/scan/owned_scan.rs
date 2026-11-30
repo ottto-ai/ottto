@@ -610,7 +610,7 @@ impl OwnedSourceScan {
     /// Performs no selection, inventory read or traversal update.
     pub(crate) fn new_continuation(
         roots: &[PathBuf],
-        mut owned_index: ScanIndex,
+        owned_index: ScanIndex,
         collected_at: &str,
         requested_backfill_window_days: u64,
         file_limit: usize,

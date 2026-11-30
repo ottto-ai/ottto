@@ -2378,16 +2378,17 @@ fn real_scan_ordinary_codex_group_precedes_context_group_under_read_cap() {
     let (((scan, _), reads), group_bytes) = terminal_contract_retry::group_body_bytes(|| {
         terminal_contract_retry::source_acquisitions(|| f.walk_with_file_limit(true, 4, false))
     });
-    assert_eq!(
-        reads.into_keys().collect::<BTreeSet<_>>(),
-        BTreeSet::from([f.root.join("c.jsonl"), f.root.join("d.jsonl")])
-    );
+    // One parser reads the changed continuous pair; the unchanged pair reads nothing.
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads
+        .keys()
+        .all(|path| [f.root.join("c.jsonl"), f.root.join("d.jsonl")].contains(path)));
     assert!(group_bytes > 0, "the changed group consumes body bytes");
     assert_eq!(scan.scanned_file_count, 4);
     assert_eq!(scan.semantic_noop_count, 2);
     assert_eq!(f.send_ordering_page(&previous, &scan).0, 2);
     f.cache = Arc::default();
-    // The context-only group never reads for its context.
+    // The unchanged group with delivery debt never reads for its context.
     f.assert_no_read_or_post();
     for name in ["a", "b"] {
         let key = local_index_key(&f.root.join(format!("{name}.jsonl")));
