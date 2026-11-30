@@ -90,16 +90,6 @@ fn start_token_meter_add(index: usize, by: u64) {
     });
 }
 
-// Bodies whose session-start token group or reason was shed at the item
-// size preflight, since the last flush.
-process_static!(fn with_codex_start_tokens_shed: AtomicU64 = AtomicU64::new(0));
-
-pub(crate) fn codex_start_tokens_shed(bodies: u64) {
-    with_codex_start_tokens_shed(|count| {
-        let _ = count.try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(bodies)));
-    });
-}
-
 /// One meter built on a scan page, and how long the build took.
 pub(crate) fn start_token_meter_built(took: std::time::Duration) {
     start_token_meter_add(0, 1);
@@ -175,14 +165,6 @@ pub(super) fn flush() {
     let meter: [u64; 10] =
         with_start_token_meter(|counts| std::array::from_fn(|i| counts[i].swap(0, Relaxed)));
     let high_water = crate::start_token_meter::take_high_water() as u64;
-    let shed = with_codex_start_tokens_shed(|count| count.swap(0, Relaxed));
-    if shed != 0 {
-        traversal_point(
-            "codex_start_tokens_shed",
-            "codex",
-            &BTreeMap::from([("bodies", shed)]),
-        );
-    }
     if meter != [0; 10] || high_water != 0 {
         let mut counts: BTreeMap<&str, u64> = START_TOKEN_METER_KEYS
             .into_iter()

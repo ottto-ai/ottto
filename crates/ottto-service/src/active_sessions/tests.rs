@@ -1918,35 +1918,6 @@ fn inherits_high_confidence_account_from_direct_root_lineage() {
 }
 
 #[test]
-fn refuses_conflicting_direct_lineage_accounts() {
-    let mut snapshot = test_snapshot("root_agent-child", "2026-07-19T10:04:00Z");
-    snapshot
-        .attribution_facts
-        .push(direct_fact("parent_session_ref", "parent"));
-    snapshot
-        .attribution_facts
-        .push(direct_fact("root_session_ref", "root"));
-    let mut status = test_status();
-    status.plan_observations.push(test_plan_observation(
-        "parent",
-        "first_hash",
-        AgentStatusConfidence::High,
-    ));
-    status.plan_observations.push(test_plan_observation(
-        "root",
-        "second_hash",
-        AgentStatusConfidence::High,
-    ));
-    status.account = Some(test_current_account("second_hash"));
-
-    let active =
-        active_session_from_snapshot(SnapshotSource::ClaudeCode, &snapshot, Some(&status));
-
-    assert_eq!(active.account_identifier_hash, None);
-    assert_eq!(active.account_attribution_source, None);
-}
-
-#[test]
 fn launched_session_never_borrows_its_starters_account() {
     let attribution = |facts: &[(&str, &str)], own_hash: Option<&str>| {
         let mut snapshot = test_snapshot("child", "2026-07-19T10:04:00Z");
@@ -2016,78 +1987,76 @@ fn launched_session_never_borrows_its_starters_account() {
     }
 }
 
+/// [behaviour] Conflicting or partial account evidence withholds the
+/// session's account: no hash and no attribution source. One row per kind
+/// of conflict.
 #[test]
-fn refuses_conflict_between_exact_observation_and_snapshot_identity() {
-    let mut snapshot = test_snapshot("child", "2026-07-19T10:04:00Z");
-    snapshot.model_usage[0].account_identifier_hash = Some("snapshot_hash".to_string());
-    let mut status = test_status();
-    status.plan_observations.push(test_plan_observation(
-        "child",
-        "observation_hash",
-        AgentStatusConfidence::High,
-    ));
-
-    let active =
-        active_session_from_snapshot(SnapshotSource::ClaudeCode, &snapshot, Some(&status));
-
-    assert_eq!(active.account_identifier_hash, None);
-    assert_eq!(active.account_attribution_source, None);
-}
-
-#[test]
-fn refuses_conflicting_exact_session_observations() {
-    let snapshot = test_snapshot("child", "2026-07-19T10:04:00Z");
-    let mut status = test_status();
-    status.plan_observations.push(test_plan_observation(
-        "child",
-        "first_hash",
-        AgentStatusConfidence::High,
-    ));
-    status.plan_observations.push(test_plan_observation(
-        "child",
-        "second_hash",
-        AgentStatusConfidence::High,
-    ));
-
-    let active =
-        active_session_from_snapshot(SnapshotSource::ClaudeCode, &snapshot, Some(&status));
-
-    assert_eq!(active.account_identifier_hash, None);
-    assert_eq!(active.account_attribution_source, None);
-}
-
-#[test]
-fn refuses_partial_snapshot_account_identity() {
-    let mut snapshot = test_snapshot("child", "2026-07-19T10:04:00Z");
-    let mut second_row = snapshot.model_usage[0].clone();
-    snapshot.model_usage[0].account_identifier_hash = Some("desktop_hash".to_string());
-    second_row.account_identifier_hash = None;
-    snapshot.model_usage.push(second_row);
-
-    let active = active_session_from_snapshot(
-        SnapshotSource::ClaudeCode,
-        &snapshot,
-        Some(&test_status()),
-    );
-
-    assert_eq!(active.account_identifier_hash, None);
-    assert_eq!(active.account_attribution_source, None);
-}
-
-#[test]
-fn refuses_conflicting_bucket_snapshot_account_identity() {
-    let mut snapshot = test_snapshot("child", "2026-07-19T10:04:00Z");
-    snapshot.model_usage[0].account_identifier_hash = Some("aggregate_hash".to_string());
-    snapshot.usage_buckets[0].model_usage[0].account_identifier_hash =
-        Some("bucket_hash".to_string());
-    let mut status = test_status();
-    status.account = Some(test_current_account("bucket_hash"));
-
-    let active =
-        active_session_from_snapshot(SnapshotSource::ClaudeCode, &snapshot, Some(&status));
-
-    assert_eq!(active.account_identifier_hash, None);
-    assert_eq!(active.account_attribution_source, None);
+fn refuses_conflicting_or_partial_account_evidence() {
+    fn observe(status: &mut AgentStatusSnapshot, session: &str, hash: &str) {
+        let observation = test_plan_observation(session, hash, AgentStatusConfidence::High);
+        status.plan_observations.push(observation);
+    }
+    type Prepare = fn(&mut SnapshotItem, &mut AgentStatusSnapshot);
+    let cases: [(&str, &str, Prepare); 5] = [
+        (
+            "refuses_conflicting_direct_lineage_accounts",
+            "root_agent-child",
+            |snapshot, status| {
+                let facts = &mut snapshot.attribution_facts;
+                facts.push(direct_fact("parent_session_ref", "parent"));
+                facts.push(direct_fact("root_session_ref", "root"));
+                observe(status, "parent", "first_hash");
+                observe(status, "root", "second_hash");
+                status.account = Some(test_current_account("second_hash"));
+            },
+        ),
+        (
+            "refuses_conflict_between_exact_observation_and_snapshot_identity",
+            "child",
+            |snapshot, status| {
+                snapshot.model_usage[0].account_identifier_hash = Some("snapshot_hash".to_string());
+                observe(status, "child", "observation_hash");
+            },
+        ),
+        (
+            "refuses_conflicting_exact_session_observations",
+            "child",
+            |_, status| {
+                observe(status, "child", "first_hash");
+                observe(status, "child", "second_hash");
+            },
+        ),
+        (
+            "refuses_partial_snapshot_account_identity",
+            "child",
+            |snapshot, _| {
+                let mut second_row = snapshot.model_usage[0].clone();
+                snapshot.model_usage[0].account_identifier_hash = Some("desktop_hash".to_string());
+                second_row.account_identifier_hash = None;
+                snapshot.model_usage.push(second_row);
+            },
+        ),
+        (
+            "refuses_conflicting_bucket_snapshot_account_identity",
+            "child",
+            |snapshot, status| {
+                let aggregate = &mut snapshot.model_usage[0];
+                aggregate.account_identifier_hash = Some("aggregate_hash".to_string());
+                let bucket = &mut snapshot.usage_buckets[0].model_usage[0];
+                bucket.account_identifier_hash = Some("bucket_hash".to_string());
+                status.account = Some(test_current_account("bucket_hash"));
+            },
+        ),
+    ];
+    for (name, session_id, prepare) in cases {
+        let mut snapshot = test_snapshot(session_id, "2026-07-19T10:04:00Z");
+        let mut status = test_status();
+        prepare(&mut snapshot, &mut status);
+        let active =
+            active_session_from_snapshot(SnapshotSource::ClaudeCode, &snapshot, Some(&status));
+        let account = (active.account_identifier_hash, active.account_attribution_source);
+        assert_eq!(account, (None, None), "{name}");
+    }
 }
 
 #[test]

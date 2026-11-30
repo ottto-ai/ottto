@@ -1,0 +1,515 @@
+use super::*;
+use crate::durable_tail_codec::{Dec, Durable, Enc};
+use serde_json::json;
+
+fn new_state() -> SessionStartState {
+    let mut state = SessionStartState::default();
+    state.enable_mcp_roster();
+    state
+}
+
+fn attach(state: &mut SessionStartState, responses: u64, attachment: Value) {
+    state.observe_claude_line(
+        &json!({"type":"attachment", "attachment":attachment}),
+        responses,
+        None,
+    );
+}
+
+fn deferred(state: &mut SessionStartState, responses: u64, names: &[&str]) {
+    attach(
+        state,
+        responses,
+        json!({"type":"deferred_tools_delta", "addedNames": names,
+            "removedNames": ["mcp__docs__lookup"]}),
+    );
+}
+
+fn round_trip(state: &SessionStartState) -> SessionStartState {
+    let head = Enc::count_write(usize::MAX, |e| state.put(e)).unwrap();
+    let mut restored = SessionStartState::take(&mut Dec::new(&head)).unwrap();
+    assert!(!restored.has_mcp_roster());
+    if state.has_opening_fact() {
+        let settings = Enc::count_write(usize::MAX, |e| state.put_opening_fact(e)).unwrap();
+        restored
+            .take_opening_fact(&mut Dec::new(&settings), state.has_mcp_schemas())
+            .unwrap();
+    }
+    if state.has_codex_prelude() {
+        let bytes = Enc::count_write(usize::MAX, |e| state.put_codex_prelude_fact(e)).unwrap();
+        restored
+            .take_codex_prelude_fact(&mut Dec::new(&bytes))
+            .unwrap();
+    }
+    if state.has_mcp_roster() {
+        let bytes = Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e)).unwrap();
+        let mut decoder = Dec::new(&bytes);
+        restored.take_mcp_roster(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+    }
+    restored
+}
+
+fn closing_request() -> Value {
+    json!({"type":"api-request", "shapeHash":"opening", "tail":["system"]})
+}
+
+fn opening_shape(tools: Vec<Value>) -> Value {
+    json!({"type":"api-request-shape", "shapeHash":"opening", "shape":{"tools":tools}})
+}
+
+fn observe_system(state: &mut SessionStartState, system: &str) {
+    state.observe_claude_line(
+        &json!({"type":"api-request-blob","hash":"system","message":{
+            "role":"system","content":[{"type":"text","text":system}]
+        }}),
+        0,
+        None,
+    );
+}
+
+fn finish(state: SessionStartState, fresh: bool, codex: bool, names: bool) -> Value {
+    let method = if codex {
+        CODEX_PARTS_METHOD
+    } else {
+        "claude_wire_v1"
+    };
+    let mut start = state
+        .finish(fresh, None, method, None, None, None)
+        .unwrap_or_default();
+    start.apply_mcp_upload_policy(names);
+    serde_json::to_value(start).unwrap()
+}
+
+fn named<'a>(wire: &'a Value, name: &str) -> &'a Value {
+    wire["start_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["server"] == name)
+        .unwrap()
+}
+
+/// [regress] The in-full subset and the advertised roster survive a restart
+/// independently. Definition bytes are counted once and the instruction
+/// attachment is the rendered section minus its preamble and separators.
+#[test]
+fn mixed_claude_request_keeps_full_deferred_instructions_and_late_after_restart() {
+    let mut state = new_state();
+    let full = json!({"name":"mcp__claude_ai_Slack__lookup","description":"Kōrero 🔎"});
+    let second = json!({"name":"mcp__docs__lookup"});
+    let slack = "## claude.ai Slack\nUse the search tool.";
+    let unmatched = "## Calendar\nUse the list tool.";
+    deferred(
+        &mut state,
+        0,
+        &["mcp__claude_ai_Slack__lookup", "mcp__docs__fetch"],
+    );
+    attach(
+        &mut state,
+        0,
+        json!({"type":"mcp_instructions_delta",
+        "addedNames":["claude.ai Slack","Calendar"], "addedBlocks":[slack,unmatched]}),
+    );
+    attach(
+        &mut state,
+        0,
+        json!({"type":"mcp_instructions_delta",
+        "addedNames":["claude.ai Slack"], "addedBlocks":[slack]}),
+    );
+    state.observe_claude_line(
+        &opening_shape(vec![
+            full.clone(),
+            second.clone(),
+            json!({"name":"mcp__docs__fetch","defer_loading":true}),
+        ]),
+        0,
+        None,
+    );
+    state = round_trip(&state);
+    let rendered = format!("# MCP Server Instructions\nPreamble.\n\n{slack}\n\n{unmatched}");
+    observe_system(&mut state, &rendered);
+    state.observe_claude_line(&closing_request(), 0, None);
+    deferred(&mut state, 5, &["mcp__late__list", "mcp__docs__lookup"]);
+    state = round_trip(&state);
+    deferred(&mut state, 5, &["mcp__late__list", "mcp__late__new"]);
+    let wire = finish(state, true, false, true);
+    assert_eq!(wire["start_mcp_servers_method"], "mcp_servers_v1");
+    assert_eq!(
+        wire["start_chars_mcp_schemas"],
+        json_units(&full) + json_units(&second)
+    );
+    assert_eq!(wire["start_chars_mcp_instructions"], units(&rendered));
+    assert_eq!(
+        named(&wire, "claude_ai_Slack"),
+        &json!({"server":"claude_ai_Slack",
+        "full_count":1,"full_chars":json_units(&full),"deferred_count":0,"deferred_chars":0,
+        "instructions_chars":units(slack)})
+    );
+    assert_eq!(
+        named(&wire, "Calendar")["instructions_chars"],
+        units(unmatched)
+    );
+    assert_eq!(named(&wire, "docs")["full_chars"], json_units(&second));
+    assert_eq!(named(&wire, "docs")["deferred_count"], 1);
+    assert_eq!(
+        named(&wire, "docs")["deferred_chars"],
+        units("mcp__docs__fetch")
+    );
+    assert_eq!(named(&wire, "late")["late_count"], 2);
+}
+
+/// [behaviour] Unknown request-1 columns stay absent, a measured zero
+/// remains present, and previously indexed or copied starts send no roster.
+#[test]
+fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__docs__fetch", "mcp__docs__fetch"]);
+    let row = json!({"server":"docs","deferred_count":1,"deferred_chars":16});
+    assert_eq!(
+        named(&finish(state.clone(), true, false, true), "docs"),
+        &row
+    );
+    assert!(finish(state.clone(), false, false, true)
+        .get("start_mcp_servers")
+        .is_none());
+    let mut inherited = state.clone();
+    inherited.note_inherited_prefix();
+    assert!(finish(inherited, true, false, true)
+        .get("start_mcp_servers")
+        .is_none());
+    let mut unbound_instructions = state.clone();
+    attach(
+        &mut unbound_instructions,
+        0,
+        json!({"type":"mcp_instructions_delta",
+        "addedNames":["docs"], "addedBlocks":["## docs\nUse the search tool."]}),
+    );
+    observe_system(&mut state, "Unpartitioned system.");
+    observe_system(&mut unbound_instructions, "Unpartitioned system.");
+    let shape = opening_shape(vec![json!({"name":"Read"})]);
+    // A measured section with no instruction record leaves attribution unknown.
+    let mut unseen = new_state();
+    deferred(&mut unseen, 0, &["mcp__docs__fetch"]);
+    let section = "# MCP Server Instructions\n\n## docs\nUse the search tool.";
+    observe_system(&mut unseen, section);
+    for state in [&mut state, &mut unbound_instructions, &mut unseen] {
+        state.observe_claude_line(&shape, 0, None);
+        state.observe_claude_line(&closing_request(), 0, None);
+    }
+    let unseen = finish(unseen, true, false, true);
+    assert_eq!(unseen["start_chars_mcp_instructions"], units(section));
+    assert_eq!(named(&unseen, "docs")["full_count"], 0);
+    assert!(named(&unseen, "docs").get("instructions_chars").is_none());
+    let mismatched = finish(unbound_instructions, true, false, true);
+    assert_eq!(mismatched["start_chars_mcp_instructions"], 0);
+    assert!(named(&mismatched, "docs")
+        .get("instructions_chars")
+        .is_none());
+    let wire = finish(state.clone(), true, false, false);
+    assert!(wire.get("start_mcp_servers").is_none());
+    assert!(wire.get("start_mcp_servers_method").is_none());
+    assert_eq!(wire["start_chars_mcp_schemas"], 0);
+    assert_eq!(
+        named(&finish(state, true, false, true), "docs")["full_count"],
+        0
+    );
+
+    // Measured from byte zero with no MCP: the empty roster sends neither field.
+    let mut empty = new_state();
+    observe_system(&mut empty, "Unpartitioned system.");
+    empty.observe_claude_line(&shape, 0, None);
+    empty.observe_claude_line(&closing_request(), 0, None);
+    let wire = finish(round_trip(&empty), true, false, true);
+    assert_eq!(wire["start_chars_mcp_schemas"], 0);
+    assert!(wire.get("start_mcp_servers").is_none());
+    assert!(wire.get("start_mcp_servers_method").is_none());
+
+    let mut old = round_trip(&SessionStartState::default());
+    deferred(&mut old, 5, &["mcp__docs__late"]);
+    assert!(!old.has_mcp_roster());
+    assert!(finish(old, true, false, true)
+        .get("start_mcp_servers")
+        .is_none());
+
+    let mut roster_only = new_state();
+    deferred(&mut roster_only, 0, &["mcp__docs__fetch"]);
+    let mut start = roster_only
+        .finish(
+            true,
+            None,
+            "claude_wire_v1",
+            None,
+            None,
+            Some([Some(1), Some(2), Some(3)]),
+        )
+        .unwrap();
+    assert!(start.counted_request_10_context_tokens.is_none());
+    let mut sent = start.clone();
+    assert!(!sent.apply_mcp_upload_policy(true));
+    let mut item = crate::snapshots::cache_adapter_tests::cache_fixture_item();
+    item.session_start = Some(Box::new(sent));
+    assert_eq!(session_start_verdict(&item), StartVerdict::NotMeasured);
+    assert_eq!(uploaded_start_verdict(&item), StartVerdict::NotMeasured);
+    assert!(
+        start.apply_mcp_upload_policy(false),
+        "the empty block can be omitted"
+    );
+}
+
+/// [behaviour] The suppressed-roster signal compares with the stored fact.
+/// An unchanged decoded roster reports no change, a new late name does, and a
+/// roster read from byte zero has no stored fact to compare.
+#[test]
+fn roster_change_follows_the_stored_fact_bytes() {
+    let changed = |state: SessionStartState| {
+        state
+            .finish(true, None, "claude_wire_v1", None, None, None)
+            .unwrap()
+            .mcp_roster_changed
+    };
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__docs__fetch"]);
+    assert!(!changed(state.clone()));
+    let mut state = round_trip(&state);
+    deferred(&mut state, 5, &["mcp__docs__fetch"]);
+    assert!(!changed(state.clone()));
+    deferred(&mut state, 5, &["mcp__docs__late"]);
+    assert!(changed(state));
+}
+
+/// [behaviour] Preserve every column under the wire roll-up. If the local
+/// ceiling is exceeded, request-1's separately measured scalar remains whole.
+#[test]
+fn roster_ranks_and_rolls_up_rows_without_rewriting_the_scalar() {
+    use crate::local_resource_diagnostics::{capture, source_finish, source_prepare};
+    for (servers, expected_other, over) in [(136, 8, 0), (258, 128, 2)] {
+        let mut state = new_state();
+        let mut tools: Vec<Value> = (0..servers)
+            .map(|n| {
+                json!({
+                    "name":format!("mcp__server-{n:03}__run"),
+                    "description":"s".repeat(n),
+                })
+            })
+            .collect();
+        let retained: u64 = tools.iter().take(256).map(json_units).sum();
+        if servers > 256 {
+            // A second tool of a server past the ceiling counts it once.
+            tools.push(json!({"name":format!("mcp__server-{:03}__again", servers - 1)}));
+        }
+        let scalar: u64 = tools.iter().map(json_units).sum();
+        let (wire, records) = capture(|| {
+            source_prepare("codex", || (), |_| false);
+            source_finish("codex", false, || {
+                state.observe_claude_line(&opening_shape(tools), 0, None);
+                observe_system(&mut state, "System");
+                state.observe_claude_line(&closing_request(), 0, None);
+                Ok(finish(state, true, false, true))
+            })
+            .unwrap()
+        });
+        let counts = &records
+            .iter()
+            .find(|record| record["stage"] == "source_finish")
+            .unwrap()["counts"]["pass"];
+        assert_eq!(
+            counts["mcp_request_one_servers_over_limit"]
+                .as_u64()
+                .unwrap_or(0),
+            over
+        );
+        let rows = wire["start_mcp_servers"].as_array().unwrap();
+        assert_eq!(rows.len(), 129);
+        assert_eq!(rows[128]["group"], "other");
+        assert_eq!(rows[128]["servers"], expected_other);
+        assert_eq!(rows[128]["full_count"], expected_other);
+        assert_eq!(wire["start_chars_mcp_schemas"], scalar);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["full_chars"].as_u64().unwrap())
+                .sum::<u64>(),
+            retained
+        );
+        assert_eq!(
+            rows[0]["server"],
+            format!("server-{:03}", servers.min(256) - 1)
+        );
+    }
+}
+
+/// [behaviour] A Codex fallback keeps complete namespace tokens, ignores
+/// removed lines, and deduplicates a same-turn re-send across restart.
+#[test]
+fn codex_fallback_keeps_namespace_tokens_and_late_evidence() {
+    let mut state = new_state();
+    let rows = [
+        "- mcp__hub_apps__alpha: Search, read, and list things.",
+        "- mcp__hub_apps__beta_docs: Docs, sheets, slides, & notes",
+        "- mcp__hub_apps__gamma__v2: Open one item.",
+        "- mcp__solo_tool_xyz",
+        "- mcp__zeta",
+    ];
+    codex_block(
+        &mut state,
+        &format!(
+            "<tools>\nDeferred namespaces available:\n{}\n</tools>",
+            rows.join("\n")
+        ),
+    );
+    close_codex(&mut state);
+    state = round_trip(&state);
+    codex_block(&mut state, "<tools>\nAdded deferred tool namespaces:\n- mcp__solo_tool_xyz\n- mcp__hub_apps__delta: Calendar: mail.\nRemoved deferred tool namespaces:\n- mcp__removed: Gone.\n</tools>");
+    let wire = finish(state, true, true, true);
+    assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 6);
+    for (line, name) in rows.iter().zip([
+        "mcp__hub_apps__alpha",
+        "mcp__hub_apps__beta_docs",
+        "mcp__hub_apps__gamma__v2",
+        "mcp__solo_tool_xyz",
+        "mcp__zeta",
+    ]) {
+        assert_eq!(
+            named(&wire, name),
+            &json!({"server":name, "deferred_chars":units(line)})
+        );
+    }
+    assert_eq!(
+        named(&wire, "mcp__hub_apps__delta"),
+        &json!({"server":"mcp__hub_apps__delta","late_count":1})
+    );
+}
+
+/// [behaviour] A structured snapshot and merge patch determine the roster
+/// even when the displayed block is capped or repeats an old name.
+#[test]
+fn codex_world_state_keeps_omitted_rows_and_applies_patches() {
+    let mut state = new_state();
+    world(
+        &mut state,
+        true,
+        json!({"mcp__shown":"Text", "mcp__omitted":"", "mcp__removed":""}),
+    );
+    world(&mut state, false, json!({"mcp__removed":null}));
+    codex_block(&mut state, "<tools>\nDeferred tool namespaces:\n- mcp__shown: Text\n- mcp__not_in_world: Old.\n... 1 additional namespaces omitted.\n</tools>");
+    close_codex(&mut state);
+    state = round_trip(&state);
+    world(
+        &mut state,
+        false,
+        json!({"mcp__late":"", "mcp__shown":null}),
+    );
+    world(
+        &mut state,
+        false,
+        json!({"mcp__shown":"Text", "mcp__late":""}),
+    );
+    assert!(finish(state.clone(), true, true, false)
+        .get("start_mcp_servers")
+        .is_none());
+    let wire = finish(state, true, true, true);
+    assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 3);
+    assert_eq!(named(&wire, "mcp__omitted")["deferred_chars"], 0);
+    assert_eq!(
+        named(&wire, "mcp__shown")["deferred_chars"],
+        units("- mcp__shown: Text")
+    );
+    assert_eq!(named(&wire, "mcp__late")["late_count"], 1);
+    assert!(named(&wire, "mcp__late").get("deferred_count").is_none());
+
+    // At the 256-row ceiling an opening patch that swaps one namespace keeps
+    // the addition, even when its key sorts before the removal.
+    let mut full = new_state();
+    let names = (0..256)
+        .map(|n| (format!("mcp__n{n:03}"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    world(&mut full, true, Value::Object(names));
+    world(&mut full, false, json!({"mcp__a":"", "mcp__n255":null}));
+    close_codex(&mut full);
+    let wire = finish(full, true, true, true);
+    assert_eq!(named(&wire, "mcp__a")["deferred_chars"], 0);
+    let rows = wire["start_mcp_servers"].as_array().unwrap();
+    assert_eq!(rows.last().unwrap()["servers"], 128);
+}
+
+fn codex_block(state: &mut SessionStartState, body: &str) {
+    state.observe_codex_line(
+        &json!({"type":"response_item","payload":{"type":"message",
+        "role":"developer", "content":[{"type":"input_text","text":body}],
+        "internal_chat_message_metadata_passthrough":{"turn_id":"same-turn",
+            "content_item_kinds":["tools.deferred_namespaces"]}}}),
+        None,
+    );
+}
+
+fn world(state: &mut SessionStartState, full: bool, tools: Value) {
+    state.observe_codex_line(
+        &json!({"type":"world_state","payload":{"full":full,"state":{"tools":tools}}}),
+        None,
+    );
+}
+
+fn close_codex(state: &mut SessionStartState) {
+    state.observe_codex_line(
+        &json!({"type":"response_item","payload":{"type":"reasoning"}}),
+        None,
+    );
+}
+
+/// [regress] Readable labels controls only the roster. A label policy flip
+/// does not rewrite its fact or change the session item's money witness.
+#[test]
+fn labels_off_keeps_the_scalar_and_roster_fact_bytes() {
+    use crate::snapshots::{
+        apply_upload_policy, cache_adapter_tests::cache_fixture_item, snapshot_upload_body_witness,
+        SnapshotSource, SnapshotUploadPolicy,
+    };
+    let mut state = new_state();
+    state.observe_claude_line(
+        &opening_shape(vec![json!({"name":"mcp__docs__read"})]),
+        0,
+        None,
+    );
+    observe_system(&mut state, "System");
+    state.observe_claude_line(&closing_request(), 0, None);
+    let fact = || Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e)).unwrap();
+    let before = fact();
+    let mut item = cache_fixture_item();
+    let source = SnapshotSource::Codex;
+    apply_upload_policy(
+        source,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy::MOST_PRIVATE,
+    );
+    item.session_start = state
+        .clone()
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .map(Box::new);
+    let mut private = item.clone();
+    apply_upload_policy(
+        source,
+        std::slice::from_mut(&mut private),
+        SnapshotUploadPolicy::MOST_PRIVATE,
+    );
+    apply_upload_policy(
+        source,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy::default(),
+    );
+    let open = serde_json::to_value(item.session_start.as_ref().unwrap()).unwrap();
+    let closed = serde_json::to_value(private.session_start.as_ref().unwrap()).unwrap();
+    assert_eq!(open["start_mcp_servers"].as_array().unwrap().len(), 1);
+    assert!(closed.get("start_mcp_servers").is_none());
+    assert!(closed.get("start_mcp_servers_method").is_none());
+    assert_eq!(
+        open["start_chars_mcp_schemas"],
+        closed["start_chars_mcp_schemas"]
+    );
+    assert_eq!(item.tool_usage, private.tool_usage);
+    assert_eq!(item.snapshot_fingerprint, private.snapshot_fingerprint);
+    assert_eq!(
+        snapshot_upload_body_witness(&item),
+        snapshot_upload_body_witness(&private)
+    );
+    assert_eq!(fact(), before);
+}

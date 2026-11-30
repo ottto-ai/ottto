@@ -401,8 +401,8 @@ pub(crate) mod start_tokens;
 pub(crate) use start_tokens::start_token_meter_counts_for_test;
 pub(crate) use start_tokens::{
     codex_start_fact, codex_start_rederived, codex_start_restored_v1_full_rederived,
-    codex_start_sealed, codex_start_tokens_shed, start_token_meter_built,
-    start_token_meter_dropped, start_token_meter_event,
+    codex_start_sealed, start_token_meter_built, start_token_meter_dropped,
+    start_token_meter_event,
 };
 
 /// Counts only: inventory header reads decode every `.zst` once per walk, so
@@ -1805,43 +1805,9 @@ pub(crate) fn pass_retained(source: &str, measure: impl FnOnce() -> RetainedByte
         });
     }
 }
-#[derive(Default, Serialize)]
-pub(crate) struct PassOutcomes {
-    pub(crate) selected: u64,
-    pub(crate) accepted: u64,
-    pub(crate) counted_positions_trimmed_items: u64,
-    pub(crate) index_saved: u64,
-    pub(crate) progress_committed: u64,
-    pub(crate) progress_unchanged: u64,
-    pub(crate) progress_not_published: u64,
-    /// The paced request this finish made: a page reason (`existing`) or the
-    /// first-import AC arm (`bootstrap_runnable`), its first-import flag and
-    /// the power state it saw. All zero when no request was made.
-    pub(crate) paced_request_existing: u64,
-    pub(crate) paced_request_bootstrap_runnable: u64,
-    pub(crate) paced_first_import: u64,
-    pub(crate) paced_power_allowed: u64,
-    pub(crate) paced_power_battery: u64,
-    /// The first-read recency tier gating this pass, and the older Claude
-    /// paths it selected via a family pull and via a `DISCLOSED` folder pull.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) first_read_tier_days: Option<u64>,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub(crate) tier_pulled_family: u64,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub(crate) tier_pulled_folder: u64,
-}
-thread_local! {
-    // Rotation owns a source from prepare through finish on the same thread.
-    static PASS_OUTCOMES: std::cell::RefCell<Option<PassOutcomes>> = const { std::cell::RefCell::new(None) };
-}
-pub(crate) fn pass_outcomes(record: impl FnOnce(&mut PassOutcomes)) {
-    PASS_OUTCOMES.with_borrow_mut(|outcomes| {
-        if let Some(outcomes) = outcomes {
-            record(outcomes);
-        }
-    });
-}
+mod pass_outcomes;
+pub(crate) use pass_outcomes::pass_outcomes;
+use pass_outcomes::{PassOutcomes, PASS_OUTCOMES};
 process_static!(fn with_passes: std::sync::Mutex<[Option<PassStart>; 3]> = std::sync::Mutex::new([const { None }; 3]));
 process_static!(fn with_pass_starts: AtomicU64 = AtomicU64::new(0));
 /// Passes started so far, then whether one is open. Read at an off-pass

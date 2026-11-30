@@ -307,9 +307,9 @@ fn codex_layout() -> String {
         .replace("I codex_tokens: CodexStartTokens;", "")
 }
 
-// Revision 2 appends the counted-requests trailer extension.
+// The roster is a separate fact, with no change to the Codex head or trailer bytes.
 const CODEX_LAYOUT_SHA256: &str =
-    "fdcf0c0a603f5a40854114a8eeda562e79d8c411d9e969171f9d3399712f54f2";
+    "563fb32e7d9e1b8a527cb26a8ac396f3571f5c079222f4527b6bdf56d2040883";
 
 /// [format] Codex's persisted head, pages and prelude fact have one layout pin.
 #[test]
@@ -329,10 +329,10 @@ fn the_codex_head_page_and_prelude_layout_is_pinned() {
 /// SHA-256 of `claude_layout()`. A change here is a layout change: decide
 /// whether old heads still decode (a `G` append does), or bump
 /// `Claude::REDUCTION_REVISION`, then update this pin.
-// The binding is an ignored head field stored in Workspace v2; existing head
-// bytes and Workspace v1 still decode without a reduction-revision change.
+// The roster is a separate fact, with no change to the Claude head bytes or
+// reduction revision.
 const CLAUDE_LAYOUT_SHA256: &str =
-    "1ea509a1ddeda988faff10eb18a284ed0f10373df2154429affb01bc4a593c35";
+    "cf369973bf5f8e701bc31929c850464cc0b41dead5aa72141287b72d036a7d60";
 
 /// [money] Any drift of the stored Claude head or page layout fails here.
 #[test]

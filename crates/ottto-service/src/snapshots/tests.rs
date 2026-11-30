@@ -52,10 +52,45 @@ fn temp_file(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{unique}.jsonl"))
 }
 
+/// Writes `jsonl` to a fresh temp file, parses it as one Claude Code
+/// transcript collected at `collected_at`, removes the file and returns the
+/// single snapshot.
+fn parse_one_claude_jsonl(name: &str, jsonl: &str, collected_at: &str) -> SnapshotItem {
+    let path = temp_file(name);
+    fs::write(&path, jsonl).expect("write fixture");
+    let item = parse_claude_code_jsonl_file(&path, collected_at, "file-fingerprint".to_string())
+        .expect("parse")
+        .into_iter()
+        .next()
+        .expect("snapshot");
+    let _ = fs::remove_file(path);
+    item
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let path = crate::test_scratch::unique_path(&format!("ottto-{name}"));
     fs::create_dir_all(&path).expect("create temp dir");
     path
+}
+
+/// Writes `jsonl` to a fresh temp file, parses it as one Codex transcript
+/// collected at `collected_at` with file fingerprint `fingerprint`, removes
+/// the file and returns the single snapshot.
+fn parse_one_codex_jsonl(
+    name: &str,
+    jsonl: &str,
+    collected_at: &str,
+    fingerprint: String,
+) -> SnapshotItem {
+    let path = temp_file(name);
+    fs::write(&path, jsonl).expect("write fixture");
+    let item = parse_codex_jsonl_file(&path, collected_at, fingerprint)
+        .expect("parse")
+        .into_iter()
+        .next()
+        .expect("snapshot");
+    let _ = fs::remove_file(path);
+    item
 }
 
 fn max_fractional_context_curve_fixture() -> SnapshotContextCurve {
@@ -4784,27 +4819,17 @@ fn lossy_file_has_no_finalization_side_effects_while_healthy_sibling_progresses(
 
 #[test]
 fn codex_parser_extracts_current_jsonl_shape_without_prompts() {
-    let path = temp_file("codex");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex",
         concat!(
             "{\"timestamp\":\"2026-05-06T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019dfb9a-1f58-7580-afe7-e8d4f969b0f7\"}}\n",
             "{\"timestamp\":\"2026-05-06T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_name_updated\",\"thread_id\":\"019dfb9a-1f58-7580-afe7-e8d4f969b0f7\",\"thread_name\":\"Improve sessions UI\"}}\n",
             "{\"timestamp\":\"2026-05-06T10:02:00Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\",\"cwd\":\"/Users/example/work\"}}\n",
             "{\"timestamp\":\"2026-05-06T10:03:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"reasoning_effort\":\"high\",\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":25,\"reasoning_output_tokens\":7,\"request_count\":3},\"model_context_window\":258400},\"rate_limits\":{\"limit_id\":\"codex\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-05-06T10:04:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(
         item.source_session_id,
@@ -4848,8 +4873,6 @@ fn codex_parser_extracts_current_jsonl_shape_without_prompts() {
         Some("inclusive_cached")
     );
     assert!(item.workspace_hash.is_some());
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -5113,26 +5136,16 @@ fn codex_parser_gates_bounded_template_labels_on_existing_title_consent() {
 
 #[test]
 fn codex_parser_uses_observed_usage_events_when_request_count_is_missing() {
-    let path = temp_file("codex-observed-activity");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-observed-activity",
         concat!(
             "{\"timestamp\":\"2026-05-06T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019dfb9a-2222-7580-afe7-e8d4f969b0f7\"}}\n",
             "{\"timestamp\":\"2026-05-06T10:03:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":25},\"model_context_window\":258400}}}\n",
             "{\"timestamp\":\"2026-05-06T11:04:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":150,\"cached_input_tokens\":60,\"output_tokens\":35},\"model_context_window\":258400}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-05-06T11:05:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.request_count, 2);
     assert_eq!(item.usage_buckets.len(), 2);
@@ -5156,8 +5169,6 @@ fn codex_parser_uses_observed_usage_events_when_request_count_is_missing() {
         Some("2026-05-06T11:04:00Z")
     );
     assert_eq!(item.usage_buckets[1].model_usage[0].request_count, 1);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -5169,9 +5180,8 @@ fn claude_code_parser_derives_turn_duration_latency_per_session() {
     // The duration is measured once per API response, deduped exactly like
     // token usage, so the several content-block records of one response
     // contribute a single sample.
-    let path = temp_file("claude-turn-duration");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-turn-duration",
         concat!(
             // Real user prompt at T+0.
             "{\"timestamp\":\"2026-06-30T12:00:00.000Z\",\"type\":\"user\",\"sessionId\":\"claude-latency-1\",\"message\":{\"role\":\"user\",\"content\":\"do the thing\"}}\n",
@@ -5187,18 +5197,8 @@ fn claude_code_parser_derives_turn_duration_latency_per_session() {
             // the tool_result (not the original prompt) = 6000ms.
             "{\"timestamp\":\"2026-06-30T12:00:09.000Z\",\"type\":\"assistant\",\"sessionId\":\"claude-latency-1\",\"requestId\":\"req_B\",\"message\":{\"id\":\"msg_B\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T12:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     // Session-level average across the two turns: (2000 + 6000) / 2 = 4000.
     assert_eq!(item.avg_duration_ms, Some(4000));
@@ -5214,8 +5214,6 @@ fn claude_code_parser_derives_turn_duration_latency_per_session() {
     assert_eq!(item.input_tokens, 150);
     assert_eq!(item.output_tokens, 30);
     assert_eq!(item.request_count, 2);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -6968,20 +6966,15 @@ fn semantic_fingerprint_tracks_real_usage_lifecycle_and_latency_changes() {
 
 #[test]
 fn semantic_fingerprint_tracks_selector_evidence_source() {
-    let path = temp_file("selector-evidence-semantic");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "selector-evidence-semantic",
         concat!(
             "{\"timestamp\":\"2026-07-22T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e253c-6666-7000-9000-eeeeeeeeeeee\"}}\n",
             "{\"timestamp\":\"2026-07-22T08:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"service_tier\":\"fast\",\"total_token_usage\":{\"input_tokens\":10,\"output_tokens\":2},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-    let item = parse_codex_jsonl_file(&path, "2026-07-22T08:02:00Z", "file-fp".to_string())
-        .expect("parse")
-        .into_iter()
-        .next()
-        .expect("snapshot");
+        "2026-07-22T08:02:00Z",
+        "file-fp".to_string(),
+    );
     let baseline = snapshot_fingerprint(SnapshotSource::Codex, &item);
     let mut changed_source = item;
     changed_source.model_usage[0].selector_sources.insert(
@@ -6998,8 +6991,6 @@ fn semantic_fingerprint_tracks_selector_evidence_source() {
         snapshot_fingerprint(SnapshotSource::Codex, &changed_source),
         baseline
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -7083,59 +7074,37 @@ fn codex_title_changes_affect_only_that_sessions_sidecar_identity() {
 
 #[test]
 fn codex_parser_ignores_function_call_names_as_titles() {
-    let path = temp_file("codex-tool-name");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-tool-name",
         concat!(
             "{\"timestamp\":\"2026-05-14T09:19:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e2523-aa35-7b62-a712-00c2a0fea2ff\"}}\n",
             "{\"timestamp\":\"2026-05-14T09:20:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}}\n",
             "{\"timestamp\":\"2026-05-14T09:21:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"write_stdin\",\"call_id\":\"call-2\",\"arguments\":\"{}\"}}\n",
             "{\"timestamp\":\"2026-05-14T09:22:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":25,\"request_count\":3},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-05-14T09:23:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.session_display_name, None);
     assert_eq!(item.session_display_name_source, None);
     assert_eq!(item.input_tokens, 100);
     assert_eq!(item.model_usage[0].model, "gpt-5.5");
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn codex_parser_splits_cumulative_usage_by_selector() {
-    let path = temp_file("codex-selector-split");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-selector-split",
         concat!(
             "{\"timestamp\":\"2026-05-19T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e2700-cafe-7000-9000-111111111111\"}}\n",
             "{\"timestamp\":\"2026-05-19T10:01:00Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\"}}\n",
             "{\"timestamp\":\"2026-05-19T10:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"service_tier\":\"standard\",\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":30,\"request_count\":1},\"model\":\"gpt-5.5\"}}}\n",
             "{\"timestamp\":\"2026-05-19T10:03:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"service_tier\":\"fast\",\"total_token_usage\":{\"input_tokens\":300,\"output_tokens\":90,\"request_count\":2},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-05-19T10:04:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 300);
     assert_eq!(item.output_tokens, 90);
@@ -7171,32 +7140,20 @@ fn codex_parser_splits_cumulative_usage_by_selector() {
     assert_eq!(standard.output_tokens, 30);
     assert_eq!(fast.input_tokens, 200);
     assert_eq!(fast.output_tokens, 60);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn codex_parser_reads_nested_selector_aliases_and_captures_reasoning_effort() {
-    let path = temp_file("codex-selector-aliases");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-selector-aliases",
         concat!(
             "{\"timestamp\":\"2026-05-19T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e2700-cafe-7000-9000-444444444444\"}}\n",
             "{\"timestamp\":\"2026-05-19T10:01:00Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\"}}\n",
             "{\"timestamp\":\"2026-05-19T10:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"actual_service_tier\":\"priority\",\"reasoning_effort\":\"high\",\"selector_context\":{\"batchMode\":true,\"dataResidency\":\"US\",\"cache_write_ttl_seconds\":3600},\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":30,\"request_count\":1},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-05-19T10:04:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     let selector = &item.model_usage[0].selector_context;
     assert_eq!(
@@ -7220,8 +7177,6 @@ fn codex_parser_reads_nested_selector_aliases_and_captures_reasoning_effort() {
         item.model_usage[0].reasoning_effort.as_deref(),
         Some("high")
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -7249,22 +7204,16 @@ fn codex_parser_reasoning_effort_sources_round_trip() {
 
 #[test]
 fn codex_mixed_effort_in_one_hour_keeps_distinct_rows() {
-    let path = temp_file("codex-mixed-effort");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-mixed-effort",
         concat!(
             "{\"timestamp\":\"2026-05-20T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-mixed-effort\",\"model\":\"gpt-5.5\"}}\n",
             "{\"timestamp\":\"2026-05-20T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"reasoning_effort\":\"high\",\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":20,\"request_count\":1},\"model\":\"gpt-5.5\"}}}\n",
             "{\"timestamp\":\"2026-05-20T10:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"reasoning_effort\":\"low\",\"total_token_usage\":{\"input_tokens\":160,\"output_tokens\":32,\"request_count\":2},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(&path, "2026-05-20T10:04:00Z", "fp".to_string())
-        .expect("parse")
-        .into_iter()
-        .next()
-        .expect("snapshot");
+        "2026-05-20T10:04:00Z",
+        "fp".to_string(),
+    );
 
     assert_eq!(item.model_usage.len(), 2);
     assert!(item
@@ -7276,7 +7225,6 @@ fn codex_mixed_effort_in_one_hour_keeps_distinct_rows() {
         .iter()
         .any(|row| row.reasoning_effort.as_deref() == Some("low") && row.input_tokens == 60));
     validate_snapshot_item(0, &item).expect("mixed effort validates");
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -9810,26 +9758,15 @@ fn claude_code_duplicate_content_block_records_count_usage_once() {
     // Claude Code writes one JSONL record per assistant content block. All
     // records of one API response share message.id + requestId and resolve
     // to one terminal usage occurrence.
-    let path = temp_file("claude-dedup-same-response");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-dedup-same-response",
         concat!(
             "{\"timestamp\":\"2026-06-30T10:01:00Z\",\"sessionId\":\"claude-dedup-1\",\"requestId\":\"req_011AAA\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":3}}}\n",
             "{\"timestamp\":\"2026-06-30T10:01:01Z\",\"sessionId\":\"claude-dedup-1\",\"requestId\":\"req_011AAA\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":3}}}\n",
             "{\"timestamp\":\"2026-06-30T10:01:02Z\",\"sessionId\":\"claude-dedup-1\",\"requestId\":\"req_011AAA\",\"isSidechain\":true,\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":3}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T10:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 10);
     assert_eq!(item.output_tokens, 5);
@@ -9842,15 +9779,12 @@ fn claude_code_duplicate_content_block_records_count_usage_once() {
         item.origin.expect("origin forwarded").is_sidechain,
         Some(true)
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn claude_out_of_order_progressive_response_uses_provider_time() {
-    let path = temp_file("claude-progressive-provider-time");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-progressive-provider-time",
         concat!(
             "{\"timestamp\":\"2026-09-11T08:31:20Z\",\"sessionId\":\"claude-progressive-order\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"work\"}}\n",
             // Fable appends the terminal observations first, then replays
@@ -9860,18 +9794,8 @@ fn claude_out_of_order_progressive_response_uses_provider_time() {
             "{\"timestamp\":\"2026-09-11T08:31:22.985Z\",\"sessionId\":\"claude-progressive-order\",\"type\":\"assistant\",\"requestId\":\"req_progressive_order\",\"message\":{\"id\":\"msg_progressive_order\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":6006}}}}\n",
             "{\"timestamp\":\"2026-09-11T08:31:29.473Z\",\"sessionId\":\"claude-progressive-order\",\"type\":\"assistant\",\"requestId\":\"req_progressive_order\",\"message\":{\"id\":\"msg_progressive_order\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":6006}}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-09-11T08:32:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
     assert_eq!(item.input_tokens, 32);
     assert_eq!(item.output_tokens, 1_026);
     assert_eq!(item.cache_read_tokens, 960_010);
@@ -9894,31 +9818,19 @@ fn claude_out_of_order_progressive_response_uses_provider_time() {
             .map(String::as_str),
         Some("standard")
     );
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn claude_mixed_timestamp_progressive_response_preserves_physical_order() {
-    let path = temp_file("claude-progressive-mixed-time");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-progressive-mixed-time",
         concat!(
             "{\"timestamp\":\"2026-09-11T08:31:20Z\",\"sessionId\":\"claude-progressive-mixed-time\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"work\"}}\n",
             "{\"sessionId\":\"claude-progressive-mixed-time\",\"type\":\"assistant\",\"requestId\":\"req_progressive_mixed_time\",\"message\":{\"id\":\"msg_progressive_mixed_time\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":1}}}\n",
             "{\"timestamp\":\"2026-09-11T08:31:29Z\",\"sessionId\":\"claude-progressive-mixed-time\",\"type\":\"assistant\",\"requestId\":\"req_progressive_mixed_time\",\"message\":{\"id\":\"msg_progressive_mixed_time\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":32,\"output_tokens\":5,\"cache_read_input_tokens\":100}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-09-11T08:32:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
     assert_eq!(
         (
             item.input_tokens,
@@ -9930,7 +9842,6 @@ fn claude_mixed_timestamp_progressive_response_preserves_physical_order() {
     );
     assert_eq!(item.first_turn_context_tokens, Some(132));
     assert_eq!(item.peak_context_fill_tokens, Some(132));
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10141,32 +10052,19 @@ fn claude_fork_of_fork_counts_only_the_leaf_owned_response() {
 fn claude_code_usage_without_ids_counts_each_line() {
     // No message.id and no requestId: nothing to dedup on, so identical
     // usage on consecutive lines still counts per line (legacy behavior).
-    let path = temp_file("claude-dedup-no-ids");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-dedup-no-ids",
         concat!(
             "{\"timestamp\":\"2026-06-30T12:01:00Z\",\"sessionId\":\"claude-dedup-3\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
             "{\"timestamp\":\"2026-06-30T12:02:00Z\",\"sessionId\":\"claude-dedup-3\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T12:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 20);
     assert_eq!(item.output_tokens, 10);
     assert_eq!(item.request_count, 2);
     assert_eq!(item.usage_accounting_contract, None);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10252,31 +10150,18 @@ fn claude_resume_appends_owned_responses_to_the_same_session_once() {
 fn claude_code_same_message_id_different_request_id_counts_separately() {
     // Conservative pair-keying: identical message.id under different
     // requestIds is treated as two distinct API responses (e.g. a retry).
-    let path = temp_file("claude-dedup-pair-key");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-dedup-pair-key",
         concat!(
             "{\"timestamp\":\"2026-06-30T13:01:00Z\",\"sessionId\":\"claude-dedup-4\",\"requestId\":\"req_011AAA\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
             "{\"timestamp\":\"2026-06-30T13:02:00Z\",\"sessionId\":\"claude-dedup-4\",\"requestId\":\"req_011BBB\",\"message\":{\"id\":\"msg_011AAA\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-06-30T13:04:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.input_tokens, 20);
     assert_eq!(item.output_tokens, 10);
     assert_eq!(item.request_count, 2);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10288,27 +10173,16 @@ fn claude_code_context_posture_reads_iterations_when_top_level_is_zero() {
     // the top-level formula returns 1,684, which is POSITIVE and therefore
     // was accepted as the session's first-turn baseline. The prompt the
     // model actually saw is in `iterations[0]`: 2 + 894,911 + 1,684.
-    let path = temp_file("claude-posture-iterations-zero-top-level");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-posture-iterations-zero-top-level",
         concat!(
             "{\"timestamp\":\"2026-08-11T09:00:00Z\",\"sessionId\":\"d0d65dac-58ed-4efc-98a9-26a455bc2a5f\",\"requestId\":\"req_011ZERO\",\"message\":{\"id\":\"msg_011ZERO\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":1684,\"ephemeral_5m_input_tokens\":0},\"iterations\":[{\"input_tokens\":2,\"output_tokens\":312,\"cache_read_input_tokens\":894911,\"cache_creation_input_tokens\":1684,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":1684},\"type\":\"message\"}]}}}\n",
             // A later, smaller healthy turn: the peak must stay on the
             // iterations-derived value above, not fall to this one.
             "{\"timestamp\":\"2026-08-11T09:01:00Z\",\"sessionId\":\"d0d65dac-58ed-4efc-98a9-26a455bc2a5f\",\"requestId\":\"req_011NEXT\",\"message\":{\"id\":\"msg_011NEXT\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":4,\"output_tokens\":90,\"cache_read_input_tokens\":900000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":2000},\"iterations\":[{\"input_tokens\":4,\"output_tokens\":90,\"cache_read_input_tokens\":900000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":2000},\"type\":\"message\"}]}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-08-11T09:05:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(896_597));
     // The exact figure this session used to report.
@@ -10323,8 +10197,6 @@ fn claude_code_context_posture_reads_iterations_when_top_level_is_zero() {
     assert_eq!(item.cache_creation_1h_tokens, 3_684);
     assert_eq!(item.output_tokens, 402);
     assert_eq!(item.request_count, 2);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10337,22 +10209,11 @@ fn claude_code_context_posture_takes_max_iteration_not_the_sum() {
     // The watermark models ONE prompt, so the answer is the largest
     // iteration. Summing would post 1,588,417 — past the 1M window for a
     // response whose biggest prompt was 879,891.
-    let path = temp_file("claude-posture-multi-iteration");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-posture-multi-iteration",
         "{\"timestamp\":\"2026-08-12T09:00:00Z\",\"sessionId\":\"claude-posture-multi\",\"requestId\":\"req_011MULTI\",\"message\":{\"id\":\"msg_011MULTI\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":3,\"output_tokens\":210,\"cache_read_input_tokens\":706730,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"iterations\":[{\"input_tokens\":5,\"output_tokens\":120,\"cache_read_input_tokens\":875886,\"cache_creation\":{\"ephemeral_5m_input_tokens\":4000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"},{\"input_tokens\":3,\"output_tokens\":90,\"cache_read_input_tokens\":706523,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"}]}}}\n",
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-08-12T09:05:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(879_891));
     assert_eq!(item.peak_context_fill_tokens, Some(879_891));
@@ -10366,8 +10227,6 @@ fn claude_code_context_posture_takes_max_iteration_not_the_sum() {
     assert_eq!(item.cache_read_tokens, 1_582_409);
     assert_eq!(item.cache_creation_5m_tokens, 6_000);
     assert_eq!(item.request_count, 1);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10376,28 +10235,15 @@ fn claude_code_context_posture_keeps_the_larger_top_level_over_iterations() {
     // reports 104,266 while the two iterations report 82,241 and 82,222. The
     // reconciliation is a MAX against the top level, not a replacement of
     // it, so the larger top-level figure survives.
-    let path = temp_file("claude-posture-top-level-wins");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-posture-top-level-wins",
         "{\"timestamp\":\"2026-08-13T09:00:00Z\",\"sessionId\":\"claude-posture-top-wins\",\"requestId\":\"req_011TOP\",\"message\":{\"id\":\"msg_011TOP\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":6,\"output_tokens\":140,\"cache_read_input_tokens\":102260,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"iterations\":[{\"input_tokens\":5,\"output_tokens\":70,\"cache_read_input_tokens\":80236,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"},{\"input_tokens\":4,\"output_tokens\":70,\"cache_read_input_tokens\":80218,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,\"ephemeral_1h_input_tokens\":0},\"type\":\"message\"}]}}}\n",
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-08-13T09:05:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(104_266));
     assert_eq!(item.peak_context_fill_tokens, Some(104_266));
     assert_ne!(item.peak_context_fill_tokens, Some(82_241));
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10665,9 +10511,8 @@ fn codex_parser_derives_context_posture_watermarks() {
     //   * the zero-usage event Codex emits at a compaction is ignored,
     //   * the post-compaction turn (25182) drops well below the peak, which
     //     must retain the pre-compaction high-water mark.
-    let path = temp_file("codex-context-posture");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-context-posture",
         concat!(
             "{\"timestamp\":\"2026-07-17T03:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019f6d5f-abbf-7502-9448-a68952e2c988\"}}\n",
             "{\"timestamp\":\"2026-07-17T03:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":22817,\"cached_input_tokens\":9984,\"output_tokens\":440},\"last_token_usage\":{\"input_tokens\":22817,\"cached_input_tokens\":9984,\"output_tokens\":440},\"model_context_window\":258400,\"model\":\"gpt-5.5\"}}}\n",
@@ -10679,18 +10524,9 @@ fn codex_parser_derives_context_posture_watermarks() {
             "{\"timestamp\":\"2026-07-17T03:04:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"context_compacted\"}}\n",
             "{\"timestamp\":\"2026-07-17T03:05:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":126476,\"cached_input_tokens\":97280,\"output_tokens\":1300},\"last_token_usage\":{\"input_tokens\":25182,\"cached_input_tokens\":22272,\"output_tokens\":135},\"model_context_window\":258400,\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-07-17T03:06:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.first_turn_context_tokens, Some(22817));
     assert_eq!(item.peak_context_fill_tokens, Some(45272));
@@ -10701,8 +10537,6 @@ fn codex_parser_derives_context_posture_watermarks() {
         item.compaction_timestamps,
         vec!["2026-07-17T03:04:00Z".to_string()]
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -10717,26 +10551,16 @@ fn codex_context_posture_reads_per_turn_usage_not_the_cumulative() {
     // Either mistake inflates the peak, and the backend divides the peak by
     // the model's context window — so an inflated peak reads as a session
     // filling far more of its window than it did.
-    let path = temp_file("codex-posture-not-cumulative");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-posture-not-cumulative",
         concat!(
             "{\"timestamp\":\"2026-07-17T04:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019f6d5f-1111-7502-9448-bbbbbbbbbbbb\"}}\n",
             "{\"timestamp\":\"2026-07-17T04:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":22817,\"cached_input_tokens\":9984,\"output_tokens\":440},\"last_token_usage\":{\"input_tokens\":22817,\"cached_input_tokens\":9984,\"output_tokens\":440},\"model\":\"gpt-5.5\"}}}\n",
             "{\"timestamp\":\"2026-07-17T04:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":56022,\"cached_input_tokens\":32256,\"output_tokens\":921},\"last_token_usage\":{\"input_tokens\":33205,\"cached_input_tokens\":22272,\"output_tokens\":481},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-07-17T04:03:00Z",
         "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.peak_context_fill_tokens, Some(33205));
     // The session-wide cumulative and the cache-additive figure must never
@@ -10755,8 +10579,6 @@ fn codex_context_posture_reads_per_turn_usage_not_the_cumulative() {
         item.provenance.input_token_scope.as_deref(),
         Some("inclusive_cached")
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -14885,25 +14707,14 @@ fn claude_custom_title_rejects_identifiers_and_secret_shapes() {
 
 #[test]
 fn claude_code_parser_preserves_speed_region_and_batch_selectors() {
-    let path = temp_file("claude-selectors");
-    fs::write(
-        &path,
+    let item = parse_one_claude_jsonl(
+        "claude-selectors",
         concat!(
             "{\"timestamp\":\"2026-05-19T10:00:00Z\",\"sessionId\":\"claude-selector\",\"message\":{\"model\":\"claude-opus-4-7\",\"usage\":{\"input_tokens\":100,\"output_tokens\":30,\"speed\":\"fast\",\"inference_geo\":\"us\"}}}\n",
             "{\"timestamp\":\"2026-05-19T10:05:00Z\",\"sessionId\":\"claude-selector\",\"message\":{\"model\":\"claude-opus-4-7\",\"usage\":{\"input_tokens\":200,\"output_tokens\":60,\"speed\":\"standard\",\"batch_mode\":true,\"context_bucket\":\"long\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_claude_code_jsonl_file(
-        &path,
         "2026-05-19T10:10:00Z",
-        "file-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
 
     assert_eq!(item.model_usage.len(), 2);
     let fast = item
@@ -14933,8 +14744,6 @@ fn claude_code_parser_preserves_speed_region_and_batch_selectors() {
             .map(String::as_str),
         Some("long")
     );
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -15914,6 +15723,9 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "gpt-6-sol",
     "gpt-6.1-sol",
     "gpt-6.1-sol-2026-09-30",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "openai/gpt-6.2-sol-2026-11-17",
     "gpt-5.4-mini",
     "gpt-5.4-nano",
     "gpt-5.3-codex",
@@ -15955,21 +15767,17 @@ fn provider_price_lines_artifact() -> Value {
         "contract_version": "provider_price_lines:v1",
         "comparison": "long_when_prompt_tokens_greater_than_line",
         "prompt_tokens": "uncached_input_plus_cache_read_plus_cache_write",
-        "tiered_effective_from_utc": "2026-09-01T00:00:00Z",
         "lines": lines,
         "aliases": aliases,
     })
 }
 
+/// [format] Pin the model lines and aliases consumed by the catalog parity check.
 #[test]
 fn provider_price_lines_artifact_pins_the_table_for_the_backend_catalog_check() {
     // Regenerate with OTTTO_PROVIDER_PRICE_LINES_OUT=<path>, then copy the
     // file to the backend's tests/fixtures/daemon_contract/.
     let artifact = provider_price_lines_artifact();
-    assert_eq!(
-        rfc3339_unix_seconds("2026-09-01T00:00:00Z"),
-        Some(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS)
-    );
     if let Ok(output) = std::env::var("OTTTO_PROVIDER_PRICE_LINES_OUT") {
         let mut body = serde_json::to_string_pretty(&artifact).unwrap();
         body.push('\n');
@@ -15987,34 +15795,22 @@ fn provider_price_lines_artifact_pins_the_table_for_the_backend_catalog_check() 
     assert_eq!(artifact, pinned, "provider price lines changed");
 }
 
+/// [behaviour] Bucket measured prompts at the catalog line without a timestamp.
 #[test]
-fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
-    let now = Some("2026-10-01T00:00:00Z");
+fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
+    let tiered = ProviderPriceLineKind::Tiered;
     for (model, line) in [
-        (
-            "claude-haiku-5-5-20261015",
-            (100_000, ProviderPriceLineKind::Tiered),
-        ),
-        (
-            "gpt-5.4-2026-03-05",
-            (272_000, ProviderPriceLineKind::Tiered),
-        ),
-        (
-            "openai/gpt-6.1-sol",
-            (272_000, ProviderPriceLineKind::Tiered),
-        ),
+        ("claude-haiku-5-5-20261015", (100_000, tiered)),
+        ("gpt-5.4-2026-03-05", (272_000, tiered)),
+        ("openai/gpt-6.1-sol", (272_000, tiered)),
+        ("gpt-6.2-sol", (272_000, tiered)),
+        ("openai/gpt-6.2-astra-2026-11-17", (272_000, tiered)),
         (
             "us.anthropic.claude-opus-4-8-v1:0",
             (200_000, ProviderPriceLineKind::Analysis),
         ),
-        (
-            "gpt-6.1-terra",
-            (272_000, ProviderPriceLineKind::TieredForward),
-        ),
-        (
-            "gpt-6-rosalind",
-            (272_000, ProviderPriceLineKind::TieredForward),
-        ),
+        ("gpt-6.1-terra", (272_000, tiered)),
+        ("gpt-6-rosalind", (272_000, tiered)),
     ] {
         assert_eq!(provider_price_line(model), Some(line), "{model}");
     }
@@ -16031,56 +15827,30 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
         "é20260101",
     ] {
         assert_eq!(provider_price_line(model), None, "{model}");
-        assert_eq!(
-            provider_context_bucket(model, 400_000, now),
-            None,
-            "{model}"
-        );
+        assert_eq!(provider_context_bucket(model, 400_000), None, "{model}");
     }
-    // Strict `>`: the line itself is short.
-    assert_eq!(
-        provider_context_bucket("gpt-6.1-sol", 272_000, now),
-        Some("short")
-    );
-    assert_eq!(
-        provider_context_bucket("gpt-6.1-sol", 272_001, now),
-        Some("long")
-    );
-    // Older, undated or empty requests are never stamped on a tiered line.
-    assert_eq!(
-        provider_context_bucket("gpt-6.1-sol", 400_000, Some("2026-08-31T23:59:59Z")),
-        None
-    );
-    assert_eq!(provider_context_bucket("gpt-6.1-sol", 400_000, None), None);
-    assert_eq!(provider_context_bucket("gpt-6.1-sol", 0, now), None);
-    // Forward lines stamp nothing before their own later date, so a re-read
-    // never restates usage accepted without a bucket.
-    let forward = Some("2026-11-09T00:00:00Z");
-    assert_eq!(
-        forward.and_then(rfc3339_unix_seconds),
-        Some(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS)
-    );
-    for model in ["gpt-6.1-terra", "gpt-6-rosalind"] {
-        for (prompt, observed_at, bucket) in [
-            (400_000, Some("2026-11-08T23:59:59Z"), None),
-            (400_000, None, None),
-            (0, forward, None),
-            (272_000, forward, Some("short")),
-            (272_001, forward, Some("long")),
-        ] {
+    for model in [
+        "gpt-5.4",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-rosalind",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+    ] {
+        for (prompt, bucket) in [(0, None), (272_000, Some("short")), (272_001, Some("long"))] {
             assert_eq!(
-                provider_context_bucket(model, prompt, observed_at),
+                provider_context_bucket(model, prompt),
                 bucket,
-                "{model} {prompt} {observed_at:?}"
+                "{model} {prompt}"
             );
         }
     }
-    // Flat Claude keeps its analysis stamp at any date.
     assert_eq!(
-        provider_context_bucket("claude-opus-4-8", 250_000, Some("2026-05-29T09:05:00Z")),
+        provider_context_bucket("claude-opus-4-8", 250_000),
         Some("long")
     );
-    // Only rollouts modified from the effective date join the one-shot revisit.
+
+    // The bounded revisit still selects by rollout modification time.
     let from = CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS;
     assert_eq!(
         candidate_scan_identity(SnapshotSource::Codex, from - 1),
@@ -16096,19 +15866,22 @@ fn provider_price_lines_stamp_only_catalog_models_from_the_effective_date() {
     );
 }
 
+/// [regress] Historical requests use both their prompt price line and requested tier.
 #[test]
-fn codex_usage_splits_per_request_at_the_272k_price_line() {
-    // gpt-6.1-sol: a 300K prompt (mostly cached) bills the whole request
-    // long; a prompt exactly at 272K stays short; a pre-effective-date
-    // request keeps its unbucketed row.
+fn codex_historical_usage_splits_per_request_by_context_and_thread_tier() {
+    // Flex selects the discounted long rate and Fast selects the priority
+    // short rate. Cached input counts toward prompt length.
     let path = temp_file("codex-long-context-bucket");
     fs::write(
         &path,
         concat!(
             "{\"timestamp\":\"2026-08-31T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019ee443-4c18-71c3-843e-847232f69400\"}}\n",
-            "{\"timestamp\":\"2026-08-31T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.1-sol\"}}\n",
+            "{\"timestamp\":\"2026-08-31T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\"}}\n",
+            "{\"timestamp\":\"2026-08-31T10:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"flex\"}}}\n",
             "{\"timestamp\":\"2026-08-31T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":400000,\"cached_input_tokens\":0,\"output_tokens\":7},\"last_token_usage\":{\"input_tokens\":400000,\"cached_input_tokens\":0,\"output_tokens\":7}}}}\n",
+            "{\"timestamp\":\"2026-10-01T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"default\"}}}\n",
             "{\"timestamp\":\"2026-10-01T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":700000,\"cached_input_tokens\":290000,\"output_tokens\":107},\"last_token_usage\":{\"input_tokens\":300000,\"cached_input_tokens\":290000,\"output_tokens\":100}}}}\n",
+            "{\"timestamp\":\"2026-10-01T10:01:30Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"fast\"}}}\n",
             "{\"timestamp\":\"2026-10-01T10:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":972000,\"cached_input_tokens\":560000,\"output_tokens\":157},\"last_token_usage\":{\"input_tokens\":272000,\"cached_input_tokens\":270000,\"output_tokens\":50}}}}\n"
         ),
     )
@@ -16126,18 +15899,29 @@ fn codex_usage_splits_per_request_at_the_272k_price_line() {
     .expect("snapshot");
 
     assert_eq!(item.model_usage.len(), 3, "{:?}", item.model_usage);
-    let row = |bucket: Option<&str>| {
+    let row = |bucket: &str, tier: Option<&str>| {
         item.model_usage
             .iter()
-            .find(|row| bucket_of(row) == bucket)
-            .unwrap_or_else(|| panic!("row for {bucket:?}"))
+            .find(|row| {
+                bucket_of(row) == Some(bucket)
+                    && row.selector_context.get("service_tier").map(String::as_str) == tier
+            })
+            .unwrap_or_else(|| panic!("row for {bucket}, {tier:?}"))
     };
-    let (older, long, short) = (row(None), row(Some("long")), row(Some("short")));
-    assert_eq!((older.output_tokens, older.request_count), (7, 1));
+    let flex = row("long", Some("flex"));
+    let long = row("long", None);
+    let priority = row("short", Some("priority"));
+    assert_eq!((flex.output_tokens, flex.request_count), (7, 1));
     assert_eq!((long.output_tokens, long.request_count), (100, 1));
     assert_eq!(long.cache_read_tokens, 290_000);
-    assert_eq!((short.output_tokens, short.request_count), (50, 1));
-    for row in [long, short] {
+    assert_eq!((priority.output_tokens, priority.request_count), (50, 1));
+    for row in [flex, priority] {
+        assert_eq!(
+            row.selector_sources.get("service_tier").map(String::as_str),
+            Some("derived_from_thread_settings")
+        );
+    }
+    for row in [flex, long, priority] {
         assert_eq!(
             row.selector_sources
                 .get("context_bucket")
@@ -19404,26 +19188,16 @@ fn codex_exact_usage_event_dedup_does_not_drop_equal_total_restart() {
 
 #[test]
 fn codex_fractional_timestamps_keep_chronological_lifecycle_and_bucket_extrema() {
-    let path = temp_file("codex-fractional-timestamp-order");
-    fs::write(
-        &path,
+    let item = parse_one_codex_jsonl(
+        "codex-fractional-timestamp-order",
         concat!(
             "{\"timestamp\":\"2026-05-31T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-fractional-session\"}}\n",
             "{\"timestamp\":\"2026-05-31T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"output_tokens\":4,\"request_count\":1},\"model\":\"gpt-5.5\"}}}\n",
             "{\"timestamp\":\"2026-05-31T10:00:00.900Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":20,\"output_tokens\":8,\"request_count\":2},\"model\":\"gpt-5.5\"}}}\n"
         ),
-    )
-    .expect("write fixture");
-
-    let item = parse_codex_jsonl_file(
-        &path,
         "2026-05-31T10:01:00Z",
         "fractional-fingerprint".to_string(),
-    )
-    .expect("parse")
-    .into_iter()
-    .next()
-    .expect("snapshot");
+    );
     assert_eq!(
         item.source_started_at.as_deref(),
         Some("2026-05-31T10:00:00Z")
@@ -19444,8 +19218,6 @@ fn codex_fractional_timestamps_keep_chronological_lifecycle_and_bucket_extrema()
     )
     .expect("parse last activity");
     assert!(first < last);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]

@@ -575,18 +575,13 @@ AWS/CDN prerequisites before publish:
 17. Update the stable `latest/` pointer only after download, checksum, stapler,
     Gatekeeper, install, service, update, uninstall, rollback, and closeout-gate
     evidence are attached to the release record.
-18. The GitHub Release verification mirror is disabled for now: the
-    `github_release_mirror` input has no effect until the step publishes the
-    operator-checked release folder. When enabled, it publishes a public GitHub
-    Release verification mirror for the stable channel only. The mirror is verification-only: it never writes to the CDN and never
-    promotes a channel pointer, and it refuses to overwrite an existing
-    `v<version>` release. It publishes the release for the existing release tag
-    only and never creates a tag. It attaches the app, CLI, and daemon archives, the
-    CycloneDX SBOM, `release-manifest.json`, `release-manifest.json.sig`, and
-    `subject.checksums.txt`, and intentionally omits `install-macos.sh`, the
-    Homebrew formula, and QA evidence files. Immutable GitHub releases are
-    desirable but not a hard gate; record the immutability state as informational
-    evidence. See `docs/release-verification.md`.
+18. Starting with 0.1.267, after the CDN publish, publish an immutable GitHub
+    Release for the existing stable tag. Use the release manifest's notes,
+    attach the [seven verification files](../docs/release-verification.md#github-release-verification-mirror)
+    byte-identical to the sealed CDN files, and mark the newest stable release
+    as Latest. The CDN remains authoritative for installs and updates. Keep
+    the workflow mirror step disabled so it cannot publish before the release
+    folder's privacy check.
 
 ## Stable Closeout Evidence
 

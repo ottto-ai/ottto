@@ -108,7 +108,8 @@ file-system hint / periodic listing → select file → read new bytes from save
   census and watcher flags. The start-token meter (`start_token_meter`) is not charged there:
   it is its own fixed MeterBound line (build at most 48 MiB, held at most 40 MiB, at most two
   per process: the sync lane and the continuation worker). Its o200k rank table is generated
-  at build time and linked as static bytes read in place; a lent meter holds only the
+  at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
+  static bytes read in place; a lent meter holds only the
   compiled pre-tokenizer pattern. A scan page lends it to each step, builds it on the first
   count and drops it when the page completes. It is never stored in SharedCache, a cursor, a
   Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its
@@ -325,6 +326,23 @@ loading holds no cache lock. Census, refusal, pruning and retry rules are unchan
 and callers without a shared cache load cold. The status lane keeps its separate
 Desktop metadata cache.
 
+The owned-line fold records session-start MCP evidence for Claude Code and
+Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
+Upload policy groups opaque names, ranks readable rows and omits the roster
+when Readable labels is off. Under item-size pressure an oversize item
+sheds the roster first, then chart positions, and is held if it is still
+too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
+Code and Codex file read from byte zero. An earlier build that can read and
+skip this page keeps collecting. When it next writes a file's checkpoint, it
+drops the roster page and keeps every other page as stored. After upgrading
+again, that file continues from its checkpoint with no re-read, and its
+roster is unknown until the file is read from byte zero. Files whose
+checkpoints were left untouched keep their rosters. Builds older than that
+hold each file that carries the page when it changes, including files with
+no MCP servers. They keep its checkpoint and facts as stored and update only
+its upload-debt record, as for any held file. After upgrading again, a held
+file continues from its checkpoint and collects what was deferred.
+
 ## Codex sidecar facts
 
 The process-owned transcript cache retains complete Codex home facts in RAM,
@@ -341,9 +359,11 @@ streaming census with independent staging for title, usage and created rows.
 Raw title equality uses an optional digest; a SHA midstate preserves the exact
 existing fingerprint bytes after the merged title prefix is known.
 
-Codex logs are not read. Priority comes only from rollout thread settings; a
-row an earlier build priced from logs keeps that tier through its protected
-tier receipt. Sidecar facts are never persisted; a restart fully loads them.
+Rollout thread settings supply requested Fast and Flex estimates at any date.
+Explicit tiers and protected applied tiers take precedence. Codex logs are
+not read. A row an earlier build priced from logs keeps that tier through its
+protected tier receipt. Sidecar facts are never persisted; a restart fully
+loads them.
 Terminal scan diagnostics include reuse/reload counts for state, history and
 session index facts, plus absent roots.
 
@@ -498,11 +518,9 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   read loads the committed head, checks identity and the file certificate, and streams the pages,
   session facts (title, first prompt, workspace, opening settings; Codex also stores its agent
   label and prelude) among them: no transcript byte is
-  read back for content. A refusal is a counted Full; only a newer build's
-  head holds. One later fact is read as absent instead of held: kind 6 version 1 (the
-  MCP start-server roster). The load skips its page and leaves it out of the stored fact
-  count, and the next save drops it, so a later build then sees no roster for that file.
-  Any other unknown fact kind or version still holds the file. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
+  read back for content. Corrupt saved state triggers a counted Full. A newer head
+  format or unknown session-fact kind or version holds the file. This build decodes the
+  MCP start-server roster as fact kind 6 version 1. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.
@@ -512,7 +530,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   start first (`seed_full_job_template`) and never reconsiders a sent outcome: an equal
   opening proof re-sends it if the meter fails, and a v1-begun start keeps its breakdown.
   Rollback floor 0.1.265 (the first build that reads v2): rolling back to it or later holds
-  nothing and sends the same breakdown. `codex_start_fact` counts staged v1 and v2 facts. An equal-size mtime move at or before the indexed read's nonzero ctime can
+  nothing for this fact and sends the same breakdown. The MCP roster fact has its own
+  rollback rule, stated with the roster above: an older build that cannot skip it holds the file. `codex_start_fact` counts staged v1 and v2 facts. An equal-size mtime move at or before the indexed read's nonzero ctime can
   restore from that read's certificate when size and stored mtime bind it to the entry,
   births are known and equal, and both bounded sample digests match. This removes a
   whole-file read for retention touches; ordinary later writes still read Full. A first

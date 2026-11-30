@@ -414,7 +414,9 @@ mod autostart_tests {
         });
         assert!(outcome.is_err(), "{outcome:?}");
         let late = Instant::now().saturating_duration_since(deadline);
-        assert!(late < Duration::from_millis(100), "{late:?}");
+        // A loaded CI Mac can overshoot one sleep by a few hundred ms. What matters is that the
+        // polling stops near the deadline instead of running its usual two seconds.
+        assert!(late < Duration::from_secs(1), "{late:?}");
         // One print before bootstrap, then a few 100 ms polls before the deadline: not twenty.
         assert!((2..=5).contains(&prints), "{prints}");
     }

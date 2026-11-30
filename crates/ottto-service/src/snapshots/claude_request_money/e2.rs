@@ -290,8 +290,8 @@ pub(crate) mod money_mark {
 /// reader, no gate and no stored contribution. Its meaning belongs to E2.
 /// A rule acting at parse time is forward under Tail by construction; one
 /// acting in the fold gates on the request's own provider timestamp
-/// (`observed_at >= T`, as `provider_context_bucket` does), so a cold read
-/// equals a stored one; anything else goes through the operator command.
+/// (`observed_at >= T`), so a cold read equals a stored one. Anything else
+/// goes through the operator command.
 /// 2: org lines govern requests from `ACCOUNT_RULE_FROM`.
 pub(crate) const RULE_EPOCH: u8 = 2;
 

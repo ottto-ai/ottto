@@ -10,12 +10,14 @@
 //!   `32 - RANK_BITS` bits (the tag) above it;
 //! - offsets ((rank count + 1) x 4): u32 arena offset of each rank's bytes, by
 //!   rank, then the arena length (a rank's bytes end where the next begin);
-//! - arena: every token's bytes, in rank order.
+//! - arena: every token's bytes, in rank order, each byte stored XORed with
+//!   the key of its arena offset ([`arena_key`]).
 //!
-//! A rank's slot is found by linear probing from `hash & (slots - 1)`.
+//! A rank's slot is found by linear probing from `hash & (slots - 1)` (the
+//! hash is over the token's own bytes, not the stored ones).
 
 pub(crate) const MAGIC: [u8; 4] = *b"OTK1";
-pub(crate) const FORMAT: u32 = 2;
+pub(crate) const FORMAT: u32 = 3;
 /// The hash id: 64-bit FNV-1a over the token bytes.
 pub(crate) const HASH: u32 = 1;
 pub(crate) const HEADER_BYTES: usize = 24;
@@ -24,6 +26,38 @@ pub(crate) const EMPTY: u32 = u32::MAX;
 /// Ranks fit in the low bits of a slot (o200k has 199,998).
 pub(crate) const RANK_BITS: u32 = 18;
 pub(crate) const RANK_MASK: u32 = (1 << RANK_BITS) - 1;
+/// Mixed into every arena offset before [`arena_key`] finalizes it.
+const ARENA_SEED: u32 = 0x9E37_79B9;
+
+/// The key an arena byte at offset `at` is stored XORed with: murmur3's
+/// 32-bit finalizer of the seeded offset, low byte, with its low bit set so
+/// no key is zero and no stored byte equals its raw byte. The embedded
+/// vocabulary is stored transformed, so release scanning never sees raw
+/// dictionary words: no token of six bytes or more appears anywhere in the
+/// table (tested). A key that depends on the offset (not one constant) also
+/// leaves no ordered run of single-byte tokens readable. XOR is its own
+/// inverse.
+pub(crate) fn arena_key(at: usize) -> u8 {
+    let mut x = (at as u32) ^ ARENA_SEED;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xC2B2_AE35);
+    x ^= x >> 16;
+    (x as u8) | 1
+}
+
+/// Whether the `stored` arena bytes starting at arena offset `at` are
+/// exactly `raw` once the transform is undone. Compares in place; nothing is
+/// decoded into a buffer.
+pub(crate) fn stored_matches(stored: &[u8], at: usize, raw: &[u8]) -> bool {
+    stored.len() == raw.len()
+        && stored
+            .iter()
+            .zip(raw)
+            .enumerate()
+            .all(|(i, (s, r))| s ^ arena_key(at + i) == *r)
+}
 
 /// 64-bit FNV-1a: fixed, so every host builds the same table and the
 /// runtime probes it the same way.

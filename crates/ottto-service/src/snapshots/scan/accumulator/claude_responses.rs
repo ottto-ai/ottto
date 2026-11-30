@@ -216,13 +216,11 @@ impl SnapshotAccumulator {
                 // Stamped only against the model's catalog line: Haiku 5.5's
                 // 100K price line or the 200K analysis line of flat 1M-window
                 // models. Models without a catalog line carry no bucket.
-                if let Some(context_bucket) = response.model.as_deref().and_then(|model| {
-                    provider_context_bucket(
-                        model,
-                        effective_input_context,
-                        response.terminal_timestamp.as_deref(),
-                    )
-                }) {
+                if let Some(context_bucket) = response
+                    .model
+                    .as_deref()
+                    .and_then(|model| provider_context_bucket(model, effective_input_context))
+                {
                     response.selector.insert(
                         "context_bucket",
                         context_bucket.to_string(),

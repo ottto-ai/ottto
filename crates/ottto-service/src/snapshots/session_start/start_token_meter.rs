@@ -3,8 +3,10 @@
 //!
 //! The rank table is generated at build time (`build/o200k_table.rs`) and
 //! linked as static bytes, read in place: no vocabulary is parsed or copied
-//! at runtime. A lent meter holds only the compiled o200k pre-tokenizer
-//! pattern and its caches.
+//! at runtime. Its token bytes are stored XORed with a key of their arena
+//! offset (`arena_key`), and the meter compares through that transform in
+//! place, never decoding the vocabulary into a buffer. A lent meter holds only the compiled o200k
+//! pre-tokenizer pattern and its caches.
 //!
 //! Lifetime (the memory decision for this meter): the scan page owner holds
 //! one [`MeterSlot`] and lends it for each step ([`Lend`]); the meter is
@@ -29,8 +31,8 @@ use std::time::Instant;
 #[cfg(test)]
 use table_format::O200K_PATTERN;
 use table_format::{
-    hash, tag, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC, O200K_PATTERN_LINEAR, RANK_MASK,
-    SLOT_BYTES,
+    hash, stored_matches, tag, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC, O200K_PATTERN_LINEAR,
+    RANK_MASK, SLOT_BYTES,
 };
 
 /// The longest pre-tokenizer piece the meter merges: 8 MiB (the resource
@@ -117,12 +119,13 @@ impl Table {
         Some(this)
     }
 
-    /// The bytes of one rank (bounds checked at `open`).
-    fn token(&self, rank: u32) -> Option<&'static [u8]> {
+    /// The arena offset and stored (transformed) bytes of one rank (bounds
+    /// checked at `open`).
+    fn stored_token(&self, rank: u32) -> Option<(usize, &'static [u8])> {
         let at = rank as usize * 4;
         let start = le_u32(self.offsets, at)? as usize;
         let end = le_u32(self.offsets, at + 4)? as usize;
-        self.arena.get(start..end)
+        Some((start, self.arena.get(start..end)?))
     }
 
     /// The rank of exactly these bytes, if they are one token.
@@ -137,7 +140,8 @@ impl Table {
             }
             if word & !RANK_MASK == want {
                 let rank = word & RANK_MASK;
-                if self.token(rank)? == bytes {
+                let (start, stored) = self.stored_token(rank)?;
+                if stored_matches(stored, start, bytes) {
                     return Some(rank);
                 }
             }

@@ -4,9 +4,10 @@ mod launch_check;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use ottto_core::{
     client_control_token, compiled_release_version, default_socket_path, execute_local_uninstall,
-    ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
-    kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
-    local_lifecycle_home_dir, request_unix_socket_until, request_unix_socket_with_timeout,
+    failure_summary, ingest_claude_statusline_payload, install_owner_for_path,
+    kickstart_macos_launch_agent, kickstart_macos_launch_agent_by,
+    load_or_create_control_token_unless_daemon_owns, local_lifecycle_home_dir,
+    request_unix_socket_until, request_unix_socket_until_once, request_unix_socket_with_timeout,
     LocalRequestError, TokenStoreError, UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT,
     LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
 };
@@ -1113,36 +1114,71 @@ fn request_with_autostart_budget(
     deadline: Option<Instant>,
     retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
 ) -> Result<LocalControlResponse, CliError> {
-    match send_local(&invocation.socket, request, bound) {
-        Ok(response) => Ok(response),
-        Err(error) => {
-            // Only kickstart+retry when the daemon was not accepting
-            // connections. A post-connect timeout means the daemon is alive but
-            // busy (e.g. a slow multi-source agent-status refresh); restarting
-            // it would interrupt healthy in-flight work and not help anyway.
-            if invocation.auto_start && error.is_connect_failure() {
-                let kickstart = |deadline: Option<Instant>| match deadline {
-                    Some(deadline) => kickstart_macos_launch_agent_by(deadline),
-                    None => kickstart_macos_launch_agent(),
-                };
-                match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
-                    Ok(response) => Ok(response),
-                    Err(autostart_error) => Err(daemon_unavailable_error(
-                        error.to_string(),
-                        &invocation.socket,
-                        true,
-                        Some(autostart_error.to_string()),
-                    )),
-                }
-            } else {
-                Err(daemon_unavailable_error(
+    let error = match send_local(&invocation.socket, request, bound) {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    // Only kickstart+retry when the daemon was not accepting
+    // connections. A post-connect timeout means the daemon is alive but
+    // busy (e.g. a slow multi-source agent-status refresh); restarting
+    // it would interrupt healthy in-flight work and not help anyway.
+    let (mut failure, autostart_error) = if invocation.auto_start && error.is_connect_failure() {
+        let kickstart = |deadline: Option<Instant>| match deadline {
+            Some(deadline) => kickstart_macos_launch_agent_by(deadline),
+            None => kickstart_macos_launch_agent(),
+        };
+        match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
+            Ok(response) => return Ok(response),
+            Err(autostart_error) => (
+                daemon_unavailable_error(
                     error.to_string(),
                     &invocation.socket,
-                    false,
-                    None,
-                ))
-            }
+                    true,
+                    Some(autostart_error.to_string()),
+                ),
+                Some(autostart_error),
+            ),
         }
+    } else {
+        (
+            daemon_unavailable_error(error.to_string(), &invocation.socket, false, None),
+            None,
+        )
+    };
+    // Callers with a deadline (cloud connect) report what failed, with no path in it. The legacy
+    // error shape is unchanged.
+    if deadline.is_some() {
+        add_cause_details(&mut failure, &error, autostart_error.as_ref());
+    }
+    Err(failure)
+}
+
+/// Path-free `stage`, `cause` and `autostart` details for a deadline-bound caller. When an
+/// autostart retry reached the service, its socket failure is the one reported (a daemon that
+/// started, then stalled, is at `read`, not at the first `connect`); a launchd failure keeps the
+/// first connect failure and adds `autostart`, a summary with no path.
+fn add_cause_details(
+    failure: &mut CliError,
+    error: &LocalRequestError,
+    autostart_error: Option<&anyhow::Error>,
+) {
+    let socket = autostart_error
+        .and_then(|autostart| autostart.downcast_ref::<LocalRequestError>())
+        .unwrap_or(error);
+    let mut insert = |key: &str, value: String| {
+        failure
+            .details
+            .insert(key.to_string(), RedactedValue::String(value));
+    };
+    insert("stage", socket.stage().to_string());
+    insert("cause", socket.cause());
+    if let Some(autostart) = autostart_error {
+        let summary = if autostart.downcast_ref::<LocalRequestError>().is_some() {
+            "the service did not answer after it was started".to_string()
+        } else {
+            failure_summary(autostart)
+        };
+        insert("autostart", summary);
     }
 }
 
@@ -1156,6 +1192,19 @@ fn send_local(
             request_unix_socket_with_timeout(socket, request, timeout)
         }
         ExchangeBound::Until(at) => request_unix_socket_until(socket, request, at),
+    }
+}
+
+/// [`send_local`] for one probe of a daemon that is starting: the boot loop already polls, so a
+/// refused connect gets no retry window of its own.
+fn probe_local(
+    socket: &Path,
+    request: &LocalControlRequest,
+    bound: ExchangeBound,
+) -> Result<LocalControlResponse, LocalRequestError> {
+    match bound {
+        ExchangeBound::Until(at) => request_unix_socket_until_once(socket, request, at),
+        bound => send_local(socket, request, bound),
     }
 }
 
@@ -1177,14 +1226,18 @@ fn autostart_and_retry(
                 .unwrap_or_else(|| anyhow::anyhow!("daemon did not accept local requests"))
                 .context("deadline passed while the daemon was starting"));
         };
-        match send_local(socket, &request, bound) {
+        // Errors stay typed inside the anyhow error, so a deadline-bound caller can report the
+        // socket failure itself (see `add_cause_details`); the text is unchanged.
+        match probe_local(socket, &request, bound) {
             Ok(response) => return Ok(response),
             // Keep waiting only while the freshly-kickstarted daemon is still
             // coming up (connect still failing). Once we can connect, a
             // transport error won't be cured by retrying, so surface it now
             // instead of looping up to 30s.
-            Err(error) if error.is_connect_failure() => last_error = Some(error.into_anyhow()),
-            Err(error) => return Err(error.into_anyhow()),
+            Err(error) if error.is_connect_failure() => {
+                last_error = Some(anyhow::Error::new(error));
+            }
+            Err(error) => return Err(anyhow::Error::new(error)),
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("daemon did not accept local requests")))

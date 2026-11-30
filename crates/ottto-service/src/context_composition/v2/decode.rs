@@ -244,6 +244,12 @@ pub(super) struct CodexPayload<'a> {
     #[serde(borrow)]
     pub(super) content: Raw<'a>,
     #[serde(borrow)]
+    pub(super) message: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) replacement_history: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) encrypted_content: Raw<'a>,
+    #[serde(borrow)]
     pub(super) internal_chat_message_metadata_passthrough: Raw<'a>,
     #[serde(borrow)]
     pub(super) item: Raw<'a>,
@@ -455,10 +461,9 @@ pub(super) fn dumps_chars(raw: Raw) -> usize {
 /// Claude attachment types never counted: the client's record of the system
 /// prompt and tool list, and the bookkeeping for tools loaded later.
 const CLAUDE_NEVER_COUNTED: [&[u8]; 2] = [b"prompt_snapshot\"", b"deferred_tools_record\""];
-/// Codex top-level record types never counted: the client's state record,
-/// token accounting and the compacted-history copy.
-const CODEX_NEVER_COUNTED_TYPES: [&[u8]; 3] =
-    [b"world_state\"", b"token_usage_record\"", b"compacted\""];
+/// Codex top-level record types skipped before decoding: client state and
+/// token accounting.
+const CODEX_NEVER_COUNTED_TYPES: [&[u8]; 2] = [b"world_state\"", b"token_usage_record\""];
 /// Codex payload types never counted (reasoning text is not shown to the
 /// model again; token counts are bookkeeping). `item_completed` is read: its
 /// inner items split a call's output.

@@ -1,0 +1,11 @@
+# Protected core for scripts/test_value.py: a lib test id, or a module path
+# whose tests are all kept, one per line (tab-separated note allowed).
+# These suites are the money oracles, receipts and stored-state contracts;
+# coverage overlap never makes one of them a cut candidate.
+snapshot_sync::tests::claude_money_e2_pipeline_tests	money e2 pipeline and the suites included into it
+snapshot_sync::tests::permanent_finish_pipeline_tests::once_credit_oracle_tests	once-credit oracle
+snapshot_sync::exact_body_ack_tests	exact-body ACK
+snapshot_sync::upload_context_receipt_tests	upload context receipts
+snapshots::upload_context_receipt_tests	upload context receipts
+snapshots::sampled_scan::transition_fixture	placement oracle and its negative controls
+snapshots::state_v2::kinds::tests::field_schema_tests	released-state hydration

@@ -744,8 +744,7 @@ fn mcp_after_response_one() -> String {
     mcp_late_delta(&["mcp__notes__list"]) + &mcp_record(mcp_instructions_delta(&["docs", "notes"]))
 }
 
-/// The positive control: every arm measured request 1, MCP tool sent in full
-/// included, so the receipt pins a body that carries the MCP start facts.
+/// Each arm emits a receipt with both the in-full scalar and the roster.
 fn assert_mcp_start_measured(items: &[SnapshotItem]) {
     let root = items
         .iter()
@@ -753,8 +752,9 @@ fn assert_mcp_start_measured(items: &[SnapshotItem]) {
         .expect("the root session is emitted");
     let start = root.session_start.as_deref().expect("session_start");
     let mcp = start.start_chars_mcp_schemas.expect("MCP schemas measured");
-    assert!(mcp > 0, "request 1 sent an MCP tool in full");
-    assert!(start.start_chars_tools.is_some_and(|tools| tools > mcp));
+    let tools = start.start_chars_tools.unwrap_or_default();
+    assert!(tools > mcp && mcp > 0);
+    assert_eq!(start.start_mcp_servers_method, Some("mcp_servers_v1"));
 }
 
 /// A row's corpus before its warm page: the root transcript (returned) and
