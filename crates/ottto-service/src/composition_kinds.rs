@@ -425,7 +425,6 @@ impl CallClass {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ClaudeAttachment<'a> {
     pub(crate) att_type: &'a str,
-    pub(crate) filename: Option<&'a str>,
     /// The attachment's sub-type: `files[].type` of an instructions
     /// attachment (`AutoMem`, `Project`, ...; the reader classifies each
     /// `files[]` entry on its own), or `commandMode` of a `queued_command`

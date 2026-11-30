@@ -324,7 +324,6 @@ fn attachment(
         .and_then(Value::as_str);
     let facts = ClaudeAttachment {
         att_type,
-        filename,
         file_type,
         has_rendered,
     };

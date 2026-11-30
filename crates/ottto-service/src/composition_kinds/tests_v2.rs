@@ -540,7 +540,6 @@ fn attachment(
 ) -> ClaudeAttachment<'static> {
     ClaudeAttachment {
         att_type,
-        filename: None,
         file_type,
         has_rendered: true,
     }
