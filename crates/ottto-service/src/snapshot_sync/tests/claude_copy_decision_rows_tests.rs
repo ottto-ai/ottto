@@ -174,16 +174,13 @@ struct Expected<'a> {
 }
 
 /// Literal wire grain for the fixture's model and cache shape.
-fn grain(at: &str, first: &str, last: &str, tokens: u64, count: u64, unproven: bool) -> Value {
-    let mut row = json!({
+fn grain(at: &str, first: &str, last: &str, tokens: u64, count: u64) -> Value {
+    let row = json!({
         "model": "claude-haiku-4-5", "input_tokens": tokens, "output_tokens": tokens,
         "cache_read_tokens": 3 * count, "cache_creation_5m_tokens": 5 * count,
         "cache_creation_1h_tokens": 2 * count, "reasoning_output_tokens": 0,
         "request_count": count, "selector_context": {}, "selector_sources": {}
     });
-    if unproven {
-        row["copy_unproven"] = json!(true);
-    }
     json!([at, first, last, row])
 }
 
@@ -632,7 +629,7 @@ fn holder_row() -> Literal {
         0,
         0,
         A.1,
-        vec![grain(EARLY, A.1, A.1, 10, 1, false)],
+        vec![grain(EARLY, A.1, A.1, 10, 1)],
     )
 }
 
@@ -643,7 +640,7 @@ fn copy_removed() -> Literal {
         1,
         0,
         C.1,
-        vec![grain(EARLY, C.1, C.1, 10, 1, false)],
+        vec![grain(EARLY, C.1, C.1, 10, 1)],
     )
 }
 
@@ -654,7 +651,7 @@ fn copy_disclosed() -> Literal {
         0,
         1,
         C.1,
-        vec![grain(EARLY, A.1, C.1, 20, 2, false)],
+        vec![grain(EARLY, A.1, C.1, 20, 2)],
     )
 }
 
@@ -1006,7 +1003,7 @@ fn twins(name: &'static str, distinct: bool, absent: bool) -> Rows {
             0,
             0,
             B.1,
-            vec![grain(EARLY, A.1, B.1, 20, 2, false)],
+            vec![grain(EARLY, A.1, B.1, 20, 2)],
         )],
         (true, true) => vec![],
         (false, false) => vec![literal(
@@ -1015,7 +1012,7 @@ fn twins(name: &'static str, distinct: bool, absent: bool) -> Rows {
             1,
             0,
             A.1,
-            vec![grain(EARLY, A.1, A.1, 10, 1, false)],
+            vec![grain(EARLY, A.1, A.1, 10, 1)],
         )],
         (false, true) => vec![holder_row()],
     };
@@ -1072,7 +1069,7 @@ fn latest_clock(name: &'static str) -> Rows {
                 0,
                 0,
                 LATE_NOTE,
-                vec![grain(EARLY, A.1, B.1, 20, 2, false)],
+                vec![grain(EARLY, A.1, B.1, 20, 2)],
             )],
             ..Expected::default()
         },
@@ -1085,19 +1082,14 @@ fn idless_copy(name: &'static str) -> Rows {
     let mut old: Value = serde_json::from_str(&line(COPY, "idless", A.1, 10)).unwrap();
     old.as_object_mut().unwrap().remove("requestId");
     write_copy(&mut rows, &(old.to_string() + "\n" + &resumed(COPY, &[C])));
-    let mut index = ScanIndex::default();
-    index.copy_unproven_enabled = true;
-    let page = scan(&rows, index, &["copy"]);
+    let page = scan(&rows, ScanIndex::default(), &["copy"]);
     let mut expected = literal(
         COPY,
         &[("copy", "c")],
         0,
         1,
         C.1,
-        vec![
-            grain(EARLY, A.1, C.1, 10, 1, true),
-            grain(EARLY, A.1, C.1, 10, 1, false),
-        ],
+        vec![grain(EARLY, A.1, C.1, 20, 2)],
     );
     expected.requests = 2;
     rows.step(
@@ -1358,7 +1350,7 @@ fn same_session_pass(name: &'static str, pass: Pass) -> Rows {
             1,
             0,
             C.1,
-            vec![grain(EARLY, A.1, C.1, 20, 2, false)],
+            vec![grain(EARLY, A.1, C.1, 20, 2)],
         )
     };
     let mut page = scan(&rows, index, &["holder", "copy"]);
@@ -1545,7 +1537,7 @@ fn carrier(name: &'static str, hold_on_page: bool) -> Rows {
                     0,
                     1,
                     E.1,
-                    vec![grain(EARLY, A.1, E.1, 20, 2, false)],
+                    vec![grain(EARLY, A.1, E.1, 20, 2)],
                 )
             } else {
                 literal(
@@ -1554,7 +1546,7 @@ fn carrier(name: &'static str, hold_on_page: bool) -> Rows {
                     1,
                     0,
                     E.1,
-                    vec![grain(EARLY, E.1, E.1, 10, 1, false)],
+                    vec![grain(EARLY, E.1, E.1, 10, 1)],
                 )
             }],
             groups: if hold_on_page {
@@ -1704,8 +1696,8 @@ fn cutoff(name: &'static str, copy_day: &str, prove: bool) -> Rows {
                     u64::from(!after_cutoff),
                     &own,
                     vec![
-                        grain(EARLY, A.1, A.1, 10 * copies, copies, false),
-                        grain(&hour, &own, &own, 10, 1, false),
+                        grain(EARLY, A.1, A.1, 10 * copies, copies),
+                        grain(&hour, &own, &own, 10, 1),
                     ],
                 )],
                 ..Expected::default()
@@ -1745,8 +1737,8 @@ fn cutoff(name: &'static str, copy_day: &str, prove: bool) -> Rows {
                 1,
                 &own,
                 vec![
-                    grain(EARLY, B.1, B.1, 10, 1, false),
-                    grain(&hour, &own, &own, 10, 1, false),
+                    grain(EARLY, B.1, B.1, 10, 1),
+                    grain(&hour, &own, &own, 10, 1),
                 ],
             )],
             ..Expected::default()
@@ -1782,8 +1774,8 @@ fn cutoff(name: &'static str, copy_day: &str, prove: bool) -> Rows {
                 1,
                 &grown,
                 vec![
-                    grain(EARLY, B.1, B.1, 10, 1, false),
-                    grain(&hour, &own, &grown, 20, 2, false),
+                    grain(EARLY, B.1, B.1, 10, 1),
+                    grain(&hour, &own, &grown, 20, 2),
                 ],
             )],
             ..Expected::default()
@@ -1841,7 +1833,7 @@ fn forked_agent(name: &'static str, witness: &str) -> Rows {
             0,
             0,
             C.1,
-            vec![grain(EARLY, A.1, C.1, 20, 2, false)],
+            vec![grain(EARLY, A.1, C.1, 20, 2)],
         )
     } else {
         literal(
@@ -1851,7 +1843,7 @@ fn forked_agent(name: &'static str, witness: &str) -> Rows {
             0,
             C.1,
             // The dropped first response keeps its place in the hour's span.
-            vec![grain(EARLY, A.1, C.1, 10, 1, false)],
+            vec![grain(EARLY, A.1, C.1, 10, 1)],
         )
     }];
     if witness == "page" {
@@ -2019,7 +2011,7 @@ fn subagent_twins(name: &'static str, day: &str, after_cutoff: bool) -> Rows {
                     removed,
                     disclosed,
                     &own,
-                    vec![grain(&hour, &first, &own, tokens, requests, false)],
+                    vec![grain(&hour, &first, &own, tokens, requests)],
                 ),
             ],
             ..Expected::default()
