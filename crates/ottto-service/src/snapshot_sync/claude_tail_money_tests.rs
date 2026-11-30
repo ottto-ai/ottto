@@ -848,7 +848,7 @@ claude_tests!(
 );
 
 /// A production resumed-mode page: receipts use the base, stamps the exact
-/// active mode, including the copy capability.
+/// active mode.
 #[cfg(unix)]
 fn resumed_page(c: &Corpus, scanner: &E2ScanFixture, index: ScanIndex) -> Page {
     super::privacy_flip_money_tests::page_under(
@@ -859,7 +859,6 @@ fn resumed_page(c: &Corpus, scanner: &E2ScanFixture, index: ScanIndex) -> Page {
             policy: SnapshotUploadPolicy::default(),
             key: 0,
             cache: false,
-            copy: true,
         },
     )
 }
@@ -916,8 +915,7 @@ fn resumed_prefix_sidecar_move_carries_receipt() {
         assert_eq!(warm.scan.snapshots.len(), 4);
         accept_page(&mut warm);
         let base = warm.index.copy_prefix_base_upload_context.clone().unwrap();
-        let active =
-            copy_unproven_upload_context(resumed_prefix_upload_context(base.clone(), true), true);
+        let active = resumed_prefix_upload_context(base.clone(), true);
         assert_ne!(active, base, "the fixture must exercise resumed mode");
         let stamps = serde_json::to_value(&warm.index.upload_context_proof).unwrap();
         for path in &children {

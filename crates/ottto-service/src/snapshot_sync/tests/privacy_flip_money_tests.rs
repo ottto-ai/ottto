@@ -12,7 +12,7 @@ use crate::snapshots::sampled_scan::transition_fixture::{
     RouteResult,
 };
 
-/// A resumed session: its copied prefix is what the copy capability marks.
+/// A resumed session with a copied prefix.
 const RESUMED: &str = "3338a80a-f36e-4cbc-a5bb-50fc66430ba5";
 /// A session whose cold requests are what the cache capability carries.
 const COLD: &str = "4338a80a-f36e-4cbc-a5bb-50fc66430ba5";
@@ -30,7 +30,6 @@ fn start_of(name: &str, start: bool) -> Mode {
         policy: policy_all(start || key_row),
         key: u8::from(key_row && start),
         cache: start,
-        copy: start,
     }
 }
 fn key_bytes(key: u8) -> [u8; 32] {
@@ -65,12 +64,7 @@ pub(super) fn page_under(
         .map(|context| context.checkpoint_namespace());
     scanner.set_attribution(attribution);
     let base = cycle_upload_context(mode.policy, namespace.as_deref(), mode.cache);
-    index.activate_upload_context(copy_unproven_upload_context(
-        resumed_prefix_upload_context(base.clone(), true),
-        mode.copy,
-    ));
-    // As the prepare: finish writes copy rows under the active capability.
-    index.copy_unproven_enabled = mode.copy;
+    index.activate_upload_context(resumed_prefix_upload_context(base.clone(), true));
     index.set_copy_prefix_base_upload_context(Some(base));
     index.activate_effective_upload_body_witness_revision(3);
     index.adopt_effective_upload_body_witness_revision_monotonically();
@@ -279,11 +273,6 @@ fn assert_wire(route: &RouteResult, mode: Mode, prompt: &str, label: &str) {
         carried(&route.snapshots[COLD]["cache_observations"]["operations"]),
         mode.cache,
         "{label}: cache observations"
-    );
-    assert_eq!(
-        carried(&route.snapshots[RESUMED]["copy_unproven_counts"]),
-        mode.copy,
-        "{label}: copy disclosure"
     );
 }
 

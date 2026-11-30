@@ -401,9 +401,8 @@ fn acknowledged_unaffected_receipt_survives_resumed_prefix_mode_changes() {
     assert!(receipt.is_some(), "real uploader ACK granted the receipt");
     let base = "d".repeat(64);
     f.index.copy_prefix_base_upload_context = Some(base.clone());
-    for wire in [false, true] {
-        let mode = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), true);
-        let mode = crate::snapshot_sync::copy_unproven_upload_context(mode, wire);
+    for resumed in [true, false] {
+        let mode = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), resumed);
         f.index.activate_file_upload_context(f.source, mode);
         let (scan, bytes) = f.walk(true);
         assert_eq!(bytes, 0);
@@ -417,19 +416,18 @@ fn acknowledged_unaffected_receipt_survives_resumed_prefix_mode_changes() {
 fn pre_scope_mode_qualified_receipt_keeps_unaffected_history_quiet() {
     let mut f = Fixture::new(SnapshotSource::ClaudeCode);
     let base = "d".repeat(64);
-    let old_on = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), true);
-    // Simulate the earlier ON builder: no scoped base override, so a real
-    // uploader ACK grants the mode-qualified receipt to this unchanged file.
+    let old_resumed = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), true);
+    // Without a scoped base override, the uploader ACK grants a
+    // resumed-context receipt to this unchanged file.
     f.index
-        .activate_file_upload_context(f.source, old_on.clone());
+        .activate_file_upload_context(f.source, old_resumed.clone());
     assert_eq!(f.adopt().files, 1);
     let receipt = f.entry().upload_context_receipt.clone().unwrap();
-    assert_eq!(receipt.context_fingerprint, old_on);
+    assert_eq!(receipt.context_fingerprint, old_resumed);
     f.index = serde_json::from_value(serde_json::to_value(&f.index).unwrap()).unwrap();
     f.index.copy_prefix_base_upload_context = Some(base.clone());
-    for wire in [false, true] {
-        let mode = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), true);
-        let mode = crate::snapshot_sync::copy_unproven_upload_context(mode, wire);
+    for resumed in [false, true] {
+        let mode = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), resumed);
         f.index.activate_file_upload_context(f.source, mode);
         let (scan, bytes) = f.walk(true);
         assert_eq!((scan.scanned_file_count, bytes), (0, 0));
@@ -3166,8 +3164,9 @@ fn held_probe_substitution_updates_every_alias_and_keeps_revision_guard() {
 #[test]
 fn file_entity_stamps_require_the_active_ack_context() {
     let base = "base".to_string();
-    let resumed = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), true);
-    let active = crate::snapshot_sync::copy_unproven_upload_context(resumed.clone(), true);
+    let active = crate::snapshot_sync::resumed_prefix_upload_context(base.clone(), true);
+    let wrong_policy =
+        crate::snapshot_sync::resumed_prefix_upload_context("changed-base".into(), true);
     let mut index = ScanIndex::default();
     index.activate_upload_context(active.clone());
     index.set_copy_prefix_base_upload_context(Some(base.clone()));
@@ -3179,12 +3178,7 @@ fn file_entity_stamps_require_the_active_ack_context() {
         BTreeSet::from(["entity".into(), "other".into()]),
     );
     let bodies = BTreeMap::from([("entity".into(), "body".into())]);
-    for context in [
-        base,
-        resumed,
-        crate::snapshot_sync::resumed_prefix_upload_context("changed-base".into(), true),
-        active.clone(),
-    ] {
+    for context in [base, wrong_policy.clone(), active.clone()] {
         index.stamp_entity_upload_context_acks(
             "destination",
             &bodies,
@@ -3219,10 +3213,7 @@ fn file_entity_stamps_require_the_active_ack_context() {
     index.stamp_entity_upload_context_acks(
         "destination",
         &bodies,
-        &BTreeMap::from([(
-            "entity".into(),
-            crate::snapshot_sync::resumed_prefix_upload_context(active, true),
-        )]),
+        &BTreeMap::from([("entity".into(), wrong_policy)]),
     );
     assert!(!index.file_entity_stamp_proves("codex-shaped", "entity", "body"));
 }
