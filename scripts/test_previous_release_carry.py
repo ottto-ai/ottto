@@ -205,7 +205,7 @@ class ChunkRows(unittest.TestCase):
         after_rows, after_chunks = self.money_rows(after_pieces)
         if not refused:
             after_rows = debt_only_rows()
-            after_rows[1] = self.money_rows(after_pieces)[0]
+            after_rows[1] = self.money_rows(after_pieces)[0][1]
         report = held_report(after_rows, after_chunks=after_chunks, before_rows=before_rows,
                              before_chunks=before_chunks)
         report["store_refused"] = refused
