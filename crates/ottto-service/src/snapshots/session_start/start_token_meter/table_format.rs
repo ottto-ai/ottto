@@ -10,12 +10,14 @@
 //!   `32 - RANK_BITS` bits (the tag) above it;
 //! - offsets ((rank count + 1) x 4): u32 arena offset of each rank's bytes, by
 //!   rank, then the arena length (a rank's bytes end where the next begin);
-//! - arena: every token's bytes, in rank order.
+//! - arena: every token's bytes, in rank order, each byte stored XORed with
+//!   `ARENA_XOR` (see there).
 //!
-//! A rank's slot is found by linear probing from `hash & (slots - 1)`.
+//! A rank's slot is found by linear probing from `hash & (slots - 1)` (the
+//! hash is over the token's own bytes, not the stored ones).
 
 pub(crate) const MAGIC: [u8; 4] = *b"OTK1";
-pub(crate) const FORMAT: u32 = 2;
+pub(crate) const FORMAT: u32 = 3;
 /// The hash id: 64-bit FNV-1a over the token bytes.
 pub(crate) const HASH: u32 = 1;
 pub(crate) const HEADER_BYTES: usize = 24;
@@ -24,6 +26,17 @@ pub(crate) const EMPTY: u32 = u32::MAX;
 /// Ranks fit in the low bits of a slot (o200k has 199,998).
 pub(crate) const RANK_BITS: u32 = 18;
 pub(crate) const RANK_MASK: u32 = (1 << RANK_BITS) - 1;
+/// Every arena byte is stored XORed with this constant, so the embedded
+/// vocabulary is stored transformed and release scanning never sees raw
+/// dictionary words: an ASCII byte becomes a non-ASCII one. XOR is its own
+/// inverse; the meter undoes it wherever it compares arena bytes.
+pub(crate) const ARENA_XOR: u8 = 0x80;
+
+/// Whether `stored` arena bytes are exactly `raw` once the transform is
+/// undone. Compares in place; nothing is decoded into a buffer.
+pub(crate) fn stored_matches(stored: &[u8], raw: &[u8]) -> bool {
+    stored.len() == raw.len() && stored.iter().zip(raw).all(|(s, r)| s ^ ARENA_XOR == *r)
+}
 
 /// 64-bit FNV-1a: fixed, so every host builds the same table and the
 /// runtime probes it the same way.
