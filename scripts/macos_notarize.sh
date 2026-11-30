@@ -6,6 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/macos_release_paths.sh"
 # shellcheck source=scripts/macos_release_archive.sh
 source "$SCRIPT_DIR/macos_release_archive.sh"
+# shellcheck source=scripts/macos_run_with_timeout.sh
+source "$SCRIPT_DIR/macos_run_with_timeout.sh"
 
 MANIFEST=""
 KEYCHAIN_PROFILE="${OTTTO_NOTARY_PROFILE:-}"
@@ -265,39 +267,6 @@ duration_seconds() {
     m) printf '%s' "$((value * 60))" ;;
     h) printf '%s' "$((value * 60 * 60))" ;;
   esac
-}
-
-run_with_timeout() {
-  local timeout_seconds="$1"
-  shift
-  if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Process timeout must be a positive integer, got: $timeout_seconds" >&2
-    return 2
-  fi
-  perl -e '
-    use POSIX qw(setpgid);
-    my $timeout = shift @ARGV;
-    my $pid = fork();
-    die "fork failed: $!\n" unless defined $pid;
-    if ($pid == 0) {
-      setpgid(0, 0);
-      exec @ARGV;
-      exit 127;
-    }
-    setpgid($pid, $pid);
-    $SIG{ALRM} = sub {
-      kill "TERM", -$pid;
-      select undef, undef, undef, 0.5;
-      kill "KILL", -$pid;
-      waitpid($pid, 0);
-      exit 124;
-    };
-    alarm $timeout;
-    waitpid($pid, 0);
-    alarm 0;
-    my $status = $?;
-    exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
-  ' "$timeout_seconds" "$@"
 }
 
 attached_devices_for_image() {

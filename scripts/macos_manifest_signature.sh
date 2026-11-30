@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=scripts/macos_run_with_timeout.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/macos_run_with_timeout.sh"
+
 MODE=""
 MANIFEST=""
 SIGNATURE=""
@@ -11,10 +14,17 @@ LEAF_PINS=()
 usage() {
   cat <<'USAGE'
 Usage: macos_manifest_signature.sh <sign|verify> --manifest <release-manifest.json> [options]
+       macos_manifest_signature.sh probe --identity <name> [--keychain <path>]
 
 Signs release-manifest.json with a Developer ID-backed CMS signature and
 verifies that release-manifest.json.sig decodes to exactly the manifest bytes
 and is signed by the expected Developer ID identity.
+
+probe signs a throwaway blob the same way, so a signing key that cannot be
+used without a prompt fails at the start of a release, not at its end.
+`security cms -S` runs with a timeout (OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS,
+default 120): a key whose access control does not allow /usr/bin/security
+waits for a keychain prompt that a runner with no screen cannot answer.
 
 Options:
   --signature <path>  Signature path. Default: <manifest>.sig
@@ -67,18 +77,35 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$MODE" != "sign" && "$MODE" != "verify" ]]; then
+if [[ "$MODE" != "sign" && "$MODE" != "verify" && "$MODE" != "probe" ]]; then
   usage >&2
   exit 2
 fi
-if [[ -z "$MANIFEST" ]]; then
+SIGN_TIMEOUT_SECONDS="${OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS:-120}"
+if [[ "$MODE" != "verify" && ! "$SIGN_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo "OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS must be a whole number of seconds from 1 to 9999" >&2
+  exit 2
+fi
+# Fixed status lines go to OTTTO_STATUS_FD when macos_quiet_step.sh discards
+# everything else (so the job log names a signing timeout); otherwise to stderr.
+STATUS_FD="${OTTTO_STATUS_FD:-2}"
+if [[ ! "$STATUS_FD" =~ ^[0-9]$ ]]; then
+  echo "OTTTO_STATUS_FD must be a single-digit file descriptor" >&2
+  exit 2
+fi
+if [[ "$MODE" == "probe" ]]; then
+  if [[ -n "$MANIFEST" ]]; then
+    echo "probe takes no --manifest" >&2
+    exit 2
+  fi
+elif [[ -z "$MANIFEST" ]]; then
   usage >&2
   exit 2
 fi
-if [[ -z "$SIGNATURE" ]]; then
+if [[ -z "$SIGNATURE" && "$MODE" != "probe" ]]; then
   SIGNATURE="$MANIFEST.sig"
 fi
-if [[ ! -f "$MANIFEST" ]]; then
+if [[ "$MODE" != "probe" && ! -f "$MANIFEST" ]]; then
   echo "Manifest does not exist: $MANIFEST" >&2
   exit 1
 fi
@@ -94,6 +121,9 @@ require_command cmp
 require_command security
 require_command openssl
 require_command shasum
+if [[ "$MODE" != "verify" ]]; then
+  require_command perl
+fi
 
 security_common_args=(cms)
 security_find_args=(find-certificate)
@@ -115,9 +145,34 @@ validate_developer_id_identity() {
   fi
 }
 
+# cms_sign <input> <output>: `security cms -S` under the timeout. A timeout is a
+# named failure: the key needs a keychain prompt nobody can answer here.
+cms_sign() {
+  local rc=0
+  run_with_timeout "$SIGN_TIMEOUT_SECONDS" \
+    security "${security_common_args[@]}" -S -u 6 -H SHA256 -G -N "$IDENTITY" -i "$1" -o "$2" || rc=$?
+  if [[ "$rc" == 124 ]]; then
+    echo "manifest_sign_keychain_authorization: security cms did not finish within ${SIGN_TIMEOUT_SECONDS}s; it most likely waits for keychain authorization that this runner cannot show (the key's access control does not allow /usr/bin/security, or the keychain is locked)" >&2
+    echo "manifest_sign_keychain_authorization" >&"$STATUS_FD"
+    return 3
+  fi
+  return "$rc"
+}
+
+if [[ "$MODE" == "probe" ]]; then
+  validate_developer_id_identity
+  probe_dir="$(mktemp -d)"
+  trap 'rm -rf "$probe_dir"' EXIT
+  printf 'ottto manifest signing probe\n' > "$probe_dir/probe.txt"
+  cms_sign "$probe_dir/probe.txt" "$probe_dir/probe.sig"
+  [[ -s "$probe_dir/probe.sig" ]] || { echo "manifest_sign_probe_empty: security cms wrote no signature" >&2; exit 1; }
+  echo "Manifest signing probe: PASS"
+  exit 0
+fi
+
 if [[ "$MODE" == "sign" ]]; then
   validate_developer_id_identity
-  security "${security_common_args[@]}" -S -u 6 -H SHA256 -G -N "$IDENTITY" -i "$MANIFEST" -o "$SIGNATURE"
+  cms_sign "$MANIFEST" "$SIGNATURE"
   echo "Wrote CMS signature: $SIGNATURE"
   exit 0
 fi
