@@ -700,9 +700,10 @@ pub(super) fn item_shares(item: &InnerItem) -> Vec<CallShare> {
     }
 }
 
-pub(super) fn codex_event(event_type: &str) -> Verdict {
+pub(super) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {
     match event_type {
         "web_search_end" => count(Part::Web),
+        "compacted" => request_1(ctx).unwrap_or_else(|| count(Part::CompactionSummary)),
         _ => Verdict::Skip(SkipReason::NotMeasured),
     }
 }
@@ -711,6 +712,7 @@ pub(super) fn codex_event(event_type: &str) -> Verdict {
 fn codex_label_part(ctx: &LineCtx, label: &str) -> Verdict {
     let family = label.split('.').next().unwrap_or(label);
     match family {
+        _ if label == "compaction.summary" => count(Part::CompactionSummary),
         _ if label == "user.heartbeat" => count(Part::Other),
         "user" => prompt(ctx, false),
         "tools" => count(Part::ToolDescriptionsLater),

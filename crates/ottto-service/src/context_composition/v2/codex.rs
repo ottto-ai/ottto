@@ -6,7 +6,7 @@
 //! add-on calls, web searches) are kept with the open call and handed to the
 //! classifier with the call's output.
 //! A compaction checkpoint ends the previous window and enters the measured
-//! replacement history as one automatic addition.
+//! replacement history, classifying retained messages by content.
 
 use super::super::codex::codex_mcp_result_text_and_images;
 use super::super::measure::{basename_stem, estimate_text_tokens, python_json_dumps};
@@ -259,20 +259,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state.own_lines += 1;
     }
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
-    if compacted {
-        if out.kinds == KindsVersion::V2 {
-            let (tokens, images) = compaction_size(&payload);
-            if tokens > 0 {
-                let slot = Slot::plain(Kind::AutomaticAdditions, Part::CompactionSummary);
-                out.record(state, day, slot, tokens, images, None, ts_secs, copied);
-            }
-        }
-        return;
-    }
-    if let Some(cwd) = payload.cwd.str() {
-        if state.cwd.as_deref() != Some(cwd.as_ref()) {
-            state.cwd = Some(cwd.as_ref().into());
-        }
+    if !compacted
+        && let Some(cwd) = payload.cwd.str()
+        && state.cwd.as_deref() != Some(cwd.as_ref())
+    {
+        state.cwd = Some(cwd.as_ref().into());
     }
     let cwd = state.cwd.clone();
     let author = if state.agent_author {
@@ -281,6 +272,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         Author::You
     };
     let ctx = out.ctx(state, cwd.as_deref().map(Path::new), false, author);
+    if compacted {
+        compaction(out, state, &ctx, &payload, day, ts_secs, copied);
+        return;
+    }
     match payload_type {
         "function_call" | "custom_tool_call" | "local_shell_call" => {
             if let Some(call_id) = payload.call_id.str() {
@@ -432,7 +427,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 }
             }
         }
-        "session_meta" | "" => {}
+        "session_meta" | "compacted" | "" => {}
         // A search run inside an open call is in that call's output (an
         // in-cell `web.search` item): count it once, there.
         "web_search_end"
@@ -493,12 +488,27 @@ pub(super) fn agent_message(payload: &CodexPayload, agent_path: Option<&str>) ->
     }
 }
 
-/// Measure the installed history. When Codex provides it, it already contains
-/// the summary, so the checkpoint's `message` field is only a fallback.
-fn compaction_size(payload: &CodexPayload) -> (u64, u64) {
+/// Enter the installed history, which includes the summary.
+fn compaction(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    ctx: &LineCtx,
+    payload: &CodexPayload,
+    day: Day,
+    ts: Option<i64>,
+    copied: bool,
+) {
+    let Verdict::Count { kind, part } = kinds::codex_event(ctx, "compacted") else {
+        return;
+    };
+    let slot = Slot::plain(kind, part);
     let Some(history) = payload.replacement_history.elements() else {
-        let message = payload.message.str();
-        return (message.as_deref().map_or(0, estimate_text_tokens), 0);
+        // Older Codex checkpoints wrote only `message`.
+        if let Some(message) = payload.message.str().filter(|message| !message.is_empty()) {
+            let tokens = estimate_text_tokens(&message);
+            out.record(state, day, slot, tokens, 0, None, ts, copied);
+        }
+        return;
     };
     let mut tokens = 0;
     let mut images = 0;
@@ -510,17 +520,13 @@ fn compaction_size(payload: &CodexPayload) -> (u64, u64) {
         let Some(item) = decode_view!(text, item_owned, CodexPayload) else {
             continue;
         };
-        let kind = item.kind.str();
-        let (chars, item_images) = match kind.as_deref().unwrap_or("") {
-            "message" | "agent_message" => text_and_image_blocks(item.content),
-            kind @ ("function_call" | "custom_tool_call" | "local_shell_call") => {
-                (call_input(kind, &item).chars().count(), 0)
+        let (chars, item_images) = match item.kind.str().as_deref() {
+            Some("message") => compaction_message(out, state, ctx, &item, day, ts, copied),
+            Some("agent_message") => text_and_image_blocks(item.content),
+            Some("function_call_output" | "custom_tool_call_output") => {
+                output_chars_and_images(item.output)
             }
-            "function_call_output" | "custom_tool_call_output" => item.output.str().map_or_else(
-                || text_and_image_blocks(item.output),
-                |text| (text.chars().count(), 0),
-            ),
-            "compaction" | "context_compaction" => {
+            Some("compaction" | "context_compaction") => {
                 // Codex's estimate_compaction_content_length divides out the
                 // roughly threefold ciphertext and replay-cache overhead.
                 let encrypted = item.encrypted_content.str();
@@ -531,7 +537,50 @@ fn compaction_size(payload: &CodexPayload) -> (u64, u64) {
         tokens += tokens_for_chars(chars) + item_images * IMAGE_NOMINAL_TOKENS;
         images += item_images;
     }
-    (tokens, images)
+    if tokens > 0 {
+        out.record(state, day, slot, tokens, images, None, ts, copied);
+    }
+}
+
+/// Enter classified message content and return the unclassified remainder.
+fn compaction_message(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    ctx: &LineCtx,
+    payload: &CodexPayload,
+    day: Day,
+    ts: Option<i64>,
+    copied: bool,
+) -> (usize, u64) {
+    let (chars, mut images) = text_and_image_blocks(payload.content);
+    let role = payload.role.str();
+    let role = role.as_deref().unwrap_or("");
+    if !matches!(role, "developer" | "user") {
+        return (chars, images);
+    }
+    let groups = text_groups(ctx, role, payload);
+    // Split the whole message estimate so rounding each group cannot change it.
+    let weights: Vec<_> = groups
+        .iter()
+        .map(|(_, _, text)| text.chars() as u64)
+        .collect();
+    let shares = kinds::split_tokens(tokens_for_chars(chars), &weights);
+    let unclassified_chars = if groups.is_empty() { chars } else { 0 };
+    for ((kind, part, _), tokens) in groups.into_iter().zip(shares) {
+        if tokens > 0 {
+            let slot = Slot::plain(kind, part);
+            out.record(state, day, slot, tokens, 0, None, ts, copied);
+        }
+    }
+    if images > 0
+        && let Verdict::Count { kind, part } = kinds::image(ctx, None)
+    {
+        let slot = Slot::plain(kind, part);
+        let tokens = images * IMAGE_NOMINAL_TOKENS;
+        out.record(state, day, slot, tokens, images, None, ts, copied);
+        images = 0;
+    }
+    (unclassified_chars, images)
 }
 
 /// Readable text and images in Codex content blocks.
