@@ -323,10 +323,6 @@ impl Serialize for ScanIndex {
         field!(claude_desktop_title_files, BTreeMap::is_empty);
         field!(held claude_usage_family_witnesses);
         field!(claude_request_census, ClaudeRequestCensus::is_empty);
-        field!(
-            claude_request_census_shadow,
-            ClaudeRequestCensusShadowState::is_empty
-        );
         field!(held claude_usage_authority_quarantine);
         field!(claude_account_deferred_holds, BTreeMap::is_empty);
         field!(claude_request_identity_contract, Option::is_none);
@@ -564,7 +560,7 @@ struct Decoder<R> {
     holds: Holds,
     counts: Counts,
     family_spans: BTreeMap<&'static str, Span>,
-    census_resources: [bool; 2],
+    census_resource: bool,
     persistence_map: bool,
     // Hydrate keeps immutable raw evidence alive until freeze/drop analysis.
     original_holds: Option<Holds>,
@@ -786,7 +782,7 @@ fn checked_grammar<R: BufRead + Seek>(
     reader.seek(SeekFrom::Start(span.start + span.len))?;
     Ok(())
 }
-fn validate_original<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<[bool; 2], Error> {
+fn validate_original<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<bool, Error> {
     reader.seek(SeekFrom::Start(0))?;
     let first = whitespace(reader)?.ok_or_else(syntax)?;
     let array = first == b'[';
@@ -801,7 +797,7 @@ fn validate_original<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<[
     reader.consume(1);
     let close = if array { b']' } else { b'}' };
     let mut position = 0;
-    let mut resources = [false; 2];
+    let mut census_resource = false;
     if whitespace(reader)? != Some(close) {
         loop {
             let name = if array {
@@ -835,12 +831,8 @@ fn validate_original<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<[
             }
             let value = lexical_span(reader, optional, 1)?;
             if optional {
-                if matches!(
-                    name,
-                    Some("claude_request_census" | "claude_request_census_shadow")
-                ) {
-                    resources[usize::from(name == Some("claude_request_census_shadow"))] |=
-                        value.resource;
+                if name == Some("claude_request_census") {
+                    census_resource |= value.resource;
                 }
                 if !value.resource {
                     checked_grammar(reader, value)?;
@@ -872,7 +864,7 @@ fn validate_original<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<[
         }
     })?;
     reader.seek(SeekFrom::Start(0))?;
-    Ok(resources)
+    Ok(census_resource)
 }
 /// Local money hints: damage drops the hint, never the index.
 fn optional_money_hint(name: Option<&str>) -> bool {
@@ -938,7 +930,7 @@ fn read_persistence_mode<R: BufRead + Seek>(
 ) -> std::result::Result<ScanIndex, Error> {
     let input_len = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
-    let census_resources = validate_original(&mut reader)?;
+    let census_resource = validate_original(&mut reader)?;
     // Missing maps cannot defund already-held negative metadata. A Partial
     // index has no publication/acquisition authority. Keep the existing absolute
     // hold/count ceilings, then charge its retained custody in the adapter.
@@ -955,7 +947,7 @@ fn read_persistence_mode<R: BufRead + Seek>(
         holds: Holds::default(),
         counts: Counts::default(),
         family_spans: BTreeMap::new(),
-        census_resources,
+        census_resource,
         persistence_map: map_only,
         original_holds: None,
     };
@@ -1186,7 +1178,7 @@ pub(super) fn post_decode_hydrated(
         },
         counts: Counts::default(),
         family_spans: BTreeMap::new(),
-        census_resources: [false; 2],
+        census_resource: false,
         persistence_map: false,
         original_holds: Some(original),
     };
@@ -1306,7 +1298,7 @@ pub(super) fn read_identity_carry(
     let mut reader = BufReader::new(file);
     let input_len = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
-    let census_resources = validate_original(&mut reader)?;
+    let census_resource = validate_original(&mut reader)?;
     let mut decoder = Decoder {
         reader,
         input_len,
@@ -1315,7 +1307,7 @@ pub(super) fn read_identity_carry(
         holds: Holds::default(),
         counts: Counts::default(),
         family_spans: BTreeMap::new(),
-        census_resources,
+        census_resource,
         persistence_map: false,
         original_holds: None,
     };
@@ -1856,10 +1848,12 @@ impl<R: BufRead + Seek> Decoder<R> {
                 if !seen.insert(name) {
                     if name == "claude_request_census" {
                         index.claude_request_census = ClaudeRequestCensus::default();
-                    } else if name == "claude_request_census_shadow" {
-                        index.claude_request_census_shadow =
-                            ClaudeRequestCensusShadowState::default();
-                    } else if !matches!(name, "reread_guard" | "claude_desktop_store_inventory") {
+                    } else if !matches!(
+                        name,
+                        "reread_guard"
+                            | "claude_request_census_shadow"
+                            | "claude_desktop_store_inventory"
+                    ) {
                         return Err(Error::Refused("duplicate index field"));
                     }
                 } else {
@@ -1946,6 +1940,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                         | "claude_duplicate_request_owners"
                         | "claude_duplicate_request_witness_overflowed"
                         | "claude_owned_start_census"
+                        | "claude_request_census_shadow"
                         | "claude_duplicate_fence_rearm_attempt"
                         | "claude_duplicate_fence_next_full_rearm_unix_seconds"
                         | "claude_full_rearm_progress"
@@ -1957,14 +1952,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                         | "claude_retired_family_tombstones_initialized"
                         | "claude_retired_family_tombstones_uncertain" => {}
                         "claude_request_census" => {
-                            index.claude_request_census = self
-                                .census(value, "claude_request_census")?
-                                .claude_request_census
-                        }
-                        "claude_request_census_shadow" => {
-                            index.claude_request_census_shadow = self
-                                .census(value, "claude_request_census_shadow")?
-                                .claude_request_census_shadow
+                            index.claude_request_census = self.census(value)?
                         }
                         "claude_usage_authority_quarantine" => {
                             index.claude_usage_authority_quarantine = self.authorities(value)?
@@ -2307,32 +2295,27 @@ impl<R: BufRead + Seek> Decoder<R> {
         self.eat(b'}')?;
         Ok(())
     }
-    fn census(&mut self, span: Span, field: &str) -> std::result::Result<ScanIndex, Error> {
-        if self.persistence_map && field == "claude_request_census" {
-            if span.resource || self.census_resources[0] {
-                return Err(Error::Refused("census admission"));
-            }
-            self.reader.seek(SeekFrom::Start(span.start))?;
-            let census =
-                claude_request_census::decode_persistence_census((&mut self.reader).take(span.len))
-                    .map_err(|_| Error::Refused("incomplete persistence census"))?;
-            return Ok(ScanIndex {
-                claude_request_census: census,
-                ..ScanIndex::default()
-            });
-        }
-        if span.resource
-            || (optional_census(Some(field))
-                && self.census_resources[usize::from(field == "claude_request_census_shadow")])
-        {
-            return Ok(ScanIndex::default());
+    fn census(&mut self, span: Span) -> std::result::Result<ClaudeRequestCensus, Error> {
+        if span.resource || self.census_resource {
+            return if self.persistence_map {
+                Err(Error::Refused("census admission"))
+            } else {
+                Ok(ClaudeRequestCensus::default())
+            };
         }
         self.reader.seek(SeekFrom::Start(span.start))?;
-        let prefix = format!("{{\"files\":{{}},\"{field}\":");
-        let reader = std::io::Cursor::new(prefix)
+        if self.persistence_map {
+            return claude_request_census::decode_persistence_census(
+                (&mut self.reader).take(span.len),
+            )
+            .map_err(|_| Error::Refused("incomplete persistence census"));
+        }
+        let reader = std::io::Cursor::new(br#"{"files":{},"claude_request_census":"#)
             .chain((&mut self.reader).take(span.len))
             .chain(std::io::Cursor::new(b"}"));
-        claude_request_census::decode_index(reader).map_err(|_| Error::Refused("census decode"))
+        claude_request_census::decode_index(reader)
+            .map(|index| index.claude_request_census)
+            .map_err(|_| Error::Refused("census decode"))
     }
 }
 

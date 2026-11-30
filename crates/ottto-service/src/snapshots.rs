@@ -247,7 +247,7 @@ use claude_history_upgrade::{
     HistoryDecision, HistoryEmission, HistoryHold, HistoryPage, NoListPolicy,
 };
 use claude_reemission_exclusions::ReemissionExclusions;
-use claude_request_census::{ClaudeRequestCensus, ClaudeRequestCensusShadowState};
+use claude_request_census::ClaudeRequestCensus;
 use codex_compressed_input::{is_compressed_codex_rollout, refuse_compressed_codex, OpenedInput};
 #[cfg(test)]
 pub(crate) use sampled_scan::codex_cursor::{cursor_limit_for_test, with_test_limits_for_test};
@@ -471,7 +471,6 @@ pub(crate) const MAX_CLAUDE_USAGE_AUTHORITY_FAILURES_FOR_TEST: u8 =
 
 #[cfg(test)]
 pub(crate) use sources::claude::census::authority::ClaudeAuthorityRecordForTest;
-pub use sources::claude::census::authority::ClaudeRequestCensusShadowCounts;
 pub use sources::claude::census::authority::ClaudeUsageAuthorityDisposition;
 use sources::claude::census::authority::{
     claude_index_file_body_accepted, claude_usage_authority_deadline_is_bounded,
@@ -632,9 +631,6 @@ pub struct SourceScanResult {
     )]
     pub(crate) codex_counting_v2: Option<Box<crate::codex_scan_diagnostics::CountingV2Receipts>>,
     codex_join_validation: Option<codex_file_join::Validation>,
-    /// Request-census shadow, measured by a complete Claude terminal scan.
-    /// Count-only; the local evidence line reports it.
-    pub(crate) claude_request_census_shadow: Option<ClaudeRequestCensusShadowCounts>,
     /// The paused cursor job's continuation ticket, minted
     /// at this page's pause (`PauseEnd::Paused` only). None on every other
     /// end, and on an unaccelerated attempt.

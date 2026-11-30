@@ -4422,10 +4422,8 @@ fn e2_pipeline_branch_naming_an_unindexed_session_counts_and_discloses() {
 
 /// [money] The copy-only resume `COPY` repeats requests its original `ROOT`
 /// holds. A complete terminal 36 days after both were last written keeps
-/// every request id (a record lives while its file is indexed), so a later
-/// re-read of the copy still proves its copies against the original instead
-/// of counting them again (as an older release's retired original would:
-/// `e2_pipeline_branch_of_a_retired_original_without_a_fork_line_counts_and_discloses`).
+/// every request id, so a later re-read proves the copied requests without
+/// counting them again.
 #[test]
 fn e2_pipeline_aged_original_sharing_ids_with_its_copy_keeps_the_copy_proven() {
     with_e2(|| {
@@ -4455,21 +4453,21 @@ fn e2_pipeline_aged_original_sharing_ids_with_its_copy_keeps_the_copy_proven() {
         );
         let mut prior = settle(&c, &prior, branch, &mut progress);
 
-        // A complete terminal 36 days after both files were last written.
-        let window = (OffsetDateTime::now_utc() + TimeDuration::days(36))
-            .format(&Rfc3339)
-            .unwrap();
+        let aged = (OffsetDateTime::now_utc() + TimeDuration::days(36)).unix_timestamp();
         let keys = prior.files.keys().cloned().collect::<BTreeSet<_>>();
-        // The terminal reads 0 transcript bytes: transcript I/O is denied
-        // and no transcript is opened.
         let opens = crate::snapshots::all_transcript_opens_for_test();
-        crate::snapshots::with_transcript_io_denied(|| {
-            crate::snapshots::claude_request_census::settle_claude_request_census_terminal(
-                &mut prior,
-                &BTreeSet::new(),
-                &window,
-            )
+        let terminal = crate::snapshots::with_transcript_io_denied(|| {
+            use crate::snapshots::sampled_scan::transition_fixture::with_scan_clock;
+            with_scan_clock(aged.try_into().unwrap(), || {
+                c.raw(&E2ScanFixture::clocked_collection(), prior, 100, false, &[])
+            })
         });
+        assert!(terminal.scan.census_complete);
+        assert_eq!(
+            nanos(&terminal.scan.census_window_end) / 1_000_000_000,
+            i128::from(aged)
+        );
+        prior = terminal.index;
         assert_eq!(crate::snapshots::all_transcript_opens_for_test(), opens);
         let census = prior.claude_request_census_for_test();
         let record = |session: &str| {
@@ -4493,7 +4491,6 @@ fn e2_pipeline_aged_original_sharing_ids_with_its_copy_keeps_the_copy_proven() {
             "the copy keeps its id"
         );
 
-        // The copy is re-read with a second copied request: both stay proven.
         std::fs::write(
             &copy,
             line(COPY, "first", AT, 10) + &line(COPY, "second", second, 10),

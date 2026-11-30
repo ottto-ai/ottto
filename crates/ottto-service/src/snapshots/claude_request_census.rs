@@ -1,19 +1,10 @@
-//! One durable request-census record per Claude transcript (index
-//! key), bound to the exact revision and census window that produced it, plus
-//! a shadow of the convergence predicate those records would allow.
+//! Durable Claude request evidence keyed by transcript, bound to the
+//! revision and census window that produced it.
 //!
-//! A record is local-only and content-free: the sorted 8-byte SHA-256 prefixes
-//! of the provider request ids one parse saw. It is never proof, usage or
-//! upload input. This module only produces, persists and measures records; no
-//! fence, coverage, posture or upload decision reads them. An
-//! identity-incomplete hold also queues one verifying re-read of its file. A record lives
-//! while its file is indexed (or is held-new custody) and leaves only with
-//! the file, at a positive-absence exit. No age, budget or pressure retires
-//! or refuses one. The narrowed
-//! unhealthy-retry carry conservatively refuses its per-family exception
-//! on saved negative evidence for loss or incomplete identity, and uses a
-//! bound native record only to refuse additional causes in the narrow id-less
-//! exception. A record never supplies a body ACK or new-window coverage.
+//! Local hashed request IDs support holder, family and copy decisions. They
+//! never supply a body ACK. An identity-incomplete hold queues a verifying
+//! re-read of its file. Records remain while indexed or in held-new custody;
+//! positive absence removes them, and age or pressure alone does not.
 //!
 //! Census state follows the working index (`self`), never `previous`: a held
 //! or partially committed key keeps the record of the revision this window
@@ -23,17 +14,13 @@
 
 use super::{
     claude_index_path_family_member, claude_snapshot_family_root_ref, rfc3339_unix_seconds,
-    ClaudeRequestCensusShadowCounts, ScanIndex, ScanIndexEntry, SharedMap, SnapshotItem,
+    ScanIndex, ScanIndexEntry, SharedMap, SnapshotItem,
 };
-
-/// The duplicate-owner bound of the shadow disjointness measure.
-const MAX_CLAUDE_DUPLICATE_REQUEST_OWNERS: usize = 250_000;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -92,8 +79,6 @@ pub(crate) const CLAUDE_REQUEST_CENSUS_CANARY: (u16, &str) = (
 /// occupancy at 75% of this many request hashes. Nothing refuses, strips or
 /// tombstones a record by it; a record lives while its file is indexed.
 pub(crate) const CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE: usize = 2_097_152;
-const MAX_SHADOW_ENTRIES: usize = 65_536;
-const MAX_SHADOW_WORKSPACE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CLAUDE_REQUEST_CENSUS_KEY_BYTES: usize = 4_096;
 /// Longest scalar string the decoder copies (a fingerprint is 64 bytes).
 const MAX_CLAUDE_REQUEST_CENSUS_SCALAR_BYTES: usize = 128;
@@ -144,11 +129,6 @@ impl ClaudeRequestCensusShape {
             Self::Empty | Self::OverBudget => request_hashes.is_empty(),
             Self::IdentityIncomplete | Self::Lossy => true,
         }
-    }
-
-    /// The record leaves its own family census-unknown.
-    fn unknown(self) -> bool {
-        matches!(self, Self::IdentityIncomplete | Self::Lossy)
     }
 }
 
@@ -738,26 +718,6 @@ impl ClaudeRequestCensus {
     }
 }
 
-/// `ScanIndex::claude_request_census_shadow`: the little the shadow needs to
-/// remember between terminals. Count-only; nothing reads it into a decision.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ClaudeRequestCensusShadowState {
-    /// `would_open` at the previous complete terminal.
-    would_open: Option<bool>,
-    /// Terminals whose `would_open` differed from the previous one.
-    would_open_flips: u64,
-    /// S3(d) tripwire: a verified complete re-parse at an unchanged
-    /// fingerprint and derivation changed the hash set or shape.
-    derivation_drift: u64,
-}
-crate::heap_layout_bound::fields!(ClaudeRequestCensusShadowState; would_open, would_open_flips, derivation_drift);
-
-impl ClaudeRequestCensusShadowState {
-    pub(crate) fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
 /// Compact wire form, keys short on purpose:
 /// `{"v":1,"fp":"<64 hex>","w":<unix>,"s":"exact","tw":true,"u":true,"b":"<base64>"}`.
 /// `b` is the request hashes as base64 of big-endian u64s (10.67 B per hash);
@@ -805,22 +765,6 @@ impl Serialize for ClaudeRequestCensusRecord {
 impl Serialize for ClaudeRequestCensus {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.records.serialize(serializer)
-    }
-}
-
-impl Serialize for ClaudeRequestCensusShadowState {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(would_open) = self.would_open {
-            map.serialize_entry("o", &would_open)?;
-        }
-        if self.would_open_flips > 0 {
-            map.serialize_entry("f", &self.would_open_flips)?;
-        }
-        if self.derivation_drift > 0 {
-            map.serialize_entry("d", &self.derivation_drift)?;
-        }
-        map.end()
     }
 }
 
@@ -898,16 +842,13 @@ struct CensusRead<R> {
     root_array: bool,
     array_index: usize,
     sequence_fields: (usize, usize, usize),
-    retired_guard: bool,
+    retired_evidence: bool,
     quoted: bool,
     escaped: bool,
     expect_key: bool,
     seen_census: bool,
-    seen_shadow: bool,
     duplicate_census: bool,
-    duplicate_shadow: bool,
-    shadow_key: bool,
-    shadow_state: bool,
+    evidence_key: bool,
     capture: bool,
     syntax_only: bool,
     #[cfg(test)]
@@ -926,16 +867,13 @@ impl<R: std::io::Read> CensusRead<R> {
             root_array: false,
             array_index: 0,
             sequence_fields: sequence_fields(),
-            retired_guard: false,
+            retired_evidence: false,
             quoted: false,
             escaped: false,
             expect_key: false,
             seen_census: false,
-            seen_shadow: false,
             duplicate_census: false,
-            duplicate_shadow: false,
-            shadow_key: false,
-            shadow_state: false,
+            evidence_key: false,
             capture: false,
             syntax_only: false,
             #[cfg(test)]
@@ -957,13 +895,10 @@ impl<R: std::io::Read> CensusRead<R> {
         if self.duplicate_census {
             index.claude_request_census = ClaudeRequestCensus::default();
         }
-        if self.duplicate_shadow {
-            index.claude_request_census_shadow = ClaudeRequestCensusShadowState::default();
-        }
     }
 
     /// Buffer only enough of a root key to recognize every escaped spelling
-    /// of our two names. Long ordinary keys continue streaming unchanged.
+    /// of the census and retired evidence names.
     fn root_key(&mut self) -> std::io::Result<Vec<u8>> {
         let mut key = vec![b'"'];
         self.quoted = true;
@@ -982,31 +917,22 @@ impl<R: std::io::Read> CensusRead<R> {
                 break;
             }
         }
-        self.shadow_key = false;
-        self.retired_guard = false;
+        self.evidence_key = false;
+        self.retired_evidence = false;
         if !self.quoted {
             if let Ok(name) = serde_json::from_slice::<String>(&key) {
                 let duplicate = match name.as_str() {
                     "claude_request_census" => {
-                        self.shadow_key = true;
-                        self.shadow_state = false;
+                        self.evidence_key = true;
                         let duplicate = self.seen_census;
                         self.seen_census = true;
                         self.duplicate_census |= duplicate;
                         duplicate
                     }
-                    "claude_request_census_shadow" => {
-                        self.shadow_key = true;
-                        self.shadow_state = true;
-                        let duplicate = self.seen_shadow;
-                        self.seen_shadow = true;
-                        self.duplicate_shadow |= duplicate;
-                        duplicate
-                    }
-                    "reread_guard" => {
-                        self.shadow_key = true;
-                        self.retired_guard = true;
-                        return Ok(b"\"_ignored_retired_reread_guard\"".to_vec());
+                    "claude_request_census_shadow" | "reread_guard" => {
+                        self.evidence_key = true;
+                        self.retired_evidence = true;
+                        return Ok(b"\"_ignored_retired_evidence\"".to_vec());
                     }
                     _ => false,
                 };
@@ -1044,7 +970,7 @@ impl<R: std::io::Read> CensusRead<R> {
         // Original admitted evidence was grammar-checked by the lexical
         // boundary. The syntax-only pass substitutes null without buffering
         // or interpreting census records, even before header controls run.
-        let mut overflow = self.syntax_only || self.retired_guard;
+        let mut overflow = self.syntax_only || self.retired_evidence;
         while let Some(byte) = self.byte()? {
             if !quoted && depth == 0 && matches!(byte, b',' | b'}' | b']') {
                 self.replay = Some(byte);
@@ -1082,16 +1008,9 @@ impl<R: std::io::Read> CensusRead<R> {
         // Parsing is isolated from the enclosing index, including numeric
         // conversion and wrong-token errors. Only canonical, finite tokens
         // leave this reader. JSON syntax outside the optional field is intact.
-        Ok(if self.shadow_state {
-            let state = serde_json::from_slice::<ClaudeRequestCensusShadowState>(&bytes)
-                .unwrap_or_default();
-            drop(bytes);
-            serde_json::to_vec(&state).expect("shadow serialization")
-        } else {
-            let census = serde_json::from_slice::<ClaudeRequestCensus>(&bytes).unwrap_or_default();
-            drop(bytes);
-            serde_json::to_vec(&census).expect("census serialization")
-        })
+        let census = serde_json::from_slice::<ClaudeRequestCensus>(&bytes).unwrap_or_default();
+        drop(bytes);
+        Ok(serde_json::to_vec(&census).expect("census serialization"))
     }
 
     fn next(&mut self) -> std::io::Result<Option<u8>> {
@@ -1125,8 +1044,7 @@ impl<R: std::io::Read> CensusRead<R> {
                 || self.array_index == self.sequence_fields.1
                 || self.array_index == self.sequence_fields.2)
         {
-            self.shadow_state = self.array_index == self.sequence_fields.1;
-            self.retired_guard = self.array_index == self.sequence_fields.2;
+            self.retired_evidence = self.array_index != self.sequence_fields.0;
             self.replay = Some(byte);
             self.output = std::io::Cursor::new(self.evidence()?);
             return self.next();
@@ -1158,11 +1076,11 @@ impl<R: std::io::Read> CensusRead<R> {
                 b'}' | b']' => self.depth = self.depth.saturating_sub(1),
                 b':' if self.depth == 1 => {
                     self.expect_key = false;
-                    self.capture = self.shadow_key;
-                    self.shadow_key = false;
+                    self.capture = self.evidence_key;
+                    self.evidence_key = false;
                 }
                 b',' if self.depth == 1 => {
-                    self.shadow_key = false;
+                    self.evidence_key = false;
                     self.expect_key = !self.root_array;
                     self.array_index = self.array_index.saturating_add(1);
                 }
@@ -1269,20 +1187,6 @@ fn decode_entry(key: &str, raw: &str) -> Option<ClaudeRequestCensusRecord> {
         .flatten()
 }
 
-/// Tolerant like the census: anything unexpected reads as the default.
-impl<'de> Deserialize<'de> for ClaudeRequestCensusShadowState {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if raw.get().len() > MAX_CLAUDE_REQUEST_CENSUS_SCALAR_BYTES {
-            return Ok(Self::default());
-        }
-        let mut isolated = serde_json::Deserializer::from_str(raw.get());
-        Ok(isolated
-            .deserialize_any(ShadowStateVisitor)
-            .unwrap_or_default())
-    }
-}
-
 /// Every non-map JSON shape: drained and read as `Self::Value::default()`.
 macro_rules! tolerate_non_map {
     ($de:lifetime) => {
@@ -1337,31 +1241,6 @@ impl<'de> Visitor<'de> for CensusVisitor {
             census.insert(key, record);
         }
         Ok((census, dropped))
-    }
-}
-
-struct ShadowStateVisitor;
-impl<'de> Visitor<'de> for ShadowStateVisitor {
-    type Value = ClaudeRequestCensusShadowState;
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a Claude request-census shadow state")
-    }
-    tolerate_non_map!('de);
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut state = ClaudeRequestCensusShadowState::default();
-        while let Some(field) = map.next_key::<String>()? {
-            let value = map.next_value::<Loose>()?;
-            match (field.as_str(), value) {
-                ("o", Loose::Bool(would_open)) => state.would_open = Some(would_open),
-                ("f", Loose::U64(flips)) => state.would_open_flips = flips,
-                ("d", Loose::U64(drift)) => state.derivation_drift = drift,
-                _ => {}
-            }
-        }
-        Ok(state)
     }
 }
 
@@ -1895,20 +1774,6 @@ pub(crate) fn record_claude_request_census(
         {
             record.unverified = false;
         }
-        // S3(d): the same verified revision under the same derivation must
-        // yield the same census. Residue, lossy and budget tombstones (whose
-        // shape and hashes the budget replaced) and retired records (whose
-        // hashes retirement dropped) are excluded.
-        if parse.complete
-            && comparable(old)
-            && comparable(&record)
-            && old.derivation == record.derivation
-            && old.source_file_fingerprint == record.source_file_fingerprint
-            && (old.shape != record.shape || old.request_hashes != record.request_hashes)
-        {
-            let state = &mut index.claude_request_census_shadow;
-            state.derivation_drift = state.derivation_drift.saturating_add(1);
-        }
     }
     index
         .claude_request_census
@@ -2216,472 +2081,13 @@ pub(crate) fn invalidate_claude_request_census(index: &mut ScanIndex, path: &Pat
     }
 }
 
-/// Complete Claude terminal, before any join and before the snapshot_sync
-/// folds: measure the shadow census. Nothing reads the result into a
-/// decision, and nothing is pruned or retired here: a record leaves only
-/// with its file (`ScanIndex::drop_file_entry`).
-pub(crate) fn settle_claude_request_census_terminal(
-    index: &mut ScanIndex,
-    residue_index_keys: &BTreeSet<String>,
-    census_window_end: &str,
-) -> ClaudeRequestCensusShadowCounts {
-    if !index.persistence_available() {
-        return ClaudeRequestCensusShadowCounts::default();
-    }
-
-    let window = rfc3339_unix_seconds(census_window_end).unwrap_or_default();
-    let join = ClaudeRequestCensusJoin::new(index, window, residue_index_keys);
-    let mut counts = join.counts(true);
-    let state = &mut index.claude_request_census_shadow;
-    if state
-        .would_open
-        .is_some_and(|before| before != counts.would_open)
-    {
-        state.would_open_flips = state.would_open_flips.saturating_add(1);
-    }
-    state.would_open = Some(counts.would_open);
-    counts.would_open_flips = state.would_open_flips;
-    counts.derivation_drift = state.derivation_drift;
-    counts.json_bytes = serialized_bytes(&index.claude_request_census);
-    counts.heap_bytes =
-        crate::heap_layout_bound::completed_bound(&index.claude_request_census, usize::MAX)
-            .unwrap_or_default();
-    counts
-}
-
-fn serialized_bytes(census: &ClaudeRequestCensus) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, census).map_or(0, |()| count.0)
-}
-
-/// Per-key answer for a posture seam. It is computed only in
-/// tests; nothing in production reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClaudeCensusMemberStatus {
-    /// The predicate holds, the own record is Exact or Empty from a verified
-    /// parse, the own family is not census-unknown, and no hash of the record
-    /// appears under any other key.
-    Disjoint,
-    /// Some hash also appears under another key (a twin included).
-    SharesHash,
-    /// The own family is census-unknown.
-    FamilyUnknown,
-    /// Covered, but by a record that may not back a positive verdict.
-    Unverified,
-    /// The predicate is false, or the own record is missing or inert.
-    Unobserved,
-}
-
-/// Why a key has no record that would cover it, first match wins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaudeRequestCensusCoverage {
-    /// Record fingerprint equals the key's non-empty entry fingerprint.
-    Fingerprint,
-    /// Record parsed in this census window, whatever the entry now says.
-    Window,
-    OverBudget,
-    AccountHold,
-    Residue,
-    Placeholder,
-    EmptyFingerprint,
-    FingerprintMismatch,
-    /// No record, or one from another derivation.
-    Migrate,
-}
-
-impl crate::heap_layout_bound::HeapLayoutBound for ClaudeRequestCensusCoverage {
-    const INLINE_ONLY: bool = true;
-    const STABLE_HEAP: bool = true;
-    fn heap_bound(&self, _: &mut crate::heap_layout_bound::Counter) -> Option<()> {
-        Some(())
-    }
-}
-
-/// One pass over the index: per-key coverage, shape counts, the hash join
-/// across every present record (covering or not: either can only add
-/// duplicates) and the census-unknown families. Coverage, path-owner, shared
-/// and unknown-key trees plus merge buffers are bounded before allocation;
-/// their peak requested layout is reported separately. No hash is copied.
-pub(crate) struct ClaudeRequestCensusJoin {
-    counts: ClaudeRequestCensusShadowCounts,
-    coverage: BTreeMap<String, ClaudeRequestCensusCoverage>,
-    shared_keys: BTreeSet<String>,
-    unknown_roots: BTreeSet<String>,
-}
-
-impl ClaudeRequestCensusJoin {
-    pub(crate) fn new(
-        index: &ScanIndex,
-        window: u64,
-        residue_index_keys: &BTreeSet<String>,
-    ) -> Self {
-        let census = &index.claude_request_census;
-        let mut join = Self {
-            counts: ClaudeRequestCensusShadowCounts {
-                transient_limited: !index.persistence_available(),
-                // Birth stubs are no record.
-                records: census.records().count(),
-                hashes: census.hash_total,
-                hash_budget_usage_percent: census.hash_total.saturating_mul(100)
-                    / CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE,
-                ..ClaudeRequestCensusShadowCounts::default()
-            },
-            coverage: BTreeMap::new(),
-            shared_keys: BTreeSet::new(),
-            unknown_roots: BTreeSet::new(),
-        };
-        // Shadow-only workspace bound. Oversized inventories remain closed;
-        // ordinary scan decisions and existing resource caps are unchanged.
-        if index.files.len() > MAX_SHADOW_ENTRIES
-            || census.records.len() > MAX_SHADOW_ENTRIES
-            || Self::workspace_bound(index).map_or(true, |bytes| bytes > MAX_SHADOW_WORKSPACE_BYTES)
-            || index
-                .files
-                .keys()
-                .chain(census.records.keys())
-                .any(|key| key.len() > MAX_CLAUDE_REQUEST_CENSUS_KEY_BYTES)
-        {
-            join.counts.transient_limited = true;
-            return join;
-        }
-        let mut path_owners = BTreeMap::<(String, String), usize>::new();
-        for (key, entry) in &index.files {
-            let Some(path_owner) = claude_index_path_family_member(Path::new(key)) else {
-                continue;
-            };
-            if index.confirmed_empty_files.contains(key) {
-                continue;
-            }
-            join.counts.family_keys += 1;
-            let record = census
-                .get(key)
-                .filter(|record| record.derivation == CLAUDE_REQUEST_CENSUS_DERIVATION);
-            let coverage = Self::coverage(index, key, entry, record, window, residue_index_keys);
-            let counts = &mut join.counts;
-            match coverage {
-                ClaudeRequestCensusCoverage::Fingerprint => counts.covered_by_fingerprint += 1,
-                ClaudeRequestCensusCoverage::Window => counts.covered_by_window += 1,
-                ClaudeRequestCensusCoverage::OverBudget => counts.missing_over_budget += 1,
-                ClaudeRequestCensusCoverage::AccountHold => counts.missing_account_hold += 1,
-                ClaudeRequestCensusCoverage::Residue => counts.missing_residue += 1,
-                ClaudeRequestCensusCoverage::Placeholder => counts.missing_placeholder += 1,
-                ClaudeRequestCensusCoverage::EmptyFingerprint => {
-                    counts.missing_empty_fingerprint += 1
-                }
-                ClaudeRequestCensusCoverage::FingerprintMismatch => {
-                    counts.missing_fingerprint_mismatch += 1
-                }
-                ClaudeRequestCensusCoverage::Migrate => counts.missing_migrate += 1,
-            }
-            let covered = matches!(
-                coverage,
-                ClaudeRequestCensusCoverage::Fingerprint | ClaudeRequestCensusCoverage::Window
-            );
-            if !covered
-                && index
-                    .claude_usage_authority_quarantine
-                    .contains_key(&path_owner.0)
-            {
-                counts.quarantine_without_record += 1;
-            }
-            if let Some(record) = record.filter(|_| covered) {
-                match record.shape {
-                    ClaudeRequestCensusShape::Exact => counts.shape_exact += 1,
-                    ClaudeRequestCensusShape::Empty => counts.shape_empty += 1,
-                    ClaudeRequestCensusShape::IdentityIncomplete => {
-                        counts.shape_identity_incomplete += 1
-                    }
-                    ClaudeRequestCensusShape::Lossy => counts.shape_lossy += 1,
-                    ClaudeRequestCensusShape::OverBudget => {}
-                }
-                counts.unverified += usize::from(record.unverified);
-                counts.twin += usize::from(record.twin);
-                if record.shape.unknown() || record.twin {
-                    join.unknown_roots.insert(path_owner.0.clone());
-                }
-            }
-            join.coverage.insert(key.clone(), coverage);
-            *path_owners.entry(path_owner).or_default() += 1;
-        }
-        join.observe_workspace(
-            crate::heap_layout_bound::completed_bound(&path_owners, usize::MAX)
-                .unwrap_or(usize::MAX),
-        );
-        // A path twin: one (root, member) on two or more keys.
-        join.unknown_roots.extend(
-            path_owners
-                .into_iter()
-                .filter(|(_, keys)| *keys > 1)
-                .map(|((root, _), _)| root),
-        );
-        // A member that is not a counted key (residue never indexed, or a
-        // confirmed-empty file) still leaves its family census-unknown.
-        for (key, record) in &census.records {
-            if join.coverage.contains_key(key)
-                || record.derivation != CLAUDE_REQUEST_CENSUS_DERIVATION
-                || !(record.shape.unknown() || record.twin)
-            {
-                continue;
-            }
-            if let Some((root, _)) = claude_index_path_family_member(Path::new(key)) {
-                join.unknown_roots.insert(root);
-            }
-        }
-        join.counts.family_unknown_roots = join.unknown_roots.len();
-        join.merge_hashes(census);
-        join.observe_workspace(0);
-        join
-    }
-
-    /// Bound the peak requested layout before constructing a key copy.
-    /// One full B-tree node per entry (the repository's layout bound), full
-    /// path bytes for every root/member substring (two for the owner pair),
-    /// and double vector capacities
-    /// cover coverage/path owners/shared/unknown plus all merge buffers.
-    fn workspace_bound(index: &ScanIndex) -> Option<usize> {
-        use crate::heap_layout_bound::tree_node_bytes;
-        let files = index.files.len();
-        let records = index.claude_request_census.records.len();
-        let file_keys = index
-            .files
-            .keys()
-            .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))?;
-        let record_keys = index
-            .claude_request_census
-            .records
-            .keys()
-            .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))?;
-        let mut bytes = files
-            .checked_add(1)?
-            .checked_mul(tree_node_bytes::<String, ClaudeRequestCensusCoverage>()?)?;
-        bytes = bytes.checked_add(
-            files
-                .checked_add(1)?
-                .checked_mul(tree_node_bytes::<(String, String), usize>()?)?,
-        )?;
-        bytes = bytes.checked_add(
-            records
-                .checked_add(1)?
-                .checked_mul(tree_node_bytes::<String, ()>()?)?,
-        )?;
-        bytes = bytes.checked_add(
-            files
-                .checked_add(records)?
-                .checked_add(1)?
-                .checked_mul(tree_node_bytes::<String, ()>()?)?,
-        )?;
-        bytes = bytes.checked_add(file_keys.checked_mul(4)?)?;
-        bytes = bytes.checked_add(record_keys.checked_mul(2)?)?;
-        let merge_slot = std::mem::size_of::<(&String, &[u64])>()
-            + std::mem::size_of::<Reverse<(u64, usize, usize)>>()
-            + std::mem::size_of::<usize>();
-        bytes.checked_add(records.checked_mul(2 * merge_slot)?)
-    }
-
-    fn observe_workspace(&mut self, extra: usize) {
-        let owned = crate::heap_layout_bound::completed_bound(&self.coverage, usize::MAX)
-            .and_then(|coverage| {
-                crate::heap_layout_bound::completed_bound(&self.shared_keys, usize::MAX)
-                    .and_then(|shared| coverage.checked_add(shared))
-            })
-            .and_then(|bytes| {
-                crate::heap_layout_bound::completed_bound(&self.unknown_roots, usize::MAX)
-                    .and_then(|roots| bytes.checked_add(roots))
-            })
-            .unwrap_or(usize::MAX);
-        self.counts.transient_peak_bytes = self
-            .counts
-            .transient_peak_bytes
-            .max(owned.saturating_add(extra));
-    }
-
-    fn coverage(
-        index: &ScanIndex,
-        key: &str,
-        entry: &ScanIndexEntry,
-        record: Option<&ClaudeRequestCensusRecord>,
-        window: u64,
-        residue_index_keys: &BTreeSet<String>,
-    ) -> ClaudeRequestCensusCoverage {
-        if let Some(record) =
-            record.filter(|record| record.shape != ClaudeRequestCensusShape::OverBudget)
-        {
-            if decode_fingerprint(&entry.source_file_fingerprint)
-                .is_some_and(|fingerprint| fingerprint == record.source_file_fingerprint)
-            {
-                return ClaudeRequestCensusCoverage::Fingerprint;
-            }
-            if window != 0 && record.window == window {
-                return ClaudeRequestCensusCoverage::Window;
-            }
-        }
-        if record.is_some_and(|record| record.shape == ClaudeRequestCensusShape::OverBudget) {
-            ClaudeRequestCensusCoverage::OverBudget
-        } else if index.claude_account_deferred_holds.contains_key(key) {
-            ClaudeRequestCensusCoverage::AccountHold
-        } else if residue_index_keys.contains(key) {
-            ClaudeRequestCensusCoverage::Residue
-        } else if entry.last_snapshot_fingerprint.is_none()
-            && !index.file_snapshot_fingerprints.contains_key(key)
-        {
-            ClaudeRequestCensusCoverage::Placeholder
-        } else if entry.source_file_fingerprint.is_empty() {
-            ClaudeRequestCensusCoverage::EmptyFingerprint
-        } else if record.is_some() {
-            ClaudeRequestCensusCoverage::FingerprintMismatch
-        } else {
-            ClaudeRequestCensusCoverage::Migrate
-        }
-    }
-
-    /// k-way merge of the sorted per-record hash lists. Hashes are unique per
-    /// record, so a run of equal hashes is one hash under that many keys.
-    fn merge_hashes(&mut self, census: &ClaudeRequestCensus) {
-        let lists = census
-            .records
-            .iter()
-            .filter(|(_, record)| !record.request_hashes().is_empty())
-            .map(|(key, record)| (key, record.request_hashes()))
-            .collect::<Vec<_>>();
-        let mut heap = lists
-            .iter()
-            .enumerate()
-            .map(|(list, (_, hashes))| Reverse((hashes[0], list, 0_usize)))
-            .collect::<BinaryHeap<_>>();
-        let mut run: Option<u64> = None;
-        let mut run_lists = Vec::new();
-        while let Some(Reverse((hash, list, position))) = heap.pop() {
-            if run != Some(hash) {
-                self.close_run(&lists, &run_lists);
-                run = Some(hash);
-                run_lists.clear();
-            }
-            run_lists.push(list);
-            if let Some(next) = lists[list].1.get(position + 1) {
-                heap.push(Reverse((*next, list, position + 1)));
-            }
-        }
-        self.close_run(&lists, &run_lists);
-        self.observe_workspace(
-            lists
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(&String, &[u64])>())
-                .saturating_add(
-                    heap.capacity()
-                        .saturating_mul(std::mem::size_of::<Reverse<(u64, usize, usize)>>()),
-                )
-                .saturating_add(
-                    run_lists
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<usize>()),
-                ),
-        );
-    }
-
-    fn close_run(&mut self, lists: &[(&String, &[u64])], run_lists: &[usize]) {
-        if run_lists.len() < 2 {
-            return;
-        }
-        self.counts.duplicate_hashes += 1;
-        self.counts.duplicate_owner_entries = self
-            .counts
-            .duplicate_owner_entries
-            .saturating_add(run_lists.len());
-        self.shared_keys
-            .extend(run_lists.iter().map(|list| lists[*list].0.clone()));
-    }
-
-    /// `claude_census_disjointness_complete`: on a terminal page with
-    /// `census_complete`, (1) every indexed Claude family-member key that is
-    /// not confirmed empty has a covering record (by fingerprint or this
-    /// window; never excused by a quarantine), and (2) the duplicate owners
-    /// fit the owner bound. It states only
-    /// that every visible request id was compared with every other key's ids,
-    /// never that any member is unique or owned.
-    pub(crate) fn disjointness_complete(&self, census_complete: bool) -> bool {
-        let counts = &self.counts;
-        census_complete
-            && !counts.transient_limited
-            && counts.covered_by_fingerprint + counts.covered_by_window == counts.family_keys
-            && counts.duplicate_owner_entries <= MAX_CLAUDE_DUPLICATE_REQUEST_OWNERS
-    }
-
-    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it so far"))]
-    pub(crate) fn member_status(
-        &self,
-        index: &ScanIndex,
-        key: &str,
-        census_complete: bool,
-    ) -> ClaudeCensusMemberStatus {
-        if !self.disjointness_complete(census_complete) {
-            return ClaudeCensusMemberStatus::Unobserved;
-        }
-        let covered = matches!(
-            self.coverage.get(key),
-            Some(ClaudeRequestCensusCoverage::Fingerprint | ClaudeRequestCensusCoverage::Window)
-        );
-        let (Some(record), Some((root, _))) = (
-            index.claude_request_census.get(key).filter(|_| covered),
-            claude_index_path_family_member(Path::new(key)),
-        ) else {
-            return ClaudeCensusMemberStatus::Unobserved;
-        };
-        if self.shared_keys.contains(key) {
-            ClaudeCensusMemberStatus::SharesHash
-        } else if self.unknown_roots.contains(&root) || record.shape.unknown() {
-            ClaudeCensusMemberStatus::FamilyUnknown
-        } else if record.unverified {
-            ClaudeCensusMemberStatus::Unverified
-        } else {
-            ClaudeCensusMemberStatus::Disjoint
-        }
-    }
-
-    fn counts(&self, census_complete: bool) -> ClaudeRequestCensusShadowCounts {
-        ClaudeRequestCensusShadowCounts {
-            would_open: self.disjointness_complete(census_complete),
-            shared_keys: self.shared_keys.len(),
-            ..self.counts
-        }
-    }
-}
-
-/// Design signature of the shadow predicate (see `disjointness_complete`).
 #[cfg(test)]
-pub(crate) fn claude_census_disjointness_complete(
-    index: &ScanIndex,
-    census_window_end: &str,
-    census_complete: bool,
-) -> bool {
-    let window = rfc3339_unix_seconds(census_window_end).unwrap_or_default();
-    ClaudeRequestCensusJoin::new(index, window, &BTreeSet::new())
-        .disjointness_complete(census_complete)
-}
-
+mod tests;
 #[cfg(test)]
-pub(crate) fn claude_census_member_status(
-    index: &ScanIndex,
-    key: &str,
-    census_window_end: &str,
-    census_complete: bool,
-) -> ClaudeCensusMemberStatus {
-    let window = rfc3339_unix_seconds(census_window_end).unwrap_or_default();
-    ClaudeRequestCensusJoin::new(index, window, &BTreeSet::new()).member_status(
-        index,
-        key,
-        census_complete,
-    )
-}
+pub(crate) use tests::{
+    claude_census_disjointness_complete, claude_census_member_status, request_hash_counts,
+    ClaudeCensusMemberStatus,
+};
 
 /// Test-only control: scans of files under a registered root write no record,
 /// so a pipeline can run the same corpus with records off. Keyed by root, not
@@ -2817,16 +2223,6 @@ impl ClaudeRequestCensus {
 }
 
 #[cfg(test)]
-impl ClaudeRequestCensusShadowState {
-    pub(crate) fn derivation_drift_for_test(&self) -> u64 {
-        self.derivation_drift
-    }
-    pub(crate) fn would_open_for_test(&self) -> Option<bool> {
-        self.would_open
-    }
-}
-
-#[cfg(test)]
 impl ScanIndex {
     pub(crate) fn claude_request_census_for_test(&self) -> &ClaudeRequestCensus {
         &self.claude_request_census
@@ -2834,10 +2230,6 @@ impl ScanIndex {
 
     pub(crate) fn claude_request_census_mut_for_test(&mut self) -> &mut ClaudeRequestCensus {
         &mut self.claude_request_census
-    }
-
-    pub(crate) fn claude_request_census_shadow_for_test(&self) -> &ClaudeRequestCensusShadowState {
-        &self.claude_request_census_shadow
     }
 
     pub(crate) fn seed_census_correction_for_test(&mut self, root: &str) {
@@ -3019,11 +2411,6 @@ mod reader_regression_tests {
                 "synthetic/member": {"v": 1, "fp": "00".repeat(32), "w": 7, "s": "empty"},
             }))
             .expect("valid evidence"),
-            claude_request_census_shadow: ClaudeRequestCensusShadowState {
-                would_open: Some(true),
-                would_open_flips: 7,
-                derivation_drift: 0,
-            },
             ..ScanIndex::default()
         };
         index
@@ -3031,7 +2418,9 @@ mod reader_regression_tests {
             .insert(format!("synthetic/{}", "x".repeat(16 * 1024)));
         assert!(!index.claude_request_census.is_empty());
         let expected = serde_json::to_value(&index).expect("expected index");
-        let bytes = serde_json::to_vec(&index).expect("index bytes");
+        let mut original = expected.clone();
+        original["claude_request_census_shadow"] = serde_json::json!({"o": true, "f": 7});
+        let bytes = serde_json::to_vec(&original).expect("index bytes");
         // Every chunk is followed by an interruption. This includes ordinary
         // copied runs, root-key capture and optional evidence capture. The
         // schema-prefix case specifically interrupts after a consumed prefix.

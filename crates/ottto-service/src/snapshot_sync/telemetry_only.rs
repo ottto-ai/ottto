@@ -912,10 +912,6 @@ pub struct ClaudeLocalEvidenceStats {
     pub effort_evidence_load_failed: bool,
     pub own_request_complete_root_count: usize,
     pub own_request_unknown_root_count: usize,
-    /// Request-census shadow of a complete Claude terminal scan; absent
-    /// otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_census: Option<crate::snapshots::ClaudeRequestCensusShadowCounts>,
     /// How this pass's Claude context scalars were decided (proof or file
     /// birth rule) and why any were withheld. Local only, never uploaded.
     /// Logged on its own line; kept out of this struct's serialized form so
@@ -1315,7 +1311,6 @@ pub(super) fn apply_claude_local_evidence_to_scan_with_ledger_and_budget(
             item.usage_accounting_contract.as_deref() == Some("session_exclusive_reported_usage:v1")
         })
         .count();
-    stats.request_census = scan_result.claude_request_census_shadow;
     stats.context_file_birth = disposition.context_file_birth.clone();
     let window = crate::local_resource_diagnostics::StageWindow::begin(
         "claude_code",
@@ -1341,7 +1336,7 @@ pub(super) fn apply_claude_local_evidence_to_scan_with_ledger_and_budget(
 }
 
 /// All local consumers of a chunk's bodies (finalizer, identity, account
-/// qualification and the optional shadow) have finished. Release native
+/// qualification) have finished. Release native
 /// inputs only for emitted `e2` bodies before upload clones/checkpoints;
 /// held and legacy bodies retain their inputs for their existing owners.
 pub(super) fn release_emitted(item: &mut SnapshotItem) {
