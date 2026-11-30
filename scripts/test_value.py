@@ -21,9 +21,9 @@ Runs only inside the dispatch-only `Test value` workflow. Subcommands:
 A test is never a candidate when it is protected: a class tag ([money],
 [regress], [format], [off=main]), a money suite or oracle module, a
 --require-pass receipt, a money_equivalence fixture name, a name listed in
---core, a test that reads the file system (its own body does, or its measured
-coverage runs a production or test-helper fn whose body does; reads made by a
-child process are not seen), or a test covering fewer than --min-lines
+--core, a test that does OS I/O (file-system reads, path probes or a child
+process: its own body does, or its measured coverage runs a production or
+test-helper fn whose body does), or a test covering fewer than --min-lines
 production lines (coverage cannot judge a guard or data test).
 """
 
@@ -51,10 +51,14 @@ CRATE = "crates/ottto-service"
 LIB_TARGET = "ottto_service"
 TAGS = re.compile(r"\[(money|regress|format|off=main|behaviour)\]")
 PROTECTED_TAGS = {"money", "regress", "format", "off=main"}
-# Reads from the file system (not sockets): direct std::fs calls, file and
-# SQLite opens, compile-time includes and fixture paths.
+# Operating-system I/O a test must not lose coverage of: file-system reads
+# (std::fs, file and SQLite opens, compile-time includes, fixture paths), path
+# probes (exists, metadata) and child processes (std::process::Command), whose
+# own reads (git, ps over procfs) the parent's coverage cannot see. Sockets do
+# not count.
 READS_FILES = re.compile(
     r"include_str!|include_bytes!|\bfs::read\w*|\bread_dir\b|File::open|OpenOptions|Connection::open\w*|fixtures/"
+    r"|\bCommand::new\b|\.exists\(\)|\.metadata\(\)|\bfs::metadata\b|symlink_metadata"
 )
 CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 ONE_FAILED = re.compile(r"^test result: FAILED\. 0 passed; 1 failed;", re.MULTILINE)
