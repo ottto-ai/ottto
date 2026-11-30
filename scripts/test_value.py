@@ -42,14 +42,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_runtime_tests as runner
+import libtest_log
 import rust_source_tree as rst
 
 CRATE = "crates/ottto-service"
 LIB_TARGET = "ottto_service"
 TAGS = re.compile(r"\[(money|regress|format|off=main|behaviour)\]")
 PROTECTED_TAGS = {"money", "regress", "format", "off=main"}
-READS_FILES = re.compile(r"include_str!|include_bytes!|read_to_string|read_dir|fixtures/")
-CFG_TEST = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$")
+READS_FILES = re.compile(r"include_str!|include_bytes!|read_to_string|read_dir|fs::read\b|File::open|fixtures/")
+CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 BROAD_MODULES = frozenset({"snapshots", "snapshot_sync"})
 IGNORE_FILES = r"/\.cargo/|/rustc/|/tests/|_tests\.rs$|/tests\.rs$|fixture|test_scratch\.rs$"
 
@@ -91,40 +92,80 @@ def lib_test_binary(build_json: Path) -> str:
     return found[0]
 
 
+def test_only(attrs) -> bool:
+    """True when a `#[cfg(...)]` among `attrs` keeps the item out of production:
+    `cfg(test)` or `cfg(all(..., test, ...))`. `any(...)` and `not(test)` do not."""
+    for attr in attrs:
+        found = CFG_ATTR.match(attr.strip())
+        if not found:
+            continue
+        condition = re.sub(r"\s+", "", found.group(1))
+        if condition == "test":
+            return True
+        if condition.startswith("all(") and condition.endswith(")"):
+            depth, part, parts = 0, "", []
+            for char in condition[4:-1]:
+                depth += char == "("
+                depth -= char == ")"
+                if char == "," and depth == 0:
+                    parts.append(part)
+                    part = ""
+                else:
+                    part += char
+            if "test" in [*parts, part]:
+                return True
+    return False
+
+
+def fn_body(lexed, item) -> tuple[str, str]:
+    """(doc lines, signature and body) of a fn item."""
+    text = lexed.text[item.start:item.end]
+    signature = re.search(rf"\bfn\s+{re.escape(item.name)}\b", text)
+    head = text[: signature.start()] if signature else ""
+    docs = "\n".join(line for line in head.splitlines() if line.lstrip().startswith("///"))
+    return docs, text[signature.start():] if signature else text
+
+
 def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]]]:
     """Lib test id -> {file, line, tags, reads_files}, and per file the line
-    ranges of inline `#[cfg(test)]` items (never production lines)."""
+    ranges that never build into production: files reached only through a
+    test-only module, and test-only items (impl members included)."""
     source = rst.DirSource(root)
     tree = rst.crate_tree(source, CRATE)
     tests: dict[str, dict] = {}
     test_ranges: dict[str, list[tuple[int, int]]] = {}
+    found: list[tuple[str, tuple, object, object]] = []  # (path, module, lexed, item) of every test fn
+    readers: dict[str, set[str]] = {}  # file -> non-test fns whose body reads files
 
     def walk(path, lexed, items, module) -> None:
         for item in items:
-            if any(CFG_TEST.match(re.sub(r"\s+", " ", attr)) for attr in item.attrs):
+            if test_only(item.attrs):
                 test_ranges.setdefault(path, []).append((lexed.line(item.start), lexed.line(item.end)))
-            if item.kind == "mod" and item.members is not None:
-                walk(path, lexed, item.members, module + (item.name,))
-            elif item.kind == "fn" and any(rst.is_test_attr(attr) for attr in item.attrs):
-                if module[0] != "crate":
-                    continue
-                text = lexed.text[item.start:item.end]
-                signature = re.search(rf"\bfn\s+{re.escape(item.name)}\b", text)
-                head = text[: signature.start()] if signature else ""
-                docs = "\n".join(line for line in head.splitlines() if line.lstrip().startswith("///"))
-                body = text[signature.start():] if signature else text
-                test_id = "::".join(module[1:] + (item.name,))
-                tests[test_id] = {
-                    "file": path,
-                    "line": lexed.line(item.lead),
-                    "tags": sorted(set(TAGS.findall(docs))),
-                    "reads_files": bool(READS_FILES.search(body)),
-                }
+            if item.kind in ("mod", "impl") and item.members is not None:
+                walk(path, lexed, item.members, module + ((item.name,) if item.kind == "mod" else ()))
+            elif item.kind == "fn":
+                if any(rst.is_test_attr(attr) for attr in item.attrs):
+                    if module[0] == "crate":
+                        found.append((path, module, lexed, item))
+                elif READS_FILES.search(fn_body(lexed, item)[1]):
+                    readers.setdefault(path, set()).add(item.name)
 
     for path, contexts in sorted(tree.contexts.items()):
         lexed = source.lexed(path)
+        if contexts and all(test_only(context.chain) for context in contexts):
+            test_ranges.setdefault(path, []).append((1, lexed.line(len(lexed.text))))
         for context in contexts:
             walk(path, lexed, lexed.items, context.module)
+    for path, module, lexed, item in found:
+        docs, body = fn_body(lexed, item)
+        helpers = readers.get(path, set())
+        calls_reader = any(re.search(rf"\b{re.escape(name)}\s*\(", body) for name in helpers)
+        tests["::".join(module[1:] + (item.name,))] = {
+            "file": path,
+            "line": lexed.line(item.lead),
+            "tags": sorted(set(TAGS.findall(docs))),
+            "reads_files": bool(READS_FILES.search(body)) or calls_reader,
+        }
     return tests, test_ranges
 
 
@@ -195,7 +236,12 @@ def cmd_inventory(args) -> int:
     for name in selected:
         info = tests.get(name)
         if info is None:
+            # Macro-generated: libtest runs it, the source scan cannot place it.
+            # It stays in as a protected survivor so the scope is never smaller
+            # than what libtest selected.
             unmapped.append(name)
+            info = {"file": "<unmapped>", "line": 0, "tags": [], "reads_files": False}
+            rows.append({"id": name, **info, "serial": False, "protected": ["unmapped"]})
             continue
         if args.file and info["file"] != args.file:
             continue
@@ -206,8 +252,9 @@ def cmd_inventory(args) -> int:
             "protected": protection(name, info, **kw),
         })
     if unmapped:
-        print(f"warning: {len(unmapped)} listed tests have no source item (macro-generated?): {unmapped[:5]}")
-    if not rows:
+        print(f"note: {len(unmapped)} selected tests have no source item (macro-generated), kept as protected: "
+              f"{unmapped[:5]}")
+    if not [row for row in rows if row["file"] != "<unmapped>"]:
         raise SystemExit(f"no tests selected by filter {args.filter!r} and file {args.file!r}")
     write_jsonl(out / "inventory.jsonl", rows)
     (out / "binaries.json").write_text(json.dumps({"plain": plain, "cov": cov}), encoding="utf-8")
@@ -365,7 +412,10 @@ def cmd_analyze(args) -> int:
         by_file.setdefault(row["file"], []).append(test_id)
     decisions: dict[str, dict] = {}
     for path, ids in sorted(by_file.items()):
-        lines = {i: from_ranges(measured.get(i, {}).get("lines", {})) for i in ids}
+        # Only a test that passed every run with the same lines twice is a
+        # witness: a failed or unstable run's lines prove nothing.
+        reliable = [i for i in ids if measured.get(i, {}).get("status") == "measured"]
+        lines = {i: from_ranges(measured[i].get("lines", {})) for i in reliable}
         holders: dict[tuple[str, int], set[str]] = {}
         for test_id, covered in lines.items():
             for file, numbers in covered.items():
@@ -422,7 +472,8 @@ def cmd_analyze(args) -> int:
     weight: dict[str, int] = {}
     for test_id in cuts:
         for file, spans in measured[test_id]["lines"].items():
-            weight[file] = weight.get(file, 0) + sum(hi - lo + 1 for lo, hi in spans)
+            if file.startswith(f"{CRATE}/src/"):  # the mutation job mutates ottto-service only
+                weight[file] = weight.get(file, 0) + sum(hi - lo + 1 for lo, hi in spans)
     top = max(sorted(weight), key=weight.get) if weight else ""
     Path(args.out).with_name("top_file.txt").write_text(top, encoding="utf-8")
     print("\n".join(summary[:4]))
@@ -438,35 +489,49 @@ def value_rows(path: str) -> list[dict]:
 
 
 def cmd_replay(args) -> int:
-    rows = value_rows(args.value)
+    """Only tests that passed on the intact head count. A survivor whose result
+    line is FAILED catches the reverted fix; ignored, missing or crashed results
+    are listed but never count as a catch."""
+    rows = [row for row in value_rows(args.value) if row["status"] == "measured"]
     binary = lib_test_binary(Path(args.build))
     env, cwd = test_env(), str(repo_root() / CRATE)
-    failed = {"survivor": [], "candidate": []}
+    seen: dict[str, dict[str, list[str]]] = {"survivor": {}, "candidate": {}}
     for row in rows:
         done = subprocess.run([binary, "--exact", row["id"], "--test-threads=1"], env=env, cwd=cwd,
                               capture_output=True, text=True, timeout=args.timeout, check=False)
-        if not passed(done.stdout, row["id"]):
-            failed["candidate" if row["round1_cut"] == "True" else "survivor"].append(row["id"])
-    caught = bool(failed["survivor"])
-    lines = [
-        "## Regression replay",
-        "",
-        f"Survivors failing: {len(failed['survivor'])}; candidates failing: {len(failed['candidate'])}.",
-        f"Result: {'CAUGHT by survivors' if caught else 'NOT caught by survivors'}.",
-        *[f"- survivor `{name}`" for name in failed["survivor"]],
-        *[f"- candidate `{name}`" for name in failed["candidate"]],
-    ]
+        result = libtest_log.results(done.stdout.splitlines()).get(row["id"])
+        outcome = {"ok": "ok", "FAILED": "failed", "ignored": "ignored"}.get(result or "", "missing")
+        if outcome == "missing" and done.returncode not in (0, 101):
+            outcome = "crashed"
+        side = "candidate" if row["round1_cut"] == "True" else "survivor"
+        seen[side].setdefault(outcome, []).append(row["id"])
+    survivor_failed = seen["survivor"].get("failed", [])
+    candidate_failed = seen["candidate"].get("failed", [])
+    if survivor_failed:
+        verdict, status = "CAUGHT by survivors", 0
+    elif candidate_failed:
+        verdict, status = "NOT caught by survivors (only candidates fail)", 1
+    else:
+        verdict, status = "INCONCLUSIVE: the revert made no intact-passing test fail", 2
+    lines = ["## Regression replay", "", f"Result: {verdict}."]
+    for side in ("survivor", "candidate"):
+        for outcome, names in sorted(seen[side].items()):
+            if outcome != "ok":
+                lines += [f"- {side} {outcome}: `{name}`" for name in names]
     Path(args.summary).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
-    return 0 if caught or not failed["candidate"] else 1
+    return status
 
 
 # -------------------------------------------------------------------- mutants
 
 
-def mutant_key(mutant: dict) -> tuple[str, int, int, str]:
-    start = mutant.get("span", {}).get("start", {})
-    return mutant.get("file", ""), start.get("line", 0), start.get("column", 0), mutant.get("replacement", "")
+def mutant_name(mutant: dict) -> str:
+    """cargo-mutants' own name for a mutant (what --re matches)."""
+    name = mutant.get("name")
+    if not name:
+        raise SystemExit(f"mutant without a name field: {json.dumps(mutant)[:200]}")
+    return name
 
 
 def repo_path(file: str) -> str:
@@ -477,7 +542,8 @@ def repo_path(file: str) -> str:
 def cmd_mutants_plan(args) -> int:
     rows = value_rows(args.value)
     cuts = [row["id"] for row in rows if row["round1_cut"] == "True"]
-    survivors = [row["id"] for row in rows if row["round1_cut"] != "True"]
+    # Survivors that passed on the intact head, so the after-baseline can pass.
+    survivors = [row["id"] for row in rows if row["round1_cut"] != "True" and row["status"] == "measured"]
     covered: dict[str, set[int]] = {}
     for path in sorted(Path(args.measure).glob("measure-*.jsonl")):
         for result in read_jsonl(path):
@@ -485,45 +551,69 @@ def cmd_mutants_plan(args) -> int:
                 for file, numbers in from_ranges(result.get("lines", {})).items():
                     covered.setdefault(file, set()).update(numbers)
     mutants = json.loads(Path(args.list).read_text(encoding="utf-8"))
-    picked = [m for m in mutants if mutant_key(m)[1] in covered.get(repo_path(mutant_key(m)[0]), set())]
-    picked = picked[: args.limit]
+    picked = []
+    for mutant in mutants:
+        line = mutant.get("span", {}).get("start", {}).get("line")
+        if line in covered.get(repo_path(mutant.get("file", "")), set()):
+            picked.append(mutant_name(mutant))
+    picked = list(dict.fromkeys(picked))[: args.limit]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    # cargo-mutants matches --re against "<file>:<line>:<column>: <description>".
-    patterns = [f"^{re.escape(f'{file}:{line}:{column}:')}" for file, line, column, _ in map(mutant_key, picked)]
-    (out / "mutants.re").write_text("|".join(dict.fromkeys(patterns)) or "^$", encoding="utf-8")
+    (out / "planned.json").write_text(json.dumps(picked), encoding="utf-8")
+    (out / "mutants.re").write_text("|".join(f"^{re.escape(name)}$" for name in picked), encoding="utf-8")
     (out / "cut_tests.txt").write_text(" ".join(cuts), encoding="utf-8")
     (out / "survivor_tests.txt").write_text(" ".join(survivors), encoding="utf-8")
     print(f"picked {len(picked)} mutants on {sum(map(len, covered.values()))} candidate-covered lines")
     return 0
 
 
-def caught(outcomes: Path) -> set[tuple[str, int, int, str]]:
+def outcome_map(outcomes: Path) -> tuple[str | None, dict[str, str]]:
+    """(baseline summary, mutant name -> summary) from a cargo-mutants outcomes.json."""
     data = json.loads(outcomes.read_text(encoding="utf-8"))
-    found = set()
+    baseline, mutants = None, {}
     for outcome in data.get("outcomes", []):
         scenario = outcome.get("scenario")
-        mutant = scenario.get("Mutant") if isinstance(scenario, dict) else None
-        if mutant and outcome.get("summary") == "CaughtMutant":
-            found.add(mutant_key(mutant))
-    return found
+        if scenario == "Baseline":
+            baseline = outcome.get("summary")
+        elif isinstance(scenario, dict) and "Mutant" in scenario:
+            mutants[mutant_name(scenario["Mutant"])] = outcome.get("summary", "")
+    return baseline, mutants
 
 
 def cmd_mutants_compare(args) -> int:
-    before, after = caught(Path(args.before)), caught(Path(args.after))
-    lost = sorted(before - after)
-    lines = [
-        "## Mutation sample",
-        "",
-        (
-            f"Caught by candidates alone: {len(before)}; caught by survivors: {len(after)}; "
-            f"caught then missed: {len(lost)}."
-        ),
-        *[f"- missed after the cut: `{f}:{line}:{col}` {rep}" for f, line, col, rep in lost],
-    ]
+    planned = json.loads(Path(args.planned).read_text(encoding="utf-8"))
+    problems = []
+    arms = {}
+    for label, path in (("candidates", args.before), ("survivors", args.after)):
+        if not Path(path).exists():
+            problems.append(f"{label}: no outcomes.json")
+            continue
+        baseline, mutants = outcome_map(Path(path))
+        if baseline != "Success":
+            problems.append(f"{label}: baseline {baseline or 'missing'}")
+        missing = [name for name in planned if name not in mutants]
+        if missing:
+            problems.append(f"{label}: {len(missing)} planned mutants have no outcome")
+        arms[label] = mutants
+    lines = ["## Mutation sample", "", f"Planned mutants: {len(planned)}."]
+    if problems:
+        lines += ["Result: INCOMPLETE, no comparison.", *[f"- {problem}" for problem in problems]]
+        status = 2
+    else:
+        before = {n for n, summary in arms["candidates"].items() if summary == "CaughtMutant" and n in planned}
+        after = {n for n, summary in arms["survivors"].items() if summary == "CaughtMutant" and n in planned}
+        lost = sorted(before - after)
+        lines += [
+            (
+                f"Caught by candidates alone: {len(before)}; caught by survivors: {len(after)}; "
+                f"caught then missed: {len(lost)}."
+            ),
+            *[f"- missed after the cut: `{name}`" for name in lost],
+        ]
+        status = 1 if lost else 0
     Path(args.summary).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
-    return 1 if lost else 0
+    return status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -566,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_mutants_plan)
     p = sub.add_parser("mutants-compare")
+    p.add_argument("--planned", required=True)
     p.add_argument("--before", required=True)
     p.add_argument("--after", required=True)
     p.add_argument("--summary", required=True)
