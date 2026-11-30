@@ -269,7 +269,6 @@ duration_seconds() {
   esac
 }
 
-
 attached_devices_for_image() {
   local image_path="$1"
   local command_timeout_seconds="${OTTTO_DISK_IMAGE_COMMAND_TIMEOUT_SECONDS:-30}"

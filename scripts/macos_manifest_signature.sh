@@ -82,8 +82,15 @@ if [[ "$MODE" != "sign" && "$MODE" != "verify" && "$MODE" != "probe" ]]; then
   exit 2
 fi
 SIGN_TIMEOUT_SECONDS="${OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS:-120}"
-if [[ ! "$SIGN_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+if [[ "$MODE" != "verify" && ! "$SIGN_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]]; then
   echo "OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS must be a whole number of seconds from 1 to 9999" >&2
+  exit 2
+fi
+# Fixed status lines go to OTTTO_STATUS_FD when macos_quiet_step.sh discards
+# everything else (so the job log names a signing timeout); otherwise to stderr.
+STATUS_FD="${OTTTO_STATUS_FD:-2}"
+if [[ ! "$STATUS_FD" =~ ^[0-9]$ ]]; then
+  echo "OTTTO_STATUS_FD must be a single-digit file descriptor" >&2
   exit 2
 fi
 if [[ "$MODE" == "probe" ]]; then
@@ -114,7 +121,9 @@ require_command cmp
 require_command security
 require_command openssl
 require_command shasum
-require_command perl
+if [[ "$MODE" != "verify" ]]; then
+  require_command perl
+fi
 
 security_common_args=(cms)
 security_find_args=(find-certificate)
@@ -143,7 +152,8 @@ cms_sign() {
   run_with_timeout "$SIGN_TIMEOUT_SECONDS" \
     security "${security_common_args[@]}" -S -u 6 -H SHA256 -G -N "$IDENTITY" -i "$1" -o "$2" || rc=$?
   if [[ "$rc" == 124 ]]; then
-    echo "manifest_sign_keychain_authorization: security cms did not finish within ${SIGN_TIMEOUT_SECONDS}s; the signing key needs keychain authorization for /usr/bin/security (its access control allows only other tools, so it waits for a prompt that this runner cannot show)" >&2
+    echo "manifest_sign_keychain_authorization: security cms did not finish within ${SIGN_TIMEOUT_SECONDS}s; it most likely waits for keychain authorization that this runner cannot show (the key's access control does not allow /usr/bin/security, or the keychain is locked)" >&2
+    echo "manifest_sign_keychain_authorization" >&"$STATUS_FD"
     return 3
   fi
   return "$rc"

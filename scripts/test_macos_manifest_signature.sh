@@ -186,6 +186,14 @@ MOCK_SECURITY_CMS_HANG=1 OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS=2 PATH="$mock_bin:$
 if [[ "$rc" != 3 ]] || ! grep -q "^manifest_sign_keychain_authorization: " "$probe_out" || (( SECONDS - start > 20 )); then
   cat "$probe_out" >&2; echo "a hanging security cms must fail the probe with the named code in time (rc=$rc)" >&2; exit 1
 fi
+quiet_out="$TMP_DIR/quiet.out"; rc=0
+MOCK_SECURITY_CMS_HANG=1 OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS=2 PATH="$mock_bin:$PATH" \
+  "$ROOT/scripts/macos_quiet_step.sh" "manifest sign probe" "$SIGNER" probe \
+  --identity "Developer ID Application: Example Test (TEAMID1234)" > "$quiet_out" 2>&1 || rc=$?
+if [[ "$rc" != 3 ]] || ! grep -qx "manifest_sign_keychain_authorization" "$quiet_out" ||
+   ! grep -qx "manifest sign probe: failed (exit 3)" "$quiet_out"; then
+  cat "$quiet_out" >&2; echo "the job log must name the signing timeout through the status fd (rc=$rc)" >&2; exit 1
+fi
 hang_manifest="$TMP_DIR/hang-manifest.json"; printf '{"x":1}\n' > "$hang_manifest"
 rc=0
 MOCK_SECURITY_CMS_HANG=1 OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS=2 PATH="$mock_bin:$PATH" \

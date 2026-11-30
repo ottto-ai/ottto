@@ -202,6 +202,8 @@ if "OTTTO_PRIVACY_MARKERS" in job_env:
     sys.exit(1)
 order = [
     ("Check dispatch inputs for private strings", "Prepare unsigned macOS artifacts"),
+    ("Check signing runner readiness", "Probe manifest signing key"),
+    ("Probe manifest signing key", "Prepare unsigned macOS artifacts"),
     ("Prepare unsigned macOS artifacts", "Check unsigned artifacts for private strings"),
     ("Check unsigned artifacts for private strings", "Package signed macOS artifacts"),
     ("Seal first attestation subjects", "Create provenance attestation"),
