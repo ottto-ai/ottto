@@ -1,27 +1,4 @@
-//! Scan limits: the epoch gates that date which usage a rule counts, and the
-//! per-tick listing, backfill and unhealthy-retry budgets.
-
-use crate::snapshots::rfc3339_unix_seconds;
-
-/// 2026-11-09T00:00:00Z, a 00:00Z expected on/after install on every machine.
-/// Codex thread-settings tiers and price lines tied to this date count only
-/// evidence and usage dated from here. A request's row is a function of its
-/// file's bytes on every read route, and earlier usage keeps its original row.
-pub(in crate::snapshots) const CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS: u64 = 1_794_182_400;
-
-/// `false` for a missing or unparsable timestamp.
-pub(in crate::snapshots) fn dated_on_or_after(
-    timestamp: Option<&str>,
-    from_unix_seconds: u64,
-) -> bool {
-    timestamp
-        .and_then(rfc3339_unix_seconds)
-        .is_some_and(|seconds| seconds >= from_unix_seconds)
-}
-
-pub(in crate::snapshots) fn in_codex_forward_evidence_epoch(timestamp: Option<&str>) -> bool {
-    dated_on_or_after(timestamp, CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS)
-}
+//! Per-tick listing, backfill and unhealthy-retry budgets.
 
 // Per-page read budget, not a history bound: discovery queues every file in
 // the window into the durable traversal and the rest continues next page.

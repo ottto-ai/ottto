@@ -343,6 +343,5 @@
       "tokens": 200000
     }
   ],
-  "prompt_tokens": "uncached_input_plus_cache_read_plus_cache_write",
-  "tiered_effective_from_utc": "2026-09-01T00:00:00Z"
+  "prompt_tokens": "uncached_input_plus_cache_read_plus_cache_write"
 }
