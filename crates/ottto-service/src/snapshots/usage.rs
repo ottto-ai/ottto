@@ -9,10 +9,7 @@
 
 pub(crate) mod cache_observations;
 
-use super::scan::limits::{
-    dated_on_or_after, CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS,
-    GPT_6_2_PRICE_LINE_FROM_UNIX_SECONDS,
-};
+use super::scan::limits::{dated_on_or_after, CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS};
 use super::{usd_picos_string, SnapshotCost, SnapshotItem, SnapshotModelUsage};
 
 /// Effective per-turn input context (uncached input + cache reads + cache
@@ -55,8 +52,6 @@ const TIERED: ProviderPriceLineKind =
     ProviderPriceLineKind::Tiered(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS);
 const CODEX_FORWARD_TIERED: ProviderPriceLineKind =
     ProviderPriceLineKind::Tiered(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS);
-const GPT_6_2_TIERED: ProviderPriceLineKind =
-    ProviderPriceLineKind::Tiered(GPT_6_2_PRICE_LINE_FROM_UNIX_SECONDS);
 
 /// Provider prompt-length price lines: the one table every source stamps its
 /// per-request `context_bucket` from, keyed by the pricing catalog's canonical
@@ -83,8 +78,8 @@ pub(super) const PROVIDER_PRICE_LINES: &[(&str, u64, ProviderPriceLineKind)] = &
     ("gpt-6-sol", 272_000, TIERED),
     ("gpt-6-1-sol", 272_000, TIERED),
     ("gpt-6-1-terra", 272_000, CODEX_FORWARD_TIERED),
-    ("gpt-6-2-sol", 272_000, GPT_6_2_TIERED),
-    ("gpt-6-2-astra", 272_000, GPT_6_2_TIERED),
+    ("gpt-6-2-sol", 272_000, TIERED),
+    ("gpt-6-2-astra", 272_000, TIERED),
     ("gpt-6-rosalind", 272_000, CODEX_FORWARD_TIERED),
     // Anthropic: every Haiku 5.5 rate 5x above 100K.
     ("claude-haiku-5-5", 100_000, TIERED),
