@@ -2464,53 +2464,6 @@ pub enum StableProblemCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetupRun {
-    pub setup_run_id: String,
-    pub machine_id: String,
-    pub sources: Vec<SourceKind>,
-    pub status: SetupStatus,
-    pub events: Vec<SetupEvent>,
-    pub created_at: Rfc3339Timestamp,
-    pub updated_at: Rfc3339Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SetupStatus {
-    Pending,
-    Running,
-    WaitingForApproval,
-    Succeeded,
-    Failed,
-    Canceled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetupEvent {
-    pub event_id: String,
-    pub step: SetupStep,
-    pub status: EventStatus,
-    pub source: Option<String>,
-    pub message: StableMessage,
-    pub occurred_at: Rfc3339Timestamp,
-    pub metadata: BTreeMap<String, RedactedValue>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SetupStep {
-    ClaimMachine,
-    DetectSources,
-    RequestApproval,
-    WriteConfig,
-    RotateSecret,
-    StartRelay,
-    VerifyTelemetry,
-    ImportHistory,
-    PublishStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventStatus {
     Pending,
@@ -7567,9 +7520,6 @@ mod tests {
         );
         assert_eq!(source_health.descriptor.maturity, ConnectorMaturity::Stable);
         assert_eq!(source_health.descriptor.collectors.len(), 3);
-
-        serde_json::from_str::<SetupRun>(include_str!("../../../fixtures/setup/claim-run.json"))
-            .expect("setup run fixture should deserialize");
 
         serde_json::from_str::<DiagnosticsBundle>(include_str!(
             "../../../fixtures/diagnostics/redacted-bundle.json"
