@@ -12,8 +12,8 @@
 # The vendored Sparkle license is the file at this upstream release and
 # commit. The app's Sparkle pin must match it, so a Sparkle bump also needs a
 # reviewed update of all three values and licenses/Sparkle-<version>-LICENSE.
-OTTTO_SPARKLE_LICENSE_VERSION="2.9.2"
-OTTTO_SPARKLE_LICENSE_REVISION="6276ba2b404829d139c45ff98427cf90e2efc59b"
+OTTTO_SPARKLE_LICENSE_VERSION="2.9.6"
+OTTTO_SPARKLE_LICENSE_REVISION="ac2def288cbff5cfc7df3ffef6abdf45b72bcb0a"
 OTTTO_SPARKLE_LICENSE_SHA256="389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c0c45127cfe"
 
 # The exact license file names in Ottto.app/Contents/Resources, one per line.

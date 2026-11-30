@@ -4,13 +4,13 @@
 # must equal OTTTO_SPARKLE_LICENSE_VERSION in scripts/macos_license_notices.sh;
 # update both with the app's Package.resolved in one change.
 # version	path	arch	uuid
-2.9.2	Versions/B/Sparkle	arm64	D1037BFC-3E22-3CB7-A7F9-021555F2F660
-2.9.2	Versions/B/Sparkle	x86_64	99DB49B8-AD0F-3D44-A15B-910F3E3B1A04
-2.9.2	Versions/B/Autoupdate	arm64	2167D38E-B328-3E31-BA7A-561E60DDE15C
-2.9.2	Versions/B/Autoupdate	x86_64	7F472671-F750-3088-B423-55F227AF89D5
-2.9.2	Versions/B/Updater.app/Contents/MacOS/Updater	arm64	F88A5299-F6D8-3415-985D-E205ED6337B5
-2.9.2	Versions/B/Updater.app/Contents/MacOS/Updater	x86_64	9672682C-2838-3A80-996E-5DF9B69833BC
-2.9.2	Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader	arm64	E861856D-71FD-385B-830F-092813AEDBEA
-2.9.2	Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader	x86_64	290A49E4-C9BE-3251-A93E-1558675241F1
-2.9.2	Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer	arm64	F564C67F-4105-387F-8C25-F57A6319994E
-2.9.2	Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer	x86_64	0556A132-CBDE-36C2-A6DF-31A48194EFC0
+2.9.6	Versions/B/Sparkle	arm64	FDD74C4E-DF26-3F42-B60D-5E83AAA059AF
+2.9.6	Versions/B/Sparkle	x86_64	F37F9F37-8AF9-37CE-8F6B-F446268207D7
+2.9.6	Versions/B/Autoupdate	arm64	67DCBC60-56DA-3300-B22D-B5F67FFF8B2D
+2.9.6	Versions/B/Autoupdate	x86_64	44B625FA-F0CF-399C-A9AC-ECD05A350F76
+2.9.6	Versions/B/Updater.app/Contents/MacOS/Updater	arm64	3E189408-6633-3526-9617-69CE01BA8A23
+2.9.6	Versions/B/Updater.app/Contents/MacOS/Updater	x86_64	B1FFD387-47F8-31BF-9394-409F94F70DB4
+2.9.6	Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader	arm64	8AD772DD-1D6C-3E1E-B293-50CB2B8F6F00
+2.9.6	Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader	x86_64	C6482084-FBB3-36FD-81E5-AB8C4A39BE05
+2.9.6	Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer	arm64	BC80A479-6A9D-37EA-8FC6-0C16BE3F2EAA
+2.9.6	Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer	x86_64	01DD7A94-C6CA-3E4A-A84D-5EC9604BAD8E

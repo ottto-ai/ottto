@@ -99,7 +99,7 @@ write_resolved() {
       identity: "sparkle",
       kind: "remoteSourceControl",
       location: $location,
-      state: {revision: $revision, version: "2.9.2"}
+      state: {revision: $revision, version: "2.9.6"}
     }],
     version: 3
   }' > "$app_repo/$app_path/Package.resolved"
@@ -117,7 +117,7 @@ pinned_commit="$(commit_app "pinned")"
 # A rewritten working copy must not change what the commit pins.
 write_resolved "0000000000000000000000000000000000000000"
 pin="$(ottto_macos_sparkle_pin "$app_repo" "$pinned_commit" "$app_path")"
-if [[ "$(jq -r '.version + " " + .revision' <<<"$pin")" != "2.9.2 $OTTTO_SPARKLE_LICENSE_REVISION" ]]; then
+if [[ "$(jq -r '.version + " " + .revision' <<<"$pin")" != "2.9.6 $OTTTO_SPARKLE_LICENSE_REVISION" ]]; then
   fail "the Sparkle pin was not read from the committed Package.resolved: $pin"
 fi
 write_resolved "$OTTTO_SPARKLE_LICENSE_REVISION" "https://example.invalid/fork/Sparkle"
@@ -139,15 +139,15 @@ PLUTIL
 chmod +x "$mock_bin/plutil"
 framework="$TMP_DIR/Sparkle.framework"
 mkdir -p "$framework/Versions/B/Resources"
-printf '2.9.2' > "$framework/Versions/B/Resources/Info.plist"
-PATH="$mock_bin:$PATH" ottto_check_sparkle_license_pin 2.9.2 "$OTTTO_SPARKLE_LICENSE_REVISION" "$framework"
+printf '2.9.6' > "$framework/Versions/B/Resources/Info.plist"
+PATH="$mock_bin:$PATH" ottto_check_sparkle_license_pin 2.9.6 "$OTTTO_SPARKLE_LICENSE_REVISION" "$framework"
 expect_failure other-revision "Use matching app and license commits." \
-  ottto_check_sparkle_license_pin 2.9.2 "1111111111111111111111111111111111111111" "$framework"
+  ottto_check_sparkle_license_pin 2.9.6 "1111111111111111111111111111111111111111" "$framework"
 expect_failure other-version "Use matching app and license commits." \
   ottto_check_sparkle_license_pin 2.10.0 "$OTTTO_SPARKLE_LICENSE_REVISION" "$framework"
 printf '2.9.1' > "$framework/Versions/B/Resources/Info.plist"
 PATH="$mock_bin:$PATH" expect_failure framework-version "Embedded Sparkle framework version must match" \
-  ottto_check_sparkle_license_pin 2.9.2 "$OTTTO_SPARKLE_LICENSE_REVISION" "$framework"
+  ottto_check_sparkle_license_pin 2.9.6 "$OTTTO_SPARKLE_LICENSE_REVISION" "$framework"
 
 # [behaviour] A zip stage holds the unchanged executable plus three notices.
 binary="$TMP_DIR/ottto"

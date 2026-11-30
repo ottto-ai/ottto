@@ -6,7 +6,7 @@ The macOS release ships these license files:
 | --- | --- |
 | `LICENSE`, `NOTICE` (repository root) | Ottto's own code. |
 | `LICENSE-THIRD-PARTY.html` (repository root) | Generated notices for every third-party Rust crate in the `ottto` CLI and `ottto-service` daemon. |
-| `licenses/Sparkle-2.9.2-LICENSE` | Sparkle, the macOS app's updater framework. Ships as `LICENSE-Sparkle.txt`. |
+| `licenses/Sparkle-2.9.6-LICENSE` | Sparkle, the macOS app's updater framework. Ships as `LICENSE-Sparkle.txt`. |
 
 `scripts/macos_package.sh` puts all four into `Ottto.app/Contents/Resources`
 before the app is signed (the exact names come from
@@ -67,10 +67,10 @@ identifier fails generation until it is reviewed and added to `accepted`.
 
 ## Sparkle
 
-`Sparkle-2.9.2-LICENSE` is the `LICENSE` file of Sparkle 2.9.2, byte for byte
+`Sparkle-2.9.6-LICENSE` is the `LICENSE` file of Sparkle 2.9.6, byte for byte
 (6,154 bytes, 134 lines), from commit
-`6276ba2b404829d139c45ff98427cf90e2efc59b`:
-<https://github.com/sparkle-project/Sparkle/blob/6276ba2b404829d139c45ff98427cf90e2efc59b/LICENSE>.
+`ac2def288cbff5cfc7df3ffef6abdf45b72bcb0a`:
+<https://github.com/sparkle-project/Sparkle/blob/ac2def288cbff5cfc7df3ffef6abdf45b72bcb0a/LICENSE>.
 Its SHA-256 is
 `389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c0c45127cfe`. It covers
 Sparkle and the code it bundles, under MIT, BSD and Zlib terms.
