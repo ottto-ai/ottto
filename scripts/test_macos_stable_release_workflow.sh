@@ -72,6 +72,7 @@ fi
 require_grep 'scripts/macos_notarize\.sh' 'notarization step'
 require_grep 'scripts/macos_attestation_bind\.sh' 'attestation binding step'
 require_grep 'scripts/macos_manifest_signature\.sh sign' 'manifest signature step'
+require_grep 'scripts/macos_manifest_signature\.sh probe' 'manifest signing key probe'
 require_grep 'scripts/macos_stable_preflight\.sh' 'stable preflight step'
 require_grep '--record-sha256' 'install-macos.sh SHA-256 recorded in the stable manifest'
 require_grep '--require-installer-sha256' 'new stable releases require the installer helper SHA-256'
@@ -201,6 +202,8 @@ if "OTTTO_PRIVACY_MARKERS" in job_env:
     sys.exit(1)
 order = [
     ("Check dispatch inputs for private strings", "Prepare unsigned macOS artifacts"),
+    ("Check signing runner readiness", "Probe manifest signing key"),
+    ("Probe manifest signing key", "Prepare unsigned macOS artifacts"),
     ("Prepare unsigned macOS artifacts", "Check unsigned artifacts for private strings"),
     ("Check unsigned artifacts for private strings", "Package signed macOS artifacts"),
     ("Seal first attestation subjects", "Create provenance attestation"),
