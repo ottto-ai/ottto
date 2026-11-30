@@ -644,7 +644,7 @@ impl ClaudeRequestCensus {
 
     /// One walk of `records` (a borrowed path parse per key).
     /// None when a `deadline` passes (checked every 256 records).
-    pub(super) fn walk_transcript_holders<'a>(
+    fn walk_transcript_holders<'a>(
         records: impl Iterator<Item = (&'a String, &'a ClaudeRequestCensusRecord)>,
         deadline: Option<std::time::Instant>,
         mut visit: impl FnMut(

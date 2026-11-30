@@ -226,7 +226,7 @@ fn money_retired_ledger_keys_drop_on_load() {
     assert_eq!(
         (
             census.records().count(),
-            counts.values().sum::<usize>(),
+            census.hash_total(),
             counts.values().filter(|&&count| count > 1).count(),
         ),
         (1, 2, 0)

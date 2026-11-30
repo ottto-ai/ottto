@@ -1,6 +1,6 @@
 use super::{
-    claude_index_path_family_member, decode_fingerprint, rfc3339_unix_seconds, ClaudeRequestCensus,
-    ClaudeRequestCensusRecord, ClaudeRequestCensusShape, ScanIndex,
+    claude_index_path_family_member, fingerprint_matches, rfc3339_unix_seconds,
+    ClaudeRequestCensus, ClaudeRequestCensusRecord, ClaudeRequestCensusShape, ScanIndex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -46,9 +46,8 @@ fn covering_record<'a>(
     let entry = index.files.get(key)?;
     index.claude_request_census.get(key).filter(|record| {
         record.current_derivation()
-            && record.shape != ClaudeRequestCensusShape::OverBudget
-            && (decode_fingerprint(&entry.source_file_fingerprint)
-                == Some(record.source_file_fingerprint)
+            && !record.over_budget()
+            && (fingerprint_matches(record, &entry.source_file_fingerprint)
                 || (window != 0 && record.window == window))
     })
 }

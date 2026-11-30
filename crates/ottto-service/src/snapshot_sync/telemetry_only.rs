@@ -832,7 +832,7 @@ pub(super) fn reconciliation_agent_status(
     &collection.source_health_snapshot
 }
 
-pub(super) fn claude_evidence_session_ids(snapshots: &[SnapshotItem]) -> Vec<String> {
+fn claude_evidence_session_ids(snapshots: &[SnapshotItem]) -> Vec<String> {
     snapshots
         .iter()
         .flat_map(|snapshot| {

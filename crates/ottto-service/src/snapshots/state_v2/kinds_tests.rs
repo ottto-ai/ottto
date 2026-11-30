@@ -376,6 +376,8 @@ fn incomplete_census_group_cannot_escape_as_a_partially_hydrated_graph() {
 
 /// [format] Preserve released census rows and rollback compatibility across
 /// a graph save that empties the old writer's populated shadow scalar.
+/// Writer capability 7 deliberately guards the rollback floor. A later
+/// stored-format change will update it.
 #[test]
 fn released_native_census_survives_emptying_shadow() {
     if !crate::test_isolation::run_here() {
@@ -412,7 +414,7 @@ fn released_native_census_survives_emptying_shadow() {
         let shadow = mapper::bytes(&mut tx, &header).unwrap();
         let mut census = BTreeMap::new();
         mapper::rows(&mut tx, "file.census", |tx, header| {
-            let bytes = mapper::bytes(tx, header)?;
+            let bytes = mapper::bytes(tx, &header)?;
             census.insert(header.key, bytes);
             Ok(())
         })
@@ -423,21 +425,11 @@ fn released_native_census_survives_emptying_shadow() {
     assert_eq!(old_shadow.as_slice(), released);
     assert_eq!(rows.len(), 2, "manifest and released census member");
 
-    let (mut restored, _) = hydrate(&mut db, Scratch::binding()).unwrap();
+    let (mut restored, mut cx) = hydrate(&mut db, Scratch::binding()).unwrap();
     assert_eq!(restored.claude_request_census, index.claude_request_census);
     assert_eq!(image(&mut db), (old_shadow, rows.clone()));
-    let previous = restored.clone();
-    save_graph(
-        &mut db,
-        &identity,
-        &previous,
-        &mut restored,
-        &mut KindCx {
-            binding: Some(Scratch::binding()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let previous = baseline(&restored, &mut cx).unwrap();
+    super::save_graph(&mut db, &identity, previous, &mut restored, &mut cx).unwrap();
     drop(db);
     let mut db = sqlite::Sqlite::open(&path, &identity).unwrap();
     assert_eq!(image(&mut db), (b"{}".to_vec(), rows));

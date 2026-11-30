@@ -1612,6 +1612,7 @@ fn released_census_records_survive_import_and_save() {
     }
 }
 
+/// [format] Duplicate optional fields invalidate only the ambiguous evidence.
 #[test]
 fn census_duplicate_optional_fields_invalidate_only_the_ambiguous_evidence() {
     let scratch = crate::test_scratch::ScratchDir::new("census-duplicate-root");

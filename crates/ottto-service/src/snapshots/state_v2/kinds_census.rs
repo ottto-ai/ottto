@@ -4,7 +4,7 @@ use anyhow::ensure;
 use std::collections::BTreeMap;
 pub(super) fn rows(next: &ScanIndex, rows: &mut mapper::Rows<'_>) -> Result<()> {
     rows.map("file.census", next.claude_request_census.storage_records())?;
-    // The released reader requires this scalar even when it is empty.
+    // The previous release requires this row until a later stored-format change drops it.
     rows.put(
         mapper::key("v1_field.census_shadow", "", 0)?,
         &BTreeMap::<String, ()>::new(),

@@ -302,7 +302,7 @@ fn telemetry_retention_half_pair_preserves_money_and_placement() {
     });
 }
 
-/// [regress] Count held pairs from metadata once per complete walk and for
+/// [behaviour] Count held pairs from metadata once per complete walk and for
 /// removed keys on later passes. Skip the sweep until a walk after restart.
 #[test]
 fn telemetry_retention_counts_held_pairs_without_reading_bodies() {

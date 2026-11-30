@@ -1,6 +1,5 @@
-//! Claude usage authority: the fold's disposition (quarantined and
-//! account-deferred sessions), the family authority record checks, the
-//! accepted-body checks and the request-census shadow counts.
+//! Claude usage authority covers the fold's quarantined and account-deferred
+//! sessions, family authority records, and accepted-body checks.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
