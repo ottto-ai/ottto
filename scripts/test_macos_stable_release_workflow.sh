@@ -72,6 +72,7 @@ fi
 require_grep 'scripts/macos_notarize\.sh' 'notarization step'
 require_grep 'scripts/macos_attestation_bind\.sh' 'attestation binding step'
 require_grep 'scripts/macos_manifest_signature\.sh sign' 'manifest signature step'
+require_grep 'scripts/macos_manifest_signature\.sh probe' 'manifest signing key probe'
 require_grep 'scripts/macos_stable_preflight\.sh' 'stable preflight step'
 require_grep '--record-sha256' 'install-macos.sh SHA-256 recorded in the stable manifest'
 require_grep '--require-installer-sha256' 'new stable releases require the installer helper SHA-256'

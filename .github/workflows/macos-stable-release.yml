@@ -252,6 +252,16 @@ jobs:
             exit 2
           }
 
+      # The manifest is signed with `security cms` near the end of the run. A key
+      # whose access control allows only codesign makes that wait for a keychain
+      # prompt the runner cannot show; find out now, in seconds, not hours later.
+      - name: Probe manifest signing key
+        if: inputs.release_mode == 'standard'
+        run: |
+          set -euo pipefail
+          scripts/macos_quiet_step.sh "manifest sign probe" scripts/macos_manifest_signature.sh probe \
+            --identity "$OTTTO_MACOS_CODESIGN_IDENTITY"
+
       - name: Prepare unsigned macOS artifacts
         env:
           VERSION: ${{ inputs.version }}

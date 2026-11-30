@@ -53,6 +53,8 @@ done
 test -n "$mode"; test -n "$input"
 if [[ "$mode" == "-S" ]]; then
   test -n "$output"; test -n "$identity"
+  # A key whose access control needs a prompt: the real tool waits forever.
+  if [[ -n "${MOCK_SECURITY_CMS_HANG:-}" ]]; then sleep 60; fi
   { printf 'SIGNER=%s\n' "$identity"; cat "$input"; } > "$output"
 elif [[ "$mode" == "-D" ]]; then
   # Decode = strip the SIGNER marker line, leaving the manifest payload.
@@ -171,5 +173,34 @@ if "$SIGNER" verify \
   echo "Expected signature verification to fail after manifest mutation" >&2
   exit 1
 fi
+
+# --- the cms -S timeout and the probe ---------------------------------------
+probe_out="$TMP_DIR/probe.out"
+if PATH="$mock_bin:$PATH" "$SIGNER" probe --identity "Developer ID Application: Example Test (TEAMID1234)" > "$probe_out" 2>&1 &&
+   grep -qx "Manifest signing probe: PASS" "$probe_out"; then :; else
+  cat "$probe_out" >&2; echo "the probe must pass with a usable key" >&2; exit 1
+fi
+start=$SECONDS; rc=0
+MOCK_SECURITY_CMS_HANG=1 OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS=2 PATH="$mock_bin:$PATH" \
+  "$SIGNER" probe --identity "Developer ID Application: Example Test (TEAMID1234)" > "$probe_out" 2>&1 || rc=$?
+if [[ "$rc" != 3 ]] || ! grep -q "^manifest_sign_keychain_authorization: " "$probe_out" || (( SECONDS - start > 20 )); then
+  cat "$probe_out" >&2; echo "a hanging security cms must fail the probe with the named code in time (rc=$rc)" >&2; exit 1
+fi
+hang_manifest="$TMP_DIR/hang-manifest.json"; printf '{"x":1}\n' > "$hang_manifest"
+rc=0
+MOCK_SECURITY_CMS_HANG=1 OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS=2 PATH="$mock_bin:$PATH" \
+  "$SIGNER" sign --manifest "$hang_manifest" --identity "Developer ID Application: Example Test (TEAMID1234)" > "$probe_out" 2>&1 || rc=$?
+if [[ "$rc" != 3 ]] || ! grep -q "^manifest_sign_keychain_authorization: " "$probe_out"; then
+  cat "$probe_out" >&2; echo "a hanging security cms must fail sign with the named code (rc=$rc)" >&2; exit 1
+fi
+for bad in 0 abc 10000; do
+  rc=0
+  OTTTO_MANIFEST_SIGN_TIMEOUT_SECONDS="$bad" PATH="$mock_bin:$PATH" \
+    "$SIGNER" probe --identity "Developer ID Application: Example Test (TEAMID1234)" > "$probe_out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || { echo "timeout $bad must be refused (rc=$rc)" >&2; exit 1; }
+done
+rc=0
+PATH="$mock_bin:$PATH" "$SIGNER" probe --manifest "$hang_manifest" --identity "Developer ID Application: Example Test (TEAMID1234)" > "$probe_out" 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || { echo "probe must refuse --manifest (rc=$rc)" >&2; exit 1; }
 
 echo "macos_manifest_signature tests passed"
