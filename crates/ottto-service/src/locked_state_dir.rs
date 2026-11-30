@@ -113,7 +113,89 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Best-effort cache write: create the parent, write `<stem>.json.tmp`, rename
+/// An exclusively created sibling of the destination. Keep the open handle
+/// through validation, and remove unpublished staging files on every error.
+pub(crate) struct StagedFile {
+    pub(crate) file: File,
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagedFile {
+    pub(crate) fn create(path: &Path, mode: u32) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+        for _ in 0..16 {
+            let mut temp = std::ffi::OsString::from(".");
+            let bytes = name.as_bytes();
+            temp.push(std::ffi::OsStr::from_bytes(&bytes[..bytes.len().min(64)]));
+            temp.push(format!(
+                ".ottto-tmp-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let temp = path.with_file_name(temp);
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&temp)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        file,
+                        path: temp,
+                        published: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no available staging file",
+        ))
+    }
+
+    fn for_cache(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => meta.permissions().mode() & 0o777,
+            Ok(_) => 0o600,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0o600,
+            Err(error) => return Err(error),
+        };
+        let staged = Self::create(path, 0o600)?;
+        staged
+            .file
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        Ok(staged)
+    }
+
+    pub(crate) fn publish(mut self, destination: &Path) -> io::Result<()> {
+        fs::rename(&self.path, destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Best-effort cache write: create the parent, write a fresh sibling, rename
 /// it over `path`. No fsync; any failure leaves the old file and is ignored.
 /// Best-effort cache writes only; not for durable custody state.
 pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize, kind: JsonCacheKind) {
@@ -126,10 +208,12 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize, kind: JsonC
     let Ok(payload) = serde_json::to_vec(value) else {
         return;
     };
-    let temp = path.with_extension("json.tmp");
-    if fs::write(&temp, &payload).is_ok() {
+    let Ok(mut temp) = StagedFile::for_cache(path) else {
+        return;
+    };
+    if temp.file.write_all(&payload).is_ok() {
         count_cache_bytes(kind, payload.len());
-        let _ = fs::rename(&temp, path);
+        let _ = temp.publish(path);
     }
 }
 
@@ -139,10 +223,8 @@ fn count_cache_bytes(kind: JsonCacheKind, bytes: usize) {
     json_cache::add(kind, bytes as u64);
 }
 
-/// Replaces `path` with `payload` through `<stem>.json.tmp`: create
-/// (truncating), write, best-effort fsync, rename while the temp is open. No
-/// directory fsync. Errors read `create|write <temp_label> temp <temp path>`
-/// and `rename <cache_label> into place <path>`.
+/// Replaces the cache through a fresh sibling, with a best-effort sync
+/// before rename. The parent directory is not synced.
 /// Best-effort cache writes only; not for durable custody state.
 pub(crate) fn replace_json_cache(
     path: &Path,
@@ -151,14 +233,14 @@ pub(crate) fn replace_json_cache(
     cache_label: &str,
     kind: JsonCacheKind,
 ) -> anyhow::Result<()> {
-    let temp_path = path.with_extension("json.tmp");
-    let mut temp = File::create(&temp_path)
-        .with_context(|| format!("create {temp_label} temp {}", temp_path.display()))?;
-    temp.write_all(payload)
-        .with_context(|| format!("write {temp_label} temp {}", temp_path.display()))?;
+    let mut temp = StagedFile::for_cache(path)
+        .with_context(|| format!("create {temp_label} temp for {}", path.display()))?;
+    temp.file
+        .write_all(payload)
+        .with_context(|| format!("write {temp_label} temp for {}", path.display()))?;
     count_cache_bytes(kind, payload.len());
-    temp.sync_all().ok();
-    fs::rename(&temp_path, path)
+    temp.file.sync_all().ok();
+    temp.publish(path)
         .with_context(|| format!("rename {cache_label} into place {}", path.display()))
 }
 
@@ -218,7 +300,7 @@ static SMALL_FILE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// exactly those bytes. The check opens `path` without following a symlink,
 /// takes one `fstat` (a regular file of the same length) and compares the
 /// bytes, so a missing, truncated or changed file is written again. A write
-/// goes through `<file name>.tmp` and a rename, so readers never see a torn
+/// goes through a fresh sibling and a rename, so readers never see a torn
 /// file. `Durable` fsyncs the temp file before the rename; `PureCache` does
 /// not. No directory fsync. Returns whether it wrote.
 pub(crate) fn replace_small_file_if_changed(
@@ -234,18 +316,12 @@ pub(crate) fn replace_small_file_if_changed(
     small_file_mode::note(class, fsync);
     let written = !holds_bytes(path, payload);
     if written {
-        let mut name = path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?
-            .to_os_string();
-        name.push(".tmp");
-        let temp_path = path.with_file_name(name);
-        let mut temp = File::create(&temp_path)?;
-        temp.write_all(payload)?;
+        let mut temp = StagedFile::for_cache(path)?;
+        temp.file.write_all(payload)?;
         if fsync {
-            temp.sync_all()?;
+            temp.file.sync_all()?;
         }
-        fs::rename(&temp_path, path)?;
+        temp.publish(path)?;
     }
     count_small_file_write(class, written, payload.len());
     Ok(written)
@@ -324,8 +400,10 @@ pub(crate) mod test_locks {
 
 #[cfg(test)]
 mod small_file_tests {
-    use super::{replace_small_file_if_changed, small_file_mode, SmallFileClass};
+    use super::{replace_small_file_if_changed, small_file_mode, SmallFileClass, StagedFile};
     use crate::local_resource_diagnostics::cache_lifecycle;
+    use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
@@ -334,6 +412,44 @@ mod small_file_tests {
     }
 
     /// [regress] Identical bytes are not written again; changed bytes land.
+    #[test]
+    fn staged_writers_hold_separate_files_for_one_destination() {
+        let root = crate::test_scratch::ScratchDir::new("staging");
+        let target = root.join("x".repeat(240));
+        let mut first = StagedFile::create(&target, 0o600).unwrap();
+        let mut second = StagedFile::create(&target, 0o600).unwrap();
+        first.file.write_all(b"first").unwrap();
+        second.file.write_all(b"second").unwrap();
+        first.publish(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        drop(second);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            StagedFile::for_cache(&target)
+                .unwrap()
+                .file
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            StagedFile::for_cache(&target)
+                .unwrap()
+                .file
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+    }
+
     #[test]
     fn unchanged_small_file_is_skipped_and_a_change_lands() {
         let scratch = crate::test_scratch::ScratchDir::new("small-file-skip");

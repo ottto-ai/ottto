@@ -1471,14 +1471,13 @@ fn write_claude_statusline_wrapper(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(LocalApiError::StatePoisoned),
     }
-    let tmp_path = path.with_extension(format!("sh.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, script).or_state_poisoned()?;
-    #[cfg(unix)]
-    {
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(&tmp_path, permissions).or_state_poisoned()?;
-    }
-    fs::rename(&tmp_path, &path).or_state_poisoned()?;
+    use std::io::Write;
+    let mut temp = crate::locked_state_dir::StagedFile::create(&path, 0o600).or_state_poisoned()?;
+    temp.file.write_all(script.as_bytes()).or_state_poisoned()?;
+    temp.file
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .or_state_poisoned()?;
+    temp.publish(&path).or_state_poisoned()?;
     Ok((path, true))
 }
 
