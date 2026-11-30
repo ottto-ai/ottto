@@ -49,9 +49,9 @@ CRATE = "crates/ottto-service"
 LIB_TARGET = "ottto_service"
 TAGS = re.compile(r"\[(money|regress|format|off=main|behaviour)\]")
 PROTECTED_TAGS = {"money", "regress", "format", "off=main"}
-READS_FILES = re.compile(
-    r"include_str!|include_bytes!|read_to_string|read_to_end|read_exact|read_dir|fs::read\b|File::open|OpenOptions|fixtures/"
-)
+# Reads from the file system (not sockets): direct std::fs calls, file opens,
+# compile-time includes and fixture paths.
+READS_FILES = re.compile(r"include_str!|include_bytes!|\bfs::read\w*|\bread_dir\b|File::open|OpenOptions|fixtures/")
 CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 ONE_FAILED = re.compile(r"^test result: FAILED\. 0 passed; 1 failed;", re.MULTILINE)
 BROAD_MODULES = frozenset({"snapshots", "snapshot_sync"})
@@ -166,6 +166,90 @@ def test_only_spans(lexed) -> list[tuple[int, int]]:
     return spans
 
 
+QUALIFIED_CALL = re.compile(r"\b(\w+)::(\w+)\s*(?:::<[^>]*>)?\s*\(")
+
+
+def module_stem(path: str) -> str:
+    """The module name a file defines: its stem, or its folder for mod.rs."""
+    stem = Path(path).stem
+    return Path(path).parent.name if stem == "mod" else stem
+
+
+class Readers:
+    """Calls that reach a file-system read: by a crate-unique name, or as
+    `<module>::<name>(` naming the file that defines a reading fn, or a reading
+    helper of the same test file."""
+
+    def __init__(self, unique: set[str], qualified: set[tuple[str, str]], local: dict[str, set[str]]):
+        self.unique, self.qualified, self.local = unique, qualified, local
+        self._unique = calls_any(unique)
+
+    def called_from(self, path: str, body: str, extra: set[str] = frozenset()) -> bool:
+        if self._unique and self._unique.search(body):
+            return True
+        if any((module, name) in self.qualified for module, name in QUALIFIED_CALL.findall(body)):
+            return True
+        local = calls_any(self.local.get(path, set()) | set(extra))
+        return bool(local and local.search(body))
+
+
+def calls_any(names: set[str]) -> re.Pattern | None:
+    if not names:
+        return None
+    return re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(names)))})\s*(?:::<[^>]*>)?\s*\(")
+
+
+def file_readers(helpers: list[tuple[str, str, bool, str]]) -> Readers:
+    """Which helper fns read the file system. `helpers` is (file, name, in test
+    code, body) for every non-test fn in the crate.
+
+    - Production: a fn whose body reads directly, reached by a crate-unique name
+      or by a `<module>::<name>(` call naming its file (a shared bare name such
+      as `new` or `open` cannot be told apart, so it is not followed).
+    - Test code: per file, a helper that reads directly, calls such a
+      production reader, or calls another reading helper of the same file."""
+    counts: dict[str, int] = {}
+    for _, name, _, _ in helpers:
+        counts[name] = counts.get(name, 0) + 1
+    direct = [(file, name) for file, name, in_test, body in helpers if not in_test and READS_FILES.search(body)]
+    readers = Readers({name for _, name in direct if counts[name] == 1},
+                      {(module_stem(file), name) for file, name in direct}, {})
+    by_file: dict[str, list[tuple[str, str]]] = {}
+    for file, name, in_test, body in helpers:
+        if in_test:
+            by_file.setdefault(file, []).append((name, body))
+    for file, fns in by_file.items():
+        found: set[str] = set()
+        while True:
+            grown = found | {
+                name for name, body in fns
+                if READS_FILES.search(body) or readers.called_from(file, body, found)
+            }
+            if grown == found:
+                break
+            found = grown
+        readers.local[file] = found
+    return readers
+
+
+def cfg_test_blocks(lexed) -> list[tuple[int, int]]:
+    """Line spans of `if cfg!(test) { ... }` blocks: they run only in test builds."""
+    tokens, spans = lexed.tokens, []
+    for index in range(len(tokens)):
+        if not lexed.is_ident(index, "if"):
+            continue
+        cursor = lexed.next_code(index + 1)
+        words = []
+        for _ in range(5):  # cfg ! ( test )
+            if cursor >= len(tokens):
+                break
+            words.append(lexed.tok(cursor))
+            cursor = lexed.next_code(cursor + 1)
+        if words == ["cfg", "!", "(", "test", ")"] and lexed.is_punct(cursor, "{"):
+            spans.append((lexed.line(tokens[index].start), lexed.line(tokens[lexed.match[cursor]].end)))
+    return spans
+
+
 def fn_body(lexed, item) -> tuple[str, str]:
     """(doc lines, signature and body) of a fn item."""
     text = lexed.text[item.start:item.end]
@@ -184,7 +268,7 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
     tests: dict[str, dict] = {}
     test_ranges: dict[str, list[tuple[int, int]]] = {}
     found: list[tuple[str, tuple, object, object]] = []  # (path, module, lexed, item) of every test fn
-    readers: dict[str, set[str]] = {}  # file -> non-test fns whose body reads files
+    helpers: list[tuple[str, str, int, str]] = []  # (file, name, line, body) of every non-test fn
 
     def walk(path, lexed, items, module) -> None:
         for item in items:
@@ -196,20 +280,23 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
                 if any(rst.is_test_attr(attr) for attr in item.attrs):
                     if module[0] == "crate":
                         found.append((path, module, lexed, item))
-                elif READS_FILES.search(fn_body(lexed, item)[1]):
-                    readers.setdefault(path, set()).add(item.name)
+                else:
+                    helpers.append((path, item.name, lexed.line(item.lead), fn_body(lexed, item)[1]))
 
     for path, contexts in sorted(tree.contexts.items()):
         lexed = source.lexed(path)
         if contexts and all(test_only(context.chain) for context in contexts):
             test_ranges.setdefault(path, []).append((1, lexed.line(len(lexed.text))))
-        test_ranges.setdefault(path, []).extend(test_only_spans(lexed))
+        test_ranges.setdefault(path, []).extend(test_only_spans(lexed) + cfg_test_blocks(lexed))
         for context in contexts:
             walk(path, lexed, lexed.items, context.module)
+    def in_test(path: str, line: int) -> bool:
+        return any(lo <= line <= hi for lo, hi in test_ranges.get(path, []))
+
+    readers = file_readers([(f, n, in_test(f, line), b) for f, n, line, b in helpers])
     for path, module, lexed, item in found:
         docs, body = fn_body(lexed, item)
-        helpers = readers.get(path, set())
-        calls_reader = any(re.search(rf"\b{re.escape(name)}\s*\(", body) for name in helpers)
+        calls_reader = readers.called_from(path, body)
         tests["::".join(module[1:] + (item.name,))] = {
             "file": path,
             "line": lexed.line(item.lead),
