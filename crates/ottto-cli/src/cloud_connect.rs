@@ -12,7 +12,7 @@ use crate::{
 use ottto_protocol::{
     cloud_uuid, expected_local_control_protocol_version, CliError, CliErrorCode,
     CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit,
-    LocalControlCommand as Command, LocalControlRequest,
+    LocalControlCommand as Command, LocalControlRequest, RedactedValue,
 };
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -334,25 +334,41 @@ fn call(
     Ok(value)
 }
 
-/// The request for one send and the instant its exchange must end: the time left before
-/// `deadline`, at most 90 s, read from one clock reading, both as the command's own `timeout_ms`
-/// and as the absolute end of the exchange. `None` once the deadline passed.
+/// The service's own cap on a cloud command's `timeout_ms`.
+const COMMAND_BUDGET: Duration = Duration::from_secs(90);
+
+/// How long an exchange may outlast its command's budget: the service starts that budget only
+/// once it has read the request (after any wait for its state), and answers a timeout itself at
+/// the end of it. The CLI keeps reading long enough for that answer to arrive.
+const REPLY_GRACE: Duration = Duration::from_secs(15);
+
+/// The request for one send and the instant its exchange must end, from one clock reading.
+///
+/// - The command's own `timeout_ms` is the time left before `deadline`, at most 90 s.
+/// - The exchange ends at the earlier of `deadline` and that budget plus [`REPLY_GRACE`], but is
+///   never shorter than the legacy client's per-read timeout for the same command when the
+///   deadline allows it. The feature-status read (`cloud_status`, which waits on the service's
+///   state and on the Ottto server) so gets the full 180 s that `ottto cloud status` gets.
+///
+/// `None` once the deadline passed.
 fn budgeted(
     invocation: &Invocation,
     deadline: Instant,
     command: &impl Fn(u64) -> Command,
 ) -> Option<(LocalControlRequest, Instant)> {
     let now = Instant::now();
-    let remaining = deadline
-        .checked_duration_since(now)?
-        .min(Duration::from_secs(90));
-    if remaining.is_zero() {
+    let left = deadline.checked_duration_since(now)?;
+    if left.is_zero() {
         return None;
     }
+    let budget = left.min(COMMAND_BUDGET);
     let mut request = invocation.request.clone();
-    request.command = command(remaining.as_millis().try_into().unwrap_or(90_000));
+    request.command = command(budget.as_millis().try_into().unwrap_or(90_000));
     request.protocol_version = expected_local_control_protocol_version(&request.command);
-    Some((request, now + remaining))
+    let exchange = (budget + REPLY_GRACE)
+        .max(crate::control_socket_timeout(&request.command))
+        .min(left);
+    Some((request, now + exchange))
 }
 
 fn invalid_profile() -> Failure {
@@ -369,6 +385,36 @@ fn daemon_unavailable() -> Failure {
         "Start the Ottto app and run this command again.",
         "open_app",
     )
+}
+
+/// [`daemon_unavailable`] with what went wrong: `reason` is the failed step and how (for
+/// example `connect: connection refused (ECONNREFUSED)` or `read: timed out (deadline
+/// passed)`), and the message repeats it with any autostart error. A service that accepted the
+/// connection is running, so the user is asked to run the command again, not to start the app.
+fn daemon_unavailable_because(error: &CliError) -> Failure {
+    let detail = |key: &str| match error.details.get(key) {
+        Some(RedactedValue::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let mut failure = if detail("stage").is_some_and(|stage| stage != "connect") {
+        Failure::new(
+            "daemon_unavailable",
+            "The Ottto service is running but did not answer. Run this command again.",
+            "run_again",
+        )
+    } else {
+        daemon_unavailable()
+    };
+    let Some(cause) = detail("cause") else {
+        return failure;
+    };
+    let mut message = format!("{} Cause: {cause}.", failure.message);
+    if let Some(autostart) = detail("autostart_error") {
+        message.push_str(&format!(" Starting the service failed: {autostart}"));
+    }
+    failure.reason = Some(cause.into());
+    failure.message = message.into();
+    failure
 }
 
 fn daemon_failure(error: CliError) -> Failure {
@@ -388,7 +434,7 @@ fn daemon_failure(error: CliError) -> Failure {
         CliErrorCode::InvalidRequest if error.message.contains("connected to Ottto") => {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
         }
-        CliErrorCode::DaemonUnavailable => return daemon_unavailable(),
+        CliErrorCode::DaemonUnavailable => return daemon_unavailable_because(&error),
         CliErrorCode::LocalAuthFailed => "local_auth_failed",
         CliErrorCode::LocalClientNotTrusted => "local_client_not_trusted",
         CliErrorCode::PermissionDenied => "permission_denied",
@@ -1540,10 +1586,11 @@ mod tests {
         let far = before + Duration::from_secs(600);
         let (request, until) = budgeted(&invocation, far, &status).unwrap();
         assert_eq!(budget(&request), 90_000);
-        // An absolute end, 90 s from the one clock reading behind the budget.
+        // An absolute end, the 90 s budget plus the reply grace from the one clock reading
+        // behind the budget.
         let after = Instant::now();
-        assert!(until >= before + Duration::from_secs(90));
-        assert!(until <= after + Duration::from_secs(90));
+        assert!(until >= before + COMMAND_BUDGET + REPLY_GRACE);
+        assert!(until <= after + COMMAND_BUDGET + REPLY_GRACE);
         assert!(budgeted(&invocation, Instant::now(), &status).is_none());
 
         let deadline = Instant::now() + Duration::from_millis(2_000);
@@ -1576,6 +1623,144 @@ mod tests {
         let sends = sends.into_inner();
         assert!(!sends.is_empty());
         assert!(sends.iter().all(|ms| *ms <= 1_000), "{sends:?}");
+    }
+
+    fn features(_: u64) -> Command {
+        Command::CloudStatus {
+            source: Some("bedrock".into()),
+        }
+    }
+
+    /// [behaviour] The feature-status read waits on the service's state and on the Ottto server.
+    /// It gets at least the 180 s per read that `ottto cloud status` gets: with 90 s for the whole
+    /// exchange, a service busy with a scan read as `daemon_unavailable`. Neither it nor a
+    /// cloud-connect command outlasts the deadline.
+    #[test]
+    fn the_feature_status_read_gets_at_least_the_legacy_status_budget() {
+        let invocation = cloud_invocation(absent_socket("budget"));
+        let legacy = crate::control_socket_timeout(&features(0));
+        assert_eq!(legacy, ottto_core::LOCAL_CONTROL_REFRESH_TIMEOUT);
+        let before = Instant::now();
+        let (_, until) = budgeted(&invocation, before + Duration::from_secs(1200), &features)
+            .expect("time left");
+        assert!(until >= before + legacy);
+        assert!(until <= Instant::now() + legacy);
+
+        // A short deadline still bounds every exchange.
+        let soon = Instant::now() + Duration::from_secs(60);
+        let (_, until) = budgeted(&invocation, soon, &features).expect("time left");
+        assert!(until <= soon);
+        let (request, until) = budgeted(&invocation, soon, &status).expect("time left");
+        assert!(until <= soon);
+        assert!(budget(&request) <= 60_000);
+    }
+
+    /// [behaviour] A service busy with a scan accepts the connection late and answers the
+    /// feature-status read late, within the legacy budget. Cloud connect reports the server's
+    /// answer (here `cli_connect_disabled`), not `daemon_unavailable`.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_service_still_answers_the_feature_status_read() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path = absent_socket("busy");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind busy test socket");
+        let server = std::thread::spawn(move || {
+            // The accept loop is behind, then the read itself is slow.
+            std::thread::sleep(Duration::from_millis(700));
+            let (mut stream, _) = listener.accept().expect("accept busy client");
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).expect("read request");
+            std::thread::sleep(Duration::from_millis(700));
+            let response = ottto_protocol::LocalControlResponse {
+                request_id: "req_cloud_budget".into(),
+                ok: true,
+                payload: Some(json!({"agent_connect": {"enabled": false}})),
+                error: None,
+            };
+            stream
+                .write_all(&serde_json::to_vec(&response).expect("response serializes"))
+                .expect("write response");
+            String::from_utf8(request).expect("request is text")
+        });
+        let invocation = cloud_invocation(path.clone());
+        let deadline = Instant::now() + Duration::from_secs(1200);
+        let reply = call(&invocation, deadline, features);
+        let request = server.join().expect("busy test server joins");
+        let _ = std::fs::remove_file(&path);
+        assert!(request.contains("bedrock"), "{request}");
+        let features = reply.expect("a busy service still answers");
+        assert_eq!(
+            check_features(&features).unwrap_err().code,
+            "cli_connect_disabled"
+        );
+    }
+
+    /// [behaviour] A failed local request keeps its cause. `reason` and the message name the
+    /// failed step and the errno, with no path, and a service that took the request is not
+    /// reported as stopped.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_unavailable_keeps_its_cause_in_the_json() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        // No socket file: the connect fails.
+        let invocation = cloud_invocation(absent_socket("cause"));
+        let _ = std::fs::remove_file(&invocation.socket);
+        let error = call(
+            &invocation,
+            Instant::now() + Duration::from_secs(30),
+            status,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "daemon_unavailable");
+        assert_eq!(error.next_action, "open_app");
+        let reason = error.reason.clone().expect("a cause");
+        assert!(reason.starts_with("connect: "), "{reason}");
+        assert!(reason.contains("(ENOENT)"), "{reason}");
+        assert!(!reason.contains(".sock"), "{reason}");
+        assert!(error.message.contains(&*reason), "{}", error.message);
+        let payload =
+            ResultState::default().payload(OutputMode::Json, Some(&error), None, None, None);
+        assert_eq!(payload["code"], "daemon_unavailable");
+        assert_eq!(payload["reason"], &*reason);
+        assert!(payload["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ENOENT")));
+        assert_eq!(exit_code(&error), 10);
+
+        // A service that reads the request and closes without answering.
+        let path = absent_socket("closes");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind closing test socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept closing client");
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+        });
+        let invocation = cloud_invocation(path.clone());
+        let error = call(
+            &invocation,
+            Instant::now() + Duration::from_secs(30),
+            status,
+        )
+        .unwrap_err();
+        server.join().expect("closing test server joins");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(error.code, "daemon_unavailable");
+        assert_eq!(error.next_action, "run_again");
+        assert_eq!(
+            error.reason.as_deref(),
+            Some("parse: connection closed before a full response")
+        );
+        assert!(
+            error.message.contains("did not answer"),
+            "{}",
+            error.message
+        );
     }
 
     /// [behaviour] A kickstart that uses up the whole budget: boot polling does not sleep past the

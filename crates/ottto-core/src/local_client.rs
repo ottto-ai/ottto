@@ -28,9 +28,31 @@ pub enum LocalRequestError {
     /// right recovery.
     Connect(anyhow::Error),
     /// The connection succeeded but the request/response round-trip failed
-    /// (write, read timeout, or parse). A read timeout here means the daemon is
-    /// alive but busy; kickstarting it would needlessly restart healthy work.
-    Transport(anyhow::Error),
+    /// (write, read timeout, or parse), at the step named. A read timeout here
+    /// means the daemon is alive but busy; kickstarting it would needlessly
+    /// restart healthy work.
+    Transport(LocalRequestStage, anyhow::Error),
+}
+
+/// The step of a connected exchange that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalRequestStage {
+    /// Sending the request.
+    Write,
+    /// Waiting for or reading the response.
+    Read,
+    /// Decoding the response.
+    Parse,
+}
+
+impl LocalRequestStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            LocalRequestStage::Write => "write",
+            LocalRequestStage::Read => "read",
+            LocalRequestStage::Parse => "parse",
+        }
+    }
 }
 
 impl LocalRequestError {
@@ -40,10 +62,28 @@ impl LocalRequestError {
         matches!(self, LocalRequestError::Connect(_))
     }
 
+    /// The step that failed: `connect`, `write`, `read` or `parse`.
+    pub fn stage(&self) -> &'static str {
+        match self {
+            LocalRequestError::Connect(_) => "connect",
+            LocalRequestError::Transport(stage, _) => stage.as_str(),
+        }
+    }
+
+    /// A short cause with no path in it: the step that failed and how, with the errno name when
+    /// the OS reported one. For example `connect: connection refused (ECONNREFUSED)`,
+    /// `read: timed out (deadline passed)` or `parse: connection closed before a full response`.
+    pub fn cause(&self) -> String {
+        let error = match self {
+            LocalRequestError::Connect(error) | LocalRequestError::Transport(_, error) => error,
+        };
+        format!("{}: {}", self.stage(), describe_failure(error))
+    }
+
     /// Unwrap to the underlying error for callers that only need the message.
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
-            LocalRequestError::Connect(error) | LocalRequestError::Transport(error) => error,
+            LocalRequestError::Connect(error) | LocalRequestError::Transport(_, error) => error,
         }
     }
 }
@@ -51,11 +91,80 @@ impl LocalRequestError {
 impl std::fmt::Display for LocalRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LocalRequestError::Connect(error) | LocalRequestError::Transport(error) => {
+            LocalRequestError::Connect(error) | LocalRequestError::Transport(_, error) => {
                 write!(f, "{error:#}")
             }
         }
     }
+}
+
+/// The deadline of a deadline-bound request passed; [`LocalRequestError::cause`] reports it as a
+/// timeout rather than as the OS error of the call it cut short.
+#[derive(Debug, thiserror::Error)]
+#[error("local request deadline passed{0}")]
+struct DeadlinePassed(&'static str);
+
+/// How `error` failed, without the path its context names.
+fn describe_failure(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if cause.downcast_ref::<DeadlinePassed>().is_some() {
+            return "timed out (deadline passed)".to_string();
+        }
+        if let Some(error) = cause.downcast_ref::<io::Error>() {
+            let kind = error.kind().to_string();
+            return match error.raw_os_error() {
+                Some(code) => format!("{kind} ({})", errno_name(code)),
+                None => kind,
+            };
+        }
+        if let Some(error) = cause.downcast_ref::<serde_json::Error>() {
+            return if error.is_eof() {
+                "connection closed before a full response".to_string()
+            } else {
+                "invalid response".to_string()
+            };
+        }
+    }
+    error.root_cause().to_string()
+}
+
+/// The symbolic name of an errno a control-socket call can report.
+#[cfg(unix)]
+fn errno_name(code: i32) -> String {
+    let name = match code {
+        libc::ENOENT => "ENOENT",
+        libc::EACCES => "EACCES",
+        libc::EPERM => "EPERM",
+        libc::ECONNREFUSED => "ECONNREFUSED",
+        libc::ECONNRESET => "ECONNRESET",
+        libc::ECONNABORTED => "ECONNABORTED",
+        libc::EPIPE => "EPIPE",
+        libc::ENOTCONN => "ENOTCONN",
+        libc::ETIMEDOUT => "ETIMEDOUT",
+        libc::EAGAIN => "EAGAIN",
+        libc::EINTR => "EINTR",
+        libc::EINPROGRESS => "EINPROGRESS",
+        libc::EALREADY => "EALREADY",
+        libc::EISCONN => "EISCONN",
+        libc::ENOTSOCK => "ENOTSOCK",
+        libc::EPROTOTYPE => "EPROTOTYPE",
+        libc::ENAMETOOLONG => "ENAMETOOLONG",
+        libc::ENOTDIR => "ENOTDIR",
+        libc::ELOOP => "ELOOP",
+        libc::EMFILE => "EMFILE",
+        libc::ENFILE => "ENFILE",
+        libc::ENOBUFS => "ENOBUFS",
+        libc::ENOMEM => "ENOMEM",
+        libc::EBADF => "EBADF",
+        libc::EINVAL => "EINVAL",
+        _ => return format!("errno {code}"),
+    };
+    name.to_string()
+}
+
+#[cfg(not(unix))]
+fn errno_name(code: i32) -> String {
+    format!("errno {code}")
 }
 
 impl std::error::Error for LocalRequestError {}
@@ -107,6 +216,7 @@ pub fn request_unix_socket_with_timeout(
     // Once connected, every remaining step (timeout setup, write, read, parse)
     // is a transport failure: the daemon is alive, so a read timeout means it is
     // busy, not absent.
+    let mut stage = LocalRequestStage::Write;
     let mut exchange = || -> Result<LocalControlResponse> {
         stream
             .set_write_timeout(Some(timeout))
@@ -122,15 +232,18 @@ pub fn request_unix_socket_with_timeout(
             .shutdown(Shutdown::Write)
             .with_context(|| format!("finish socket request {}", path.display()))?;
 
+        stage = LocalRequestStage::Read;
         let mut response = String::new();
         stream
             .read_to_string(&mut response)
             .with_context(|| format!("read socket response {}", path.display()))?;
+        stage = LocalRequestStage::Parse;
         serde_json::from_str(&response)
             .with_context(|| format!("parse socket response {}", path.display()))
     };
 
-    exchange().map_err(LocalRequestError::Transport)
+    let result = exchange();
+    result.map_err(|error| LocalRequestError::Transport(stage, error))
 }
 
 /// Like [`request_unix_socket_with_timeout`], but the whole exchange (connect, write, then read)
@@ -139,6 +252,11 @@ pub fn request_unix_socket_with_timeout(
 /// daemon that stalls or trickles its reply cannot stretch the exchange past the deadline, as a
 /// per-call timeout would allow. Errors classify the same way: failing to connect (by the deadline
 /// included) is `Connect`, everything after is `Transport`.
+///
+/// A connect refused while the socket file is there is retried for up to
+/// [`REFUSED_CONNECT_RETRY`] (and never past `deadline`) before it counts as a connect failure:
+/// macOS refuses a connect outright when the listener's queue is full, so a daemon whose accept
+/// loop is momentarily behind would otherwise look like one that is not running.
 #[cfg(unix)]
 pub fn request_unix_socket_until(
     path: &std::path::Path,
@@ -148,7 +266,7 @@ pub fn request_unix_socket_until(
     use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
 
-    let mut stream: UnixStream = connect_until(path, deadline)
+    let mut stream: UnixStream = connect_until_accepting(path, deadline)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     let retryable = |kind: ErrorKind| {
@@ -159,9 +277,12 @@ pub fn request_unix_socket_until(
     };
     let left = || -> Result<Duration> {
         let left = deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(!left.is_zero(), "local request deadline passed");
+        if left.is_zero() {
+            return Err(DeadlinePassed("").into());
+        }
         Ok(left)
     };
+    let mut stage = LocalRequestStage::Write;
     let mut exchange = || -> Result<LocalControlResponse> {
         let request = serde_json::to_vec(request)?;
         let mut sent = 0;
@@ -181,6 +302,7 @@ pub fn request_unix_socket_until(
         stream
             .shutdown(Shutdown::Write)
             .with_context(|| format!("finish socket request {}", path.display()))?;
+        stage = LocalRequestStage::Read;
         let mut response = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
@@ -197,11 +319,49 @@ pub fn request_unix_socket_until(
                 }
             }
         }
+        stage = LocalRequestStage::Parse;
         serde_json::from_slice(&response)
             .with_context(|| format!("parse socket response {}", path.display()))
     };
 
-    exchange().map_err(LocalRequestError::Transport)
+    let result = exchange();
+    result.map_err(|error| LocalRequestError::Transport(stage, error))
+}
+
+/// Longest a deadline-bound request keeps retrying a connect that the socket file's listener
+/// refused (see [`request_unix_socket_until`]). Long enough for a busy accept loop to catch up;
+/// short enough that a stale socket file left by a daemon that is gone delays the autostart only
+/// briefly.
+#[cfg(unix)]
+const REFUSED_CONNECT_RETRY: Duration = Duration::from_secs(3);
+
+/// [`connect_until`], retrying a refused connect while `path` is a socket file, for at most
+/// [`REFUSED_CONNECT_RETRY`] and never past `deadline`. Any other failure, a missing socket file,
+/// or the end of that window returns the last error as is.
+#[cfg(unix)]
+fn connect_until_accepting(
+    path: &std::path::Path,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let give_up = deadline.min(Instant::now() + REFUSED_CONNECT_RETRY);
+    loop {
+        let error = match connect_until(path, deadline) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => error,
+        };
+        let refused = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|cause| cause.raw_os_error() == Some(libc::ECONNREFUSED));
+        let listening = std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket());
+        let left = give_up.saturating_duration_since(Instant::now());
+        if !refused || !listening || left.is_zero() {
+            return Err(error);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
 }
 
 /// A Unix stream connect that gives up at `deadline`. Hand-written on `libc` because the
@@ -226,10 +386,9 @@ fn connect_until(
 
     let left = || -> Result<Duration> {
         let left = deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(
-            !left.is_zero(),
-            "local request deadline passed before connecting"
-        );
+        if left.is_zero() {
+            return Err(DeadlinePassed(" before connecting").into());
+        }
         Ok(left)
     };
     let bytes = path.as_os_str().as_bytes();
@@ -346,10 +505,9 @@ fn connect_until(
 fn wait_connected(fd: std::os::fd::RawFd, deadline: Instant) -> Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(
-            !left.is_zero(),
-            "local request deadline passed while connecting"
-        );
+        if left.is_zero() {
+            return Err(DeadlinePassed(" while connecting").into());
+        }
         // Rounded up, so a wake never comes before the deadline only through rounding.
         let wait =
             libc::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX);
@@ -495,7 +653,7 @@ mod tests {
             request_unix_socket_with_timeout(&path, &status_request(), Duration::from_millis(50))
                 .expect_err("stalled daemon response should time out");
         assert!(
-            matches!(error, LocalRequestError::Transport(_)),
+            matches!(error, LocalRequestError::Transport(..)),
             "a stalled reply after a successful connect is a transport failure, not a connect failure: {error:#}"
         );
         assert!(
@@ -541,7 +699,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(
-            matches!(error, LocalRequestError::Transport(_)),
+            matches!(error, LocalRequestError::Transport(..)),
             "{error:#}"
         );
         assert!(
@@ -581,6 +739,184 @@ mod tests {
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(error.is_connect_failure(), "{error:#}");
         drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A listener that answers one request with an empty payload.
+    #[cfg(unix)]
+    fn answer(stream: &mut std::os::unix::net::UnixStream) {
+        let mut request = Vec::new();
+        stream.read_to_end(&mut request).expect("read request");
+        let response = LocalControlResponse {
+            request_id: "req_local_client_status".to_string(),
+            ok: true,
+            payload: Some(serde_json::json!({})),
+            error: None,
+        };
+        stream
+            .write_all(&serde_json::to_vec(&response).expect("response serializes"))
+            .expect("write response");
+    }
+
+    /// [behaviour] A daemon whose accept loop is behind, with its listen queue full. macOS
+    /// refuses the connect outright (`ECONNREFUSED`, as if nothing listened); Linux answers
+    /// `EAGAIN`. Either way the deadline-bound request waits for the queue to drain and gets
+    /// the answer, instead of reporting a daemon that is not running.
+    #[cfg(unix)]
+    #[test]
+    fn request_unix_socket_until_waits_for_a_full_listen_queue_to_drain() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let path = std::env::temp_dir().join(format!("ottto-lc-full-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind full-queue test socket");
+        // A queue with room for one connection, then connections nobody accepts until it is
+        // full. On Linux a blocking connect would wait for room, so it takes one connection,
+        // which fills a queue of backlog 0.
+        let backlog = if cfg!(target_vendor = "apple") { 1 } else { 0 };
+        // SAFETY: listen(2) on the listener's own descriptor.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), backlog) }, 0);
+        #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+        let mut queued = vec![UnixStream::connect(&path).expect("first connection fits the queue")];
+        #[cfg(target_vendor = "apple")]
+        loop {
+            // The condition this test reproduces: a plain connect is refused, as if the daemon
+            // were not running.
+            match UnixStream::connect(&path) {
+                Ok(stream) => {
+                    queued.push(stream);
+                    assert!(queued.len() < 64, "the listen queue never filled");
+                }
+                Err(refused) => {
+                    assert_eq!(
+                        refused.raw_os_error(),
+                        Some(libc::ECONNREFUSED),
+                        "{refused}"
+                    );
+                    break;
+                }
+            }
+        }
+        let waiting = queued.len();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            // First in, first accepted: the queued connections, then the request.
+            for _ in 0..waiting {
+                let (stream, _) = listener.accept().expect("accept a queued connection");
+                drop(stream);
+            }
+            let (mut stream, _) = listener.accept().expect("accept the request");
+            answer(&mut stream);
+        });
+
+        let started = Instant::now();
+        let response =
+            request_unix_socket_until(&path, &status_request(), started + Duration::from_secs(10))
+                .expect("the request waits for the queue to drain");
+        assert!(response.ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        server.join().expect("full-queue test server joins");
+        drop(queued);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// [behaviour] A socket file nothing listens on any more (a daemon that is gone): the refused
+    /// connect is retried only for the short window, then reported as a connect failure, so the
+    /// caller's autostart still runs. Its cause names the step and the errno, with no path.
+    #[cfg(unix)]
+    #[test]
+    fn request_unix_socket_until_gives_up_on_a_stale_socket_after_the_retry_window() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("ottto-lc-stale-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        drop(UnixListener::bind(&path).expect("bind stale test socket"));
+        assert!(path.exists(), "the socket file outlives its listener");
+
+        let started = Instant::now();
+        let error =
+            request_unix_socket_until(&path, &status_request(), started + Duration::from_secs(30))
+                .expect_err("nothing listens");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= REFUSED_CONNECT_RETRY, "{elapsed:?}");
+        assert!(
+            elapsed < REFUSED_CONNECT_RETRY + Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        assert!(error.is_connect_failure(), "{error:#}");
+        assert_eq!(error.cause(), "connect: connection refused (ECONNREFUSED)");
+
+        // A short deadline ends the retry with it.
+        let started = Instant::now();
+        let error = request_unix_socket_until(
+            &path,
+            &status_request(),
+            started + Duration::from_millis(300),
+        )
+        .expect_err("nothing listens");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.is_connect_failure(), "{error:#}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// [behaviour] Each failure's cause names the step that failed and how: a missing socket, a
+    /// daemon that never answers by the deadline, and one that closes without answering.
+    #[cfg(unix)]
+    #[test]
+    fn request_errors_name_the_failed_step_and_errno() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("ottto-lc-cause-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let error = request_unix_socket_until(
+            &path,
+            &status_request(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect_err("no socket");
+        assert_eq!(error.stage(), "connect");
+        assert_eq!(error.cause(), "connect: entity not found (ENOENT)");
+
+        let listener = UnixListener::bind(&path).expect("bind cause test socket");
+        let server = std::thread::spawn(move || {
+            // The first client gets no answer before its deadline; the second gets none at all.
+            let (mut silent, _) = listener.accept().expect("accept silent client");
+            let mut request = Vec::new();
+            let _ = silent.read_to_end(&mut request);
+            let (mut closing, _) = listener.accept().expect("accept closing client");
+            let _ = closing.read_to_end(&mut request);
+            drop(closing);
+            drop(silent);
+        });
+        let error = request_unix_socket_until(
+            &path,
+            &status_request(),
+            Instant::now() + Duration::from_millis(300),
+        )
+        .expect_err("no answer by the deadline");
+        assert_eq!(error.stage(), "read");
+        assert_eq!(error.cause(), "read: timed out (deadline passed)");
+        let error = request_unix_socket_until(
+            &path,
+            &status_request(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect_err("closed without an answer");
+        assert_eq!(
+            error.cause(),
+            "parse: connection closed before a full response"
+        );
+        assert!(!error.cause().contains(".sock"));
+        server.join().expect("cause test server joins");
         let _ = std::fs::remove_file(&path);
     }
 

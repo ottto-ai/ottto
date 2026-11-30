@@ -1137,37 +1137,43 @@ fn request_with_autostart_budget(
     deadline: Option<Instant>,
     retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
 ) -> Result<LocalControlResponse, CliError> {
-    match send_local(&invocation.socket, request, bound) {
-        Ok(response) => Ok(response),
-        Err(error) => {
-            // Only kickstart+retry when the daemon was not accepting
-            // connections. A post-connect timeout means the daemon is alive but
-            // busy (e.g. a slow multi-source agent-status refresh); restarting
-            // it would interrupt healthy in-flight work and not help anyway.
-            if invocation.auto_start && error.is_connect_failure() {
-                let kickstart = |deadline: Option<Instant>| match deadline {
-                    Some(deadline) => kickstart_macos_launch_agent_by(deadline),
-                    None => kickstart_macos_launch_agent(),
-                };
-                match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
-                    Ok(response) => Ok(response),
-                    Err(autostart_error) => Err(daemon_unavailable_error(
-                        error.to_string(),
-                        &invocation.socket,
-                        true,
-                        Some(autostart_error.to_string()),
-                    )),
-                }
-            } else {
-                Err(daemon_unavailable_error(
-                    error.to_string(),
-                    &invocation.socket,
-                    false,
-                    None,
-                ))
-            }
+    let error = match send_local(&invocation.socket, request, bound) {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    // Only kickstart+retry when the daemon was not accepting
+    // connections. A post-connect timeout means the daemon is alive but
+    // busy (e.g. a slow multi-source agent-status refresh); restarting
+    // it would interrupt healthy in-flight work and not help anyway.
+    let mut failure = if invocation.auto_start && error.is_connect_failure() {
+        let kickstart = |deadline: Option<Instant>| match deadline {
+            Some(deadline) => kickstart_macos_launch_agent_by(deadline),
+            None => kickstart_macos_launch_agent(),
+        };
+        match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
+            Ok(response) => return Ok(response),
+            Err(autostart_error) => daemon_unavailable_error(
+                error.to_string(),
+                &invocation.socket,
+                true,
+                Some(autostart_error.to_string()),
+            ),
         }
+    } else {
+        daemon_unavailable_error(error.to_string(), &invocation.socket, false, None)
+    };
+    // Callers with a deadline (cloud connect) report what failed: the step and how, with no
+    // path in it. The legacy error shape is unchanged.
+    if deadline.is_some() {
+        failure.details.insert(
+            "stage".to_string(),
+            RedactedValue::String(error.stage().to_string()),
+        );
+        failure
+            .details
+            .insert("cause".to_string(), RedactedValue::String(error.cause()));
     }
+    Err(failure)
 }
 
 fn send_local(

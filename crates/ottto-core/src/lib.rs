@@ -72,8 +72,8 @@ pub use lifecycle::{
 };
 pub use local_client::{
     default_socket_path, request_unix_socket, request_unix_socket_until,
-    request_unix_socket_with_timeout, LocalRequestError, LOCAL_CONTROL_REFRESH_TIMEOUT,
-    LOCAL_CONTROL_SOCKET_TIMEOUT,
+    request_unix_socket_with_timeout, LocalRequestError, LocalRequestStage,
+    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT,
 };
 pub use local_service::{
     install_owner_for_path, kickstart_macos_launch_agent, kickstart_macos_launch_agent_by,

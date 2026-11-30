@@ -50,6 +50,12 @@ this Mac, so check `ottto cloud status --source bedrock` first. If
 command-line setup is unavailable, follow the URL, which opens the Ottto
 website this Mac is connected to, to complete it in the browser.
 
+If the CLI cannot reach the Ottto service on this Mac, the result's code is
+`daemon_unavailable` and its `reason` names what failed, for example
+`connect: connection refused (ECONNREFUSED)` or `read: timed out (deadline
+passed)`. When the service took the request but did not answer, the next
+action is `run_again` rather than `open_app`.
+
 ## Read status or cancel setup
 
 ```bash
