@@ -436,7 +436,6 @@ fn save_on_route(index: &mut ScanIndex, route: &Path) -> Result<()> {
 /// cycle also re-applies the paused list and copy capabilities to each index.
 fn carry_runtime(from: &ScanIndex, into: &mut ScanIndex) {
     into.claude_reemission_exclusions = from.claude_reemission_exclusions.clone();
-    into.copy_unproven_enabled = from.copy_unproven_enabled;
     into.copy_prefix_base_upload_context = from.copy_prefix_base_upload_context.clone();
     into.active_quarantine_witness = from.active_quarantine_witness.clone();
     into.active_upload_context_fingerprint = from.active_upload_context_fingerprint.clone();

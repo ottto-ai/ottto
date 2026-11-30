@@ -307,7 +307,6 @@ use self::continuation::ContinuationInputs;
 use self::continuation::ContinuationRefusal;
 #[cfg(test)]
 use self::prepare::collect_preparation_with_rotation;
-pub(crate) use self::prepare::copy_unproven_upload_context;
 use self::prepare::cycle_replay_generation;
 pub(crate) use self::prepare::cycle_sampled_scope;
 use self::prepare::cycle_upload_context;

@@ -512,7 +512,6 @@ impl SnapshotAccumulator {
             removed_usage: None,
             telemetry_owned_complete: None,
             resolver_conflict_count: None,
-            copy_unproven_counts: None,
             claude_money: self.claude_money,
             claude_usage_request_ids: self.claude_usage_request_ids,
             claude_usage_occurrences: self.claude_usage_occurrences,

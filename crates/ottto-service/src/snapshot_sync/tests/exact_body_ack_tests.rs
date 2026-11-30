@@ -1795,6 +1795,67 @@ fn persist_failure_after_cas_ack_certifies_nothing_and_resumes_cas_only() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// [regress] A held probe body never retires a pending cache head, across a
+/// restart, even beside a sibling-minted session head.
+#[test]
+#[serial_test::serial(client_report)]
+fn held_body_never_retires_pending_head_across_restart() {
+    let _guard = SNAPSHOT_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let probe = items(1).remove(0);
+    let item = with_cache(&probe);
+    let mut index = ScanIndex::default();
+    index.files.insert(
+        "synthetic/held.jsonl".into(),
+        index_entry(item.source_file_fingerprint.as_deref().unwrap()),
+    );
+    index.file_snapshot_fingerprints.insert(
+        "synthetic/held.jsonl".into(),
+        BTreeSet::from([item.snapshot_fingerprint.clone()]),
+    );
+    let mut ledger = progress();
+    assert!(ledger
+        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
+        .unwrap());
+    let dir = std::env::temp_dir().join(format!(
+        "ottto-h360-held-{}-{}",
+        std::process::id(),
+        current_unix_seconds()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_route, index_path, path, mut ledger) = routed_ledger(&dir, ledger);
+    ledger.save(&path).unwrap();
+    ledger.finish_cycle(&path).unwrap();
+    let mut restarted = reload_ledger(
+        &index_path,
+        snapshot_quarantine_witness(SnapshotSource::Codex),
+    );
+    assert_eq!(restarted.pending_cache_heads.len(), 1);
+    // A sibling-minted session head plus an exactly held probe is not enrichment.
+    restarted
+        .accepted_cache_heads
+        .insert(cache_session_key(&probe.source_session_id), "e".repeat(64));
+    restarted.quarantine_retryable_body(
+        &probe.snapshot_fingerprint,
+        &snapshot_upload_body_witness(&probe),
+        quarantine_retry_after(&probe.snapshot_fingerprint),
+    );
+    let mut carried = vec![item];
+    assert_eq!(
+        apply_bootstrapped_cache_heads("codex", &mut carried, &restarted)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(carried[0].cache_base_head_etag.is_none());
+    let witnesses = restarted.pending_cache_head_file_witnesses(&index);
+    restarted.retire_pending_cache_heads(&index, &carried, &BTreeSet::new(), true, &witnesses);
+    assert_eq!(restarted.pending_cache_heads.len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 #[serial_test::serial(client_report)]
 fn restart_restores_held_probe_quarantine_from_index_and_retries_when_due() {

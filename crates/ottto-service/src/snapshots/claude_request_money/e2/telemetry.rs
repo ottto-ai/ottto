@@ -4,7 +4,7 @@
 
 use super::{
     claude_trace_evidence_fingerprint_is_valid, diag, family_membership, hold_copies,
-    mark_copy_key, matching_members, page_families, record_counts, reported_key, timed,
+    matching_members, page_families, record_counts, reported_key, timed,
     CertificateFailure, ClaudeApiEvidenceRead, ClaudeEntityBody, ClaudeLocalOtelLoadReport,
     ClaudeTraceOwnershipLoadReport, Counts, Duration, FamilyMembership, FileFold, FoldTelemetry,
     GrainNearMiss, Holders, IdentityCaller, PageSpent, PathBuf, RefCell, ScanTraversalPath,
@@ -119,7 +119,6 @@ fn attach_one(
         hour,
         account: account.as_ref().map_or(0, |key| Arc::as_ptr(key) as usize),
         origin: None,
-        copy_unproven: fold.copy_unproven_wire && fold.unproven_copy(occurrence),
     };
     let Some(estimated) = memo.estimated.get(shared, || {
         let key = fold.occurrence_key(occurrence)?;
@@ -150,10 +149,7 @@ fn attach_one(
         ..shared
     };
     let Some(reported) = memo.reported.get(inputs, || {
-        let mut key = reported_key(row, Some(occurrence), &fold.base_selector)?;
-        if inputs.copy_unproven {
-            mark_copy_key(&mut key);
-        }
+        let key = reported_key(row, Some(occurrence), &fold.base_selector)?;
         Some((key, Some(origin), account.clone()))
     }) else {
         return false;
@@ -219,7 +215,6 @@ struct SlotInputs<'a> {
     hour: i128,
     account: usize,
     origin: Option<ClaudeRequestUsageOrigin>,
-    copy_unproven: bool,
 }
 struct PlacedSlot {
     holder: usize,
@@ -230,7 +225,6 @@ struct PlacedSlot {
     hour: i128,
     account: usize,
     origin: Option<ClaudeRequestUsageOrigin>,
-    copy_unproven: bool,
     slot: Option<Slot>,
 }
 impl PlacedSlot {
@@ -240,7 +234,6 @@ impl PlacedSlot {
             && self.selector == inputs.selector
             && self.account == inputs.account
             && self.origin == inputs.origin
-            && self.copy_unproven == inputs.copy_unproven
             && self.model == inputs.model
             && self.speed == inputs.speed
             && self.effort.as_deref() == inputs.effort
@@ -278,7 +271,6 @@ impl SlotMemo {
                     hour: inputs.hour,
                     account: inputs.account,
                     origin: inputs.origin,
-                    copy_unproven: inputs.copy_unproven,
                     slot: place(),
                 };
                 if self.placed.len() < MEMO_SLOTS {
@@ -318,10 +310,7 @@ pub(crate) fn place_request_identity(
     let candidate = telemetry
         .filter(|_| occurrence.telemetry_attached)
         .and_then(|row| {
-            let mut key = reported_key(row, Some(occurrence), &fold.base_selector)?;
-            if fold.copy_unproven_wire && fold.unproven_copy(occurrence) {
-                mark_copy_key(&mut key);
-            }
+            let key = reported_key(row, Some(occurrence), &fold.base_selector)?;
             let origin = if row.cost_usd_micros.is_some() {
                 ClaudeRequestUsageOrigin::TelemetryMatched
             } else {
@@ -587,7 +576,7 @@ impl SideCallDiscovery {
                 reserved = true;
                 if self.hints.insert(path) {
                     diag("side_call_member_hints", 1);
-                    record_counts(Counts::one(22, 1));
+                    record_counts(Counts::one(21, 1));
                 }
             }
         }
