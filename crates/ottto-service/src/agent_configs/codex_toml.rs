@@ -1,20 +1,27 @@
 use std::ops::Range;
+#[cfg(test)]
 use std::path::Path;
 
-use toml_edit::{DocumentMut, ImDocument, Item, Key, TableLike};
+#[cfg(test)]
+use toml_edit::DocumentMut;
+use toml_edit::{ImDocument, Item, Key, TableLike};
 
+#[cfg(test)]
 use super::fence::{
     remove_fence_with_validator, upsert_fence_with_validator, AgentConfigResult, FenceWriteResult,
 };
 
+#[cfg(test)]
 pub fn upsert_fence(path: &Path, body: &str) -> AgentConfigResult<FenceWriteResult> {
     upsert_fence_with_validator(path, body, validate_toml)
 }
 
+#[cfg(test)]
 pub fn remove_fence(path: &Path) -> AgentConfigResult<FenceWriteResult> {
     remove_fence_with_validator(path, validate_toml)
 }
 
+#[cfg(test)]
 fn validate_toml(body: &str) -> Result<(), String> {
     body.parse::<DocumentMut>()
         .map(|_| ())

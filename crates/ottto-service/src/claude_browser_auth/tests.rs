@@ -1978,10 +1978,11 @@ fn generic_derived_root_collision_with_canonical_registry_fails_before_creation(
     #[cfg(unix)]
     fs::set_permissions(&exact, fs::Permissions::from_mode(0o700)).expect("canonical mode");
     FileClaudeConfigSlotSettingsStore::default()
-        .register_managed_path_with_slot_id(
+        .register_managed_path_with_slot_id_and_binding(
             1,
             slot_id.to_string(),
             exact.to_string_lossy().into_owned(),
+            None,
         )
         .expect("canonical registration");
     let status = FileClaudeConfigSlotSettingsStore::default()
@@ -2602,7 +2603,14 @@ fn browser_reconnect_cancel_never_falls_through_and_releases_after_teardown() {
     let account = "a".repeat(64);
     claim_ceremony(operation_id).expect("claim");
     store
-        .begin_registered_slot_reconnect(1, operation_id.to_string(), &slot_id, account.clone())
+        .begin_registered_slot_reconnect_target(
+            1,
+            operation_id.to_string(),
+            &slot_id,
+            None,
+            account.clone(),
+            None,
+        )
         .expect("core reconnect");
     transact(|state| {
         state.operations.push(PersistedOperation {
@@ -2659,7 +2667,14 @@ fn browser_reconnect_cancel_never_falls_through_and_releases_after_teardown() {
     );
     claim_ceremony(retry_id).expect("released after provider teardown");
     store
-        .begin_registered_slot_reconnect(1, retry_id.to_string(), &slot_id, account)
+        .begin_registered_slot_reconnect_target(
+            1,
+            retry_id.to_string(),
+            &slot_id,
+            None,
+            account,
+            None,
+        )
         .expect("fresh reconnect after terminal old op");
     let _ = fs::remove_dir_all(root);
 }
@@ -2698,7 +2713,14 @@ fn reconnect_collection_preserves_prior_binding_while_active_and_after_mismatch(
 
     let operation_id = "claude_setup_c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
     store
-        .begin_registered_slot_reconnect(1, operation_id.to_string(), &slot_id, account.clone())
+        .begin_registered_slot_reconnect_target(
+            1,
+            operation_id.to_string(),
+            &slot_id,
+            None,
+            account.clone(),
+            None,
+        )
         .expect("core reconnect");
     transact(|state| {
         state.operations.push(PersistedOperation {

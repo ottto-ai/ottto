@@ -915,42 +915,18 @@ fn validate_cli(cli: &Cli) -> Result<(), CliError> {
             details: BTreeMap::new(),
         });
     }
-    if matches!(&cli.command, Command::Context(args) if !args.json) {
+    let agent_json_only = match &cli.command {
+        Command::Context(args) => (!args.json).then_some("context"),
+        Command::Costs(args) => (!args.json).then_some("costs"),
+        Command::Sessions(args) => (!args.json).then_some("sessions"),
+        Command::Recommendations(args) => (!args.json).then_some("recommendations"),
+        Command::ProviderImpact(args) => (!args.json).then_some("provider-impact"),
+        _ => None,
+    };
+    if let Some(name) = agent_json_only {
         return Err(CliError {
             code: CliErrorCode::InvalidRequest,
-            message: "ottto context is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::Costs(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto costs is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::Sessions(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto sessions is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::Recommendations(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto recommendations is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::ProviderImpact(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto provider-impact is agent JSON only; pass --json".to_string(),
+            message: format!("ottto {name} is agent JSON only; pass --json"),
             retryable: false,
             details: BTreeMap::new(),
         });
@@ -2147,7 +2123,7 @@ fn print_progress(request: &LocalControlRequest, output_mode: OutputMode) {
             "{}",
             compact_json(&progress_event(
                 &request.request_id,
-                local_command_name(&request.command),
+                &local_command_name(&request.command),
             ))
         );
     }
@@ -2506,92 +2482,12 @@ fn final_error_event(request_id: &str, exit_code: i32, error: CliError) -> serde
     })
 }
 
-fn local_command_name(command: &LocalControlCommand) -> &'static str {
-    match command {
-        LocalControlCommand::SessionLaunchPrepare { .. } => "session_launch_prepare",
-        LocalControlCommand::SessionLaunchConsume { .. } => "session_launch_consume",
-        LocalControlCommand::SessionLaunchReport { .. } => "session_launch_report",
-        LocalControlCommand::SessionLaunchStatus { .. } => "session_launch_status",
-        LocalControlCommand::SessionLaunchCancel { .. } => "session_launch_cancel",
-        LocalControlCommand::SessionLaunchRecentFolders { .. } => "session_launch_recent_folders",
-        LocalControlCommand::AccountNicknames => "account_nicknames",
-        LocalControlCommand::AccountNicknameSet { .. } => "account_nickname_set",
-        LocalControlCommand::Status { .. } => "status",
-        LocalControlCommand::Receipts { .. } => "receipts",
-        LocalControlCommand::AuthStatus => "auth_status",
-        LocalControlCommand::AgentStatusRefresh { .. } => "agent_status_refresh",
-        LocalControlCommand::AgentStatusCached { .. } => "agent_status_cached",
-        LocalControlCommand::PersonalMeterLocalSnapshot { .. } => "personal_meter_local_snapshot",
-        LocalControlCommand::AgentContext { .. } => "agent_context",
-        LocalControlCommand::AgentCosts { .. } => "agent_costs",
-        LocalControlCommand::AgentSessions { .. } => "agent_sessions",
-        LocalControlCommand::AgentRecommendations { .. } => "agent_recommendations",
-        LocalControlCommand::AgentProviderImpact { .. } => "agent_provider_impact",
-        LocalControlCommand::CloudStatus { .. } => "cloud_status",
-        LocalControlCommand::CloudConnectStatus { .. } => "cloud_connect_status",
-        LocalControlCommand::CloudConnectEnsure { .. } => "cloud_connect_ensure",
-        LocalControlCommand::CloudConnectSubmit { .. } => "cloud_connect_submit",
-        LocalControlCommand::CloudConnectPoll { .. } => "cloud_connect_poll",
-        LocalControlCommand::CloudConnectCancel { .. } => "cloud_connect_cancel",
-        LocalControlCommand::AuthStart => "auth_start",
-        LocalControlCommand::AuthComplete { .. } => "auth_complete",
-        LocalControlCommand::AuthCompletePending { .. } => "auth_complete_pending",
-        LocalControlCommand::AuthSwitchAccount { .. } => "auth_switch_account",
-        LocalControlCommand::AuthReset { .. } => "auth_reset",
-        LocalControlCommand::Account => "account",
-        LocalControlCommand::ClaudeAccountsStatus => "claude_accounts_status",
-        LocalControlCommand::ClaudeAccountSetUpkeepConsent { .. } => {
-            "claude_account_set_upkeep_consent"
-        }
-        LocalControlCommand::ClaudeAccountRemove { .. } => "claude_account_remove",
-        LocalControlCommand::ClaudeAccountRegisterPath { .. } => "claude_account_register_path",
-        LocalControlCommand::ClaudeAccountPrepare { .. } => "claude_account_prepare",
-        LocalControlCommand::ClaudeAccountPrepareTarget { .. } => "claude_account_prepare_target",
-        LocalControlCommand::ClaudeAccountReconnect { .. } => "claude_account_reconnect",
-        LocalControlCommand::ClaudeAccountReconnectTarget { .. } => {
-            "claude_account_reconnect_target"
-        }
-        LocalControlCommand::ClaudeAccountCheck { .. } => "claude_account_check",
-        LocalControlCommand::ClaudeAccountStopWaiting { .. } => "claude_account_stop_waiting",
-        LocalControlCommand::ClaudeAccountStartBrowserLogin { .. } => {
-            "claude_account_start_browser_login"
-        }
-        LocalControlCommand::ClaudeAccountStartBrowserReconnect { .. } => {
-            "claude_account_start_browser_reconnect"
-        }
-        // Retired: the CLI never sends it and the daemon only rejects it.
-        LocalControlCommand::RetiredClaudeAccountSubmitAuthCode {} => "unsupported",
-        LocalControlCommand::CodexAccountsStatus => "codex_accounts_status",
-        LocalControlCommand::CodexAccountPrepare { .. } => "codex_account_prepare",
-        LocalControlCommand::CodexAccountPrepareOpen { .. } => "codex_account_prepare_open",
-        LocalControlCommand::CodexAccountPrepareTarget { .. } => "codex_account_prepare_target",
-        LocalControlCommand::CodexAccountReconnect { .. } => "codex_account_reconnect",
-        LocalControlCommand::CodexAccountCheck { .. } => "codex_account_check",
-        LocalControlCommand::CodexAccountStopWaiting { .. } => "codex_account_stop_waiting",
-        LocalControlCommand::CodexAccountStartSignIn { .. } => "codex_account_start_sign_in",
-        LocalControlCommand::CodexAccountRemove { .. } => "codex_account_remove",
-        LocalControlCommand::CodexAccountSetQuotaRefreshConsent { .. } => {
-            "codex_account_set_quota_refresh_consent"
-        }
-        LocalControlCommand::Detect { .. } => "detect",
-        LocalControlCommand::Setup { .. } => "setup",
-        LocalControlCommand::SetupAnswer { .. } => "setup_answer",
-        LocalControlCommand::SetupAction { .. } => "setup_action",
-        LocalControlCommand::SourceCollection { .. } => "source_collection",
-        LocalControlCommand::TelemetryControl { .. } => "telemetry_control",
-        LocalControlCommand::ProviderDailyReferenceControl { .. } => {
-            "provider_daily_reference_control"
-        }
-        LocalControlCommand::Repair { .. } => "repair",
-        LocalControlCommand::Verify { .. } => "verify",
-        LocalControlCommand::RelayStart => "relay_start",
-        LocalControlCommand::RelayStop => "relay_stop",
-        LocalControlCommand::DiagnosticsCollect { .. } => "diagnostics_collect",
-        LocalControlCommand::UpdateCheck => "update_check",
-        LocalControlCommand::UninstallPlan => "uninstall_plan",
-        LocalControlCommand::UninstallExecute { .. } => "uninstall_execute",
-        LocalControlCommand::Uninstall => "uninstall",
-    }
+/// The wire name of a command: its serde `command` tag.
+fn local_command_name(command: &LocalControlCommand) -> String {
+    serde_json::to_value(command)
+        .ok()
+        .and_then(|value| value.get("command")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn payload_exit_code(command: Option<&LocalControlCommand>, payload: &serde_json::Value) -> i32 {

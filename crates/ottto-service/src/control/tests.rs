@@ -3296,7 +3296,7 @@ fn legacy_v18_and_v19_terminal_replay_release_their_ceremony_claim() {
 
     let v18 = "claude_setup_44444444444444444444444444444444";
     store
-        .prepare_managed_account(1, v18.to_string(), None)
+        .prepare_managed_account_target(1, v18.to_string(), None, None, None)
         .expect("v18 prepare");
     assert!(crate::claude_browser_auth::claim_ceremony(v18).expect("v18 claim"));
     store
@@ -3488,7 +3488,13 @@ fn claude_account_check_orchestrates_full_partial_pause_and_rotation_without_fan
     let operation_a = "claude_setup_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let store = FileClaudeConfigSlotSettingsStore::default();
     store
-        .prepare_managed_account(1, operation_a.to_string(), Some(account_a.clone()))
+        .prepare_managed_account_target(
+            1,
+            operation_a.to_string(),
+            None,
+            Some(account_a.clone()),
+            None,
+        )
         .expect("prepare exact account");
 
     let full = check_claude_account_with_collector(1, operation_a, Some(&account_a), |_, _, _| {
@@ -3552,7 +3558,13 @@ fn claude_account_check_orchestrates_full_partial_pause_and_rotation_without_fan
     let account_c = "c".repeat(64);
     let organization_c = "d".repeat(64);
     store
-        .prepare_managed_account(1, operation_partial.to_string(), Some(account_c.clone()))
+        .prepare_managed_account_target(
+            1,
+            operation_partial.to_string(),
+            None,
+            Some(account_c.clone()),
+            None,
+        )
         .expect("prepare partial account");
     let partial =
         check_claude_account_with_collector(1, operation_partial, Some(&account_c), |_, _, _| {
@@ -3642,7 +3654,13 @@ fn claude_account_check_orchestrates_full_partial_pause_and_rotation_without_fan
     ];
     for (operation_id, collection_state, account_hash, expected_state) in cases {
         store
-            .prepare_managed_account(1, operation_id.to_string(), account_hash.clone())
+            .prepare_managed_account_target(
+                1,
+                operation_id.to_string(),
+                None,
+                account_hash.clone(),
+                None,
+            )
             .expect("prepare matrix case");
         let result = check_claude_account_with_collector(
             1,
@@ -3691,7 +3709,13 @@ fn claude_account_check_sees_a_race_to_another_account_as_mismatch() {
     let account_a = hash("account", "account-a");
     let operation = "claude_setup_5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
     let prepared = FileClaudeConfigSlotSettingsStore::default()
-        .prepare_managed_account(1, operation.to_string(), Some(account_a.clone()))
+        .prepare_managed_account_target(
+            1,
+            operation.to_string(),
+            None,
+            Some(account_a.clone()),
+            None,
+        )
         .expect("prepare exact account");
     let slot = prepared.managed_slots.last().expect("managed slot");
     let config_dir = slot.config_dir.clone().expect("managed config dir");
@@ -4038,7 +4062,13 @@ fn claude_account_check_is_singleflight_and_stop_wins_inflight_finalization() {
     let organization_hash = "6".repeat(64);
     let store = FileClaudeConfigSlotSettingsStore::default();
     store
-        .prepare_managed_account(1, operation_id.to_string(), Some(account_hash.clone()))
+        .prepare_managed_account_target(
+            1,
+            operation_id.to_string(),
+            None,
+            Some(account_hash.clone()),
+            None,
+        )
         .expect("prepare");
     let probes = Arc::new(AtomicUsize::new(0));
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();

@@ -1347,13 +1347,6 @@ impl crate::durable_tail_codec::Durable for SelectorCapture {
             sources: <Map as crate::durable_tail_codec::Durable>::take(d)?,
         })
     }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        type Map = BTreeMap<String, String>;
-        <Map as crate::durable_tail_codec::Durable>::verify(d)?;
-        <Map as crate::durable_tail_codec::Durable>::verify(d)
-    }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         type Map = BTreeMap<String, String>;
         if s.enter("SelectorCapture") {

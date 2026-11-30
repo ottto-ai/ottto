@@ -102,18 +102,22 @@ pub fn extract_fence_lines(body: &str) -> Option<Vec<String>> {
     }
 }
 
+#[cfg(test)]
 pub fn upsert_fence(path: &Path, body: &str) -> AgentConfigResult<FenceWriteResult> {
     upsert_fence_with_validator(path, body, |_| Ok(()))
 }
 
+#[cfg(test)]
 pub fn upsert_would_change(path: &Path, body: &str) -> AgentConfigResult<bool> {
     upsert_would_change_with_validator(path, body, |_| Ok(()))
 }
 
+#[cfg(test)]
 pub fn remove_fence(path: &Path) -> AgentConfigResult<FenceWriteResult> {
     remove_fence_with_validator(path, |_| Ok(()))
 }
 
+#[cfg(test)]
 pub(crate) fn upsert_fence_with_validator(
     path: &Path,
     body: &str,
@@ -134,6 +138,7 @@ pub(crate) fn upsert_fence_with_validator(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn upsert_would_change_with_validator(
     path: &Path,
     body: &str,
@@ -188,6 +193,7 @@ pub(crate) fn remove_fence_checked(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn remove_fence_with_validator(
     path: &Path,
     validator: impl Fn(&str) -> Result<(), String>,
@@ -215,6 +221,7 @@ pub(crate) fn remove_fence_with_validator(
     })
 }
 
+#[cfg(test)]
 fn planned_upsert(path: &Path, body: &str) -> AgentConfigResult<(String, String)> {
     validate_body(body)?;
     let existing = read_existing(path)?;
@@ -299,6 +306,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
     path.with_file_name(temp_name)
 }
 
+#[cfg(test)]
 fn validate_body(body: &str) -> AgentConfigResult<()> {
     for line in body_lines(body) {
         if line == FENCE_START || line == FENCE_END {
@@ -310,6 +318,7 @@ fn validate_body(body: &str) -> AgentConfigResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn render_block(body: &str, eol: &str) -> String {
     let normalized_body = normalize_body_eol(body, eol);
     let mut block = String::new();
@@ -324,12 +333,14 @@ fn render_block(body: &str, eol: &str) -> String {
     block
 }
 
+#[cfg(test)]
 fn normalize_body_eol(body: &str, eol: &str) -> String {
     body.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', eol)
 }
 
+#[cfg(test)]
 fn detect_line_ending(body: &str) -> Option<&'static str> {
     let bytes = body.as_bytes();
     for index in 0..bytes.len() {
@@ -436,6 +447,7 @@ fn line_ranges(body: &str) -> Vec<LineRange<'_>> {
     ranges
 }
 
+#[cfg(test)]
 fn body_lines(body: &str) -> Vec<&str> {
     line_ranges(body)
         .into_iter()

@@ -16034,12 +16034,11 @@ fn claude_slot_diagnostics_keep_suppression_and_cache_distinct_without_inventing
     ];
     for code in codes {
         let mut status = provider_unavailable_status("2026-09-01T10:00:00Z", "account-a", "org-a");
-        status.quota_check_diagnostics = vec![AgentStatusDiagnostic::for_account(
-            code,
-            AgentDiagnosticSeverity::Info,
-            "private message",
-            "private email",
-        )
+        status.quota_check_diagnostics = vec![AgentStatusDiagnostic {
+            account_label: Some("private email".to_string()),
+            scope: Some(ottto_protocol::AgentDiagnosticScope::Account),
+            ..AgentStatusDiagnostic::source(code, AgentDiagnosticSeverity::Info, "private message")
+        }
         .with_observed_at(Some("2026-09-01T09:00:00Z".to_string()))
         .with_quota_binding(Some("account-a".to_string()), Some("org-a".to_string()))];
         let snapshot = degraded_claude_slot_snapshot(

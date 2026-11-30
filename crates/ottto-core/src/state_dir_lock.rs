@@ -5,9 +5,9 @@
 //! listener can read or write local state, and hold it until the process
 //! exits. A second daemon on the same directory, whatever its entry point,
 //! socket path, launchd label or binary, fails here and exits without
-//! writing anything. A daemon never drops its guard
-//! ([`StateDirLock::hold_until_exit`]): its relays, snapshot worker and
-//! listener threads write state until the process ends, so an error return
+//! writing anything. A daemon never drops its guard (it keeps it in a
+//! process static): its relays, snapshot worker and listener threads write
+//! state until the process ends, so an error return
 //! or a panic in `main` must not free the directory while they still run.
 //!
 //! The per-save locks next to the scan index and upload progress only guard
@@ -51,8 +51,7 @@ pub const STATE_DIR_HELD_EXIT_CODE: i32 = 75;
 /// is the only writer.
 pub const STATE_DIR_LOCK_FAILED_EXIT_CODE: i32 = 74;
 
-/// Holds the state directory until dropped, or until the process exits
-/// after [`StateDirLock::hold_until_exit`].
+/// Holds the state directory until dropped or until the process exits.
 #[derive(Debug)]
 pub struct StateDirLock {
     file: File,
@@ -170,6 +169,7 @@ impl StateDirLock {
     /// frees it while threads the caller started still write. The kernel
     /// releases it when the process exits. For daemons; a short claim
     /// (token creation, uninstall) drops its guard when done.
+    #[cfg(test)]
     pub fn hold_until_exit(self) -> &'static StateDirLock {
         Box::leak(Box::new(self))
     }
