@@ -754,7 +754,7 @@ fn malformed_http200_is_typed_backend_response_not_network_failure() {
     );
 }
 
-/// [regress] A decoded reply needs a valid ACK to return success, and a
+/// [behaviour] A decoded reply needs a valid ACK to return success, and a
 /// successful page needs a durable save to resume without reoffering its bodies.
 #[test]
 #[serial_test::serial(client_report)]
@@ -2083,9 +2083,7 @@ fn held_body_never_retires_pending_head_across_restart() {
         BTreeSet::from([item.snapshot_fingerprint.clone()]),
     );
     let mut ledger = progress();
-    assert!(ledger
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap());
+    assert!(ledger.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     let dir = std::env::temp_dir().join(format!(
         "ottto-h360-held-{}-{}",
         std::process::id(),

@@ -3674,18 +3674,6 @@ fn answers(page: &Page, progress: &SnapshotUploadProgress, challenge: &str) {
 /// no cache patch beside the forked ROOT's patched body.
 const UNPATCHED: &str = "6338a80a-f36e-4cbc-a5bb-50fc66430ba5";
 
-/// The production prepare under the saved cache ledger.
-fn prepared_for_upload(
-    items: &[SnapshotItem],
-    progress: &SnapshotUploadProgress,
-) -> Vec<SnapshotItem> {
-    let mut items = items.to_vec();
-    for item in &mut items {
-        prepare_snapshot_cache_for_upload(item, progress, true);
-    }
-    items
-}
-
 /// One route's upload of its page under the saved cache ledger, with the
 /// observed post-ACK placement ledger.
 fn mixed_route(
@@ -3706,7 +3694,7 @@ fn mixed_route_acked(
     crate::snapshots::sampled_scan::transition_fixture::RouteResult,
     SnapshotUploadProgress,
 ) {
-    let sent = prepared_for_upload(&page.scan.snapshots, progress);
+    let sent = under_cas(&page.scan.snapshots, progress);
     let mut progress = progress.clone();
     progress
         .accepted_identity_buckets
@@ -3822,7 +3810,7 @@ fn mixed_class_page_is_equal_and_class_pure_on_every_route() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = prepared_for_upload(&first.scan.snapshots, &progress);
+        let sent = under_cas(&first.scan.snapshots, &progress);
         assert!(sent
             .iter()
             .any(|item| item.source_session_id == ROOT && item.cache_observations.is_some()));
@@ -4260,7 +4248,7 @@ fn mixed_class_page_placement_survives_upgrade_and_restarts() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = prepared_for_upload(&first.scan.snapshots, &progress);
+        let sent = under_cas(&first.scan.snapshots, &progress);
         let (result, wire, _) = upload(&sent, &mut progress, ack);
         assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
         assert_eq!(wire.len(), 2, "one request per patch class");

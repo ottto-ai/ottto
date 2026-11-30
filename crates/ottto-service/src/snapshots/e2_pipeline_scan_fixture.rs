@@ -433,7 +433,7 @@ fn save_on_route(index: &mut ScanIndex, route: &Path) -> Result<()> {
 
 /// An in-memory prior keeps every runtime-only (`serde(skip)`) field across
 /// the fixture's save and reload, as the RAM-era fixture's index did; a sync
-/// cycle also re-applies the paused list and copy capabilities to each index.
+/// cycle also re-applies the paused list and copy base context to each index.
 fn carry_runtime(from: &ScanIndex, into: &mut ScanIndex) {
     into.claude_reemission_exclusions = from.claude_reemission_exclusions.clone();
     into.copy_prefix_base_upload_context = from.copy_prefix_base_upload_context.clone();

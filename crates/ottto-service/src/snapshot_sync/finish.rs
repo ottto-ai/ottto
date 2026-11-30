@@ -354,19 +354,17 @@ pub(super) fn classify_account_release_for_test(
         SnapshotUploadProgress::new(format!("{:064x}", 99), snapshot_quarantine_witness(source));
     let groups = cache_head_file_groups(index);
     for item in &scan.snapshots {
-        progress
-            .record_pending_cache_head_identity(
-                item.source_file_fingerprint.as_ref(),
-                &item.snapshot_fingerprint,
-                &cache_session_key(&item.source_session_id),
-                &groups,
-                true,
-            )
-            .unwrap();
+        assert!(progress.record_pending_cache_head_identity(
+            item.source_file_fingerprint.as_ref(),
+            &item.snapshot_fingerprint,
+            &cache_session_key(&item.source_session_id),
+            &groups,
+            true,
+        ));
     }
     assert!(
         !progress.pending_cache_heads.is_empty(),
-        "required head bindings recorded"
+        "cache head bindings recorded"
     );
     (holds, progress)
 }
@@ -1502,9 +1500,8 @@ pub(super) fn finish_sync_source(
             // Every headless patch is owed until its exact patched ACK with a
             // head is saved. A patch with no file binding records nothing.
             let owed = headless(&upload_progress, snapshot);
-            pending_cache_heads_changed |= upload_progress
-                .record_pending_cache_head(snapshot, &cache_head_groups, owed)
-                .unwrap_or(false);
+            pending_cache_heads_changed |=
+                upload_progress.record_pending_cache_head(snapshot, &cache_head_groups, owed);
         }
         prepare_snapshot_cache_for_upload(snapshot, &upload_progress, cache_observations_enabled);
     }

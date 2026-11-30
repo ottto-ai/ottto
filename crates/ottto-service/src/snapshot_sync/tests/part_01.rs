@@ -211,9 +211,7 @@ fn cache_pending_head_lifecycle_survives_finish_and_targets_only_accepted_head()
         .join(format!("ottto-pending-head-{}", unique_poison_scope()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("progress.json");
-    progress
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     progress.save_fixture(&path).unwrap();
     progress.finish_cycle_fixture(&path).unwrap();
     let namespace = progress.destination_namespace_hash.clone();
@@ -293,9 +291,7 @@ fn cache_pending_head_lifecycle_survives_finish_and_targets_only_accepted_head()
 fn cache_pending_head_retirement_requires_exact_cache_body_not_ordinary_ack() {
     let (index, item) = pending_head_index_item();
     let mut progress = test_upload_progress();
-    progress
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     progress
         .accepted_cache_heads
         .insert(cache_session_key(&item.source_session_id), "e".repeat(64));
@@ -344,9 +340,7 @@ fn cache_pending_head_retirement_requires_exact_cache_body_not_ordinary_ack() {
         &progress.pending_cache_head_file_witnesses(&index),
     );
     assert!(progress.pending_cache_heads.is_empty());
-    progress
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     progress.retire_pending_cache_heads(
         &index,
         &[],
@@ -392,9 +386,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
     );
     let mut progress = test_upload_progress();
     for item in [&first, &sibling, &second] {
-        progress
-            .record_pending_cache_head(item, &cache_head_file_groups(&index), true)
-            .unwrap();
+        assert!(progress.record_pending_cache_head(item, &cache_head_file_groups(&index), true));
     }
     assert_eq!(progress.pending_cache_heads.len(), 2);
     assert_eq!(
@@ -728,9 +720,7 @@ fn cache_pending_head_stamp_preserves_actual_quarantine_candidate_retry() {
     let mut first = scan(&mut index);
     finalize_scan_after_policy(SnapshotSource::Codex, &mut first, &mut index);
     let mut item = first.snapshots.remove(0);
-    progress
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     let mut probe = item.clone();
     probe.cache_observations = None;
     probe.cache_observations_state = None;

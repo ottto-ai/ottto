@@ -2058,9 +2058,7 @@ fn headed_is_not_patch_ack_and_only_exact_with_head_retires() {
     let head = "e".repeat(64);
     let mut progress = super::tests::class_split_tests::fresh_progress();
     owe_w1(&mut progress, &w1);
-    progress
-        .record_pending_cache_head(&w1, &cache_head_file_groups(&index), true)
-        .unwrap();
+    progress.record_pending_cache_head(&w1, &cache_head_file_groups(&index), true);
     w0_page(&mut progress, &w1, true, |item| {
         unchanged(item, Some(&head))
     });

@@ -1835,14 +1835,14 @@ fn twin_rows_with_distinct_keys_freeze_separately() {
         identity::take_identity_counts();
         let mut again = item.clone();
         sticky_apply(&mut again, &proof(&[(&copy, 1), (&own, 2)]), state).unwrap();
-        assert_eq!(count(&take_counts(), "accepted_share_changed"), 0);
+        let unchanged = take_counts();
+        assert_eq!(count(&unchanged, "accepted_share_changed"), 0);
+        assert_eq!(count(&unchanged, "accepted_row_vanished"), 0);
         assert_eq!(again.request_identity_refusals, 0);
-        // The second row's authority changes: its own frozen share refuses it.
         let mut moved = item.clone();
         sticky_apply(&mut moved, &proof(&[(&copy, 3), (&own, 2)]), state).unwrap();
         assert_eq!(count(&take_counts(), "accepted_share_changed"), 1);
         assert_eq!(moved.request_identity_refusals, 1);
-        // No second row: the own row finds its unchanged key.
         let mut own_only = item.clone();
         own_only.usage_buckets[0].model_usage = vec![own.clone()];
         own_only.model_usage = vec![own.clone()];
