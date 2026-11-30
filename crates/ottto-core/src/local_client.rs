@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod daemon_peer;
+
 use crate::{OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV};
 use anyhow::{Context, Result};
 use ottto_protocol::{LocalControlRequest, LocalControlResponse};
@@ -226,6 +229,8 @@ pub fn request_unix_socket_with_timeout(
     let mut stream = UnixStream::connect(path)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
+    #[cfg(target_os = "macos")]
+    daemon_peer::verify(&stream).map_err(LocalRequestError::Transport)?;
 
     // Once connected, every remaining step (timeout setup, write, read, parse)
     // is a transport failure: the daemon is alive, so a read timeout means it is
@@ -306,6 +311,8 @@ fn request_unix_socket_until_retrying(
     let mut stream: UnixStream = connect_until_accepting(path, deadline, refused_retry)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
+    #[cfg(target_os = "macos")]
+    daemon_peer::verify(&stream).map_err(LocalRequestError::Transport)?;
     let retryable = |kind: ErrorKind| {
         matches!(
             kind,
