@@ -15358,6 +15358,61 @@ fn degraded_claude_slot_preserves_only_exact_known_profile_and_redacts_upload() 
 }
 
 #[test]
+fn claude_slot_profile_keeps_verified_raw_ids_across_reads_without_them() {
+    let account_hash = billing_identity_hash("anthropic", "account", "raw-account").unwrap();
+    let organization_hash =
+        billing_identity_hash("anthropic", "organization", "raw-organization").unwrap();
+    // A verified read with ids and no labels still records the id pair.
+    let verified = AgentAccountStatus {
+        login_state: AgentLoginState::SignedIn,
+        account_id: Some("raw-account".to_string()),
+        organization_id: Some("raw-organization".to_string()),
+        account_identifier_hash: Some(account_hash.clone()),
+        organization_identifier_hash: Some(organization_hash.clone()),
+        ..unsupported_account("anthropic")
+    };
+    let mut previous =
+        provider_unavailable_status("2026-09-01T10:00:00Z", &account_hash, &organization_hash);
+    remember_claude_slot_account_profile(&mut previous, Some(&verified), "2026-09-01T10:00:00Z");
+    let profile = exact_claude_slot_account_profile(&previous).expect("id-only profile");
+    assert_eq!(profile.account_id.as_deref(), Some("raw-account"));
+    assert_eq!(profile.organization_id.as_deref(), Some("raw-organization"));
+
+    // A later read of the same login that names no ids (an owner-proved
+    // token) keeps the proved pair and the original label clock.
+    let mut labels_only = verified.clone();
+    labels_only.account_id = None;
+    labels_only.organization_id = None;
+    labels_only.plan_type = Some("team".to_string());
+    let mut current =
+        provider_unavailable_status("2026-09-01T11:00:00Z", &account_hash, &organization_hash);
+    remember_claude_slot_account_profile(&mut current, Some(&labels_only), "2026-09-01T11:00:00Z");
+    inherit_claude_slot_account_profile(&mut current, Some(&previous));
+    let profile = exact_claude_slot_account_profile(&current).expect("merged profile");
+    assert_eq!(profile.account_id.as_deref(), Some("raw-account"));
+    assert_eq!(profile.organization_id.as_deref(), Some("raw-organization"));
+    assert_eq!(profile.plan_type.as_deref(), Some("team"));
+    assert_eq!(profile.captured_at, "2026-09-01T11:00:00Z");
+
+    // Only one id, or ids of another organization, record nothing.
+    for (account_id, organization_id) in [
+        (Some("raw-account"), None),
+        (Some("raw-account"), Some("raw-other-organization")),
+    ] {
+        let mut partial = verified.clone();
+        partial.account_id = account_id.map(str::to_string);
+        partial.organization_id = organization_id.map(str::to_string);
+        let mut status =
+            provider_unavailable_status("2026-09-01T12:00:00Z", &account_hash, &organization_hash);
+        remember_claude_slot_account_profile(&mut status, Some(&partial), "2026-09-01T12:00:00Z");
+        assert!(
+            status.account_profile.is_none(),
+            "no labels and no proved pair"
+        );
+    }
+}
+
+#[test]
 fn sparse_claude_slot_profile_retains_known_fields_without_combining_changed_tiers() {
     let account = AgentAccountStatus {
         login_state: AgentLoginState::SignedIn,
