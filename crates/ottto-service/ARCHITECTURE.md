@@ -523,7 +523,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   start first (`seed_full_job_template`) and never reconsiders a sent outcome: an equal
   opening proof re-sends it if the meter fails, and a v1-begun start keeps its breakdown.
   Rollback floor 0.1.265 (the first build that reads v2): rolling back to it or later holds
-  nothing and sends the same breakdown. `codex_start_fact` counts staged v1 and v2 facts. An equal-size mtime move at or before the indexed read's nonzero ctime can
+  nothing for this fact and sends the same breakdown. The MCP roster fact has its own
+  rollback rule, stated with the roster above: an older build that cannot skip it holds the file. `codex_start_fact` counts staged v1 and v2 facts. An equal-size mtime move at or before the indexed read's nonzero ctime can
   restore from that read's certificate when size and stored mtime bind it to the entry,
   births are known and equal, and both bounded sample digests match. This removes a
   whole-file read for retention touches; ordinary later writes still read Full. A first
