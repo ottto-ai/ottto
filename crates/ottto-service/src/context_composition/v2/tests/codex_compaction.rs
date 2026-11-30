@@ -6,6 +6,10 @@ use std::fs;
 
 const COMPACTION_INDEX: usize = 6;
 
+/// Compaction payload, expected tokens per part, and whether the companion
+/// `context_compacted` event follows the record.
+type Case = (Value, &'static [(Part, u64)], bool);
+
 /// [regress] A checkpoint replaces prior residency with the measured summary
 /// and classified history, including across a split before the companion event.
 #[test]
@@ -15,7 +19,7 @@ fn codex_compaction_replacement_enters_context_once() {
     write_records(&path, &codex_sess());
     let reset_only = read_whole(Source::Codex, &[&path]);
 
-    let cases: [(Value, &[(Part, u64)], bool); 3] = [
+    let cases: [Case; 3] = [
         (
             json!({"message":"résumé!!!"}),
             &[(Part::CompactionSummary, 3)],
