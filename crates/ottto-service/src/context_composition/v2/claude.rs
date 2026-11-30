@@ -2,13 +2,11 @@
 //!
 //! Each call handles one complete line with the file's parse state, so a
 //! transcript can be read in any number of pieces with the same result as
-//! one read. Measurement and record order follow the kinds_version 1 parser
-//! (`super::super::claude`); the differences are deliberate and listed in
-//! the module tests: a result's call is looked up among calls seen earlier
-//! in the file (and used once), the session id is fixed by the first lines,
-//! an undated line counts on the day it is read, the client's
-//! prompt-snapshot and deferred-tools records are never counted, and copied
-//! history is found by its timestamp, not its record id.
+//! one read. A result's call is looked up among calls seen earlier in the
+//! file (and used once), the session id is fixed by the first lines, an
+//! undated line counts on the day it is read, the client's prompt-snapshot
+//! and deferred-tools records are never counted, and copied history is found
+//! by its timestamp, not its record id.
 
 use super::super::measure::{basename_stem, python_json_dumps, serialize_attachment};
 use super::super::IMAGE_NOMINAL_TOKENS;
@@ -20,7 +18,7 @@ use super::decode::{
 };
 use super::file::LineSink;
 use crate::composition_kinds::{
-    self as kinds, Author, ClaudeAttachment, Kind, KindsVersion, LineCtx, Part, Verdict,
+    self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -267,7 +265,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
 
     // A user record's own text (prompts, notifications, summaries): the
-    // classifier decides; kinds_version 1 does not count it.
+    // classifier decides.
     if line_type == "user" && !has_result && (content_is_string || !user_text.is_empty()) {
         if let Ok(line_value) = serde_json::from_str::<Value>(text) {
             if let Verdict::Count { kind, part } = kinds::claude_user_text(&ctx, &line_value) {
@@ -336,7 +334,7 @@ fn attachment(
         Verdict::Count { kind, part } => {
             let text = serialize_attachment(&att);
             let tokens = tokens_for_chars(text.chars().count());
-            if out.kinds == KindsVersion::V2 && att_type == "instructions" {
+            if att_type == "instructions" {
                 if let Some(shares) = instruction_shares(&ctx, &att, &facts) {
                     let weights: Vec<u64> = shares.iter().map(|(_, _, weight)| *weight).collect();
                     for ((kind, part, _), tokens) in shares
@@ -349,10 +347,9 @@ fn attachment(
                     return;
                 }
             }
-            // kinds_version 2 lists only files read (the top-file parts);
-            // a mentioned or changed file is context, not a read.
-            let file =
-                filename.filter(|_| out.kinds == KindsVersion::V1 || kind == Kind::FilesRead);
+            // Only files read are listed (the top-file parts); a mentioned
+            // or changed file is context, not a read.
+            let file = filename.filter(|_| kind == Kind::FilesRead);
             let slot = Slot::plain(kind, part);
             out.record(state, day, slot, tokens, 0, file, ts, copied);
         }

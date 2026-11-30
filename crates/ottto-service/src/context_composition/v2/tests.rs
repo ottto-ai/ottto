@@ -2,16 +2,13 @@
 //!
 //! Parity: reading a transcript in any number of pieces (every line
 //! boundary, partial last lines, a checkpoint round trip between pieces)
-//! gives the same totals as one read, and one read gives the kinds_version 1
-//! golden numbers. Runs: forward-only first run, restart, crash, rewrite,
+//! gives the same totals as one read, and one read of each fixture gives
+//! its frozen value. Runs: forward-only first run, restart, crash, rewrite,
 //! archive moves, line guard, stable scope key, worktrees gone before their
 //! first read, copied history, failed reads, changed-days upload, the
 //! server's field rules and bad state.
 
-use super::super::claude::parse_claude_session;
-use super::super::codex::parse_codex_session;
 use super::super::measure::extract_blocks_text_and_images;
-use super::super::report::{DateWindow, WorkspaceReport};
 use super::super::tests::{codex_sess, sess_a, sess_b, sess_c};
 use super::aggregate::{
     all_kinds, day_of, kind_from_str, kind_position, part_from_str, part_position, Aggregate,
@@ -25,7 +22,7 @@ use super::reader::{LineEvent, LineReader};
 use super::scope::{load_scope, scope_path, ScopeInfo, ScopeResolver};
 use super::upload::{UploadReceipt, UploadTarget, Uploader};
 use super::*;
-use crate::composition_kinds::{GitRootCache, Kind, KindsVersion};
+use crate::composition_kinds::{GitRootCache, Kind};
 use crate::context_footprint::sha256_hex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,9 +77,6 @@ struct Reading {
     contributions: BTreeMap<u32, Contribution>,
     /// Per file id: Claude records dated before this are copied history.
     copied_before: BTreeMap<u32, i64>,
-    /// kinds_version 2 as the reader runs; 1 to compare with the
-    /// kinds_version 1 reader.
-    kinds: KindsVersion,
     /// File names resolved against this folder as a run does; paths as
     /// written when `None`.
     workspace: Option<PathBuf>,
@@ -95,21 +89,12 @@ impl Default for Reading {
             stats: LineStats::default(),
             contributions: BTreeMap::new(),
             copied_before: BTreeMap::new(),
-            kinds: KindsVersion::V2,
             workspace: None,
         }
     }
 }
 
 impl Reading {
-    /// The kinds_version 1 methodology, for parity with its reader.
-    fn v1() -> Self {
-        Self {
-            kinds: KindsVersion::V1,
-            ..Self::default()
-        }
-    }
-
     /// File names as a run in `workspace` (a folder scope) keeps them.
     fn in_workspace(workspace: &Path) -> Self {
         Self {
@@ -143,7 +128,6 @@ impl Reading {
                 copied_before,
                 fallback_day: day_of(fallback_date()),
                 stats: &mut self.stats,
-                kinds: self.kinds,
                 names: match &self.workspace {
                     Some(workspace) => Names::Resolve {
                         cache: &mut cache,
@@ -177,11 +161,6 @@ fn read_whole(source: Source, paths: &[&Path]) -> Reading {
     read_whole_as(Reading::default, source, paths)
 }
 
-/// One read of each file with the kinds_version 1 methodology.
-fn read_whole_v1(source: Source, paths: &[&Path]) -> Reading {
-    read_whole_as(Reading::v1, source, paths)
-}
-
 fn read_whole_as(new: fn() -> Reading, source: Source, paths: &[&Path]) -> Reading {
     let mut reading = new();
     for (index, path) in paths.iter().enumerate() {
@@ -191,25 +170,6 @@ fn read_whole_as(new: fn() -> Reading, source: Source, paths: &[&Path]) -> Readi
 }
 
 type Rows = BTreeMap<(Day, &'static str), (u64, u64, u64, u64)>;
-
-fn v1_rows(report: &WorkspaceReport) -> Rows {
-    report
-        .daily
-        .iter()
-        .filter(|(_, bucket)| bucket.events > 0 || bucket.residency > 0)
-        .map(|((date, kind), bucket)| {
-            (
-                (day_of(*date), kind.as_str()),
-                (
-                    bucket.events,
-                    bucket.tokens,
-                    bucket.residency,
-                    bucket.images,
-                ),
-            )
-        })
-        .collect()
-}
 
 fn v2_rows(agg: &Aggregate) -> Rows {
     agg.days
@@ -253,50 +213,6 @@ fn v2_sessions(agg: &Aggregate) -> BTreeMap<String, u64> {
             )
         })
         .collect()
-}
-
-fn v1_wide() -> DateWindow {
-    DateWindow {
-        floor: Date::from_calendar_date(2000, Month::January, 1).unwrap(),
-        today: Date::from_calendar_date(2100, Month::January, 1).unwrap(),
-    }
-}
-
-fn v1_claude(paths: &[&Path]) -> WorkspaceReport {
-    let mut report = WorkspaceReport::new(v1_wide());
-    for path in paths {
-        parse_claude_session(path, &mut report, fallback_date(), true).unwrap();
-    }
-    report
-}
-
-fn v1_codex(paths: &[&Path]) -> WorkspaceReport {
-    let mut report = WorkspaceReport::new(v1_wide());
-    for path in paths {
-        parse_codex_session(path, &mut report, fallback_date()).unwrap();
-    }
-    report
-}
-
-fn assert_matches_v1(report: &WorkspaceReport, reading: &Reading) {
-    assert_eq!(v2_rows(&reading.agg), v1_rows(report), "daily rows");
-    let v1_files: BTreeMap<String, (u64, u64)> = report
-        .files
-        .iter()
-        .map(|(path, agg)| (path.clone(), (agg.events, agg.tokens)))
-        .collect();
-    assert_eq!(v2_files(&reading.agg), v1_files, "files");
-    let v1_sessions: BTreeMap<String, u64> = report
-        .sessions
-        .iter()
-        .filter(|(_, agg)| agg.total > 0)
-        .map(|(id, agg)| (id.clone(), agg.total))
-        .collect();
-    let v2_sessions: BTreeMap<String, u64> = v2_sessions(&reading.agg)
-        .into_iter()
-        .filter(|(_, total)| *total > 0)
-        .collect();
-    assert_eq!(v2_sessions, v1_sessions, "sessions");
 }
 
 /// Offsets that end a piece: after every line, and in the middle of every
@@ -361,7 +277,7 @@ fn claude_fixture_paths(dir: &Path) -> Vec<PathBuf> {
 // -------------------------------------------------------------------------
 
 #[test]
-fn content_measure_matches_v1_helper() {
+fn content_measure_matches_the_block_extractor() {
     let cases = [
         Value::Null,
         json!("שלום🙂 \"quoted\" \\ back\nslash"),
@@ -381,10 +297,10 @@ fn content_measure_matches_v1_helper() {
         let text = serde_json::to_string(&case).unwrap();
         let raw: Box<serde_json::value::RawValue> = serde_json::from_str(&text).unwrap();
         let (chars, images) = content_chars_and_images(Raw(Some(&raw)));
-        let (v1_text, v1_images) = extract_blocks_text_and_images(Some(&case));
+        let (blocks_text, blocks_images) = extract_blocks_text_and_images(Some(&case));
         assert_eq!(
             (chars, images),
-            (v1_text.chars().count(), v1_images),
+            (blocks_text.chars().count(), blocks_images),
             "{text}"
         );
     }
@@ -491,34 +407,24 @@ fn line_reader_reads_whole_lines_to_length_at_open() {
 }
 
 // -------------------------------------------------------------------------
-// Parity with one read and with the kinds_version 1 goldens.
+// Parity with one read.
 // -------------------------------------------------------------------------
 
 #[test]
-fn claude_goldens_match_v1_and_any_split() {
+fn claude_fixtures_read_the_same_in_any_split() {
     let dir = scratch("composition-v2-claude-goldens");
     let paths = claude_fixture_paths(&dir);
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    let whole = read_whole_v1(Source::Claude, &refs);
-    assert_matches_v1(&v1_claude(&refs), &whole);
-    // The hand-computed v1 totals (EXPECTED_CLAUDE): tokens, residency, images.
-    let tokens: u64 = whole.agg.days.values().map(|bucket| bucket.tokens).sum();
-    let residency: u64 = whole.agg.days.values().map(|bucket| bucket.residency).sum();
-    assert_eq!((tokens, residency), (1324, 1344));
-    assert_split_parity(Reading::v1, Source::Claude, &refs);
     assert_split_parity(Reading::default, Source::Claude, &refs);
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn codex_goldens_match_v1_and_any_split() {
+fn codex_fixtures_read_the_same_in_any_split() {
     let dir = scratch("composition-v2-codex-goldens");
     for (name, records) in fixture_readings::codex_parity_fixtures() {
         let path = dir.join(format!("{name}.jsonl"));
         write_records(&path, &records);
-        let whole = read_whole_v1(Source::Codex, &[&path]);
-        assert_matches_v1(&v1_codex(&[&path]), &whole);
-        assert_split_parity(Reading::v1, Source::Codex, &[&path]);
         assert_split_parity(Reading::default, Source::Codex, &[&path]);
     }
     fs::remove_dir_all(dir).unwrap();
@@ -632,15 +538,14 @@ fn claude_copied_records_count_once_in_either_order() {
             .unix_timestamp()
             + second
     };
-    // In creation order this equals kinds_version 1 (which keeps the first
-    // copy read); in any other order the totals stay the same.
+    // In either order the totals are the same.
     let mut totals = Vec::new();
     for (order, births) in [
         ([&original, &resumed], [born(0), born(120)]),
         ([&resumed, &original], [born(120), born(0)]),
     ] {
         let refs: Vec<&Path> = order.iter().map(|path| path.as_path()).collect();
-        let mut whole = Reading::v1();
+        let mut whole = Reading::default();
         for (index, path) in refs.iter().enumerate() {
             let id = index as u32 + 1;
             whole
@@ -649,13 +554,17 @@ fn claude_copied_records_count_once_in_either_order() {
             whole.read(Source::Claude, path, id, &[]);
         }
         if totals.is_empty() {
-            assert_matches_v1(&v1_claude(&refs), &whole);
+            fixture_readings::assert_frozen(
+                "copies in creation order",
+                &whole,
+                fixture_readings::CLAUDE_COPIES_CREATION_ORDER,
+            );
         }
         totals.push((v2_rows(&whole.agg), v2_sessions(&whole.agg)));
     }
     assert_eq!(totals[0], totals[1]);
     // Within the slack a record is the transcript's own.
-    let mut reading = Reading::v1();
+    let mut reading = Reading::default();
     reading
         .copied_before
         .insert(1, born(30) - COPIED_SLACK_SECS);
@@ -663,14 +572,15 @@ fn claude_copied_records_count_once_in_either_order() {
     assert_eq!(reading.stats.lines, 4);
     assert_eq!(
         v2_rows(&reading.agg),
-        v2_rows(&read_whole_v1(Source::Claude, &[&resumed]).agg)
+        v2_rows(&read_whole(Source::Claude, &[&resumed]).agg)
     );
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// Deliberate differences from the kinds_version 1 reader.
+/// The client's prompt-snapshot and deferred-tools records never count; a
+/// result before its call is unmatched, and a call is used once.
 #[test]
-fn defined_differences_from_v1() {
+fn snapshot_records_and_reused_calls_count_as_defined() {
     let dir = scratch("composition-v2-differences");
     // The client's prompt snapshot and deferred-tools records never count.
     let path = dir.join("snapshot.jsonl");
@@ -2690,7 +2600,14 @@ fn larger_copy_with_the_same_read_bytes_takes_over() {
 #[test]
 fn oldest_open_call_is_evicted_first() {
     let mut state = ParseState::default();
-    let class = crate::composition_kinds::CallClass::unmatched;
+    let class = || {
+        use crate::composition_kinds::{codex_call, Author, LineCtx, Request1};
+        codex_call(
+            &LineCtx::v2(Request1::No, None, false, Author::You),
+            None,
+            "",
+        )
+    };
     assert!(!state.open_call("z-first".into(), class()));
     for n in 0..MAX_OPEN_CALLS - 1 {
         assert!(!state.open_call(format!("a{n:05}").into(), class()));

@@ -98,8 +98,9 @@ const CODEX: [(&str, &str); 6] = [
     ),
     ("user-fork", r#"{"files":{},"rows":[],"sessions":{}}"#),
 ];
-/// The copied Claude records read in creation order.
-const CLAUDE_COPIES_CREATION_ORDER: &str =
+/// The copied Claude records read in creation order (checked by
+/// `claude_copied_records_count_once_in_either_order`).
+pub(super) const CLAUDE_COPIES_CREATION_ORDER: &str =
     r#"{"files":{},"rows":[[2461241,"automatic_additions",2,10,15,0]],"sessions":{"A":5,"B":5}}"#;
 
 /// The daily rows, files and sessions of a reading as one JSON value.
@@ -117,7 +118,7 @@ fn reading_json(reading: &Reading) -> Value {
     })
 }
 
-fn assert_frozen(name: &str, reading: &Reading, frozen: &str) {
+pub(super) fn assert_frozen(name: &str, reading: &Reading, frozen: &str) {
     let read = reading_json(reading);
     let frozen: Value = serde_json::from_str(frozen).unwrap();
     assert_eq!(read, frozen, "{name} reads {read}");
@@ -150,7 +151,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             copied_before: None,
             fallback_day: day_of(fallback_date()),
             stats: &mut reading.stats,
-            kinds: reading.kinds,
             names: Names::Raw,
         };
         let read = read_lines(
@@ -174,14 +174,13 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
 
 /// One read of every parity fixture gives its frozen value, and sess_b read
 /// across a stored checkpoint just before its compaction record gives the
-/// same. Each fixture also matches the kinds_version 1 reader.
+/// same.
 #[test]
 fn fixture_readings_match_frozen_values() {
     let dir = scratch("composition-v2-fixture-readings");
 
     let paths = claude_fixture_paths(&dir);
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    assert_matches_v1(&v1_claude(&refs), &read_whole_v1(Source::Claude, &refs));
     assert_frozen(
         "sess_a, sess_b and sess_c",
         &read_whole(Source::Claude, &refs),
@@ -211,53 +210,7 @@ fn fixture_readings_match_frozen_values() {
         assert_eq!(name, frozen_name);
         let path = dir.join(format!("{name}.jsonl"));
         write_records(&path, &records);
-        assert_matches_v1(&v1_codex(&[&path]), &read_whole_v1(Source::Codex, &[&path]));
         assert_frozen(name, &read_whole(Source::Codex, &[&path]), frozen);
     }
-
-    // Copied Claude records read in creation order.
-    let at = |second: u32| format!("2026-07-19T10:{:02}:{:02}Z", second / 60, second % 60);
-    let attachment = |uuid: &str, session: &str, second: u32| json!({"type":"attachment","uuid":uuid,"sessionId":session,"timestamp":at(second),"attachment":{"content":"same harness text"}});
-    let turn = |uuid: &str, session: &str, id: &str, second: u32| json!({"type":"assistant","uuid":uuid,"sessionId":session,"timestamp":at(second),"message":{"id":id,"content":[]}});
-    let original = dir.join("original.jsonl");
-    write_records(
-        &original,
-        &[attachment("u1", "A", 1), turn("u2", "A", "m1", 2)],
-    );
-    let resumed = dir.join("resumed.jsonl");
-    write_records(
-        &resumed,
-        &[
-            attachment("u1", "B", 1),
-            turn("u2", "B", "m1", 2),
-            attachment("u3", "B", 200),
-            turn("u4", "B", "m2", 201),
-        ],
-    );
-    let born = |second: i64| {
-        OffsetDateTime::parse(&at(0), &time::format_description::well_known::Rfc3339)
-            .unwrap()
-            .unix_timestamp()
-            + second
-    };
-    let refs = [original.as_path(), resumed.as_path()];
-    let births = [born(0), born(120)];
-    let copies = |new: fn() -> Reading| {
-        let mut reading = new();
-        for (index, path) in refs.iter().enumerate() {
-            let id = index as u32 + 1;
-            reading
-                .copied_before
-                .insert(id, births[index] - COPIED_SLACK_SECS);
-            reading.read(Source::Claude, path, id, &[]);
-        }
-        reading
-    };
-    assert_matches_v1(&v1_claude(&refs), &copies(Reading::v1));
-    assert_frozen(
-        "copies in creation order",
-        &copies(Reading::default),
-        CLAUDE_COPIES_CREATION_ORDER,
-    );
     fs::remove_dir_all(dir).unwrap();
 }

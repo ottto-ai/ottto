@@ -534,8 +534,6 @@ fn images_follow_their_call_or_the_prompt() {
     );
 }
 
-// A kinds_version 2 reader must classify every call the kinds_version 2 way;
-// a kinds_version 1 class slipping through is caught in debug builds.
 fn attachment(
     att_type: &'static str,
     file_type: Option<&'static str>,
@@ -924,11 +922,6 @@ fn claude_user_text_authors_and_reports() {
             &prompt
         )),
         "automatic_additions/start_not_measured"
-    );
-    // kinds_version 1 measures no user text.
-    assert_eq!(
-        claude_user_text(&LineCtx::v1(), &prompt),
-        Verdict::Skip(SkipReason::NotMeasured)
     );
 }
 
