@@ -9,7 +9,10 @@
 
 pub(crate) mod cache_observations;
 
-use super::scan::limits::{dated_on_or_after, CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS};
+use super::scan::limits::{
+    dated_on_or_after, CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS,
+    GPT_6_2_PRICE_LINE_FROM_UNIX_SECONDS,
+};
 use super::{usd_picos_string, SnapshotCost, SnapshotItem, SnapshotModelUsage};
 
 /// Effective per-turn input context (uncached input + cache reads + cache
@@ -52,8 +55,8 @@ const TIERED: ProviderPriceLineKind =
     ProviderPriceLineKind::Tiered(PROVIDER_PRICE_LINE_EFFECTIVE_FROM_UNIX_SECONDS);
 const CODEX_FORWARD_TIERED: ProviderPriceLineKind =
     ProviderPriceLineKind::Tiered(CODEX_FORWARD_EVIDENCE_FROM_UNIX_SECONDS);
-// 2026-12-07T00:00:00Z. Keep earlier requests in their original rows.
-const GPT_6_2_TIERED: ProviderPriceLineKind = ProviderPriceLineKind::Tiered(1_796_601_600);
+const GPT_6_2_TIERED: ProviderPriceLineKind =
+    ProviderPriceLineKind::Tiered(GPT_6_2_PRICE_LINE_FROM_UNIX_SECONDS);
 
 /// Provider prompt-length price lines: the one table every source stamps its
 /// per-request `context_bucket` from, keyed by the pricing catalog's canonical
