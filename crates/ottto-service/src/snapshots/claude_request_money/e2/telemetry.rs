@@ -4,8 +4,8 @@
 
 use super::{
     claude_trace_evidence_fingerprint_is_valid, diag, family_membership, hold_copies,
-    matching_members, page_families, record_counts, reported_key, timed,
-    CertificateFailure, ClaudeApiEvidenceRead, ClaudeEntityBody, ClaudeLocalOtelLoadReport,
+    matching_members, page_families, record_counts, reported_key, timed, CertificateFailure,
+    ClaudeApiEvidenceRead, ClaudeEntityBody, ClaudeLocalOtelLoadReport,
     ClaudeTraceOwnershipLoadReport, Counts, Duration, FamilyMembership, FileFold, FoldTelemetry,
     GrainNearMiss, Holders, IdentityCaller, PageSpent, PathBuf, RefCell, ScanTraversalPath,
     HOUR_NANOS,
