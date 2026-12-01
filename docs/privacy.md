@@ -454,7 +454,9 @@ usage, and turning the setting off stops it. Verify (in the Ottto app, during
 setup, or `ottto verify`) runs `claude -p "Reply with exactly: ottto smoke
 test"` on Claude Code's default sign-in, with every tool disallowed and no
 session saved, never from 15 minutes before that login's access expiry until
-it is refreshed; while a verification stays failed, the daemon repeats it after
+it is refreshed, and not at all while that sign-in needs signing in again
+(signed out, without a refresh token, or past its absolute deadline) and no
+API key, Bedrock or Vertex route is configured; while a verification stays failed, the daemon repeats it after
 2, 4, 8 and 16 minutes and then every 30 minutes, and after a sign-in failure
 it waits until the Claude sign-in changes.
 

@@ -13296,7 +13296,7 @@ fn claude_expired_oauth_maps_to_source_reconnect_required() {
     assert_eq!(result.status, SourceVerificationStatus::ReconnectRequired);
     assert!(!result.verified);
     assert_eq!(result.message.code, CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
-    assert_eq!(result.message.text, "Claude Code sign-in expired. Open Claude Code, sign in again, then retry Verify. Ottto itself is still connected.");
+    assert_eq!(result.message.text, CLAUDE_SIGN_IN_AGAIN_MESSAGE);
 }
 
 #[test]
@@ -13342,7 +13342,7 @@ fn claude_signed_out_smoke_requires_provider_sign_in() {
             "{diagnostic}"
         );
         assert_eq!(result.message.code, CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
-        assert_eq!(result.message.text, "Claude Code is not signed in. Open Claude Code, sign in, then retry Verify. Ottto itself is still connected.");
+        assert_eq!(result.message.text, CLAUDE_NOT_SIGNED_IN_MESSAGE);
         let daemon = daemon().with_account(connected_account());
         daemon.record_verification_result(&result).unwrap();
         let status = daemon.status("token").unwrap();
@@ -17372,8 +17372,8 @@ fn test_machine() -> MachineIdentity {
 mod claude_settings;
 mod scan_state;
 use scan_state::setup_scan_state;
-
 mod admission_matrix;
+mod claude_live_check_login;
 
 /// Doctor names a second install variant: a formula next to an app-owned
 /// daemon (each keg version once), a Homebrew-owned daemon with an app bundle

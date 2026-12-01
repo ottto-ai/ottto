@@ -81,6 +81,7 @@ use claude::collect::bind_claude_relogin_warning;
 #[cfg(test)]
 use claude::collect::claude_alternative_auth;
 pub(crate) use claude::collect::claude_alternative_auth_layers;
+pub(crate) use claude::collect::claude_default_print_mode_uses_alternative_auth;
 pub(crate) use claude::collect::claude_refresher_skip_reason;
 #[cfg(test)]
 use claude::collect::claude_runtime_defaults_from_paths;
