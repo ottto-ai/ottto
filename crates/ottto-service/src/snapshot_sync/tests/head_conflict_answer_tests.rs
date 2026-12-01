@@ -186,6 +186,7 @@ fn selected_page(
     }
     durable.save_fixture(&path).unwrap();
     progress.generation = durable.generation;
+    progress.accepted_identity_scope = durable.accepted_identity_scope;
     progress.rows = durable.rows;
     let mut items = items.to_vec();
     for item in &mut items {
@@ -251,9 +252,11 @@ fn selected_page(
     }
     if scratch {
         // The scratch route ends with this call; the caller keeps the whole
-        // logical progress in RAM (no identity key, so no hint lives only in
-        // rows), and its next cycle saves it into a fresh route.
-        assert!(progress.accepted_identity_buckets.epoch().is_none());
+        // logical progress in RAM, including the hints its saves released
+        // into the route's identity rows, and its next cycle saves it into
+        // a fresh route.
+        progress.load_every_identity_row().unwrap();
+        progress.accepted_identity_buckets.forget_stored_for_test();
         progress.rows = None;
     }
     (result, wires)

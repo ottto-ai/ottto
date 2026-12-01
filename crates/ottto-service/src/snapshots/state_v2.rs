@@ -29,7 +29,7 @@ pub(crate) use runtime::source_erasure_alarm;
 pub(crate) use runtime::{
     before_progress_import_for_test, claim_growth_for_test, damage_identity_row_for_test,
     drop_progress_ledger_chunk_for_test, edit_progress_rows_for_test,
-    fail_next_progress_commit_for_test, import_progress_rows_for_test,
+    fail_next_progress_commit_for_test, identity_rows_for_test, import_progress_rows_for_test,
     lose_next_progress_commit_reply_for_test, take_progress_pages_for_test,
     take_progress_set_aside_for_test,
 };

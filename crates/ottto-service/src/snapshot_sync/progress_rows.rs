@@ -675,7 +675,8 @@ impl SnapshotUploadProgress {
     }
 
     /// The route's progress at the canonical progress `path`, as the next
-    /// pass loads it for the route's graph (`load_for_index`).
+    /// pass loads it for the route's graph (`load_for_index`), with every
+    /// stored identity row resident (`load_every_identity_row`).
     #[cfg(test)]
     pub(super) fn load_fixture(
         path: &Path,
@@ -687,7 +688,35 @@ impl SnapshotUploadProgress {
             &index_path,
             Some(&witness),
         )?;
-        Self::load_for_index(&index, &index_path, path, namespace, witness)
+        let mut progress = Self::load_for_index(&index, &index_path, path, namespace, witness)?;
+        progress.load_every_identity_row()?;
+        Ok(progress)
+    }
+
+    /// Make every identity row of this progress's route resident, as the
+    /// single-file progress kept every hint: a fixture that compares a
+    /// restarted progress's hints with a cold one's reads them in RAM. Only
+    /// rows a load admits: written at or after the stored discard barrier
+    /// and, once a key is bound, under its epoch. A resident hint stays.
+    #[cfg(test)]
+    pub(super) fn load_every_identity_row(&mut self) -> Result<()> {
+        let Some(rows) = self.rows.as_deref() else {
+            return Ok(());
+        };
+        let stored = crate::snapshots::state_v2::identity_rows_for_test::<
+            ProgressPoint<AcceptedSession>,
+        >(rows.index_path_for_test())?;
+        let discard_before = self.accepted_identity_scope.discard_before;
+        let hints = &mut self.accepted_identity_buckets;
+        let unbound = hints.epoch().is_none();
+        for (name, point) in stored {
+            if point.progress_generation >= discard_before
+                && (unbound || hints.admissible(&point.accepted))
+            {
+                hints.admit(name, point.accepted);
+            }
+        }
+        Ok(())
     }
 
     /// Give a rowless fixture its route's rows. The route's graph opens first

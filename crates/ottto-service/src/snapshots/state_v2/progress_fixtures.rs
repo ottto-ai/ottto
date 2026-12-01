@@ -1,5 +1,5 @@
 //! Test-only seams over a route's progress rows: COMMIT faults, direct row
-//! edits, import hooks and per-page outcome counts.
+//! edits, whole-kind identity reads, import hooks and per-page outcome counts.
 use super::*;
 
 /// Make the next progress COMMIT on the live session behind `index` fail with
@@ -138,6 +138,26 @@ pub(in super::super) fn count_progress_page_for_test(outcome: Option<&progress::
         }
         pages.set(counts);
     });
+}
+
+/// Every identity row the route at `path` stores, decoded as `T`: a
+/// whole-kind read no pass makes (a pass reads its page's rows by name). A
+/// row that does not decode as `T` is left out.
+pub(crate) fn identity_rows_for_test<T: serde::de::DeserializeOwned + serde::Serialize>(
+    path: &Path,
+) -> Result<BTreeMap<String, T>> {
+    crate::snapshot_sync::with_state_v2_progress_owner(path, None, |owner, _| {
+        with_progress_read(path, owner, |tx| {
+            let mut names = std::collections::BTreeSet::new();
+            mapper::rows(tx, progress::IDENTITY, |_, h| {
+                if let Some(name) = mapper::member(&h)? {
+                    names.insert(mapper::family(name)?);
+                }
+                Ok(())
+            })?;
+            Ok(progress::read_points(tx, &names, |_, _: &T| true)?.0)
+        })
+    })
 }
 
 /// Keyed progress rows the last load set aside, as `progress_row_set_aside`

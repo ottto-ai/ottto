@@ -32,7 +32,7 @@ const CHUNK_BYTES: usize = PART_BYTES;
 /// Small in tests, so a real ledger spans several chunks.
 #[cfg(test)]
 const CHUNK_BYTES: usize = 256;
-const IDENTITY: &str = "progress.identity";
+pub(super) const IDENTITY: &str = "progress.identity";
 
 /// A progress row (`catalogue::PROGRESS_KINDS`) or a progress control.
 pub(super) fn owned(key: &RowKey) -> bool {
