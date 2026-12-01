@@ -3,7 +3,7 @@
 //! A branch or fork stamps each record it copies with `forkedFrom`: such a
 //! record adds residency only, whenever the copy was made. A malformed marker
 //! is skipped. Workflow agents of different sessions keep separate keys, and
-//! a pin stored under an earlier key rule moves to its path's key.
+//! a pin stored under an earlier key rule keeps that key.
 
 use super::super::super::discovery::transcript_copy_key;
 use super::super::harvest::index_path;
@@ -173,19 +173,12 @@ fn workflow_agents_of_two_sessions_keep_separate_keys() {
 }
 
 /// Store the pin and checkpoint of `key` under `earlier`, as a build with
-/// another key rule wrote them; `keep` leaves the pin under `key` as well.
-fn store_under_earlier_key(env: &Env, key: &str, earlier: &str, keep: bool) {
+/// another key rule wrote them.
+fn store_under_earlier_key(env: &Env, key: &str, earlier: &str) {
     let mut index = read_index(&env.state, Source::Claude);
-    let pin = if keep {
-        index.files[key].clone()
-    } else {
-        index.files.remove(key).unwrap()
-    };
+    let pin = index.files.remove(key).unwrap();
     index.files.insert(earlier.to_string(), pin);
     super::super::checkpoint::write_json(&index_path(&env.state, Source::Claude), &index).unwrap();
-    if keep {
-        return;
-    }
     let scope_id = sha256_hex(&[env.cwd().as_str()]);
     let path = scope_path(&env.state, Source::Claude, &scope_id);
     let mut scope = load_scope(&path, Source::Claude, &scope_id)
@@ -203,54 +196,57 @@ fn store_under_earlier_key(env: &Env, key: &str, earlier: &str, keep: bool) {
     save_scope(&path, Source::Claude, &scope).unwrap();
 }
 
-/// [format] An index and checkpoint stored under an earlier key rule are
-/// read forward from their offset, never again from the start.
+/// [format] A pin and checkpoint stored under an earlier key rule keep that
+/// key: the file is read forward with its parse state, never again from the
+/// start, and another session's agent of the same name gets its own key.
 #[test]
 fn new_build_reads_previous_writer_index_with_an_earlier_key() {
-    for keep in [false, true] {
-        let env = Env::new("composition-v2-earlier-copy-key");
-        let now = base_now();
-        let cwd = env.cwd();
-        let path = env
-            .root
-            .join("p/s/subagents/workflows/wf-test/agent-x.jsonl");
-        write_records(&path, &claude_turn(&cwd, now.date(), 1));
-        env.run(Source::Claude, now, None);
-        // The earlier rule keyed workflow agents by file name alone.
-        store_under_earlier_key(&env, "s/agent-x.jsonl", "agent-x.jsonl", keep);
+    let env = Env::new("composition-v2-earlier-copy-key");
+    let now = base_now();
+    let cwd = env.cwd();
+    let path = env
+        .root
+        .join("p/s/subagents/workflows/wf-test/agent-x.jsonl");
+    write_records(&path, &claude_turn(&cwd, now.date(), 1));
+    env.run(Source::Claude, now, None);
+    // The earlier rule keyed workflow agents by file name alone.
+    store_under_earlier_key(&env, "s/agent-x.jsonl", "agent-x.jsonl");
 
-        let second = claude_turn(&cwd, now.date(), 2);
-        append_records(&path, &second);
-        let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
-        assert_eq!(stats.bytes_new, body(&second).len() as u64, "keep={keep}");
-        assert_eq!(
-            (
-                stats.bytes_repair,
-                stats.new_files,
-                stats.dormant_found,
-                stats.checkpoint_restarts
-            ),
-            (0, 0, 0, 0),
-            "keep={keep}"
-        );
-        assert_eq!(
-            v2_rows(&env.scope(Source::Claude).agg),
-            whole_rows(&path),
-            "keep={keep}"
-        );
-        let index = read_index(&env.state, Source::Claude);
-        assert!(index.files.contains_key("s/agent-x.jsonl"));
-        assert_eq!(index.files.contains_key("agent-x.jsonl"), keep);
+    let second = claude_turn(&cwd, now.date(), 2);
+    append_records(&path, &second);
+    let other = env
+        .root
+        .join("p/s2/subagents/workflows/wf-other/agent-x.jsonl");
+    write_records(&other, &claude_turn(&cwd, now.date(), 4));
+    let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
+    assert_eq!(
+        stats.bytes_new,
+        (body(&second).len() as u64) + fs::metadata(&other).unwrap().len()
+    );
+    assert_eq!(
+        (
+            stats.bytes_repair,
+            stats.dormant_found,
+            stats.checkpoint_restarts,
+            stats.duplicates
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        v2_rows(&env.scope(Source::Claude).agg),
+        whole_rows_of(&[&path, &other])
+    );
+    let index = read_index(&env.state, Source::Claude);
+    let keys: Vec<&str> = index.files.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["agent-x.jsonl", "s2/agent-x.jsonl"]);
 
-        let third = claude_turn(&cwd, now.date(), 3);
-        append_records(&path, &third);
-        let stats = env.run(Source::Claude, now + time::Duration::days(2), None);
-        assert_eq!(stats.bytes_new, body(&third).len() as u64, "keep={keep}");
-        assert_eq!(
-            v2_rows(&env.scope(Source::Claude).agg),
-            whole_rows(&path),
-            "keep={keep}"
-        );
-        env.cleanup();
-    }
+    let third = claude_turn(&cwd, now.date(), 3);
+    append_records(&path, &third);
+    let stats = env.run(Source::Claude, now + time::Duration::days(2), None);
+    assert_eq!(stats.bytes_new, body(&third).len() as u64);
+    assert_eq!(
+        v2_rows(&env.scope(Source::Claude).agg),
+        whole_rows_of(&[&path, &other])
+    );
+    env.cleanup();
 }
