@@ -187,22 +187,50 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Runs `run` as under a live watcher of `roots`: this thread gets its own
-/// hint queue (other tests' events never reach it) and covers `roots`.
 #[cfg(test)]
-pub(crate) fn with_simulated_watch<T>(roots: &[PathBuf], run: impl FnOnce() -> T) -> T {
-    type Scoped = Option<&'static Mutex<PendingSnapshotPathsState>>;
-    struct Restore(Scoped);
+thread_local! {
+    static PROCESS_OVERFLOWS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `run` with this thread's own hint queue: other tests' events never
+/// reach it, and its writes never reach their scans. A watcher created
+/// inside `run` writes to this queue from its own threads too.
+#[cfg(test)]
+pub(crate) fn with_own_pending<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<&'static Mutex<PendingSnapshotPathsState>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SCOPED_PENDING.with(|pending| pending.set(self.0));
-            cover_paths_for_test(None);
         }
     }
     let queue: &'static Mutex<PendingSnapshotPathsState> = Box::leak(Box::default());
     let _restore = Restore(SCOPED_PENDING.with(|pending| pending.replace(Some(queue))));
-    cover_paths_for_test(Some(roots.to_vec()));
     run()
+}
+
+/// Runs `run` as under a live watcher of `roots`: this thread gets its own
+/// hint queue (`with_own_pending`) and covers `roots`.
+#[cfg(test)]
+pub(crate) fn with_simulated_watch<T>(roots: &[PathBuf], run: impl FnOnce() -> T) -> T {
+    struct Uncover;
+    impl Drop for Uncover {
+        fn drop(&mut self) {
+            cover_paths_for_test(None);
+        }
+    }
+    with_own_pending(|| {
+        let _uncover = Uncover;
+        cover_paths_for_test(Some(roots.to_vec()));
+        run()
+    })
+}
+
+/// How many overflows this thread took from the process-wide queue. Tests
+/// write hints only to their own queue, so any such overflow came from
+/// another test's unscoped watcher.
+#[cfg(test)]
+pub(crate) fn process_overflows_taken() -> u64 {
+    PROCESS_OVERFLOWS_TAKEN.with(std::cell::Cell::get)
 }
 
 /// One watcher batch that modified `paths` under `source`'s `roots`.
@@ -322,6 +350,10 @@ pub fn take_pending_snapshot_paths(source: SnapshotSource) -> PendingSnapshotPat
     // mutex and keep the explicit overflow/path witnesses moving.
     let mut state = lock_pending_snapshot_paths();
     let index = source.slot();
+    #[cfg(test)]
+    if state.overflowed[index] && SCOPED_PENDING.with(std::cell::Cell::get).is_none() {
+        PROCESS_OVERFLOWS_TAKEN.with(|count| count.set(count.get() + 1));
+    }
     PendingSnapshotPaths {
         paths: std::mem::take(&mut state.paths[index])
             .into_iter()
@@ -390,6 +422,10 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
     let (raw_tx, raw_rx) = mpsc::sync_channel::<DebounceEventResult>(SNAPSHOT_WATCH_RAW_CAPACITY);
     #[cfg(test)]
     let backend_for_test = raw_tx.clone();
+    // Under test, the debouncer and worker threads write to the creating
+    // thread's queue (`with_own_pending`), not the process queue.
+    #[cfg(test)]
+    let queue = SCOPED_PENDING.with(std::cell::Cell::get);
     // Watching promotes cadence; rename file-ID reconciliation is not scan
     // authority. NoCache avoids the recommended macOS cache's synchronous,
     // symlink-following filesystem walk during watch/refresh.
@@ -397,6 +433,8 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
         SNAPSHOT_WATCH_DEBOUNCE,
         None,
         move |result: DebounceEventResult| {
+            #[cfg(test)]
+            SCOPED_PENDING.with(|pending| pending.set(queue));
             if raw_tx.try_send(result).is_err() {
                 record_raw_watcher_overflow();
             }
@@ -418,6 +456,8 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
     let live = Arc::new(AtomicBool::new(true));
     let worker_live = Arc::clone(&live);
     std::thread::spawn(move || {
+        #[cfg(test)]
+        SCOPED_PENDING.with(|pending| pending.set(queue));
         // A stopped worker no longer hints: the watcher reads as stale.
         struct Stopped(Arc<AtomicBool>);
         impl Drop for Stopped {
@@ -453,24 +493,6 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    static PENDING_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn pending_state_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        PENDING_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Gives this thread its own pending queue for `run`: other tests' scans
-    /// take from the process queue and cannot drain this one mid-test.
-    fn with_own_pending<T>(run: impl FnOnce() -> T) -> T {
-        let queue: &'static Mutex<PendingSnapshotPathsState> = Box::leak(Box::default());
-        let previous = SCOPED_PENDING.with(|pending| pending.replace(Some(queue)));
-        let result = run();
-        SCOPED_PENDING.with(|pending| pending.set(previous));
-        result
-    }
 
     #[test]
     fn snapshot_file_event_is_source_specific() {
@@ -515,60 +537,63 @@ mod tests {
 
     #[test]
     fn native_watcher_selection_rechecks_missing_root_creation() {
-        let scratch = crate::test_scratch::ScratchDir::new("claude-watch-refresh");
-        let config = scratch.join("slot");
-        let projects = config.join("projects");
-        let roots = vec![(SnapshotSource::ClaudeCode, projects.clone())];
-        let empty = watch_snapshot_roots(roots.clone()).unwrap();
-        assert!(empty.matches_roots(&roots));
-        std::fs::create_dir(&config).unwrap();
-        assert!(!empty.matches_roots(&roots));
-        let parent = watch_snapshot_roots(roots.clone()).unwrap();
-        assert!(parent.matches_roots(&roots));
-        std::fs::create_dir(&projects).unwrap();
-        assert!(!parent.matches_roots(&roots));
-        let created = watch_snapshot_roots(roots.clone()).unwrap();
-        assert!(created.matches_roots(&roots));
-        assert!(!created.matches_roots(&[]));
+        with_own_pending(|| {
+            let scratch = crate::test_scratch::ScratchDir::new("claude-watch-refresh");
+            let config = scratch.join("slot");
+            let projects = config.join("projects");
+            let roots = vec![(SnapshotSource::ClaudeCode, projects.clone())];
+            let empty = watch_snapshot_roots(roots.clone()).unwrap();
+            assert!(empty.matches_roots(&roots));
+            std::fs::create_dir(&config).unwrap();
+            assert!(!empty.matches_roots(&roots));
+            let parent = watch_snapshot_roots(roots.clone()).unwrap();
+            assert!(parent.matches_roots(&roots));
+            std::fs::create_dir(&projects).unwrap();
+            assert!(!parent.matches_roots(&roots));
+            let created = watch_snapshot_roots(roots.clone()).unwrap();
+            assert!(created.matches_roots(&roots));
+            assert!(!created.matches_roots(&[]));
+        });
     }
 
     #[test]
     fn registered_transcript_events_survive_missing_root_refresh_without_file_id_cache() {
-        let _guard = pending_state_test_guard();
-        let scratch = crate::test_scratch::ScratchDir::new("claude-watch-events");
-        // FSEvents reports canonical paths, including /private for the macOS
-        // temporary-directory alias. Match the actual watched fixture path.
-        let config = std::fs::canonicalize(&scratch).unwrap().join("slot");
-        let root = config.join("projects");
-        let roots = vec![(SnapshotSource::ClaudeCode, root.clone())];
-        std::fs::create_dir(&config).unwrap();
-        let missing = watch_snapshot_roots(roots.clone()).unwrap();
-        assert_eq!(
-            missing.watch_paths.get(&config),
-            Some(&RecursiveMode::NonRecursive)
-        );
-        std::fs::create_dir_all(root.join("project")).unwrap();
-        assert!(!missing.matches_roots(&roots));
-        drop(missing);
-        let created = watch_snapshot_roots(roots).unwrap();
-        let path = root.join("project/session.jsonl");
-        // Native watcher startup is asynchronous. Initial files are covered by
-        // the periodic scan; subsequent writes must still promote cadence.
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let event = loop {
-            assert!(std::time::Instant::now() < deadline, "no transcript event");
-            std::fs::write(&path, "{}\n").unwrap();
-            match created.events.recv_timeout(Duration::from_millis(250)) {
-                Ok(event) => break event,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(error) => panic!("watch event channel: {error}"),
-            }
-        };
-        assert_eq!(event.source, SnapshotSource::ClaudeCode);
-        assert!(event.paths.contains(&path));
-        let pending = take_pending_snapshot_paths(SnapshotSource::ClaudeCode);
-        assert!(pending.paths.contains(&path));
-        assert!(!pending.overflowed);
+        with_own_pending(|| {
+            let scratch = crate::test_scratch::ScratchDir::new("claude-watch-events");
+            // FSEvents reports canonical paths, including /private for the macOS
+            // temporary-directory alias. Match the actual watched fixture path.
+            let config = std::fs::canonicalize(&scratch).unwrap().join("slot");
+            let root = config.join("projects");
+            let roots = vec![(SnapshotSource::ClaudeCode, root.clone())];
+            std::fs::create_dir(&config).unwrap();
+            let missing = watch_snapshot_roots(roots.clone()).unwrap();
+            assert_eq!(
+                missing.watch_paths.get(&config),
+                Some(&RecursiveMode::NonRecursive)
+            );
+            std::fs::create_dir_all(root.join("project")).unwrap();
+            assert!(!missing.matches_roots(&roots));
+            drop(missing);
+            let created = watch_snapshot_roots(roots).unwrap();
+            let path = root.join("project/session.jsonl");
+            // Native watcher startup is asynchronous. Initial files are covered by
+            // the periodic scan; subsequent writes must still promote cadence.
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let event = loop {
+                assert!(std::time::Instant::now() < deadline, "no transcript event");
+                std::fs::write(&path, "{}\n").unwrap();
+                match created.events.recv_timeout(Duration::from_millis(250)) {
+                    Ok(event) => break event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(error) => panic!("watch event channel: {error}"),
+                }
+            };
+            assert_eq!(event.source, SnapshotSource::ClaudeCode);
+            assert!(event.paths.contains(&path));
+            let pending = take_pending_snapshot_paths(SnapshotSource::ClaudeCode);
+            assert!(pending.paths.contains(&path));
+            assert!(!pending.overflowed);
+        });
     }
 
     #[test]
@@ -592,82 +617,80 @@ mod tests {
 
     #[test]
     fn duplicate_pending_path_does_not_report_false_overflow() {
-        let _guard = pending_state_test_guard();
-        let source = SnapshotSource::Pi;
-        let _ = take_pending_snapshot_paths(source);
-        let paths = (0..MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE)
-            .map(|index| PathBuf::from(format!("/tmp/session-{index}.jsonl")))
-            .collect::<BTreeSet<_>>();
-        record_pending_snapshot_paths(source, &paths);
-        record_pending_snapshot_paths(
-            source,
-            &BTreeSet::from([PathBuf::from("/tmp/session-0.jsonl")]),
-        );
+        with_own_pending(|| {
+            let source = SnapshotSource::Pi;
+            let paths = (0..MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE)
+                .map(|index| PathBuf::from(format!("/tmp/session-{index}.jsonl")))
+                .collect::<BTreeSet<_>>();
+            record_pending_snapshot_paths(source, &paths);
+            record_pending_snapshot_paths(
+                source,
+                &BTreeSet::from([PathBuf::from("/tmp/session-0.jsonl")]),
+            );
 
-        let pending = take_pending_snapshot_paths(source);
-        assert_eq!(pending.paths.len(), MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE);
-        assert!(!pending.overflowed);
+            let pending = take_pending_snapshot_paths(source);
+            assert_eq!(pending.paths.len(), MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE);
+            assert!(!pending.overflowed);
+        });
     }
 
     #[test]
     fn watcher_backend_error_marks_every_source_dirty() {
-        let _guard = pending_state_test_guard();
-        for source in [
-            SnapshotSource::Codex,
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Pi,
-        ] {
-            let _ = take_pending_snapshot_paths(source);
-        }
-        assert!(complete_debounce_events(Err(vec![notify::Error::generic(
-            "test watcher backend failure",
-        )]))
-        .is_none());
-        for source in [
-            SnapshotSource::Codex,
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Pi,
-        ] {
-            assert!(take_pending_snapshot_paths(source).overflowed);
-        }
+        with_own_pending(|| {
+            assert!(complete_debounce_events(Err(vec![notify::Error::generic(
+                "test watcher backend failure",
+            )]))
+            .is_none());
+            for source in [
+                SnapshotSource::Codex,
+                SnapshotSource::ClaudeCode,
+                SnapshotSource::Pi,
+            ] {
+                assert!(take_pending_snapshot_paths(source).overflowed);
+            }
+        });
     }
 
     /// A backend error stops the worker: the watcher is no longer live, so it
     /// covers nothing (the walk gate never idles uncovered roots) and the lane
-    /// re-creates it.
+    /// re-creates it. [regress] The worker marks every source of the creating
+    /// test's own queue, never the process queue other tests' scans take.
     #[test]
     fn watcher_backend_error_stops_the_worker_and_its_coverage() {
-        let _guard = pending_state_test_guard();
-        let root = crate::test_scratch::canonical_private_dir("watcher-backend-error");
-        let roots = vec![(SnapshotSource::Pi, root.clone())];
-        let watcher = watch_snapshot_roots(roots.clone()).unwrap();
-        cover(Some(&watcher));
-        assert!(covers(std::slice::from_ref(&root)), "a live watcher covers");
-        watcher
-            .backend_for_test
-            .send(Err(vec![notify::Error::generic(
-                "test watcher backend failure",
-            )]))
-            .unwrap();
-        let stopped = (0..400).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            !watcher.matches_roots(&roots)
+        with_own_pending(|| {
+            let root = crate::test_scratch::canonical_private_dir("watcher-backend-error");
+            let roots = vec![(SnapshotSource::Pi, root.clone())];
+            let watcher = watch_snapshot_roots(roots.clone()).unwrap();
+            cover(Some(&watcher));
+            assert!(covers(std::slice::from_ref(&root)), "a live watcher covers");
+            watcher
+                .backend_for_test
+                .send(Err(vec![notify::Error::generic(
+                    "test watcher backend failure",
+                )]))
+                .unwrap();
+            let stopped = (0..400).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                !watcher.matches_roots(&roots)
+            });
+            assert!(stopped, "the worker stops on a backend error");
+            cover(Some(&watcher));
+            assert!(
+                !covers(std::slice::from_ref(&root)),
+                "a stopped worker covers nothing"
+            );
+            drop(watcher);
+            // Read under the queue's mutex: the relaxed live flag orders nothing.
+            let marked = (0..400).any(|_| {
+                let all = lock_pending_snapshot_paths().overflowed == [true; 3];
+                if !all {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                all
+            });
+            assert!(marked, "the worker marks every source of this test's queue");
+            let _ = std::fs::remove_dir_all(root);
         });
-        assert!(stopped, "the worker stops on a backend error");
-        cover(Some(&watcher));
-        assert!(
-            !covers(std::slice::from_ref(&root)),
-            "a stopped worker covers nothing"
-        );
-        drop(watcher);
-        for source in [
-            SnapshotSource::Codex,
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Pi,
-        ] {
-            let _ = take_pending_snapshot_paths(source);
-        }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     fn requested(triggers: &[ListingTrigger]) -> ListingRequest {
@@ -685,107 +708,96 @@ mod tests {
     #[test]
     fn rescan_and_directory_rename_request_listings_that_wait_until_taken() {
         use notify::event::{Event, Flag, RenameMode};
-        let _guard = pending_state_test_guard();
-        let sources = [
-            SnapshotSource::Codex,
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Pi,
-        ];
-        for source in sources {
-            let _ = take_pending_snapshot_paths(source);
-        }
-        let root = |name: &str| PathBuf::from("/synthetic").join(name);
-        let roots = vec![
-            (SnapshotSource::Codex, root("codex")),
-            (SnapshotSource::ClaudeCode, root("claude")),
-            (SnapshotSource::Pi, root("pi")),
-        ];
-        let renamed = |path: PathBuf| {
-            DebouncedEvent::new(
-                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(path),
-                std::time::Instant::now(),
-            )
-        };
-        let (event_tx, event_rx) = mpsc::sync_channel(SNAPSHOT_WATCH_SIGNAL_CAPACITY);
-        let transcript = root("pi").join("session.jsonl");
-        record_watcher_events(
-            &roots,
-            &[
-                renamed(root("claude").join("moved-project")),
-                renamed(transcript.clone()),
-            ],
-            &event_tx,
-        );
-        record_watcher_events(
-            &roots,
-            &[DebouncedEvent::new(
-                Event::new(EventKind::Other).set_flag(Flag::Rescan),
-                std::time::Instant::now(),
-            )],
-            &event_tx,
-        );
-        assert_eq!(
-            event_rx.try_iter().collect::<Vec<_>>(),
-            vec![SnapshotFileEvent {
-                source: SnapshotSource::Pi,
-                paths: vec![transcript],
-            }]
-        );
-        let rescan = requested(&[ListingTrigger::Rescan]);
-        let moved = requested(&[ListingTrigger::DirectoryRename, ListingTrigger::Rescan]);
-        assert_eq!(
-            take_pending_snapshot_paths(SnapshotSource::Codex).list_all,
-            rescan
-        );
-        assert_eq!(
-            take_pending_snapshot_paths(SnapshotSource::ClaudeCode).list_all,
-            moved
-        );
-        assert_eq!(
-            take_pending_snapshot_paths(SnapshotSource::Pi).list_all,
-            rescan
-        );
+        with_own_pending(|| {
+            let root = |name: &str| PathBuf::from("/synthetic").join(name);
+            let roots = vec![
+                (SnapshotSource::Codex, root("codex")),
+                (SnapshotSource::ClaudeCode, root("claude")),
+                (SnapshotSource::Pi, root("pi")),
+            ];
+            let renamed = |path: PathBuf| {
+                DebouncedEvent::new(
+                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(path),
+                    std::time::Instant::now(),
+                )
+            };
+            let (event_tx, event_rx) = mpsc::sync_channel(SNAPSHOT_WATCH_SIGNAL_CAPACITY);
+            let transcript = root("pi").join("session.jsonl");
+            record_watcher_events(
+                &roots,
+                &[
+                    renamed(root("claude").join("moved-project")),
+                    renamed(transcript.clone()),
+                ],
+                &event_tx,
+            );
+            record_watcher_events(
+                &roots,
+                &[DebouncedEvent::new(
+                    Event::new(EventKind::Other).set_flag(Flag::Rescan),
+                    std::time::Instant::now(),
+                )],
+                &event_tx,
+            );
+            assert_eq!(
+                event_rx.try_iter().collect::<Vec<_>>(),
+                vec![SnapshotFileEvent {
+                    source: SnapshotSource::Pi,
+                    paths: vec![transcript],
+                }]
+            );
+            let rescan = requested(&[ListingTrigger::Rescan]);
+            let moved = requested(&[ListingTrigger::DirectoryRename, ListingTrigger::Rescan]);
+            assert_eq!(
+                take_pending_snapshot_paths(SnapshotSource::Codex).list_all,
+                rescan
+            );
+            assert_eq!(
+                take_pending_snapshot_paths(SnapshotSource::ClaudeCode).list_all,
+                moved
+            );
+            assert_eq!(
+                take_pending_snapshot_paths(SnapshotSource::Pi).list_all,
+                rescan
+            );
 
-        defer_listing(SnapshotSource::Pi, moved);
-        request_listing_all(ListingTrigger::Watcher);
-        let pi = take_pending_snapshot_paths(SnapshotSource::Pi).list_all;
-        assert!(pi.requested());
-        assert_eq!(
-            pi,
-            requested(&[
-                ListingTrigger::DirectoryRename,
-                ListingTrigger::Rescan,
-                ListingTrigger::Watcher,
-            ])
-        );
-        assert!(!take_pending_snapshot_paths(SnapshotSource::Pi)
-            .list_all
-            .requested());
-        for source in sources {
-            let _ = take_pending_snapshot_paths(source);
-        }
+            defer_listing(SnapshotSource::Pi, moved);
+            request_listing_all(ListingTrigger::Watcher);
+            let pi = take_pending_snapshot_paths(SnapshotSource::Pi).list_all;
+            assert!(pi.requested());
+            assert_eq!(
+                pi,
+                requested(&[
+                    ListingTrigger::DirectoryRename,
+                    ListingTrigger::Rescan,
+                    ListingTrigger::Watcher,
+                ])
+            );
+            assert!(!take_pending_snapshot_paths(SnapshotSource::Pi)
+                .list_all
+                .requested());
+        });
     }
 
     #[test]
     fn poisoned_pending_mutex_recovers_without_permanently_fencing_sources() {
-        let _guard = pending_state_test_guard();
-        let source = SnapshotSource::Pi;
-        let _ = take_pending_snapshot_paths(source);
-        let poisoned = std::thread::spawn(|| {
-            let _state = pending_snapshot_paths()
-                .lock()
-                .expect("unpoisoned test mutex");
-            panic!("intentional watcher-state poison");
-        })
-        .join();
-        assert!(poisoned.is_err());
+        with_own_pending(|| {
+            let source = SnapshotSource::Pi;
+            let queue = pending_snapshot_paths();
+            let poisoned = std::thread::spawn(move || {
+                let _state = queue.lock().expect("unpoisoned test mutex");
+                panic!("intentional watcher-state poison");
+            })
+            .join();
+            assert!(poisoned.is_err());
 
-        record_pending_snapshot_paths(
-            source,
-            &BTreeSet::from([PathBuf::from("/tmp/recovered-session.jsonl")]),
-        );
-        let recovered = take_pending_snapshot_paths(source);
-        assert_eq!(recovered.paths.len(), 1);
-        assert!(!recovered.overflowed);
+            record_pending_snapshot_paths(
+                source,
+                &BTreeSet::from([PathBuf::from("/tmp/recovered-session.jsonl")]),
+            );
+            let recovered = take_pending_snapshot_paths(source);
+            assert_eq!(recovered.paths.len(), 1);
+            assert!(!recovered.overflowed);
+        });
     }
 }
