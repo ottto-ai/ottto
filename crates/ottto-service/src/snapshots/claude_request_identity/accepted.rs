@@ -64,7 +64,7 @@ impl Serialize for AcceptedBuckets {
         self.0.serialize(encoder)
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AcceptedSession {
     // Required: unkeyed v1 records have no epoch and decode as unknown.
@@ -90,6 +90,37 @@ pub(crate) struct AcceptedSession {
     #[serde(default, rename = "missing", skip_serializing)]
     _missing: Dropped,
 }
+/// Equal hints hold the same value under the same key. `stored` only says
+/// what the session's identity row last held, so a hint read back from its
+/// row equals the one that was written.
+impl PartialEq for AcceptedSession {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            key_epoch,
+            key,
+            stored: _,
+            _last_ack: last_ack,
+            starts,
+            shares,
+            incomplete,
+            _proved: proved,
+            _missing: missing,
+        } = self;
+        (
+            key_epoch, key, last_ack, starts, shares, incomplete, proved, missing,
+        ) == (
+            &other.key_epoch,
+            &other.key,
+            &other._last_ack,
+            &other.starts,
+            &other.shares,
+            &other.incomplete,
+            &other._proved,
+            &other._missing,
+        )
+    }
+}
+impl Eq for AcceptedSession {}
 /// A released field's value: decoded and dropped, never written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Dropped;
@@ -737,6 +768,14 @@ impl AcceptedBuckets {
     /// Every resident session is stored: release them; reads load them again.
     pub(crate) fn release(&mut self) {
         self.0.clear();
+    }
+    /// Fixture: the rows these hints were read from are gone, so every
+    /// resident hint is unstored and the next save writes it.
+    #[cfg(test)]
+    pub(crate) fn forget_stored_for_test(&mut self) {
+        for state in self.0.values_mut() {
+            state.stored = None;
+        }
     }
     /// may have frozen `session`'s bucket at `bucket_start`. Known hints
     /// answer exactly; incomplete hints (whole buckets evicted) or an
