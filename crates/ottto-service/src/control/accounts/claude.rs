@@ -396,7 +396,6 @@ pub(in crate::control) fn remove_claude_account(
     // Registration removal is authoritative; current-slot filtering excludes
     // orphan collection state if best-effort cleanup cannot complete.
     let _ = crate::agent_status::prune_claude_slot_collection_state(slot_id);
-    let _ = crate::claude_upkeep::prune_slot_upkeep_state(slot_id);
     crate::claude_refresher::prune_slot(slot_id);
     let status = complete_claude_registry_mutation(status);
     // The Companion confirms removal from the next status pass, not after the

@@ -1809,7 +1809,6 @@ fn finalize_identity_mode(
                 )
                 .map_err(|error| error.to_string())?;
                 let _ = crate::agent_status::prune_claude_slot_collection_state(&operation.slot_id);
-                let _ = crate::claude_upkeep::prune_slot_upkeep_state(&operation.slot_id);
                 make_quarantine_reusable(&operation)?;
                 complete_identity_operation(
                     operation_id,
@@ -2518,7 +2517,6 @@ fn retire_target_candidate(
         )
         .map_err(|error| error.to_string())?;
         let _ = crate::agent_status::prune_claude_slot_collection_state(&operation.slot_id);
-        let _ = crate::claude_upkeep::prune_slot_upkeep_state(&operation.slot_id);
     }
     if make_reusable {
         make_quarantine_reusable(operation)?;

@@ -48,8 +48,6 @@ Technical notes for contributors about local runtime behavior and contracts.
   attribute running and past sessions to an account.
 - [Cache Observations v1](cache-observations-v1.md): numeric cache evidence from
   transcripts and its upload capability gate.
-- [Claude Worker Outcome Diagnostics](claude-worker-outcome-diagnostics.md): the
-  local diagnostic published by registered Claude slot upkeep.
 - [Scan Index Record Decoding](scan-index-decoding.md): how the persistence
   reader isolates damaged records.
 

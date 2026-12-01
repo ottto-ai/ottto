@@ -291,7 +291,6 @@ mod money_equivalence_tests {
             candidates.into_iter().next().unwrap(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &BTreeMap::new(),
             &BTreeSet::new(),
         );
         let mut expected = full_snapshot("account-a", "org-x", 12);
@@ -356,7 +355,7 @@ mod money_equivalence_tests {
         );
     }
 
-    /// [money] A better default carries only its exact anchor's closed receipt.
+    /// [money] A better default reports its exact anchor's reconnect health.
     #[test]
     fn better_default_closed_receipt() {
         let mut anchor = status("account-a", "org-x", "needs_login");
@@ -381,19 +380,12 @@ mod money_equivalence_tests {
         let uploaded = claude_uploaded_candidate_snapshot(
             candidates.into_iter().next().unwrap(),
             &health,
-            &canonical,
             &states,
             &BTreeSet::new(),
         );
         let mut expected = full_snapshot("account-a", "org-x", 12);
         expected["account"]["claude_anchor_durability"] = json!("anchored");
         expected["account"]["claude_anchor_health"] = json!("reconnect_required");
-        // The receipt's closed vocabulary supplies its text; it keeps the original clock.
-        expected["diagnostics"] = json!([{
-            "code":"claude_slot_worker_needs_login","severity":"warning",
-            "message":"The local worker returned this upkeep outcome; no quota provider check, vendor-command attempt, or current limits observation is implied.","observed_at":"2026-08-05T00:59:00Z",
-            "account_identifier_hash":"account-a","organization_identifier_hash":"org-x"
-        }]);
         emit(
             "claude_status_s04_anchor_receipt",
             input,
@@ -525,13 +517,8 @@ mod money_equivalence_tests {
         ];
         let local = c.snapshot.clone();
         let owned = BTreeSet::from([binding("account-a", "org-y"), binding("account-b", "org-x")]);
-        let uploaded = claude_uploaded_candidate_snapshot(
-            c,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &owned,
-        );
+        let uploaded =
+            claude_uploaded_candidate_snapshot(c, &BTreeMap::new(), &BTreeMap::new(), &owned);
         let p = |a: &str, o: Option<&str>| {
             let mut value = json!({"account_identifier_hash":a,"observed_at":CAPTURED,"provider":"anthropic","auth_mode":"oauth",
                 "billing_channel":"subscription","subscription_product":"claude_max_20x","confidence":"high","billing_identity_confidence":"unknown","is_current":true});
@@ -1652,7 +1639,6 @@ mod money_equivalence_tests {
             let uploaded = claude_uploaded_candidate_snapshot(
                 candidate,
                 &BTreeMap::new(),
-                &BTreeMap::new(),
                 &states,
                 &BTreeSet::new(),
             );
@@ -1681,7 +1667,6 @@ mod money_equivalence_tests {
             let binding = candidate.binding.clone();
             let uploaded = claude_uploaded_candidate_snapshot(
                 candidate,
-                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &states,
                 &BTreeSet::new(),
@@ -1712,7 +1697,6 @@ mod money_equivalence_tests {
         let binding = candidate.binding.clone();
         let uploaded = claude_uploaded_candidate_snapshot(
             candidate,
-            &BTreeMap::new(),
             &BTreeMap::new(),
             &plan_less,
             &BTreeSet::new(),
