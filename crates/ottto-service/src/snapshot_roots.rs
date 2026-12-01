@@ -378,54 +378,57 @@ mod tests {
     /// home does not.
     #[test]
     fn watcher_queues_codex_slot_home_session_writes_only() {
-        let scratch = ScratchDir::new("codex-slot-watch");
-        // FSEvents reports canonical paths (/private for the temp alias).
-        let base = fs::canonicalize(&scratch).unwrap();
-        let slot_home = base.join("codex-accounts/slot/home");
-        let day = slot_home.join("sessions/2026/10/31");
-        fs::create_dir_all(&day).unwrap();
-        let user = base.join("user");
-        let roots = watcher_roots_with(&user, Ok(vec![slot_home.clone()]), &[]).unwrap();
-        assert!(roots.contains(&(SnapshotSource::Codex, slot_home.join("sessions"))));
-        // An unreadable registry keeps the prior watcher's slot roots, and
-        // at start (no prior watcher) the default ones.
-        let unreadable = || -> Result<Vec<PathBuf>> { Err(anyhow::anyhow!("unreadable")) };
-        assert_eq!(
-            watcher_roots_with(&user, unreadable(), &roots).unwrap(),
-            roots
-        );
-        let start = watcher_roots_with(&user, unreadable(), &[]).unwrap();
-        assert_eq!(start, watcher_roots_with(&user, Ok(vec![]), &[]).unwrap());
-        let watcher = crate::snapshot_watcher::watch_snapshot_roots(roots).unwrap();
-        let session = day.join("rollout-2026-10-31T10-00-00-slot.jsonl");
-        let unrelated = slot_home.join("history.jsonl");
-        // Native watcher startup is asynchronous, so keep writing until the
-        // session write is seen; every queued batch must exclude `unrelated`.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no slot session event"
+        crate::snapshot_watcher::with_own_pending(|| {
+            let scratch = ScratchDir::new("codex-slot-watch");
+            // FSEvents reports canonical paths (/private for the temp alias).
+            let base = fs::canonicalize(&scratch).unwrap();
+            let slot_home = base.join("codex-accounts/slot/home");
+            let day = slot_home.join("sessions/2026/10/31");
+            fs::create_dir_all(&day).unwrap();
+            let user = base.join("user");
+            let roots = watcher_roots_with(&user, Ok(vec![slot_home.clone()]), &[]).unwrap();
+            assert!(roots.contains(&(SnapshotSource::Codex, slot_home.join("sessions"))));
+            // An unreadable registry keeps the prior watcher's slot roots, and
+            // at start (no prior watcher) the default ones.
+            let unreadable = || -> Result<Vec<PathBuf>> { Err(anyhow::anyhow!("unreadable")) };
+            assert_eq!(
+                watcher_roots_with(&user, unreadable(), &roots).unwrap(),
+                roots
             );
-            fs::write(&unrelated, "{}\n").unwrap();
-            fs::write(&session, "{}\n").unwrap();
-            match watcher
-                .events
-                .recv_timeout(std::time::Duration::from_millis(250))
-            {
-                Ok(event) if event.source == SnapshotSource::Codex => {
-                    assert!(!event.paths.contains(&unrelated));
-                    if event.paths.contains(&session) {
-                        break;
+            let start = watcher_roots_with(&user, unreadable(), &[]).unwrap();
+            assert_eq!(start, watcher_roots_with(&user, Ok(vec![]), &[]).unwrap());
+            let watcher = crate::snapshot_watcher::watch_snapshot_roots(roots).unwrap();
+            let session = day.join("rollout-2026-10-31T10-00-00-slot.jsonl");
+            let unrelated = slot_home.join("history.jsonl");
+            // Native watcher startup is asynchronous, so keep writing until the
+            // session write is seen; every queued batch must exclude `unrelated`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no slot session event"
+                );
+                fs::write(&unrelated, "{}\n").unwrap();
+                fs::write(&session, "{}\n").unwrap();
+                match watcher
+                    .events
+                    .recv_timeout(std::time::Duration::from_millis(250))
+                {
+                    Ok(event) if event.source == SnapshotSource::Codex => {
+                        assert!(!event.paths.contains(&unrelated));
+                        if event.paths.contains(&session) {
+                            break;
+                        }
                     }
+                    Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(error) => panic!("watch event channel: {error}"),
                 }
-                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(error) => panic!("watch event channel: {error}"),
             }
-        }
-        // The queue is process-wide; leave no scratch hints for other tests.
-        drop(watcher);
-        let _ = crate::snapshot_watcher::take_pending_snapshot_paths(SnapshotSource::Codex);
+            // The hints went to this test's own queue, never other tests' scans.
+            let pending =
+                crate::snapshot_watcher::take_pending_snapshot_paths(SnapshotSource::Codex);
+            assert!(pending.paths.contains(&session));
+        });
     }
 
     #[test]
