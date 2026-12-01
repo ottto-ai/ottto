@@ -4350,14 +4350,12 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
     env.cleanup();
 }
 
-#[path = "tests/a34.rs"]
 mod a34;
 
-#[path = "tests/a2.rs"]
 mod a2;
+mod claude_copies;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
-#[path = "tests/upload_policy_tests.rs"]
 mod upload_policy_tests;
