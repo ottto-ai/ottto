@@ -793,6 +793,7 @@ impl Env {
             deadline: Instant::now() + Duration::from_secs(120),
             resolver,
             repair_left,
+            repair_budget: repair_left,
         };
         let target = capture.map(|capture| UploadTarget {
             uploader: capture,
@@ -1113,6 +1114,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             deadline,
             resolver: &mut resolver,
             repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
             start_verdicts: Default::default(),
         };
         let stats = run_source(&mut run, source, std::slice::from_ref(&env.root), None);
@@ -1927,6 +1929,7 @@ fn scope_key_is_stable_across_worktrees() {
             deadline: Instant::now() + Duration::from_secs(120),
             resolver,
             repair_left: REPAIR_BYTES_PER_DAY,
+            repair_budget: REPAIR_BYTES_PER_DAY,
         };
         run_source(
             &mut run,
@@ -2408,6 +2411,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
             deadline: Instant::now() + Duration::from_secs(120),
             resolver: &mut resolver,
             repair_left: REPAIR_BYTES_PER_DAY,
+            repair_budget: REPAIR_BYTES_PER_DAY,
         };
         run_source(&mut run, Source::Claude, std::slice::from_ref(&root), None)
     };
@@ -2586,8 +2590,11 @@ fn larger_copy_with_the_same_read_bytes_takes_over() {
     env.cleanup();
 }
 
+/// [format] Open calls were capped at 4,096, the oldest dropped. Every call
+/// stays open, through a checkpoint as an earlier build saved it, until it is
+/// answered or closed; its sequence number is kept.
 #[test]
-fn oldest_open_call_is_evicted_first() {
+fn open_calls_stay_until_closed() {
     let mut state = ParseState::default();
     let class = || {
         use crate::composition_kinds::{codex_call, Author, LineCtx, Request1};
@@ -2597,17 +2604,40 @@ fn oldest_open_call_is_evicted_first() {
             "",
         )
     };
-    assert!(!state.open_call("z-first".into(), class()));
-    for n in 0..MAX_OPEN_CALLS - 1 {
-        assert!(!state.open_call(format!("a{n:05}").into(), class()));
+    for n in 0..5000 {
+        state.open_call(format!("c{n:05}").into(), class());
     }
-    assert!(state.open_call("a-last".into(), class()));
-    assert!(!state.open_calls.contains_key("z-first"));
-    assert!(state.open_calls.contains_key("a00000"));
-    // The order survives a checkpoint.
+    state.last_call = Some("c04999".into());
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
-    assert!(state.open_call("b-next".into(), class()));
-    assert!(!state.open_calls.contains_key("a00000"));
+    assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
+    assert_eq!(state.close_calls(), 5000);
+    assert!(state.open_calls.is_empty() && state.last_call.is_none());
+    assert_eq!(state.call_seq, 5000);
+}
+
+/// [behaviour] A Codex call still open when its turn ends is closed; a late
+/// result still counts, without the call's name.
+#[test]
+fn codex_turn_end_closes_open_calls() {
+    let dir = scratch("composition-v2-codex-turn-end");
+    let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec","call_id":"c9","arguments":"{}"}});
+    let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"LATE OUTPUT"}});
+    let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}});
+    let mut answered = codex_sess();
+    answered.extend([call.clone(), output.clone(), end.clone()]);
+    let mut late = codex_sess();
+    late.extend([call, end, output]);
+    let (answered_path, late_path) = (dir.join("answered.jsonl"), dir.join("late.jsonl"));
+    write_records(&answered_path, &answered);
+    write_records(&late_path, &late);
+    let answered = read_whole(Source::Codex, &[&answered_path]);
+    let late = read_whole(Source::Codex, &[&late_path]);
+    assert_eq!(
+        (answered.stats.unanswered_calls, late.stats.unanswered_calls),
+        (0, 1)
+    );
+    assert_eq!(total_tokens(&late.agg), total_tokens(&answered.agg));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -4466,5 +4496,6 @@ mod a2;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
+mod oversized_full_reads;
 #[path = "tests/upload_policy_tests.rs"]
 mod upload_policy_tests;

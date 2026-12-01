@@ -15,7 +15,7 @@
 
 use super::aggregate::{stable_hash, Day, Slot, StoredContribution};
 use super::scope::ScopeInfo;
-use super::{MAX_OPEN_CALLS, STATE_SCHEMA};
+use super::STATE_SCHEMA;
 use crate::composition_kinds::{CallClass, CallShare, ToolKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -456,7 +456,8 @@ impl Checkpoint {
         cold.files = by_day.into_iter().collect();
         let dropped = self.contribution.keep_session_only();
         let folded = self.parse.fold_open_by_kind();
-        !was_cold || dropped || folded
+        let closed = self.parse.close_calls() > 0;
+        !was_cold || dropped || folded || closed
     }
 
     /// Every stored kind and part id is known to this build: the parse
@@ -530,7 +531,7 @@ pub(super) enum SavedItem {
 pub(super) struct OpenCall {
     pub(super) class: CallClass,
     pub(super) items: Vec<SavedItem>,
-    /// Order of arrival, so the oldest open call is the one evicted.
+    /// Order of arrival (kept in the stored form).
     pub(super) seq: u64,
 }
 
@@ -582,21 +583,9 @@ impl ParseState {
         }
     }
 
-    /// Open a call; at `MAX_OPEN_CALLS` the oldest open call is dropped
-    /// first. Returns whether one was dropped.
-    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) -> bool {
-        let mut evicted = false;
-        if self.open_calls.len() >= MAX_OPEN_CALLS && !self.open_calls.contains_key(&id) {
-            let oldest = self
-                .open_calls
-                .iter()
-                .min_by_key(|(_, call)| call.seq)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                self.open_calls.remove(&oldest);
-                evicted = true;
-            }
-        }
+    /// Open a call. It stays open until its result arrives, its turn ends,
+    /// the history is compacted or the file goes cold.
+    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) {
         let seq = self.call_seq;
         self.call_seq += 1;
         self.open_calls.insert(
@@ -607,7 +596,15 @@ impl ParseState {
                 seq,
             },
         );
-        evicted
+    }
+
+    /// Close every open call; returns how many had no result. A result that
+    /// comes later counts without its call's name.
+    pub(super) fn close_calls(&mut self) -> u64 {
+        let unanswered = self.open_calls.len() as u64;
+        self.open_calls.clear();
+        self.last_call = None;
+        unanswered
     }
 
     pub(super) fn note_ts(&mut self, ts: Option<i64>) {

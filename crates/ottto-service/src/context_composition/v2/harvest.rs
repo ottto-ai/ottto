@@ -6,7 +6,8 @@
 //! starts, so a crash never repeats a day. New bytes are read without a cap;
 //! full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY`, newest first, each up to its size when granted,
-//! and the rest wait for a later day (counted). A run stops at
+//! and the rest wait for a later day (counted). A file larger than the whole
+//! budget is read first, alone, on a day nothing else took from it. A run stops at
 //! `RUN_WALL_CAP`; each scope commits on its own, so a cut run never counts
 //! anything twice.
 //!
@@ -529,6 +530,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         deadline: Instant::now() + RUN_WALL_CAP,
         resolver: &mut resolver,
         repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
+        repair_budget: REPAIR_BYTES_PER_DAY,
     };
     for (snapshot_source, source) in source_order(today) {
         if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
@@ -682,7 +684,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} dropped_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} scan_errors={} repair_waiting={} repair_waiting_bytes={} repair_restarted={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -699,7 +701,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         lines.prefix_skipped,
         lines.classifier_skipped,
         lines.bad_lines,
-        lines.dropped_calls,
+        lines.unanswered_calls,
         lines.dropped_items,
         lines.unnamed_files,
         stats.name_lookups_skipped,
@@ -707,7 +709,6 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.scan_errors,
         stats.repair_waiting,
         stats.repair_waiting_bytes,
-        stats.repair_restarted,
         stats.cold_compacted,
         stats.cold_restarted,
         stats.bad_state,
@@ -864,6 +865,8 @@ pub(super) struct Run<'a> {
     pub(super) resolver: &'a mut dyn ScopeResolver,
     /// Full-read bytes left today (shared by the sources).
     pub(super) repair_left: u64,
+    /// The whole day's full-read budget.
+    pub(super) repair_budget: u64,
     pub(super) start_verdicts: crate::snapshots::start_verdict_store::Verdicts,
 }
 
@@ -906,7 +909,6 @@ pub(super) struct SourceStats {
     pub(super) scan_errors: u64,
     pub(super) repair_waiting: u64,
     pub(super) repair_waiting_bytes: u64,
-    pub(super) repair_restarted: u64,
     /// Checkpoints made cold this run (see `Checkpoint::compact`).
     pub(super) cold_compacted: u64,
     /// Cold files rewritten: restarted at their end, not read again.
@@ -1677,12 +1679,23 @@ fn run_source_inner(
         }
     }
 
-    // Full reads waiting for budget, newest first.
+    // Full reads waiting for budget: one larger than the whole day's budget
+    // first, oldest first; then the rest, newest first.
     let mut waiting: Vec<&mut Work> = work
         .iter_mut()
         .filter(|item| index.files.get(&item.key).is_some_and(|pin| pin.waiting))
         .collect();
-    waiting.sort_by_key(|item| std::cmp::Reverse(item.found.stamp));
+    let budget = run.repair_budget;
+    waiting.sort_by(|a, b| {
+        let larger = (a.found.size > budget, b.found.size > budget);
+        larger.1.cmp(&larger.0).then_with(|| {
+            if larger.0 {
+                a.found.stamp.cmp(&b.found.stamp)
+            } else {
+                b.found.stamp.cmp(&a.found.stamp)
+            }
+        })
+    });
     for item in waiting {
         item.mode = grant(run, &mut stats, item.found.size);
         if item.mode == Mode::Full {
@@ -1892,15 +1905,16 @@ fn finish(stats: &mut SourceStats, started: Instant, cpu_started: Option<u64>) {
     };
 }
 
-/// Grant a full read from the budget: read it now, wait, or (larger than a
-/// whole day's budget) restart it at its end.
+/// Grant a full read from the budget: read it now or wait. A file larger
+/// than the whole day's budget is read alone, on a day nothing else has
+/// taken from the budget, so it waits but is never skipped.
 fn grant(run: &mut Run, stats: &mut SourceStats, size: u64) -> Mode {
-    if size > REPAIR_BYTES_PER_DAY {
-        stats.repair_restarted += 1;
-        return Mode::RestartAtEnd;
-    }
     if size <= run.repair_left {
         run.repair_left -= size;
+        return Mode::Full;
+    }
+    if size > run.repair_budget && run.repair_left == run.repair_budget && run.repair_left > 0 {
+        run.repair_left = 0;
         return Mode::Full;
     }
     stats.repair_waiting += 1;
@@ -2341,7 +2355,8 @@ fn read_file(
         }
         checkpoint.compact();
         if mode == Mode::Full {
-            run.repair_left += reserved.take().unwrap_or(0);
+            // A file larger than the budget took only the whole budget.
+            run.repair_left += reserved.take().unwrap_or(0).min(run.repair_budget);
         }
         mode = Mode::RestartAtEnd;
     }

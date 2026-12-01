@@ -80,19 +80,11 @@ const COPIED_SLACK_SECS: i64 = 60;
 /// Pins and checkpoints of files gone this long are dropped.
 const FORGET_MISSING_DAYS: i32 = 30;
 
-// Caps.
-const MAX_FILES_PER_DAY: usize = 1000;
-const MAX_ALL_FILES: usize = 2000;
-const MAX_ALL_TOOLS: usize = 500;
-const MAX_OPEN_CALLS: usize = 4096;
-const MAX_ITEMS_PER_CALL: usize = 32;
-
 // Upload.
 const UPLOAD_TOP_FILES: usize = 100;
 const UPLOAD_TOP_SESSIONS: usize = 50;
 const UPLOAD_TOP_TOOLS: usize = 20;
 const UPLOAD_TOP_SERVERS: usize = 10;
-const UPLOAD_MAX_PARTS: usize = 48;
 const MAX_TOOL_LABEL_CHARS: usize = 64;
 /// Re-upload at least this often when nothing changed.
 const UPLOAD_STALENESS_SECS: i64 = 7 * 24 * 60 * 60;

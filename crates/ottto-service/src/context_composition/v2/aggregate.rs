@@ -8,7 +8,7 @@
 //! compaction. That equals counting, for each line, the requests after it
 //! and before the next compaction, and it can stop and resume at any line.
 
-use super::{KEEP_DAYS, MAX_ALL_FILES, MAX_ALL_TOOLS, MAX_FILES_PER_DAY, PERIOD_DAYS};
+use super::{KEEP_DAYS, PERIOD_DAYS};
 use crate::composition_kinds::{Kind, Part};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -351,8 +351,8 @@ type SessionTools = BTreeMap<(Day, Box<str>), (Kind, u64)>;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct SessionTotals {
-    /// Complete forward-only tool attribution; absent on pre-upgrade sessions
-    /// or after a bound is reached. Never reconstruct it by rereading files.
+    /// Complete forward-only tool attribution; absent on sessions an earlier
+    /// build counted without it. Never reconstruct it by rereading files.
     pub(super) tools: Option<SessionTools>,
     /// Earliest line of the session's transcripts, unix seconds.
     pub(super) started: Option<i64>,
@@ -380,14 +380,11 @@ impl SessionTotals {
 /// period, the daily rows keep `KEEP_DAYS`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Aggregate {
-    /// Derived, never persisted: cap additional per-session attribution across
-    /// the scope, including a read's uncommitted delta.
-    pub(super) tracked_tool_rows: usize,
     pub(super) days: BTreeMap<(Day, Kind), Bucket>,
     pub(super) day_parts: BTreeMap<(Day, Slot), Bucket>,
     pub(super) all_parts: BTreeMap<Slot, Bucket>,
     pub(super) day_files: BTreeMap<(Day, FileKey), FileTotals>,
-    /// All-history file totals, capped (approximate past the cap).
+    /// All-history file totals.
     pub(super) all_files: BTreeMap<FileKey, FileTotals>,
     pub(super) day_tools: BTreeMap<(Day, Box<str>), ToolTotals>,
     pub(super) all_tools: BTreeMap<Box<str>, ToolTotals>,
@@ -467,10 +464,11 @@ pub(super) struct Sink<'a> {
 
 impl Sink<'_> {
     fn session_totals(&mut self, session: &str) -> &mut SessionTotals {
-        let track = self.base.sessions.get(session).map_or(
-            self.base.sessions.len() + self.agg.sessions.len() < 256,
-            |totals| totals.tools.is_some(),
-        );
+        let track = self
+            .base
+            .sessions
+            .get(session)
+            .is_none_or(|totals| totals.tools.is_some());
         self.agg
             .sessions
             .entry(session.into())
@@ -587,24 +585,11 @@ impl Sink<'_> {
         if tool.is_empty() || !self.window.contains(day) {
             return;
         }
-        let used = self.base.tracked_tool_rows + self.agg.tracked_tool_rows;
-        let totals = self.session_totals(session);
-        let mut added = 0;
-        let mut removed = 0;
-        if let Some(tools) = &mut totals.tools {
-            let key = (day, Box::<str>::from(tool));
-            let new = !tools.contains_key(&key);
-            if tool.chars().count() > 64 || (new && (tools.len() >= 128 || used >= 8192)) {
-                removed = tools.len();
-                totals.tools = None;
-            } else {
-                added = usize::from(new);
-                let entry = tools.entry(key).or_insert((kind, 0));
-                entry.0 = kind;
-                entry.1 += tokens;
-            }
+        if let Some(tools) = &mut self.session_totals(session).tools {
+            let entry = tools.entry((day, tool.into())).or_insert((kind, 0));
+            entry.0 = kind;
+            entry.1 += tokens;
         }
-        self.agg.tracked_tool_rows = self.agg.tracked_tool_rows + added - removed;
         let calls = u64::from(call);
         let share = self
             .contribution
@@ -695,7 +680,6 @@ impl Aggregate {
                     tools: totals.tools.as_ref().map(|_| BTreeMap::new()),
                     ..SessionTotals::default()
                 });
-            let old_rows = into.tools.as_ref().map_or(0, BTreeMap::len);
             match (&mut into.tools, totals.tools) {
                 (Some(into), Some(tools)) => {
                     for (key, (kind, tokens)) in tools {
@@ -706,15 +690,6 @@ impl Aggregate {
                 }
                 _ => into.tools = None,
             }
-            if into.tools.as_ref().is_some_and(|tools| tools.len() > 128) {
-                into.tools = None;
-            }
-            let new_rows = into.tools.as_ref().map_or(0, BTreeMap::len);
-            if self.tracked_tool_rows - old_rows + new_rows > 8192 {
-                into.tools = None;
-            }
-            self.tracked_tool_rows =
-                self.tracked_tool_rows - old_rows + into.tools.as_ref().map_or(0, BTreeMap::len);
             if let Some(ts) = totals.started {
                 into.started = Some(into.started.map_or(ts, |started| started.min(ts)));
             }
@@ -785,14 +760,12 @@ impl Aggregate {
             .and_then(|session| self.sessions.get_mut(session))
         {
             if let Some(tools) = &mut totals.tools {
-                let old_rows = tools.len();
                 for (key, (_, tokens)) in &share.tools {
                     if let Some((_, value)) = tools.get_mut(key) {
                         *value = value.saturating_sub(*tokens);
                     }
                 }
                 tools.retain(|_, (_, tokens)| *tokens > 0);
-                self.tracked_tool_rows -= old_rows - tools.len();
             }
             for ((day, kind), tokens) in &share.sessions {
                 if let Ok(at) = totals.days.binary_search_by_key(day, |row| row.0) {
@@ -807,14 +780,13 @@ impl Aggregate {
             }
             totals.days.retain(|(_, kinds)| !kinds.is_empty());
             if totals.days.is_empty() {
-                self.tracked_tool_rows -= totals.tools.as_ref().map_or(0, BTreeMap::len);
                 self.sessions
                     .remove(share.session.as_deref().unwrap_or_default());
             }
         }
     }
 
-    /// Drop what fell out of the window and trim the capped maps.
+    /// Drop what fell out of the window.
     pub(super) fn prune(&mut self, window: Window) {
         let floor = window.floor;
         let period = window.period_floor;
@@ -831,15 +803,6 @@ impl Aggregate {
             totals.days.retain(|(day, _)| *day >= floor);
             !totals.days.is_empty()
         });
-        self.tracked_tool_rows = self
-            .sessions
-            .values()
-            .filter_map(|totals| totals.tools.as_ref())
-            .map(BTreeMap::len)
-            .sum();
-        trim_per_day_files(&mut self.day_files, MAX_FILES_PER_DAY);
-        trim_by_tokens(&mut self.all_files, MAX_ALL_FILES, |totals| totals.tokens);
-        trim_by_tokens(&mut self.all_tools, MAX_ALL_TOOLS, |totals| totals.tokens);
     }
 
     /// Bytes held, approximately (for the run's memory figure).
@@ -872,40 +835,6 @@ impl Aggregate {
             * ROW
             + (self.day_files.len() + self.all_files.len()) * (ROW + 64)
             + sessions
-    }
-}
-
-fn trim_per_day_files(map: &mut BTreeMap<(Day, FileKey), FileTotals>, cap: usize) {
-    let mut per_day: BTreeMap<Day, Vec<(u64, FileKey)>> = BTreeMap::new();
-    for ((day, key), totals) in map.iter() {
-        per_day
-            .entry(*day)
-            .or_default()
-            .push((totals.tokens, key.clone()));
-    }
-    for (day, mut entries) in per_day {
-        if entries.len() <= cap {
-            continue;
-        }
-        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, key) in entries.into_iter().skip(cap) {
-            map.remove(&(day, key));
-        }
-    }
-}
-
-fn trim_by_tokens<K: Ord + Clone, V>(
-    map: &mut BTreeMap<K, V>,
-    cap: usize,
-    tokens: impl Fn(&V) -> u64,
-) {
-    if map.len() <= cap {
-        return;
-    }
-    let mut entries: Vec<(u64, K)> = map.iter().map(|(k, v)| (tokens(v), k.clone())).collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, key) in entries.into_iter().skip(cap) {
-        map.remove(&key);
     }
 }
 
@@ -1343,17 +1272,14 @@ impl StoredAggregate {
                 },
             );
         }
-        for (id, tools) in self.session_tools.into_iter().take(256) {
-            if tools.len() <= 128 && agg.tracked_tool_rows + tools.len() <= 8192 {
-                if let Some(totals) = agg.sessions.get_mut(&id) {
-                    agg.tracked_tool_rows += tools.len();
-                    totals.tools = Some(
-                        tools
-                            .into_iter()
-                            .map(|(day, tool, Id(kind), tokens)| ((day, tool), (kind, tokens)))
-                            .collect(),
-                    );
-                }
+        for (id, tools) in self.session_tools {
+            if let Some(totals) = agg.sessions.get_mut(&id) {
+                totals.tools = Some(
+                    tools
+                        .into_iter()
+                        .map(|(day, tool, Id(kind), tokens)| ((day, tool), (kind, tokens)))
+                        .collect(),
+                );
             }
         }
         agg.day_generation = self.day_generation.into_iter().collect();
