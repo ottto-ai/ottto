@@ -43,6 +43,7 @@ HEAD_ONLY_FIXTURES = (
     "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
     "claude_copy_decision_rows",
     "claude_mcp_session_start",
+    "codex_gpt_6_2_long_context",
     "claude_status_s01_default_only",
     "claude_status_s02_lexical_tie",
     "claude_status_s03_health_first",
@@ -119,6 +120,7 @@ HEAD_ONLY_FIXTURES = (
     "claude_status_s26_background_off",
     "claude_status_s26_saved_only",
     "claude_status_s26_consented_pass",
+    "claude_status_s22_degraded_raw_ids",
 )
 
 # Every cycle each fixed row runs.
