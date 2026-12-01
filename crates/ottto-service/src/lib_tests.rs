@@ -54,10 +54,9 @@ mod tests {
     use ottto_protocol::StableProblemCode;
     use ottto_protocol::PROTOCOL_VERSION;
     use ottto_protocol::{
-        AccountBindingState, AgentDiagnosticSeverity, AgentStatusDiagnostic,
-        DetectedUseTokenSample, HealthGrade, LocalAccountOrganization, LocalHealthContractFixture,
-        LocalHealthOverallState, LocalHealthSourceState, OperatingSystem, SourceConfigState,
-        SourceState,
+        AccountBindingState, AgentDiagnosticSeverity, AgentStatusDiagnostic, HealthGrade,
+        LocalAccountOrganization, LocalHealthContractFixture, LocalHealthOverallState,
+        LocalHealthSourceState, OperatingSystem, SourceConfigState, SourceState,
     };
     use serial_test::serial;
     use std::path::Path;
