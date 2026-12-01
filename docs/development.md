@@ -39,8 +39,10 @@ team, macOS platform, Developer ID type, keychain group, a validity of more than
 365 days and that it lists the certificate that signed the app;
 `syspolicy_check notary-submission` runs when it is available. After stapling,
 `macos_notarize.sh` runs `syspolicy_check distribution`, and the stable release
-gate repeats the signing and profile checks. Bundled helpers carry no
-entitlements.
+gate repeats the signing and profile checks. The bundled CLI and service carry
+no entitlements, and both checks confirm that. Sparkle's helpers keep their
+existing signing: `Downloader.xpc` preserves its own entitlements, and none of
+them receives the Companion's release entitlements.
 
 ## Two Workspaces
 

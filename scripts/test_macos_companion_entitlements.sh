@@ -212,7 +212,19 @@ case "$target" in
 esac
 exit 0
 CODESIGN
-chmod +x "$FAKE_BIN/security" "$FAKE_BIN/codesign"
+# shasum: the real one, unless FIXTURE_SHASUM makes it fail, print nothing or
+# print something that is not a SHA-256.
+REAL_SHASUM="$(command -v shasum)"
+cat >"$FAKE_BIN/shasum" <<SHASUM
+#!/usr/bin/env bash
+case "\${FIXTURE_SHASUM:-}" in
+  fail) exit 1 ;;
+  empty) exit 0 ;;
+  short) printf 'abc123  %s\\n' "\${*: -1}"; exit 0 ;;
+esac
+exec "$REAL_SHASUM" "\$@"
+SHASUM
+chmod +x "$FAKE_BIN/security" "$FAKE_BIN/codesign" "$FAKE_BIN/shasum"
 fake_app="$TMP_DIR/Fake.app"
 mkdir -p "$fake_app/Contents/Helpers"
 printf 'profile bytes' >"$fake_app/Contents/embedded.provisionprofile"
@@ -241,6 +253,25 @@ expect_signed_failure() {
     fail "the signed app check did not explain $name: $(cat "$TMP_DIR/signed.err")"
 }
 LEAF_FIXTURE="another-leaf" expect_signed_failure "another signing certificate" "signing certificate is not listed"
+# A hash that fails or prints no SHA-256 must not drop the signing-certificate match.
+for mode in fail empty short; do
+  FIXTURE_SHASUM="$mode" expect_signed_failure "a leaf hash that is $mode" \
+    "SHA-256 of the certificate that signed Ottto.app"
+  if PATH="$FAKE_BIN:$PATH" FIXTURE_LEAF="$LEAF_BYTES" FIXTURE_SHASUM="$mode" \
+    ottto_macos_signing_leaf_sha256 "$fake_app" >"$TMP_DIR/leaf.out" 2>/dev/null; then
+    fail "the leaf hash must fail when shasum is $mode"
+  fi
+  [[ ! -s "$TMP_DIR/leaf.out" ]] || fail "the leaf hash printed output when shasum is $mode"
+done
+[[ "$(PATH="$FAKE_BIN:$PATH" FIXTURE_LEAF="$LEAF_BYTES" ottto_macos_signing_leaf_sha256 "$fake_app")" == "$LEAF_SHA" ]] ||
+  fail "the leaf hash must print the signing certificate's SHA-256"
+for bad in "" "abc123" "$(printf '%s' "$LEAF_SHA" | tr a-f A-F)"; do
+  if PATH="$FAKE_BIN:$PATH" FIXTURE_DECODED_PROFILE="$TMP_DIR/profile.plist" \
+    ottto_macos_check_companion_profile "$fake_app/Contents/embedded.provisionprofile" "$bad" 2>"$TMP_DIR/leaf.err"; then
+    fail "the profile wrapper must reject a signing leaf of '$bad'"
+  fi
+  grep -Fq "missing or malformed" "$TMP_DIR/leaf.err" || fail "the profile wrapper did not explain the leaf '$bad'"
+done
 APP_ENTITLEMENTS_FIXTURE="$valid" expect_signed_failure "the ad-hoc entitlements" "exactly the Companion release entitlements"
 HELPER_ENTITLEMENTS_FIXTURE="$valid" expect_signed_failure "helper entitlements" "Bundled helpers must not carry entitlements"
 printf 'other profile bytes' >"$TMP_DIR/other.provisionprofile"
