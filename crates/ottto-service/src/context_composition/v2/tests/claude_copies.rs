@@ -194,6 +194,7 @@ fn store_under_earlier_key(env: &Env, key: &str, earlier: &str) {
         .save_shard(&path, shard_id(earlier), generation)
         .unwrap();
     save_scope(&path, Source::Claude, &scope).unwrap();
+    scope.clean_shards(&path);
 }
 
 /// [format] A pin and checkpoint stored under an earlier key rule keep that
@@ -217,8 +218,10 @@ fn new_build_reads_previous_writer_index_with_an_earlier_key() {
     let other = env
         .root
         .join("p/s2/subagents/workflows/wf-other/agent-x.jsonl");
-    write_records(&other, &claude_turn(&cwd, now.date(), 4));
-    let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
+    // Written on the day of the next scan: its own records, not copies.
+    let second_scan = now + time::Duration::days(1);
+    write_records(&other, &claude_turn(&cwd, second_scan.date(), 4));
+    let stats = env.run(Source::Claude, second_scan, None);
     assert_eq!(
         stats.bytes_new,
         (body(&second).len() as u64) + fs::metadata(&other).unwrap().len()
