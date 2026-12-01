@@ -1,3 +1,4 @@
+use super::super::{FirstRequestParts, SealedCodexStart, SessionStartState};
 use super::*;
 
 fn text(byte: u8, units: u64, tokens: u64) -> SystemText {
@@ -21,7 +22,11 @@ fn passing() -> (Provisional, SealInputs) {
         input_closed: true,
         pairing: Pairing {
             ui: Some((1_000, 600)),
-            native: Some((1_000, 600, [9; 32])),
+            native: Some(NativeHalf {
+                input: 1_000,
+                cached: 600,
+                response: [9; 32],
+            }),
             turn: Some(42),
             fenced: false,
         },
@@ -31,7 +36,6 @@ fn passing() -> (Provisional, SealInputs) {
         request0: Some((1_000, 600)),
         first_turn: Some(1_000),
         chars: Some([400, 120, 80, 40, 160, 20, 60]),
-        meter_failed: false,
         legacy_breakdown: Some(Breakdown {
             uncached_input: 400,
             cache_read: 600,
@@ -62,7 +66,7 @@ fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_breakdown() {
         let (mut open, mut inputs) = passing();
         match change {
             0 => open.pairing.fenced = true,
-            1 => open.pairing.native = Some((1_000, 599, [9; 32])),
+            1 => open.pairing.native.as_mut().unwrap().cached = 599,
             2 => inputs.request0 = Some((1_001, 600)),
             3 => inputs.first_turn = Some(999),
             _ => open.pairing.native = None,
@@ -81,10 +85,8 @@ fn precedence_keeps_the_lowest_reason() {
         open.seal(&inputs).outcome,
         Outcome::Reason(Reason::OriginatorGated)
     );
-    let mut failed = SealInputs {
-        meter_failed: true,
-        ..inputs
-    };
+    open.meter_failed = true;
+    let mut failed = inputs;
     assert_eq!(
         open.seal(&failed).outcome,
         Outcome::Reason(Reason::MeterUnavailable)
@@ -231,6 +233,271 @@ fn the_header_matches_the_floor_readers_rules() {
     );
 }
 
+// Frozen layout-1 writer from commit cea9a6d.
+mod previous_writer {
+    use super::*;
+
+    const KIND_OPEN: u8 = 0;
+    const KIND_GROUP: u8 = 1;
+    const KIND_REASON: u8 = 2;
+
+    fn put_system(e: &mut Enc<'_>, text: &Option<SystemText>) -> Result<(), Refuse> {
+        text.is_some().put(e)?;
+        if let Some(text) = text {
+            e.raw(&text.digest)?;
+            text.units.put(e)?;
+            text.tokens.put(e)?;
+        }
+        Ok(())
+    }
+
+    fn put_parts(e: &mut Enc<'_>, parts: &[u64; TOKEN_PARTS]) -> Result<(), Refuse> {
+        parts.iter().try_for_each(|part| e.varint(*part))
+    }
+
+    fn put_proof(e: &mut Enc<'_>, proof: &OpeningProof) -> Result<(), Refuse> {
+        e.raw(&proof.response)?;
+        e.varint(proof.first_turn)?;
+        put_parts(e, &proof.chars)?;
+        proof.blocks.put(e)?;
+        e.raw(&[proof.route])
+    }
+
+    fn put_outcome(e: &mut Enc<'_>, outcome: &Outcome) -> Result<(), Refuse> {
+        match outcome {
+            Outcome::Group(parts) => {
+                e.raw(&[KIND_GROUP])?;
+                put_parts(e, parts)
+            }
+            Outcome::Reason(reason) => e.raw(&[KIND_REASON, *reason as u8]),
+        }
+    }
+
+    fn put_header(tokens: CodexStartTokens, e: &mut Enc<'_>) -> Result<(), Refuse> {
+        let (seal, request1, breakdown) = match tokens {
+            CodexStartTokens::Open(_) => (0u8, 0u8, None),
+            CodexStartTokens::Sealed(sealed) => match sealed.breakdown {
+                Some(breakdown) => (1, 1, Some(breakdown)),
+                None => (1, 2, None),
+            },
+            CodexStartTokens::Unknown
+            | CodexStartTokens::RestoredV1
+            | CodexStartTokens::Seeded(_) => {
+                return Err(Refuse::NonEmpty("CodexStartTokens.unstored"));
+            }
+        };
+        e.raw(&[seal, request1])?;
+        breakdown.is_some().put(e)?;
+        if let Some(breakdown) = breakdown {
+            breakdown.uncached_input.put(e)?;
+            breakdown.cache_read.put(e)?;
+            None::<u64>.put(e)?;
+            None::<u64>.put(e)?;
+        }
+        Ok(())
+    }
+
+    fn put_state(tokens: CodexStartTokens, e: &mut Enc<'_>) -> Result<(), Refuse> {
+        match tokens {
+            CodexStartTokens::Open(open) => {
+                e.raw(&[KIND_OPEN])?;
+                open.reason.map_or(0, |reason| reason as u8).put(e)?;
+                e.raw(&[
+                    u8::from(open.counting) | (u8::from(open.meter_failed) << 1),
+                    u8::from(open.metadata_tested),
+                    open.route,
+                    open.logged_copies,
+                    u8::from(open.input_closed),
+                ])?;
+                put_parts(e, &open.parts)?;
+                open.blocks.put(e)?;
+                put_system(e, &open.metadata)?;
+                put_system(e, &open.logged)?;
+                open.model.put(e)?;
+                let pairing = &open.pairing;
+                pairing.ui.map(|(i, c)| [i, c]).put(e)?;
+                pairing.native.is_some().put(e)?;
+                if let Some(NativeHalf {
+                    input,
+                    cached,
+                    response,
+                }) = pairing.native
+                {
+                    input.put(e)?;
+                    cached.put(e)?;
+                    e.raw(&response)?;
+                }
+                pairing.turn.put(e)?;
+                pairing.fenced.put(e)?;
+                match open.prior {
+                    Prior::None => e.raw(&[0]),
+                    Prior::V1(identity) => {
+                        e.raw(&[1])?;
+                        identity.put(e)
+                    }
+                    Prior::Sealed(proof, outcome) => {
+                        e.raw(&[2])?;
+                        put_proof(e, &proof)?;
+                        put_outcome(e, &outcome)
+                    }
+                }
+            }
+            CodexStartTokens::Sealed(sealed) => {
+                put_outcome(e, &sealed.outcome)?;
+                put_proof(e, &sealed.proof)?;
+                sealed.system_chars.put(e)?;
+                e.raw(&[sealed.system_source as u8])
+            }
+            CodexStartTokens::Unknown
+            | CodexStartTokens::RestoredV1
+            | CodexStartTokens::Seeded(_) => Err(Refuse::NonEmpty("CodexStartTokens.unstored")),
+        }
+    }
+
+    pub(super) fn extension(tokens: CodexStartTokens) -> Vec<u8> {
+        Enc::count_write(usize::MAX, |e| {
+            e.varint(1)?;
+            put_header(tokens, e)?;
+            let state = Enc::count_write(usize::MAX, |e| put_state(tokens, e))?;
+            e.len_prefixed(&state)
+        })
+        .unwrap()
+    }
+}
+
+fn layout_one_token_states() -> [CodexStartTokens; 7] {
+    let (open, inputs) = passing();
+    let group = open.seal(&inputs);
+    let mut populated = Provisional {
+        reason: Some(Reason::OriginatorGated),
+        counting: false,
+        meter_failed: true,
+        route: 2,
+        parts: [0, 1, 127, 128, 256, 5, 10_000],
+        blocks: 0xf123_4567_89ab_cdef,
+        metadata: Some(text(7, 400, 0)),
+        logged: Some(text(9, 0, 500)),
+        logged_copies: u8::MAX,
+        model: Some(0),
+        ..open
+    };
+    populated.pairing.fenced = true;
+    populated.pairing.turn = Some(0);
+    populated.pairing.native.as_mut().unwrap().response = std::array::from_fn(|i| (i * 7) as u8);
+    let reason = Sealed {
+        outcome: Outcome::Reason(Reason::OriginatorGated),
+        system_source: SystemSource::Metadata,
+        ..group
+    };
+    [
+        CodexStartTokens::Open(Provisional::default()),
+        CodexStartTokens::Open(populated),
+        CodexStartTokens::Open(Provisional {
+            prior: Prior::V1(513),
+            ..populated
+        }),
+        CodexStartTokens::Open(Provisional {
+            prior: Prior::Sealed(group.proof, group.outcome),
+            ..populated
+        }),
+        CodexStartTokens::Sealed(group),
+        CodexStartTokens::Sealed(reason),
+        CodexStartTokens::Sealed(Sealed {
+            breakdown: None,
+            outcome: Outcome::Reason(Reason::Request1Unproven),
+            proof: OpeningProof::default(),
+            ..reason
+        }),
+    ]
+}
+
+fn stored_extension(start: &SessionStartState) -> Vec<u8> {
+    Enc::count_write(usize::MAX, |e| start.put_sealed_codex_start(e)).unwrap()
+}
+
+/// [format] The layout-1 writer and reader agree with the previous writer's bytes.
+#[test]
+fn previous_writer_layout_one_token_states_decode_and_reencode_byte_identically() {
+    for tokens in layout_one_token_states() {
+        let extension = previous_writer::extension(tokens);
+        let expected = Enc::count_write(usize::MAX, |e| e.len_prefixed(&extension)).unwrap();
+        let mut start = SessionStartState::default();
+        start.set_codex_tokens_for_test(tokens);
+        assert_eq!(stored_extension(&start), expected, "{tokens:?}");
+        let mut restored = SessionStartState::default();
+        restored.take_codex_prelude_extension(&extension).unwrap();
+        assert_eq!(restored.codex_tokens_for_test(), tokens);
+        assert_eq!(stored_extension(&restored), expected, "{tokens:?}");
+    }
+}
+
+// Frozen reader from v0.1.268 crates/ottto-service/src/snapshots/session_start.rs:868–900.
+fn floor_extension(extension: &[u8]) -> Result<(u64, u8, u8, Option<SealedCodexStart>), Corrupt> {
+    let mut d = Dec::new(extension);
+    let layout = d.varint()?;
+    let (seal, request1) = (d.raw(1)?[0], d.raw(1)?[0]);
+    if layout == 0 || !matches!((seal, request1), (0, 0) | (1, 1) | (1, 2)) {
+        return Err(Corrupt);
+    }
+    let first_request = if bool::take(&mut d)? {
+        Some(FirstRequestParts {
+            uncached_input: Durable::take(&mut d)?,
+            cache_read: Durable::take(&mut d)?,
+            cache_write_5m: Durable::take(&mut d)?,
+            cache_write_1h: Durable::take(&mut d)?,
+        })
+    } else {
+        None
+    };
+    if first_request.is_some() != (request1 == 1) {
+        return Err(Corrupt);
+    }
+    if layout == 1 {
+        d.len_prefixed()?;
+        d.finish()?;
+    }
+    let kept = (seal == 1).then(|| SealedCodexStart {
+        extension: extension.to_vec(),
+        first_request,
+    });
+    Ok((layout, seal, request1, kept))
+}
+
+/// [format] The published reader keeps sealed bytes and drops provisional extensions.
+#[test]
+fn layout_one_token_states_pass_the_v0_1_268_reader() {
+    for tokens in layout_one_token_states() {
+        let mut start = SessionStartState::default();
+        start.set_codex_tokens_for_test(tokens);
+        let bytes = stored_extension(&start);
+        let mut d = Dec::new(&bytes);
+        let extension = d.len_prefixed().unwrap();
+        d.finish().unwrap();
+        let expected = match tokens {
+            CodexStartTokens::Open(_) => (1, 0, 0, None),
+            CodexStartTokens::Sealed(sealed) => {
+                let first_request = sealed.breakdown.map(|breakdown| FirstRequestParts {
+                    uncached_input: breakdown.uncached_input,
+                    cache_read: breakdown.cache_read,
+                    cache_write_5m: None,
+                    cache_write_1h: None,
+                });
+                (
+                    1,
+                    1,
+                    if first_request.is_some() { 1 } else { 2 },
+                    Some(SealedCodexStart {
+                        extension: extension.to_vec(),
+                        first_request,
+                    }),
+                )
+            }
+            other => panic!("unexpected stored state: {other:?}"),
+        };
+        assert_eq!(floor_extension(extension), Ok(expected), "{tokens:?}");
+    }
+}
+
 #[test]
 fn a_state_that_disagrees_with_its_header_is_corrupt() {
     let (open, inputs) = passing();
@@ -255,6 +522,29 @@ fn a_state_that_disagrees_with_its_header_is_corrupt() {
     assert!(CodexStartTokens::take_state(0, None, &flags).is_ok());
     flags[2] = 4;
     assert_eq!(CodexStartTokens::take_state(0, None, &flags), Err(Corrupt));
+
+    let empty = previous_writer::extension(CodexStartTokens::Open(Provisional::default()));
+    assert_eq!(empty, [&[1, 0, 0, 0, 23][..], &[0; 23][..]].concat());
+    let mut start = SessionStartState::default();
+    for (offset, byte) in [(0, 3), (1, 127), (3, 2), (4, 3), (6, 2), (22, 3)] {
+        let mut extension = empty.clone();
+        extension[5 + offset] = byte;
+        assert_eq!(start.take_codex_prelude_extension(&extension), Err(Corrupt));
+    }
+    let mut long_tag = empty.clone();
+    long_tag[4] += 1;
+    // The metadata option takes a raw discriminator, so an overlong zero is invalid.
+    long_tag[20] = 0x80;
+    long_tag.insert(21, 0);
+    assert_eq!(start.take_codex_prelude_extension(&long_tag), Err(Corrupt));
+
+    let mut short_state = empty.clone();
+    short_state[4] += 1;
+    let mut trailing = empty;
+    trailing.push(0);
+    for extension in [short_state, trailing] {
+        assert_eq!(start.take_codex_prelude_extension(&extension), Err(Corrupt));
+    }
 }
 
 #[test]
