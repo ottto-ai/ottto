@@ -117,7 +117,8 @@ ottto_macos_check_companion_release_entitlements() {
 # ottto_macos_check_companion_profile <profile> [<signing leaf sha256>]
 # Decodes a Developer ID provisioning profile and checks that it authorizes the
 # release entitlements: App ID, team, all devices, the keychain group, more
-# than a year left and, when given, the signing certificate.
+# than a year left and, when given, the signing certificate. A second argument
+# that is not 64 lowercase hex digits (an empty one too) fails the check.
 ottto_macos_check_companion_profile() {
   local profile="${1:-}"
   local leaf="${2:-}"
@@ -127,13 +128,17 @@ ottto_macos_check_companion_profile() {
     echo "Companion provisioning profile is missing" >&2
     return 1
   fi
+  if [[ $# -ge 2 && ! "$leaf" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "The signing certificate's SHA-256 is missing or malformed; the profile cannot be matched to it" >&2
+    return 1
+  fi
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ottto-profile.XXXXXX")" || return 1
   if ! security cms -D -i "$profile" >"$work/profile.plist" 2>/dev/null || [[ ! -s "$work/profile.plist" ]]; then
     echo "Companion provisioning profile could not be decoded with security cms -D" >&2
     rm -rf "$work"
     return 1
   fi
-  if [[ -n "$leaf" ]]; then
+  if [[ $# -ge 2 ]]; then
     leaf_args=(--leaf-sha256 "$leaf")
   fi
   python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --decoded "$work/profile.plist" \
@@ -143,15 +148,20 @@ ottto_macos_check_companion_profile() {
   return "$rc"
 }
 
-# SHA-256 of the leaf certificate (DER) that signed a code path.
+# SHA-256 of the leaf certificate (DER) that signed a code path: prints 64
+# lowercase hex digits and returns 0, or prints nothing and returns 1 (no
+# certificate, a failed hash or output that is not a SHA-256).
 ottto_macos_signing_leaf_sha256() {
   local code="${1:-}"
-  local work rc=0
+  local work digest="" rc=1
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ottto-leaf.XXXXXX")" || return 1
-  if codesign -d --extract-certificates="$work/cert" "$code" >/dev/null 2>&1 && [[ -s "$work/cert0" ]]; then
-    shasum -a 256 "$work/cert0" | awk '{print $1}'
-  else
-    rc=1
+  if codesign -d --extract-certificates="$work/cert" "$code" >/dev/null 2>&1 && [[ -s "$work/cert0" ]] &&
+    digest="$(shasum -a 256 "$work/cert0" 2>/dev/null)"; then
+    digest="${digest%% *}"
+    if [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+      printf '%s\n' "$digest"
+      rc=0
+    fi
   fi
   rm -rf "$work"
   return "$rc"
@@ -181,8 +191,8 @@ ottto_macos_check_signed_companion_release() {
     echo "The embedded provisioning profile is not the committed Companion profile" >&2
     return 1
   fi
-  if ! leaf="$(ottto_macos_signing_leaf_sha256 "$app")"; then
-    echo "Could not read the certificate that signed Ottto.app" >&2
+  if ! leaf="$(ottto_macos_signing_leaf_sha256 "$app")" || [[ ! "$leaf" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Could not read the SHA-256 of the certificate that signed Ottto.app" >&2
     return 1
   fi
   if ! ottto_macos_check_companion_profile "$embedded" "$leaf"; then

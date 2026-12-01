@@ -291,11 +291,17 @@ digest and counts, never a literal.
   tagged `owner+signer:`, because the decoded disk has no per-file exception.
 - The Developer ID provisioning profile at
   `Ottto.app/Contents/embedded.provisionprofile` names the signer in its team
-  name and certificate. `signer:` and `owner+signer:` literals in it, raw and
-  decoded with `security cms -D`, are not reported only when the app's own
-  signature (which seals the profile) verified and the decoded profile lists a
-  pinned leaf. A profile that does not decode, or lists no pinned leaf, blocks
-  as `structure` or `signature`, and every other marker in it still blocks.
+  name and in the subject of its certificate. `signer:` and `owner+signer:`
+  literals in it, raw and decoded with `security cms -D`, are not reported
+  only when the app's own signature (which seals the profile) verified to a
+  pinned leaf and the decoded profile lists that same leaf. A profile that
+  lists only another pin (two pins during a certificate rotation) does not
+  qualify. Of the decoded certificate data, only that leaf's bytes keep the
+  omission; any other certificate or data value that names the signer blocks.
+  In the app ZIP, the extracted app must verify to the same leaf as the
+  checked tree. A profile that does not decode, or does not list the leaf,
+  blocks as `structure` or `signature`, and every other marker in it still
+  blocks.
 - The account's full name, when it equals a listed literal (NFC,
   case-folded), takes that literal's tag and omissions and is still searched
   in its own spelling. Every other machine string (user, home, host, runner,
