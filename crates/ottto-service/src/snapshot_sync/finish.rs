@@ -98,7 +98,6 @@ use super::SNAPSHOT_SYNC_INTERVAL;
 
 #[cfg(test)]
 use super::snapshot_quarantine_witness;
-use super::ErrorKind;
 use super::Mutex;
 use super::OnceLock;
 use super::PathBuf;

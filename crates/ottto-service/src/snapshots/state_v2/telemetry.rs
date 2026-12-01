@@ -596,11 +596,6 @@ mod ops_tests {
         let parent = root.join("snapshots/destinations").join("a".repeat(64));
         std::fs::create_dir_all(&parent).unwrap();
         let path = parent.join("claude_code-test-scan-index.json");
-        let progress = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 3,
-            "destination_namespace_hash": "a".repeat(64),
-        }))
-        .unwrap();
         abort_pass();
         THREAD_CHECKPOINTS.with(|checkpoints| checkpoints.borrow_mut().clear());
         ScanIndex::load(&path).unwrap();
@@ -616,7 +611,7 @@ mod ops_tests {
             pass_start();
             THREAD_CHECKPOINTS.with(|checkpoints| checkpoints.borrow_mut().clear());
             let loaded = if cold {
-                super::super::money_test_support::publish(&ScanIndex::default(), &path, &progress)
+                super::super::money_test_support::publish(&ScanIndex::default(), &path)
             } else {
                 ScanIndex::load(&path).unwrap()
             };
@@ -668,13 +663,8 @@ mod ops_tests {
         let parent = root.join("snapshots/destinations").join("a".repeat(64));
         std::fs::create_dir_all(&parent).unwrap();
         let path = parent.join("claude_code-test-scan-index.json");
-        let progress = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 3,
-            "destination_namespace_hash": "a".repeat(64),
-        }))
-        .unwrap();
         let index =
-            super::super::money_test_support::publish(&ScanIndex::default(), &path, &progress);
+            super::super::money_test_support::publish(&ScanIndex::default(), &path);
         pass_start();
         phase("prepare");
         decoded(13, 0, 0);

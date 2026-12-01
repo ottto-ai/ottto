@@ -1143,9 +1143,7 @@ fn row_over_the_decode_bound_refuses_its_save_without_a_hold() {
     };
     let run = |fault: bool| {
         let f = Fixture::new();
-        let progress = br#"{"generation":0}"#;
-        let mut index =
-            super::super::money_test_support::publish(&real_shaped_graph(), &f.path, progress);
+        let mut index = super::super::money_test_support::publish(&real_shaped_graph(), &f.path);
         assert_eq!(index.generation, G);
         if fault {
             assert_eq!(collection_page_limit(&index, 250), 250);
@@ -1335,7 +1333,7 @@ fn unknown_fields_and_interrupted_save_never_reset_progress_or_publish_partial_c
     .unwrap();
     let mut seed: ScanIndex = serde_json::from_value(fixture["logical"].clone()).unwrap();
     seed.generation = 0;
-    let mut current = super::super::money_test_support::publish(&seed, &f.path, progress);
+    let mut current = super::super::money_test_support::publish(&seed, &f.path);
     let committed = current.clone();
     let committed_generation = current.generation;
     let committed_context = current.historical_replay_generation.clone();
@@ -1434,8 +1432,7 @@ fn aged_published_key_gets_normal_read_and_keeps_owed_debt() {
     );
     seed.accepted_rebuild_incidence
         .insert(key.clone(), BTreeSet::from(["owed".into()]));
-    let progress = br#"{"generation":0}"#;
-    let mut index = super::super::money_test_support::publish(&seed, &f.path, progress);
+    let mut index = super::super::money_test_support::publish(&seed, &f.path);
     let fence_before = fs::read(&f.path).unwrap();
     let scan = |index: &mut ScanIndex| {
         scan_source_roots_with_test_limit(
@@ -1509,8 +1506,7 @@ fn paced_growth_read_defers_at_both_admission_sites() {
             )
             .unwrap(),
         );
-        let progress = br#"{"generation":0}"#;
-        let mut index = super::super::money_test_support::publish(&seed, &f.path, progress);
+        let mut index = super::super::money_test_support::publish(&seed, &f.path);
         let cache = std::sync::Arc::new(sampled_scan::SharedCache::default());
         // Unsampled pages take the StateMissing site; sampled pages the
         // acquisition site.
@@ -1652,8 +1648,7 @@ fn expired_growth_claim_rides_the_next_selecting_page() {
         )
         .unwrap(),
     );
-    let mut index =
-        super::super::money_test_support::publish(&seed, &f.path, br#"{"generation":0}"#);
+    let mut index = super::super::money_test_support::publish(&seed, &f.path);
     let page = |index: &mut ScanIndex, now: u64| {
         scan_source_roots_with_test_limit(
             SnapshotSource::ClaudeCode,

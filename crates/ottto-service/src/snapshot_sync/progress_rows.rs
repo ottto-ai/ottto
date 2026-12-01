@@ -140,37 +140,53 @@ impl SnapshotUploadProgress {
         witness: &SnapshotQuarantineWitness,
     ) -> Result<Self> {
         let mut progress = Self::new(namespace.to_owned(), witness.clone());
+        if progress.commit_first_rows(index, index_path, owner, b"")? {
+            return Ok(progress);
+        }
+        // Another writer's first load committed first: its rows win.
+        Self::from_rows(
+            crate::snapshots::read_progress_rows(index_path, owner)?,
+            namespace,
+            witness,
+        )
+    }
+
+    /// Commit this progress as the route's first rows: its keyed maps, its
+    /// ledger and its identity hints, with the import marker over `input`,
+    /// at P = 1 in one transaction; the rows attach to `self`. `false`:
+    /// another writer's rows are already there and nothing was written.
+    fn commit_first_rows(
+        &mut self,
+        index: &ScanIndex,
+        index_path: &Path,
+        owner: &SnapshotProgressLock,
+        input: &[u8],
+    ) -> Result<bool> {
         let marker = ProgressMarker {
-            sha256: crate::hex::encode(&Sha256::digest(b"")),
-            generation: progress.generation,
+            sha256: crate::hex::encode(&Sha256::digest(input)),
+            generation: self.generation,
         };
-        progress.accepted_identity_scope = IdentityScope {
-            key_epoch: progress.accepted_identity_buckets.resident_epoch(),
+        self.accepted_identity_scope = IdentityScope {
+            key_epoch: self.accepted_identity_buckets.resident_epoch(),
             ..IdentityScope::default()
         };
-        let ledger = progress.ledger_row()?;
-        let points = progress.accepted_identity_buckets.dirty();
+        let ledger = self.ledger_row()?;
+        let points = self.accepted_identity_buckets.dirty();
         let page = (
-            &progress.accepted_cache_states,
-            &progress.accepted_cache_heads,
+            &self.accepted_cache_states,
+            &self.accepted_cache_heads,
             &ledger,
         );
-        match crate::snapshots::import_progress_rows(
+        let Some(rows) = crate::snapshots::import_progress_rows(
             index, index_path, owner, page, &points, &marker,
-        )? {
-            Some(rows) => {
-                progress.generation = rows.generation();
-                progress.rows = Some(Box::new(rows));
-                progress.accepted_identity_buckets.release();
-                Ok(progress)
-            }
-            // Another writer's first load committed first: its rows win.
-            None => Self::from_rows(
-                crate::snapshots::read_progress_rows(index_path, owner)?,
-                namespace,
-                witness,
-            ),
-        }
+        )?
+        else {
+            return Ok(false);
+        };
+        self.generation = rows.generation();
+        self.rows = Some(Box::new(rows));
+        self.accepted_identity_buckets.release();
+        Ok(true)
     }
 
     /// Write one progress page: the changed keyed rows and the ledger, at
@@ -443,20 +459,6 @@ fn decode_identity_503_pending<'de, D: serde::Deserializer<'de>>(
         .filter(|keys| keys.iter().all(|key| is_snapshot_fingerprint(key))))
 }
 
-/// What the legacy JSON fixture saver's compare-and-swap reads from the on-disk
-/// progress: the writer stamp and the quarantine claims to merge. Other fields
-/// are skipped, not kept. Tests only; the native store does not use it.
-#[cfg(test)]
-#[derive(Deserialize)]
-pub(super) struct SnapshotUploadProgressCas {
-    pub(super) schema_version: u16,
-    #[serde(default)]
-    pub(super) generation: u64,
-    pub(super) destination_namespace_hash: String,
-    #[serde(default)]
-    pub(super) quarantined_fingerprints: BTreeMap<String, SnapshotQuarantineRecord>,
-}
-
 impl SnapshotUploadProgress {
     /// A server-attested record of an earlier upload to this destination: an
     /// accepted, quarantined or refused body, or accepted cache evidence
@@ -509,51 +511,6 @@ impl SnapshotUploadProgress {
             identity_503_pending: None,
             identity_503_pass: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn load(
-        path: &Path,
-        expected_destination_namespace_hash: &str,
-        active_quarantine_witness: SnapshotQuarantineWitness,
-    ) -> Result<Self> {
-        let _lock = SnapshotProgressLock::acquire(path)?;
-        if !path.exists() {
-            return Ok(Self::new(
-                expected_destination_namespace_hash.to_string(),
-                active_quarantine_witness,
-            ));
-        }
-        let parsed = std::fs::read(path)
-            .context("read snapshot upload progress")
-            .and_then(|bytes| {
-                serde_json::from_slice::<Self>(&bytes)
-                    .context("parse v3 local snapshot upload progress")
-            });
-        let mut progress = match parsed {
-            Ok(progress)
-                if progress.valid(expected_destination_namespace_hash)
-                    && progress
-                        .accepted_cache_states
-                        .iter()
-                        .all(|(key, state)| progress_rows::valid_cache_state(key, state))
-                    && progress
-                        .accepted_cache_heads
-                        .iter()
-                        .all(|(key, head)| progress_rows::valid_cache_head(key, head)) =>
-            {
-                progress
-            }
-            Ok(_) | Err(_) => {
-                quarantine_invalid_progress(path)?;
-                return Ok(Self::new(
-                    expected_destination_namespace_hash.to_string(),
-                    active_quarantine_witness,
-                ));
-            }
-        };
-        progress.finish_load(active_quarantine_witness);
-        Ok(progress)
     }
 
     /// Every durable field but the keyed cache maps is admissible for this
@@ -684,85 +641,67 @@ impl SnapshotUploadProgress {
         (self.schema_version, self.generation, namespace)
     }
 
-    /// Fixture persistence is explicit; native owners still use the real saver.
+    /// Fixture persistence through the route's rows, as the service saves. A
+    /// rowless fixture first takes its route's rows (`attach_fixture_rows`).
     #[cfg(test)]
     pub(super) fn save_fixture(&mut self, path: &Path) -> Result<()> {
-        self.save_legacy_fixture(path)
+        if self.rows.is_none() && self.attach_fixture_rows(path)? {
+            return Ok(());
+        }
+        self.save(path)
     }
 
     #[cfg(test)]
     pub(super) fn finish_cycle_fixture(&mut self, path: &Path) -> Result<()> {
-        match self.finish_cycle(path) {
-            Err(error)
-                if self.rows.is_none()
-                    && error.downcast_ref::<crate::snapshots::state_v2::Hold>()
-                        == Some(&crate::snapshots::state_v2::Hold::ReloadRequired) =>
-            {
-                self.save_fixture(path)
-            }
-            result => result,
+        if self.rows.is_none() {
+            self.attach_fixture_rows(path)?;
         }
+        self.finish_cycle(path)
     }
 
-    /// Explicit old-release input export for decoder and ACK-import fixtures.
+    /// The route's progress at the canonical progress `path`, as the next
+    /// pass loads it for the route's graph (`load_for_index`).
     #[cfg(test)]
-    pub(super) fn save_legacy_fixture(&mut self, path: &Path) -> Result<()> {
-        self.accepted_body_contexts
-            .retain(|fp, _| self.accepted_body_witnesses.contains_key(fp));
-        if self.rows.is_some() {
-            return self.save_rows(path);
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).context("create snapshot upload progress directory")?;
-        }
-        let _lock = SnapshotProgressLock::acquire(path)?;
-        let mut unchanged = false;
-        if path.exists() {
-            let bytes = std::fs::read(path).context("read current snapshot upload progress")?;
-            let current: SnapshotUploadProgressCas = serde_json::from_slice(&bytes)
-                .map_err(anyhow::Error::from)
-                .context("parse current snapshot upload progress for compare-and-swap")?;
-            let namespace = current.destination_namespace_hash.as_str();
-            if !self.same_writer((current.schema_version, current.generation, namespace)) {
+    pub(super) fn load_fixture(
+        path: &Path,
+        namespace: &str,
+        witness: SnapshotQuarantineWitness,
+    ) -> Result<Self> {
+        let index_path = fixture_index_path(path)?;
+        let index =
+            crate::snapshots::e2_pipeline_scan_fixture::open_route_for_test(&index_path, Some(&witness))?;
+        Self::load_for_index(&index, &index_path, path, namespace, witness)
+    }
+
+    /// Give a rowless fixture its route's rows. The route's graph opens first
+    /// (an empty one is published if it has none) and its CheckpointLock is
+    /// released; then, under the progress owner, a route without progress
+    /// commits this fixture as its first rows at P = 1 (`true`), as a first
+    /// load does. A route that holds rows attaches them only at this
+    /// fixture's own generation: a stale fixture never overwrites them.
+    #[cfg(test)]
+    fn attach_fixture_rows(&mut self, path: &Path) -> Result<bool> {
+        let index_path = fixture_index_path(path)?;
+        let index = crate::snapshots::e2_pipeline_scan_fixture::open_route_for_test(
+            &index_path,
+            self.active_quarantine_witness.as_ref(),
+        )?;
+        let owner = SnapshotProgressLock::acquire(path)?.for_v2(path);
+        let read = crate::snapshots::read_progress_rows(&index_path, &owner)?;
+        if read.ledger.is_some() || read.marker.is_some() {
+            if read.rows.generation() != self.generation {
                 return Err(anyhow!("snapshot upload progress changed concurrently"));
             }
-            crate::snapshots::terminal_contract_retry::merge_maps(
-                &mut self.quarantined_fingerprints,
-                &current.quarantined_fingerprints,
-            );
-            unchanged = serializes_to(&*self, &bytes);
-        } else if self.generation != 0 {
-            return Err(anyhow!("snapshot upload progress disappeared concurrently"));
+            self.rows = Some(Box::new(read.rows));
+            return Ok(false);
         }
-        if unchanged {
-            // The durable ledger already holds these exact bytes at this
-            // generation: write nothing and claim no generation, so the next
-            // writer's compare-and-swap still matches. Retry only the
-            // durability barrier: an earlier rename may be visible but not
-            // yet synced.
-            return sync_progress_parent(path);
+        self.accepted_body_contexts
+            .retain(|fp, _| self.accepted_body_witnesses.contains_key(fp));
+        let input = serde_json::to_vec(&*self).context("encode fixture upload progress")?;
+        if !self.commit_first_rows(&index, &index_path, &owner, &input)? {
+            return Err(anyhow!("snapshot upload progress changed concurrently"));
         }
-        let previous_generation = self.generation;
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("snapshot upload progress generation overflow"))?;
-        let temp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let mut file =
-            std::fs::File::create(&temp_path).context("create snapshot upload progress temp")?;
-        let result = (|| -> Result<()> {
-            serde_json::to_writer(&mut file, &*self)
-                .context("write snapshot upload progress temp")?;
-            file.sync_all()
-                .context("sync snapshot upload progress temp")?;
-            std::fs::rename(&temp_path, path).context("replace snapshot upload progress")?;
-            sync_progress_parent(path)
-        })();
-        if result.is_err() {
-            self.generation = previous_generation;
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        result
+        Ok(true)
     }
 
     /// A retired walk's custody ends with it, except this pass's own
@@ -846,32 +785,6 @@ impl Drop for SnapshotProgressLock {
     }
 }
 
-pub(super) fn unique_progress_sibling(path: &Path, kind: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    path.with_extension(format!("{kind}.{}.{nanos}.json", std::process::id()))
-}
-
-/// Whether `value` serializes to exactly `bytes` (compact JSON). Streams into
-/// the comparison and stops at the first differing byte; nothing is buffered.
-#[cfg(test)]
-pub(super) fn serializes_to(value: &impl Serialize, bytes: &[u8]) -> bool {
-    struct Same<'a>(&'a [u8]);
-    impl Write for Same<'_> {
-        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.strip_prefix(chunk).ok_or(ErrorKind::InvalidData)?;
-            Ok(chunk.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut same = Same(bytes);
-    serde_json::to_writer(&mut same, value).is_ok() && same.0.is_empty()
-}
-
 pub(super) fn sync_progress_parent(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -881,12 +794,22 @@ pub(super) fn sync_progress_parent(path: &Path) -> Result<()> {
         .context("sync snapshot upload progress directory")
 }
 
+/// The index path whose canonical progress path is `path`
+/// (`<stem>-upload-progress.json`); any other progress name has no route.
 #[cfg(test)]
-pub(super) fn quarantine_invalid_progress(path: &Path) -> Result<()> {
-    let quarantine_path = unique_progress_sibling(path, "corrupt");
-    std::fs::rename(path, quarantine_path)
-        .context("quarantine invalid local snapshot upload progress")?;
-    sync_progress_parent(path)
+fn fixture_index_path(path: &Path) -> Result<PathBuf> {
+    let index_path = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix("-upload-progress.json"))
+        .map(|stem| path.with_file_name(format!("{stem}.json")));
+    match index_path {
+        Some(index_path) if snapshot_upload_progress_path(&index_path) == path => Ok(index_path),
+        _ => Err(anyhow!(
+            "fixture upload progress {} is not a canonical progress path",
+            path.display()
+        )),
+    }
 }
 
 crate::heap_layout_bound::fields!(SnapshotUploadProgress; telemetry_only, schema_version, rows, generation, destination_namespace_hash, historical_replay_generation, accepted_fingerprints, accepted_body_witnesses, accepted_body_contexts, context_resend, ack_capacity, retained_stale_ack_count, accepted_cache_states, accepted_identity_buckets, accepted_identity_scope, accepted_cache_heads, pending_cache_heads, head_conflict_challenges, quarantined_fingerprints, permanent_rejections, active_quarantine_witness, active_quarantine_retries, active_reason_reoffers, attempted_reason_reoffers, reason_reoffer_counts, terminal_contract_retry_pending_save, fresh_context_body_acks, context_receipt_candidates, identity_503_pending, identity_503_pass, request_contributions);

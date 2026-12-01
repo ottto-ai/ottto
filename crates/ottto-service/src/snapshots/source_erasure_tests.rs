@@ -198,18 +198,6 @@ pub(super) fn cold_full(
     }
 }
 
-fn progress_bytes() -> Vec<u8> {
-    progress_for(&NAMESPACE.repeat(64))
-}
-
-fn progress_for(namespace: &str) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "schema_version": 3,
-        "destination_namespace_hash": namespace,
-    }))
-    .unwrap()
-}
-
 fn device() -> LocalDeviceBinding {
     LocalDeviceBinding {
         device_id: "device".into(),
@@ -439,7 +427,7 @@ fn pause_then_resume_reads_warm_and_equals_a_cold_full() {
     }
     let (first_index, first) = cold_full(&root, &now, ScanIndex::default());
     let path = f.destination.join(CLAUDE_INDEX);
-    let live = state_v2::money_test_support::publish(&first_index, &path, &progress_bytes());
+    let live = state_v2::money_test_support::publish(&first_index, &path);
     let namespace = NAMESPACE.repeat(64);
     crate::backfill::update_backfill_state(&f.support, |state| {
         crate::backfill::mark_backfill_complete_for_destination(state, source, &namespace);
@@ -544,13 +532,7 @@ fn raw_holds(path: &Path, needle: &str) -> bool {
 fn claude_tail_store(f: &Fixture, path: &Path) -> ScanIndex {
     let (root, now) = f.transcript();
     let (index, _) = cold_full(&root, &now, ScanIndex::default());
-    let namespace = path
-        .parent()
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_string_lossy();
-    let mut live = state_v2::money_test_support::publish(&index, path, &progress_for(&namespace));
+    let mut live = state_v2::money_test_support::publish(&index, path);
     state_v2::seed_tail_kinds_for_test(path, &mut live, TAIL_CANARY);
     let counts = state_v2::tail_kind_counts_for_test(&live);
     assert_eq!(

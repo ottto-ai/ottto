@@ -1416,11 +1416,7 @@ fn owner_return_keeps_the_placement_oracle_and_quiet_restart() {
             .join("snapshots/destinations")
             .join(&namespace)
             .join("claude_code-scan-index-v3.json");
-        let progress =
-            serde_json::to_vec(&json!({"schema_version":3,"destination_namespace_hash":namespace}))
-                .unwrap();
-        let (session, index) =
-            StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path, &progress);
+        let (session, index) = StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path);
         let scanner = E2ScanFixture::capturing_identity();
         let mut seed = c.raw(&scanner, index, 100, true, &[]);
         seed.enrich(&c);
@@ -1577,11 +1573,7 @@ fn owner_return_keeps_deleted_original_copy_custody() {
             .join("snapshots/destinations")
             .join(&namespace)
             .join("claude_code-scan-index-v3.json");
-        let progress =
-            serde_json::to_vec(&json!({"schema_version":3,"destination_namespace_hash":namespace}))
-                .unwrap();
-        let (session, index) =
-            StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path, &progress);
+        let (session, index) = StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path);
         let scanner = E2ScanFixture::default();
         let first = ready(&c, &scanner, index, 100, true);
         let prior = commit(&session, first);

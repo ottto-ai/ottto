@@ -39,8 +39,6 @@ use self::lane::validate_snapshot_destination;
 #[cfg(test)]
 use self::lane::validate_snapshot_scan_authority;
 #[cfg(test)]
-pub(crate) use self::lane::validate_state_v2_original_progress;
-#[cfg(test)]
 pub(crate) use self::lane::with_state_v2_progress_lock;
 pub(crate) use self::lane::with_state_v2_progress_owner;
 #[cfg(test)]
@@ -195,8 +193,6 @@ use self::progress_rows::PendingCacheHeadFile;
 use self::progress_rows::PermanentSnapshotRejection;
 pub(crate) use self::progress_rows::SnapshotProgressLock;
 use self::progress_rows::SnapshotUploadProgress;
-#[cfg(test)]
-use self::progress_rows::SnapshotUploadProgressCas;
 #[cfg(test)]
 use self::progress_rows::SNAPSHOT_UPLOAD_PROGRESS_SCHEMA_VERSION;
 mod finish;

@@ -192,11 +192,6 @@ impl Fixture {
         let dir = crate::test_scratch::canonical_private_dir(name);
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
-        let progress = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 3,
-            "destination_namespace_hash": destination,
-        }))
-        .unwrap();
         let route = dir
             .join("store/snapshots/destinations")
             .join(destination)
@@ -204,11 +199,8 @@ impl Fixture {
                 "{}-synthetic-scan-index.json",
                 store.snapshot().api_slug()
             ));
-        let (session, index) = crate::snapshots::StateV2ColdSession::publish_at(
-            &ScanIndex::default(),
-            &route,
-            &progress,
-        );
+        let (session, index) =
+            crate::snapshots::StateV2ColdSession::publish_at(&ScanIndex::default(), &route);
         Self {
             index,
             session,

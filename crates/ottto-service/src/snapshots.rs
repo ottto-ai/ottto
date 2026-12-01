@@ -2405,13 +2405,8 @@ mod state_v2_maintenance_lock_tests {
         let parent = root.join("snapshots/destinations").join("a".repeat(64));
         fs::create_dir_all(&parent).unwrap();
         let path = parent.join("claude_code-test-scan-index.json");
-        let progress = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 3,
-            "destination_namespace_hash": "a".repeat(64),
-        }))
-        .unwrap();
         // Native published custody: a live route with an open session.
-        let index = state_v2::money_test_support::publish(&ScanIndex::default(), &path, &progress);
+        let index = state_v2::money_test_support::publish(&ScanIndex::default(), &path);
         assert!(state_v2::published(&path).unwrap());
         let normal = CheckpointLock::acquire(&path).unwrap();
         let (entered, acquired) = std::sync::mpsc::channel();

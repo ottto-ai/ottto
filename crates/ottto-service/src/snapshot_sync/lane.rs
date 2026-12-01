@@ -52,12 +52,8 @@ use super::SNAPSHOT_SYNC_LOCK;
 use super::SNAPSHOT_SYNC_WORKER_STACK_BYTES;
 use std::time::SystemTime;
 
-#[cfg(test)]
-use super::is_snapshot_fingerprint;
 use super::reset_collection_health;
 use super::sync_progress_parent;
-#[cfg(test)]
-use super::Deserialize;
 use super::Digest;
 use super::ErrorKind;
 use super::FileConnectionStore;
@@ -67,8 +63,6 @@ use super::SnapshotLocalStateRejected;
 use super::SnapshotProgressLock;
 use super::SnapshotUploadPolicy;
 use super::DEFAULT_API_BASE_URL;
-#[cfg(test)]
-use super::SNAPSHOT_UPLOAD_PROGRESS_SCHEMA_VERSION;
 
 pub fn spawn_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
     let home = home_dir()?;
@@ -1269,28 +1263,6 @@ pub(crate) fn with_state_v2_progress_owner<T>(
 /// The removed upload-progress bound, (64 MiB - 16 KiB) / 6 bytes.
 #[cfg(test)]
 pub(crate) const OLD_PROGRESS_BOUND_FOR_TEST: usize = 11_182_080;
-
-#[cfg(test)]
-pub(crate) fn validate_state_v2_original_progress(bytes: &[u8], namespace: &str) -> Result<()> {
-    // Unknown payload slots are carried byte-exactly. Decode only the owner
-    // headers; Serde rejects duplicate headers and consumes the entire object.
-    #[derive(Deserialize)]
-    struct Owner {
-        schema_version: u16,
-        destination_namespace_hash: String,
-        #[serde(default)]
-        generation: u64,
-    }
-    let owner: Owner = serde_json::from_slice(bytes)?;
-    anyhow::ensure!(
-        owner.schema_version == SNAPSHOT_UPLOAD_PROGRESS_SCHEMA_VERSION
-            && is_snapshot_fingerprint(namespace)
-            && owner.destination_namespace_hash == namespace
-            && owner.generation < u64::MAX,
-        "state_v2_original_progress_owner"
-    );
-    Ok(())
-}
 
 pub(super) fn snapshot_upload_progress_path(index_path: &Path) -> PathBuf {
     let stem = index_path

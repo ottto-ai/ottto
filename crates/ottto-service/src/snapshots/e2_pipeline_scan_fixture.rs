@@ -137,6 +137,33 @@ fn prepare_fixture_save(index: &mut ScanIndex, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The graph of the route at `path`, open on this process as the next pass
+/// loads it, for a progress fixture: an unbound synthetic name binds to the
+/// source `witness` names, and a route without a graph publishes an empty
+/// one. The load's CheckpointLock is released on return.
+pub(crate) fn open_route_for_test(
+    path: &Path,
+    witness: Option<&SnapshotQuarantineWitness>,
+) -> Result<ScanIndex> {
+    let mut probe = ScanIndex::default();
+    probe.active_quarantine_witness = witness.cloned();
+    bind_input_for_test(&probe, path);
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
+    let (index, _) = ScanIndex::load_for_snapshot_source_with_origin(
+        path,
+        binding.source.snapshot(),
+        &parent.join("fixture-support"),
+    )?;
+    anyhow::ensure!(
+        index.v2().persistence_v2.is_some(),
+        "fixture_requires_native_custody"
+    );
+    E2ScanFixture::register_route_for_test(path);
+    Ok(index)
+}
+
 /// Name the fixture's synthetic destination before a legacy admission assertion.
 pub(crate) fn bind_input_for_test(index: &ScanIndex, path: &Path) {
     if scan_index_integration::scan_index_storage_binding(path).is_none() {
@@ -262,25 +289,10 @@ fn seed_index_at_generation(index: &ScanIndex, path: &Path, generation: Option<u
     bind_input_for_test(index, path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let retained = state_v2::money_test_support::FixtureProgress::capture(path);
-    let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
-    let progress = crate::snapshot_sync::with_state_v2_progress_lock(path, |progress_path| {
-        match fs::read(progress_path) {
-            Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(serde_json::to_vec(&serde_json::json!({
-                    "schema_version": 3,
-                    "destination_namespace_hash": binding.namespace_hash,
-                }))?)
-            }
-            Err(error) => Err(error.into()),
-        }
-    })
-    .unwrap();
     state_v2::erase_published(path);
     let loaded = state_v2::money_test_support::publish_fixture_at_generation(
         index,
         path,
-        &progress,
         &retained,
         generation.unwrap_or(index.generation + 1),
     );

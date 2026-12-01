@@ -1544,15 +1544,10 @@ mod growth_tests {
         fn persist(&self, index: &ScanIndex) {
             let path = self.storage_path();
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let progress = serde_json::to_vec(&serde_json::json!({
-                "schema_version": 3,
-                "destination_namespace_hash": "a".repeat(64),
-            }))
-            .unwrap();
             if index.v2().persistence_v2.is_some() {
                 index.clone().save(&path).unwrap();
             } else {
-                state_v2::money_test_support::publish(index, &path, &progress);
+                state_v2::money_test_support::publish(index, &path);
             }
         }
         fn grow(&self) {
