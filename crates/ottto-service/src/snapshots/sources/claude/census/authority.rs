@@ -1,6 +1,5 @@
-//! Claude usage authority: the fold's disposition (quarantined and
-//! account-deferred sessions), the family authority record checks, the
-//! accepted-body checks and the request-census shadow counts.
+//! Claude usage authority covers the fold's quarantined and account-deferred
+//! sessions, family authority records, and accepted-body checks.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -466,47 +465,6 @@ pub(in crate::snapshots) fn sha256_hex_is_well_formed(value: &str) -> bool {
 // clean follow-up generation and never settles a traversal undisclosed.
 pub(in crate::snapshots) const MAX_CLAUDE_ACCOUNT_DEFERRED_HOLDS: usize = 4_096;
 
-/// The request-census shadow, measured by the scan on a complete
-/// Claude terminal and reported on the local evidence line. Content-free counts; nothing reads them into a decision.
-/// `would_open` is whether every indexed Claude family-member key (not
-/// confirmed empty) has a record covering it, by fingerprint or by this
-/// census window, within the hash budget and the duplicate-owner bound.
-/// `missing_*` name, first match wins, why the other keys are not covered.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct ClaudeRequestCensusShadowCounts {
-    pub would_open: bool,
-    pub would_open_flips: u64,
-    pub family_keys: usize,
-    pub covered_by_fingerprint: usize,
-    pub covered_by_window: usize,
-    pub missing_residue: usize,
-    pub missing_account_hold: usize,
-    pub missing_placeholder: usize,
-    pub missing_empty_fingerprint: usize,
-    pub missing_fingerprint_mismatch: usize,
-    pub missing_migrate: usize,
-    pub missing_over_budget: usize,
-    pub quarantine_without_record: usize,
-    pub shape_exact: usize,
-    pub shape_empty: usize,
-    pub shape_identity_incomplete: usize,
-    pub shape_lossy: usize,
-    pub unverified: usize,
-    pub twin: usize,
-    pub family_unknown_roots: usize,
-    pub records: usize,
-    pub hashes: usize,
-    pub hash_budget_usage_percent: usize,
-    pub transient_limited: bool,
-    pub transient_peak_bytes: usize,
-    pub duplicate_hashes: usize,
-    pub duplicate_owner_entries: usize,
-    pub shared_keys: usize,
-    pub derivation_drift: u64,
-    pub json_bytes: usize,
-    pub heap_bytes: usize,
-}
-
 impl ScanIndex {
     pub(crate) fn claude_usage_authority_pending_count(&self) -> usize {
         self.claude_usage_authority_quarantine
@@ -544,4 +502,3 @@ impl ScanIndex {
 
 crate::heap_layout_bound::fields!(ClaudeTranscriptUsageOccurrenceWitness; sequence, input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, model, speed_mode, reasoning_effort);
 crate::heap_layout_bound::fields!(ProvenClaudeUsageFamily; witness, rows_by_member);
-crate::heap_layout_bound::fields!(ClaudeRequestCensusShadowCounts; would_open, would_open_flips, family_keys, covered_by_fingerprint, covered_by_window, missing_residue, missing_account_hold, missing_placeholder, missing_empty_fingerprint, missing_fingerprint_mismatch, missing_migrate, missing_over_budget, quarantine_without_record, shape_exact, shape_empty, shape_identity_incomplete, shape_lossy, unverified, twin, family_unknown_roots, records, hashes, hash_budget_usage_percent, transient_limited, transient_peak_bytes, duplicate_hashes, duplicate_owner_entries, shared_keys, derivation_drift, json_bytes, heap_bytes);

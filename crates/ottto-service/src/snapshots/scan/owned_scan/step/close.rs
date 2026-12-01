@@ -337,8 +337,7 @@ impl OwnedSourceScan {
         if let Some(traversal) = self.index.traversal.as_mut() {
             traversal.counts.caps.drain(self.source.api_slug());
         }
-        // Census verdict: run reconciliation, decide completeness, settle the Claude
-        // request census, count pending work, arm the unhealthy retry.
+        // Reconcile the census, decide completeness and arm any unhealthy retry.
         let traversal_snapshot = self
             .index
             .traversal
@@ -389,15 +388,6 @@ impl OwnedSourceScan {
             && self.index.claude_usage_authority_pending_count() > 0;
         let census_complete =
             raw_census_complete && !needs_clean_followup && !authority_debt_withholds_census;
-        // Prune and measure only, before any fold.
-        let claude_request_census_shadow =
-            (self.source == SnapshotSource::ClaudeCode && census_complete).then(|| {
-                claude_request_census::settle_claude_request_census_terminal(
-                    &mut self.index,
-                    &traversal_snapshot.residue.index_keys,
-                    &self.census_window_end,
-                )
-            });
         let reconciliation_pending = traversal_discovery_done
             && traversal_healthy
             && clean_frozen_generation
@@ -723,7 +713,6 @@ impl OwnedSourceScan {
             snapshots: self.snapshots,
             newer_build_held: self.newer_build_held,
             pending_finalization: self.pending_finalization,
-            claude_request_census_shadow,
             continuation_ticket: self.continuation_ticket,
             continuation_evidence: continuation_evidence.map(|e| Arc::new(Mutex::new(Some(e)))),
             codex_join_validation,
