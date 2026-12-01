@@ -25,8 +25,7 @@ Excess damage refuses the read or CAS. Bound collection loads from authenticated
 SQLite custody. If that store cannot open or hydrate, its source holds and reports
 the native recovery status. A route without published custody starts with an
 empty native index. The bounded fence sniff identifies current-format claims;
-files written in older formats supply no graph state. Malformed controls and
-ambiguous duplicate fields still refuse in the detached decoder.
+files written in older formats supply no graph state.
 
 Previously carried ACK debt remains separate from ordinary ACKs. Each census
 reports retained and history-held carried entries. Unknown original incidence

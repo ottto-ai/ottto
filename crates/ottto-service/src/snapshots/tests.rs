@@ -1503,7 +1503,7 @@ fn scan_index_load_keeps_unattributed_unsettled_upload() {
         assert_eq!(
             loaded.bounded_sweep_unsettled_cause_names(),
             if flag { vec!["unattributed"] } else { vec![] },
-            "{value}"
+            "{flag}"
         );
         let reloaded = serde_json::to_value(&loaded).unwrap();
         assert_eq!(reloaded, saved);

@@ -1481,9 +1481,8 @@ impl ScanIndex {
 // must drop/count only the bad selection and leave that file recensus-due.
 // Ledger/version/decode errors return Err with the file unchanged. Add the
 // field policy here when the ledger composes its codec, together with the ScanIndex
-// serializer, FIELDS registry and index() dispatch; census sequence_fields()
-// asserts their agreement. Never default a failed ledger read, quarantine its
-// file, or borrow census/parser-copy credit for it.
+// serializer and FIELDS registry. Never default a failed ledger read, quarantine
+// its file, or borrow census/parser-copy credit for it.
 
 // Raw scalars borrow the admitted one-record capture. A malformed-present null
 // must stay distinguishable from a missing legacy count.
@@ -1607,7 +1606,6 @@ fn held_file_owner(raw: &RawValue) -> Option<std::ops::Range<usize>> {
     None
 }
 
-// Frozen legacy JSON encoding for decoder/import fixtures only.
 /// A full 256-bit key over the exact string: equal strings give equal keys
 /// (spelling-sensitive), so a holder or join never keeps the strings.
 pub(super) fn repair_key(value: &str) -> [u8; 32] {
