@@ -33,7 +33,7 @@ use std::time::UNIX_EPOCH;
 pub(crate) struct ClaudeSubagentIdentity {
     /// Directory name of the top-level session that owns this `subagents` tree.
     /// Always the raw human-session UUID, at any nesting depth.
-    pub(in crate::snapshots) root_session_id: String,
+    pub(crate) root_session_id: String,
     /// The transcript's file stem, e.g. `agent-a4d1585d310070d0f`. Stems are
     /// unique within one parent session across all of its subagent directories.
     file_stem: String,

@@ -3,126 +3,11 @@ use crate::snapshots::SnapshotQuarantineDisposition;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const LINEAGE_SAMPLES: usize = 4;
-pub(crate) const MAX_FENCED_CENSUS_BYTES: usize = 8 * 1024;
-pub(crate) const MAX_FENCED_CENSUS_ENTRIES: usize = 32_768;
-const FENCED_CENSUS_FILE: &str = "codex-fenced-census-v1.json";
-const FENCE_OUTCOME_FILE: &str = "codex-fenced-census-outcome-v1.json";
-const MAX_FENCE_OUTCOME_BYTES: usize = 1024;
-const MAX_CENSUS_VERSION_BYTES: usize = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProcessStart {
-    sec: u64,
-    usec: u64,
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn checked_process_start(
-    complete: bool,
-    expected_pid: u32,
-    returned_pid: u32,
-    sec: u64,
-    usec: u64,
-) -> Option<ProcessStart> {
-    (complete && expected_pid > 0 && returned_pid == expected_pid && sec > 0 && usec < 1_000_000)
-        .then_some(ProcessStart { sec, usec })
-}
-
-#[cfg(target_os = "macos")]
-fn acquire_process_start() -> Option<ProcessStart> {
-    let pid = std::process::id();
-    let kernel_pid = libc::pid_t::try_from(pid).ok()?;
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // The native libc type owns the ABI; accept only a complete result for self.
-    let returned = unsafe {
-        libc::proc_pidinfo(
-            kernel_pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if returned != size {
-        return None;
-    }
-    // SAFETY: the kernel returned the complete size of the initialized buffer.
-    let info = unsafe { info.assume_init() };
-    checked_process_start(
-        true,
-        pid,
-        info.pbi_pid,
-        info.pbi_start_tvsec,
-        info.pbi_start_tvusec,
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
-fn acquire_process_start() -> Option<ProcessStart> {
-    None
-}
-
-fn process_start() -> Option<ProcessStart> {
-    #[cfg(test)]
-    if let Some(injected) = TEST_PROCESS_START.with(std::cell::Cell::get) {
-        return injected;
-    }
-    static START: std::sync::OnceLock<Option<ProcessStart>> = std::sync::OnceLock::new();
-    // Cache unavailability too; there is no per-attempt retry or subprocess.
-    *START.get_or_init(acquire_process_start)
-}
-
-// Parallel fixtures never share production attempt ordering or injected identity.
-crate::local_resource_diagnostics::process_static!(fn with_attempt_counter: AtomicU64 = AtomicU64::new(0));
-#[cfg(test)]
-thread_local! {
-    static TEST_PROCESS_START: std::cell::Cell<Option<Option<ProcessStart>>> = const { std::cell::Cell::new(None) };
-    static TEST_OUTCOME_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn begin_census_attempt() {
-    with_attempt_counter(|counter| {
-        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            value.checked_add(1)
-        });
-    });
-}
-
-fn census_attempt() -> Option<u64> {
-    let value = with_attempt_counter(|counter| counter.load(Ordering::Relaxed));
-    // Zero means no outer boundary; saturation is unavailable, never wrap/reuse.
-    (value > 0 && value < u64::MAX).then_some(value)
-}
-
-/// Fixed projection of already-owned index metadata. None means unavailable,
-/// not zero/healthy. Never serialize the index or its keys/owner proofs here.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-pub(crate) struct CensusIndexAggregates {
-    pub schema_version: u16,
-    pub generation: u64,
-    pub file_count: u64,
-    pub traversal_present: bool,
-    pub pending_directories: Option<u64>,
-    pub pending_candidates: Option<u64>,
-    pub directory_census_present: bool,
-    pub directory_census_stable: Option<bool>,
-    pub directory_count: Option<u64>,
-    pub reconciliation_started: Option<bool>,
-    pub watcher_hint_seen: Option<bool>,
-    pub retry_attempt: Option<u8>,
-    pub retry_not_before_unix_seconds: Option<u64>,
-    pub protected_aggregation_complete: bool,
-    pub protected_history: Option<u64>,
-    pub protected_absent_from_observed_rollouts: Option<u64>,
-    pub protected_absent_valid_owner: Option<u64>,
-}
 
 /// Closed branch attribution, not an OS diagnosis or distinct-file count.
-/// Ordinals belong to fenced census v3; never reorder without a schema change.
+/// Ordinals are persisted in traversal state; never reorder them.
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum UnreadableCause {
@@ -355,114 +240,6 @@ impl UnreadableSample {
     }
 }
 
-#[derive(Default, Serialize)]
-struct CensusLossCounts {
-    discovered: u64,
-    ownership_incomplete: u64,
-    unreadable: u64,
-    disappeared: u64,
-    recognized_usage_dropped: u64,
-    dropped_usage: u64,
-    over_line_cap: u64,
-    zero_snapshot_usage_evidence: u64,
-    terminal_over_line_cap: u64,
-    terminal_ownership_incomplete: u64,
-    terminal_zero_snapshot_usage_evidence: u64,
-    terminal_recognized_usage_dropped: u64,
-    terminal_dropped_usage: u64,
-}
-
-#[derive(Serialize)]
-struct FencedCensusRecord<'a> {
-    schema: &'static str,
-    source: &'static str,
-    producer_pid: u32,
-    producer_start_sec: Option<u64>,
-    producer_start_usec: Option<u64>,
-    attempt_sequence: Option<u64>,
-    producer_version: &'a str,
-    observed_at: &'a str,
-    scope: &'static str,
-    index_view: &'static str,
-    scan_input_generation: u64,
-    gates: CensusGates,
-    losses: CensusLossCounts,
-    unreadable_causes: UnreadableBreakdown,
-    index: CensusIndexAggregates,
-}
-
-fn fenced_census_path(support_dir: &std::path::Path) -> std::path::PathBuf {
-    support_dir.join("snapshots").join(FENCED_CENSUS_FILE)
-}
-
-#[derive(Serialize)]
-struct FenceOutcomeRecord<'a> {
-    schema: &'static str,
-    producer_pid: u32,
-    producer_start_sec: Option<u64>,
-    producer_start_usec: Option<u64>,
-    producer_version: &'a str,
-    attempt_sequence: Option<u64>,
-    observed_at: Option<&'a str>,
-    phase: CensusFencePhase,
-    outcome: CensusFenceOutcome,
-    invalidation: CensusInvalidation,
-}
-
-fn fence_outcome_path(support_dir: &std::path::Path) -> std::path::PathBuf {
-    support_dir.join("snapshots").join(FENCE_OUTCOME_FILE)
-}
-
-fn encode_fence_outcome(
-    record: &FenceOutcomeRecord<'_>,
-    buffer: &mut [u8; MAX_FENCE_OUTCOME_BYTES],
-) -> std::result::Result<usize, CensusPublishFailure> {
-    if record.producer_version.len() > MAX_CENSUS_VERSION_BYTES {
-        return Err(CensusPublishFailure::EncodingFailed);
-    }
-    let mut writer = std::io::Cursor::new(buffer.as_mut_slice());
-    serde_json::to_writer(&mut writer, record).map_err(|_| CensusPublishFailure::EncodingFailed)?;
-    Ok(writer.position() as usize)
-}
-
-fn persist_non_success(
-    support_dir: &std::path::Path,
-    phase: CensusFencePhase,
-    outcome: CensusFenceOutcome,
-    invalidation: CensusInvalidation,
-) {
-    let start = process_start();
-    let version = crate::snapshots::collector_version();
-    let clock = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .ok();
-    let record = FenceOutcomeRecord {
-        schema: "local_fenced_codex_census_outcome:v1",
-        producer_pid: std::process::id(),
-        producer_start_sec: start.map(|value| value.sec),
-        producer_start_usec: start.map(|value| value.usec),
-        producer_version: &version,
-        attempt_sequence: census_attempt(),
-        observed_at: clock.as_deref(),
-        phase,
-        outcome,
-        invalidation,
-    };
-    let mut buffer = [0; MAX_FENCE_OUTCOME_BYTES];
-    if let Ok(len) = encode_fence_outcome(&record, &mut buffer) {
-        #[cfg(test)]
-        TEST_OUTCOME_WRITES.with(|writes| writes.set(writes.get() + 1));
-        // One best-effort non-durable write only. Failure cannot invalidate the
-        // census, alter the fence result, or recursively persist another failure.
-        let _ = crate::locked_state_dir::replace_owner_only_file_counted(
-            &fence_outcome_path(support_dir),
-            &buffer[..len],
-            false,
-            crate::locked_state_dir::SmallFileClass::PureCache,
-        );
-    }
-}
-
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CensusFencePhase {
@@ -471,201 +248,30 @@ pub(crate) enum CensusFencePhase {
 }
 
 /// Closed local outcomes only; never preserve an authority or OS error string.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CensusFenceOutcome {
     Passed,
     Rejected,
-    Published,
-    ProjectionUnavailable,
-    ClockUnavailable,
-    EncodingFailed,
-    PrivateWriteFailed,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CensusInvalidation {
-    NotAttempted,
-    Removed,
-    AlreadyMissing,
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CensusPublishFailure {
-    ProjectionUnavailable,
-    ClockUnavailable,
-    EncodingFailed,
-    PrivateWriteFailed,
-}
-impl CensusPublishFailure {
-    fn outcome(self) -> CensusFenceOutcome {
-        match self {
-            Self::ProjectionUnavailable => CensusFenceOutcome::ProjectionUnavailable,
-            Self::ClockUnavailable => CensusFenceOutcome::ClockUnavailable,
-            Self::EncodingFailed => CensusFenceOutcome::EncodingFailed,
-            Self::PrivateWriteFailed => CensusFenceOutcome::PrivateWriteFailed,
-        }
-    }
-}
-
-fn invalidate_fenced_census(support_dir: &std::path::Path) -> CensusInvalidation {
-    // Preserve the same best-effort removal. Failed removal never proves fresh
-    // authority; consumers still need process-start/freshness-floor checks.
-    match std::fs::remove_file(fenced_census_path(support_dir)) {
-        Ok(()) => CensusInvalidation::Removed,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            CensusInvalidation::AlreadyMissing
-        }
-        Err(_) => CensusInvalidation::Failed,
-    }
-}
-
-/// Observe the existing outer validation pair, without moving/adding its reads.
-/// Outer rejection still does not invalidate the previously completed record.
-pub(crate) fn observe_existing_outer_census_fence(
+/// Run an existing Codex authority fence once and log its closed outcome.
+/// The fence result, including its original error, is returned unchanged.
+pub(crate) fn observe_census_fence(
     source: crate::snapshots::SnapshotSource,
-    support_dir: &std::path::Path,
+    phase: CensusFencePhase,
     fence: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    // SNAPSHOT_SYNC_LOCK serializes all production outer/inner flows in-process.
-    // Cross-process replacement/removal remains unqualified diagnostic evidence.
-    if source == crate::snapshots::SnapshotSource::Codex {
-        begin_census_attempt();
-    }
-    let result = fence();
-    if source == crate::snapshots::SnapshotSource::Codex {
-        if result.is_err() {
-            persist_non_success(
-                support_dir,
-                CensusFencePhase::Outer,
-                CensusFenceOutcome::Rejected,
-                CensusInvalidation::NotAttempted,
-            );
-        }
-        crate::local_resource_diagnostics::codex_census_fence(
-            CensusFencePhase::Outer,
-            if result.is_ok() {
-                CensusFenceOutcome::Passed
-            } else {
-                CensusFenceOutcome::Rejected
-            },
-            CensusInvalidation::NotAttempted,
-        );
-    }
-    result
-}
-
-/// Replace an existing fence site, not add another authority/credential read.
-/// Original rejection and nonfatal diagnostic/write/invalidation behavior stay
-/// unchanged. Only fixed outcome scalars reach the existing local log carrier.
-pub(crate) fn after_existing_census_fence(
-    source: crate::snapshots::SnapshotSource,
-    support_dir: &std::path::Path,
-    fence: impl FnOnce() -> Result<()>,
-    publish: impl FnOnce() -> std::result::Result<(), CensusPublishFailure>,
 ) -> Result<()> {
     let result = fence();
     if source == crate::snapshots::SnapshotSource::Codex {
-        let (outcome, invalidation) = if result.is_err() {
-            (
-                CensusFenceOutcome::Rejected,
-                invalidate_fenced_census(support_dir),
-            )
+        let outcome = if result.is_ok() {
+            CensusFenceOutcome::Passed
         } else {
-            match publish() {
-                Ok(()) => (
-                    CensusFenceOutcome::Published,
-                    CensusInvalidation::NotAttempted,
-                ),
-                Err(error) => (error.outcome(), invalidate_fenced_census(support_dir)),
-            }
+            CensusFenceOutcome::Rejected
         };
-        if outcome != CensusFenceOutcome::Published {
-            persist_non_success(support_dir, CensusFencePhase::Inner, outcome, invalidation);
-        }
-        crate::local_resource_diagnostics::codex_census_fence(
-            CensusFencePhase::Inner,
-            outcome,
-            invalidation,
-        );
+        crate::local_resource_diagnostics::codex_census_fence(phase, outcome);
     }
     result
-}
-
-fn write_fenced_census_record(
-    support_dir: &std::path::Path,
-    record: &FencedCensusRecord<'_>,
-) -> std::result::Result<(), CensusPublishFailure> {
-    if record.producer_version.len() > MAX_CENSUS_VERSION_BYTES {
-        return Err(CensusPublishFailure::EncodingFailed);
-    }
-    // Hard serialization/allocation ceiling, independent of any future fields.
-    let mut buffer = [0_u8; MAX_FENCED_CENSUS_BYTES];
-    let mut writer = std::io::Cursor::new(buffer.as_mut_slice());
-    serde_json::to_writer(&mut writer, record).map_err(|_| CensusPublishFailure::EncodingFailed)?;
-    let len = writer.position() as usize;
-    crate::locked_state_dir::replace_owner_only_file_counted(
-        &fenced_census_path(support_dir),
-        &buffer[..len],
-        false,
-        crate::locked_state_dir::SmallFileClass::PureCache,
-    )
-    .map_err(|_| CensusPublishFailure::PrivateWriteFailed)
-}
-
-/// Called only by the successful existing-fence callback. Captures the working
-/// view before delivery, never certifies a later checkpoint, account or ACK.
-pub(crate) fn write_fenced_census(
-    support_dir: &std::path::Path,
-    scan: &crate::snapshots::SourceScanResult,
-    index: &crate::snapshots::ScanIndex,
-) -> std::result::Result<(), CensusPublishFailure> {
-    let diagnostic = scan
-        .local_codex_diagnostics
-        .as_ref()
-        .ok_or(CensusPublishFailure::ProjectionUnavailable)?;
-    let version = crate::snapshots::collector_version();
-    let observed_at = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| CensusPublishFailure::ClockUnavailable)?;
-    let start = process_start();
-    let record = FencedCensusRecord {
-        schema: "local_fenced_codex_census:v3",
-        source: "codex",
-        producer_pid: std::process::id(),
-        producer_start_sec: start.map(|value| value.sec),
-        producer_start_usec: start.map(|value| value.usec),
-        attempt_sequence: census_attempt(),
-        producer_version: &version,
-        observed_at: &observed_at,
-        scope: "last_completed_scan_at_destination_fence",
-        index_view: "working_before_delivery",
-        scan_input_generation: diagnostic.generation,
-        gates: diagnostic.gates,
-        losses: CensusLossCounts {
-            discovered: scan.discovered_file_count as u64,
-            ownership_incomplete: scan.ownership_incomplete_file_count as u64,
-            unreadable: scan.unreadable_path_count as u64,
-            disappeared: scan.disappeared_file_count as u64,
-            recognized_usage_dropped: scan.recognized_usage_drop_count as u64,
-            dropped_usage: scan.dropped_usage_record_count,
-            over_line_cap: scan.over_line_cap_count as u64,
-            zero_snapshot_usage_evidence: scan.zero_snapshot_usage_evidence_count as u64,
-            terminal_over_line_cap: scan.terminal_over_line_cap_count as u64,
-            terminal_ownership_incomplete: scan.terminal_ownership_incomplete_file_count as u64,
-            terminal_zero_snapshot_usage_evidence: scan.terminal_zero_snapshot_usage_evidence_count
-                as u64,
-            terminal_recognized_usage_dropped: scan.terminal_recognized_usage_drop_count as u64,
-            terminal_dropped_usage: scan.terminal_dropped_usage_record_count,
-        },
-        unreadable_causes: diagnostic
-            .unreadable_causes
-            .projection(scan.unreadable_path_count as u64),
-        index: index.local_codex_census_aggregates(),
-    };
-    write_fenced_census_record(support_dir, &record)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -1384,58 +990,12 @@ mod tests {
 }
 
 #[cfg(test)]
-mod fenced_census_tests {
+mod census_fence_tests {
     use super::*;
     use crate::snapshots::SnapshotSource;
-    use std::path::{Path, PathBuf};
-
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            with_attempt_counter(|counter| counter.store(0, Ordering::Relaxed));
-            TEST_OUTCOME_WRITES.with(|writes| writes.set(0));
-            let root = std::env::temp_dir().join(format!(
-                "ottto-fenced-census-{}",
-                ottto_core::generate_control_token().unwrap()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            Self(root)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn record() -> FencedCensusRecord<'static> {
-        FencedCensusRecord {
-            schema: "local_fenced_codex_census:v3",
-            source: "codex",
-            producer_pid: std::process::id(),
-            producer_start_sec: process_start().map(|value| value.sec),
-            producer_start_usec: process_start().map(|value| value.usec),
-            attempt_sequence: census_attempt(),
-            producer_version: "0.1.test",
-            observed_at: "2026-10-09T10:00:00Z",
-            scope: "last_completed_scan_at_destination_fence",
-            index_view: "working_before_delivery",
-            scan_input_generation: 7,
-            gates: CensusGates::default(),
-            losses: CensusLossCounts::default(),
-            unreadable_causes: UnreadableCauses::default().projection(0),
-            index: CensusIndexAggregates {
-                generation: 8,
-                ..Default::default()
-            },
-        }
-    }
 
     #[test]
-    fn fenced_census_unreadable_saturation_inconsistency_and_fixed_resource_bound() {
+    fn unreadable_causes_saturate_and_report_inconsistency() {
         assert_eq!(std::mem::size_of::<UnreadableCauses>(), 832);
         let mut causes = UnreadableCauses::default();
         causes.record(UnreadableCause::Metadata, u64::MAX);
@@ -1446,467 +1006,22 @@ mod fenced_census_tests {
         let inconsistent = causes.projection(u64::MAX);
         assert!(!inconsistent.consistent);
         assert!(inconsistent.unattributed.is_none());
-        let mut observed = record();
-        causes.counts = [u64::MAX; 8];
-        observed.unreadable_causes = causes.projection(u64::MAX);
-        observed.losses = CensusLossCounts {
-            discovered: u64::MAX,
-            ownership_incomplete: u64::MAX,
-            unreadable: u64::MAX,
-            disappeared: u64::MAX,
-            recognized_usage_dropped: u64::MAX,
-            dropped_usage: u64::MAX,
-            over_line_cap: u64::MAX,
-            zero_snapshot_usage_evidence: u64::MAX,
-            terminal_over_line_cap: u64::MAX,
-            terminal_ownership_incomplete: u64::MAX,
-            terminal_zero_snapshot_usage_evidence: u64::MAX,
-            terminal_recognized_usage_dropped: u64::MAX,
-            terminal_dropped_usage: u64::MAX,
-        };
-        let mut buffer = [0_u8; MAX_FENCED_CENSUS_BYTES];
-        let (len, stats) = crate::retry_allocation_probe::measure(|| {
-            let mut writer = std::io::Cursor::new(buffer.as_mut_slice());
-            serde_json::to_writer(&mut writer, &observed).unwrap();
-            writer.position() as usize
-        });
-        assert_eq!(stats.allocations, 0);
-        assert!(len < MAX_FENCED_CENSUS_BYTES);
-        let json: serde_json::Value = serde_json::from_slice(&buffer[..len]).unwrap();
-        assert_eq!(json["schema"], "local_fenced_codex_census:v3");
-        assert_eq!(json["losses"]["terminal_over_line_cap"], u64::MAX);
-        assert_eq!(json["losses"]["terminal_ownership_incomplete"], u64::MAX);
-        println!("CENSUS_CAUSES inline_bytes=832 histogram_heap_bytes=0 worst_test_record_bytes={len} encoding_allocations=0");
-    }
-
-    fn sidecar(fixture: &Fixture) -> serde_json::Value {
-        let bytes = std::fs::read(fence_outcome_path(fixture.path())).unwrap();
-        assert!(bytes.len() <= MAX_FENCE_OUTCOME_BYTES);
-        let text = std::str::from_utf8(&bytes).unwrap();
-        for forbidden in [
-            "PRIVATE",
-            "path",
-            "account",
-            "credential",
-            "digest",
-            "error",
-        ] {
-            assert!(!text.contains(forbidden), "forbidden field {forbidden}");
-        }
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    struct IdentityOverride(Option<Option<ProcessStart>>);
-    impl IdentityOverride {
-        fn new(value: Option<ProcessStart>) -> Self {
-            Self(TEST_PROCESS_START.with(|injected| injected.replace(Some(value))))
-        }
-    }
-    impl Drop for IdentityOverride {
-        fn drop(&mut self) {
-            TEST_PROCESS_START.with(|injected| injected.set(self.0));
-        }
     }
 
     #[test]
-    fn fenced_census_healthy_attempts_never_write_or_remove_sidecar() {
-        let fixture = Fixture::new();
-        let _identity = IdentityOverride::new(Some(ProcessStart {
-            sec: 100,
-            usec: 123456,
-        }));
-        for preexisting in [false, true] {
-            if preexisting {
-                std::fs::write(
-                    fence_outcome_path(fixture.path()),
-                    b"PREVIOUS_FAILURE_BYTES",
-                )
-                .unwrap();
-            }
-            for expected in if preexisting { 4..=6 } else { 1..=3 } {
-                observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || {
-                    Ok(())
-                })
-                .unwrap();
-                after_existing_census_fence(
-                    SnapshotSource::Codex,
-                    fixture.path(),
-                    || Ok(()),
-                    || write_fenced_census_record(fixture.path(), &record()),
-                )
-                .unwrap();
-                let census: serde_json::Value = serde_json::from_slice(
-                    &std::fs::read(fenced_census_path(fixture.path())).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(census["schema"], "local_fenced_codex_census:v3");
-                assert_eq!(census["attempt_sequence"], expected);
-                assert_eq!(census["producer_start_sec"], 100);
-                assert_eq!(census["producer_start_usec"], 123456);
-                assert_eq!(TEST_OUTCOME_WRITES.with(std::cell::Cell::get), 0);
-                if preexisting {
-                    assert_eq!(
-                        std::fs::read(fence_outcome_path(fixture.path())).unwrap(),
-                        b"PREVIOUS_FAILURE_BYTES"
-                    );
-                } else {
-                    assert!(!fence_outcome_path(fixture.path()).exists());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fenced_census_non_success_sidecar_is_private_and_reports_each_invalidation() {
-        let fixture = Fixture::new();
-        let path = fenced_census_path(fixture.path());
-        for invalidation in ["removed", "already_missing", "failed"] {
-            if invalidation == "removed" {
-                write_fenced_census_record(fixture.path(), &record()).unwrap();
-            } else if invalidation == "failed" {
-                std::fs::create_dir_all(&path).unwrap();
-            }
-            observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || Ok(()))
-                .unwrap();
-            let original = census_attempt();
-            let result = after_existing_census_fence(
-                SnapshotSource::Codex,
-                fixture.path(),
-                || {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "PRIVATE_REJECTION",
-                    )
-                    .into())
-                },
-                || panic!("rejected fence must not publish"),
-            );
-            assert_eq!(
-                result
-                    .unwrap_err()
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .kind(),
-                std::io::ErrorKind::PermissionDenied
-            );
-            let value = sidecar(&fixture);
-            assert_eq!(value["schema"], "local_fenced_codex_census_outcome:v1");
-            assert_eq!(value["phase"], "inner");
-            assert_eq!(value["outcome"], "rejected");
-            assert_eq!(value["invalidation"], invalidation);
-            assert_eq!(value["attempt_sequence"].as_u64(), original);
-        }
-        assert_eq!(TEST_OUTCOME_WRITES.with(std::cell::Cell::get), 3);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = fence_outcome_path(fixture.path());
-            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(
-                path.parent()
-                    .unwrap()
-                    .metadata()
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-    }
-
-    #[test]
-    fn fenced_census_sidecar_write_failure_does_not_change_fence_or_invalidation() {
-        let fixture = Fixture::new();
-        write_fenced_census_record(fixture.path(), &record()).unwrap();
-        let original = std::fs::read(fenced_census_path(fixture.path())).unwrap();
-        // Rename over this directory fails. Sidecar failure never recurses.
-        std::fs::create_dir_all(fence_outcome_path(fixture.path())).unwrap();
-        let result =
-            observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || {
-                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "PRIVATE_OUTER").into())
-            });
-        assert_eq!(
-            result
-                .unwrap_err()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
-            std::io::ErrorKind::Interrupted
-        );
-        assert_eq!(
-            std::fs::read(fenced_census_path(fixture.path())).unwrap(),
-            original
-        );
-        assert_eq!(TEST_OUTCOME_WRITES.with(std::cell::Cell::get), 1);
-        observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || Ok(()))
-            .unwrap();
-        let result = after_existing_census_fence(
-            SnapshotSource::Codex,
-            fixture.path(),
-            || {
-                Err(
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "PRIVATE_INNER")
-                        .into(),
-                )
-            },
-            || panic!("rejected fence must not publish"),
-        );
-        assert_eq!(
-            result
-                .unwrap_err()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert!(!fenced_census_path(fixture.path()).exists());
-        observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || Ok(()))
-            .unwrap();
-        after_existing_census_fence(
-            SnapshotSource::Codex,
-            fixture.path(),
-            || Ok(()),
-            || Err(CensusPublishFailure::ProjectionUnavailable),
-        )
-        .unwrap();
-        assert_eq!(TEST_OUTCOME_WRITES.with(std::cell::Cell::get), 3);
-        assert!(fence_outcome_path(fixture.path()).is_dir());
-        assert_eq!(std::fs::read_dir(fence_outcome_path(fixture.path()).parent().unwrap()).unwrap().count(), 1,
-            "failed writes clean temporary files, with no second census invalidation or recursive outcome");
-    }
-
-    #[test]
-    fn fenced_census_start_unavailable_and_attempt_exhaustion_remain_unqualified() {
-        let fixture = Fixture::new();
-        let _identity = IdentityOverride::new(None);
-        observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || Ok(()))
-            .unwrap();
-        after_existing_census_fence(
-            SnapshotSource::Codex,
-            fixture.path(),
-            || Ok(()),
-            || write_fenced_census_record(fixture.path(), &record()),
-        )
-        .unwrap();
-        let census: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(fenced_census_path(fixture.path())).unwrap())
-                .unwrap();
-        assert!(census["producer_start_sec"].is_null());
-        assert!(census["producer_start_usec"].is_null());
-        let _ = observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || {
-            Err(anyhow::anyhow!("PRIVATE"))
-        });
-        let failed = sidecar(&fixture);
-        assert!(failed["producer_start_sec"].is_null());
-        assert!(failed["producer_start_usec"].is_null());
-        assert_eq!(failed["attempt_sequence"], 2);
-        with_attempt_counter(|counter| counter.store(u64::MAX - 1, Ordering::Relaxed));
-        begin_census_attempt();
-        assert_eq!(census_attempt(), None);
-        begin_census_attempt();
-        assert_eq!(census_attempt(), None);
-        assert_eq!(
-            with_attempt_counter(|counter| counter.load(Ordering::Relaxed)),
-            u64::MAX
-        );
-    }
-
-    #[test]
-    fn fenced_census_kernel_identity_guards_and_unavailable_cache() {
-        assert_eq!(
-            checked_process_start(true, 42, 42, 100, 999999),
-            Some(ProcessStart {
-                sec: 100,
-                usec: 999999
-            })
-        );
-        for (complete, expected, returned, sec, usec) in [
-            (false, 42, 42, 100, 1),
-            (true, 42, 43, 100, 1),
-            (true, 0, 0, 100, 1),
-            (true, 42, 42, 0, 1),
-            (true, 42, 42, 100, 1000000),
-        ] {
-            assert!(checked_process_start(complete, expected, returned, sec, usec).is_none());
-        }
-        let cache = std::sync::OnceLock::new();
-        let reads = std::cell::Cell::new(0);
-        for _ in 0..2 {
-            assert_eq!(
-                *cache.get_or_init(|| {
-                    reads.set(reads.get() + 1);
-                    checked_process_start(false, 42, 42, 100, 0)
-                }),
-                None
-            );
-        }
-        assert_eq!(reads.get(), 1);
-        #[cfg(target_os = "macos")]
-        {
-            let first = acquire_process_start()
-                .expect("own kernel identity must be available in this native fixture");
-            assert_eq!(Some(first), process_start());
-            assert_eq!(Some(first), acquire_process_start());
-        }
-    }
-
-    #[test]
-    fn fenced_census_fence_order_once_and_original_errors_invalidate_stale_record() {
-        let fixture = Fixture::new();
+    fn census_fence_preserves_order_and_original_error() {
         let calls = std::cell::RefCell::new(Vec::new());
-        after_existing_census_fence(
-            SnapshotSource::Codex,
-            fixture.path(),
-            || {
-                calls.borrow_mut().push("fence");
-                Ok(())
-            },
-            || {
-                calls.borrow_mut().push("write");
-                write_fenced_census_record(fixture.path(), &record())
-            },
-        )
-        .unwrap();
-        assert_eq!(*calls.borrow(), vec!["fence", "write"]);
-        assert!(fenced_census_path(fixture.path()).is_file());
-        calls.borrow_mut().clear();
-        let result = after_existing_census_fence(
-            SnapshotSource::Codex,
-            fixture.path(),
-            || {
-                calls.borrow_mut().push("rejected");
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "synthetic authority change",
-                )
-                .into())
-            },
-            || panic!("rejected fence must not invoke projection or writer"),
-        );
-        assert_eq!(
-            result
-                .unwrap_err()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(*calls.borrow(), vec!["rejected"]);
-        assert!(!fenced_census_path(fixture.path()).exists());
-    }
-
-    #[test]
-    fn fenced_census_private_bounded_latest_record_and_distinct_generations() {
-        let fixture = Fixture::new();
-        for generation in [8, 9] {
-            let mut observed = record();
-            observed.index.generation = generation;
-            write_fenced_census_record(fixture.path(), &observed).unwrap();
-        }
-        let path = fenced_census_path(fixture.path());
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.len() <= MAX_FENCED_CENSUS_BYTES);
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["scan_input_generation"], 7);
-        assert_eq!(value["index"]["generation"], 9);
-        assert_eq!(value["index_view"], "working_before_delivery");
-        assert!(value["index"]["protected_history"].is_null());
-        assert_eq!(
-            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
-            1
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let text = String::from_utf8(bytes).unwrap();
-        for excluded in [
-            "namespace",
-            "fingerprint",
-            "digest",
-            "session_id",
-            "device_id",
-            "account_id",
-            "lineage",
-            "path",
-            "committed",
-            "ack",
-        ] {
-            assert!(
-                !text.contains(excluded),
-                "private/unproven field {excluded}"
-            );
-        }
-        let enormous = "x".repeat(MAX_FENCED_CENSUS_BYTES + 1);
-        let mut oversized = record();
-        oversized.producer_version = &enormous;
-        after_existing_census_fence(
-            SnapshotSource::Codex,
-            fixture.path(),
-            || Ok(()),
-            || write_fenced_census_record(fixture.path(), &oversized),
-        )
-        .unwrap();
-        assert!(
-            !path.exists(),
-            "oversize observation must not leave stale record offered"
-        );
-    }
-
-    #[test]
-    fn fenced_census_inner_outcome_is_bound_and_distinguishes_failed_invalidation() {
-        let fixture = Fixture::new();
-        // A directory at the known target makes both atomic rename and remove_file fail.
-        std::fs::create_dir_all(fenced_census_path(fixture.path())).unwrap();
-        let (result, records) = crate::local_resource_diagnostics::capture(|| {
-            after_existing_census_fence(
-                SnapshotSource::Codex,
-                fixture.path(),
-                || Ok(()),
-                || write_fenced_census_record(fixture.path(), &record()),
-            )
-        });
-        result.unwrap();
-        assert_eq!(
-            records.len(),
-            1,
-            "must expose the suppressed writer outcome"
-        );
-        assert_eq!(records[0]["stage"], "codex_census_fence");
-        assert_eq!(records[0]["counts"]["phase"], "inner");
-        assert_eq!(records[0]["counts"]["outcome"], "private_write_failed");
-        assert_eq!(records[0]["counts"]["invalidation"], "failed");
-        let persisted = sidecar(&fixture);
-        assert_eq!(persisted["phase"], "inner");
-        assert_eq!(persisted["outcome"], "private_write_failed");
-        assert_eq!(persisted["invalidation"], "failed");
-    }
-
-    #[test]
-    fn fenced_census_outer_and_inner_checks_preserve_order_and_original_error() {
-        let fixture = Fixture::new();
-        let calls = std::cell::RefCell::new(Vec::new());
-        let (result, records) = crate::local_resource_diagnostics::capture(|| {
-            observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || {
+        let (result, rows) = crate::local_resource_diagnostics::capture(|| {
+            observe_census_fence(SnapshotSource::Codex, CensusFencePhase::Outer, || {
                 calls.borrow_mut().push("outer account/source");
                 calls.borrow_mut().push("outer destination");
                 Ok(())
             })?;
-            after_existing_census_fence(
-                SnapshotSource::Codex,
-                fixture.path(),
-                || {
-                    calls.borrow_mut().push("inner account/source");
-                    calls.borrow_mut().push("inner destination");
-                    Ok(())
-                },
-                || {
-                    calls.borrow_mut().push("publish");
-                    write_fenced_census_record(fixture.path(), &record())
-                },
-            )
+            observe_census_fence(SnapshotSource::Codex, CensusFencePhase::Inner, || {
+                calls.borrow_mut().push("inner account/source");
+                calls.borrow_mut().push("inner destination");
+                Ok(())
+            })
         });
         result.unwrap();
         assert_eq!(
@@ -1916,20 +1031,19 @@ mod fenced_census_tests {
                 "outer destination",
                 "inner account/source",
                 "inner destination",
-                "publish"
             ]
         );
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0]["counts"]["phase"], "outer");
-        assert_eq!(records[0]["counts"]["outcome"], "passed");
-        assert_eq!(records[1]["counts"]["phase"], "inner");
-        assert_eq!(records[1]["counts"]["outcome"], "published");
-        for row in &records {
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["counts"]["phase"], "outer");
+        assert_eq!(rows[0]["counts"]["outcome"], "passed");
+        assert_eq!(rows[1]["counts"]["phase"], "inner");
+        assert_eq!(rows[1]["counts"]["outcome"], "passed");
+        for row in &rows {
             assert_eq!(row["schema_version"], 2);
             assert_eq!(row["source"], "codex");
             assert_eq!(row["process_id"], std::process::id());
             assert!(row["observation"]["observed_unix_ms"].as_u64().is_some());
-            assert_eq!(row["counts"]["invalidation"], "not_attempted");
+            assert_eq!(row["counts"].as_object().unwrap().len(), 2);
         }
 
         #[derive(Debug)]
@@ -1943,11 +1057,11 @@ mod fenced_census_tests {
         let identity = std::sync::Arc::new(());
         calls.borrow_mut().clear();
         let (result, rows) = crate::local_resource_diagnostics::capture(|| -> Result<()> {
-            observe_existing_outer_census_fence(SnapshotSource::Codex, fixture.path(), || {
+            observe_census_fence(SnapshotSource::Codex, CensusFencePhase::Outer, || {
                 calls.borrow_mut().push("outer rejected");
                 Err(anyhow::Error::new(Original(identity.clone())).context("PRIVATE_CONTEXT"))
             })?;
-            panic!("outer rejection must prevent later checks and writes");
+            panic!("outer rejection must prevent later checks");
         });
         let error = result.unwrap_err();
         assert!(std::sync::Arc::ptr_eq(
@@ -1956,36 +1070,19 @@ mod fenced_census_tests {
         ));
         assert_eq!(error.to_string(), "PRIVATE_CONTEXT");
         assert_eq!(*calls.borrow(), vec!["outer rejected"]);
-        assert!(
-            fenced_census_path(fixture.path()).is_file(),
-            "outer rejection preserves existing no-invalidation semantics"
-        );
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["counts"]["phase"], "outer");
         assert_eq!(rows[0]["counts"]["outcome"], "rejected");
-        assert_eq!(rows[0]["counts"]["invalidation"], "not_attempted");
-        let failed = sidecar(&fixture);
-        assert_eq!(failed["phase"], "outer");
-        assert_eq!(failed["outcome"], "rejected");
-        assert_eq!(failed["invalidation"], "not_attempted");
         assert!(!serde_json::to_string(&rows).unwrap().contains("PRIVATE"));
-    }
 
-    #[test]
-    fn fenced_census_inner_rejection_and_publish_failures_are_nonfatal_and_closed() {
-        let fixture = Fixture::new();
         let (result, rows) = crate::local_resource_diagnostics::capture(|| {
-            after_existing_census_fence(
-                SnapshotSource::Codex,
-                fixture.path(),
-                || {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "PRIVATE_FENCE_ERROR",
-                    )
-                    .into())
-                },
-                || panic!("rejected fence must not publish"),
-            )
+            observe_census_fence(SnapshotSource::Codex, CensusFencePhase::Inner, || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "PRIVATE_FENCE_ERROR",
+                )
+                .into())
+            })
         });
         assert_eq!(
             result
@@ -1995,113 +1092,29 @@ mod fenced_census_tests {
                 .kind(),
             std::io::ErrorKind::PermissionDenied
         );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["counts"]["phase"], "inner");
         assert_eq!(rows[0]["counts"]["outcome"], "rejected");
-        assert_eq!(rows[0]["counts"]["invalidation"], "already_missing");
-        for (failure, expected) in [
-            (
-                CensusPublishFailure::ProjectionUnavailable,
-                "projection_unavailable",
-            ),
-            (CensusPublishFailure::ClockUnavailable, "clock_unavailable"),
-            (CensusPublishFailure::EncodingFailed, "encoding_failed"),
-            (
-                CensusPublishFailure::PrivateWriteFailed,
-                "private_write_failed",
-            ),
-        ] {
-            write_fenced_census_record(fixture.path(), &record()).unwrap();
-            let (result, rows) = crate::local_resource_diagnostics::capture(|| {
-                after_existing_census_fence(
-                    SnapshotSource::Codex,
-                    fixture.path(),
-                    || Ok(()),
-                    || Err(failure),
-                )
-            });
-            result.unwrap();
-            assert!(!fenced_census_path(fixture.path()).exists());
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["counts"]["outcome"], expected);
-            assert_eq!(rows[0]["counts"]["invalidation"], "removed");
-        }
-        // The real fixed-buffer overflow is an encoding failure, not an OS failure.
-        let large = "PRIVATE".repeat(MAX_FENCED_CENSUS_BYTES);
-        let mut oversized = record();
-        oversized.producer_version = &large;
-        let (result, rows) = crate::local_resource_diagnostics::capture(|| {
-            after_existing_census_fence(
-                SnapshotSource::Codex,
-                fixture.path(),
-                || Ok(()),
-                || write_fenced_census_record(fixture.path(), &oversized),
-            )
-        });
-        result.unwrap();
-        assert_eq!(rows[0]["counts"]["outcome"], "encoding_failed");
         assert!(!serde_json::to_string(&rows).unwrap().contains("PRIVATE"));
     }
 
     #[test]
-    fn fenced_census_suppressed_for_other_sources_without_changing_checks_or_cache() {
-        let fixture = Fixture::new();
-        write_fenced_census_record(fixture.path(), &record()).unwrap();
-        let original = std::fs::read(fenced_census_path(fixture.path())).unwrap();
+    fn census_fence_runs_other_sources_without_a_row() {
         for source in [SnapshotSource::ClaudeCode, SnapshotSource::Pi] {
-            let before = census_attempt();
             let calls = std::cell::Cell::new(0);
             let (result, rows) = crate::local_resource_diagnostics::capture(|| {
-                observe_existing_outer_census_fence(source, fixture.path(), || {
+                observe_census_fence(source, CensusFencePhase::Outer, || {
                     calls.set(calls.get() + 1);
                     Ok(())
                 })?;
-                after_existing_census_fence(
-                    source,
-                    fixture.path(),
-                    || {
-                        calls.set(calls.get() + 1);
-                        Err(anyhow::anyhow!("PRIVATE_OTHER_SOURCE"))
-                    },
-                    || panic!("suppressed source must not publish"),
-                )
+                observe_census_fence(source, CensusFencePhase::Inner, || {
+                    calls.set(calls.get() + 1);
+                    Err(anyhow::anyhow!("PRIVATE_OTHER_SOURCE"))
+                })
             });
             assert!(result.is_err());
             assert_eq!(calls.get(), 2);
             assert!(rows.is_empty());
-            assert_eq!(census_attempt(), before);
-            assert_eq!(TEST_OUTCOME_WRITES.with(std::cell::Cell::get), 0);
-            assert!(!fence_outcome_path(fixture.path()).exists());
-            assert_eq!(
-                std::fs::read(fenced_census_path(fixture.path())).unwrap(),
-                original
-            );
         }
-    }
-
-    #[test]
-    fn fenced_census_consumer_freshness_contract_rejects_old_process_or_change() {
-        // Synthetic consumer contract using the actual emitted record; no local
-        // runtime reader or current-account claim is added by this diagnostic.
-        let fixture = Fixture::new();
-        write_fenced_census_record(fixture.path(), &record()).unwrap();
-        let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(fenced_census_path(fixture.path())).unwrap())
-                .unwrap();
-        let acceptable = |pid: u32, floor: &str| {
-            let clock = time::OffsetDateTime::parse(
-                value["observed_at"].as_str().unwrap(),
-                &time::format_description::well_known::Rfc3339,
-            )
-            .unwrap();
-            let floor =
-                time::OffsetDateTime::parse(floor, &time::format_description::well_known::Rfc3339)
-                    .unwrap();
-            value["producer_pid"] == pid && clock >= floor
-        };
-        assert!(acceptable(std::process::id(), "2026-10-09T09:00:00Z"));
-        assert!(!acceptable(
-            std::process::id().wrapping_add(1),
-            "2026-10-09T09:00:00Z"
-        ));
-        assert!(!acceptable(std::process::id(), "2026-10-09T11:00:00Z"));
     }
 }

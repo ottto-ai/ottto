@@ -73,10 +73,6 @@ pub(crate) const MAX_GATED_CLAUDE_REVISION: u64 = 3;
 /// The `e2` request-owned usage literal. Listed roots never emit it.
 pub(crate) const REQUEST_OWNED_USAGE_CONTRACT: &str = "claude_request_owned_usage:v1";
 
-/// At most one owed-without-list alarm an hour.
-const OWED_WITHOUT_LIST_ALARM_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(60 * 60);
-
 /// What a listed family may emit when it is parsed as ordinary sync under
 /// one revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1122,50 +1118,6 @@ impl LiteralGuard {
     }
 }
 
-#[derive(serde::Serialize)]
-struct OwedWithoutListAlarm<'a> {
-    history_upgrade_owed: u64,
-    history_upgrade_permitted: u64,
-    history_emission_denied: &'a str,
-    list: &'static str,
-}
-
-process_state! {
-    fn with_owed_without_list_last_alarm: Option<std::time::Instant> = None;
-    clear_poison: false
-}
-
-fn take_alarm_slot(now: std::time::Instant) -> bool {
-    with_owed_without_list_last_alarm(|last| {
-        super::take_throttled_alarm_slot(last, now, OWED_WITHOUT_LIST_ALARM_INTERVAL)
-    })
-}
-
-/// One local alarm, at most hourly, while history is owed and the list was
-/// never installed. Local only; counts, never ids.
-pub(super) fn alarm_if_owed_without_list(page: &HistoryPage, list: ListState) {
-    alarm_if_owed_without_list_at(page, list, std::time::Instant::now());
-}
-
-pub(super) fn alarm_if_owed_without_list_at(
-    page: &HistoryPage,
-    list: ListState,
-    now: std::time::Instant,
-) {
-    if page.owed == 0 || list != ListState::NotInstalled || !take_alarm_slot(now) {
-        return;
-    }
-    let denied = page.denied_summary();
-    crate::local_resource_diagnostics::claude_history_upgrade_owed_without_list(
-        &OwedWithoutListAlarm {
-            history_upgrade_owed: page.owed,
-            history_upgrade_permitted: page.permitted,
-            history_emission_denied: &denied,
-            list: list.as_str(),
-        },
-    );
-}
-
 /// Process-wide local counts, read by the census line. Counts only.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LocalCount {
@@ -1214,113 +1166,14 @@ pub(super) fn re_owe(stored: &mut u64, to: u64, active: u64) -> bool {
     true
 }
 
-#[derive(serde::Serialize)]
-struct ActivationRefusedAlarm {
-    refused_revision: u64,
-    kept_revision: u64,
-    max_gated_revision: u64,
-    history_activation_refused: u64,
-}
-
-process_state! {
-    fn with_activation_refused_last_alarm: Option<std::time::Instant> = None;
-    clear_poison: false
-}
-
-fn take_activation_alarm_slot(now: std::time::Instant) -> bool {
-    with_activation_refused_last_alarm(|last| {
-        super::take_throttled_alarm_slot(last, now, OWED_WITHOUT_LIST_ALARM_INTERVAL)
-    })
-}
-
-/// True when `revision` may be activated. Otherwise counts every refusal
-/// and raises a local alarm on the first, then at most hourly (a retry may
-/// happen each cycle); the caller keeps its active revision.
-pub(super) fn admit_activation(revision: u64, kept_revision: u64) -> bool {
-    admit_activation_at(revision, kept_revision, std::time::Instant::now())
-}
-
-fn admit_activation_at(revision: u64, kept_revision: u64, now: std::time::Instant) -> bool {
+/// True when `revision` may be activated. Otherwise counts the refusal; the
+/// caller keeps its active revision.
+pub(super) fn admit_activation(revision: u64) -> bool {
     if revision_policy(revision).is_some() {
         return true;
     }
     add_local_count(LocalCount::ActivationRefused);
-    if !take_activation_alarm_slot(now) {
-        return false;
-    }
-    crate::local_resource_diagnostics::claude_history_revision_activation_refused(
-        &ActivationRefusedAlarm {
-            refused_revision: revision,
-            kept_revision,
-            max_gated_revision: max_gated_claude_revision(),
-            history_activation_refused: local_count(LocalCount::ActivationRefused),
-        },
-    );
     false
-}
-
-/// The prior-history-unverified diagnostic's process state.
-#[derive(Debug, Clone, Copy)]
-struct UnverifiedSince {
-    since_unix_seconds: u64,
-    claude_cycles: u64,
-    last_alarm: Option<std::time::Instant>,
-}
-
-process_state! {
-    fn with_unverified_since: Option<UnverifiedSince> = None; clear_poison: false
-}
-
-#[derive(serde::Serialize)]
-struct PriorHistoryUnverifiedAlarm {
-    unverified_since_unix_seconds: u64,
-    unverified_for_seconds: u64,
-    claude_cycles: u64,
-}
-
-/// Count-only local diagnostic for an unverified history rebuild, useful where a
-/// Claude census rarely settles: "prior_history_unverified set since T". T is
-/// the first Claude cycle this process read the marker set; the marker's own
-/// set time is not recorded, and this path never writes the backfill state,
-/// so a restart starts T again. A cycle that reads it clear resets it. One
-/// local alarm on the first such cycle, then at most hourly. No path, id or
-/// wire event.
-pub(crate) fn note_prior_history_unverified(unverified: bool) {
-    let now_unix_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    note_prior_history_unverified_at(unverified, now_unix_seconds, std::time::Instant::now());
-}
-
-fn note_prior_history_unverified_at(
-    unverified: bool,
-    now_unix_seconds: u64,
-    now: std::time::Instant,
-) {
-    let alarm = with_unverified_since(|slot| {
-        if !unverified {
-            *slot = None;
-            return None;
-        }
-        let seen = slot.get_or_insert(UnverifiedSince {
-            since_unix_seconds: now_unix_seconds,
-            claude_cycles: 0,
-            last_alarm: None,
-        });
-        seen.claude_cycles = seen.claude_cycles.saturating_add(1);
-        let interval = OWED_WITHOUT_LIST_ALARM_INTERVAL;
-        if !super::take_throttled_alarm_slot(&mut seen.last_alarm, now, interval) {
-            return None;
-        }
-        Some(PriorHistoryUnverifiedAlarm {
-            unverified_since_unix_seconds: seen.since_unix_seconds,
-            unverified_for_seconds: now_unix_seconds.saturating_sub(seen.since_unix_seconds),
-            claude_cycles: seen.claude_cycles,
-        })
-    });
-    if let Some(alarm) = alarm {
-        crate::local_resource_diagnostics::claude_prior_history_unverified(&alarm);
-    }
 }
 
 impl ScanIndex {

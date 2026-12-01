@@ -11,8 +11,8 @@ use super::*;
 /// `control`/`misc`/`map`/`scalar` are generated, `hook` is hand code, and
 /// `runtime`/`retired none` are never stored or read; hydrate names an
 /// earlier store's retired rows and the next save removes them.
-/// `own` heap has its own RetainedHeap
-/// category; `side` is summed into side_maps. The heap walk destructures every
+/// The trailing `own`/`side` heap marker is kept in the table but no longer
+/// read: no per-category retained-heap walk remains. The heap bound visits every
 /// field, so adding or deleting a ScanIndex slot fails to compile until its
 /// entry is chosen here.
 macro_rules! scan_index_fields {
@@ -108,7 +108,7 @@ macro_rules! scan_index_fields {
             retired_claude_retired_family_tombstones => Census (retired none) ["tombstone.claude_retired_family_tombstones" => 1] side,
             retired_claude_duplicate_request_owners => Census (retired none) ["v1_field.duplicate_owners" => 1] side,
             retired_claude_owned_start_census => Census (retired none) ["proof.owned_start" => 1] side,
-            claude_request_census_shadow => Census (scalar check_field) ["v1_field.census_shadow" => 1] side,
+            retired_claude_request_census_shadow => Census (hook none) ["v1_field.census_shadow" => 1] side,
             retired_claude_duplicate_request_witness_overflowed => Census (retired none) ["setting.claude_duplicate_request_witness_overflowed" => 1] side,
             retired_claude_retired_family_tombstones_initialized => Census (retired none) ["setting.claude_retired_family_tombstones_initialized" => 1] side,
             retired_claude_retired_family_tombstones_uncertain => Census (retired none) ["setting.claude_retired_family_tombstones_uncertain" => 1] side,
@@ -332,6 +332,7 @@ pub(super) fn inventory_field<'de, A: serde::de::MapAccess<'de>>(
             | "claude_duplicate_request_owners"
             | "claude_duplicate_request_witness_overflowed"
             | "claude_owned_start_census"
+            | "claude_request_census_shadow"
             | "claude_duplicate_fence_rearm_attempt"
             | "claude_duplicate_fence_next_full_rearm_unix_seconds"
             | "claude_full_rearm_progress"

@@ -84,7 +84,6 @@ memory, CPU and page-fault measurements regardless of `latest` equality.
 | Field | Measurement |
 | --- | --- |
 | `stage_memory.{prepare,acquire,select,save,finish,post_pass_plateau}.current.{rss_bytes,phys_footprint_bytes}` | Current process RSS and macOS physical footprint at the named boundary; never lifetime `ru_maxrss`. Prepare and plateau are endpoint observations. Acquire samples the first acquisition step; select, save and finish also report sampled `peak` memory in the same shape. Hydrate has an additional window. Save and hydrate also report `cpu_us` (process CPU, concurrent work included; absent when unavailable) and `wall_us` across the stage. Windowed stages also report `disk_read_bytes` and `disk_written_bytes`: process disk bytes across the stage, macOS only, concurrent work included, absent when unavailable. |
-| `retained_heap_bytes.{active_graph,cached_graph}.{account_pending,usage_pending,family.requests,census,side_maps,files}` | Requested-layout retained heap estimates by owning graph and class, excluding inline stack slots. Usage excludes the separately charged request-membership maps. Side maps cover remaining index fields, excluding runtime route handles. Cached graph is sampled once before acquisition; active graph at post-pass maintenance before finish releases its inputs. |
 | `retained_heap_bytes.active_graph.{census_hashes,census_occupancy_alarm}` | Request hashes the Claude census holds, and whether they reach 75% of 2,097,152. An alarm only: nothing is capped. |
 | `cpu_per_pass_us.{p50,p95,max}` | Process CPU delta from prepare through finish returning; p50/p95 use the latest 128 samples, max is the observed lifetime maximum. Concurrent daemon work may contribute. |
 | `rss_bytes.{steady,peak}` | Current endpoint and sampled process RSS peak around save/hydrate. |
@@ -212,22 +211,19 @@ Claude page counters `claude_sidecar_reparse_files` and
 `claude_sidecar_reparse_bytes` report side-file read attempts and actual input
 bytes since the previous Claude page. Repeated reads count again; absent keys
 mean zero. Nonzero values remain exact, with no separate diagnostic record.
-On the same line, `claude_telemetry_retired_roots` and
-`claude_telemetry_retired_bytes` count Claude telemetry pairs deleted because
-every transcript of their session is gone and their delivery is proven,
-`claude_telemetry_held_roots` the candidate pairs kept (delivery not yet
-proven, a live reader, a copy of their requests, a listed transcript with no
-loss-free census read, a write after the walk began, or a change while
-deleting), of which `claude_telemetry_held_copied` were kept by the copy rule,
-and `claude_telemetry_read_fault` the pairs kept because a member could not be
-read cleanly or unlinked. `claude_telemetry_held_no_transcript_roots` and
-`claude_telemetry_held_no_transcript_bytes` count the held pairs whose session
-has no transcript the last walk listed, and their member bytes from metadata.
-Deletion is paused until a
-pair's delivery can be proven, so every candidate is held today and none is
-read. A session with neither telemetry member is skipped. Every complete root
-walk makes the full recheck of stored pairs due again, so held counts repeat
-on each complete walk.
+On the same line, `claude_telemetry_held_roots` counts candidate pairs with
+at least one member present and no metadata fault. The
+`claude_telemetry_read_fault` counter records failures to list the stored
+pairs or inspect a pair's metadata.
+`claude_telemetry_held_no_transcript_roots` and
+`claude_telemetry_held_no_transcript_bytes` count held pairs and member bytes
+for sessions without a transcript in the last walk's roster after removing
+this pass's deleted index keys.
+The sweep uses metadata only. Side-file deletion is paused until exact
+delivery can be proven. The sweep runs after a successful selected save
+whose upload completed and fully settled, with a complete root walk in the
+current process. It checks pairs for removed index keys and includes the
+backlog of all stored pairs once per complete walk.
 
 Each completed `native_collection_page` records existing scanned-file and
 semantic-no-op counts. `sampled_acquisition` is `null` when unavailable. Its
@@ -434,6 +430,7 @@ QoS uses a cached Mach timebase. CPU and wall are portable; QoS is macOS-only.
 The pass contains macOS `malloc_in_use_bytes_start` and
 `malloc_allocated_bytes_start`, with finish values `malloc_in_use_bytes` and
 `malloc_allocated_bytes`. `sample_cost_us` measures the summary sample work.
+Pass wall and CPU include diagnostics work.
 A finish without a matching prepare omits `pass`. Three fixed source slots
 retain only endpoint samples.
 
@@ -464,36 +461,12 @@ upload destination while its first import there was still owed, and so asked
 for a paced scan. A prepare stopped earlier, by a backend backoff or a policy
 stop, reports no counts.
 
-`pass.retained_heap_bytes` records the finishing source's in-memory index just
-before finish consumes it: `files_bytes`, `census_bytes`, `side_maps_bytes`,
-`accounts_identity_bytes`, and `traversal_bytes`. The last three split the
-existing inclusive side-map charge. `side_maps_parts`, emitted only in this
-source-finish pass row, reports each fixed ScanIndex side-field name separately
-as bytes or `null`, plus `index_state` (the existing conditional IndexState
-allocation charge) and `growth_retention`.
-Fields proved `INLINE_ONLY` by the existing layout accounting are omitted by
-type, including scalars and retired `IgnoredAny` fields; other zero charges and
-all unknown parts remain. Unsupported layouts produce an empty parts map.
-The parts include account/identity and traversal fields, matching the inclusive
-state-v2 `side_maps` total rather than the exclusive `side_maps_bytes` split.
-Both totals remain `null` if any
-included part is unknown; an unknown part never suppresses the other parts.
-Do not add the parts to `accounts_identity_bytes` or `traversal_bytes`: those
-charges are already included and would be counted twice.
-Keys are fixed field names, never record identifiers. The process-wide cache
-fields are
-`codex_sidecar_facts_bytes`, `codex_header_cache_bytes`, and
-`desktop_title_facts_bytes`. These reuse requested-layout charges, exclude
-inline stack storage, and conservatively charge shared buffers per owner.
-Codex sidecar facts retain only the active cycle scope; a scope change drops
-the previous scope's idle facts when the new pass returns its facts.
-
 `process_rest_heap` is one row per ordinary sync cycle, written by the sync
 loop after the cycle and never inside a pass. It reports what the process holds
 at rest: `malloc_in_use_bytes` (macOS), `sqlite_memory_used_bytes` and
 `sqlite_memory_highwater_bytes` (SQLite's own heap across every connection),
-and entry counts for process-lifetime maps: `rearm_clear_tags`,
-`rearm_open_pages`, `counted_poison_scopes`, `counted_poison_fingerprints`,
+and entry counts for process-lifetime maps: `rearm_open_pages`,
+`counted_poison_scopes`, `counted_poison_fingerprints`,
 `telemetry_notice_dirs`, `telemetry_notice_roots`, `state_v2_routes`,
 `grant_rebind_refusals`, `claude_token_owners`, `claude_spawn_admitted`, and
 `repository_identities`. It also carries the current
@@ -502,14 +475,6 @@ in the relay journal because their per-session file refused them at the last
 drain (not cumulative). Counts only, never keys. A map whose lock is busy
 reports `null` instead of waiting. A count that keeps rising across quiet hours
 names the map behind a rising rest footprint.
-Unknown/unsupported charges or busy cache locks are `null`, never invented
-zeros; finishes without the capture omit the object. Title facts use completion
-accounting with a separate existing visit counter per cached entry; ordinary
-hot-path sizing keeps its existing visit limit. The existing `sample_cost_us`
-includes the retained-layout capture work. Pass wall/CPU
-include diagnostics work, too. Cache values repeat
-across source rows and must not be summed. CLI metadata and active-session
-reconciliation have no existing heap charge; no new estimator is introduced.
 
 `source_prepare` also reports `observation.malloc_in_use_bytes` and
 `observation.malloc_allocated_bytes`, from one allocator-zone statistics call
@@ -1055,8 +1020,7 @@ The effect is a withheld memo Skip until binding or a real change, never a wrong
 was proved absent), `deleted_tokens` (its last-known withheld tokens, when
 available), and `resolved` (a parse bound the account). A hold a parse
 releases on a page clears that entry's source fingerprint and queues it for one
-re-read before upload and save, because no stored copy discharges its debt;
-`sampled_audit_account_release{retry_queued}` counts those queued re-reads. The
+re-read before upload and save, because no stored copy discharges its debt. The
 same pre-save step queues one re-read for an unverified identity-incomplete
 census record at its entry's current revision, which otherwise holds its root
 until a Full read. The attempt is keyed on the file's state as its index entry
@@ -1236,22 +1200,6 @@ group replay is excluded. Equal stamps do not prove equal bytes.
 `full_by_parse_reason` keeps its shape and now covers Codex and Pi. The
 Claude and Codex text census lines omit the retired `upload_context=0` slot.
 
-## Usage Gap Counters
-
-Each source's `native_collection_page` line can carry four counts of gaps in
-the session bodies that source finished (Claude Code after its local evidence
-fold, before upload). One shared count covers Claude Code, Codex and Pi. Keys
-are nonzero only; an absent key is zero. They are computed from the finished
-bodies without reading or parsing anything again, and they change no body,
-fingerprint or upload. The sync finish runs after the scan's page line, so
-they land on the source's next page line.
-
-- `usage_rows_missing_model_rows` / `_sessions`: requests on usage rows with
-  tokens whose model is `unknown`, the model a parser assigns when the
-  transcript has named none so far.
-- `zero_request_body_with_tokens_bodies` / `_sessions`: bodies with any token
-  count above zero and zero requests.
-
 ## Context Footprint Discovery
 
 Context footprint opens no transcript. Its workspaces come from the cwds of
@@ -1290,27 +1238,12 @@ counts, with no paths or values:
     (evicted, aged out or without a modification time). What was delivered is
     kept.
 
-## Private Codex Census Outcomes
+## Codex Census Fence Rows
 
-The support-root `snapshots/codex-fenced-census-v1.json` file now uses schema
-`local_fenced_codex_census:v3`: bounded completed-page scan/index aggregates plus
-producer PID/version, optional kernel start seconds/microseconds, attempt sequence
-and observation UTC. A separate `snapshots/codex-fenced-census-outcome-v1.json`
-file records only the last non-success outer/inner outcome and actual invalidation.
-Census v3 adds a fixed eight-category unreadable-event histogram, an explicit
-unattributed remainder for old traversals, and existing terminal-loss shares.
-Categories identify the original failing branch, not an OS diagnosis or distinct
-files.
-The census remains limited to 8 KiB; the sidecar to 1 KiB. Healthy attempts add
-no sidecar write or unlink. Both are owner-only disposable atomic caches without
-fsync, excluded from public status, upload DTOs and diagnostics bundles.
-
-These files are structural diagnostic evidence, not health, current account,
-delivery, checkpoint or ACK proof. A separately scoped reader needs matching exact
-PID/start tuples before and after, image continuity, freshness and attempt ordering.
-Unavailable identity, equal-attempt contradiction or foreign-current writer evidence
-gives UNKNOWN; files show last persisted, never latest executed. This adds no
-reader, runtime repair or installed acceptance.
+Each completed Codex page logs at most two `local_resources` rows with stage
+`codex_census_fence`, one per existing authority check: `phase` is `outer` or
+`inner` and `outcome` is `passed` or `rejected`. The row never changes the
+check's result and carries no path, account or error text.
 
 ## Approved Upload
 
@@ -2284,7 +2217,7 @@ Counted writers:
   cache, read schedule and breaker. These keep their fsync. The per-home Codex
   saved quota is also durable and keeps its existing no-fsync write.
 - Pure cache: context posture, the detected-uses cache per source,
-  `machine_icon.json`, and the Codex fenced census and fence outcome.
+  and `machine_icon.json`.
 
 Most durable files carry a timestamp that changes on every collection, so their
 writes are real changes and are rarely skipped. Counts only: no paths, kinds or

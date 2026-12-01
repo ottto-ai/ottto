@@ -52,9 +52,7 @@ pub(super) fn policy(command: &LocalControlCommand) -> CommandPolicy {
         | Command::AccountNicknameSet { .. }
         | Command::Status { .. }
         | Command::Receipts { .. }
-        | Command::AuthStatus
         | Command::AgentStatusRefresh { .. }
-        | Command::PersonalMeterLocalSnapshot { .. }
         | Command::AgentContext { .. }
         | Command::AgentCosts { .. }
         | Command::AgentSessions { .. }
@@ -65,7 +63,6 @@ pub(super) fn policy(command: &LocalControlCommand) -> CommandPolicy {
         | Command::Account
         | Command::ClaudeAccountsStatus
         | Command::ClaudeAccountSetUpkeepConsent { .. }
-        | Command::ClaudeAccountRegisterPath { .. }
         | Command::ClaudeAccountPrepare { .. }
         | Command::ClaudeAccountPrepareTarget { .. }
         | Command::ClaudeAccountCheck { .. }
@@ -87,12 +84,9 @@ pub(super) fn policy(command: &LocalControlCommand) -> CommandPolicy {
         | Command::SourceCollection { .. }
         | Command::Repair { .. }
         | Command::Verify { .. }
-        | Command::RelayStart
-        | Command::RelayStop
         | Command::DiagnosticsCollect { .. }
         | Command::UninstallPlan
-        | Command::UninstallExecute { .. }
-        | Command::Uninstall => (Access::Local, false),
+        | Command::UninstallExecute { .. } => (Access::Local, false),
     };
     CommandPolicy {
         access,

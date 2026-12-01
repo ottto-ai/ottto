@@ -519,11 +519,11 @@ pub(in crate::snapshots) struct Walk {
     incomplete: bool,
     unavailable: bool,
     /// A symlink, unreadable entry, too-wide directory or disappearance on
-    /// some page, or no Tail route: the roster proves nothing absent.
+    /// some page, or no Tail route: the telemetry sweep needs a new walk.
     issue: bool,
     /// The roster: every key the walk listed (excluded and out-of-window files
-    /// too) with its mtime (unix seconds), each once.
-    listed: BTreeMap<String, Option<u64>>,
+    /// too), each once.
+    listed: BTreeSet<String>,
     /// The walk's sums over `listed`.
     sums: Report,
 }
@@ -533,46 +533,32 @@ impl Walk {
         incomplete: false,
         unavailable: false,
         issue: false,
-        listed: BTreeMap::new(),
+        listed: BTreeSet::new(),
         sums: Report::UNAVAILABLE,
     };
 
     /// The roster of a complete walk begun in this process with no walk
     /// issue; `None` otherwise. Moves the roster out of the walk.
-    pub(in crate::snapshots) fn complete_roster(&mut self) -> Option<Roster> {
-        let started_at_ms = self
-            .started_at
+    pub(in crate::snapshots) fn complete_roster(&mut self) -> Option<BTreeSet<String>> {
+        self.started_at
             .filter(|_| !self.incomplete && !self.unavailable && !self.issue)?;
-        Some(Roster {
-            started_at_ms,
-            listed: std::mem::take(&mut self.listed),
-        })
+        Some(std::mem::take(&mut self.listed))
     }
 }
 
-/// The source's root walk ends through the real walk end: `Some((started_at_ms,
-/// listed))` a complete walk begun then that listed `listed`, `None` a walk
-/// that was not complete (no roster).
+/// End the source's root walk through the real walk end. A roster represents
+/// a complete walk in this process, and `None` represents an incomplete walk.
 #[cfg(test)]
-pub(crate) fn walk_ended_for_test(
-    source: SnapshotSource,
-    roster: Option<(u64, BTreeMap<String, Option<u64>>)>,
-) {
+pub(crate) fn walk_ended_for_test(source: SnapshotSource, roster: Option<BTreeSet<String>>) {
     let mut fold = WalkFold::EMPTY;
-    if let Some((started_at_ms, listed)) = roster {
+    if let Some(listed) = roster {
         fold.debt = Walk {
-            started_at: Some(started_at_ms),
+            started_at: Some(0),
             listed,
             ..Walk::EMPTY
         };
     }
     fold.page_end(source, true, None);
-}
-
-/// Every file a complete root walk listed, and when that walk began.
-pub(crate) struct Roster {
-    pub(crate) started_at_ms: u64,
-    pub(crate) listed: BTreeMap<String, Option<u64>>,
 }
 
 /// One listed file, as the walk saw it.
@@ -669,7 +655,7 @@ impl<'a> Page<'a> {
     }
 
     /// An entry the walk could not list, or a queued directory that is gone
-    /// with no confirmed removal, proves nothing absent: no erasure this walk.
+    /// with no confirmed removal, makes this walk incomplete.
     pub(in crate::snapshots) fn unlisted(&mut self) {
         self.fold.debt.incomplete = true;
     }
@@ -680,25 +666,14 @@ impl<'a> Page<'a> {
     }
 
     /// Enter `path` in the roster once per walk; false when already listed.
-    fn roster(&mut self, path: &Path, metadata: Option<&std::fs::Metadata>) -> bool {
-        let mtime = metadata
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(unix_seconds);
-        self.fold
-            .debt
-            .listed
-            .insert(local_index_key(path), mtime)
-            .is_none()
+    fn roster(&mut self, path: &Path) -> bool {
+        self.fold.debt.listed.insert(local_index_key(path))
     }
 
     /// A file excluded from upload by the daemon's own snapshot rule is never
     /// upload-required: no debt, counted as no upload required.
-    pub(in crate::snapshots) fn excluded(
-        &mut self,
-        path: &Path,
-        metadata: Option<&std::fs::Metadata>,
-    ) {
-        if self.roster(path, metadata) && self.route.is_some() {
+    pub(in crate::snapshots) fn excluded(&mut self, path: &Path) {
+        if self.roster(path) && self.route.is_some() {
             self.fold.debt.sums.no_upload_required_files += 1;
         }
     }
@@ -807,7 +782,7 @@ impl<'a> Page<'a> {
     /// Reconcile one listed file, once per walk, and stage what changed. A head
     /// this build cannot read is counted unknown and never written.
     pub(in crate::snapshots) fn listed(&mut self, index: &ScanIndex, listing: Listing<'_>) {
-        if !self.roster(listing.path, Some(listing.metadata)) || self.route.is_none() {
+        if !self.roster(listing.path) || self.route.is_none() {
             return;
         }
         let key = local_index_key(listing.path);
@@ -1005,10 +980,7 @@ fn aggregate(index: &mut ScanIndex, route: &Path, walk: &Walk, now_ms: u64) -> R
     let complete = walk.started_at.filter(|_| !walk.incomplete);
     let mut report = walk.sums;
     let mut gone = Vec::new();
-    for key in keys
-        .into_iter()
-        .filter(|key| !walk.listed.contains_key(key))
-    {
+    for key in keys.into_iter().filter(|key| !walk.listed.contains(key)) {
         if complete.is_some() && !index.files.contains_key(&key) {
             gone.push(key);
         } else {

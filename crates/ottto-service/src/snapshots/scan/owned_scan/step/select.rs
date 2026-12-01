@@ -890,8 +890,6 @@ impl OwnedSourceScan {
                     usize::from(active.parser.reader.acquisition.as_ref().is_some_and(
                         crate::transcript_acquisition::ReadPlan::same_size_touch_proven,
                     ));
-                self.resource_probe
-                    .rearm_full_selected(&local_index_key(&active.candidate.path), mode);
                 self.resource_probe.full_parse_reason(
                     mode,
                     active.parse_reason,

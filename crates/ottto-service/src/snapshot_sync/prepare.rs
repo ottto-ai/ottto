@@ -998,11 +998,6 @@ pub(super) fn prepare_sync_source_inner(
         &index_path,
         support_dir,
     );
-    if let Some(prior) = prior_claude_history {
-        crate::snapshots::note_prior_history_unverified(
-            prior == crate::snapshots::PriorHistory::Unverified,
-        );
-    }
     crate::local_resource_diagnostics::change_reason::index_loaded(
         source.api_slug(),
         claude_index_loaded_fresh,

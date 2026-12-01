@@ -694,9 +694,9 @@ impl SnapshotCycleOwner<'_> {
         (preparation, index, scan): (SourcePreparation, ScanIndex, SourceScanResult),
     ) -> Result<()> {
         use crate::source_rotation::Owner as _;
-        codex_scan_diagnostics::observe_existing_outer_census_fence(
+        codex_scan_diagnostics::observe_census_fence(
             preparation.source,
-            self.support_dir,
+            codex_scan_diagnostics::CensusFencePhase::Outer,
             || {
                 self.validate(&preparation)?;
                 ensure_snapshot_destination_current(&preparation.upload_destination_namespace)

@@ -13,14 +13,7 @@ pub(super) fn rearm_held_probe_once(
     if HELD_PROBE_REARMED[source.slot()].swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let count = progress.rearm_held_probe_witness_files(index);
-    if count > 0 {
-        crate::local_resource_diagnostics::traversal_point(
-            "held_probe_witness_rearm",
-            source.api_slug(),
-            &serde_json::json!({"count": count}),
-        );
-    }
+    progress.rearm_held_probe_witness_files(index);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

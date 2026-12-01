@@ -377,7 +377,7 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
             if source == SnapshotSource::ClaudeCode
                 && claude_transcript_excluded_from_snapshots(&path)
             {
-                debt.excluded(&path, entry.metadata().ok().as_ref());
+                debt.excluded(&path);
                 continue;
             }
             if source == SnapshotSource::Codex {

@@ -13,7 +13,6 @@ use super::cache_head_file_groups;
 use super::cache_head_probe;
 use super::capture_codex_recovery_evidence;
 
-use super::claude_evidence_session_ids;
 use super::claude_replay_suppressed;
 use super::clear_shed_streak;
 use super::codex_scan_diagnostics;
@@ -587,7 +586,6 @@ pub(super) fn settle_upload_corrections_after_selection(
             "local snapshot proof corrections deferred to the history gate for {}: members={deferred}",
             scan.source.api_slug()
         );
-        crate::local_resource_diagnostics::claude_history_proof_correction_deferred(deferred);
     }
     transport_fully_settled && !blocking
 }
@@ -1191,11 +1189,6 @@ pub(super) fn finish_sync_source(
         scan: _,
     } = preparation;
     let cache_full_replacement = cache_full_replacement_negotiated(source, &activity_hint);
-    // Telemetry retention keeps the sessions this page names, read before any
-    // page filter drops a snapshot.
-    let telemetry_named = claude_scan_roots
-        .as_ref()
-        .map(|_| claude_evidence_session_ids(&scan_result.snapshots));
     let scan_agent_status_collection =
         scan_agent_status_collection.context("a continuation preparation reached its finish")?;
     let identity_item_cap = crate::snapshots::claude_request_identity::effective_item_cap(
@@ -1238,14 +1231,13 @@ pub(super) fn finish_sync_source(
         validate_recovery_save()?;
         ensure_destination_authority()?;
     } else if scan_result.walk_idle {
-        // An idle pass took no census: the fenced one stays.
+        // An idle pass took no census: check authority without a fence row.
         ensure_authority()?;
     } else {
-        codex_scan_diagnostics::after_existing_census_fence(
+        codex_scan_diagnostics::observe_census_fence(
             source,
-            support_dir,
+            codex_scan_diagnostics::CensusFencePhase::Inner,
             ensure_authority,
-            || codex_scan_diagnostics::write_fenced_census(support_dir, &scan_result, &index),
         )?;
     }
     if scan_result.walk_idle && crate::snapshots::walk_idle::idle_finish(&index) {
@@ -2186,19 +2178,11 @@ pub(super) fn finish_sync_source(
     scan_result.report_discovery_growth_after_save(&index);
     context_rearm_counts.emit(source);
     index.emit_upload_context_owed(source);
-    if let Some(((roots, removed), named)) = claude_scan_roots
-        .as_deref()
-        .zip(telemetry_removed.as_ref())
-        .zip(telemetry_named.as_deref())
+    if let Some(removed) = telemetry_removed
+        .as_ref()
         .filter(|_| upload_completed && upload_fully_settled)
     {
-        crate::snapshots::claude_telemetry_retention::retire_claude_telemetry(
-            support_dir,
-            &index,
-            roots,
-            removed,
-            named,
-        );
+        crate::snapshots::claude_telemetry_retention::count_held_telemetry(support_dir, removed);
     }
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("selected_save")?;

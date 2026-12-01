@@ -1206,38 +1206,6 @@ impl ClaudeContextFileBirthCounts {
     }
 }
 
-// Tests share one process, so each test thread keeps its own latch.
-crate::local_resource_diagnostics::process_static!(fn with_resource_withhold_alarmed:
-    std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false));
-
-#[derive(Serialize)]
-struct ResourceWithholdAlarm {
-    withheld_evidence_bound_session_count: usize,
-    remembered_veto_overflowed: bool,
-}
-
-/// The first fold of the process that withholds for a
-/// resource limit raises one local alarm on the service log. Counts only: no
-/// path, id, wire field or UI. Later folds keep counting on the counts line.
-pub(in crate::snapshots) fn alarm_first_resource_withhold(counts: &ClaudeContextFileBirthCounts) {
-    if !counts.resource_withheld() {
-        return;
-    }
-    let alarmed = with_resource_withhold_alarmed(|alarmed| {
-        alarmed.swap(true, std::sync::atomic::Ordering::Relaxed)
-    });
-    if !alarmed {
-        crate::local_resource_diagnostics::claude_context_resource_withhold(
-            &ResourceWithholdAlarm {
-                withheld_evidence_bound_session_count: counts
-                    .total
-                    .withheld_evidence_bound_session_count,
-                remembered_veto_overflowed: counts.remembered_veto_overflowed,
-            },
-        );
-    }
-}
-
 /// Session ids in this fold that have more than one transcript path (an
 /// account-slot move or a raw copy keeping the id). Their files are not
 /// merged here (a real merge is a later slice), so every file of such an id

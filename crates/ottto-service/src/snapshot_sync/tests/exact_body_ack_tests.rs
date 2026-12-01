@@ -132,6 +132,18 @@ fn response_with_reason(
     }
 }
 
+/// Give every accepted and unchanged reference the head `head` names for its
+/// session.
+fn set_head_etags(ack: &mut SnapshotBatchResponse, head: impl Fn(&str) -> String) {
+    for reference in ack
+        .accepted_entities
+        .iter_mut()
+        .chain(&mut ack.unchanged_entities)
+    {
+        reference.head_etag = Some(head(reference.source_session_id.as_str()));
+    }
+}
+
 fn progress() -> SnapshotUploadProgress {
     SnapshotUploadProgress::new(
         "a".repeat(64),
@@ -301,14 +313,7 @@ fn missing_malformed_unknown_or_wrong_body_ack_never_certifies_a_page() {
         |_| Ok(()),
     )
     .unwrap();
-    assert_eq!(
-        outcome,
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 0,
-            identity_503: 0
-        }
-    );
+    assert_eq!(outcome, ResumableUploadResult::deferred(1, 0));
     assert_eq!(sends, 2);
     assert_eq!(accepted, 2);
     let refused = refused.unwrap().snapshot_fingerprint;
@@ -1049,13 +1054,7 @@ fn refused_cache_probe_settles_without_head_and_healthy_sibling_continues() {
             ordered.sort_by_key(|i| i.snapshot_fingerprint == rejected_fp);
             let mut ack = response(&ordered, rejected);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some("e".repeat(64));
-                }
+                set_head_etags(&mut ack, |_| "e".repeat(64));
             }
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)
@@ -1088,13 +1087,7 @@ fn refused_cache_probe_settles_without_head_and_healthy_sibling_continues() {
             assert_eq!(batch.len(), 1);
             assert_ne!(batch[0].snapshot_fingerprint, rejected_fp);
             let mut ack = response(batch, 0);
-            for reference in ack
-                .accepted_entities
-                .iter_mut()
-                .chain(&mut ack.unchanged_entities)
-            {
-                reference.head_etag = Some("e".repeat(64));
-            }
+            set_head_etags(&mut ack, |_| "e".repeat(64));
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), true)?;
             Ok(ack)
         },
@@ -1312,13 +1305,7 @@ fn mixed_siblings_held_probe_does_not_block_healthy_head_or_unrelated_page() {
             calls.push((batch.len(), cas));
             let mut ack = response(batch, 0);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some(head_for(reference.source_session_id.as_str()));
-                }
+                set_head_etags(&mut ack, head_for);
             }
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)
@@ -1374,13 +1361,7 @@ fn mixed_siblings_held_probe_does_not_block_healthy_head_or_unrelated_page() {
                 );
             }
             let mut ack = response(batch, 0);
-            for reference in ack
-                .accepted_entities
-                .iter_mut()
-                .chain(&mut ack.unchanged_entities)
-            {
-                reference.head_etag = Some(head_for(reference.source_session_id.as_str()));
-            }
+            set_head_etags(&mut ack, head_for);
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), true)?;
             Ok(ack)
         },
@@ -1502,13 +1483,7 @@ fn preflight_rejected_probe_self_quarantines_then_settles_as_held() {
             }
             let mut ack = response(batch, 0);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some("e".repeat(64));
-                }
+                set_head_etags(&mut ack, |_| "e".repeat(64));
             }
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)
@@ -1605,13 +1580,7 @@ fn probe_conflict_defers_without_source_abort_and_merges_count() {
             calls.push((batch.len(), cas));
             let mut ack = response(batch, 0);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some("e".repeat(64));
-                }
+                set_head_etags(&mut ack, |_| "e".repeat(64));
                 ack.conflict_entities = ack
                     .accepted_entities
                     .iter()
@@ -1668,13 +1637,7 @@ fn probe_conflict_defers_without_source_abort_and_merges_count() {
             assert_eq!(batch.len(), 1);
             assert_ne!(batch[0].snapshot_fingerprint, conflict_fp);
             let mut ack = response(batch, 0);
-            for reference in ack
-                .accepted_entities
-                .iter_mut()
-                .chain(&mut ack.unchanged_entities)
-            {
-                reference.head_etag = Some("e".repeat(64));
-            }
+            set_head_etags(&mut ack, |_| "e".repeat(64));
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), true)?;
             Ok(ack)
         },
@@ -1690,42 +1653,16 @@ fn probe_conflict_defers_without_source_abort_and_merges_count() {
     // Deferred dominates refusal as in the partitioned uploader.
     assert_eq!(
         with_bootstrap_deferred(ResumableUploadResult::Rejected { count: 2 }, 1),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 0,
-            identity_503: 0
-        }
+        ResumableUploadResult::deferred(1, 0)
     );
     assert_eq!(
-        with_bootstrap_deferred(
-            ResumableUploadResult::Deferred {
-                count: 2,
-                isolated: 0,
-                identity_503: 0
-            },
-            1
-        ),
-        ResumableUploadResult::Deferred {
-            count: 3,
-            isolated: 0,
-            identity_503: 0
-        }
+        with_bootstrap_deferred(ResumableUploadResult::deferred(2, 0), 1),
+        ResumableUploadResult::deferred(3, 0)
     );
     // A true deferral beside an isolated refusal still defers the pass.
     assert_eq!(
-        with_bootstrap_deferred(
-            ResumableUploadResult::Deferred {
-                count: 1,
-                isolated: 1,
-                identity_503: 0
-            },
-            1
-        ),
-        ResumableUploadResult::Deferred {
-            count: 2,
-            isolated: 1,
-            identity_503: 0
-        }
+        with_bootstrap_deferred(ResumableUploadResult::deferred(1, 1), 1),
+        ResumableUploadResult::deferred(2, 1)
     );
     assert_eq!(
         with_bootstrap_deferred(ResumableUploadResult::Rejected { count: 2 }, 0),
@@ -1760,13 +1697,7 @@ fn probe_conflict_defers_without_source_abort_and_merges_count() {
         |batch, cas| {
             let mut ack = response(batch, 0);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some("e".repeat(64));
-                }
+                set_head_etags(&mut ack, |_| "e".repeat(64));
                 ack.accepted_entities
                     .retain(|reference| reference.snapshot_fingerprint != conflict_fp);
                 ack.unchanged_entities
@@ -1991,13 +1922,7 @@ fn persist_failure_after_cas_ack_certifies_nothing_and_resumes_cas_only() {
             cas_stage.set(cas);
             let mut ack = response(batch, 0);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some("e".repeat(64));
-                }
+                set_head_etags(&mut ack, |_| "e".repeat(64));
             }
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)
@@ -2037,13 +1962,7 @@ fn persist_failure_after_cas_ack_certifies_nothing_and_resumes_cas_only() {
         |batch, cas| {
             calls.push((batch.len(), cas));
             let mut ack = response(batch, 0);
-            for reference in ack
-                .accepted_entities
-                .iter_mut()
-                .chain(&mut ack.unchanged_entities)
-            {
-                reference.head_etag = Some("e".repeat(64));
-            }
+            set_head_etags(&mut ack, |_| "e".repeat(64));
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)
         },
@@ -2197,13 +2116,7 @@ fn restart_restores_held_probe_quarantine_from_index_and_retries_when_due() {
             calls.push((batch.len(), cas));
             let mut ack = response(batch, 0);
             if cas {
-                for reference in ack
-                    .accepted_entities
-                    .iter_mut()
-                    .chain(&mut ack.unchanged_entities)
-                {
-                    reference.head_etag = Some("e".repeat(64));
-                }
+                set_head_etags(&mut ack, |_| "e".repeat(64));
             }
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)

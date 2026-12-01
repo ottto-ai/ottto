@@ -1,9 +1,9 @@
 //! Freshness diagnostics; none grants a read, alters a hold or adds a read.
 //! `freshness_alarm` is each source's persisted per-file debt (`freshness_debt`) under
 //! `debt`, aggregated at each root walk's end, so it survives restarts.
-use crate::snapshots::upload::freshness_debt::{Report, Roster, Walk};
+use crate::snapshots::upload::freshness_debt::{Report, Walk};
 use crate::snapshots::SnapshotSource;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(in crate::snapshots) const ALARM_AFTER: u64 = 6 * 60 * 60;
 
@@ -35,7 +35,7 @@ impl WalkFold {
     }
 
     /// `debt`: the walk's aggregate, `None` for a graph with no Tail store.
-    /// A walk's end replaces the source's retirement roster.
+    /// A walk's end replaces the source's telemetry sweep roster.
     pub(in crate::snapshots) fn page_end(
         mut self,
         source: SnapshotSource,
@@ -58,13 +58,13 @@ impl WalkFold {
 
 /// Each source's walk in progress, its last walk's aggregate, the roster of
 /// its last walk when that walk was complete (RAM only), and whether the
-/// backlog retirement already ran on that roster (once per complete walk).
+/// backlog sweep already ran on that roster (once per complete walk).
 /// `usage_identical` is not walk state: it lives for the process, one note
 /// per entity (see `note_usage_identical`).
 struct Walks {
     folds: [WalkFold; 3],
     last: [Option<Report>; 3],
-    roster: [Option<std::sync::Arc<Roster>>; 3],
+    roster: [Option<std::sync::Arc<BTreeSet<String>>>; 3],
     backlog_ran: [bool; 3],
     usage_identical: BTreeMap<String, UsageIdentical>,
 }
@@ -127,12 +127,11 @@ pub(in crate::snapshots) fn usage_identical_body(
     })
 }
 
-/// The one gate for deleting by absence: the source's last root walk began
-/// in this process and listed every root with no walk issue. Its roster, and
-/// whether that walk's one backlog run is still due (claimed by this call).
+/// Return the roster if the source's last root walk began in this process and
+/// listed every root with no walk issue. Claim its backlog sweep on first use.
 pub(in crate::snapshots) fn index_current_since_start(
     source: SnapshotSource,
-) -> Option<(std::sync::Arc<Roster>, bool)> {
+) -> Option<(std::sync::Arc<BTreeSet<String>>, bool)> {
     with_walks(|walks| {
         let roster = walks.roster[source as usize].clone()?;
         let backlog = !std::mem::replace(&mut walks.backlog_ran[source as usize], true);

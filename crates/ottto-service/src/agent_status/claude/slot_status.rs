@@ -12,6 +12,7 @@ use crate::agent_status::claude_strong_oauth_identity_hashes;
 use crate::agent_status::claude_worker_diagnostic_message;
 use crate::agent_status::home_dir;
 use crate::agent_status::normalize_plan_type;
+use crate::agent_status::plan_observation_from_snapshot_account;
 use crate::agent_status::projected_claude_anchor_health;
 use crate::agent_status::read_claude_cli_oauth_account;
 use crate::agent_status::read_persisted_claude_slot_collection_state;
@@ -29,6 +30,7 @@ use crate::agent_status::AgentQuotaWindowFreshness;
 use crate::agent_status::AgentStatusCollectionMethod;
 use crate::agent_status::AgentStatusConfidence;
 use crate::agent_status::AgentStatusDiagnostic;
+use crate::agent_status::AgentStatusPlanObservation;
 use crate::agent_status::AgentStatusSnapshot;
 use crate::agent_status::AgentStatusState;
 use crate::agent_status::BTreeMap;
@@ -611,6 +613,127 @@ pub(in crate::agent_status) fn exact_claude_slot_raw_identity(
         &profile.account_identifier_hash,
         &profile.organization_identifier_hash,
     )
+}
+
+/// Evidence method of a plan repeated from a registered slot's own last read
+/// profile. Such a row is local status only: it is never uploaded, and it is
+/// never used to attribute a session to an account, so it cannot change how
+/// often that account's usage is read.
+pub(crate) const CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD: &str = "claude_slot_remembered_profile";
+
+/// The exact stored profile of a slot whose stored token was proved to own
+/// its binding. Its `.claude.json` names another account, so this pass read
+/// no labels, ids or plan of its own; the profile is the slot's own last
+/// verified read of this exact pair.
+pub(in crate::agent_status) fn proven_claude_slot_account_profile(
+    status: &ClaudeConfigSlotCollectionStatusV1,
+) -> Option<&ClaudeConfigSlotAccountProfileV1> {
+    let proven = status.token_owner_account_hash.is_some()
+        && status.token_owner_organization_hash.is_some()
+        && status.token_owner_account_hash == status.account_identifier_hash
+        && status.token_owner_organization_hash == status.organization_identifier_hash;
+    proven
+        .then(|| exact_claude_slot_account_profile(status))
+        .flatten()
+}
+
+fn claude_profile_pair_matches(
+    profile: &ClaudeConfigSlotAccountProfileV1,
+    account_hash: Option<&str>,
+    organization_hash: Option<&str>,
+) -> bool {
+    account_hash == Some(profile.account_identifier_hash.as_str())
+        && organization_hash == Some(profile.organization_identifier_hash.as_str())
+}
+
+/// Give the uploaded row of a token-owner-proven registered slot the raw ids
+/// and labels its own exact profile holds for this pair: never the other
+/// account's `.claude.json`, never the owner check's response. Raw ids come
+/// only as the pair that re-hashes to the binding. The plan is not put on
+/// the row, because the receiver would date it to this pass; it is repeated
+/// locally, with its own date, by [`remembered_claude_plan_observation`].
+pub(in crate::agent_status) fn fill_proven_claude_slot_identity(
+    snapshot: &mut AgentStatusSnapshot,
+    status: &ClaudeConfigSlotCollectionStatusV1,
+) {
+    let Some(profile) = proven_claude_slot_account_profile(status) else {
+        return;
+    };
+    let Some(account) = snapshot.account.as_mut().filter(|account| {
+        claude_profile_pair_matches(
+            profile,
+            account.account_identifier_hash.as_deref(),
+            account.organization_identifier_hash.as_deref(),
+        )
+    }) else {
+        return;
+    };
+    let raw_identity = exact_claude_slot_raw_identity(status);
+    let fill = |target: &mut Option<String>, value: &Option<String>| {
+        if target.is_none() {
+            target.clone_from(value);
+        }
+    };
+    let fill_ids = |account_id: &mut Option<String>, organization_id: &mut Option<String>| {
+        if let Some((raw_account, raw_organization)) = raw_identity
+            .clone()
+            .filter(|_| account_id.is_none() && organization_id.is_none())
+        {
+            *account_id = Some(raw_account);
+            *organization_id = Some(raw_organization);
+        }
+    };
+    fill(&mut account.email, &profile.email);
+    fill(&mut account.organization_label, &profile.organization_label);
+    fill_ids(&mut account.account_id, &mut account.organization_id);
+    for observation in snapshot.plan_observations.iter_mut().filter(|observation| {
+        observation.source_session_id.is_none()
+            && claude_profile_pair_matches(
+                profile,
+                observation.account_identifier_hash.as_deref(),
+                observation.organization_identifier_hash.as_deref(),
+            )
+    }) {
+        fill(&mut observation.account_label, &profile.email);
+        fill(
+            &mut observation.organization_label,
+            &profile.organization_label,
+        );
+        fill_ids(
+            &mut observation.account_id,
+            &mut observation.organization_id,
+        );
+    }
+}
+
+/// The plan a token-owner-proven slot last read for its exact pair, as a
+/// local plan observation of the slot's uploaded row: dated when that plan
+/// was read (the profile's `captured_at`), never this pass. None when the
+/// row read a plan itself or the profile has none.
+pub(in crate::agent_status) fn remembered_claude_plan_observation(
+    snapshot: &AgentStatusSnapshot,
+    status: &ClaudeConfigSlotCollectionStatusV1,
+) -> Option<AgentStatusPlanObservation> {
+    let profile = proven_claude_slot_account_profile(status)?;
+    let account = snapshot.account.as_ref()?;
+    if !claude_profile_pair_matches(
+        profile,
+        account.account_identifier_hash.as_deref(),
+        account.organization_identifier_hash.as_deref(),
+    ) || account.plan_type.is_some()
+        || account.subscription_product.is_some()
+        || (profile.plan_type.is_none() && profile.subscription_product.is_none())
+    {
+        return None;
+    }
+    let mut observation = plan_observation_from_snapshot_account(snapshot, false)?;
+    observation.plan_type.clone_from(&profile.plan_type);
+    observation
+        .subscription_product
+        .clone_from(&profile.subscription_product);
+    observation.observed_at = Some(profile.captured_at.clone());
+    observation.evidence_method = Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string());
+    Some(observation)
 }
 
 /// The default home's read for its remembered profile. On a split login the

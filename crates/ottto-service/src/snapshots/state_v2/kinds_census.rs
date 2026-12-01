@@ -1,25 +1,14 @@
 //! Census records keep the existing v1 JSON; no hand-written census binary.
-use super::catalogue::scan_index_fields;
 use super::*;
 use anyhow::ensure;
 use std::collections::BTreeMap;
 pub(super) fn rows(next: &ScanIndex, rows: &mut mapper::Rows<'_>) -> Result<()> {
     rows.map("file.census", next.claude_request_census.storage_records())?;
-    macro_rules! save_map {
-        ($f:ident, Census, (map $($c:ident)*), [$kind:literal], $h:ident) => {
-            rows.map($kind, &next.$f)?;
-        };
-        ($($t:tt)*) => {};
-    }
-    scan_index_fields!(each save_map);
-    macro_rules! save {
-        ($f:ident, Census, (scalar $($c:ident)*), [$kind:literal], $h:ident) => {
-            rows.put(mapper::key($kind, "", 0)?, &next.$f)?;
-        };
-        ($($t:tt)*) => {};
-    }
-    scan_index_fields!(each save);
-    Ok(())
+    // The previous release requires this row until a later stored-format change drops it.
+    rows.put(
+        mapper::key("v1_field.census_shadow", "", 0)?,
+        &BTreeMap::<String, ()>::new(),
+    )
 }
 pub(super) fn hydrate_txn(
     tx: &mut dyn Transaction,
@@ -39,25 +28,16 @@ pub(super) fn hydrate_txn(
         );
         index.claude_request_census.insert(name, record);
     }
-    macro_rules! load_map {
-        ($f:ident, Census, (map $($c:ident)*), [$kind:literal], $h:ident) => {
-            index.$f = mapper::read_map(tx, $kind, None, Some(&mut cx.digests))?;
+    // Authenticate the row without decoding its retired value. The empty
+    // object seeds the digest the save computes; any other value seeds a
+    // dirty one, so the next graph save replaces it with the empty object.
+    if let Some(row) = mapper::root(tx, "v1_field.census_shadow")? {
+        let digest = if mapper::bytes(tx, &row)?.as_slice() == b"{}" {
+            mapper::digest(&BTreeMap::<String, ()>::new())?
+        } else {
+            [0; 32]
         };
-        ($($t:tt)*) => {};
+        cx.digests.insert(row.key, digest);
     }
-    scan_index_fields!(each load_map);
-    macro_rules! load {
-        ($f:ident, Census, (scalar $($c:ident)*), [$kind:literal], $h:ident) => {
-            index.$f = mapper::field_read(
-                tx,
-                $kind,
-                mapper::Members::Field,
-                Some(&mut cx.digests),
-                || ScanIndex::default().$f,
-            )?;
-        };
-        ($($t:tt)*) => {};
-    }
-    scan_index_fields!(each load);
     Ok(())
 }
