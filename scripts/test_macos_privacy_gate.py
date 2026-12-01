@@ -411,8 +411,8 @@ class Formats(unittest.TestCase):
                 archive.writestr(info, data)
         return buffer.getvalue()
 
-    def scan_app_zip(self, data, app, verified=True, lines=("owner+signer:" + SIGNER,)):
-        gate = make_gate(*lines)
+    def scan_app_zip(self, data, app, verified=True, lines=("owner+signer:" + SIGNER,), gate=None):
+        gate = gate or make_gate(*lines)
         gate.verified_signature = lambda *_args, _v=verified, **_kw: _v
         work = tempfile.mkdtemp(dir=gate.scratch)
         with zipfile.ZipFile(io.BytesIO(data)) as archive:  # a stand-in for ditto -x off macOS
@@ -433,6 +433,31 @@ class Formats(unittest.TestCase):
         for verified, expected in ((True, set()), (False, {"owner+signer"})):
             gate = self.scan_app_zip(data, app, verified)
             self.assertEqual(set(gate.findings), expected, gate.diagnostics)
+
+    def test_embedded_profile_omits_signer_only_with_a_verified_app_and_pinned_leaf(self):
+        """The Developer ID profile names the signer (its certificate and team name). Those bytes
+        are omitted only when the app's signature, which seals the profile, verified and the
+        profile lists a pinned leaf; any other marker in it, raw or decoded, still blocks."""
+        _top, app = self.app_tree()
+        with open(os.path.join(app, "Contents", "embedded.provisionprofile"), "wb") as handle:
+            handle.write(b"\x30\x80" + SIGNER.encode() + b"\x00\x00")
+        data = self.app_zip(app)
+        leaf = b"synthetic developer id leaf"
+        cases = (
+            (dict(), set()),
+            (dict(pinned=False), {"owner+signer", "signature"}),
+            (dict(verified=False), {"owner+signer"}),
+            (dict(decodes=False), {"owner+signer", "signature", "structure"}),
+            (dict(team=PRIVATE), {"private"}),
+        )
+        for case, expected in cases:
+            pins = [hashlib.sha256(leaf).hexdigest()] if case.get("pinned", True) else ["a" * 64]
+            gate = make_gate("owner+signer:" + SIGNER, PRIVATE, leaf_sha256=pins)
+            decoded = plistlib.dumps({"DeveloperCertificates": [b"other", leaf],
+                                      "TeamName": case.get("team", SIGNER)})
+            gate.profile_content = lambda _data, _d=decoded, _ok=case.get("decodes", True): _d if _ok else None
+            self.scan_app_zip(data, app, case.get("verified", True), gate=gate)
+            self.assertEqual(set(gate.findings), expected, (case, gate.diagnostics))
 
     def test_app_zip_directory_members_are_empty_typed_and_moded(self):
         _top, app = self.app_tree()

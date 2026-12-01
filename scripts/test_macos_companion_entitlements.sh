@@ -58,6 +58,198 @@ reject "a missing file" "$TMP_DIR/missing.plist"
 ln -s "$valid" "$TMP_DIR/link.plist"
 reject "a symlink" "$TMP_DIR/link.plist"
 
+# Release plist: exactly Apple Events, the App ID, the team and the keychain group.
+release="$TMP_DIR/release.plist"
+release_body="  <key>com.apple.security.automation.apple-events</key>
+  <true/>
+  <key>com.apple.application-identifier</key>
+  <string>YRNP9UD7WY.net.ottto.Companion</string>
+  <key>com.apple.developer.team-identifier</key>
+  <string>YRNP9UD7WY</string>
+  <key>keychain-access-groups</key>
+  <array>
+    <string>YRNP9UD7WY.net.ottto.Companion.cloud</string>
+  </array>"
+write_plist "$release" "$release_body"
+ottto_macos_check_companion_release_entitlements "$release" || fail "the release entitlement set must be accepted"
+reject "the release set as the ad-hoc plist" "$release"
+reject_release() {
+  local name="$1"
+  local path="$2"
+  if ottto_macos_check_companion_release_entitlements "$path" 2>/dev/null; then
+    fail "Companion release entitlements must reject $name"
+  fi
+}
+reject_release "the ad-hoc set" "$valid"
+write_plist "$TMP_DIR/release-extra.plist" "$release_body
+  <key>com.apple.security.get-task-allow</key>
+  <true/>"
+reject_release "an extra key" "$TMP_DIR/release-extra.plist"
+write_plist "$TMP_DIR/release-app-id.plist" "${release_body/<string>YRNP9UD7WY.net.ottto.Companion</<string>YRNP9UD7WY.net.ottto.Other<}"
+reject_release "another App ID" "$TMP_DIR/release-app-id.plist"
+write_plist "$TMP_DIR/release-group.plist" "${release_body/Companion.cloud/Companion.other}"
+reject_release "another keychain group" "$TMP_DIR/release-group.plist"
+write_plist "$TMP_DIR/release-wide-group.plist" "${release_body/Companion.cloud/*}"
+reject_release "a wildcard keychain group" "$TMP_DIR/release-wide-group.plist"
+write_plist "$TMP_DIR/release-two-groups.plist" "$release_body
+  <key>keychain-access-groups-extra</key>
+  <string>YRNP9UD7WY.other</string>"
+reject_release "a second keychain key" "$TMP_DIR/release-two-groups.plist"
+write_plist "$TMP_DIR/release-false.plist" "${release_body/<true\/>/<false/>}"
+reject_release "Apple Events set to false" "$TMP_DIR/release-false.plist"
+reject_release "a missing file" "$TMP_DIR/missing.plist"
+ln -s "$release" "$TMP_DIR/release-link.plist"
+reject_release "a symlink" "$TMP_DIR/release-link.plist"
+[[ "$(plutil -convert json -o - -- "$release" | jq -cS .)" == "$(ottto_macos_companion_release_entitlements_json)" ]] ||
+  fail "the release entitlement constant must match the release plist"
+
+# Profile checks on a synthetic decoded profile (what `security cms -D` prints);
+# no real certificate is needed. write_profile <file> <python statements>.
+LEAF_BYTES="synthetic-leaf-certificate"
+LEAF_SHA="$(printf '%s' "$LEAF_BYTES" | shasum -a 256 | awk '{print $1}')"
+PROFILE_NOW="2026-12-01T00:00:00Z"
+write_profile() {
+  python3 -I - "$1" "$LEAF_BYTES" "$2" <<'PYTHON'
+import datetime, plistlib, sys
+path, leaf, edits = sys.argv[1], sys.argv[2].encode(), sys.argv[3]
+now = datetime.datetime(2026, 12, 1)
+profile = {
+    "AppIDName": "Synthetic",
+    "ApplicationIdentifierPrefix": ["YRNP9UD7WY"],
+    "CreationDate": now,
+    "DeveloperCertificates": [b"other-certificate", leaf],
+    "Entitlements": {
+        "com.apple.application-identifier": "YRNP9UD7WY.net.ottto.Companion",
+        "com.apple.developer.team-identifier": "YRNP9UD7WY",
+        "keychain-access-groups": ["YRNP9UD7WY.*"],
+    },
+    "ExpirationDate": now + datetime.timedelta(days=6570),
+    "Name": "Synthetic Team Profile Name",
+    "Platform": ["OSX"],
+    "ProvisionsAllDevices": True,
+    "TeamIdentifier": ["YRNP9UD7WY"],
+    "TeamName": "Synthetic Team Name",
+    "UUID": "00000000-0000-0000-0000-000000000000",
+    "Version": 1,
+}
+exec(edits)
+with open(path, "wb") as handle:
+    plistlib.dump(profile, handle)
+PYTHON
+}
+profile_check() {
+  python3 -I "$ROOT/scripts/macos_companion_profile.py" --decoded "$1" --team YRNP9UD7WY \
+    --app-id YRNP9UD7WY.net.ottto.Companion --keychain-group YRNP9UD7WY.net.ottto.Companion.cloud \
+    --now "$PROFILE_NOW" "${@:2}"
+}
+write_profile "$TMP_DIR/profile.plist" "pass"
+profile_check "$TMP_DIR/profile.plist" --leaf-sha256 "$LEAF_SHA" || fail "a good Developer ID profile must pass"
+profile_check "$TMP_DIR/profile.plist" || fail "a good profile must pass before the signing leaf is known"
+write_profile "$TMP_DIR/profile-exact-group.plist" \
+  'profile["Entitlements"]["keychain-access-groups"] = ["YRNP9UD7WY.net.ottto.Companion.cloud"]'
+profile_check "$TMP_DIR/profile-exact-group.plist" --leaf-sha256 "$LEAF_SHA" ||
+  fail "an exact keychain group entry must authorize the group"
+reject_profile() {
+  local name="$1"
+  local expected="$2"
+  local edits="$3"
+  write_profile "$TMP_DIR/bad-profile.plist" "$edits"
+  if profile_check "$TMP_DIR/bad-profile.plist" --leaf-sha256 "$LEAF_SHA" 2>"$TMP_DIR/bad-profile.err"; then
+    fail "the profile check must reject $name"
+  fi
+  grep -Fq "$expected" "$TMP_DIR/bad-profile.err" ||
+    fail "the profile check did not explain $name: $(cat "$TMP_DIR/bad-profile.err")"
+  # Fixed lines only: no names, UUIDs, certificates or fingerprints.
+  if grep -Eq "Synthetic|00000000-0000|$LEAF_SHA|$LEAF_BYTES" "$TMP_DIR/bad-profile.err"; then
+    fail "the profile check printed profile details for $name"
+  fi
+}
+reject_profile "another team" "TeamIdentifier" 'profile["TeamIdentifier"] = ["ZZZZZZZZZZ"]'
+reject_profile "another App ID" "application identifier" \
+  'profile["Entitlements"]["com.apple.application-identifier"] = "YRNP9UD7WY.net.ottto.Other"'
+reject_profile "a wildcard App ID" "application identifier" \
+  'profile["Entitlements"]["com.apple.application-identifier"] = "YRNP9UD7WY.*"'
+reject_profile "another entitlement team" "team identifier" \
+  'profile["Entitlements"]["com.apple.developer.team-identifier"] = "ZZZZZZZZZZ"'
+reject_profile "a development profile" "ProvisionsAllDevices" \
+  'del profile["ProvisionsAllDevices"]; profile["ProvisionedDevices"] = ["device"]'
+reject_profile "an uncovered keychain group" "keychain access group" \
+  'profile["Entitlements"]["keychain-access-groups"] = ["YRNP9UD7WY.net.ottto.Other"]'
+reject_profile "no keychain groups" "keychain access group" 'del profile["Entitlements"]["keychain-access-groups"]'
+reject_profile "an iOS profile" "not a macOS profile" 'profile["Platform"] = ["iOS"]'
+reject_profile "an expiry within a year" "expires within 365 days" \
+  'profile["ExpirationDate"] = now + datetime.timedelta(days=300)'
+reject_profile "a profile without the signing certificate" "signing certificate is not listed" \
+  'profile["DeveloperCertificates"] = [b"other-certificate"]'
+reject_profile "no certificates" "no developer certificates" 'profile["DeveloperCertificates"] = []'
+printf 'not a plist' >"$TMP_DIR/garbage-profile.plist"
+if profile_check "$TMP_DIR/garbage-profile.plist" 2>/dev/null; then
+  fail "the profile check must reject an undecodable profile"
+fi
+
+# The shell wrappers decode with `security cms -D` and read the signing leaf from
+# codesign; fixtures stand in for both, so no certificate is needed.
+FAKE_BIN="$TMP_DIR/fake-bin"
+mkdir -p "$FAKE_BIN"
+cat >"$FAKE_BIN/security" <<'SECURITY'
+#!/usr/bin/env bash
+[[ "${1:-}" == "cms" && "${2:-}" == "-D" ]] || exit 64
+cat "$FIXTURE_DECODED_PROFILE"
+SECURITY
+cat >"$FAKE_BIN/codesign" <<'CODESIGN'
+#!/usr/bin/env bash
+# -d --extract-certificates=<prefix> <code> writes the leaf;
+# -d --entitlements - --xml <code> prints the fixture entitlements.
+for arg in "$@"; do
+  case "$arg" in
+    --extract-certificates=*) printf '%s' "$FIXTURE_LEAF" >"${arg#*=}0"; exit 0 ;;
+  esac
+done
+target="${*: -1}"
+case "$target" in
+  */Helpers/*) if [[ -n "${FIXTURE_HELPER_ENTITLEMENTS:-}" ]]; then cat "$FIXTURE_HELPER_ENTITLEMENTS"; fi ;;
+  *) cat "$FIXTURE_APP_ENTITLEMENTS" ;;
+esac
+exit 0
+CODESIGN
+chmod +x "$FAKE_BIN/security" "$FAKE_BIN/codesign"
+fake_app="$TMP_DIR/Fake.app"
+mkdir -p "$fake_app/Contents/Helpers"
+printf 'profile bytes' >"$fake_app/Contents/embedded.provisionprofile"
+printf 'profile bytes' >"$TMP_DIR/committed.provisionprofile"
+signed_check() {
+  PATH="$FAKE_BIN:$PATH" FIXTURE_DECODED_PROFILE="${PROFILE_FIXTURE:-$TMP_DIR/profile.plist}" \
+    FIXTURE_LEAF="${LEAF_FIXTURE:-$LEAF_BYTES}" FIXTURE_APP_ENTITLEMENTS="${APP_ENTITLEMENTS_FIXTURE:-$release}" \
+    FIXTURE_HELPER_ENTITLEMENTS="${HELPER_ENTITLEMENTS_FIXTURE:-}" \
+    ottto_macos_check_signed_companion_release "$fake_app" "$@"
+}
+# The wrappers check expiry against the real clock: give the fixture 18 years from now.
+write_profile "$TMP_DIR/profile.plist" \
+  'profile["ExpirationDate"] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(days=6570)'
+signed_check "$TMP_DIR/committed.provisionprofile" || fail "a correctly signed release app must pass"
+PATH="$FAKE_BIN:$PATH" FIXTURE_DECODED_PROFILE="$TMP_DIR/profile.plist" \
+  ottto_macos_check_companion_profile "$fake_app/Contents/embedded.provisionprofile" ||
+  fail "the profile wrapper must accept a good profile"
+expect_signed_failure() {
+  local name="$1"
+  local expected="$2"
+  shift 2
+  if signed_check "$@" 2>"$TMP_DIR/signed.err"; then
+    fail "the signed app check must reject $name"
+  fi
+  grep -Fq "$expected" "$TMP_DIR/signed.err" ||
+    fail "the signed app check did not explain $name: $(cat "$TMP_DIR/signed.err")"
+}
+LEAF_FIXTURE="another-leaf" expect_signed_failure "another signing certificate" "signing certificate is not listed"
+APP_ENTITLEMENTS_FIXTURE="$valid" expect_signed_failure "the ad-hoc entitlements" "exactly the Companion release entitlements"
+HELPER_ENTITLEMENTS_FIXTURE="$valid" expect_signed_failure "helper entitlements" "Bundled helpers must not carry entitlements"
+printf 'other profile bytes' >"$TMP_DIR/other.provisionprofile"
+expect_signed_failure "a different embedded profile" "not the committed Companion profile" "$TMP_DIR/other.provisionprofile"
+PROFILE_FIXTURE="$TMP_DIR/garbage-profile.plist" expect_signed_failure "an undecodable profile" "not a property list"
+mv "$fake_app/Contents/embedded.provisionprofile" "$TMP_DIR/moved.provisionprofile"
+expect_signed_failure "a missing embedded profile" "no embedded provisioning profile"
+mv "$TMP_DIR/moved.provisionprofile" "$fake_app/Contents/embedded.provisionprofile"
+
 # Signing: the entitlement lands only where it is passed.
 cp /usr/bin/true "$TMP_DIR/companion"
 cp /usr/bin/true "$TMP_DIR/helper"
@@ -77,15 +269,27 @@ fi
 {
   grep -Fq 'source "$SCRIPT_DIR/macos_companion_entitlements.sh"' "$PACKAGE_SCRIPT" ||
     fail "macOS packaging must source the Companion entitlement policy"
-  grep -Fq 'COMPANION_ENTITLEMENTS_SOURCE="$MAC_APP_SOURCE_PATH/Companion.entitlements.plist"' "$PACKAGE_SCRIPT" ||
+  grep -Fq 'companion_signing_input Companion.entitlements.plist "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT" ||
     fail "macOS packaging must read the shared Companion entitlements from the app subtree"
-  if ! grep -Fq '"HEAD:$COMPANION_ENTITLEMENTS_SOURCE"' "$PACKAGE_SCRIPT" ||
-    ! grep -Fq 'hash-object -- "$COMPANION_ENTITLEMENTS_SOURCE"' "$PACKAGE_SCRIPT"; then
-    fail "macOS packaging must bind the Companion entitlements to the private source commit"
+  if ! grep -Fq 'local source="$MAC_APP_SOURCE_PATH/$1"' "$PACKAGE_SCRIPT" ||
+    ! grep -Fq '"HEAD:$source"' "$PACKAGE_SCRIPT" ||
+    ! grep -Fq 'hash-object -- "$source"' "$PACKAGE_SCRIPT"; then
+    fail "macOS packaging must bind the Companion signing inputs to the private source commit"
   fi
   # Signing tools read the committed blob from a neutral folder, not the app checkout path.
-  grep -Fq 'mac_app_git cat-file blob "$COMPANION_ENTITLEMENTS_BLOB" > "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT" ||
-    fail "macOS packaging must sign with the committed Companion entitlements copy"
+  grep -Fq 'mac_app_git cat-file blob "$blob" > "$2"' "$PACKAGE_SCRIPT" ||
+    fail "macOS packaging must sign with the committed Companion signing inputs"
+  # Developer ID signing: the release plist and the profile, both committed, or no build.
+  grep -Fq 'companion_signing_input "$OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE" "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT" ||
+    fail "Developer ID signing must use the committed release entitlements"
+  grep -Fq 'companion_signing_input "$OTTTO_MACOS_COMPANION_PROFILE_FILE" "$COMPANION_PROFILE"' "$PACKAGE_SCRIPT" ||
+    fail "Developer ID signing must use the committed Companion profile"
+  grep -Fq 'ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"' "$PACKAGE_SCRIPT" ||
+    fail "Developer ID signing must check the signed app against the profile before notarization"
+  embed_line="$(grep -Fn 'install -m 0644 "$COMPANION_PROFILE" "$APP_CONTENTS/embedded.provisionprofile"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
+  sign_line="$(grep -Fxn 'sign_companion "$APP_MACOS/Ottto"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
+  [[ -n "$embed_line" && -n "$sign_line" && "$embed_line" -lt "$sign_line" ]] ||
+    fail "the profile must be embedded before the Companion executable is signed"
   grep -Fq 'ottto_macos_check_companion_entitlements "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT" ||
     fail "macOS packaging must validate the Companion entitlements before building"
   [[ "$(grep -c -- '--entitlements "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT")" -eq 2 ]] ||

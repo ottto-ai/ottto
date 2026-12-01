@@ -289,6 +289,13 @@ digest and counts, never a literal.
   name inside signed bytes is not flagged; it is public through `NOTICE` and
   every signature. A legal name that appears in the license files must be
   tagged `owner+signer:`, because the decoded disk has no per-file exception.
+- The Developer ID provisioning profile at
+  `Ottto.app/Contents/embedded.provisionprofile` names the signer in its team
+  name and certificate. `signer:` and `owner+signer:` literals in it, raw and
+  decoded with `security cms -D`, are not reported only when the app's own
+  signature (which seals the profile) verified and the decoded profile lists a
+  pinned leaf. A profile that does not decode, or lists no pinned leaf, blocks
+  as `structure` or `signature`, and every other marker in it still blocks.
 - The account's full name, when it equals a listed literal (NFC,
   case-folded), takes that literal's tag and omissions and is still searched
   in its own spelling. Every other machine string (user, home, host, runner,
@@ -480,7 +487,8 @@ design and is scanned again at each later stage.
   checked as a typed field, plus the gate's fixed diagnostics.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
-  signing reads a copy of the committed entitlements from a temporary folder,
+  signing reads a copy of the committed entitlements (and, for Developer ID
+  signing, the committed provisioning profile) from a temporary folder,
   so no child tool gets the checkout path as an operand. The one exception is
   the compiler's prefix map, which must name the checkout to remove it from
   the binaries (SwiftPM passes the compiler absolute source paths itself). In
