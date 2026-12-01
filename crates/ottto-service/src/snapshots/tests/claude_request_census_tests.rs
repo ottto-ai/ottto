@@ -1532,7 +1532,8 @@ fn census_sequence_index_preserves_serde_compatibility_and_isolates_evidence() {
 }
 
 /// [format] Released v1 indexes keep their full per-file request evidence
-/// through decode and native save while dropping the retired JSON slot.
+/// through decode and native save while dropping the retired JSON slot; a
+/// bound route holding one starts fresh instead of importing it.
 #[test]
 fn released_census_records_survive_decode_and_save() {
     use serde_json::value::RawValue;
@@ -1573,6 +1574,23 @@ fn released_census_records_survive_decode_and_save() {
                 )
                 .unwrap();
             assert_projection(&ordinary);
+            // A bound route holding the old file publishes fresh and never
+            // reads it: a missing origin, no census and one old-state count.
+            e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
+            let ((fresh, origin), events) = crate::local_resource_diagnostics::capture(|| {
+                ScanIndex::load_for_snapshot_source_with_origin(&path, SnapshotSource::ClaudeCode)
+                    .unwrap()
+            });
+            assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
+            assert_eq!(fresh.claude_request_census_for_test().len_for_test(), 0);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|row| row["stage"] == "claude_state_v2"
+                        && row["counts"]["latest"]["old_state_ignored"] == 1)
+                    .count(),
+                1
+            );
             let native = scratch.join(format!("{name}-{spelling}-native.json"));
             let mut seeded = e2_pipeline_scan_fixture::seed_index_for_test(&ordinary, &native);
             assert_projection(&seeded);
