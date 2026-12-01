@@ -27,10 +27,15 @@ pub(crate) fn codex_start_restored_v1_full_rederived(kept: bool) {
 }
 
 // Full reads of a start this build sealed before, since the last flush: same
-// outcome, a different outcome for the same opening, the stored group re-sent
-// after a meter failure, a different opening.
+// outcome, a different outcome for the same opening, a meter failure on the
+// same opening, a different opening.
 process_static!(fn with_rederived: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]);
-const REDERIVED_KEYS: [&str; 4] = ["same", "differs", "meter_reused", "new_generation"];
+const REDERIVED_KEYS: [&str; 4] = [
+    "same",
+    "differs",
+    "meter_failed_same_proof",
+    "new_generation",
+];
 
 pub(crate) fn codex_start_rederived(kind: usize) {
     with_rederived(|counts| saturating_add(&counts[kind], 1));
