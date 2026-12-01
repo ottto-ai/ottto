@@ -55,7 +55,6 @@ fn send(
                 .accepted_entities
                 .retain(|e| e.snapshot_fingerprint != item.snapshot_fingerprint);
             response.accepted -= 1;
-            response.sessions_reconciled -= 1;
             response
                 .rejected_entities
                 .push(crate::snapshot_client::SnapshotEntityRejection {
@@ -306,7 +305,6 @@ fn acknowledged_rows_survive_selected_entry_restoration() {
                 };
                 let mut pending = response.accepted_entities.remove(pending);
                 response.accepted -= 1;
-                response.sessions_reconciled -= 1;
                 pending.head_etag = None;
                 if refused {
                     response.rejected_entities.push(

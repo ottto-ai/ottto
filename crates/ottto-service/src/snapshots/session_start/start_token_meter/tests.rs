@@ -155,6 +155,58 @@ fn a_damaged_table_is_refused_without_a_panic() {
     assert!(Table::open(short).is_none());
 }
 
+/// The embedded table holds no raw copy of its own vocabulary: no stored
+/// byte equals its raw byte, and no token of six bytes or more (long enough
+/// that a chance match inside the packed integers is negligible), decoded
+/// independently by tiktoken-rs, appears anywhere in the linked bytes,
+/// across entry boundaries included, while each one is still found through
+/// the stored transform.
+#[test]
+fn the_table_holds_no_raw_vocabulary() {
+    const PREFIX: usize = 6;
+    let bpe = tiktoken_rs::o200k_base().expect("o200k_base builds");
+    let table = Table::open(TABLE).expect("the linked table is valid");
+    let ranks = le_u32(TABLE, 12).unwrap();
+    let all: Vec<(u32, Vec<u8>)> = (0..ranks)
+        .map(|rank| {
+            (
+                rank,
+                bpe.decode_bytes(&[rank]).expect("an ordinary rank decodes"),
+            )
+        })
+        .collect();
+    // No stored byte equals its raw byte, so no entry is stored as itself.
+    for (rank, bytes) in &all {
+        let (_, stored) = table.stored_token(*rank).expect("every rank is stored");
+        assert_eq!(stored.len(), bytes.len(), "rank {rank}");
+        assert!(
+            stored.iter().zip(bytes).all(|(s, b)| s != b),
+            "rank {rank} keeps a raw byte"
+        );
+    }
+    let long: Vec<&(u32, Vec<u8>)> = all
+        .iter()
+        .filter(|(_, bytes)| bytes.len() >= PREFIX)
+        .collect();
+    assert!(long.len() >= 1_000, "{} long tokens", long.len());
+    let mut by_prefix: std::collections::HashMap<&[u8], Vec<&[u8]>> =
+        std::collections::HashMap::new();
+    for (rank, bytes) in &long {
+        assert_eq!(table.rank(bytes), Some(*rank), "rank {rank}");
+        by_prefix.entry(&bytes[..PREFIX]).or_default().push(bytes);
+    }
+    let raw = TABLE
+        .windows(PREFIX)
+        .enumerate()
+        .filter(|(at, window)| {
+            by_prefix
+                .get(window)
+                .is_some_and(|tokens| tokens.iter().any(|token| TABLE[*at..].starts_with(token)))
+        })
+        .count();
+    assert_eq!(raw, 0, "tokens appear raw in the linked table");
+}
+
 #[test]
 fn the_pattern_is_tiktokens() {
     assert_eq!(O200K_PATTERN, tiktoken_rs::O200K_BASE_PAT_STR);

@@ -47,16 +47,10 @@ impl SelectorHashes {
     }
 }
 
-// Preserve every legacy key when false. The existing opaque local partition
-// also distinguishes the new boolean money dimension; no wire selector or
-// persisted RowKey codec field is introduced. The prefix cannot collide with
-// a native selector hash ("base" or hexadecimal).
-const COPY_UNPROVEN_PARTITION: &str = "copy_unproven:";
 /// The model a usage row gets when its record and every earlier record
 /// named none (Claude Code and Pi `place_usage`, Codex admission).
 pub(crate) const IMPLICIT_USAGE_MODEL: &str = "unknown";
 fn row_key_with_selector_hash(row: &SnapshotModelUsage, selector_hash: String) -> RowKey {
-    let selector_hash = copy_unproven_selector_hash(row.copy_unproven, selector_hash);
     RowKey {
         model: row.model.clone(),
         selector_hash,
@@ -67,18 +61,6 @@ fn row_key_with_selector_hash(row: &SnapshotModelUsage, selector_hash: String) -
         gateway_provider: row.gateway_provider.clone(),
         model_provider: row.model_provider.clone(),
         subscription_product: row.subscription_product.clone(),
-    }
-}
-
-/// The RowKey selector partition of a `copy_unproven` row. Every RowKey of a
-/// usage row, local or rebuilt from its wire form (the accepted-share ledger or
-/// proved rows), must partition through here so a marked row and an
-/// unmarked twin never share a key.
-pub(crate) fn copy_unproven_selector_hash(copy_unproven: bool, selector_hash: String) -> String {
-    if copy_unproven {
-        format!("{COPY_UNPROVEN_PARTITION}{selector_hash}")
-    } else {
-        selector_hash
     }
 }
 
@@ -1150,7 +1132,6 @@ pub(in crate::snapshots) fn model_usage_from_row(
     row: &BucketRowAccumulator,
 ) -> SnapshotModelUsage {
     SnapshotModelUsage {
-        copy_unproven: row_key.selector_hash.starts_with(COPY_UNPROVEN_PARTITION),
         evidence_ref: None,
         identity_parts: None,
         model: row_key.model.clone(),
@@ -1330,13 +1311,6 @@ impl crate::durable_tail_codec::Durable for SelectorCapture {
             context: <Map as crate::durable_tail_codec::Durable>::take(d)?,
             sources: <Map as crate::durable_tail_codec::Durable>::take(d)?,
         })
-    }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        type Map = BTreeMap<String, String>;
-        <Map as crate::durable_tail_codec::Durable>::verify(d)?;
-        <Map as crate::durable_tail_codec::Durable>::verify(d)
     }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         type Map = BTreeMap<String, String>;

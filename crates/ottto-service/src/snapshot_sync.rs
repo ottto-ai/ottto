@@ -56,6 +56,7 @@ pub(crate) use self::retry::quarantine_retry_after;
 use self::retry::rfc3339_after_minutes;
 pub(crate) use self::retry::safe_error;
 use self::retry::upload_failure_diagnostic;
+pub(crate) use self::status::backend_agent_status_rows;
 #[cfg(test)]
 use self::status::collector_status_request;
 #[cfg(test)]
@@ -259,7 +260,6 @@ use self::upload::cache_head_probe;
 use self::upload::cache_head_probe_held;
 use self::upload::cache_head_selection_witness;
 pub(crate) use self::upload::cache_session_key;
-use self::upload::capture_deferred_cache_head_identities;
 use self::upload::effective_snapshot_upload_body_witness;
 use self::upload::identity_cache_wire_reserve;
 use self::upload::prepare_snapshot_cache_for_upload;
@@ -308,7 +308,6 @@ use self::continuation::ContinuationInputs;
 use self::continuation::ContinuationRefusal;
 #[cfg(test)]
 use self::prepare::collect_preparation_with_rotation;
-pub(crate) use self::prepare::copy_unproven_upload_context;
 use self::prepare::cycle_replay_generation;
 pub(crate) use self::prepare::cycle_sampled_scope;
 use self::prepare::cycle_upload_context;

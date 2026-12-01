@@ -916,42 +916,18 @@ fn validate_cli(cli: &Cli) -> Result<(), CliError> {
             details: BTreeMap::new(),
         });
     }
-    if matches!(&cli.command, Command::Context(args) if !args.json) {
+    let agent_json_only = match &cli.command {
+        Command::Context(args) => (!args.json).then_some("context"),
+        Command::Costs(args) => (!args.json).then_some("costs"),
+        Command::Sessions(args) => (!args.json).then_some("sessions"),
+        Command::Recommendations(args) => (!args.json).then_some("recommendations"),
+        Command::ProviderImpact(args) => (!args.json).then_some("provider-impact"),
+        _ => None,
+    };
+    if let Some(name) = agent_json_only {
         return Err(CliError {
             code: CliErrorCode::InvalidRequest,
-            message: "ottto context is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::Costs(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto costs is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::Sessions(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto sessions is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::Recommendations(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto recommendations is agent JSON only; pass --json".to_string(),
-            retryable: false,
-            details: BTreeMap::new(),
-        });
-    }
-    if matches!(&cli.command, Command::ProviderImpact(args) if !args.json) {
-        return Err(CliError {
-            code: CliErrorCode::InvalidRequest,
-            message: "ottto provider-impact is agent JSON only; pass --json".to_string(),
+            message: format!("ottto {name} is agent JSON only; pass --json"),
             retryable: false,
             details: BTreeMap::new(),
         });
@@ -2200,7 +2176,7 @@ fn print_progress(request: &LocalControlRequest, output_mode: OutputMode) {
             "{}",
             compact_json(&progress_event(
                 &request.request_id,
-                local_command_name(&request.command),
+                &local_command_name(&request.command),
             ))
         );
     }
@@ -2559,92 +2535,12 @@ fn final_error_event(request_id: &str, exit_code: i32, error: CliError) -> serde
     })
 }
 
-fn local_command_name(command: &LocalControlCommand) -> &'static str {
-    match command {
-        LocalControlCommand::SessionLaunchPrepare { .. } => "session_launch_prepare",
-        LocalControlCommand::SessionLaunchConsume { .. } => "session_launch_consume",
-        LocalControlCommand::SessionLaunchReport { .. } => "session_launch_report",
-        LocalControlCommand::SessionLaunchStatus { .. } => "session_launch_status",
-        LocalControlCommand::SessionLaunchCancel { .. } => "session_launch_cancel",
-        LocalControlCommand::SessionLaunchRecentFolders { .. } => "session_launch_recent_folders",
-        LocalControlCommand::AccountNicknames => "account_nicknames",
-        LocalControlCommand::AccountNicknameSet { .. } => "account_nickname_set",
-        LocalControlCommand::Status { .. } => "status",
-        LocalControlCommand::Receipts { .. } => "receipts",
-        LocalControlCommand::AuthStatus => "auth_status",
-        LocalControlCommand::AgentStatusRefresh { .. } => "agent_status_refresh",
-        LocalControlCommand::AgentStatusCached { .. } => "agent_status_cached",
-        LocalControlCommand::PersonalMeterLocalSnapshot { .. } => "personal_meter_local_snapshot",
-        LocalControlCommand::AgentContext { .. } => "agent_context",
-        LocalControlCommand::AgentCosts { .. } => "agent_costs",
-        LocalControlCommand::AgentSessions { .. } => "agent_sessions",
-        LocalControlCommand::AgentRecommendations { .. } => "agent_recommendations",
-        LocalControlCommand::AgentProviderImpact { .. } => "agent_provider_impact",
-        LocalControlCommand::CloudStatus { .. } => "cloud_status",
-        LocalControlCommand::CloudConnectStatus { .. } => "cloud_connect_status",
-        LocalControlCommand::CloudConnectEnsure { .. } => "cloud_connect_ensure",
-        LocalControlCommand::CloudConnectSubmit { .. } => "cloud_connect_submit",
-        LocalControlCommand::CloudConnectPoll { .. } => "cloud_connect_poll",
-        LocalControlCommand::CloudConnectCancel { .. } => "cloud_connect_cancel",
-        LocalControlCommand::AuthStart => "auth_start",
-        LocalControlCommand::AuthComplete { .. } => "auth_complete",
-        LocalControlCommand::AuthCompletePending { .. } => "auth_complete_pending",
-        LocalControlCommand::AuthSwitchAccount { .. } => "auth_switch_account",
-        LocalControlCommand::AuthReset { .. } => "auth_reset",
-        LocalControlCommand::Account => "account",
-        LocalControlCommand::ClaudeAccountsStatus => "claude_accounts_status",
-        LocalControlCommand::ClaudeAccountSetUpkeepConsent { .. } => {
-            "claude_account_set_upkeep_consent"
-        }
-        LocalControlCommand::ClaudeAccountRemove { .. } => "claude_account_remove",
-        LocalControlCommand::ClaudeAccountRegisterPath { .. } => "claude_account_register_path",
-        LocalControlCommand::ClaudeAccountPrepare { .. } => "claude_account_prepare",
-        LocalControlCommand::ClaudeAccountPrepareTarget { .. } => "claude_account_prepare_target",
-        LocalControlCommand::ClaudeAccountReconnect { .. } => "claude_account_reconnect",
-        LocalControlCommand::ClaudeAccountReconnectTarget { .. } => {
-            "claude_account_reconnect_target"
-        }
-        LocalControlCommand::ClaudeAccountCheck { .. } => "claude_account_check",
-        LocalControlCommand::ClaudeAccountStopWaiting { .. } => "claude_account_stop_waiting",
-        LocalControlCommand::ClaudeAccountStartBrowserLogin { .. } => {
-            "claude_account_start_browser_login"
-        }
-        LocalControlCommand::ClaudeAccountStartBrowserReconnect { .. } => {
-            "claude_account_start_browser_reconnect"
-        }
-        // Retired: the CLI never sends it and the daemon only rejects it.
-        LocalControlCommand::RetiredClaudeAccountSubmitAuthCode {} => "unsupported",
-        LocalControlCommand::CodexAccountsStatus => "codex_accounts_status",
-        LocalControlCommand::CodexAccountPrepare { .. } => "codex_account_prepare",
-        LocalControlCommand::CodexAccountPrepareOpen { .. } => "codex_account_prepare_open",
-        LocalControlCommand::CodexAccountPrepareTarget { .. } => "codex_account_prepare_target",
-        LocalControlCommand::CodexAccountReconnect { .. } => "codex_account_reconnect",
-        LocalControlCommand::CodexAccountCheck { .. } => "codex_account_check",
-        LocalControlCommand::CodexAccountStopWaiting { .. } => "codex_account_stop_waiting",
-        LocalControlCommand::CodexAccountStartSignIn { .. } => "codex_account_start_sign_in",
-        LocalControlCommand::CodexAccountRemove { .. } => "codex_account_remove",
-        LocalControlCommand::CodexAccountSetQuotaRefreshConsent { .. } => {
-            "codex_account_set_quota_refresh_consent"
-        }
-        LocalControlCommand::Detect { .. } => "detect",
-        LocalControlCommand::Setup { .. } => "setup",
-        LocalControlCommand::SetupAnswer { .. } => "setup_answer",
-        LocalControlCommand::SetupAction { .. } => "setup_action",
-        LocalControlCommand::SourceCollection { .. } => "source_collection",
-        LocalControlCommand::TelemetryControl { .. } => "telemetry_control",
-        LocalControlCommand::ProviderDailyReferenceControl { .. } => {
-            "provider_daily_reference_control"
-        }
-        LocalControlCommand::Repair { .. } => "repair",
-        LocalControlCommand::Verify { .. } => "verify",
-        LocalControlCommand::RelayStart => "relay_start",
-        LocalControlCommand::RelayStop => "relay_stop",
-        LocalControlCommand::DiagnosticsCollect { .. } => "diagnostics_collect",
-        LocalControlCommand::UpdateCheck => "update_check",
-        LocalControlCommand::UninstallPlan => "uninstall_plan",
-        LocalControlCommand::UninstallExecute { .. } => "uninstall_execute",
-        LocalControlCommand::Uninstall => "uninstall",
-    }
+/// The wire name of a command: its serde `command` tag.
+fn local_command_name(command: &LocalControlCommand) -> String {
+    serde_json::to_value(command)
+        .ok()
+        .and_then(|value| value.get("command")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn payload_exit_code(command: Option<&LocalControlCommand>, payload: &serde_json::Value) -> i32 {
@@ -3337,14 +3233,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_requires_json_mode() {
-        let cli = Cli::parse_from(["ottto", "status", "--watch"]);
-        let error = output_mode(command_json(&cli.command), cli.watch).expect_err("watch invalid");
-        assert_eq!(error.code, CliErrorCode::InvalidRequest);
-        assert_eq!(error.message, "--watch requires --json");
-    }
-
-    #[test]
     fn watch_without_json_error_matches_baseline_fixture() {
         let cli = Cli::parse_from(["ottto", "status", "--watch"]);
         let error = output_mode(command_json(&cli.command), cli.watch).expect_err("watch invalid");
@@ -3386,36 +3274,6 @@ mod tests {
         assert_agent_json_error_fixture(
             Cli::parse_from(["ottto", "provider-impact"]),
             include_str!("../../../fixtures/cli/provider-impact-without-json-error.json"),
-        );
-    }
-
-    #[test]
-    fn context_requires_json_mode() {
-        let cli = Cli::parse_from(["ottto", "context"]);
-        let error = validate_cli(&cli).expect_err("context requires json");
-        assert_eq!(error.code, CliErrorCode::InvalidRequest);
-        assert_eq!(
-            error.message,
-            "ottto context is agent JSON only; pass --json"
-        );
-    }
-
-    #[test]
-    fn costs_requires_json_mode() {
-        let cli = Cli::parse_from(["ottto", "costs"]);
-        let error = validate_cli(&cli).expect_err("costs requires json");
-        assert_eq!(error.code, CliErrorCode::InvalidRequest);
-        assert_eq!(error.message, "ottto costs is agent JSON only; pass --json");
-    }
-
-    #[test]
-    fn sessions_requires_json_mode() {
-        let cli = Cli::parse_from(["ottto", "sessions"]);
-        let error = validate_cli(&cli).expect_err("sessions requires json");
-        assert_eq!(error.code, CliErrorCode::InvalidRequest);
-        assert_eq!(
-            error.message,
-            "ottto sessions is agent JSON only; pass --json"
         );
     }
 
@@ -3654,21 +3512,31 @@ mod tests {
         );
     }
 
+    fn setup_command_exit_code(payload: &serde_json::Value) -> i32 {
+        let command = LocalControlCommand::Setup {
+            sources: Vec::new(),
+            claim_code: None,
+            setup_run_id: None,
+            api_base_url: None,
+        };
+        payload_exit_code(Some(&command), payload)
+    }
+
+    fn agent_action(payload: &serde_json::Value, key: &str) -> serde_json::Value {
+        payload
+            .get("agent_action")
+            .and_then(|action| action.get(key))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     #[test]
     fn setup_needs_user_action_output_uses_stable_exit_code() {
         let payload = parse_json_output(include_str!(
             "../../../fixtures/cli/setup-needs-user-action-output.json"
         ));
         assert_eq!(
-            payload_exit_code(
-                Some(&LocalControlCommand::Setup {
-                    sources: Vec::new(),
-                    claim_code: None,
-                    setup_run_id: None,
-                    api_base_url: None,
-                }),
-                &payload,
-            ),
+            setup_command_exit_code(&payload),
             CliErrorCode::NeedsUserAction.exit_code()
         );
         assert_eq!(
@@ -3679,13 +3547,7 @@ mod tests {
             setup_payload_requires_user_decision(&payload),
             "watch mode should surface user decisions instead of polling to timeout"
         );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("answer_setup_question")
-        );
+        assert_eq!(agent_action(&payload, "kind"), "answer_setup_question");
     }
 
     #[test]
@@ -3694,28 +3556,14 @@ mod tests {
             "../../../fixtures/cli/setup-timed-out-output.json"
         ));
         assert_eq!(
-            payload_exit_code(
-                Some(&LocalControlCommand::Setup {
-                    sources: Vec::new(),
-                    claim_code: None,
-                    setup_run_id: None,
-                    api_base_url: None,
-                }),
-                &payload,
-            ),
+            setup_command_exit_code(&payload),
             CliErrorCode::TimedOut.exit_code()
         );
         assert_eq!(
             setup_payload_exit_code(&payload),
             CliErrorCode::TimedOut.exit_code()
         );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("retry_setup")
-        );
+        assert_eq!(agent_action(&payload, "kind"), "retry_setup");
     }
 
     #[test]
@@ -3724,15 +3572,7 @@ mod tests {
             "../../../fixtures/cli/setup-failed-output.json"
         ));
         assert_eq!(
-            payload_exit_code(
-                Some(&LocalControlCommand::Setup {
-                    sources: Vec::new(),
-                    claim_code: None,
-                    setup_run_id: None,
-                    api_base_url: None,
-                }),
-                &payload,
-            ),
+            setup_command_exit_code(&payload),
             CliErrorCode::Internal.exit_code()
         );
         assert_eq!(
@@ -3743,27 +3583,9 @@ mod tests {
             !setup_payload_requires_user_decision(&payload),
             "failed setup should surface inspect_failure without asking the user a question"
         );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("inspect_failure")
-        );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("requires_user"))
-                .and_then(|value| value.as_bool()),
-            Some(false)
-        );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("retryable"))
-                .and_then(|value| value.as_bool()),
-            Some(true)
-        );
+        assert_eq!(agent_action(&payload, "kind"), "inspect_failure");
+        assert_eq!(agent_action(&payload, "requires_user"), false);
+        assert_eq!(agent_action(&payload, "retryable"), true);
     }
 
     #[test]
@@ -3778,13 +3600,7 @@ mod tests {
             setup_payload_exit_code(&payload),
             CliErrorCode::NeedsUserAction.exit_code()
         );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("open_browser_claim")
-        );
+        assert_eq!(agent_action(&payload, "kind"), "open_browser_claim");
     }
 
     #[test]
@@ -4043,13 +3859,7 @@ mod tests {
             setup_payload_exit_code(&payload),
             CliErrorCode::TimedOut.exit_code()
         );
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("retry_setup")
-        );
+        assert_eq!(agent_action(&payload, "kind"), "retry_setup");
     }
 
     #[test]
@@ -4061,13 +3871,7 @@ mod tests {
             "next_action": null,
         });
         let payload = setup_payload_with_agent_action(payload);
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("wait_or_check_status")
-        );
+        assert_eq!(agent_action(&payload, "kind"), "wait_or_check_status");
 
         let payload = serde_json::json!({
             "status": "succeeded",
@@ -4076,13 +3880,7 @@ mod tests {
             },
         });
         let payload = setup_payload_with_agent_action(payload);
-        assert_eq!(
-            payload
-                .get("agent_action")
-                .and_then(|value| value.get("kind"))
-                .and_then(|value| value.as_str()),
-            Some("custom_daemon_action")
-        );
+        assert_eq!(agent_action(&payload, "kind"), "custom_daemon_action");
     }
 
     #[test]
@@ -4339,14 +4137,10 @@ mod tests {
     }
 
     #[test]
-    fn setup_claim_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Setup(SetupArgs {
+    fn requests_match_baseline_fixtures() {
+        for (command, request_id, fixture) in [
+            (
+                Command::Setup(SetupArgs {
                     claim_code: Some("claim_123".to_string()),
                     no_browser: false,
                     no_wait: false,
@@ -4355,28 +4149,11 @@ mod tests {
                     api_base_url: None,
                     json: true,
                 }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_setup_claim_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/setup-claim-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn setup_headless_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Setup(SetupArgs {
+                "req_cli_setup_claim_fixture",
+                include_str!("../../../fixtures/cli/setup-claim-request.json"),
+            ),
+            (
+                Command::Setup(SetupArgs {
                     claim_code: None,
                     no_browser: true,
                     no_wait: true,
@@ -4385,17 +4162,229 @@ mod tests {
                     api_base_url: None,
                     json: true,
                 }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_setup_headless_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/setup-headless-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
+                "req_cli_setup_headless_fixture",
+                include_str!("../../../fixtures/cli/setup-headless-request.json"),
+            ),
+            (
+                Command::Login(SetupArgs {
+                    claim_code: None,
+                    no_browser: true,
+                    no_wait: true,
+                    timeout: 45,
+                    setup_run_id: None,
+                    api_base_url: None,
+                    json: true,
+                }),
+                "req_cli_login_headless_fixture",
+                include_str!("../../../fixtures/cli/login-headless-request.json"),
+            ),
+            (
+                Command::Account(JsonArgs { json: true }),
+                "req_cli_account_fixture",
+                include_str!("../../../fixtures/cli/account-request.json"),
+            ),
+            (
+                Command::Logout(LogoutArgs {
+                    json: true,
+                    local_only: false,
+                    forget_installation: false,
+                    confirm: false,
+                }),
+                "req_cli_logout_fixture",
+                include_str!("../../../fixtures/cli/logout-request.json"),
+            ),
+            (
+                Command::Logout(LogoutArgs {
+                    json: true,
+                    local_only: true,
+                    forget_installation: false,
+                    confirm: false,
+                }),
+                "req_cli_logout_local_fixture",
+                include_str!("../../../fixtures/cli/logout-local-request.json"),
+            ),
+            (
+                Command::Diagnostics {
+                    command: DiagnosticsCommand::Collect(DiagnosticsCollectArgs {
+                        json: true,
+                        upload: false,
+                        approve_upload: false,
+                        accept_retention_disclosure: false,
+                        support_claim: None,
+                        api_base_url: None,
+                    }),
+                },
+                "req_cli_diagnostics_collect_fixture",
+                include_str!("../../../fixtures/cli/diagnostics-collect-request.json"),
+            ),
+            (
+                Command::Diagnostics {
+                    command: DiagnosticsCommand::Collect(DiagnosticsCollectArgs {
+                        json: true,
+                        upload: true,
+                        approve_upload: true,
+                        accept_retention_disclosure: true,
+                        support_claim: Some("support_123".to_string()),
+                        api_base_url: Some("http://127.0.0.1:43199".to_string()),
+                    }),
+                },
+                "req_cli_diagnostics_upload_fixture",
+                include_str!("../../../fixtures/cli/diagnostics-upload-request.json"),
+            ),
+            (
+                Command::Doctor(JsonArgs { json: true }),
+                "req_cli_doctor_fixture",
+                include_str!("../../../fixtures/cli/doctor-request.json"),
+            ),
+            (
+                Command::Verify(VerifyArgs {
+                    source: None,
+                    app: Some(SourceArg::Codex),
+                    repair: true,
+                    json: true,
+                }),
+                "req_cli_verify_repair_fixture",
+                include_str!("../../../fixtures/cli/verify-repair-request.json"),
+            ),
+            (
+                Command::Apps(AppsArgs {
+                    command: None,
+                    json: true,
+                }),
+                "req_cli_apps_root_fixture",
+                include_str!("../../../fixtures/cli/apps-root-request.json"),
+            ),
+            (
+                Command::Apps(AppsArgs {
+                    command: Some(AppsCommand::Detect(JsonArgs { json: true })),
+                    json: true,
+                }),
+                "req_cli_apps_detect_fixture",
+                include_str!("../../../fixtures/cli/apps-detect-request.json"),
+            ),
+            (
+                Command::Apps(AppsArgs {
+                    command: Some(AppsCommand::Status(AppStatusArgs {
+                        app: SourceArg::Pi,
+                        json: true,
+                    })),
+                    json: true,
+                }),
+                "req_cli_apps_status_pi_fixture",
+                include_str!("../../../fixtures/cli/apps-status-pi-request.json"),
+            ),
+            (
+                Command::Context(ContextArgs {
+                    json: true,
+                    days: Some(14),
+                    range: Some("last_7_days".to_string()),
+                    start_date: Some("2026-06-01".to_string()),
+                    end_date: Some("2026-06-05".to_string()),
+                    timezone: Some("America/Los_Angeles".to_string()),
+                    source: None,
+                    app: Some(SourceArg::ClaudeCode),
+                    machine_id: Some("otm_fixture".to_string()),
+                    source_plan_profile_id: Some("profile_fixture".to_string()),
+                    max_tokens: Some(4000),
+                    all_machines: false,
+                }),
+                "req_cli_context_fixture",
+                include_str!("../../../fixtures/cli/context-request.json"),
+            ),
+            (
+                Command::Costs(CostsArgs {
+                    json: true,
+                    days: Some(14),
+                    range: Some("last_7_days".to_string()),
+                    start_date: Some("2026-06-01".to_string()),
+                    end_date: Some("2026-06-05".to_string()),
+                    timezone: Some("America/Los_Angeles".to_string()),
+                    source: Some("vertex".to_string()),
+                    app: None,
+                    machine_id: Some("otm_fixture".to_string()),
+                    source_plan_profile_id: Some("profile_fixture".to_string()),
+                    bucket: Some("day".to_string()),
+                    mode: Some("full".to_string()),
+                    all_machines: false,
+                    dimensions: Some("all".to_string()),
+                    daily: true,
+                }),
+                "req_cli_costs_fixture",
+                include_str!("../../../fixtures/cli/costs-request.json"),
+            ),
+            (
+                Command::Sessions(SessionsArgs {
+                    json: true,
+                    limit: Some(25),
+                    cursor: Some("next_fixture".to_string()),
+                    range: Some("today".to_string()),
+                    start_date: Some("2026-06-01".to_string()),
+                    end_date: Some("2026-06-05".to_string()),
+                    timezone: Some("America/Los_Angeles".to_string()),
+                    source: None,
+                    app: Some(SourceArg::Codex),
+                    model: Some("gpt-5.3-codex".to_string()),
+                    billing_provider: Some("openai".to_string()),
+                    billing_channel: Some("subscription".to_string()),
+                    machine_id: None,
+                    source_plan_profile_id: Some("profile_fixture".to_string()),
+                    min_cost: Some(1.25),
+                    max_cost: Some(7.5),
+                    sort_by: Some("cost".to_string()),
+                    sort_dir: Some("desc".to_string()),
+                    search: Some("roadmap".to_string()),
+                    all_machines: true,
+                }),
+                "req_cli_sessions_fixture",
+                include_str!("../../../fixtures/cli/sessions-request.json"),
+            ),
+            (
+                Command::Recommendations(RecommendationsArgs { json: true }),
+                "req_cli_recommendations_fixture",
+                include_str!("../../../fixtures/cli/recommendations-request.json"),
+            ),
+            (
+                Command::ProviderImpact(ProviderImpactArgs {
+                    json: true,
+                    date_from: Some("2026-06-01".to_string()),
+                    date_to: Some("2026-06-08".to_string()),
+                    provider: Some("openai".to_string()),
+                    app: Some("codex".to_string()),
+                    kind: Some("quota".to_string()),
+                    confidence: Some("high".to_string()),
+                    impact_priority: Some("critical".to_string()),
+                    status: Some("verified".to_string()),
+                    q: Some("subscription".to_string()),
+                    limit: Some(25),
+                }),
+                "req_cli_provider_impact_fixture",
+                include_str!("../../../fixtures/cli/provider-impact-request.json"),
+            ),
+            (
+                Command::Update(UpdateArgs {
+                    command: Some(UpdateCommand::Check(JsonArgs { json: true })),
+                    json: true,
+                }),
+                "req_cli_update_check_fixture",
+                include_str!("../../../fixtures/cli/update-check-request.json"),
+            ),
+        ] {
+            let mut invocation = build_invocation(
+                Cli {
+                    socket: Some(PathBuf::from("/tmp/ottto.sock")),
+                    token: Some("test-token".to_string()),
+                    no_autostart: false,
+                    watch: false,
+                    command,
+                },
+                OutputMode::Json,
+            );
+            invocation.request.request_id = request_id.to_string();
+            let actual = serde_json::to_value(&invocation.request).expect("request serializes");
+            let expected: serde_json::Value =
+                serde_json::from_str(fixture).expect("fixture parses");
+            assert_eq!(actual, expected, "{request_id}");
+        }
     }
 
     #[test]
@@ -4439,119 +4428,237 @@ mod tests {
     }
 
     #[test]
-    fn login_headless_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Login(SetupArgs {
-                    claim_code: None,
-                    no_browser: true,
-                    no_wait: true,
-                    timeout: 45,
-                    setup_run_id: None,
-                    api_base_url: None,
-                    json: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_login_headless_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/login-headless-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn account_builds_account_request() {
-        let cli = Cli::parse_from(["ottto", "account", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(invocation.request.command, LocalControlCommand::Account);
-    }
-
-    #[test]
-    fn account_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Account(JsonArgs { json: true }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_account_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../../../fixtures/cli/account-request.json"))
-                .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn logout_is_cloud_first_by_default() {
-        let cli = Cli::parse_from(["ottto", "logout", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AuthReset {
-                local_only: false,
-                forget_installation: false,
-            }
-        );
-    }
-
-    #[test]
-    fn logout_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Logout(LogoutArgs {
-                    json: true,
+    fn commands_build_expected_requests() {
+        for (argv, output_mode, command) in [
+            (
+                "ottto account --json",
+                OutputMode::Json,
+                LocalControlCommand::Account,
+            ),
+            (
+                "ottto logout --json",
+                OutputMode::Json,
+                LocalControlCommand::AuthReset {
                     local_only: false,
                     forget_installation: false,
-                    confirm: false,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_logout_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../../../fixtures/cli/logout-request.json"))
-                .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn logout_local_only_is_explicit() {
-        let cli = Cli::parse_from(["ottto", "logout", "--local-only", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AuthReset {
-                local_only: true,
-                forget_installation: false,
-            }
-        );
+                },
+            ),
+            (
+                "ottto logout --local-only --json",
+                OutputMode::Json,
+                LocalControlCommand::AuthReset {
+                    local_only: true,
+                    forget_installation: false,
+                },
+            ),
+            (
+                "ottto --socket /tmp/ottto.sock verify --app codex --json",
+                OutputMode::Json,
+                LocalControlCommand::Verify {
+                    source: SourceKind::Codex,
+                    repair: false,
+                },
+            ),
+            (
+                "ottto verify --repair --app codex --json",
+                OutputMode::Json,
+                LocalControlCommand::Verify {
+                    source: SourceKind::Codex,
+                    repair: true,
+                },
+            ),
+            (
+                "ottto fix --app claude-code --json",
+                OutputMode::Json,
+                LocalControlCommand::Repair {
+                    source: SourceKind::ClaudeCode,
+                    dry_run: false,
+                },
+            ),
+            (
+                "ottto --socket /tmp/ottto.sock apps --json",
+                OutputMode::Json,
+                LocalControlCommand::Status {
+                    refresh_agent_status: false,
+                    retry_relay_authorization: false,
+                },
+            ),
+            (
+                "ottto apps detect --json",
+                OutputMode::Json,
+                LocalControlCommand::Status {
+                    refresh_agent_status: true,
+                    retry_relay_authorization: false,
+                },
+            ),
+            (
+                "ottto apps status --app pi --json",
+                OutputMode::Json,
+                LocalControlCommand::AgentStatusRefresh {
+                    source: Some(SourceKind::Pi),
+                    quota_refresh: false,
+                },
+            ),
+            (
+                "ottto update check --json",
+                OutputMode::Json,
+                LocalControlCommand::UpdateCheck,
+            ),
+            (
+                "ottto update --json",
+                OutputMode::Json,
+                LocalControlCommand::UpdateCheck,
+            ),
+            (
+                "ottto status --json --watch",
+                OutputMode::Ndjson,
+                LocalControlCommand::Status {
+                    refresh_agent_status: false,
+                    retry_relay_authorization: false,
+                },
+            ),
+            (
+                "ottto context --json --days 14 --range last_7_days \
+                 --start-date 2026-06-01 --end-date 2026-06-05 \
+                 --timezone America/Los_Angeles --app claude-code \
+                 --machine-id otm_test \
+                 --source-plan-profile-id 018fe251-b6f3-7cc8-9f82-01a76449d111 \
+                 --max-tokens 4000",
+                OutputMode::Json,
+                LocalControlCommand::AgentContext {
+                    query: AgentContextQuery {
+                        days: Some(14),
+                        range: Some("last_7_days".to_string()),
+                        start_date: Some("2026-06-01".to_string()),
+                        end_date: Some("2026-06-05".to_string()),
+                        timezone: Some("America/Los_Angeles".to_string()),
+                        source: Some("claude_code".to_string()),
+                        machine_id: Some("otm_test".to_string()),
+                        source_plan_profile_id: Some(
+                            "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string(),
+                        ),
+                        max_tokens: Some(4000),
+                        all_machines: false,
+                    },
+                },
+            ),
+            (
+                "ottto context --json --watch --all-machines",
+                OutputMode::Ndjson,
+                LocalControlCommand::AgentContext {
+                    query: AgentContextQuery {
+                        all_machines: true,
+                        ..AgentContextQuery::default()
+                    },
+                },
+            ),
+            (
+                "ottto context --json --source bedrock",
+                OutputMode::Json,
+                LocalControlCommand::AgentContext {
+                    query: AgentContextQuery {
+                        source: Some("bedrock".to_string()),
+                        ..AgentContextQuery::default()
+                    },
+                },
+            ),
+            (
+                "ottto costs --json --days 14 --range last_7_days \
+                 --start-date 2026-06-01 --end-date 2026-06-05 \
+                 --timezone America/Los_Angeles --source vertex \
+                 --machine-id otm_test \
+                 --source-plan-profile-id 018fe251-b6f3-7cc8-9f82-01a76449d111 \
+                 --bucket day --mode full --dimensions machine,model --daily",
+                OutputMode::Json,
+                LocalControlCommand::AgentCosts {
+                    query: AgentCostsQuery {
+                        days: Some(14),
+                        range: Some("last_7_days".to_string()),
+                        start_date: Some("2026-06-01".to_string()),
+                        end_date: Some("2026-06-05".to_string()),
+                        timezone: Some("America/Los_Angeles".to_string()),
+                        source: Some("vertex".to_string()),
+                        machine_id: Some("otm_test".to_string()),
+                        source_plan_profile_id: Some(
+                            "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string(),
+                        ),
+                        bucket: Some("day".to_string()),
+                        mode: Some("full".to_string()),
+                        all_machines: false,
+                        dimensions: Some("machine,model".to_string()),
+                        daily: true,
+                    },
+                },
+            ),
+            (
+                "ottto sessions --json --limit 25 --cursor next_123 --range today \
+                 --start-date 2026-06-01 --end-date 2026-06-05 \
+                 --timezone America/Los_Angeles --app codex --model gpt-5.3-codex \
+                 --billing-provider openai --billing-channel subscription \
+                 --source-plan-profile-id 018fe251-b6f3-7cc8-9f82-01a76449d111 \
+                 --min-cost 1.25 --max-cost 7.5 --sort-by cost --sort-dir desc \
+                 --search roadmap --all-machines",
+                OutputMode::Json,
+                LocalControlCommand::AgentSessions {
+                    query: AgentSessionsQuery {
+                        limit: Some(25),
+                        cursor: Some("next_123".to_string()),
+                        range: Some("today".to_string()),
+                        start_date: Some("2026-06-01".to_string()),
+                        end_date: Some("2026-06-05".to_string()),
+                        timezone: Some("America/Los_Angeles".to_string()),
+                        source: Some("codex".to_string()),
+                        model: Some("gpt-5.3-codex".to_string()),
+                        billing_provider: Some("openai".to_string()),
+                        billing_channel: Some("subscription".to_string()),
+                        machine_id: None,
+                        source_plan_profile_id: Some(
+                            "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string(),
+                        ),
+                        min_cost: Some("1.25".to_string()),
+                        max_cost: Some("7.5".to_string()),
+                        sort_by: Some("cost".to_string()),
+                        sort_dir: Some("desc".to_string()),
+                        search: Some("roadmap".to_string()),
+                        all_machines: true,
+                    },
+                },
+            ),
+            (
+                "ottto recommendations --json",
+                OutputMode::Json,
+                LocalControlCommand::AgentRecommendations {
+                    query: AgentRecommendationsQuery::default(),
+                },
+            ),
+            (
+                "ottto provider-impact --json --date-from 2026-06-01 \
+                 --date-to 2026-06-08 --provider openai --app codex --kind quota \
+                 --confidence high --impact-priority critical --status verified \
+                 --q subscription --limit 25",
+                OutputMode::Json,
+                LocalControlCommand::AgentProviderImpact {
+                    query: AgentProviderImpactQuery {
+                        date_from: Some("2026-06-01".to_string()),
+                        date_to: Some("2026-06-08".to_string()),
+                        provider: Some("openai".to_string()),
+                        app: Some("codex".to_string()),
+                        kind: Some("quota".to_string()),
+                        confidence: Some("high".to_string()),
+                        impact_priority: Some("critical".to_string()),
+                        status: Some("verified".to_string()),
+                        q: Some("subscription".to_string()),
+                        limit: Some(25),
+                    },
+                },
+            ),
+        ] {
+            let cli = Cli::parse_from(argv.split_whitespace());
+            validate_cli(&cli).expect(argv);
+            let invocation = invocation_from_cli(cli);
+            assert_eq!(invocation.output_mode, output_mode, "{argv}");
+            assert_eq!(invocation.request.command, command, "{argv}");
+        }
     }
 
     #[test]
@@ -4614,220 +4721,6 @@ mod tests {
     }
 
     #[test]
-    fn logout_local_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Logout(LogoutArgs {
-                    json: true,
-                    local_only: true,
-                    forget_installation: false,
-                    confirm: false,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_logout_local_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/logout-local-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn diagnostics_collect_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Diagnostics {
-                    command: DiagnosticsCommand::Collect(DiagnosticsCollectArgs {
-                        json: true,
-                        upload: false,
-                        approve_upload: false,
-                        accept_retention_disclosure: false,
-                        support_claim: None,
-                        api_base_url: None,
-                    }),
-                },
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_diagnostics_collect_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/diagnostics-collect-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn diagnostics_upload_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Diagnostics {
-                    command: DiagnosticsCommand::Collect(DiagnosticsCollectArgs {
-                        json: true,
-                        upload: true,
-                        approve_upload: true,
-                        accept_retention_disclosure: true,
-                        support_claim: Some("support_123".to_string()),
-                        api_base_url: Some("http://127.0.0.1:43199".to_string()),
-                    }),
-                },
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_diagnostics_upload_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/diagnostics-upload-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn doctor_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Doctor(JsonArgs { json: true }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_doctor_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../../../fixtures/cli/doctor-request.json"))
-                .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn verify_repair_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Verify(VerifyArgs {
-                    source: None,
-                    app: Some(SourceArg::Codex),
-                    repair: true,
-                    json: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_verify_repair_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/verify-repair-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn apps_root_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Apps(AppsArgs {
-                    command: None,
-                    json: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_apps_root_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../../../fixtures/cli/apps-root-request.json"))
-                .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn apps_detect_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Apps(AppsArgs {
-                    command: Some(AppsCommand::Detect(JsonArgs { json: true })),
-                    json: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_apps_detect_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/apps-detect-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn apps_status_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Apps(AppsArgs {
-                    command: Some(AppsCommand::Status(AppStatusArgs {
-                        app: SourceArg::Pi,
-                        json: true,
-                    })),
-                    json: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_apps_status_pi_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/apps-status-pi-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn agent_status_cached_uses_distinct_fast_verb_without_autostart() {
         let cli = Cli::parse_from([
             "ottto",
@@ -4880,620 +4773,6 @@ mod tests {
             LocalControlCommand::AgentStatusRefresh {
                 source: Some(SourceKind::Codex),
                 quota_refresh: false,
-            }
-        );
-    }
-
-    #[test]
-    fn context_builds_agent_context_request() {
-        let cli = Cli::parse_from([
-            "ottto",
-            "context",
-            "--json",
-            "--days",
-            "14",
-            "--range",
-            "last_7_days",
-            "--start-date",
-            "2026-06-01",
-            "--end-date",
-            "2026-06-05",
-            "--timezone",
-            "America/Los_Angeles",
-            "--app",
-            "claude-code",
-            "--machine-id",
-            "otm_test",
-            "--source-plan-profile-id",
-            "018fe251-b6f3-7cc8-9f82-01a76449d111",
-            "--max-tokens",
-            "4000",
-        ]);
-        validate_cli(&cli).expect("context json valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentContext {
-                query: AgentContextQuery {
-                    days: Some(14),
-                    range: Some("last_7_days".to_string()),
-                    start_date: Some("2026-06-01".to_string()),
-                    end_date: Some("2026-06-05".to_string()),
-                    timezone: Some("America/Los_Angeles".to_string()),
-                    source: Some("claude_code".to_string()),
-                    machine_id: Some("otm_test".to_string()),
-                    source_plan_profile_id: Some(
-                        "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string()
-                    ),
-                    max_tokens: Some(4000),
-                    all_machines: false,
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn context_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Context(ContextArgs {
-                    json: true,
-                    days: Some(14),
-                    range: Some("last_7_days".to_string()),
-                    start_date: Some("2026-06-01".to_string()),
-                    end_date: Some("2026-06-05".to_string()),
-                    timezone: Some("America/Los_Angeles".to_string()),
-                    source: None,
-                    app: Some(SourceArg::ClaudeCode),
-                    machine_id: Some("otm_fixture".to_string()),
-                    source_plan_profile_id: Some("profile_fixture".to_string()),
-                    max_tokens: Some(4000),
-                    all_machines: false,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_context_fixture".to_string();
-
-        assert_request_matches_fixture(
-            &invocation,
-            include_str!("../../../fixtures/cli/context-request.json"),
-        );
-    }
-
-    #[test]
-    fn context_watch_builds_ndjson_invocation() {
-        let cli = Cli::parse_from(["ottto", "context", "--json", "--watch", "--all-machines"]);
-        validate_cli(&cli).expect("context watch valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Ndjson);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentContext {
-                query: AgentContextQuery {
-                    all_machines: true,
-                    ..AgentContextQuery::default()
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn context_accepts_backend_source_slugs() {
-        let cli = Cli::parse_from(["ottto", "context", "--json", "--source", "bedrock"]);
-        validate_cli(&cli).expect("context json valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentContext {
-                query: AgentContextQuery {
-                    source: Some("bedrock".to_string()),
-                    ..AgentContextQuery::default()
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn costs_builds_agent_costs_request() {
-        let cli = Cli::parse_from([
-            "ottto",
-            "costs",
-            "--json",
-            "--days",
-            "14",
-            "--range",
-            "last_7_days",
-            "--start-date",
-            "2026-06-01",
-            "--end-date",
-            "2026-06-05",
-            "--timezone",
-            "America/Los_Angeles",
-            "--source",
-            "vertex",
-            "--machine-id",
-            "otm_test",
-            "--source-plan-profile-id",
-            "018fe251-b6f3-7cc8-9f82-01a76449d111",
-            "--bucket",
-            "day",
-            "--mode",
-            "full",
-            "--dimensions",
-            "machine,model",
-            "--daily",
-        ]);
-        validate_cli(&cli).expect("costs json valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentCosts {
-                query: AgentCostsQuery {
-                    days: Some(14),
-                    range: Some("last_7_days".to_string()),
-                    start_date: Some("2026-06-01".to_string()),
-                    end_date: Some("2026-06-05".to_string()),
-                    timezone: Some("America/Los_Angeles".to_string()),
-                    source: Some("vertex".to_string()),
-                    machine_id: Some("otm_test".to_string()),
-                    source_plan_profile_id: Some(
-                        "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string()
-                    ),
-                    bucket: Some("day".to_string()),
-                    mode: Some("full".to_string()),
-                    all_machines: false,
-                    dimensions: Some("machine,model".to_string()),
-                    daily: true,
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn costs_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Costs(CostsArgs {
-                    json: true,
-                    days: Some(14),
-                    range: Some("last_7_days".to_string()),
-                    start_date: Some("2026-06-01".to_string()),
-                    end_date: Some("2026-06-05".to_string()),
-                    timezone: Some("America/Los_Angeles".to_string()),
-                    source: Some("vertex".to_string()),
-                    app: None,
-                    machine_id: Some("otm_fixture".to_string()),
-                    source_plan_profile_id: Some("profile_fixture".to_string()),
-                    bucket: Some("day".to_string()),
-                    mode: Some("full".to_string()),
-                    all_machines: false,
-                    dimensions: Some("all".to_string()),
-                    daily: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_costs_fixture".to_string();
-
-        assert_request_matches_fixture(
-            &invocation,
-            include_str!("../../../fixtures/cli/costs-request.json"),
-        );
-    }
-
-    #[test]
-    fn sessions_builds_agent_sessions_request() {
-        let cli = Cli::parse_from([
-            "ottto",
-            "sessions",
-            "--json",
-            "--limit",
-            "25",
-            "--cursor",
-            "next_123",
-            "--range",
-            "today",
-            "--start-date",
-            "2026-06-01",
-            "--end-date",
-            "2026-06-05",
-            "--timezone",
-            "America/Los_Angeles",
-            "--app",
-            "codex",
-            "--model",
-            "gpt-5.3-codex",
-            "--billing-provider",
-            "openai",
-            "--billing-channel",
-            "subscription",
-            "--source-plan-profile-id",
-            "018fe251-b6f3-7cc8-9f82-01a76449d111",
-            "--min-cost",
-            "1.25",
-            "--max-cost",
-            "7.5",
-            "--sort-by",
-            "cost",
-            "--sort-dir",
-            "desc",
-            "--search",
-            "roadmap",
-            "--all-machines",
-        ]);
-        validate_cli(&cli).expect("sessions json valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentSessions {
-                query: AgentSessionsQuery {
-                    limit: Some(25),
-                    cursor: Some("next_123".to_string()),
-                    range: Some("today".to_string()),
-                    start_date: Some("2026-06-01".to_string()),
-                    end_date: Some("2026-06-05".to_string()),
-                    timezone: Some("America/Los_Angeles".to_string()),
-                    source: Some("codex".to_string()),
-                    model: Some("gpt-5.3-codex".to_string()),
-                    billing_provider: Some("openai".to_string()),
-                    billing_channel: Some("subscription".to_string()),
-                    machine_id: None,
-                    source_plan_profile_id: Some(
-                        "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string()
-                    ),
-                    min_cost: Some("1.25".to_string()),
-                    max_cost: Some("7.5".to_string()),
-                    sort_by: Some("cost".to_string()),
-                    sort_dir: Some("desc".to_string()),
-                    search: Some("roadmap".to_string()),
-                    all_machines: true,
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn sessions_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Sessions(SessionsArgs {
-                    json: true,
-                    limit: Some(25),
-                    cursor: Some("next_fixture".to_string()),
-                    range: Some("today".to_string()),
-                    start_date: Some("2026-06-01".to_string()),
-                    end_date: Some("2026-06-05".to_string()),
-                    timezone: Some("America/Los_Angeles".to_string()),
-                    source: None,
-                    app: Some(SourceArg::Codex),
-                    model: Some("gpt-5.3-codex".to_string()),
-                    billing_provider: Some("openai".to_string()),
-                    billing_channel: Some("subscription".to_string()),
-                    machine_id: None,
-                    source_plan_profile_id: Some("profile_fixture".to_string()),
-                    min_cost: Some(1.25),
-                    max_cost: Some(7.5),
-                    sort_by: Some("cost".to_string()),
-                    sort_dir: Some("desc".to_string()),
-                    search: Some("roadmap".to_string()),
-                    all_machines: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_sessions_fixture".to_string();
-
-        assert_request_matches_fixture(
-            &invocation,
-            include_str!("../../../fixtures/cli/sessions-request.json"),
-        );
-    }
-
-    #[test]
-    fn recommendations_builds_agent_recommendations_request() {
-        let cli = Cli::parse_from(["ottto", "recommendations", "--json"]);
-        validate_cli(&cli).expect("recommendations json valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentRecommendations {
-                query: AgentRecommendationsQuery::default()
-            }
-        );
-    }
-
-    #[test]
-    fn recommendations_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Recommendations(RecommendationsArgs { json: true }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_recommendations_fixture".to_string();
-
-        assert_request_matches_fixture(
-            &invocation,
-            include_str!("../../../fixtures/cli/recommendations-request.json"),
-        );
-    }
-
-    #[test]
-    fn provider_impact_builds_agent_provider_impact_request() {
-        let cli = Cli::parse_from([
-            "ottto",
-            "provider-impact",
-            "--json",
-            "--date-from",
-            "2026-06-01",
-            "--date-to",
-            "2026-06-08",
-            "--provider",
-            "openai",
-            "--app",
-            "codex",
-            "--kind",
-            "quota",
-            "--confidence",
-            "high",
-            "--impact-priority",
-            "critical",
-            "--status",
-            "verified",
-            "--q",
-            "subscription",
-            "--limit",
-            "25",
-        ]);
-        validate_cli(&cli).expect("provider-impact json valid");
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentProviderImpact {
-                query: AgentProviderImpactQuery {
-                    date_from: Some("2026-06-01".to_string()),
-                    date_to: Some("2026-06-08".to_string()),
-                    provider: Some("openai".to_string()),
-                    app: Some("codex".to_string()),
-                    kind: Some("quota".to_string()),
-                    confidence: Some("high".to_string()),
-                    impact_priority: Some("critical".to_string()),
-                    status: Some("verified".to_string()),
-                    q: Some("subscription".to_string()),
-                    limit: Some(25),
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn provider_impact_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::ProviderImpact(ProviderImpactArgs {
-                    json: true,
-                    date_from: Some("2026-06-01".to_string()),
-                    date_to: Some("2026-06-08".to_string()),
-                    provider: Some("openai".to_string()),
-                    app: Some("codex".to_string()),
-                    kind: Some("quota".to_string()),
-                    confidence: Some("high".to_string()),
-                    impact_priority: Some("critical".to_string()),
-                    status: Some("verified".to_string()),
-                    q: Some("subscription".to_string()),
-                    limit: Some(25),
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_provider_impact_fixture".to_string();
-
-        assert_request_matches_fixture(
-            &invocation,
-            include_str!("../../../fixtures/cli/provider-impact-request.json"),
-        );
-    }
-
-    #[test]
-    fn recommendations_and_provider_impact_require_json() {
-        let recommendations = Cli::parse_from(["ottto", "recommendations"]);
-        assert_eq!(
-            validate_cli(&recommendations).unwrap_err().message,
-            "ottto recommendations is agent JSON only; pass --json"
-        );
-
-        let provider_impact = Cli::parse_from(["ottto", "provider-impact"]);
-        assert_eq!(
-            validate_cli(&provider_impact).unwrap_err().message,
-            "ottto provider-impact is agent JSON only; pass --json"
-        );
-    }
-
-    #[test]
-    fn verify_accepts_public_app_argument() {
-        let cli = Cli::parse_from([
-            "ottto",
-            "--socket",
-            "/tmp/ottto.sock",
-            "verify",
-            "--app",
-            "codex",
-            "--json",
-        ]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::Verify {
-                source: SourceKind::Codex,
-                repair: false
-            }
-        );
-    }
-
-    #[test]
-    fn verify_accepts_repair_flag() {
-        let cli = Cli::parse_from(["ottto", "verify", "--repair", "--app", "codex", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::Verify {
-                source: SourceKind::Codex,
-                repair: true
-            }
-        );
-    }
-
-    #[test]
-    fn fix_accepts_public_app_argument() {
-        let cli = Cli::parse_from(["ottto", "fix", "--app", "claude-code", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::Repair {
-                source: SourceKind::ClaudeCode,
-                dry_run: false
-            }
-        );
-    }
-
-    #[test]
-    fn apps_root_builds_status_request() {
-        let cli = Cli::parse_from(["ottto", "--socket", "/tmp/ottto.sock", "apps", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::Status {
-                refresh_agent_status: false,
-                retry_relay_authorization: false,
-            }
-        );
-    }
-
-    #[test]
-    fn apps_detect_refreshes_all_agent_statuses() {
-        let cli = Cli::parse_from(["ottto", "apps", "detect", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::Status {
-                refresh_agent_status: true,
-                retry_relay_authorization: false,
-            }
-        );
-    }
-
-    #[test]
-    fn apps_status_uses_public_app_selector() {
-        let cli = Cli::parse_from(["ottto", "apps", "status", "--app", "pi", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::AgentStatusRefresh {
-                source: Some(SourceKind::Pi),
-                quota_refresh: false,
-            }
-        );
-    }
-
-    #[test]
-    fn update_check_builds_update_request() {
-        let cli = Cli::parse_from(["ottto", "update", "check", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(invocation.request.command, LocalControlCommand::UpdateCheck);
-    }
-
-    #[test]
-    fn update_check_request_matches_baseline_fixture() {
-        let mut invocation = build_invocation(
-            Cli {
-                socket: Some(PathBuf::from("/tmp/ottto.sock")),
-                token: Some("test-token".to_string()),
-                no_autostart: false,
-                watch: false,
-                command: Command::Update(UpdateArgs {
-                    command: Some(UpdateCommand::Check(JsonArgs { json: true })),
-                    json: true,
-                }),
-            },
-            OutputMode::Json,
-        );
-        invocation.request.request_id = "req_cli_update_check_fixture".to_string();
-
-        let actual = serde_json::to_value(&invocation.request).expect("request serializes");
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../fixtures/cli/update-check-request.json"
-        ))
-        .expect("fixture parses");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn update_without_subcommand_checks_update() {
-        let cli = Cli::parse_from(["ottto", "update", "--json"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Json);
-        assert_eq!(invocation.request.command, LocalControlCommand::UpdateCheck);
-    }
-
-    #[test]
-    fn watch_mode_builds_ndjson_invocation() {
-        let cli = Cli::parse_from(["ottto", "status", "--json", "--watch"]);
-        let invocation = invocation_from_cli(cli);
-
-        assert_eq!(invocation.output_mode, OutputMode::Ndjson);
-        assert_eq!(
-            invocation.request.command,
-            LocalControlCommand::Status {
-                refresh_agent_status: false,
-                retry_relay_authorization: false,
             }
         );
     }

@@ -123,9 +123,8 @@ pub(crate) fn with_cycle_contract_for_test<T>(
 }
 
 /// Contract 5 is always on for Claude Code: every Claude sync cycle captures
-/// markers and builds identity evidence. The activity hint's
-/// `session_request_identity_contract` is still decoded for compatibility
-/// but never read. Codex and Pi cycles never capture, so their sampled scope
+/// markers and builds identity evidence; no activity-hint field gates it.
+/// Codex and Pi cycles never capture, so their sampled scope
 /// and durable bindings keep their bytes. Outside a cycle the flag only
 /// gates the Claude marker parser and is always on.
 pub(crate) const fn captures(source: SnapshotSource) -> bool {
@@ -1673,11 +1672,6 @@ impl crate::durable_tail_codec::Durable for RetiredStartingMarker {
     ) -> Result<Self, crate::durable_tail_codec::Corrupt> {
         <Option<OrgMarker> as crate::durable_tail_codec::Durable>::take(d).map(|_| Self)
     }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        <Option<OrgMarker> as crate::durable_tail_codec::Durable>::verify(d)
-    }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         <Option<OrgMarker> as crate::durable_tail_codec::Durable>::shape(s);
     }
@@ -1698,11 +1692,6 @@ impl crate::durable_tail_codec::Durable for RetiredOverflow {
         }
         Ok(Self)
     }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        Self::take(d).map(|_| ())
-    }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         <bool as crate::durable_tail_codec::Durable>::shape(s);
     }
@@ -1719,11 +1708,6 @@ impl crate::durable_tail_codec::Durable for RetiredContextFlipPosition {
         d: &mut crate::durable_tail_codec::Dec<'_>,
     ) -> Result<Self, crate::durable_tail_codec::Corrupt> {
         <Option<u64> as crate::durable_tail_codec::Durable>::take(d).map(|_| Self)
-    }
-    fn verify(
-        d: &mut crate::durable_tail_codec::Dec<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        <Option<u64> as crate::durable_tail_codec::Durable>::verify(d)
     }
     fn shape(s: &mut crate::durable_tail_codec::Shape) {
         <Option<u64> as crate::durable_tail_codec::Durable>::shape(s);

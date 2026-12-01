@@ -148,7 +148,6 @@ macro_rules! scan_index_fields {
             first_import_pending => Misc (runtime none) [] side,
             first_read_tier_cutoff => Misc (runtime none) [] side,
             backfill_cutoff_nanos => Misc (runtime none) [] side,
-            copy_unproven_enabled => Misc (runtime none) [] side,
             copy_prefix_base_upload_context => Misc (runtime none) [] side,
             copy_prefix_last_accepted_nonce => Misc (misc check_field Field) ["setting.copy_prefix_last_accepted_nonce" => 3] side,
             // An earlier store's row stays accepted and is never read or written.

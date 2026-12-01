@@ -94,6 +94,7 @@ pub fn read_active_session_reconciliation(
     .unwrap_or_else(|never| match never {})
 }
 
+#[cfg(test)]
 pub fn reconcile_active_sessions(
     support_dir: &Path,
     source: SnapshotSource,

@@ -1268,17 +1268,13 @@ fn snapshot_index_path_is_source_scoped() {
 }
 
 #[test]
-fn copy_capability_context_preserves_partial_ack_progress_after_restart() {
+fn resumed_context_preserves_partial_ack_progress_after_restart() {
     let base = cycle_upload_context(SnapshotUploadPolicy::default(), None, false);
-    assert_eq!(copy_unproven_upload_context(base.clone(), false), base);
     assert_eq!(resumed_prefix_upload_context(base.clone(), false), base);
-    let local_context = resumed_prefix_upload_context(base.clone(), true);
-    assert_ne!(local_context, base);
-    assert!(is_snapshot_fingerprint(&local_context));
-    let context = copy_unproven_upload_context(local_context, true);
+    let context = resumed_prefix_upload_context(base.clone(), true);
     assert_ne!(context, base);
     assert!(is_snapshot_fingerprint(&context));
-    let root = test_dir("copy-capability-ack-context");
+    let root = test_dir("resumed-ack-context");
     let path = root.join("progress.json");
     let destination = "d".repeat(64);
     let entity = "e".repeat(64);
@@ -1350,8 +1346,8 @@ fn upload_context_formula_is_pinned() {
         "ee323545020e97a574089c2e4e03176ad17917d6d78658abb9f39494487581df"
     );
     assert_eq!(
-        copy_unproven_upload_context(resumed_prefix_upload_context(cached, true), true),
-        "ca93839676f7beb9078f01550cb3f0b77fca81c318f222f39ffabda0095302d7"
+        resumed_prefix_upload_context(cached, true),
+        "990ecd5500bb3ce9010d20e664c1e7e8d156ab3559305121e8010b009a5a0eaa"
     );
 }
 

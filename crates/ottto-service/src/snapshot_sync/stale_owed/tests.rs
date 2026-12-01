@@ -13,8 +13,6 @@ fn response(item: &SnapshotItem, reason: &str) -> SnapshotBatchResponse {
     SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: 0,
-        sessions_reconciled: 0,
-        session_ids: Vec::new(),
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),

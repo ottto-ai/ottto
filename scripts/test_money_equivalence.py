@@ -1317,6 +1317,7 @@ STATUS_FIXTURE_NAMES = (
     "claude_status_s26_background_off",
     "claude_status_s26_saved_only",
     "claude_status_s26_consented_pass",
+    "claude_status_s22_degraded_raw_ids",
 )
 
 
@@ -1328,7 +1329,8 @@ class StatusFixtureCatalogTests(unittest.TestCase):
         self.assertEqual(tuple(n for n in registered if not n.startswith("claude_status_")), (
             "claude_bad_record_sibling", "claude_paused_suffix", "codex_bad_record_sibling",
             "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
-            "claude_copy_decision_rows", "claude_mcp_session_start"))
+            "claude_copy_decision_rows", "claude_mcp_session_start",
+            "codex_gpt_6_2_long_context"))
         self.assertEqual(len(require_disjoint_head_only()), len(registered))
 
     def test_status_catalog_rejects_missing_duplicate_extra_and_unexecuted(self):

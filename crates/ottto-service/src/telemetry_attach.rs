@@ -11,7 +11,6 @@ pub trait ReportedRequest {
     /// Native request identity within the report's scope. Empty keys are
     /// disclosed as incompatible, never attached or offered as side calls.
     fn request_key(&self) -> &str;
-    fn reported_cost_micros(&self) -> Option<u64>;
 }
 
 /// Borrowed reader output, including its completeness and ambiguity witnesses.

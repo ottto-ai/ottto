@@ -501,9 +501,6 @@ pub struct ScanIndex {
     pub(super) retired_archives: serde::de::IgnoredAny,
     #[serde(rename = "archive_deferred_alarm_count", default)]
     pub(super) retired_archive_deferred_alarm_count: serde::de::IgnoredAny,
-    /// Runtime capability only: never persisted, absent hint defaults OFF.
-    #[serde(skip)]
-    pub(crate) copy_unproven_enabled: bool,
     /// Runtime base delivery context; local copy-mode retry isolation is
     /// source-wide, while reacquisition is restricted to requested files.
     #[serde(skip)]
@@ -675,7 +672,6 @@ impl Default for ScanIndex {
             claude_copy_removals: Default::default(),
             deleted_holders: Default::default(),
             upload_context_proof: Default::default(),
-            copy_unproven_enabled: false,
             copy_prefix_base_upload_context: None,
             copy_prefix_last_accepted_nonce: None,
             retired_claude_folder_login_ledger: serde::de::IgnoredAny,

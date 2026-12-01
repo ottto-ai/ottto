@@ -848,7 +848,7 @@ claude_tests!(
 );
 
 /// A production resumed-mode page: receipts use the base, stamps the exact
-/// active mode, including the copy capability.
+/// active mode.
 #[cfg(unix)]
 fn resumed_page(c: &Corpus, scanner: &E2ScanFixture, index: ScanIndex) -> Page {
     super::privacy_flip_money_tests::page_under(
@@ -859,7 +859,6 @@ fn resumed_page(c: &Corpus, scanner: &E2ScanFixture, index: ScanIndex) -> Page {
             policy: SnapshotUploadPolicy::default(),
             key: 0,
             cache: false,
-            copy: true,
         },
     )
 }
@@ -916,8 +915,7 @@ fn resumed_prefix_sidecar_move_carries_receipt() {
         assert_eq!(warm.scan.snapshots.len(), 4);
         accept_page(&mut warm);
         let base = warm.index.copy_prefix_base_upload_context.clone().unwrap();
-        let active =
-            copy_unproven_upload_context(resumed_prefix_upload_context(base.clone(), true), true);
+        let active = resumed_prefix_upload_context(base.clone(), true);
         assert_ne!(active, base, "the fixture must exercise resumed mode");
         let stamps = serde_json::to_value(&warm.index.upload_context_proof).unwrap();
         for path in &children {
@@ -1152,15 +1150,8 @@ fn resumed_prefix_sidecar_receipt() {
     });
 }
 
-fn codex_rows(turn: &str, tokens: u64) -> String {
-    let usage = json!({"input_tokens":tokens,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":tokens+2});
-    [
-        json!({"type":"event_msg","timestamp":"2026-10-27T07:00:01Z","payload":{"type":"task_started","turn_id":turn}}),
-        json!({"type":"token_usage_record","timestamp":"2026-10-27T07:00:02Z","payload":{"thread_id":ROOT,"turn_id":turn,"response_id":turn,"usage":usage,"thread_token_usage":usage}}),
-        json!({"type":"event_msg","timestamp":"2026-10-27T07:00:03Z","payload":{"type":"token_count","info":{"model":"gpt-5.2","last_token_usage":usage,"total_token_usage":usage}}}),
-        json!({"type":"event_msg","timestamp":"2026-10-27T07:00:04Z","payload":{"type":"task_complete","turn_id":turn}}),
-    ].iter().map(|v| v.to_string()+"\n").collect()
-}
+// Codex rollout builders and the GPT-6.2 long-context fixture.
+include!("tests/codex_long_context_money.rs");
 
 fn other_page(
     c: &Corpus,
@@ -1514,7 +1505,6 @@ fn deleted_sibling_lost_ack_settles_once() {
                     })
                     .collect();
                 response.accepted = 0;
-                response.sessions_reconciled = 0;
                 Ok(response)
             };
         let mut progress = e2_progress();
@@ -1527,7 +1517,6 @@ fn deleted_sibling_lost_ack_settles_once() {
             let entity = response.accepted_entities.pop().expect("one entity ACK");
             omitted.insert(entity.snapshot_fingerprint);
             response.accepted -= 1;
-            response.sessions_reconciled = response.accepted;
             Ok(response)
         });
         assert!(!omitted.is_empty());
@@ -3408,7 +3397,6 @@ fn ack_with_disposition(
             })
             .collect();
         response.accepted = 0;
-        response.sessions_reconciled = 0;
     }
     Ok(response)
 }
@@ -3618,7 +3606,7 @@ fn forked_root(c: &mut Corpus) -> PathBuf {
 fn under_cas(items: &[SnapshotItem], progress: &SnapshotUploadProgress) -> Vec<SnapshotItem> {
     let mut items = items.to_vec();
     for item in &mut items {
-        prepare_snapshot_cache_for_upload(item, progress, true, false);
+        prepare_snapshot_cache_for_upload(item, progress, true);
     }
     items
 }
@@ -3636,7 +3624,6 @@ fn refuse_root(
             continue;
         }
         response.accepted -= 1;
-        response.sessions_reconciled -= 1;
         reference.head_etag = None;
         reference.body_witness_version = None;
         reference.body_witness_digest = None;
@@ -3680,19 +3667,6 @@ fn answers(page: &Page, progress: &SnapshotUploadProgress, challenge: &str) {
 /// no cache patch beside the forked ROOT's patched body.
 const UNPATCHED: &str = "6338a80a-f36e-4cbc-a5bb-50fc66430ba5";
 
-/// The production prepare when the account requires head-CAS: a session with
-/// a saved head keeps its patch, one without a head travels unpatched.
-fn under_required_cas(
-    items: &[SnapshotItem],
-    progress: &SnapshotUploadProgress,
-) -> Vec<SnapshotItem> {
-    let mut items = items.to_vec();
-    for item in &mut items {
-        prepare_snapshot_cache_for_upload(item, progress, true, true);
-    }
-    items
-}
-
 /// One route's upload of its page under the saved cache ledger, with the
 /// observed post-ACK placement ledger.
 fn mixed_route(
@@ -3701,6 +3675,21 @@ fn mixed_route(
     mode: crate::snapshots::sampled_scan::transition_fixture::Mode,
 ) -> crate::snapshots::sampled_scan::transition_fixture::RouteResult {
     mixed_route_acked(page, progress, mode, ack).0
+}
+
+/// A mixed page as it travels: ROOT patched under its saved head, and
+/// UNPATCHED as the scan emits a Claude file with no admitted content birth,
+/// with no cache rows (`reported_usage.rs` cache gate). The real prepare then
+/// leaves it headless and unpatched: class 0.
+fn mixed_sent(items: &[SnapshotItem], progress: &SnapshotUploadProgress) -> Vec<SnapshotItem> {
+    let mut scanned = items.to_vec();
+    for item in &mut scanned {
+        if item.source_session_id == UNPATCHED {
+            item.cache_observations = None;
+            item.cache_observations_state = None;
+        }
+    }
+    under_cas(&scanned, progress)
 }
 
 /// `mixed_route` against the receiver `respond`; also returns the ledger.
@@ -3713,7 +3702,7 @@ fn mixed_route_acked(
     crate::snapshots::sampled_scan::transition_fixture::RouteResult,
     SnapshotUploadProgress,
 ) {
-    let sent = under_required_cas(&page.scan.snapshots, progress);
+    let sent = mixed_sent(&page.scan.snapshots, progress);
     let mut progress = progress.clone();
     progress
         .accepted_identity_buckets
@@ -3820,8 +3809,8 @@ fn mixed_class_page_is_equal_and_class_pure_on_every_route() {
         let warm = E2ScanFixture::capturing_identity();
         disk.begin(&warm, SnapshotSource::ClaudeCode);
         let mut progress = e2_progress();
-        // ROOT already holds a server head; UNPATCHED has none yet, so under
-        // a required head-CAS its body travels without cache rows.
+        // ROOT already holds a server head; UNPATCHED has none and travels
+        // as a class-0 body without cache rows.
         progress
             .accepted_cache_heads
             .insert(cache_session_key(ROOT), "d".repeat(64));
@@ -3829,7 +3818,7 @@ fn mixed_class_page_is_equal_and_class_pure_on_every_route() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = under_required_cas(&first.scan.snapshots, &progress);
+        let sent = mixed_sent(&first.scan.snapshots, &progress);
         assert!(sent
             .iter()
             .any(|item| item.source_session_id == ROOT && item.cache_observations.is_some()));
@@ -3959,7 +3948,7 @@ fn head_first_route(
         .bind_test_key(Some([0x42; 32]));
     let mut sent = page.scan.snapshots.clone();
     for item in &mut sent {
-        prepare_snapshot_cache_for_upload(item, &progress, true, false);
+        prepare_snapshot_cache_for_upload(item, &progress, true);
     }
     let mut store = crate::snapshot_sync::tests::class_split_tests::HeadStore::default();
     let mut posts = 0;
@@ -4267,7 +4256,7 @@ fn mixed_class_page_placement_survives_upgrade_and_restarts() {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         first.enrich(&c);
         first.finish();
-        let sent = under_required_cas(&first.scan.snapshots, &progress);
+        let sent = mixed_sent(&first.scan.snapshots, &progress);
         let (result, wire, _) = upload(&sent, &mut progress, ack);
         assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
         assert_eq!(wire.len(), 2, "one request per patch class");

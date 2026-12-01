@@ -97,6 +97,8 @@ pub(crate) struct ContextInputs {
     policy: String,
     namespace: String,
     cache_observations: bool,
+    /// Always false: the copy contract was never offered. Still written,
+    /// because the previous release requires the key when it reads a proof.
     copy_contract: bool,
     resumed_prefix: bool,
 }
@@ -106,7 +108,6 @@ impl ContextInputs {
         policy: &[u8],
         namespace: Option<&str>,
         cache_observations: bool,
-        copy_contract: bool,
         resumed_prefix: bool,
     ) -> Self {
         Self {
@@ -116,7 +117,7 @@ impl ContextInputs {
                 Sha256::digest(namespace.unwrap_or("none").as_bytes())
             ),
             cache_observations,
-            copy_contract,
+            copy_contract: false,
             resumed_prefix,
         }
     }
@@ -218,22 +219,15 @@ impl ProofState {
     }
 }
 
-/// The copy-prefix money mode forms of one base: base, resumed-prefix, then
-/// copy-unproven.
-fn mode_family(base: &str) -> [String; 3] {
+/// The copy-prefix money mode forms of one base: base, then resumed-prefix.
+fn mode_family(base: &str) -> [String; 2] {
     let resumed = crate::snapshot_sync::resumed_prefix_upload_context(base.to_owned(), true);
-    let unproven = crate::snapshot_sync::copy_unproven_upload_context(resumed.clone(), true);
-    [base.to_owned(), resumed, unproven]
+    [base.to_owned(), resumed]
 }
 
 /// Two delivery contexts are one family when one is a mode form of the other.
-/// The copy-unproven form of `from` itself is the resumed-prefix form's own
-/// copy-unproven sibling: both are forms of one base.
 fn same_mode_family(left: &str, right: &str) -> bool {
-    let derives = |from: &str, to: &str| {
-        mode_family(from).iter().any(|form| form == to)
-            || crate::snapshot_sync::copy_unproven_upload_context(from.to_owned(), true) == to
-    };
+    let derives = |from: &str, to: &str| mode_family(from).iter().any(|form| form == to);
     derives(left, right) || derives(right, left)
 }
 
@@ -1111,10 +1105,6 @@ impl ScanIndex {
                     (
                         "cache_flag",
                         previous.cache_observations != inputs.cache_observations,
-                    ),
-                    (
-                        "copy_contract",
-                        previous.copy_contract != inputs.copy_contract,
                     ),
                     (
                         "resumed_prefix",

@@ -347,6 +347,7 @@ fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Private evidence of an ACK the caller has already validated.
 fn validated_evidence(
     request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
     response: &SnapshotBatchResponse,
@@ -365,9 +366,6 @@ fn validated_evidence(
         || response.disabled
         || response.entity_ack_contract.as_deref()
             != Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT)
-        || response
-            .validate_entity_ack_with_head_cas(request, head_cas)
-            .is_err()
     {
         return None;
     }
@@ -593,6 +591,7 @@ pub fn append_success(
     )
 }
 
+#[cfg(test)]
 pub fn append_success_with_context(
     state_dir: &Path,
     source: SourceKind,
@@ -717,27 +716,6 @@ pub(crate) fn append_success_with_evidence_context(
     )
 }
 
-pub fn append_http_failure(
-    state_dir: &Path,
-    source: SourceKind,
-    batch_item_count: usize,
-    outcome: UploadReceiptOutcomeV1,
-    http_status: u16,
-    server_request_id: Option<&str>,
-    retry_after_seconds: Option<u64>,
-) -> Result<()> {
-    append_http_failure_with_context(
-        state_dir,
-        source,
-        batch_item_count,
-        outcome,
-        http_status,
-        server_request_id,
-        retry_after_seconds,
-        &UploadReceiptContext::default(),
-    )
-}
-
 #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
 pub fn append_http_failure_with_context(
     state_dir: &Path,
@@ -798,6 +776,7 @@ pub fn append_transport_error_with_context(
 }
 
 /// Newest receipts first: the first page of [`read_page`].
+#[cfg(test)]
 pub fn read(
     state_dir: &Path,
     limit: u16,
@@ -1263,8 +1242,6 @@ mod tests {
         SnapshotBatchResponse {
             conflict_rescans: Default::default(),
             accepted: 1,
-            sessions_reconciled: 1,
-            session_ids: Vec::new(),
             disabled: false,
             disabled_reason: None,
             entity_ack_contract: Some("snapshot_entity_ack:v1".to_string()),
@@ -1318,11 +1295,13 @@ mod tests {
         ack.accepted_entities[0].head_etag = cas.then(|| "e".repeat(64));
         ack
     }
+    /// The production order: the client's one ACK validation, then evidence.
     fn evidence(
         request: &SnapshotBatchRequest,
         ack: &SnapshotBatchResponse,
         cas: bool,
     ) -> Option<ValidatedReceiptEvidence> {
+        ack.validate_entity_ack_with_head_cas(request, cas).ok()?;
         validated_evidence(
             request,
             ack,

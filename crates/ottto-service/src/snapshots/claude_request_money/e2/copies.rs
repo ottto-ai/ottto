@@ -416,7 +416,7 @@ impl CopyOwnership {
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
         let mut live = main_files_with(next, &mut *read, None);
-        record_counts(Counts::one(23, live.sessions.unknown.len() as u64));
+        record_counts(Counts::one(22, live.sessions.unknown.len() as u64));
         let mut invalid = next
             .claude_copy_removals
             .relied_on
@@ -1322,7 +1322,7 @@ fn decide_subagent_twins(items: &mut [SnapshotItem], at: usize) {
             }
         }
     }
-    record_counts(Counts::one(21, kept));
+    record_counts(Counts::one(20, kept));
     diag("copy_prefix_twin_page_removed", kept);
 }
 
@@ -1350,7 +1350,7 @@ fn decide_family(items: &mut [SnapshotItem], at: usize, root_key: &str, index: &
     let copied = witness.as_ref().is_some_and(|witness| witness.holds(&id))
         || census.is_some_and(|record| record.holds_hash(claude_request_hash(&id)));
     let deferred = u64::from(witness.is_none() && census.is_none());
-    record_counts(Counts::one(20, deferred));
+    record_counts(Counts::one(19, deferred));
     diag("family_copy_deferred", deferred);
     // The proof is this fold's, so the fold is present.
     let SnapshotItem {
@@ -2077,7 +2077,7 @@ fn decide_holders(
             .collect::<Vec<_>>();
         let twin_removed = wanted.twin_held.iter().filter(|&h| !decided(h)).count() as u64;
         diag("copy_prefix_twin_page_removed", twin_removed);
-        record_counts(Counts::one(21, twin_removed));
+        record_counts(Counts::one(20, twin_removed));
         let reused = wanted
             .stored
             .iter()
@@ -2090,7 +2090,7 @@ fn decide_holders(
             .count() as u64;
         if absent_kept > 0 {
             diag("copy_removal_holder_absent_kept", absent_kept);
-            record_counts(Counts::one(19, absent_kept));
+            record_counts(Counts::one(18, absent_kept));
         }
         if let Some(state) = updates.state.as_mut() {
             let groups = stored_groups(index, page_live, wanted.covered, wanted.order.1);
@@ -2148,7 +2148,7 @@ fn decide_holders(
         restore_uncovered(&mut items[wanted.at], &ids);
     }
     if let Some(live) = live.get() {
-        record_counts(Counts::one(23, live.sessions.unknown.len() as u64));
+        record_counts(Counts::one(22, live.sessions.unknown.len() as u64));
     }
     updates
 }

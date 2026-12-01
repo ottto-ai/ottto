@@ -9,10 +9,6 @@ impl ReportedRequest for Row {
     fn request_key(&self) -> &str {
         self.0
     }
-
-    fn reported_cost_micros(&self) -> Option<u64> {
-        self.1
-    }
 }
 
 #[test]
@@ -42,7 +38,7 @@ fn one_holder_attaches_each_row_once_and_preserves_missing_cost() {
             Attachment::Matched { row, holder } => {
                 assert_eq!(holder, 42);
                 assert!(std::ptr::eq(row, &rows[costs.len()]));
-                costs.push(row.reported_cost_micros());
+                costs.push(row.1);
             }
             _ => panic!("one compatible holder must match"),
         },
@@ -195,7 +191,7 @@ fn claude_report_borrows_rows_and_keeps_reader_health_without_rereading() {
         read.evidence["healthy"].as_slice()
     ));
     assert_eq!(report.rows[0].request_key(), "req");
-    assert_eq!(report.rows[0].reported_cost_micros(), Some(7));
+    assert_eq!(report.rows[0].cost_usd_micros, Some(7));
     assert!(read.session_report("empty").unwrap().complete);
     for root in &roots[1..] {
         if *root != "empty" {

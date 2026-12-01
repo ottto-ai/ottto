@@ -679,22 +679,32 @@ pub(super) fn read_detected_uses_cache(path: &Path) -> Vec<DetectedUse> {
     }
 }
 
+/// The agent-status rows that leave the machine: redacted, and without a
+/// Claude row that names a login by hash but not by the raw ids proving it.
+pub(crate) fn backend_agent_status_rows(
+    snapshots: &[AgentStatusSnapshot],
+) -> Vec<AgentStatusSnapshot> {
+    snapshots
+        .iter()
+        .cloned()
+        .map(AgentStatusSnapshot::redacted_for_backend)
+        .filter(|snapshot| !snapshot.is_unproved_claude_degraded_identity())
+        .collect()
+}
+
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
 ) -> Result<usize> {
-    if snapshots.is_empty() {
+    let backend_snapshots = backend_agent_status_rows(snapshots);
+    if backend_snapshots.is_empty() {
         return Ok(0);
     }
     let request = AgentStatusSnapshotUploadRequest {
         machine_id: machine_id.to_string(),
-        snapshots: snapshots
-            .iter()
-            .cloned()
-            .map(AgentStatusSnapshot::redacted_for_backend)
-            .collect(),
+        snapshots: backend_snapshots,
     };
     let response = small_source_upload(snapshot_source_of_kind(&snapshots[0].source), || {
         client.upload_agent_status(relay_token, &request)
