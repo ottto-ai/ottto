@@ -787,8 +787,6 @@ fn opaque_file_incidence_preserves_existing_acks_through_both_pruners_and_restar
         seed.file_snapshot_fingerprints.remove(key);
         if exact_empty {
             seed.file_snapshot_fingerprints
-                .into_iter()
-                .collect()
                 .insert(key.into(), BTreeSet::new());
         }
         write_decoder_fixture(&seed, &path);
@@ -1963,10 +1961,7 @@ fn history_gate_damage_is_local_through_load_and_legacy_reader() {
     }
 }
 
-// The user Repair override keeps the session-identity state the
-// 24-hour guard was protecting, and its cooldown is source-wide.
 const OVERRIDE_OWNER_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const OVERRIDE_OWNER_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// An old owner A for `session`, a deferred hold, accepted fingerprints and
 /// the contract token.
@@ -2063,7 +2058,7 @@ fn malformed_upload_ack_retirement_handoff_keeps_index_identity() {
         assert_eq!(as_json(&loaded.files), as_json(&seed.files));
         assert_eq!(
             loaded.file_snapshot_fingerprints,
-            seed.file_snapshot_fingerprints.into_iter().collect()
+            seed.file_snapshot_fingerprints
         );
         assert_eq!(loaded.snapshot_activity_at, seed.snapshot_activity_at);
         assert_eq!(loaded.generation, seed.generation);
@@ -2089,7 +2084,7 @@ fn malformed_upload_ack_retirement_handoff_keeps_index_identity() {
         );
         assert_eq!(
             reloaded.file_snapshot_fingerprints,
-            seed.file_snapshot_fingerprints.into_iter().collect()
+            seed.file_snapshot_fingerprints
         );
     }
 }
@@ -2178,6 +2173,39 @@ fn carried_ack_at_entry_cap_is_never_lost_or_reoffered() {
             .difference(&reloaded.accepted_snapshot_fingerprints)
             .count(),
         0
+    );
+}
+
+/// [behaviour] A load refuses carried ACK debt one entry above its admission
+/// fund instead of hydrating it.
+#[test]
+fn carried_ack_debt_above_the_fund_refuses_the_load() {
+    let over = (0..CARRIED_ACK_ENTRIES_MAX)
+        .map(|n| format!("{n:064x}"))
+        .collect::<BTreeSet<_>>();
+    let mut rebuilt = ScanIndex {
+        accepted_snapshot_fingerprints: over.clone().into(),
+        accepted_rebuild_incidence: BTreeMap::from([("over-fund".into(), over)]),
+        accepted_incidence_pending_census: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        rebuilt.carried_ack_debt_size().0,
+        CARRIED_ACK_ENTRIES_MAX + 1
+    );
+    let scratch = crate::test_scratch::ScratchDir::new("carried-ack-over-fund");
+    let path = scratch.join("index.json");
+    rebuilt.save_fixture(&path).unwrap();
+    state_v2::telemetry::take_thread_event_for_test("db_unavailable_cause");
+    let error = ScanIndex::load(&path).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<state_v2::Hold>(),
+        Some(&state_v2::Hold::DbUnavailable)
+    );
+    // The refusal comes from the hydrated graph's admission, not the store.
+    assert_eq!(
+        state_v2::telemetry::take_thread_event_for_test("db_unavailable_cause").unwrap()["at"],
+        "state_v2_open_normalize"
     );
 }
 

@@ -15,7 +15,6 @@ fn state_bytes() -> usize {
 }
 
 pub(super) mod codex_cursor;
-#[cfg(unix)]
 #[cfg(all(test, unix))]
 pub(crate) mod transition_fixture;
 

@@ -186,36 +186,24 @@ fn off_v1_growth_is_unknown_and_diagnostics_need_no_registry() {
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
-/// [regress] Uninstall must not flock or latch a paused v1 import route.
+/// [regress] Uninstall closes every live route session, including a bound
+/// route the load published fresh, and leaves its fence in place.
 #[test]
-fn uninstall_leaves_unpublished_routes_to_existing_cleanup() {
-    let f = Fixture::new();
-    fs::write(&f.path, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-    assert!(load_with(&f.path).unwrap().is_none());
-    let before = fs::read(&f.path).unwrap();
-    // An ordinary v1 owner must not prevent uninstall from reaching its
-    // established cleanup, and an absent checkpoint lock must stay absent.
-    invalidate_tree(&f.support).unwrap();
-    assert!(!f.path.with_extension("lock").exists());
-    let lock = crate::snapshots::CheckpointLock::acquire(&f.path).unwrap();
-    invalidate_tree(&f.support).unwrap();
-    drop(lock);
-    with_state(&f.path, |state| {
-        assert!(!state.latched);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(fs::read(&f.path).unwrap(), before);
-    let live = Fixture::new();
-    live.published();
-    let index = load_with(&live.path).unwrap().unwrap();
-    let runtime = index.v2().persistence_v2.as_ref().unwrap();
-    assert!(runtime.session.lock().unwrap().is_some());
-    let fence = fs::read(&live.path).unwrap();
-    invalidate_tree(&live.support).unwrap();
-    assert!(runtime.session.lock().unwrap().is_none());
-    assert!(guard_external(&live.path, Some(runtime), index.generation).is_err());
-    assert_eq!(fs::read(&live.path).unwrap(), fence);
+fn uninstall_closes_live_routes_and_keeps_their_fences() {
+    for fresh in [true, false] {
+        let live = Fixture::new();
+        if !fresh {
+            live.published();
+        }
+        let index = load_with(&live.path).unwrap().unwrap();
+        let runtime = index.v2().persistence_v2.as_ref().unwrap();
+        assert!(runtime.session.lock().unwrap().is_some());
+        let fence = fs::read(&live.path).unwrap();
+        invalidate_tree(&live.support).unwrap();
+        assert!(runtime.session.lock().unwrap().is_none());
+        assert!(guard_external(&live.path, Some(runtime), index.generation).is_err());
+        assert_eq!(fs::read(&live.path).unwrap(), fence);
+    }
 }
 /// [format] f5 missing v1 garbled fences never authenticate final db.
 #[test]
@@ -296,7 +284,7 @@ fn published_route_saves_natively_and_unmapped_custody_holds() {
     fence::publish(&f.path, &f.identity(), &mut false).unwrap();
     assert!(load_locked(&f.path).is_err());
 }
-/// [format] damaged and oversized fence claims hold before v1 containment.
+/// [format] damaged and oversized fence claims hold before publication.
 #[test]
 fn damaged_and_oversized_fence_claims_hold_before_publication() {
     for bytes in [
@@ -1563,6 +1551,15 @@ fn expired_growth_claim_rides_the_next_selecting_page() {
     );
 }
 
+/// The read-only copy of the old root that an earlier release left beside a
+/// route when it published the route's store.
+fn old_release_baseline(baseline: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    ottto_core::write_owner_only_file_atomic(baseline, bytes).unwrap();
+    fs::set_permissions(baseline, fs::Permissions::from_mode(0o400)).unwrap();
+}
+
 /// A published and saved route clears old baseline bytes while retaining rollback evidence.
 #[test]
 fn saved_published_route_truncates_old_baseline_and_keeps_custody() {
@@ -1570,12 +1567,12 @@ fn saved_published_route_truncates_old_baseline_and_keeps_custody() {
 
     let f = Fixture::new();
     let bytes = serde_json::to_vec(&ScanIndex::default()).unwrap();
-    fs::write(&f.path, &bytes).unwrap();
-    let mut index = ScanIndex::load(&f.path).unwrap();
     let baseline = fence::sibling(&f.path, ".v1-readonly");
     let shards = fence::sibling(&f.path, ".v1-readonly.shards");
+    old_release_baseline(&baseline, &bytes);
     fs::create_dir(&shards).unwrap();
     fs::write(shards.join("synthetic-shard"), b"shard").unwrap();
+    let mut index = ScanIndex::load(&f.path).unwrap();
     let old =
         std::time::SystemTime::now() - telemetry::BASELINE_RETENTION - Duration::from_secs(60);
     fs::File::open(&baseline)
@@ -1638,9 +1635,9 @@ fn baseline_cleanup_requires_age_and_a_process_save() {
     for saved in [false, true] {
         let f = Fixture::new();
         let bytes = serde_json::to_vec(&ScanIndex::default()).unwrap();
-        fs::write(&f.path, &bytes).unwrap();
-        let mut index = ScanIndex::load(&f.path).unwrap();
         let baseline = fence::sibling(&f.path, ".v1-readonly");
+        old_release_baseline(&baseline, &bytes);
+        let mut index = ScanIndex::load(&f.path).unwrap();
         if saved {
             index.save(&f.path).unwrap();
         } else {

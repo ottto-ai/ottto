@@ -9,13 +9,13 @@ fn historical_decisions_remain_guarded_in_the_integrated_production_decoder() {
     assert_eq!(frozen["commit"], "f174d111fbcdfb0ab9c2abeb299c12d50b435c29");
     let scan_index = include_str!("../../src/snapshots/scan_index.rs");
     let scan_index_entry = include_str!("../../src/snapshots/scan_index/entry.rs");
+    let scan_index_load = include_str!("../../src/snapshots/scan_index/load.rs");
     assert!(scan_index.contains("pub struct ScanIndex {"));
     assert!(scan_index_entry.contains("pub struct ScanIndexEntry {"));
     let mut retired = 0;
     for snippet in frozen["snippets"].as_array().unwrap() {
         let text = snippet["text"].as_str().unwrap();
         if text.contains("fn quarantines(")
-            || text.contains("if !path.exists()")
             || text.contains("quarantine_invalid_scan_index")
             || text.contains("let quarantine_path = unique_checkpoint_sibling")
         {
@@ -23,6 +23,7 @@ fn historical_decisions_remain_guarded_in_the_integrated_production_decoder() {
             continue;
         }
         let source = match snippet["file"].as_str().unwrap() {
+            "crates/ottto-service/src/snapshots.rs" => scan_index_load,
             "crates/ottto-service/src/snapshots/scan_index.rs" => scan_index,
             "crates/ottto-service/src/snapshots/scan_index/entry.rs" => scan_index_entry,
             "crates/ottto-service/src/snapshots/lenient_decode.rs" => {
@@ -33,8 +34,8 @@ fn historical_decisions_remain_guarded_in_the_integrated_production_decoder() {
         assert_integrated_decision(source, text);
     }
     assert_eq!(
-        retired, 4,
-        "the historical file has four retired load decisions"
+        retired, 3,
+        "the historical file has three retired load decisions"
     );
 }
 #[test]
@@ -167,6 +168,10 @@ fn assert_integrated_decision(source: &str, frozen: &str) {
     } else if frozen.contains("if !seen.contains(\"files\")") {
         assert!(source.contains("if !self.persistence_map && !seen.contains(\"files\")"));
         assert!(source.contains("return Err(Error::Refused(\"missing files\"));"));
+    } else if frozen.contains("if !path.exists()") {
+        // A path with no storage binding still loads a missing root as empty.
+        assert!(source.contains("let origin = if path.exists() {"));
+        assert!(source.contains("LoadOrigin::Missing => Self::default(),"));
     } else if frozen.contains("pub(super) fn controls(") {
         // The schema refusal is unchanged; the ledger check now refuses every
         // version but the current one (older ones are held, never migrated).

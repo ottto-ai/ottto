@@ -165,6 +165,19 @@ fn missing_then_legacy_write_uses_existing_format() {
     assert!(root.is_legacy());
     assert_eq!(opened(&store).0, value);
     assert!(ottto_service::snapshots::ScanIndex::load(&s.root()).is_ok());
+    // The same owned-directory validator rejects a real foreign directory.
+    // No root/lock creation occurs: LockedStore validates its parent first.
+    if fs::metadata("/").unwrap().uid() != unsafe { libc::geteuid() } {
+        assert!(LockedStore::new(
+            std::path::Path::new("/scan-index.json"),
+            Binding {
+                source: Source::Claude,
+                namespace_hash: "a".repeat(64),
+            },
+            FIELDS
+        )
+        .is_err());
+    }
 }
 
 #[path = "support/scan_index_v201.rs"]
@@ -284,8 +297,8 @@ fn syntax_failure_never_erases_an_observed_storage_fence() {
             Err(_) | Ok(Opened::Partial(_, _))
         ));
         assert_eq!(fs::read_to_string(s.root()).unwrap(), bytes);
-        assert!(s.0.join("scan-index.json.storage-prior").exists());
-        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 2);
+        // The read-only reader writes no sibling: the root is the only entry.
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 1);
     }
 }
 

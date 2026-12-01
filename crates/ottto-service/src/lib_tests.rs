@@ -704,7 +704,15 @@ mod tests {
         assert_eq!(row.authority, LocalHealthAuthority::Runtime);
         assert_eq!(row.blocking_reason.as_deref(), Some(reason.code()));
         assert_eq!(row.next_action.as_deref(), Some(reason.action()));
-        assert!(health.blockers.iter().any(|b| b.code == reason.code()));
+        let blocker = health
+            .blockers
+            .iter()
+            .find(|b| b.code == reason.code())
+            .unwrap();
+        assert_eq!(
+            blocker.severity,
+            ottto_protocol::LocalHealthSeverity::Warning
+        );
         assert!(health
             .sources
             .iter()

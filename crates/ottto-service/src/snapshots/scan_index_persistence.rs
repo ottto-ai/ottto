@@ -449,6 +449,10 @@ pub(super) fn open_at(dir: &File, name: &std::ffi::CStr, flags: i32) -> io::Resu
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "the #[path] contract test crate does not call it")
+)]
 pub(super) fn unlink_at(dir: &File, name: &std::ffi::CStr) -> io::Result<()> {
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
         Err(io::Error::last_os_error())
@@ -493,7 +497,6 @@ fn legacy_digest(file: &mut File) -> io::Result<String> {
     }
     Ok(hex(hash.finalize()))
 }
-/// A storage temp name: `prefix` plus exactly 32 hex digits.
 fn root_digest(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
