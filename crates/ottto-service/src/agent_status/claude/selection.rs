@@ -5,6 +5,7 @@
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_desktop_pairs_snapshot;
 use crate::agent_status::append_registered_claude_plan_observations;
+use crate::agent_status::append_remembered_claude_plan_observations;
 use crate::agent_status::apply_claude_quota_access_state;
 use crate::agent_status::apply_claude_slot_approval_notice;
 use crate::agent_status::apply_claude_token_owner;
@@ -32,6 +33,7 @@ use crate::agent_status::collect_registered_claude_slot_step;
 use crate::agent_status::current_unix_seconds;
 use crate::agent_status::degraded_claude_slot_snapshots;
 use crate::agent_status::derive_unresolved_claude_accounts;
+use crate::agent_status::fill_proven_claude_slot_identity;
 use crate::agent_status::home_dir;
 use crate::agent_status::inherit_claude_slot_account_profile;
 use crate::agent_status::load_claude_slot_settings_for_pass;
@@ -43,6 +45,7 @@ use crate::agent_status::read_claude_cli_oauth_account;
 use crate::agent_status::read_claude_oauth_usage_breaker;
 use crate::agent_status::read_persisted_claude_slot_collection_state;
 use crate::agent_status::remember_claude_slot_account_profile;
+use crate::agent_status::remembered_claude_plan_observation;
 use crate::agent_status::retain_verified_claude_binding;
 use crate::agent_status::retain_verified_claude_slot_binding;
 use crate::agent_status::rfc3339_from_unix_seconds;
@@ -587,6 +590,10 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
             ),
         ));
     append_registered_claude_plan_observations(&mut source_health_snapshot, &snapshots);
+    append_remembered_claude_plan_observations(
+        &mut source_health_snapshot,
+        claude_uploaded_remembered_plans(&uploaded_slots, &snapshots, &slot_states),
+    );
     source_health_snapshot.diagnostics.extend(signed_in.clone());
     for snapshot in &mut snapshots {
         snapshot.diagnostics.extend(signed_in.clone());
@@ -599,6 +606,24 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
         codex_home_bindings: Vec::new(),
         setup_snapshot_index,
     }
+}
+
+/// The remembered plan of each uploaded token-owner-proven registered slot,
+/// from that slot's own profile only: a slot that did not win its pair's
+/// upload adds nothing. `uploaded_slots[i]` names the slot of `snapshots[i]`.
+pub(in crate::agent_status) fn claude_uploaded_remembered_plans(
+    uploaded_slots: &[(String, ClaudeStrongBinding)],
+    snapshots: &[AgentStatusSnapshot],
+    slot_states: &BTreeMap<String, ClaudeConfigSlotCollectionStatusV1>,
+) -> Vec<AgentStatusPlanObservation> {
+    uploaded_slots
+        .iter()
+        .zip(snapshots)
+        .filter(|((slot_id, _), _)| slot_id != "default")
+        .filter_map(|((slot_id, _), snapshot)| {
+            remembered_claude_plan_observation(snapshot, slot_states.get(slot_id)?)
+        })
+        .collect()
 }
 
 /// Position of the final uploaded row for the default login's strong pair:
@@ -997,6 +1022,8 @@ pub(in crate::agent_status) fn claude_uploaded_candidate_snapshot(
             &candidate.binding,
             registered_owned,
         );
+    } else if let Some(status) = slot_states.get(&candidate.slot_id) {
+        fill_proven_claude_slot_identity(&mut candidate.snapshot, status);
     }
     let (durability, health) = anchor_health_by_binding
         .get(&candidate.binding)
