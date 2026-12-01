@@ -14,7 +14,7 @@
 //! and parts (anything else is dropped and counted), labels and server names
 //! display-safe and at most 64 characters (an unsafe or long add-on server
 //! joins the "other add-ons" row; an unsafe tool row is dropped and counted).
-//! One refused field would refuse the whole scope's upload on every attempt.
+//! One refused field would refuse the whole scope's upload every day.
 
 use super::super::measure::date_ymd;
 use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE, IMAGE_NOMINAL_TOKENS};
