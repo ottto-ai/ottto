@@ -492,18 +492,6 @@ pub(super) enum Error {
     #[error("lenient_hold_budget_exceeded")]
     HoldBudget,
 }
-impl Error {
-    /// Content-free kind for refusal lines.
-    pub(super) fn kind(&self) -> &'static str {
-        match self {
-            Self::Syntax(_) => "syntax",
-            Self::Io(_) => "io",
-            Self::Refused(_) => "strict_decode",
-            Self::HoldBudget => "hold_budget",
-        }
-    }
-}
-
 /// Which fields one `Decoder::index` pass decodes; every other field is
 /// skipped by its lexical span, unread.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -4,8 +4,7 @@
 //! the lineage clocks and the rule epoch, and the shared hour pages carry usage
 //! buckets.
 use super::super::claude::tests::lines;
-use super::super::claude::Claude;
-use super::super::seam::tests::{route, scope};
+use super::super::seam::tests::route;
 use super::tests::{append, cold, committed, committed_lines, counted, len, loaded, read};
 use super::*;
 use crate::local_resource_diagnostics::capture;

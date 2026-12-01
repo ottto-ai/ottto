@@ -750,7 +750,7 @@ fn published_carried_history_survives_census_and_release() {
         }
     }
     carried["accepted_rebuild_incidence"] = state["file_snapshot_fingerprints"].clone();
-    carried["accepted_incidence_pending_census"] = true;
+    carried["accepted_incidence_pending_census"] = true.into();
     seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&carried).unwrap());
     let assert_acks = |index: &ScanIndex| {
         assert!(accepted
@@ -851,7 +851,7 @@ fn published_carried_history_releases_vanished_file_at_healthy_terminal() {
         }
     }
     carried["accepted_rebuild_incidence"] = state["file_snapshot_fingerprints"].clone();
-    carried["accepted_incidence_pending_census"] = true;
+    carried["accepted_incidence_pending_census"] = true.into();
     seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&carried).unwrap());
     let assert_acks = |index: &ScanIndex| {
         assert!(accepted
