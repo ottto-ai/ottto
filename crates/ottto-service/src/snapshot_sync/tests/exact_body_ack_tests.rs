@@ -1305,7 +1305,7 @@ fn mixed_siblings_held_probe_does_not_block_healthy_head_or_unrelated_page() {
             calls.push((batch.len(), cas));
             let mut ack = response(batch, 0);
             if cas {
-                set_head_etags(&mut ack, &head_for);
+                set_head_etags(&mut ack, head_for);
             }
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), cas)?;
             Ok(ack)
@@ -1361,7 +1361,7 @@ fn mixed_siblings_held_probe_does_not_block_healthy_head_or_unrelated_page() {
                 );
             }
             let mut ack = response(batch, 0);
-            set_head_etags(&mut ack, &head_for);
+            set_head_etags(&mut ack, head_for);
             ack.validate_entity_ack_with_head_cas(&request(batch.to_vec()), true)?;
             Ok(ack)
         },
