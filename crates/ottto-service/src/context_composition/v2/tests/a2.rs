@@ -144,8 +144,10 @@ impl HealthPoster for Poster {
     }
 }
 
+/// [behaviour] Each run's health posts once per agent and is never retried;
+/// a later run the same day posts its own counts once.
 #[test]
-fn health_posts_once_per_agent_and_never_retries_within_the_day() {
+fn health_posts_once_per_agent_per_run() {
     let dir = scratch("composition-a2-health-once");
     let day = day_of(base_now().date());
     let completed = base_now();
@@ -179,20 +181,21 @@ fn health_posts_once_per_agent_and_never_retries_within_the_day() {
     );
     assert_eq!(counts, PostCounts { sent: 1, failed: 1 });
     assert_eq!(poster.calls.len(), 2, "one request per agent");
-    // The refused post is not sent again that day, nor the accepted one.
+    // The refused post is not sent again, nor the accepted one.
     assert!(health::take_pending(&dir, day).is_none());
     assert!(health::take_pending(&dir, day + 1).is_none());
 
-    // The next daily run reports again.
-    let mut log = HealthLog::begin(&dir, day + 1, "device|machine|api");
+    // A later run the same day reports its own counts, once.
+    let mut log = HealthLog::begin(&dir, day, "device|machine|api");
     log.set(HealthEntry::finished(
         "codex",
         &SourceStats::default(),
         0,
         completed,
     ));
-    let record = health::take_pending(&dir, day + 1).unwrap();
+    let record = health::take_pending(&dir, day).unwrap();
     assert_eq!(record.entries.len(), 1);
+    assert!(health::take_pending(&dir, day).is_none());
     // An unsent record older than yesterday is dropped, not sent late.
     assert!(health::take_pending(&dir, day + 3).is_none());
     fs::remove_dir_all(dir).unwrap();
@@ -430,6 +433,7 @@ fn health_pre_scan_worker_fixture() {
         &dir,
         &dir,
         day_of(now.date()),
+        harvest::run_slot(now.unix_timestamp()),
         "device|machine|api",
         &[
             crate::snapshots::SnapshotSource::ClaudeCode,
@@ -524,6 +528,7 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
         &dir,
         &dir,
         day,
+        harvest::run_slot(now.unix_timestamp()),
         "device|machine|api",
         &[crate::snapshots::SnapshotSource::Codex],
         now,
@@ -575,6 +580,17 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     assert_eq!((loaded.schema, loaded.repair_used), (STATE_SCHEMA, 123));
     assert_eq!(loaded.last_run_started, Some(now.unix_timestamp()));
     assert!(begin_run(&env.state, now).unwrap().is_none());
+    assert!(begin_run(&env.state, now + time::Duration::hours(2))
+        .unwrap()
+        .is_none());
+    // The next slot runs; the day's repair budget is shared, not reset.
+    let later = begin_run(&env.state, now + time::Duration::hours(8))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (later.last_run_day, later.repair_day, later.repair_used),
+        (Some(day), day, 123)
+    );
     let loaded = begin_run(&env.state, now + time::Duration::days(1))
         .unwrap()
         .unwrap();
@@ -589,6 +605,34 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
         assert!(saved.get(key).is_none());
     }
     env.cleanup();
+}
+
+/// [behaviour] The run gate allows one run per 8-hour UTC slot: three a day,
+/// never two in one slot (a crash loop, a clock moved back), and one run
+/// after a long sleep. The source order alternates by slot.
+#[test]
+fn run_gate_allows_one_run_per_eight_hour_utc_slot() {
+    let dir = scratch("composition-run-slots");
+    let midnight = base_now();
+    let due = |minutes: i64| {
+        begin_run(&dir, midnight + time::Duration::minutes(minutes))
+            .unwrap()
+            .is_some()
+    };
+    // Every 15 minutes through one day, from 00:15.
+    let runs: Vec<i64> = (1..96).map(|n| 15 * n).filter(|m| due(*m)).collect();
+    assert_eq!(runs, [15, 8 * 60, 16 * 60]);
+    // The clock moved back into an earlier slot.
+    assert!(!due(15 * 60));
+    // Asleep for days: one run on waking, then none in that slot.
+    assert!(due(3 * 24 * 60 + 60));
+    assert!(!due(3 * 24 * 60 + 5 * 60));
+    let first = |slot: i64| harvest::source_order(slot)[0].1;
+    let day = harvest::run_slot(midnight.unix_timestamp());
+    for slot in day..day + 3 {
+        assert_ne!(first(slot), first(slot + 1));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

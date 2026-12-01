@@ -1,12 +1,13 @@
-//! Daily run health: one post per agent per daily run.
+//! Run health: one post per agent per run.
 //!
 //! The worker records each agent's run counts in `health.json` as the agent
 //! starts and again when it finishes (after its scopes committed). The
 //! daemon side posts them once the worker has exited, adding the counts only
 //! it knows (worker timeouts and failures), so a run killed midway still
 //! reports. The record is marked sent before the first request: a refused
-//! or failed post is logged once and counted, never retried within the day,
-//! and the server raises one aggregated alarm a day from what arrives.
+//! or failed post is logged once and counted, never retried; the next run
+//! sends its own counts, and the server keeps the newest run per machine and
+//! agent.
 //!
 //! The body holds counts only, exactly the server's fields (it refuses any
 //! other), each within the server's bounds.
@@ -46,7 +47,7 @@ pub(super) struct HealthRecord {
     pub(super) entries: Vec<HealthEntry>,
 }
 
-/// One agent's counts in one daily run.
+/// One agent's counts in one run.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct HealthEntry {
@@ -115,7 +116,7 @@ impl HealthEntry {
     }
 }
 
-/// The worker's record of today's run.
+/// The worker's record of this run.
 pub(super) struct HealthLog {
     path: PathBuf,
     record: HealthRecord,
@@ -185,7 +186,7 @@ pub(super) struct WorkerCounts {
 
 /// Take the last run's unsent record and mark it sent, before any post.
 /// `None` when there is nothing to send, or when the mark cannot be saved
-/// (sending then could repeat the same day's report).
+/// (sending then could repeat the same run's report).
 pub(super) fn take_pending(state_dir: &Path, today: Day) -> Option<HealthRecord> {
     let path = health_path(state_dir);
     let mut record = read_json::<HealthRecord>(&path).ok().flatten()?;

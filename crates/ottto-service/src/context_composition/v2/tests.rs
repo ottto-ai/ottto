@@ -1225,16 +1225,6 @@ fn first_run_is_forward_only_even_for_live_files() {
     env.run(Source::Claude, now + time::Duration::hours(2), None);
     let second = total_tokens(&env.scope(Source::Claude).agg);
     assert_eq!(second * 2, first * 3);
-
-    // Same-day restart: the run gate refuses a second run today.
-    let record = begin_run(&env.state, now).unwrap();
-    assert!(record.is_some());
-    assert!(begin_run(&env.state, now + time::Duration::hours(2))
-        .unwrap()
-        .is_none());
-    assert!(begin_run(&env.state, now + time::Duration::days(1))
-        .unwrap()
-        .is_some());
     env.cleanup();
 }
 

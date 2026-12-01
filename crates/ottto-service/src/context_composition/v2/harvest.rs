@@ -1,14 +1,13 @@
-//! The daily run: gate, discovery, budgets, reading, commit per scope and
-//! upload.
+//! The run: gate, discovery, budgets, reading, commit per scope and upload.
 //!
-//! The loop wakes hourly and runs once per UTC day, after the daemon has
-//! been up for `MIN_UPTIME`, at utility QoS. The day is saved when the run
-//! starts, so a crash never repeats a day. New bytes are read without a cap;
-//! full reads (files rewritten in place) share
-//! `REPAIR_BYTES_PER_DAY`, newest first, each up to its size when granted,
-//! and the rest wait for a later day (counted). A run stops at
-//! `RUN_WALL_CAP`; each scope commits on its own, so a cut run never counts
-//! anything twice.
+//! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
+//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The run's
+//! start is saved before it reads, so a crash never repeats a slot. New bytes
+//! are read without a cap; full reads (files rewritten in place) share
+//! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
+//! size when granted, and the rest wait for a later day (counted). A run
+//! stops at `RUN_WALL_CAP`; each scope commits on its own, so a cut run never
+//! counts anything twice.
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
@@ -55,7 +54,7 @@ use super::upload::{
 };
 use super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, MIN_UPTIME, PARSER_VERSION,
-    REPAIR_BYTES_PER_DAY, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
+    REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
 };
 use crate::composition_kinds::GitRootCache;
 use crate::local_resource_diagnostics::StageWindow;
@@ -129,7 +128,7 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     Ok(())
 }
 
-/// Send the last daily run's health once (see `health`). Credentials are
+/// Send the last run's health once (see `health`). Credentials are
 /// loaded only when a run left an unsent record.
 fn post_run_health(worker: WorkerCounts) -> PostCounts {
     let dir = state_dir(&ottto_core::default_support_dir());
@@ -154,7 +153,7 @@ fn post_run_health(worker: WorkerCounts) -> PostCounts {
     super::health::send(&record, &destination, &machine_id, worker, &mut poster)
 }
 
-/// Mark the daily record while holding the state lease, then release it
+/// Mark the run's record while holding the state lease, then release it
 /// before credentials, DNS or network work can block another worker.
 pub(super) fn take_run_health(dir: &Path, today: Day) -> Option<super::health::HealthRecord> {
     // SIGKILL is asynchronous: allow the OS to release the dead worker's
@@ -469,19 +468,24 @@ pub(crate) fn thread_cpu_micros() -> Option<u64> {
     None
 }
 
-/// The order the sources read in on `today`. It alternates by day, so a run
-/// cut by the wall cap never starves the same source day after day.
-pub(super) fn source_order(today: Day) -> [(SnapshotSource, Source); 2] {
+/// The run slot of a moment: 8-hour UTC slots counted from the epoch.
+pub(super) fn run_slot(unix: i64) -> i64 {
+    unix.div_euclid(RUN_SLOT_SECS)
+}
+
+/// The order the sources read in during `slot`. It alternates by slot, so a
+/// run cut by the wall cap never starves the same source run after run.
+pub(super) fn source_order(slot: i64) -> [(SnapshotSource, Source); 2] {
     let claude = (SnapshotSource::ClaudeCode, Source::Claude);
     let codex = (SnapshotSource::Codex, Source::Codex);
-    if today.rem_euclid(2) == 0 {
+    if slot.rem_euclid(2) == 0 {
         [claude, codex]
     } else {
         [codex, claude]
     }
 }
 
-/// Run once if today's run has not started yet.
+/// Run once if this slot's run has not started yet.
 fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) -> Result<()> {
     if local_harvest_disabled(support_dir) {
         return Ok(());
@@ -489,6 +493,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let now = OffsetDateTime::now_utc();
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
+    let slot = run_slot(now.unix_timestamp());
     let Some(mut record) = begin_run(&dir, now)? else {
         map_worktrees(&dir, today, worktrees);
         return Ok(());
@@ -506,7 +511,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let destination = destination_identity(&device, &machine_id, &api_base_url);
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
-    let mut health = begin_run_health(support_dir, &dir, today, &destination, &enabled, now);
+    let mut health = begin_run_health(support_dir, &dir, today, slot, &destination, &enabled, now);
     map_worktrees(&dir, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
     if current_device != device {
@@ -531,7 +536,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         resolver: &mut resolver,
         repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
     };
-    for (snapshot_source, source) in source_order(today) {
+    for (snapshot_source, source) in source_order(slot) {
         if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
             continue;
         }
@@ -618,12 +623,13 @@ pub(super) fn begin_run_health(
     support_dir: &Path,
     dir: &Path,
     today: Day,
+    slot: i64,
     destination: &str,
     enabled: &[SnapshotSource],
     now: OffsetDateTime,
 ) -> HealthLog {
     let mut entries = Vec::new();
-    for (source, _) in source_order(today) {
+    for (source, _) in source_order(slot) {
         if enabled.contains(&source)
             && read_marker(&org_disabled_marker_path(support_dir, source)).as_deref()
                 != Some(destination)
@@ -634,8 +640,9 @@ pub(super) fn begin_run_health(
     HealthLog::begin_attempts(dir, today, destination, entries)
 }
 
-/// Start today's run: `None` when it already started. The day is saved
-/// before any reading.
+/// Start this slot's run: `None` when it already started. The start is saved
+/// before any reading. `last_run_day` is still written, so a build with the
+/// once-a-day gate runs no more that day.
 pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRecord>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
@@ -644,7 +651,11 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
         .flatten()
         .filter(|record| record.schema == STATE_SCHEMA)
         .unwrap_or_default();
-    if record.last_run_day.is_some_and(|day| day >= today) {
+    let slot = run_slot(now.unix_timestamp());
+    if record
+        .last_run_started
+        .is_some_and(|started| run_slot(started) >= slot)
+    {
         return Ok(None);
     }
     record.schema = STATE_SCHEMA;
@@ -1403,7 +1414,7 @@ fn run_source_inner(
                     let pending = opening_verdict_pending(run, source, file, &mut stats);
                     if pending != Some(false) {
                         // No pin or checkpoint is created. Preserve new-byte
-                        // eligibility for the next daily run; it reads
+                        // eligibility for the next run; it reads
                         // Forward from zero without a repair grant.
                         index.last_scan_started = Some(
                             index
@@ -1589,7 +1600,7 @@ fn run_source_inner(
                 pin.size = item.found.size;
                 pin.mtime = item.found.stamp;
             }
-            // Retried the next day.
+            // Retried the next run.
             Scoping::Failed => stats.scan_errors += 1,
         }
     }
@@ -2134,7 +2145,7 @@ fn process_scope(
                 Ok(None) => {}
                 Err(ReadFailed) => {
                     // Nothing of this read counted; the rest of the scope
-                    // commits. Retried the next day, then quarantined.
+                    // commits. Retried the next run, then quarantined.
                     stats.files_failed += 1;
                     if let Some(pin) = index.files.get_mut(&item.key) {
                         pin.failures = pin.failures.saturating_add(1);

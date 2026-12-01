@@ -14,7 +14,8 @@
 //! - `aggregate`: per-scope totals and the residency of open lines.
 //! - `checkpoint`: per-file checkpoints, file pins and the run record.
 //! - `scope`: the stable repository scope a file belongs to.
-//! - `harvest`: the daily run (gate, budgets, discovery, commit per scope).
+//! - `harvest`: the run, three times a day (gate, budgets, discovery, commit
+//!   per scope).
 //! - `upload`: the changed-days kinds_version 2 payload.
 //!
 //! Methodology changes apply forward only: a checkpoint keeps its offset
@@ -53,13 +54,16 @@ const PARSER_VERSION: &str = "context-composition-reader-v2.1";
 const COLLECTOR_VERSION: &str = "context-composition-0.2.0";
 
 // Run gate.
-/// The loop wakes this often and runs at most once per UTC day.
+/// The loop wakes this often and runs at most once per `RUN_SLOT_SECS`.
 const WAKE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// One run per fixed UTC slot of this length (starting 00, 08 and 16 UTC).
+/// A day holds exactly three, so no slot crosses midnight.
+const RUN_SLOT_SECS: i64 = 8 * 60 * 60;
 /// The daemon must have been up this long before a run, so a start-up burst
 /// never stacks on other start-up work.
 const MIN_UPTIME: Duration = Duration::from_secs(15 * 60);
 /// Wall-clock cap for one run. A cut run commits the scopes it finished; the
-/// rest continues the next day.
+/// rest continues the next run.
 const RUN_WALL_CAP: Duration = Duration::from_secs(30 * 60);
 
 // Budgets.

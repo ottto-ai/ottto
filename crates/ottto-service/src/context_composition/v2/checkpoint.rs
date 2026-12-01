@@ -206,13 +206,15 @@ pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opt
 #[serde(default)]
 pub(super) struct RunRecord {
     pub(super) schema: u32,
-    /// The UTC day of the last run, saved when the run starts.
+    /// The UTC day of the last run, saved when the run starts. A build with
+    /// a once-a-day gate reads it.
     pub(super) last_run_day: Option<Day>,
+    /// When the last run started: its 8-hour slot gates the next run.
     pub(super) last_run_started: Option<i64>,
     /// Full-read bytes spent on `repair_day`.
     pub(super) repair_day: Day,
     pub(super) repair_used: u64,
-    /// Per agent: the full-read backlog at its last run and how many runs in
+    /// Per agent: the full-read backlog at its last run and how many days in
     /// a row it grew.
     pub(super) backlog: BTreeMap<String, Backlog>,
 }
