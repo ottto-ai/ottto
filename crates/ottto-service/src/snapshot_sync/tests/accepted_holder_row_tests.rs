@@ -712,7 +712,7 @@ fn same_path_replacement_keeps_receiver_rows_until_replacement_ack() {
     });
 }
 
-/// [contract] Carried accepted rows survive a bounded page without proving delivery.
+/// [money] Carried accepted rows survive a bounded page without proving delivery.
 #[test]
 #[serial(client_report)]
 fn accepted_rows_without_receipts_never_supply_delivery_authority() {
