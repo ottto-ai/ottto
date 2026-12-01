@@ -208,7 +208,7 @@ fn partial_ack_under_flip_checkpoint_rollback_owes_delivery_not_a_read() {
     f.flip(all(false));
     let a = f.index.active_upload_context_fingerprint.clone().unwrap();
     let empty = f.index.clone();
-    let items = uploader_group(&mut f, 51);
+    let items = uploader_group(&mut f, 51, SnapshotUploadPolicy::default());
     f.uploader.activate(f.source, a.clone(), &mut f.index);
     let sent = f.uploader.send(f.source, &mut f.index, &empty, &items);
     assert_eq!(sent.unwrap().0, 1);

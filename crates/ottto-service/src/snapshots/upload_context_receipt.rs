@@ -1084,12 +1084,8 @@ impl ScanIndex {
         self.upload_context_proof.entity_stamps = stamps;
     }
 
-    /// Keep the active context's inputs and count its upload policy bits.
-    pub(crate) fn note_upload_context_inputs(
-        &mut self,
-        source: SnapshotSource,
-        inputs: ContextInputs,
-    ) {
+    /// Keep the active context's inputs.
+    pub(crate) fn note_upload_context_inputs(&mut self, inputs: ContextInputs) {
         self.upload_context_proof.inputs = Some(inputs);
     }
 

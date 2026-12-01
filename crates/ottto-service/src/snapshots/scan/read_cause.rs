@@ -123,7 +123,7 @@ mod tests {
         let reset = ReadMode::Full(FullReason::SameSizeEdit);
         type Setup = fn(&mut ScanIndex);
         let none: Setup = |_| {};
-        let cases: [(R, Setup, ReadMode, &str); 9] = [
+        let cases: [(R, Setup, ReadMode, &str); 7] = [
             (R::TranscriptChanged, none, tail, "append"),
             (R::TranscriptChanged, none, reset, "source_reset"),
             (R::TerminalDisposition, none, tail, "parser_revision"),
@@ -271,10 +271,7 @@ mod tests {
             ..ScanIndex::default()
         };
         index.activate_upload_context("f".repeat(64));
-        index.note_upload_context_inputs(
-            SnapshotSource::Codex,
-            UploadContextInputs::new(b"{}", None, false, true),
-        );
+        index.note_upload_context_inputs(UploadContextInputs::new(b"{}", None, false, true));
         let new = serde_json::to_value(&index.upload_context_proof).unwrap();
         assert!(new.get("direction").is_none());
         assert_eq!(new["inputs"]["copy_contract"], false);

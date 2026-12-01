@@ -1907,7 +1907,7 @@ fn split_context_ack_set_receipts_after_every_body_and_keeps_money_totals() {
     {
         let mut f = Fixture::new(source);
         f.uploader
-            .activate_like_prepare(source, &mut f.index, policy, None, false, false);
+            .activate_like_prepare(source, &mut f.index, policy, None, false);
         let empty = f.index.clone();
         let items = uploader_group(&mut f, 2, policy);
         assert_eq!(
@@ -1922,7 +1922,7 @@ fn split_context_ack_set_receipts_after_every_body_and_keeps_money_totals() {
         let old_receipt = f.entry().upload_context_receipt.clone().unwrap();
         // Keep sharing policy fixed and change only a delivery capability.
         f.uploader
-            .activate_like_prepare(source, &mut f.index, policy, None, true, false);
+            .activate_like_prepare(source, &mut f.index, policy, None, true);
         let context = f.index.active_upload_context_fingerprint.clone().unwrap();
         assert!(f.index.file_upload_context_requires_adoption(&key));
         // Room for exactly one body, including separators and the array reserve.

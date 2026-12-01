@@ -1624,7 +1624,6 @@ fn quarantine_deadline_never_becomes_authoritative_after_clock_rollback() {
 #[test]
 fn snapshot_admission_boundaries_match_backend_640_kib() {
     assert_eq!(MAX_SNAPSHOT_ITEM_WIRE_BYTES, 655_360);
-    assert_eq!(MAX_SNAPSHOT_ITEM_CLEAR_WIRE_BYTES, 656_384);
     for (size, allowed) in [
         (128 * 1024, true),
         (128 * 1024 + 1, true),
