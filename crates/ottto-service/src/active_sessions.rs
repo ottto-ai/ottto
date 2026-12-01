@@ -1040,8 +1040,12 @@ fn attribution_from_account_hash(
     status: &AgentStatusSnapshot,
     source: &str,
 ) -> AccountAttribution {
+    // A plan repeated from a slot's last profile is shown, never used here:
+    // it must not change that account's usage-read cadence.
     let matching_observation = status.plan_observations.iter().find(|observation| {
         observation.account_identifier_hash.as_deref() == Some(account_hash.as_str())
+            && observation.evidence_method.as_deref()
+                != Some(crate::agent_status::CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD)
     });
     let organization_identifier_hash = matching_observation
         .and_then(|observation| observation.organization_identifier_hash.clone())
