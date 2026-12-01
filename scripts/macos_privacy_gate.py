@@ -81,6 +81,9 @@ ROLE_FILES = {
 JSON_ROLES = {"sbom", "launch_smoke", "manifest", "rc_evidence", "clean_machine_evidence", "privacy_receipt"}
 ZIP_EXECUTABLES = {"cli_zip": "ottto", "service_zip": "ottto-service"}
 PRODUCT_SLOTS = {"Contents/MacOS/Ottto", "Contents/Helpers/ottto", "Contents/Helpers/ottto-service"}
+# The Companion's Developer ID provisioning profile (signed builds only). It names the signer: its
+# certificate list holds the Developer ID leaf and its plist the team name.
+PROFILE_REL = "Contents/embedded.provisionprofile"
 SPARKLE_DIR = "Contents/Frameworks/Sparkle.framework/"
 CPU_ARM64, CPU_X86_64 = 0x0100000C, 0x01000007
 ARCH_NAMES = {CPU_ARM64: "arm64", CPU_X86_64: "x86_64"}
@@ -1149,6 +1152,29 @@ class Gate:
         finally:
             remove_tree(work)
 
+    def profile_content(self, data):
+        """The provisioning profile's property list as `security cms -D` decodes it, or None."""
+        if not self.trust_tool_available():
+            raise Incomplete("trust_unavailable")
+        result = run_tool("security", ["cms", "-D"], inp=data)
+        return result.stdout if result.returncode == 0 and result.stdout else None
+
+    def verified_profile(self, data, role):
+        """[(0, len)] when the profile lists a pinned Developer ID leaf, else []. Called only for a
+        profile inside an app tree whose own signature (which seals the profile) verified."""
+        content = self.profile_content(data)
+        try:
+            certificates = plistlib.loads(content).get("DeveloperCertificates") if content else None
+        except Exception:
+            certificates = None
+        if not isinstance(certificates, list) or not all(isinstance(c, bytes) for c in certificates):
+            self.finding(role, "signature", "profile_verify")
+            return []
+        if not any(sha256(c) in self.policy.leaf for c in certificates):
+            self.finding(role, "signature", "leaf_pin")
+            return []
+        return [(0, len(data))]
+
     # --- Mach-O policy
     def check_macho(self, data, role, slot):
         """slot: 'product', 'sparkle:<rel>' or None (an unexpected Mach-O)."""
@@ -1183,7 +1209,18 @@ class Gate:
         signed_ok(rel, data) returns the verified slice intervals of a signed Mach-O (or [])."""
         legal = legal_name is not None and self.legal_ok(legal_name, data)
         rep = Representation(role, rep_key, legal=legal)
-        if is_macho(data[:4]):
+        if rel == PROFILE_REL:
+            # signer: literals are omitted only when the app's own signature verified and the
+            # profile lists a pinned leaf; the decoded plist is searched too.
+            signed = bool(signed_ok(rel, data)) if signed_ok else False
+            rep.signed = signed
+            self.scan_bytes(data, rep)
+            content = self.profile_content(data)
+            if content is None:
+                self.finding(role, "structure", "profile_decode")
+            else:
+                self.scan_plist(content, Representation(role, (rep_key, "profile"), signed=signed))
+        elif is_macho(data[:4]):
             slot = ("companion" if rel == "Contents/MacOS/Ottto" else "product") if rel in PRODUCT_SLOTS else None
             if rel.startswith(SPARKLE_DIR):
                 slot = "sparkle:" + rel[len(SPARKLE_DIR):]
@@ -1276,14 +1313,19 @@ class Gate:
         tree_ok = signed and self.verified_signature(path, role, deep=True)
 
         def signed_ok(rel, data):
-            return self.verified_intervals(os.path.join(path, rel), role, data) if tree_ok else []
+            if not tree_ok:
+                return []
+            if rel == PROFILE_REL:
+                return self.verified_profile(data, role)
+            return self.verified_intervals(os.path.join(path, rel), role, data)
 
         if self.sparkle is None:
             self.sparkle = sparkle_expected()
         seen_macho = set()
 
         def tracking_ok(rel, data):
-            seen_macho.add(rel)
+            if rel != PROFILE_REL:
+                seen_macho.add(rel)
             return signed_ok(rel, data)
 
         self.scan_xattrs(path, role, (role, "tree", ""), shipped)
@@ -1327,7 +1369,11 @@ class Gate:
         source_ok = self.verified_signature(expect_app, role, deep=True)
 
         def source_signed(rel, content):
-            return self.verified_intervals(os.path.join(expect_app, rel), role, content) if source_ok else []
+            if not source_ok:
+                return []
+            if rel == PROFILE_REL:
+                return self.verified_profile(content, role)
+            return self.verified_intervals(os.path.join(expect_app, rel), role, content)
 
         self.walk_tree(expect_app, role, False, source_signed, app_link_ok, "Contents/Resources/", expected)
         members = zip_members(data)
@@ -1349,8 +1395,12 @@ class Gate:
 
         def signed_ok(rel, content):
             if rel not in cache:
-                cache[rel] = (self.verified_intervals(os.path.join(extracted, rel), role, content)
-                              if extracted_ok and files.get(rel, (None,))[-1] == sha256(content) else [])
+                if not (extracted_ok and files.get(rel, (None,))[-1] == sha256(content)):
+                    cache[rel] = []
+                elif rel == PROFILE_REL:
+                    cache[rel] = self.verified_profile(content, role)
+                else:
+                    cache[rel] = self.verified_intervals(os.path.join(extracted, rel), role, content)
             return cache[rel]
 
         actual, intervals = {}, []
@@ -1383,7 +1433,7 @@ class Gate:
             legal_name = rel.rsplit("/", 1)[-1] if rel.startswith("Contents/Resources/") and rel.count("/") == 2 else None
             self.scan_member(rel, content, role, rep_key, signed_ok, legal_name)
             if stored:
-                if is_macho(content[:4]):
+                if is_macho(content[:4]) or rel == PROFILE_REL:
                     intervals += [(stored[0] + low, stored[0] + high, True, False)
                                   for low, high in signed_ok(rel, content)]
                 elif legal_name is not None and self.legal_ok(legal_name, content):
