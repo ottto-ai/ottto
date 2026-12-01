@@ -5,10 +5,11 @@
 //! start is saved before it reads, so a crash never repeats a slot. New bytes
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
-//! size when granted, and the rest wait for a later day (counted). A file
-//! larger than the whole budget is read first, alone, on a day nothing else
-//! took from it. A run stops at `RUN_WALL_CAP`; each scope commits on its
-//! own, so a cut run never counts anything twice.
+//! size when granted, and the rest wait for a later day (counted). One file
+//! larger than the whole budget is read whole by each run that starts with
+//! the day's whole budget, and nothing more is read in full that day. A run
+//! stops at `RUN_WALL_CAP`; each scope commits on its own, so a cut run never
+//! counts anything twice.
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
@@ -538,6 +539,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         resolver: &mut resolver,
         repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
         repair_budget: REPAIR_BYTES_PER_DAY,
+        large_open: record.repair_used == 0,
     };
     for (snapshot_source, source) in source_order(slot) {
         if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
@@ -893,6 +895,9 @@ pub(super) struct Run<'a> {
     pub(super) repair_left: u64,
     /// The whole day's full-read budget.
     pub(super) repair_budget: u64,
+    /// The run started with the whole budget and no file larger than it has
+    /// been granted yet.
+    pub(super) large_open: bool,
     pub(super) start_verdicts: crate::snapshots::start_verdict_store::Verdicts,
 }
 
@@ -1003,7 +1008,7 @@ impl Found {
 
 /// How a file is read this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     /// From its checkpoint (or its pin's start).
     Forward,
     /// From its start, replacing its earlier contribution.
@@ -1976,15 +1981,18 @@ fn finish(stats: &mut SourceStats, started: Instant, cpu_started: Option<u64>) {
     };
 }
 
-/// Grant a full read from the budget: read it now or wait. A file larger
-/// than the whole day's budget is read alone, on a day nothing else has
-/// taken from the budget, so it waits but is never skipped.
-fn grant(run: &mut Run, stats: &mut SourceStats, size: u64) -> Mode {
+/// Grant a full read from the budget: read it now or wait. The first file
+/// larger than the whole day's budget in a run that started with the whole
+/// budget is read whole, even after smaller grants (another source may have
+/// gone first), and ends the day's full reads. A day's first run always starts
+/// with the whole budget, so such a file waits but is never skipped.
+pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, size: u64) -> Mode {
     if size <= run.repair_left {
         run.repair_left -= size;
         return Mode::Full;
     }
-    if size > run.repair_budget && run.repair_left == run.repair_budget && run.repair_left > 0 {
+    if size > run.repair_budget && run.large_open {
+        run.large_open = false;
         run.repair_left = 0;
         return Mode::Full;
     }
@@ -2428,8 +2436,12 @@ fn read_file(
         }
         checkpoint.compact();
         if mode == Mode::Full {
-            // A file larger than the budget took only the whole budget.
-            run.repair_left += reserved.take().unwrap_or(0).min(run.repair_budget);
+            // A file larger than the budget gives back its turn, not bytes.
+            match reserved.take() {
+                Some(size) if size > run.repair_budget => run.large_open = true,
+                Some(size) => run.repair_left += size,
+                None => {}
+            }
         }
         mode = Mode::RestartAtEnd;
     }

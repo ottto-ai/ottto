@@ -1,10 +1,10 @@
 //! Full reads: a file rewritten in place waits for the repair budget, one
-//! larger than the whole budget is read alone on a day nothing else took
-//! from it, and a full read an earlier build's install left waiting starts
-//! at its file's current end instead (none of those bytes is counted).
+//! larger than the whole budget is read whole by a run that starts with the
+//! whole budget, and a full read an earlier build's install left waiting
+//! starts at its file's current end instead (none of those bytes is counted).
 
 use super::super::checkpoint::{file_identity, stamp, write_packed};
-use super::super::harvest::index_path;
+use super::super::harvest::{grant, index_path, Mode};
 use super::*;
 
 /// Rewrite `path` in place with `records` (a new inode), modified `ago`
@@ -298,10 +298,44 @@ fn full_reads_stop_at_their_granted_end() {
     env.cleanup();
 }
 
+/// [regress] The sources share one run's budget, so the source read first can take
+/// part of it. A larger-than-budget file of the other source is still read
+/// whole in that run; a run that starts with part of the day's budget spent
+/// leaves it waiting for the next day's first run.
+#[test]
+fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
+    fn run(resolver: &mut FolderResolver, repair_left: u64) -> Run<'_> {
+        Run {
+            start_verdicts: Default::default(),
+            state_dir: PathBuf::new(),
+            now: base_now(),
+            deadline: Instant::now() + Duration::from_secs(120),
+            resolver,
+            repair_left,
+            repair_budget: 100,
+            large_open: repair_left == 100,
+        }
+    }
+    let mut resolver = FolderResolver::default();
+    let mut stats = SourceStats::default();
+    let mut day_start = run(&mut resolver, 100);
+    assert_eq!(grant(&mut day_start, &mut stats, 40), Mode::Full);
+    assert_eq!(grant(&mut day_start, &mut stats, 150), Mode::Full);
+    // One larger file a run, and nothing more in full that day.
+    assert_eq!(grant(&mut day_start, &mut stats, 200), Mode::Forward);
+    assert_eq!(grant(&mut day_start, &mut stats, 1), Mode::Forward);
+    assert_eq!(day_start.repair_left, 0);
+    let mut later = run(&mut resolver, 60);
+    assert_eq!(grant(&mut later, &mut stats, 150), Mode::Forward);
+    assert_eq!(grant(&mut later, &mut stats, 60), Mode::Full);
+    assert_eq!(stats.repair_waiting, 3);
+}
+
 /// [regress] A rewritten file larger than the day's budget restarted at its
 /// end, so its new history was never read. Now the oldest such file is read
-/// whole, first, on a day the budget is untouched; it keeps its share while
-/// it waits, even past the idle cutoff; smaller files fit around it.
+/// whole, first, by a run that starts with the whole budget; it keeps its
+/// share while it waits, even past the idle cutoff; smaller files fit around
+/// it.
 #[test]
 fn larger_than_budget_full_reads_wait_then_read_whole() {
     let env = Env::new("composition-v2-oversized-full-reads");
