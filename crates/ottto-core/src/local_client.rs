@@ -230,7 +230,9 @@ pub fn request_unix_socket_with_timeout(
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     #[cfg(target_os = "macos")]
-    daemon_peer::verify(&stream).map_err(LocalRequestError::Transport)?;
+    daemon_peer::verify(&stream)
+        .context("verify daemon identity before writing request")
+        .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
 
     // Once connected, every remaining step (timeout setup, write, read, parse)
     // is a transport failure: the daemon is alive, so a read timeout means it is
@@ -312,7 +314,9 @@ fn request_unix_socket_until_retrying(
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     #[cfg(target_os = "macos")]
-    daemon_peer::verify(&stream).map_err(LocalRequestError::Transport)?;
+    daemon_peer::verify(&stream)
+        .context("verify daemon identity before writing request")
+        .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
     let retryable = |kind: ErrorKind| {
         matches!(
             kind,
