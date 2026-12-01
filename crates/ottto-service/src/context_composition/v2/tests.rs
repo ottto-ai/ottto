@@ -1245,16 +1245,6 @@ fn first_run_is_forward_only_even_for_live_files() {
     env.run(Source::Claude, now + time::Duration::hours(2), None);
     let second = total_tokens(&env.scope(Source::Claude).agg);
     assert_eq!(second * 2, first * 3);
-
-    // Same-day restart: the run gate refuses a second run today.
-    let record = begin_run(&env.state, now).unwrap();
-    assert!(record.is_some());
-    assert!(begin_run(&env.state, now + time::Duration::hours(2))
-        .unwrap()
-        .is_none());
-    assert!(begin_run(&env.state, now + time::Duration::days(1))
-        .unwrap()
-        .is_some());
     env.cleanup();
 }
 
@@ -1787,7 +1777,8 @@ fn changed_days_upload() {
     assert!(rows.iter().all(|row| row["date"] == ymd(later)));
     assert_eq!(capture.payloads[1]["window_start"], ymd(later));
 
-    // A failed upload is retried the next day with the same days.
+    // A failed upload is retried by a later run (here the next day) with the
+    // same days.
     write_records(
         &env.root.join("p/s3.jsonl"),
         &claude_turn(&cwd, later + time::Duration::days(1), 3),
@@ -2370,7 +2361,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
         &claude_turn(&main.to_string_lossy(), now.date(), 1),
     );
     run(now);
-    // Between two daily runs: a worktree is created, used and removed; an
+    // Between two runs: a worktree is created, used and removed; an
     // hourly wake sees it while it exists.
     let worktree = base.join("wt-task");
     git_in(
@@ -4418,10 +4409,10 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
 
 mod a34;
 
-mod a2;
 mod claude_copies;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
+mod runs;
 mod upload_policy_tests;

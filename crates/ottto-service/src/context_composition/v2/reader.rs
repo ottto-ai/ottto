@@ -48,7 +48,7 @@ impl LineReader {
         Self::with_buffer(file, offset, end, READ_BUFFER_BYTES)
     }
 
-    /// Small head probes should not prefetch the daily reader's large buffer.
+    /// Small head probes should not prefetch the composition reader's large buffer.
     pub(super) fn with_buffer(
         mut file: File,
         offset: u64,

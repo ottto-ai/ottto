@@ -1,4 +1,4 @@
-//! Daily run health and upload metrics.
+//! The run gate, the run record, run health and upload metrics.
 
 use super::super::checkpoint::Backlog;
 use super::super::health::{self, HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
@@ -144,9 +144,11 @@ impl HealthPoster for Poster {
     }
 }
 
+/// [behaviour] Each run's health posts once per agent and is never retried;
+/// a later run the same day posts its own counts once.
 #[test]
-fn health_posts_once_per_agent_and_never_retries_within_the_day() {
-    let dir = scratch("composition-a2-health-once");
+fn health_posts_once_per_agent_per_run() {
+    let dir = scratch("composition-health-once");
     let day = day_of(base_now().date());
     let completed = base_now();
     let mut log = HealthLog::begin(&dir, day, "device|machine|api");
@@ -179,22 +181,60 @@ fn health_posts_once_per_agent_and_never_retries_within_the_day() {
     );
     assert_eq!(counts, PostCounts { sent: 1, failed: 1 });
     assert_eq!(poster.calls.len(), 2, "one request per agent");
-    // The refused post is not sent again that day, nor the accepted one.
+    // The refused post is not sent again, nor the accepted one.
     assert!(health::take_pending(&dir, day).is_none());
     assert!(health::take_pending(&dir, day + 1).is_none());
 
-    // The next daily run reports again.
-    let mut log = HealthLog::begin(&dir, day + 1, "device|machine|api");
+    // Each later run the same day seeds its agents in its slot's order.
+    let orders: Vec<Vec<String>> = [8, 16]
+        .map(|hours| {
+            harvest::begin_run_health(
+                &dir,
+                &dir,
+                "device|machine|api",
+                &[
+                    crate::snapshots::SnapshotSource::ClaudeCode,
+                    crate::snapshots::SnapshotSource::Codex,
+                ],
+                completed + time::Duration::hours(hours),
+            );
+            let record = health::take_pending(&dir, day).unwrap();
+            record.entries.into_iter().map(|e| e.agent_source).collect()
+        })
+        .to_vec();
+    assert_eq!(orders[0].len(), 2);
+    assert_ne!(orders[0], orders[1]);
+
+    // A later run the same day sends its own counts, once.
+    let later = SourceStats {
+        files_checked: 7,
+        ..Default::default()
+    };
+    let mut log = HealthLog::begin(&dir, day, "device|machine|api");
     log.set(HealthEntry::finished(
-        "codex",
-        &SourceStats::default(),
+        "claude-code",
+        &later,
         0,
-        completed,
+        completed + time::Duration::hours(8),
     ));
-    let record = health::take_pending(&dir, day + 1).unwrap();
-    assert_eq!(record.entries.len(), 1);
-    // An unsent record older than yesterday is dropped, not sent late.
-    assert!(health::take_pending(&dir, day + 3).is_none());
+    let record = health::take_pending(&dir, day).unwrap();
+    let mut poster = Poster::default();
+    let counts = health::send(
+        &record,
+        "device|machine|api",
+        "machine-test",
+        WorkerCounts::default(),
+        &mut poster,
+    );
+    assert_eq!(counts, PostCounts { sent: 1, failed: 0 });
+    assert_eq!(poster.calls.len(), 1);
+    assert_eq!(poster.calls[0].1["files_checked"], 7);
+    assert!(health::take_pending(&dir, day).is_none());
+    // An unsent record is sent the next day, but not later.
+    let mut log = HealthLog::begin(&dir, day, "device|machine|api");
+    log.set(HealthEntry::finished("codex", &later, 0, completed));
+    assert!(health::take_pending(&dir, day + 2).is_none());
+    assert!(health::take_pending(&dir, day + 1).is_some());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -287,7 +327,7 @@ fn run_health_client_sends_one_request_for_a_refusal() {
 
 #[test]
 fn health_for_another_destination_is_dropped_unsent() {
-    let dir = scratch("composition-a2-health-destination");
+    let dir = scratch("composition-health-destination");
     let day = day_of(base_now().date());
     let mut log = HealthLog::begin(&dir, day, "old-device|machine|api");
     log.set(HealthEntry::finished(
@@ -429,7 +469,6 @@ fn health_pre_scan_worker_fixture() {
     let _health = harvest::begin_run_health(
         &dir,
         &dir,
-        day_of(now.date()),
         "device|machine|api",
         &[
             crate::snapshots::SnapshotSource::ClaudeCode,
@@ -473,7 +512,7 @@ fn health_parent_reports_workers_stopped_before_run_source_and_keeps_opt_out() {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
-            "context_composition::v2::tests::a2::health_pre_scan_worker_fixture",
+            "context_composition::v2::tests::runs::health_pre_scan_worker_fixture",
             "--ignored",
             "--nocapture",
         ])
@@ -523,7 +562,6 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
     let mut health = harvest::begin_run_health(
         &dir,
         &dir,
-        day,
         "device|machine|api",
         &[crate::snapshots::SnapshotSource::Codex],
         now,
@@ -533,6 +571,9 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// [format] State an earlier build wrote (checkpoint, pin and run record
+/// with retired audit keys) loads; its run record gates the next slot and
+/// keeps the day's spent full-read budget.
 #[test]
 fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     let env = Env::new("composition-old-audit-state");
@@ -575,6 +616,17 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     assert_eq!((loaded.schema, loaded.repair_used), (STATE_SCHEMA, 123));
     assert_eq!(loaded.last_run_started, Some(now.unix_timestamp()));
     assert!(begin_run(&env.state, now).unwrap().is_none());
+    assert!(begin_run(&env.state, now + time::Duration::hours(2))
+        .unwrap()
+        .is_none());
+    // The next slot runs; the day's repair budget is shared, not reset.
+    let later = begin_run(&env.state, now + time::Duration::hours(8))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (later.last_run_day, later.repair_day, later.repair_used),
+        (Some(day), day, 123)
+    );
     let loaded = begin_run(&env.state, now + time::Duration::days(1))
         .unwrap()
         .unwrap();
@@ -589,6 +641,103 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
         assert!(saved.get(key).is_none());
     }
     env.cleanup();
+}
+
+/// The previous release's day rule (one run per UTC day) applied to the run
+/// record this build saved, decoded strictly: whether it would start
+/// another run on `today`. Its record type and decoder are unchanged.
+fn previous_release_runs(dir: &Path, today: Day) -> bool {
+    let record: super::super::checkpoint::RunRecord =
+        super::super::checkpoint::read_json(&dir.join("run.json"))
+            .unwrap()
+            .unwrap();
+    !(record.schema == STATE_SCHEMA && record.last_run_day.is_some_and(|day| day >= today))
+}
+
+/// [regress] A run killed before it saved its spend leaves the day's later
+/// runs no full reads, never a second budget; the next day has the whole
+/// budget. (A run that ends saves its spend: the previous-writer fixture
+/// carries a saved spend to the next slot.) The previous release reads what this build saved and runs no
+/// more that day.
+#[test]
+fn killed_run_leaves_no_second_budget_and_the_previous_release_waits() {
+    let dir = scratch("composition-killed-run");
+    let midnight = base_now();
+    let day = day_of(midnight.date());
+    let at = |hours: i64| midnight + time::Duration::hours(hours);
+    let path = dir.join("run.json");
+    let first = begin_run(&dir, at(0)).unwrap().unwrap();
+    assert_eq!(first.repair_used, 0);
+    // Killed before its end: saved are the start and the whole budget.
+    let saved: super::super::checkpoint::RunRecord =
+        super::super::checkpoint::read_json(&path).unwrap().unwrap();
+    assert_eq!(
+        (
+            saved.last_run_started,
+            saved.last_run_day,
+            saved.repair_used
+        ),
+        (
+            Some(at(0).unix_timestamp()),
+            Some(day),
+            REPAIR_BYTES_PER_DAY
+        )
+    );
+    assert!(!previous_release_runs(&dir, day));
+    // The later slots that day run with no full-read budget left.
+    for hours in [8, 16] {
+        let next = begin_run(&dir, at(hours)).unwrap().unwrap();
+        assert_eq!(next.repair_used, REPAIR_BYTES_PER_DAY);
+    }
+    // The next day has the whole budget.
+    assert_eq!(begin_run(&dir, at(24)).unwrap().unwrap().repair_used, 0);
+    assert!(!previous_release_runs(&dir, day + 1));
+    assert!(previous_release_runs(&dir, day + 2));
+    // A record that does not read, or has another schema, counts the day's
+    // budget as spent.
+    fs::write(&path, b"not json").unwrap();
+    assert_eq!(
+        begin_run(&dir, at(32)).unwrap().unwrap().repair_used,
+        REPAIR_BYTES_PER_DAY
+    );
+    super::super::checkpoint::write_json(&path, &json!({"schema": STATE_SCHEMA + 1})).unwrap();
+    assert_eq!(
+        begin_run(&dir, at(40)).unwrap().unwrap().repair_used,
+        REPAIR_BYTES_PER_DAY
+    );
+    // That run's start rewrote a valid record: the next day has the whole
+    // budget again.
+    assert!(!previous_release_runs(&dir, day + 1));
+    assert_eq!(begin_run(&dir, at(48)).unwrap().unwrap().repair_used, 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// [behaviour] The run gate allows one run per 8-hour UTC slot: three a day,
+/// never two in one slot (a crash loop, a clock moved back), and one run
+/// after a long sleep. The source order alternates by slot.
+#[test]
+fn run_gate_allows_one_run_per_eight_hour_utc_slot() {
+    let dir = scratch("composition-run-slots");
+    let midnight = base_now();
+    let due = |minutes: i64| {
+        begin_run(&dir, midnight + time::Duration::minutes(minutes))
+            .unwrap()
+            .is_some()
+    };
+    // Every 15 minutes through one day, from 00:15.
+    let runs: Vec<i64> = (1..96).map(|n| 15 * n).filter(|m| due(*m)).collect();
+    assert_eq!(runs, [15, 8 * 60, 16 * 60]);
+    // The clock moved back into an earlier slot.
+    assert!(!due(15 * 60));
+    // Asleep for days: one run on waking, then none in that slot.
+    assert!(due(3 * 24 * 60 + 60));
+    assert!(!due(3 * 24 * 60 + 5 * 60));
+    let first = |slot: i64| harvest::source_order(slot)[0].1;
+    let day = harvest::run_slot(midnight.unix_timestamp());
+    for slot in day..day + 3 {
+        assert_ne!(first(slot), first(slot + 1));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
