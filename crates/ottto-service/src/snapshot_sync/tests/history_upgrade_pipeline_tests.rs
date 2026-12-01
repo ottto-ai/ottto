@@ -130,21 +130,9 @@ impl HistoryFixture {
         .expect("install synthetic list");
     }
 
-    /// Corrupt the saved index, as the 0.1.188 daemon's whole-index check
-    /// left it; the next load quarantines it and starts empty.
+    /// Replace native custody with an unpublished old-format root.
     fn corrupt_index(&self) {
         legacy_input_for_test(&self.index_path, b"{not json");
-    }
-
-    /// Valid JSON with more damaged records than the lenient hold admission.
-    /// This must take the same quarantined-origin history gate as syntax loss.
-    fn exceed_decode_hold_budget(&self) {
-        let mut value = serde_json::to_value(ScanIndex::load(&self.index_path).unwrap()).unwrap();
-        for n in 0..4097 {
-            value["files"][format!("/synthetic-damage/{n}.jsonl")] =
-                serde_json::json!({"size_bytes": []});
-        }
-        legacy_input_for_test(&self.index_path, &serde_json::to_vec(&value).unwrap());
     }
 
     fn index_path_for(&self, destination: Option<&str>) -> PathBuf {
@@ -187,8 +175,7 @@ impl HistoryFixture {
         let destination = cycle.destination.unwrap_or(HISTORY_DESTINATION);
         let index_path = self.index_path_for(cycle.destination);
         let (mut index, origin) =
-            load_source_for_test(&index_path, SnapshotSource::ClaudeCode, &self.support)
-                .expect("load scan index");
+            load_source_for_test(&index_path, SnapshotSource::ClaudeCode).expect("load scan index");
         let loaded_fresh = origin != crate::snapshots::ScanIndexLoadOrigin::Loaded
             || (index.generation == 0 && index.files.is_empty());
         index.activate_upload_context(cycle.upload_context.to_string());
@@ -478,11 +465,10 @@ const HISTORY_CURRENT: HistoryCycle<'static> = HistoryCycle {
 /// holds all three sessions); here none is, every file is recorded locally
 /// with its census record, and the next two cycles do not re-read anything.
 #[test]
-fn quarantined_index_after_bootstrap_holds_all_history_without_a_list() {
+fn fresh_index_after_bootstrap_holds_all_history_without_a_list() {
     // Positive control: the current reader uploads the same shape on a fresh destination.
-    let control = HistoryFixture::new(
-        "quarantined_index_after_bootstrap_holds_all_history_without_a_list-control",
-    );
+    let control =
+        HistoryFixture::new("fresh_index_after_bootstrap_holds_all_history_without_a_list-control");
     let control_index = control.baseline_at(3);
     assert_eq!(
         control_index.current_snapshot_fingerprints().len(),
@@ -737,107 +723,9 @@ fn only_files_that_grew_after_a_rebuild_emit() {
     });
 }
 
-/// The override rebuild keeps the retained owner through a
-/// replacement cycle whose upload is only server-deferred (a partial
-/// settlement), and held history still uploads nothing.
+/// Retain carried ACKs through census until a held history file can reconstruct.
 #[test]
-fn user_repair_override_keeps_prior_owner_through_a_deferred_upload() {
-    // Positive control: the current reader uploads the same shape on a fresh destination.
-    let control = HistoryFixture::new(
-        "user_repair_override_keeps_prior_owner_through_a_deferred_upload-control",
-    );
-    let control_index = control.baseline_at(3);
-    assert_eq!(
-        control_index.current_snapshot_fingerprints().len(),
-        HISTORY_SESSIONS.len()
-    );
-
-    use crate::snapshots::ScanIndexRebuildOverride;
-    let fixture = HistoryFixture::new("history-upgrade-override-identity");
-    fixture.baseline();
-    fixture.corrupt_backfill_state();
-    fixture.corrupt_index();
-    let owner_key = crate::context_footprint::sha256_hex(&[
-        "session_owner:v1",
-        HISTORY_MACHINE_ID,
-        HISTORY_SESSIONS[0],
-    ]);
-    let owner = "a".repeat(64);
-    let saved = |fixture: &HistoryFixture| -> serde_json::Value {
-        serde_json::to_value(ScanIndex::load(&fixture.index_path).unwrap()).unwrap()
-    };
-    crate::snapshots::with_no_list_cutoff(u64::MAX, || {
-        let held = fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT);
-        assert!(held.uploaded.is_empty(), "{:?}", held.uploaded);
-        // A retained owner and a prior contract beside budget damage.
-        let mut value = saved(&fixture);
-        value["session_account_bindings"] =
-            serde_json::json!({ owner_key.clone(): {"account_identifier_hash": owner} });
-        value["claude_request_identity_contract"] = serde_json::json!("prior-contract");
-        seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&value).unwrap());
-        fixture.exceed_decode_hold_budget();
-        let refused = load_source_for_test(
-            &fixture.index_path,
-            SnapshotSource::ClaudeCode,
-            &fixture.support,
-        )
-        .unwrap_err();
-        assert!(format!("{refused:#}").contains("scan_index_rebuild_loop"));
-        assert_eq!(
-            crate::snapshots::arm_scan_index_rebuild_manual_override(
-                SnapshotSource::ClaudeCode,
-                std::time::SystemTime::now()
-            ),
-            ScanIndexRebuildOverride::Armed
-        );
-        let overridden = fixture.cycle(
-            "2026-08-02T10:00:00Z",
-            HistoryCycle {
-                upload: PipelineUpload::ServerDeferred,
-                ..HISTORY_CURRENT
-            },
-        );
-        assert_eq!(
-            crate::snapshots::scan_index_rebuild_manual_override_count(),
-            1
-        );
-        assert!(
-            overridden.uploaded.is_empty(),
-            "the override rebuild re-sent history: {:?}",
-            overridden.uploaded
-        );
-        assert_eq!(overridden.corrections, 0);
-        assert_eq!(overridden.index.files.len(), HISTORY_SESSIONS.len());
-        assert!(overridden
-            .index
-            .files
-            .values()
-            .all(|entry| entry.effective_upload_body_witness_revision == 0
-                && entry.last_upload_body_witness.is_none()));
-        // The retained owner survived the rebuild, the scan, the partial
-        // settlement and the save: it is still the authority on disk.
-        let value = saved(&fixture);
-        assert_eq!(
-            value["session_account_bindings"][&owner_key]["account_identifier_hash"],
-            serde_json::json!(owner)
-        );
-        // A later cycle keeps it too, and still uploads no held history.
-        let again = fixture.cycle("2026-08-02T11:00:00Z", HISTORY_CURRENT);
-        assert!(again.uploaded.is_empty(), "{:?}", again.uploaded);
-        assert_eq!(
-            saved(&fixture)["session_account_bindings"][&owner_key]["account_identifier_hash"],
-            serde_json::json!(owner)
-        );
-    });
-}
-
-/// Seed genuine accepted incidence immediately before the override,
-/// not before a syntax rebuild that would already have erased the ACK ledger.
-/// Retain it through complete census and files held without further parses;
-/// release must reconstruct those files with zero re-offer of accepted history.
-#[test]
-fn user_repair_override_carries_accepted_history_through_census_and_release() {
-    use crate::snapshots::ScanIndexRebuildOverride;
+fn published_carried_history_survives_census_and_release() {
     let fixture = HistoryFixture::new("history-override-carried-ack-release");
     let baseline = fixture.baseline_at(3);
     let state = serde_json::to_value(&baseline).unwrap();
@@ -849,34 +737,21 @@ fn user_repair_override_carries_accepted_history_through_census_and_release() {
         .collect::<BTreeSet<_>>();
     assert_eq!(accepted.len(), HISTORY_SESSIONS.len());
     fixture.corrupt_backfill_state();
-    fixture.corrupt_index();
-    assert_eq!(
-        load_source_for_test(
-            &fixture.index_path,
-            SnapshotSource::ClaudeCode,
-            &fixture.support
-        )
-        .unwrap()
-        .1,
-        crate::snapshots::ScanIndexLoadOrigin::Loaded
-    );
-    // Seed ACKs RIGHT BEFORE damage/override. No intervening rebuild or settlement.
-    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&baseline).unwrap());
-    fixture.exceed_decode_hold_budget();
-    let refused = load_source_for_test(
-        &fixture.index_path,
-        SnapshotSource::ClaudeCode,
-        &fixture.support,
-    )
-    .unwrap_err();
-    assert!(format!("{refused:#}").contains("scan_index_rebuild_loop"));
-    assert_eq!(
-        crate::snapshots::arm_scan_index_rebuild_manual_override(
-            SnapshotSource::ClaudeCode,
-            std::time::SystemTime::now()
-        ),
-        ScanIndexRebuildOverride::Armed
-    );
+    // A previous writer already published this carried incidence. Load it
+    // from native custody before exercising the live history gate.
+    let mut carried = serde_json::to_value(ScanIndex::default()).unwrap();
+    for field in [
+        "accepted_snapshot_fingerprints",
+        "upload_context_proof",
+        "historical_replay_generation",
+    ] {
+        if let Some(value) = state.get(field) {
+            carried[field] = value.clone();
+        }
+    }
+    carried["accepted_rebuild_incidence"] = state["file_snapshot_fingerprints"].clone();
+    carried["accepted_incidence_pending_census"] = true;
+    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&carried).unwrap());
     let assert_acks = |index: &ScanIndex| {
         assert!(accepted
             .iter()
@@ -951,8 +826,7 @@ fn user_repair_override_carries_accepted_history_through_census_and_release() {
 
 /// Vanished history releases only on a healthy complete terminal.
 #[test]
-fn user_repair_carried_history_vanished_file_releases_at_healthy_terminal() {
-    use crate::snapshots::ScanIndexRebuildOverride;
+fn published_carried_history_releases_vanished_file_at_healthy_terminal() {
     let fixture = HistoryFixture::new("history-override-carried-ack-gone");
     let baseline = fixture.baseline();
     let state = serde_json::to_value(&baseline).unwrap();
@@ -964,34 +838,21 @@ fn user_repair_carried_history_vanished_file_releases_at_healthy_terminal() {
         .collect::<BTreeSet<_>>();
     assert_eq!(accepted.len(), HISTORY_SESSIONS.len());
     fixture.corrupt_backfill_state();
-    fixture.corrupt_index();
-    assert_eq!(
-        load_source_for_test(
-            &fixture.index_path,
-            SnapshotSource::ClaudeCode,
-            &fixture.support
-        )
-        .unwrap()
-        .1,
-        crate::snapshots::ScanIndexLoadOrigin::Loaded
-    );
-    // Seed ACKs RIGHT BEFORE damage/override. No intervening rebuild or settlement.
-    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&baseline).unwrap());
-    fixture.exceed_decode_hold_budget();
-    let refused = load_source_for_test(
-        &fixture.index_path,
-        SnapshotSource::ClaudeCode,
-        &fixture.support,
-    )
-    .unwrap_err();
-    assert!(format!("{refused:#}").contains("scan_index_rebuild_loop"));
-    assert_eq!(
-        crate::snapshots::arm_scan_index_rebuild_manual_override(
-            SnapshotSource::ClaudeCode,
-            std::time::SystemTime::now()
-        ),
-        ScanIndexRebuildOverride::Armed
-    );
+    // A previous writer already published this carried incidence. Load it
+    // from native custody before exercising the live history gate.
+    let mut carried = serde_json::to_value(ScanIndex::default()).unwrap();
+    for field in [
+        "accepted_snapshot_fingerprints",
+        "upload_context_proof",
+        "historical_replay_generation",
+    ] {
+        if let Some(value) = state.get(field) {
+            carried[field] = value.clone();
+        }
+    }
+    carried["accepted_rebuild_incidence"] = state["file_snapshot_fingerprints"].clone();
+    carried["accepted_incidence_pending_census"] = true;
+    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&carried).unwrap());
     let assert_acks = |index: &ScanIndex| {
         assert!(accepted
             .iter()
@@ -1187,40 +1048,6 @@ fn seen_marker_rebuild_latch_and_cutoff_feed_one_decision() {
         "an installed empty list paces history; the marker was not there at load"
     );
     fixture.corrupt_index();
-    let current_bytes = std::fs::read(&fixture.index_path).unwrap();
-    let refused = load_source_for_test(
-        &fixture.index_path,
-        SnapshotSource::ClaudeCode,
-        &fixture.support,
-    )
-    .unwrap_err();
-    assert!(format!("{refused:#}").contains("scan_index_rebuild_loop"));
-    assert_eq!(std::fs::read(&fixture.index_path).unwrap(), current_bytes);
-    // This second incident occurs after the 24-hour cooldown. Model elapsed
-    // time in the fixture's rename stamp, retaining the exact prior witness.
-    let backups = std::fs::read_dir(&fixture.base)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("claude-scan-index.corrupt.")
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(backups.len(), 1);
-    let prior_bytes = std::fs::read(&backups[0]).unwrap();
-    let prior_stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-        - 8 * 24 * 60 * 60 * 1_000_000_000;
-    let older_backup = fixture.base.join(format!(
-        "claude-scan-index.corrupt.{}.{prior_stamp}.json",
-        std::process::id()
-    ));
-    std::fs::rename(&backups[0], &older_backup).unwrap();
-    assert_eq!(std::fs::read(&older_backup).unwrap(), prior_bytes);
     let latched = fixture.cycle("2026-08-02T10:00:00Z", HISTORY_CURRENT);
     assert!(latched.uploaded.is_empty(), "{:?}", latched.uploaded);
     let newcomer = "a7777777-7777-4777-8777-777777777777";
@@ -1895,16 +1722,16 @@ fn intended_list_holds_listed_families_and_paces_the_rest_after_a_quarantine() {
     );
 }
 
-/// The lenient decoder's remaining budget rebuild must compose with the full
+/// Fresh publication must compose with the full
 /// prior-history gate. NewFile-shaped history is never emitted on the held
 /// paths; the allowed unlisted history remains paced by the page budget.
 #[test]
-fn over_budget_rebuild_preserves_history_holds_list_latch_and_pacing() {
+fn fresh_publication_preserves_history_holds_list_latch_and_pacing() {
     // No intended list plus unreadable prior evidence: fail closed, not fresh.
     let fixture = HistoryFixture::new("history-budget-unverified");
     fixture.baseline();
     fixture.corrupt_backfill_state();
-    fixture.exceed_decode_hold_budget();
+    fixture.corrupt_index();
     crate::snapshots::with_no_list_cutoff(u64::MAX, || {
         let rebuilt = fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT);
         assert_eq!(rebuilt.scan.scanned_file_count, HISTORY_SESSIONS.len());
@@ -1920,13 +1747,7 @@ fn over_budget_rebuild_preserves_history_holds_list_latch_and_pacing() {
                 && entry.last_upload_body_witness.is_none()
         }));
     });
-    assert!(
-        std::fs::read_dir(&fixture.base)
-            .unwrap()
-            .flatten()
-            .any(|entry| { entry.file_name().to_string_lossy().contains(".corrupt.") }),
-        "the excessive damage actually triggered a rebuild"
-    );
+    assert!(fixture.index_path.with_extension("json.v2.sqlite").exists());
 
     // An intended protected list first latches the rebuild; after restart,
     // only unlisted history can pass, within the normal page budget.
@@ -1934,7 +1755,7 @@ fn over_budget_rebuild_preserves_history_holds_list_latch_and_pacing() {
     fixture.baseline();
     fixture.install_list(&[HISTORY_SESSIONS[0]]);
     fixture.cycle("2026-08-02T08:30:00Z", HISTORY_BASELINE);
-    fixture.exceed_decode_hold_budget();
+    fixture.corrupt_index();
     let latched = fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT);
     assert_eq!(latched.scan.scanned_file_count, HISTORY_SESSIONS.len());
     assert!(
@@ -1976,7 +1797,7 @@ fn over_budget_rebuild_preserves_history_holds_list_latch_and_pacing() {
             .join("snapshots/claude_code-reemission-exclusions.txt"),
     )
     .unwrap();
-    fixture.exceed_decode_hold_budget();
+    fixture.corrupt_index();
     for hour in [9, 10] {
         let outcome = fixture.cycle(&format!("2026-08-02T{hour:02}:00:00Z"), HISTORY_CURRENT);
         assert!(

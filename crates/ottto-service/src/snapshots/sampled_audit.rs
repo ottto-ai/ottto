@@ -1954,7 +1954,7 @@ mod growth_tests {
             let path = session.path();
             for daemon in [false, true] {
                 let index = if daemon {
-                    ScanIndex::load_for_snapshot_source(path, source.snapshot(), &fixture.root)
+                    ScanIndex::load_for_snapshot_source(path, source.snapshot())
                 } else {
                     ScanIndex::load(path)
                 }
@@ -1976,12 +1976,8 @@ mod growth_tests {
         for source in [Source::Claude, Source::Codex] {
             let fixture = Fixture::new();
             let (session, _) = ColdSession::publish(source, &ScanIndex::default(), &fixture.root);
-            let mut index = ScanIndex::load_for_snapshot_source(
-                session.path(),
-                source.snapshot(),
-                &fixture.root,
-            )
-            .unwrap();
+            let mut index =
+                ScanIndex::load_for_snapshot_source(session.path(), source.snapshot()).unwrap();
             assert!(growth_active(&index));
             let candidate = identified_for_source(&fixture, &index, source.snapshot());
             let mut file = open_candidate_beneath_root(&candidate).unwrap();

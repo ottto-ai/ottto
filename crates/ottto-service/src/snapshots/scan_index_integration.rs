@@ -1,4 +1,4 @@
-//! Import-only reader adapter for legacy and sharded input.
+//! Route binding and read-only inspection of legacy and sharded input.
 use super::*;
 
 pub(super) fn scan_index_storage_binding(path: &Path) -> Option<scan_index_persistence::Binding> {
@@ -26,39 +26,19 @@ pub(super) fn scan_index_storage_binding(path: &Path) -> Option<scan_index_persi
         namespace_hash: namespace.into(),
     })
 }
-pub(super) fn read_scan_index_representation(
-    path: &Path,
-    stage: &str,
-    source: &'static str,
-) -> Result<ScanIndex> {
-    read_representation(path, stage, source, false)
-}
-
 /// Administrative metadata inspection: no daemon recovery or filesystem writes.
 pub(super) fn read_scan_index_representation_read_only(
     path: &Path,
     stage: &str,
     source: &'static str,
 ) -> Result<ScanIndex> {
-    read_representation(path, stage, source, true)
-}
-
-fn read_representation(
-    path: &Path,
-    stage: &str,
-    source: &'static str,
-    read_only: bool,
-) -> Result<ScanIndex> {
     let Some(binding) = scan_index_storage_binding(path) else {
         return lenient_decode::read_file(File::open(path)?, stage, source).map_err(Into::into);
     };
     let store =
         scan_index_persistence::LockedStore::new(path, binding.clone(), lenient_decode::FIELDS)?;
-    let opened = if read_only {
-        store.open_read_only_with_map_validator(&mut lenient_decode::validate_persistence_map)?
-    } else {
-        open_storage(&store, source)?
-    };
+    let opened =
+        store.open_read_only_with_map_validator(&mut lenient_decode::validate_persistence_map)?;
     let (mut index, mut root) = match opened {
         scan_index_persistence::Opened::Missing(root) => {
             debug_assert!(root.generation().is_none());
@@ -98,7 +78,7 @@ fn read_representation(
         }
     }
     if semantic_stats.iter().flatten().any(|n| *n != 0) {
-        crate::local_resource_diagnostics::scan_index_storage(source, 0, 0, semantic_stats);
+        crate::local_resource_diagnostics::scan_index_storage(source, semantic_stats);
     }
     if !index.persistence_available() {
         root = root.unavailable();
@@ -120,54 +100,6 @@ fn read_representation(
     Ok(index)
 }
 
-fn drain_stats(store: &scan_index_persistence::LockedStore, source: &'static str) {
-    let stats = store.take_read_stats();
-    crate::local_resource_diagnostics::scan_index_storage(
-        source,
-        stats.scanindex_orphan_init_discarded,
-        stats.root_missing_reserved_only,
-        stats.index_shard_unavailable,
-    );
-}
-/// Caller owns CheckpointLock. Preserve initialization diagnostics even when
-/// the importer inventories before the semantic reader opens the store.
-pub(super) fn recover_fresh_init(path: &Path, source: &'static str) -> Result<()> {
-    let binding = scan_index_storage_binding(path).ok_or(state_v2::Hold::ForeignBinding)?;
-    let store = scan_index_persistence::LockedStore::new(path, binding, lenient_decode::FIELDS)?;
-    let result = store.recover_fresh_init();
-    drain_stats(&store, source);
-    result
-}
-pub(super) fn open_storage(
-    store: &scan_index_persistence::LockedStore,
-    source: &'static str,
-) -> Result<scan_index_persistence::Opened> {
-    let result = store.open_with_map_validator(&mut lenient_decode::validate_persistence_map);
-    drain_stats(store, source);
-    result
-}
-/// The caller holds CheckpointLock and has already run the v2 load.
-pub(super) fn check_missing(
-    path: &Path,
-    source: &'static str,
-) -> Result<
-    Option<(
-        scan_index_persistence::Binding,
-        scan_index_persistence::LoadedRoot,
-    )>,
-> {
-    let Some(binding) = scan_index_storage_binding(path) else {
-        return Ok(None);
-    };
-    super::state_v2::guard_containment_locked(path)?;
-    let store =
-        scan_index_persistence::LockedStore::new(path, binding.clone(), lenient_decode::FIELDS)?;
-    let root = match open_storage(&store, source)? {
-        scan_index_persistence::Opened::Missing(root) => root,
-        _ => return Err(anyhow::anyhow!("scan_index_root_appeared_requires_reload")),
-    };
-    Ok(Some((binding, root)))
-}
 pub(super) fn storage_decode_error(error: anyhow::Error) -> anyhow::Error {
     if matches!(
         error.downcast_ref::<lenient_decode::Error>(),

@@ -1014,7 +1014,6 @@ impl OracleHome {
             &index_path,
             &progress_path,
             self.source,
-            &self.support,
             &destination,
             witness,
         )

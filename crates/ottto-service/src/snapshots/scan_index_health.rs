@@ -227,7 +227,7 @@ pub(super) fn observe(source: SnapshotSource, loaded: &anyhow::Result<(ScanIndex
                 set_refusal(source, Reason::ShardUnavailable);
             }
         }
-        // Missing/quarantined state and unrelated errors cannot prove recovery.
+        // An unbound missing index and unrelated errors cannot prove recovery.
         _ => {}
     }
 }
@@ -319,10 +319,8 @@ mod repair_refusal_tests {
                 let scratch = crate::test_scratch::private_dir("repair-refusal-health");
                 let root = scratch.join("index.json");
                 std::fs::write(&root, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-                let good_load = || {
-                    ScanIndex::load_for_snapshot_source_with_origin(&root, source, &scratch)
-                        .unwrap()
-                };
+                let good_load =
+                    || ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
                 good_load();
                 let before = observations();
                 let failed = Err(error);

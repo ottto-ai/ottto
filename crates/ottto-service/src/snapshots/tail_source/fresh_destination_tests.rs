@@ -19,7 +19,7 @@ fn fresh_destination_first_cycle_keeps_tail_across_restart() {
         if presence != "missing-parent" {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         }
-        let index = ScanIndex::load_for_snapshot_source(&path, Claude::SOURCE, &dir).unwrap();
+        let index = ScanIndex::load_for_snapshot_source(&path, Claude::SOURCE).unwrap();
         assert!(
             index.v2().persistence_v2.is_some(),
             "before first collection"
@@ -52,8 +52,7 @@ fn fresh_destination_first_cycle_keeps_tail_across_restart() {
         // do; the completed save, rather than an in-memory stage, is custody.
         drop(state_v2::BaselineRelease::new(&route.path, &route.index));
         state_v2::invalidate_tree(&route.dir).unwrap();
-        route.index =
-            ScanIndex::load_for_snapshot_source(&route.path, Claude::SOURCE, &route.dir).unwrap();
+        route.index = ScanIndex::load_for_snapshot_source(&route.path, Claude::SOURCE).unwrap();
         assert_eq!(route.index.accepted_snapshot_fingerprints, accepted);
         let unrouted = super::super::counters::total("tail_bootstrap_full", "unrouted");
         let sealed = std::fs::metadata(&transcript).unwrap().len();

@@ -63,7 +63,10 @@ impl Scratch {
     }
 }
 fn decode(store: &LockedStore) -> (ScanIndex, LoadedRoot) {
-    let Opened::Sharded(reader, root) = store.open().unwrap() else {
+    let Opened::Sharded(reader, root) = store
+        .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        .unwrap()
+    else {
         panic!("complete shards required")
     };
     (serde_json::from_reader(reader).unwrap(), root)
@@ -107,7 +110,10 @@ fn future_representation_version_is_classified_for_the_health_adapter() {
         let old = root[field].clone();
         root[field] = serde_json::json!(999);
         fs::write(s.root(), serde_json::to_vec(&root).unwrap()).unwrap();
-        let error = match s.store(&logical).open() {
+        let error = match s
+            .store(&logical)
+            .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        {
             Err(error) => error,
             Ok(_) => panic!("future version admitted"),
         };
@@ -158,7 +164,10 @@ fn reader_future_repair_files_leave_complete_and_each_unknown_map_unchanged() {
         let control_store = control.store(&logical);
         let candidate_store = candidate.store(&logical);
         let complete = |store: &LockedStore| {
-            let Opened::Sharded(mut reader, root) = store.open().unwrap() else {
+            let Opened::Sharded(mut reader, root) = store
+                .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+                .unwrap()
+            else {
                 panic!("complete fixture");
             };
             let mut bytes = Vec::new();
@@ -179,7 +188,10 @@ fn reader_future_repair_files_leave_complete_and_each_unknown_map_unchanged() {
             fs::write(s.0.join("scan-index.json.shards").join(&name), b"{damaged}").unwrap();
         }
         let partial = |store: &LockedStore| {
-            let Opened::Partial(mut view, root) = store.open().unwrap() else {
+            let Opened::Partial(mut view, root) = store
+                .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+                .unwrap()
+            else {
                 panic!("UNKNOWN fixture");
             };
             let mut metadata = Vec::new();
@@ -235,13 +247,10 @@ fn reader_missing_root_with_any_reserved_control_stalls_without_cleanup() {
             let before = fs::read_dir(&dir).unwrap().count();
             let store = s.store(&logical);
             let error = store
-                .open()
+                .open_read_only_with_map_validator(&mut |_, _| Ok(()))
                 .err()
                 .expect("history must never become Missing");
             assert!(format!("{error:#}").contains("scan_index_root_missing_with_shards"));
-            let stats = store.take_read_stats();
-            assert_eq!(stats.root_missing_reserved_only, 1);
-            assert_eq!(stats.scanindex_orphan_init_discarded, 0);
             assert_eq!(fs::read_dir(&dir).unwrap().count(), before);
             assert!(!s.root().exists());
             assert_repair_files_kept(&files);
@@ -250,77 +259,40 @@ fn reader_missing_root_with_any_reserved_control_stalls_without_cleanup() {
 }
 
 #[test]
-fn reader_no_store_allows_true_first_install_and_legacy_first_save() {
+fn read_only_open_reports_missing_without_writes() {
     let s = Scratch::new();
     let logical = Scratch::fixture()["logical"].clone();
     let store = s.store(&logical);
-    let Opened::Missing(root) = store.open().unwrap() else {
+    let Opened::Missing(root) = store
+        .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        .unwrap()
+    else {
         panic!("true first install");
     };
-    assert_eq!(store.take_read_stats().root_missing_reserved_only, 0);
     assert!(root.generation().is_none());
     assert!(!s.root().exists());
 }
 
 #[test]
-fn reader_malformed_repair_lookalikes_still_refuse_fresh_init_without_cleanup() {
-    for name in [
-        format!("prior-root-{}-{}.json", "0".repeat(19), "a".repeat(64)),
-        format!("prior-root-{}-{}.json", "0".repeat(20), "a".repeat(63)),
-        "verified-complete.json.extra".into(),
-    ] {
-        let s = Scratch::new();
-        let logical = s.install();
-        fs::remove_file(s.root()).unwrap();
-        let dir = s.0.join("scan-index.json.shards");
-        let bad = dir.join(name);
-        fs::write(&bad, b"unknown").unwrap();
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
-        let before = fs::read_dir(&dir).unwrap().count();
-        let store = s.store(&logical);
-        let error = match store.open() {
-            Err(e) => e,
-            Ok(_) => panic!("lookalike admitted"),
-        };
-        assert!(format!("{error:#}").contains("scan_index_orphan_unknown"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), before);
-    }
-}
-
-#[test]
-fn reader_reserved_repair_files_do_not_waive_a_missing_previously_seen_root() {
-    let s = Scratch::new();
-    let logical = s.install();
-    let store = s.store(&logical);
-    assert!(matches!(store.open().unwrap(), Opened::Sharded(_, _)));
-    let files = future_repair_files(&s);
-    fs::remove_file(s.root()).unwrap();
-    let error = match s.store(&logical).open() {
-        Err(e) => e,
-        Ok(_) => panic!("prior state reset"),
-    };
-    assert!(format!("{error:#}").contains("scan_index_root_missing_with_shards"));
-    assert_repair_files_kept(&files);
-}
-
-#[test]
-fn reader_reserved_directory_cas_refuses_intervening_repair_state() {
+fn reader_refuses_repair_state_that_arrives_after_a_missing_read() {
     let s = Scratch::new();
     let logical = Scratch::fixture()["logical"].clone();
     let store = s.store(&logical);
-    let Opened::Missing(_) = store.open().unwrap() else {
+    let Opened::Missing(_) = store
+        .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        .unwrap()
+    else {
         panic!("fresh init");
     };
     let dir = s.0.join("scan-index.json.shards");
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let files = future_repair_files(&s);
-    let error = match store.open() {
+    let error = match store.open_read_only_with_map_validator(&mut |_, _| Ok(())) {
         Err(error) => error,
         Ok(_) => panic!("intervening repair state must refuse"),
     };
     assert!(format!("{error:#}").contains("scan_index_root_missing_with_shards"));
-    assert_eq!(store.take_read_stats().root_missing_reserved_only, 1);
     assert!(!s.root().exists());
     assert_repair_files_kept(&files);
 }

@@ -34,15 +34,14 @@ pub(crate) use runtime::{
 pub(crate) use runtime::{
     close_removed_routes_for_test, cold_close_for_test, release_collection_page_limit_for_test,
 };
-pub(crate) use runtime::{remove_retired_record_dir, retired_record_dir, source_erasure_alarm};
+pub(crate) use runtime::{retired_record_dir, source_erasure_alarm};
 pub(super) mod telemetry;
 #[cfg(any(test, target_os = "macos"))]
 pub(super) use runtime::invalidate_tree;
 pub(crate) use runtime::BaselineRelease;
 pub(crate) use runtime::Hold;
 pub(super) use runtime::{
-    after_v1_locked, collection_page_limit, fence_published, guard_containment_locked,
-    guard_external, idle, load_locked, publish_rebuilt_locked, published, recovery_save_guard,
+    collection_page_limit, guard_external, idle, load_locked, published, recovery_save_guard,
     runtime_path, save_locked,
 };
 #[cfg(test)]

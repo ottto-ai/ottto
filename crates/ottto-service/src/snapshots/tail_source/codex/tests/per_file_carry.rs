@@ -205,9 +205,7 @@ fn write_codex_per_file_carry_fixture() {
         support,
         sealed: BTreeMap::new(),
     };
-    let index =
-        ScanIndex::load_for_snapshot_source(&manifest.index_path, SOURCE, &manifest.support)
-            .unwrap();
+    let index = ScanIndex::load_for_snapshot_source(&manifest.index_path, SOURCE).unwrap();
     assert!(state_v2::published(&manifest.index_path).unwrap());
     let index = scan_and_save(&E2ScanFixture::default(), &manifest, index);
     for key in manifest.tail_keys.clone() {

@@ -412,13 +412,6 @@ impl PartialIndex {
         Ok((reader, unavailable))
     }
 }
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ReadStats {
-    pub scanindex_orphan_init_discarded: u64,
-    pub root_missing_reserved_only: u64,
-    /// index_shard_unavailable{map,cause}, fixed low-cardinality axes only.
-    pub index_shard_unavailable: [[u64; 6]; 3],
-}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MapManifest {
@@ -436,8 +429,6 @@ pub(crate) struct LockedStore {
     objects_name: std::ffi::CString,
     binding: Binding,
     metadata_fields: &'static [&'static str],
-    prior_root_seen: std::cell::Cell<bool>,
-    read_stats: std::cell::Cell<ReadStats>,
 }
 
 fn cstring(bytes: &[u8]) -> Result<std::ffi::CString> {
@@ -456,13 +447,6 @@ pub(super) fn open_at(dir: &File, name: &std::ffi::CStr, flags: i32) -> io::Resu
         Err(io::Error::last_os_error())
     } else {
         Ok(unsafe { File::from_raw_fd(fd) })
-    }
-}
-fn rename_at(from: &File, a: &std::ffi::CStr, to: &File, b: &std::ffi::CStr) -> io::Result<()> {
-    if unsafe { libc::renameat(from.as_raw_fd(), a.as_ptr(), to.as_raw_fd(), b.as_ptr()) } < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
 }
 pub(super) fn unlink_at(dir: &File, name: &std::ffi::CStr) -> io::Result<()> {
@@ -510,10 +494,6 @@ fn legacy_digest(file: &mut File) -> io::Result<String> {
     Ok(hex(hash.finalize()))
 }
 /// A storage temp name: `prefix` plus exactly 32 hex digits.
-fn temp_named(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix)
-        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-}
 fn root_digest(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
@@ -786,8 +766,6 @@ impl LockedStore {
             objects_name: cstring(&object_name)?,
             binding,
             metadata_fields,
-            prior_root_seen: std::cell::Cell::new(false),
-            read_stats: std::cell::Cell::new(ReadStats::default()),
         })
     }
     fn directory(&self) -> Result<File> {
@@ -804,10 +782,7 @@ impl LockedStore {
     }
     fn current(&self) -> Result<(Option<File>, Root)> {
         let mut file = match open_at(&self.parent, &self.root_name, libc::O_RDONLY) {
-            Ok(file) => {
-                self.prior_root_seen.set(true);
-                file
-            }
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 match self.directory() {
                     Ok(dir) => {
@@ -918,34 +893,6 @@ impl LockedStore {
         );
         Ok(before)
     }
-    #[cfg(test)]
-    pub(crate) fn open(&self) -> Result<Opened> {
-        self.open_structural()
-    }
-    #[cfg(test)]
-    fn open_structural(&self) -> Result<Opened> {
-        self.open_with_map_validator(&mut |_, _| Ok(()))
-    }
-    /// Integration supplies the EXISTING semantic map codec. A semantic failure
-    /// becomes Unknown for that map, never a defaulted/empty decoded container.
-    pub(crate) fn open_with_map_validator(
-        &self,
-        validate: &mut impl FnMut(Field, &mut LogicalReader) -> Result<()>,
-    ) -> Result<Opened> {
-        self.recover_fresh_init()?;
-        // Retain root-presence evidence BEFORE any fallible representation or
-        // payload validation, including a missing/corrupt metadata object.
-        match open_at(&self.parent, &self.root_name, libc::O_RDONLY) {
-            Ok(file) => {
-                Stamp::capture(&file, false)?;
-                self.note_prior_root()?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.open_read_only_with_map_validator(validate)
-    }
-
     /// Inspect an immutable published representation without a checkpoint lock.
     /// Never recover initialization, create a prior-root marker or repair state.
     /// Missing/in-progress storage refuses through current() rather than being
@@ -1061,14 +1008,6 @@ impl LockedStore {
                     }
                 }
                 if unknown.iter().any(Option::is_some) {
-                    let mut stats = self.read_stats.get();
-                    for (i, cause) in unknown.iter().enumerate() {
-                        if let Some(cause) = cause {
-                            stats.index_shard_unavailable[i][*cause as usize] =
-                                stats.index_shard_unavailable[i][*cause as usize].saturating_add(1);
-                        }
-                    }
-                    self.read_stats.set(stats);
                     let metadata = LogicalReader::selected(
                         dir.try_clone()?,
                         &verified,
@@ -1106,46 +1045,6 @@ impl LockedStore {
                 Ok(Opened::Sharded(view, LoadedRoot(Arc::new(root))))
             }
         }
-    }
-
-    /// Existing containment authority applies only to a complete legacy root.
-    pub(crate) fn require_legacy_rebuild(&self) -> Result<()> {
-        self.recover_fresh_init()?;
-        ensure!(
-            matches!(self.current()?.1, Root::Legacy { .. }),
-            "scan_index_legacy_recovery_refused"
-        );
-        Ok(())
-    }
-}
-
-struct Temp<'a> {
-    directory: &'a File,
-    name: std::ffi::CString,
-    file: File,
-}
-impl<'a> Temp<'a> {
-    fn with_prefix(directory: &'a File, prefix: &[u8]) -> Result<Self> {
-        let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("scan_index_temp_random"))?;
-        let mut name = prefix.to_vec();
-        name.extend_from_slice(hex(random).as_bytes());
-        let name = cstring(&name)?;
-        let file = open_at(
-            directory,
-            &name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )?;
-        Ok(Self {
-            directory,
-            name,
-            file,
-        })
-    }
-}
-impl Drop for Temp<'_> {
-    fn drop(&mut self) {
-        let _ = unlink_at(self.directory, &self.name);
     }
 }
 
@@ -1576,212 +1475,16 @@ fn reserved_repair_filename(name: &str) -> bool {
     generation.len() == 20 && generation.bytes().all(|b| b.is_ascii_digit()) && valid_digest(digest)
 }
 
-fn orphan_slot(name: &str) -> Option<(Slot, &str)> {
-    let stem = name.strip_suffix(".json")?;
-    let (label, digest) = stem.rsplit_once('-')?;
-    if !valid_digest(digest) {
-        return None;
-    }
-    if label == "metadata" {
-        return Some((Slot::Metadata, digest));
-    }
-    let (tag, bucket) = label.split_once('-')?;
-    if bucket.len() != 2 {
-        return None;
-    }
-    let bucket = u8::from_str_radix(bucket, 16).ok()?;
-    let field = match tag {
-        "account" => Field::AccountPending,
-        "usage" => Field::UsagePending,
-        "census" => Field::RequestCensus,
-        _ => return None,
-    };
-    Some((Slot::Bucket { field, bucket }, digest))
-}
-fn owned_payload_temp(name: &str) -> bool {
-    temp_named(name, ".tmp-")
-}
 impl LockedStore {
-    pub(crate) fn take_read_stats(&self) -> ReadStats {
-        self.read_stats.replace(ReadStats::default())
-    }
-    fn note_prior_root(&self) -> Result<()> {
-        self.prior_root_seen.set(true);
-        let mut name = self.root_name.to_bytes().to_vec();
-        name.extend_from_slice(b".storage-prior");
-        let name = cstring(&name)?;
-        const MARKER: &[u8] = b"scan_index_prior_root_v1\n";
-        match open_at(&self.parent, &name, libc::O_RDONLY) {
-            Ok(mut file) => {
-                let stamp = Stamp::capture(&file, true)?;
-                ensure!(
-                    stamp.bytes <= MARKER.len() as u64,
-                    "scan_index_prior_marker"
-                );
-                let mut bytes = Vec::with_capacity(MARKER.len());
-                file.read_to_end(&mut bytes)?;
-                if bytes == MARKER {
-                    return Ok(());
-                }
-                // Recover a pre-atomic empty/truncated OWN marker only while
-                // the caller has an actual root. Unknown marker bytes refuse.
-                ensure!(MARKER.starts_with(&bytes), "scan_index_prior_marker");
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let mut prefix = self.root_name.to_bytes().to_vec();
-        prefix.extend_from_slice(b".storage-tmp-");
-        let temp = Temp::with_prefix(&self.parent, &prefix)?;
-        let mut output = &temp.file;
-        output.write_all(MARKER)?;
-        temp.file.sync_all()?;
-        rename_at(&self.parent, &temp.name, &self.parent, &name)?;
-        self.parent.sync_all()?;
-        Ok(())
-    }
     /// Opaque repair controls are evidence of possible history, never freshness.
     /// Check names only, before validating or deleting any orphan payload.
     fn refuse_reserved_without_root(&self, dir: &File) -> Result<()> {
         visit_storage_directory(dir, |name| {
             if name.to_str().is_ok_and(reserved_repair_filename) {
-                let mut stats = self.read_stats.get();
-                stats.root_missing_reserved_only =
-                    stats.root_missing_reserved_only.saturating_add(1);
-                self.read_stats.set(stats);
                 bail!("scan_index_root_missing_with_shards");
             }
             Ok(())
         })
-    }
-    pub(crate) fn recover_fresh_init(&self) -> Result<()> {
-        match open_at(&self.parent, &self.root_name, libc::O_RDONLY) {
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let dir = match self.payload_directory() {
-            Ok(dir) => Some(dir),
-            Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                None
-            }
-            Err(e) => return Err(e),
-        };
-        if let Some(dir) = &dir {
-            self.refuse_reserved_without_root(dir)?;
-        }
-        let root = self
-            .root_name
-            .to_str()
-            .map_err(|_| anyhow::anyhow!("scan_index_root_name"))?;
-        let stem = root.strip_suffix(".json").unwrap_or(root);
-        let family = stem.strip_suffix("-v2").unwrap_or(stem);
-        let temp_prefix = format!("{root}.storage-tmp-");
-        let mut temps = false;
-        // Validate EVERY parent witness before any deletion. Unrecognized
-        // siblings in this index family are evidence of possible prior state.
-        visit_storage_directory(&self.parent, |name| {
-            let text = name
-                .to_str()
-                .map_err(|_| anyhow::anyhow!("scan_index_prior_state_unknown"))?;
-            if temp_named(text, &temp_prefix) {
-                Stamp::capture(&open_at(&self.parent, name, libc::O_RDONLY)?, true)?;
-                temps = true;
-            } else if text == format!("{root}.v2.sqlite.owner") {
-                Stamp::capture(&open_at(&self.parent, name, libc::O_RDONLY)?, true)?;
-            } else if text == format!("{stem}-upload-progress.lock") {
-                Stamp::capture(&open_at(&self.parent, name, libc::O_RDONLY)?, false)?;
-            } else if text == format!("{stem}.durable-tail") {
-                check_directory(&open_at(
-                    &self.parent,
-                    name,
-                    libc::O_RDONLY | libc::O_DIRECTORY,
-                )?)?;
-            } else if text == format!("{stem}.private-labels") {
-                Stamp::capture(&open_at(&self.parent, name, libc::O_RDONLY)?, true)?;
-            } else if text.starts_with(family)
-                && text != self.objects_name.to_str()?
-                && text != format!("{root}.lock")
-                && text != format!("{stem}.lock")
-            {
-                bail!("scan_index_prior_state_requires_repair");
-            }
-            Ok(())
-        })?;
-        ensure!(
-            !self.prior_root_seen.get(),
-            "scan_index_prior_state_requires_repair"
-        );
-        if let Some(dir) = &dir {
-            visit_storage_directory(dir, |name| {
-                let text = name
-                    .to_str()
-                    .map_err(|_| anyhow::anyhow!("scan_index_orphan_unknown"))?;
-                if reserved_repair_filename(text) {
-                    // A control appearing after the first pass must also stall.
-                    self.refuse_reserved_without_root(dir)?;
-                }
-                let file = open_at(dir, name, libc::O_RDONLY)?;
-                let stamp = Stamp::capture(&file, true)?;
-                if let Some((slot, digest)) = orphan_slot(text) {
-                    self.validate_object(
-                        dir,
-                        &Object {
-                            slot,
-                            generation: 0,
-                            bytes: stamp.bytes,
-                            digest: digest.into(),
-                        },
-                    )?;
-                } else {
-                    ensure!(owned_payload_temp(text), "scan_index_orphan_unknown");
-                }
-                Ok(())
-            })?;
-        }
-        // Existing checkpoint flock excludes concurrent index publication.
-        if let Some(dir) = dir {
-            visit_storage_directory(&dir, |name| {
-                if name.to_str().is_ok_and(reserved_repair_filename) {
-                    return Ok(());
-                }
-                Stamp::capture(&open_at(&dir, name, libc::O_RDONLY)?, true)?;
-                unlink_at(&dir, name)?;
-                Ok(())
-            })?;
-            dir.sync_all()?;
-            ensure!(
-                unsafe {
-                    libc::unlinkat(
-                        self.parent.as_raw_fd(),
-                        self.objects_name.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    )
-                } == 0,
-                "scan_index_orphan_directory"
-            );
-        } else if !temps {
-            return Ok(());
-        }
-        visit_storage_directory(&self.parent, |name| {
-            if name
-                .to_str()
-                .is_ok_and(|name| temp_named(name, &temp_prefix))
-            {
-                Stamp::capture(&open_at(&self.parent, name, libc::O_RDONLY)?, true)?;
-                unlink_at(&self.parent, name)?;
-            }
-            Ok(())
-        })?;
-        self.parent.sync_all()?;
-        let mut stats = self.read_stats.get();
-        stats.scanindex_orphan_init_discarded =
-            stats.scanindex_orphan_init_discarded.saturating_add(1);
-        self.read_stats.set(stats);
-        Ok(())
     }
 }
 
@@ -1790,13 +1493,11 @@ mod repair_filename_tests {
     use super::*;
 
     #[test]
-    fn repair_names_are_exact_and_disjoint_from_slots_and_temps() {
+    fn reserved_repair_names_are_exact_and_disjoint_from_slots() {
         let digest = "a".repeat(64);
         let prior = format!("prior-root-00000000000000000007-{digest}.json");
         for name in [prior.as_str(), "verified-complete.json"] {
             assert!(reserved_repair_filename(name));
-            assert!(orphan_slot(name).is_none());
-            assert!(!owned_payload_temp(name));
         }
         for bad in [
             format!("prior-root-{}-{digest}.json", "0".repeat(19)),

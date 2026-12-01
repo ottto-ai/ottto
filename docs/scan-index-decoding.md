@@ -21,66 +21,19 @@ Intact file owners use inline ranges into the shared raw slot, without a second
 payload allocation. Repairs release the complete charge; output restart admission
 uses that same charge. Oversized
 keys take the counted budget path without allocating a large key buffer.
-Excess damage uses the existing load quarantine or CAS error. The load diagnostic
-names the prior-history gated rebuild; the existing whole-index alarm and lenient_hold_budget_exceeded counter remain.
-If this same checkpoint has a `.corrupt` sibling timestamped within 24 hours,
-the next over-budget load refuses in place instead of rebuilding again. The
-existing backup name supplies the rename timestamp (mtime survives rename);
-no new durable state is added. Future timestamps also block a rebuild, covering
-clock rollback. All same-checkpoint corruption backups conservatively count,
-including syntax and identity-collision quarantines. Syntax/truncation still quarantines on load.
-A paused source reports `scan_index_rebuild_loop` with its automatic retry time
-(`auto_retry_at=`, the newest backup stamp plus 24 hours) in the health
-`clear_condition`. One interactive user Repair from the signed companion
-(token-less `repair`, not dry run) may pass the guard once: the next source load
-strictly decodes the session-identity fields (bindings, deferred holds,
-contract token, owned-start census, stale-family carry, duplicate owners and
-fence flag, current-ledger accepted fingerprints and their per-file incidence,
-plus completed replay and curve generations) from the damaged bytes and
-durably replaces the index with a generation-0 gated rebuild that carries them
-(contract latch set; carried acknowledgements retained per file until that
-file is completely reconstructed through the emission policy, including
-history-held files that never re-parse during a full census; a vanished file
-releases only when pruned at a healthy effective complete terminal), keeps the damaged bytes as `.corrupt.override.`, counts
-`scan_index_rebuild_manual_override` and logs one line. If any of those fields
-cannot be strictly recovered (syntax damage included), the override refuses:
-the source stays paused, the index is untouched, and the successful-override
-cooldown is not spent. A later press returns the same clear refusal without arming or incrementing the
-attempt counter. A compatible load clears that refusal.
-`scan_index_rebuild_override_identity_unrecoverable` is counted, alarmed and
-named in the health `clear_condition`. Syntax damage waits for the 24-hour
-automatic retry: sessions arrive late, not lost.
+Excess damage refuses the read or CAS. Bound collection loads from authenticated
+SQLite custody. If that store cannot open or hydrate, its source holds and reports
+the native recovery status. A route without published custody starts with an
+empty native index. The bounded fence sniff identifies current-format claims;
+files written in older formats supply no graph state. Malformed controls and
+ambiguous duplicate fields still refuse in the detached decoder.
 
-Carried ACK debt is separate from ordinary ACKs: only the original identities
-are retained, so superseded healthy-sibling revisions still prune. Entry and
-byte admission charge file keys, ACK strings, duplicate ledger storage and
-bookkeeping before retention: at most 4,096 combined file/identity slots and
-8 MiB. Admission exhaustion refuses before writing the index or cooldown;
-`scan_index_rebuild_override_carried_ack_budget_exhausted` counts that code
-separately from identity, persistence and cooldown refusals. Content-free
-`scan_index_rebuild_carried_ack_debt_entries` and
-`scan_index_rebuild_carried_ack_debt_bytes` disclose the admitted debt size.
-Each census line reports `retained_carried_entries` and
-`history_held_carried_entries` after finalization. Unknown original incidence stays bounded and retained rather than guessing a
-file or granting new ACKs blanket retention. Releasing a file suppresses its
-already accepted entities and transfers its reconstructed membership to the
-ordinary ACK ledger; a partial commit retires debt only for committed files.
- The witness re-arms the 24-hour guard;
-the 24-hour cooldown is durable per checkpoint and source-wide
-(`<support>/snapshots/<source>-scan-index-rebuild-override.json`, outside every
-destination namespace, so a re-pair does not reset it; future or malformed
-stamps cool; an unreadable Repair stamp counts as absent). A second press inside it returns
-`scan_index_rebuild_override_cooldown`. Verify, automatic retries,
-unattributed loads and token (CLI or agent) Repairs never override. Transcripts
-stay on disk, so a paused source's sessions arrive late, not lost.
-Malformed schema, generation, ledger or monotone controls refuse with the source
-file unchanged. Ambiguous duplicate fields also refuse. Each refused decode
-emits one content-free fixed-category containment line; the future-ledger path
-keeps its existing once-per-source alarm. Recovery requires a compatible decoder
-or reviewed repair that preserves custody. Do not delete the index: that is a
-Missing origin, and forfeits its acceptance and history evidence. A save also checks
-that its output will admit the same holds after restart; if dropping optional
-input would violate that fraction, it refuses with the original file unchanged.
+Previously carried ACK debt remains separate from ordinary ACKs. Each census
+reports retained and history-held carried entries. Unknown original incidence
+keeps its existing ACKs until an exact witness permits retirement. Releasing a
+file suppresses its already accepted entities and transfers reconstructed
+membership to the ordinary ledger. A partial commit retires debt only for the
+files that committed.
 
 CAS uses the same record policies as load. New opaque debt or an
 incompatible negative-state repair found only at CAS requires reload before a
@@ -89,7 +42,7 @@ write. Matching holds permit unrelated commits and retain their exact raw slots.
 This slice covers files, activity, accepted identities, settlement cursor,
 native refusal records, Claude authority refusals, family pending/witness maps,
 and the existing census codec. Other collections retain strict typing and
-non-quarantining refusal until their domain gates are integrated. The canonical
+strict refusal until their domain gates are integrated. The canonical
 Codex key-collision behavior remains unchanged.
 
 The independent money-selection codec must drop/count only a bad file selection,
@@ -105,8 +58,7 @@ state, with no container stack. Main-document nesting above 256 refuses in
 place. Optional census evidence beyond that depth is drained and becomes
 unknown/null as a resource outcome; its size never is, and the census field is
 read whole. Only admitted input
-reaches bounded grammar checks; syntax damage within admitted data retains the
-quarantine rule. The syntax-only census pass neither buffers nor interprets it.
+reaches bounded grammar checks. Syntax damage within admitted data refuses. The syntax-only census pass neither buffers nor interprets it.
 
 Negative repair provenance is one fixed-size digest and count, independent of
 the corpus. The digest sums truncated SHA-256 commitments to field, key and

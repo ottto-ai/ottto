@@ -1259,13 +1259,13 @@ mod tests {
                 .join("a".repeat(64))
                 .join(format!("{}-scan-index-v3.json", source.api_slug()));
             let (_, origin) =
-                ScanIndex::load_for_snapshot_source_with_origin(&path, source, &support).unwrap();
+                ScanIndex::load_for_snapshot_source_with_origin(&path, source).unwrap();
             assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
             let original = "2026-11-12T12:00:00Z";
             record_first_census(&support, source, "destination", original, true).unwrap();
             // Crash after BackfillState's durable save, before any transcript read.
             let (mut index, origin) =
-                ScanIndex::load_for_snapshot_source_with_origin(&path, source, &support).unwrap();
+                ScanIndex::load_for_snapshot_source_with_origin(&path, source).unwrap();
             assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Loaded);
             assert_eq!(index.generation, 0);
             let restored = record_first_census(

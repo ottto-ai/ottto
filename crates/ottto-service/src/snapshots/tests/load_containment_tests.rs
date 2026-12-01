@@ -86,7 +86,7 @@ fn lc_load(scratch: &Path, name: &str, mutate: impl FnOnce(&mut Value)) -> LcLoa
     fs::write(&path, &written).unwrap();
     let before = scan_index_load_drops_for_test();
     let lines_before = scan_index_containment_lines_for_test().len();
-    let result = ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode, scratch);
+    let result = ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode);
     let after = scan_index_load_drops_for_test();
     let lines = scan_index_containment_lines_for_test().split_off(lines_before);
     LcLoad {
@@ -290,8 +290,7 @@ fn load_and_save_refuse_older_ledger_versions_and_keep_bytes() {
             working.save(&load.path).is_err(),
             "a save never overwrites it"
         );
-        let again =
-            ScanIndex::load_for_snapshot_source(&load.path, SnapshotSource::ClaudeCode, &scratch);
+        let again = ScanIndex::load_for_snapshot_source(&load.path, SnapshotSource::ClaudeCode);
         assert!(again.is_err(), "the next cycle refuses it again");
         assert!(load.path.exists(), "the index stays at its path");
         assert_eq!(fs::read(&load.path).unwrap(), load.written);
@@ -373,140 +372,4 @@ fn unbound_semantic_repairs_cannot_replace_the_legacy_input() {
     assert_eq!(repaired.generation, generation);
     assert_eq!(fs::read(&path).unwrap(), raw);
     assert_eq!(lc_corrupt_siblings(&scratch), 0);
-}
-
-/// [behaviour] An unreadable Repair stamp allows one rebuild, then its fresh
-/// stamp enforces the existing cooldown after restart.
-#[cfg(unix)]
-#[test]
-fn unreadable_repair_stamp_allows_one_rebuild() {
-    let scratch = crate::test_scratch::ScratchDir::canonical("load-containment-unreadable-stamp");
-    let parent = scratch.join("a".repeat(64));
-    fs::create_dir_all(&parent).unwrap();
-    let path = parent.join("claude_code-stamp-scan-index.json");
-    let support = scratch.join("support");
-    let source = SnapshotSource::ClaudeCode;
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
-    note_scan_index_rebuild_paused(source, false);
-    let load = || ScanIndex::load_for_snapshot_source_with_origin(&path, source, &support);
-    fs::write(
-        unique_checkpoint_sibling(&path, "corrupt"),
-        b"prior witness",
-    )
-    .unwrap();
-
-    let stamp = scan_index_override_stamp_path(&support, source);
-    fs::create_dir_all(stamp.parent().unwrap()).unwrap();
-    // A self-referencing symlink is unreadable even when tests run as root,
-    // and the normal atomic stamp writer can replace it.
-    std::os::unix::fs::symlink(stamp.file_name().unwrap(), &stamp).unwrap();
-    assert_ne!(
-        fs::read(&stamp).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound
-    );
-    let mut damage = serde_json::to_value(lc_fixture()).unwrap();
-    damage["files"]["excess-held"] = serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)});
-    let damage = serde_json::to_vec(&damage).unwrap();
-    fs::write(&path, &damage).unwrap();
-    assert!(load()
-        .unwrap_err()
-        .downcast_ref::<ScanIndexRebuildLoop>()
-        .is_some());
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Armed
-    );
-    assert_eq!(
-        load().unwrap_err().downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::ReloadRequired)
-    );
-    assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-    let fresh: ScanIndexOverrideStamp = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
-    assert!(fresh.last_override_unix_seconds > 0);
-
-    // A different checkpoint has no override witness, so only the fresh
-    // source-wide stamp can enforce the cooldown after restart.
-    let next_path = parent.join("claude_code-next-scan-index.json");
-    fs::write(
-        unique_checkpoint_sibling(&next_path, "corrupt"),
-        b"prior witness",
-    )
-    .unwrap();
-    fs::write(&next_path, &damage).unwrap();
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
-    assert!(ScanIndex::load_for_snapshot_source_with_origin(&next_path, source, &support).is_err());
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    state_v2::erase_published(&path);
-    note_scan_index_rebuild_paused(source, false);
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
-}
-
-#[test]
-fn repair_publishes_generation_zero_with_exact_accepted_carry_before_collection() {
-    let scratch = crate::test_scratch::ScratchDir::canonical("repair-native-publication");
-    let source = SnapshotSource::ClaudeCode;
-    let parent = scratch.join("a".repeat(64));
-    fs::create_dir_all(&parent).unwrap();
-    let path = parent.join("claude_code-repair-scan-index.json");
-    let support = scratch.join("support");
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
-    note_scan_index_rebuild_paused(source, false);
-    let mut seed = lc_fixture();
-    seed.historical_replay_generation = Some("kept-replay".into());
-    seed.accepted_rebuild_pending_since_unix_seconds = Some(42);
-    seed.accepted_rebuild_last_alarm_unix_seconds = Some(84);
-    seed.upload_context_proof = serde_json::from_value(serde_json::json!({
-        "destination_namespace_hash": "a".repeat(64),
-        "replay_generation": "kept-replay",
-        "entity_stamps": {lc_hex('c'): {"context_fingerprint": lc_hex('c'), "body_witness": lc_hex('d')}}
-    })).unwrap();
-    let mut expected = ScanIndex::default();
-    expected.carry_identity_from(seed.clone()).unwrap();
-    let mut damage = serde_json::to_value(&seed).unwrap();
-    damage["files"]["excess-held"] = serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)});
-    fs::write(&path, serde_json::to_vec(&damage).unwrap()).unwrap();
-    let witness = unique_checkpoint_sibling(&path, "corrupt");
-    fs::write(&witness, b"prior damaged witness").unwrap();
-    let load = || ScanIndex::load_for_snapshot_source_with_origin(&path, source, &support);
-    assert!(load()
-        .unwrap_err()
-        .downcast_ref::<ScanIndexRebuildLoop>()
-        .is_some());
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Armed
-    );
-    assert_eq!(
-        load().unwrap_err().downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::ReloadRequired)
-    );
-    // Restart before any collection save: the only durable graph is the repair publication.
-    state_v2::cold_close_for_test(&path).unwrap();
-    let (index, origin) = load().unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
-    assert!(origin.is_fresh(&index));
-    assert_eq!(index.generation, 0);
-    assert_eq!(
-        index.accepted_rebuild_incidence,
-        expected.accepted_rebuild_incidence
-    );
-    assert_eq!(
-        index.accepted_snapshot_fingerprints,
-        expected.accepted_snapshot_fingerprints
-    );
-    assert_eq!(index.upload_context_proof, expected.upload_context_proof);
-    assert_eq!(
-        index.historical_replay_generation,
-        expected.historical_replay_generation
-    );
-    assert_eq!(index.accepted_rebuild_pending_since_unix_seconds, Some(42));
-    assert_eq!(index.accepted_rebuild_last_alarm_unix_seconds, Some(84));
-    assert!(index.accepted_incidence_pending_census);
-    assert!(witness.exists());
-    state_v2::erase_published(&path);
-    note_scan_index_rebuild_paused(source, false);
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
 }

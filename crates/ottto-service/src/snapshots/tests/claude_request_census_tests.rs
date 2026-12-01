@@ -1307,13 +1307,6 @@ fn census_numeric_overflow_is_isolated_from_load_and_cas() {
                 vec!["good"]
             );
         }
-        let bounded_path = scratch.join(format!("{name}-bounded.json"));
-        std::fs::write(&bounded_path, &json).unwrap();
-        // Integer census fields cannot serialize a non-finite JSON number.
-        e2_pipeline_scan_fixture::assert_import_support_for_test(&bounded_path);
-        e2_pipeline_scan_fixture::assert_import_support_for_test(
-            &scratch.join(format!("{name}.json")),
-        );
     }
 }
 
@@ -1355,8 +1348,6 @@ fn census_past_the_old_raw_byte_limit_loads_whole() {
     );
     assert_eq!(census.get("big").unwrap().request_hashes_for_test(), &[1]);
     assert_eq!(census.hash_total_for_test(), 2);
-    // The hand-added padding field has no released census serializer slot.
-    e2_pipeline_scan_fixture::assert_import_support_for_test(&path);
 }
 
 /// A pre-census shape has no census fields: IgnoredAny consumes their tokens,

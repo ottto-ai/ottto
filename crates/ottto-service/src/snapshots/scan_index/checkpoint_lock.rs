@@ -7,7 +7,6 @@ pub(in crate::snapshots) struct CheckpointLock {
     file: File,
     priority_path: Option<PathBuf>,
     maintenance: bool,
-    pub(in crate::snapshots) custody: bool,
 }
 
 impl CheckpointLock {
@@ -76,7 +75,6 @@ impl CheckpointLock {
             file,
             priority_path: priority.then(|| path.to_owned()),
             maintenance,
-            custody,
         })
     }
 }

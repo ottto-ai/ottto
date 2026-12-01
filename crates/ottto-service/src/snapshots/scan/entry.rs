@@ -441,8 +441,6 @@ pub(in crate::snapshots) enum LoadOrigin {
     /// Decoded and accepted from an opened file.
     Loaded,
     Missing,
-    /// Renamed away as invalid: the path is missing now.
-    Quarantined,
 }
 
 /// What a snapshot-source index load found, outside `snapshots`.
@@ -450,8 +448,6 @@ pub(in crate::snapshots) enum LoadOrigin {
 pub(crate) enum ScanIndexLoadOrigin {
     Loaded,
     Missing,
-    /// Renamed away as invalid and rebuilt empty.
-    Quarantined,
 }
 
 impl From<&LoadOrigin> for ScanIndexLoadOrigin {
@@ -459,13 +455,12 @@ impl From<&LoadOrigin> for ScanIndexLoadOrigin {
         match origin {
             LoadOrigin::Loaded => Self::Loaded,
             LoadOrigin::Missing => Self::Missing,
-            LoadOrigin::Quarantined => Self::Quarantined,
         }
     }
 }
 
 impl ScanIndexLoadOrigin {
-    /// The one fresh/rebuilt-load definition, before replay can advance the
+    /// The one fresh-load definition, before replay can advance the
     /// generation.
     pub(crate) fn is_fresh(self, index: &ScanIndex) -> bool {
         self != Self::Loaded || (index.generation == 0 && index.files.is_empty())

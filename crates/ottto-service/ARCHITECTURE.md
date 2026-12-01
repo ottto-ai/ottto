@@ -560,9 +560,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   through the existing receipt proof on a later listing.
   Codex checks its ownership-affecting sidecar binding before reusing a head; changed
   ownership evidence reconstructs through the counted Full path. Pi stores its usage ledger,
-  totals and fork state on the same Tail seam. Each pass removes the
-  retired restart-record directory beside a scan index (`sampled_scan/retired_records.rs`): counted,
-  retried, never via full erasure.
+  totals and fork state on the same Tail seam. The retired restart-record
+  directory remains part of source erasure.
 - **Workspace observations.** Native completion records a resolved repository binding in the
   session's Workspace fact before staging Tail state. The binding survives restart and directory
   removal; unsuccessful lookups remain unbound and can resolve on later ordinary selected work. Git
@@ -671,24 +670,24 @@ queued unblocked siblings can still advance. Terminal-unhealthy walks use the sc
 retry eligibility. Battery cannot renew this reason; an AC request already issued may wake
 once after unplugging. Clean retirement or bootstrap completion ends this request.
 
-All scan-index saves use SQLite. Legacy JSON is retained only as one-time
-import input. Collection waits for verified publication and adoption. Ordinary
-source passes retry transient import/publication failures; deterministic input
-refusals retain the existing support blocker. Successful authenticated adoption
-clears it. Quarantine and user Repair use the same verified publisher at G=0;
-Repair keeps its identity and accepted-debt carry, witness and cooldown ordering.
+All scan-index saves use SQLite. A bound route with no published native store
+publishes an empty graph at generation zero. The bounded fence sniff
+distinguishes older input from a current-format claim. Publication replaces the
+root with the verified native fence and reports `old_state_ignored` once if an
+old root, shard directory or baseline was present. It leaves those siblings for
+their existing cleanup owners. Collection waits for publication and adoption.
+If a final database lacks its valid fence, the route holds. An authenticated
+store must open and hydrate before collection can proceed.
 
 Between cycles, a published route with an open store and a committed save in
 this process truncates its v1 baseline to zero bytes once the baseline mtime is
 at least 14 days old. It clears the preserved shard files and keeps the shard
-directory. The remaining names still prove prior history. Only unpublished
-import recovery reads the baseline's bytes.
+directory. The remaining names still prove prior history.
 
 The startup sweep truncates ordinary scan-index and upload-progress quarantine
 copies to zero bytes after seven days, measured from the newest name or file
 timestamp. It checks the checkpoint lock, writer liveness, ownership and file
-identity before writing. The names still prove prior history and carry the
-rebuild cooldown timestamps.
+identity before writing. The names still prove prior history.
 
 Snapshot audits start from an empty in-memory graph, finish the traversal in
 memory and aggregate every page. Each invocation reports the complete selected

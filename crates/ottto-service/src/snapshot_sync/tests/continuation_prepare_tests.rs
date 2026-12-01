@@ -76,12 +76,8 @@ impl ContinuationFixture {
 
     fn load(&self) -> (SnapshotUploadProgress, ScanIndex) {
         let source = SnapshotSource::Codex;
-        let (index, _) = ScanIndex::load_for_snapshot_source_with_origin(
-            &self.index_path,
-            source,
-            &self.support_dir,
-        )
-        .unwrap();
+        let (index, _) =
+            ScanIndex::load_for_snapshot_source_with_origin(&self.index_path, source).unwrap();
         let progress = SnapshotUploadProgress::load_for_index(
             &index,
             &self.index_path,
