@@ -29,6 +29,7 @@
 //! so a session whose worktree is removed before the next run still counts
 //! in its repository.
 
+use super::super::discovery::transcript_copy_key;
 use super::super::harvest::{
     agent_source_label, destination_identity, local_harvest_disabled, org_disabled_marker_path,
     read_marker, write_marker,
@@ -1005,14 +1006,6 @@ pub(super) fn index_path(dir: &Path, source: Source) -> PathBuf {
     dir.join(format!("index-{}.json", source.label()))
 }
 
-fn copy_key_text(path: &Path) -> String {
-    super::super::discovery::transcript_copy_key(path)
-        .iter()
-        .map(|part| part.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// Stream directory entries. Unchanged files update their pin in place;
 /// only files needing work retain a path/metadata row after the visit.
 fn walk(
@@ -1064,7 +1057,7 @@ fn walk(
         {
             return;
         }
-        let key = copy_key_text(&path);
+        let key = transcript_copy_key(&path);
         if compressed {
             archived.insert(key);
             return;
@@ -1113,6 +1106,29 @@ fn walk(
         visit(root, &mut callback);
     }
     (found, archived, seen)
+}
+
+/// Pins are keyed by their path's copy key; a pin stored under another key
+/// (an earlier key rule) moves there with its offset. A pin already under
+/// that key wins; the other is forgotten once missing long enough.
+fn key_pins_by_path(index: &mut Index) {
+    let moves: Vec<(String, String)> = index
+        .files
+        .iter()
+        .filter(|(_, pin)| !pin.path.is_empty())
+        .filter_map(|(key, pin)| {
+            let want = transcript_copy_key(Path::new(&pin.path));
+            (!want.is_empty() && want != *key).then(|| (key.clone(), want))
+        })
+        .collect();
+    for (key, want) in moves {
+        if index.files.contains_key(&want) {
+            continue;
+        }
+        if let Some(pin) = index.files.remove(&key) {
+            index.files.insert(want, pin);
+        }
+    }
 }
 
 /// Recover manifest-last commits after a crash with an otherwise valid index.
@@ -1307,6 +1323,7 @@ fn run_source_inner(
         }
     } else if valid {
         stats.pins_rebuilt = reconcile_pins(run, source, &mut index, today, &mut stats);
+        key_pins_by_path(&mut index);
     }
     // The last saved discovery boundary, held at a deferred opening's birth
     // until it can be read. Files born at or after it are new bytes unless

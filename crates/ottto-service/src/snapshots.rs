@@ -1276,10 +1276,8 @@ use sources::codex::line::{
 };
 
 pub(crate) use sources::claude::line::session_artifact_accepted;
-use sources::claude::line::{
-    apply_claude_code_line, claude_fork_line_provenance, claude_response_tool_uses,
-    ClaudeForkLineProvenance,
-};
+use sources::claude::line::{apply_claude_code_line, claude_response_tool_uses};
+pub(crate) use sources::claude::line::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 #[cfg(test)]
 use sources::claude::line::{extract_session_artifacts, parse_artifact_url};
 

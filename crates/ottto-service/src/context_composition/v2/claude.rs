@@ -8,7 +8,8 @@
 //! in the file (and used once), the session id is fixed by the first lines,
 //! an undated line counts on the day it is read, the client's
 //! prompt-snapshot and deferred-tools records are never counted, and copied
-//! history is found by its timestamp, not its record id.
+//! history is found by its `forkedFrom` marker, else by its timestamp, not
+//! its record id.
 
 use super::super::measure::{basename_stem, python_json_dumps, serialize_attachment};
 use super::super::IMAGE_NOMINAL_TOKENS;
@@ -22,6 +23,7 @@ use super::file::LineSink;
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, KindsVersion, LineCtx, Part, Verdict,
 };
+use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 use serde_json::Value;
 use std::path::Path;
 
@@ -56,6 +58,18 @@ pub(super) fn head_identity(lines: &[&str], path: &Path) -> (String, bool) {
     (canonical, is_sub)
 }
 
+/// The main reader's verdict on a record's `forkedFrom` marker.
+fn fork_provenance(marker: Raw) -> ClaudeForkLineProvenance {
+    let Some(value) = marker.value() else {
+        return ClaudeForkLineProvenance::None;
+    };
+    let record = Value::Object(serde_json::Map::from_iter([(
+        "forkedFrom".to_owned(),
+        value,
+    )]));
+    claude_fork_line_provenance(&record)
+}
+
 /// Handle one Claude Code line.
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     if claude_never_counted(line) {
@@ -82,6 +96,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         out.stats.bad_lines += 1;
         return;
     };
+    // A malformed fork marker leaves the record's origin unknown: skipped.
+    let fork = fork_provenance(view.forked_from);
+    if fork == ClaudeForkLineProvenance::Invalid {
+        out.stats.bad_lines += 1;
+        return;
+    }
     out.stats.lines += 1;
 
     let ts = line_timestamp(view.timestamp, view.ts);
@@ -91,13 +111,15 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let line_type = view.kind.str();
     let line_type = line_type.as_deref().unwrap_or("");
 
-    // A resume or fork copies earlier records with their original
-    // timestamps; a record dated before this transcript was born entered
+    // A branch or fork stamps each record it copies with `forkedFrom`. A
+    // copy without the marker (a resume, a restored file) keeps its original
+    // timestamp: a record dated before this transcript was born entered
     // context where it was first written.
-    let copied = matches!(
-        (ts_secs, out.copied_before),
-        (Some(ts), Some(before)) if ts < before
-    );
+    let copied = fork == ClaudeForkLineProvenance::Inherited
+        || matches!(
+            (ts_secs, out.copied_before),
+            (Some(ts), Some(before)) if ts < before
+        );
     if copied {
         state.copied_lines += 1;
     } else {
