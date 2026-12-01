@@ -99,18 +99,24 @@ fn bound_load_replaces_old_root_once_and_holds_if_its_fence_is_lost() {
     drop(loaded);
     fs::write(&root, &old).unwrap();
     // The first load's commits may still sit in the log, which the hold's
-    // session close would fold into the file. Fold them first from a separate
-    // connection, so the bytes below are the whole store before the hold.
+    // session close folds into the file. The baseline is a copy of the store
+    // and its log, folded by a completed checkpoint before the hold.
+    let copy = s.0.join("expected.sqlite");
+    fs::copy(&database, &copy).unwrap();
+    let log = root.with_extension("json.v2.sqlite-wal");
+    if log.exists() {
+        fs::copy(&log, s.0.join("expected.sqlite-wal")).unwrap();
+    }
     {
-        let conn = rusqlite::Connection::open(&database).unwrap();
-        let (busy, log, done): (i64, i64, i64) = conn
+        let conn = rusqlite::Connection::open(&copy).unwrap();
+        let checkpoint: (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .unwrap();
-        assert_eq!((busy, log), (0, done), "the checkpoint completed");
+        assert_eq!(checkpoint, (0, 0, 0), "the checkpoint completed");
     }
-    let before = fs::read(&database).unwrap();
+    let before = fs::read(&copy).unwrap();
     let error = ScanIndex::load(&root).unwrap_err();
     assert!(format!("{error:#}").contains("state_v2_fence_lost"));
     assert_eq!(fs::read(&root).unwrap(), old);
