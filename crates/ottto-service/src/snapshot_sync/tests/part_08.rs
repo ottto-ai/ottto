@@ -251,7 +251,7 @@ fn prepare_codex_union_fixture(root: &Path, index: &mut ScanIndex) -> SourceScan
         SnapshotUploadPolicy::default(),
     );
     for item in &mut scan.snapshots {
-        prepare_snapshot_cache_for_upload(item, &test_upload_progress(), false, false);
+        prepare_snapshot_cache_for_upload(item, &test_upload_progress(), false);
     }
     finalize_scan_after_policy(SnapshotSource::Codex, &mut scan, index);
     scan
@@ -362,7 +362,8 @@ fn codex_union_native_transport_restart(priority: bool, lose_member_after_ack: b
     let ack = serde_json::json!({"accepted":1,"sessions_reconciled":1,"session_ids":[],"disabled":false,
         "disabled_reason":null,"entity_ack_contract":"snapshot_entity_ack:v1","accepted_entities":[{
             "source_session_id":representative.source_session_id,"snapshot_fingerprint":representative.snapshot_fingerprint,
-            "occurrence_count":1,"body_witness_version":version,"body_witness_digest":snapshot_upload_body_witness(representative)}],
+            "occurrence_count":1,"body_witness_version":version,
+            "body_witness_digest":version.map(|_| snapshot_upload_body_witness(representative))}],
         "unchanged_entities":[],"rejected_entities":[],"conflict_entities":[]}).to_string();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -693,7 +694,6 @@ impl SameSourceAckFixture {
                     item,
                     progress,
                     true,
-                    false,
                     &crate::snapshots::ClaudeUsageAuthorityDisposition::default(),
                 )
             },
@@ -1211,17 +1211,7 @@ fn v2_progress_above_old_bound_uploads_receipts_and_recovers_exactly() {
             event_ids(&c_state).is_subset(&reopened_ids),
             "the reopened patch repeats C's accepted event ids"
         );
-        // Its retained head means no missing-head deferral and no probe.
-        assert!(capture_deferred_cache_head_identities(
-            SnapshotSource::Codex,
-            &f.items,
-            &f.progress,
-            true,
-            true,
-            &crate::snapshots::ClaudeUsageAuthorityDisposition::default()
-        )
-        .is_empty());
-        prepare_snapshot_cache_for_upload(&mut f.items[0], &f.progress, true, true);
+        prepare_snapshot_cache_for_upload(&mut f.items[0], &f.progress, true);
         assert_eq!(f.items[0].cache_base_head_etag, Some("c".repeat(64)));
         assert!(f.items[0].cache_observations.is_some());
         let reopened = f.items[0].clone();

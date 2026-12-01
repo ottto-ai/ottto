@@ -373,13 +373,7 @@ impl PipelineFixture {
             &mut scan,
             &mut index,
             |snapshot| {
-                effective_snapshot_upload_body_witness(
-                    snapshot,
-                    &progress,
-                    false,
-                    false,
-                    &disposition,
-                )
+                effective_snapshot_upload_body_witness(snapshot, &progress, false, &disposition)
             },
         );
         before_classify(&mut index);

@@ -3,17 +3,16 @@
 use super::SnapshotUploadPolicy;
 use serde_json::{json, Value};
 
-/// Every input of the delivery context: the five settings, the attribution
-/// key, the cache capability and the copy-unproven capability.
+/// The delivery-context inputs these tests flip: five settings, the attribution
+/// key and the cache capability.
 #[derive(Clone, Copy)]
 pub(crate) struct Mode {
     pub(crate) policy: SnapshotUploadPolicy,
     pub(crate) key: u8,
     pub(crate) cache: bool,
-    pub(crate) copy: bool,
 }
 pub(crate) type Flip = (&'static str, fn(&mut Mode));
-pub(crate) const FLIPS: [Flip; 8] = [
+pub(crate) const FLIPS: [Flip; 7] = [
     ("titles", |m| flip(&mut m.policy.session_titles_enabled)),
     ("workspace", |m| {
         flip(&mut m.policy.workspace_labels_enabled)
@@ -27,7 +26,6 @@ pub(crate) const FLIPS: [Flip; 8] = [
     }),
     ("key", |m| m.key ^= 1),
     ("cache", |m| flip(&mut m.cache)),
-    ("copy", |m| flip(&mut m.copy)),
 ];
 fn flip(value: &mut bool) {
     *value = !*value;

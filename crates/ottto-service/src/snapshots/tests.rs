@@ -6801,7 +6801,6 @@ pub(super) fn sample_session_artifact_item() -> SnapshotItem {
         removed_usage: None,
         telemetry_owned_complete: None,
         resolver_conflict_count: None,
-        copy_unproven_counts: None,
         claude_money: None,
         session_account_evidence: None,
         claude_usage_request_ids: BTreeSet::new(),
@@ -11479,8 +11478,6 @@ fn paired_creator_cache_wire_corpus_matches_exact_ack() {
                     crate::snapshot_client::SnapshotBatchResponse {
                         conflict_rescans: Default::default(),
                         accepted: 1,
-                        sessions_reconciled: 0,
-                        session_ids: vec![],
                         disabled: false,
                         disabled_reason: None,
                         entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -12977,8 +12974,6 @@ fn claude_original_carrier_source_generated_wire_corpus() {
                     crate::snapshot_client::SnapshotBatchResponse {
                         conflict_rescans: Default::default(),
                         accepted: 1,
-                        sessions_reconciled: 0,
-                        session_ids: vec![],
                         disabled: false,
                         disabled_reason: None,
                         entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -19370,7 +19365,6 @@ fn v6_snapshot_batch_matches_backend_contract() {
     let vertex_row = SnapshotModelUsage {
         evidence_ref: None,
         identity_parts: None,
-        copy_unproven: false,
         model: "claude-opus-4-7".to_string(),
         input_tokens: 100,
         output_tokens: 40,
@@ -19474,7 +19468,6 @@ fn v6_snapshot_batch_matches_backend_contract() {
         removed_usage: None,
         telemetry_owned_complete: None,
         resolver_conflict_count: None,
-        copy_unproven_counts: None,
         claude_money: None,
         session_account_evidence: None,
         claude_usage_request_ids: BTreeSet::new(),
@@ -21132,8 +21125,6 @@ fn codex_creator_upload_privacy_and_exact_ack_preserve_hashes_only() {
     let response = |version, digest| crate::snapshot_client::SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: 1,
-        sessions_reconciled: 0,
-        session_ids: vec![],
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -21215,7 +21206,6 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
     let row = SnapshotModelUsage {
         evidence_ref: None,
         identity_parts: None,
-        copy_unproven: false,
         model: "claude-opus-4-7".to_string(),
         input_tokens: 100,
         output_tokens: 40,
@@ -21272,7 +21262,6 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
             removed_usage: None,
             telemetry_owned_complete: None,
             resolver_conflict_count: None,
-            copy_unproven_counts: None,
             claude_money: None,
             session_account_evidence: None,
             claude_usage_request_ids: BTreeSet::new(),

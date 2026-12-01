@@ -808,9 +808,6 @@ pub struct ActivityHintResponse {
     /// cache contract above. Missing/null/unknown never marks a patch.
     #[serde(default)]
     pub cache_full_replacement_contract: Option<String>,
-    /// Provisional class-N copy disclosure contract. Missing/null/unknown OFF.
-    #[serde(default)]
-    pub copy_unproven_contract: Option<String>,
     /// Receiver item limit; decoded tolerantly by `decode_activity_hint`.
     #[serde(skip_deserializing)]
     pub max_snapshot_item_bytes: Option<u64>,
@@ -823,9 +820,6 @@ pub struct ActivityHintResponse {
     /// Additive head-CAS capability; absent stays disabled.
     #[serde(default)]
     pub snapshot_head_cas_enabled: bool,
-    /// Existing server mandate: ordinary bootstrap may not bypass required CAS.
-    #[serde(default)]
-    pub snapshot_head_cas_required: bool,
     /// Backend admission of the `census_residue` collector error code
     /// (`CENSUS_RESIDUE_STATUS_CONTRACT`). The backend's error-code set is a
     /// closed list and its forward tolerance covers unknown FIELDS, never
@@ -837,12 +831,6 @@ pub struct ActivityHintResponse {
     /// which every backend accepts.
     #[serde(default)]
     pub census_residue_status_contract: Option<String>,
-    /// Retired per-account cohort token for contract-5 request identity rows.
-    /// Contract 5 is always on for Claude Code, so this daemon decodes the
-    /// field for compatibility and never reads it; the server keeps sending
-    /// it for permit-era daemons.
-    #[serde(default)]
-    pub session_request_identity_contract: Option<String>,
     /// Codex only: the user's "List my Codex cloud tasks" setting as this
     /// server resolves it. An older server omits it, which means off. This
     /// and the next one are set only by `decode_activity_hint`, tolerantly:
@@ -891,8 +879,6 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SnapshotBatchResponse {
     pub accepted: u64,
-    pub sessions_reconciled: u64,
-    pub session_ids: Vec<String>,
     pub disabled: bool,
     pub disabled_reason: Option<String>,
     #[serde(default)]
@@ -1119,8 +1105,7 @@ impl SnapshotBatchResponse {
         Err(SnapshotAckRejected { reason })
     }
 
-    /// Reject malformed, short, duplicated, foreign, overlapping, or partial
-    /// ACKs before any local checkpoint can advance.
+    #[cfg(test)]
     pub fn validate_entity_ack(
         &self,
         request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
@@ -1128,6 +1113,8 @@ impl SnapshotBatchResponse {
         self.validate_entity_ack_with_head_cas(request, false)
     }
 
+    /// Reject malformed, short, duplicated, foreign, overlapping, or partial
+    /// ACKs before any local checkpoint can advance.
     pub fn validate_entity_ack_with_head_cas(
         &self,
         request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
@@ -2504,19 +2491,23 @@ impl SnapshotApiClient {
                 let server_request_id = response.header("X-Request-ID").map(str::to_string);
                 match response.into_json::<SnapshotBatchResponse>() {
                     Ok(response) => {
+                        // The one validation of this ACK. The receipt records
+                        // every decoded reply; its private evidence, the
+                        // composition verdicts and the caller's checkpoint
+                        // all require a valid ACK.
+                        let ack =
+                            response.validate_entity_ack_with_head_cas(request, enforce_head_cas);
                         self.record_batch_success(
                             request,
                             status,
                             server_request_id.as_deref(),
                             &response,
-                            enforce_head_cas,
+                            ack.is_ok().then_some(enforce_head_cas),
                         );
-                        self.record_composition_start_verdicts(
-                            request,
-                            &response,
-                            enforce_head_cas,
-                        );
-                        Ok(response)
+                        if ack.is_ok() {
+                            self.record_composition_start_verdicts(request, &response);
+                        }
+                        ack.map(|()| response)
                     }
                     Err(_) => {
                         self.record_batch_http_failure(
@@ -2609,11 +2600,11 @@ impl SnapshotApiClient {
         }
     }
 
+    /// Only for an ACK the caller has validated.
     fn record_composition_start_verdicts(
         &self,
         request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
         response: &SnapshotBatchResponse,
-        enforce_head_cas: bool,
     ) {
         let Some(support) = self.receipt_state_dir.as_deref() else {
             return;
@@ -2626,11 +2617,7 @@ impl SnapshotApiClient {
             &self.api_base_url,
             &request.machine_id,
         );
-        if response.disabled
-            || response
-                .validate_entity_ack_with_head_cas(request, enforce_head_cas)
-                .is_err()
-        {
+        if response.disabled {
             return;
         }
         // This is the final folded, budget-trimmed wire item. A well-formed
@@ -2674,7 +2661,8 @@ impl SnapshotApiClient {
         status: u16,
         server_request_id: Option<&str>,
         response: &SnapshotBatchResponse,
-        enforce_head_cas: bool,
+        // `Some(head CAS)` only for a validated ACK: private evidence needs one.
+        validated_head_cas: Option<bool>,
     ) {
         let Some(state_dir) = self.receipt_state_dir.as_deref() else {
             return;
@@ -2693,13 +2681,9 @@ impl SnapshotApiClient {
             &self.receipt_context,
             self.receipt_destination_namespace
                 .as_deref()
-                .map(|namespace| {
-                    (
-                        request,
-                        namespace,
-                        api_destination_hash.as_str(),
-                        enforce_head_cas,
-                    )
+                .zip(validated_head_cas)
+                .map(|(namespace, head_cas)| {
+                    (request, namespace, api_destination_hash.as_str(), head_cas)
                 }),
         )
         .is_err()
@@ -3741,38 +3725,17 @@ mod tests {
         );
     }
 
+    /// [format] The daemon no longer reads these retired capabilities; a
+    /// server that still sends any of them decodes as before.
     #[test]
-    fn copy_unproven_capability_defaults_off_and_requires_exact_contract() {
-        for extra in [
-            "",
-            r#", "copy_unproven_contract":null"#,
-            r#", "copy_unproven_contract":"unknown""#,
-        ] {
-            let hint: ActivityHintResponse =
-                serde_json::from_str(&activity_hint_json(extra)).unwrap();
-            assert_ne!(
-                hint.copy_unproven_contract.as_deref(),
-                Some("copy_unproven:v1")
-            );
-        }
-        let hint: ActivityHintResponse = serde_json::from_str(&activity_hint_json(
-            r#", "copy_unproven_contract":"copy_unproven:v1""#,
-        ))
-        .unwrap();
-        assert_eq!(
-            hint.copy_unproven_contract.as_deref(),
-            Some("copy_unproven:v1")
-        );
-    }
-
-    /// The daemon no longer reads the retained-identity capability; a server
-    /// that still sends it decodes as before.
-    #[test]
-    fn removed_identity_retained_capability_still_decodes() {
+    fn removed_capabilities_still_decode() {
         for extra in [
             "",
             r#", "session_request_identity_retained_contract":null"#,
             r#", "session_request_identity_retained_contract":"session_request_identity_retained:v1""#,
+            r#", "snapshot_head_cas_required":true"#,
+            r#", "copy_unproven_contract":"copy_unproven:v1""#,
+            r#", "session_request_identity_contract":"session_request_identity:v1""#,
         ] {
             serde_json::from_str::<ActivityHintResponse>(&activity_hint_json(extra)).unwrap();
         }
@@ -4798,8 +4761,6 @@ mod tests {
         SnapshotBatchResponse {
             conflict_rescans: Default::default(),
             accepted,
-            sessions_reconciled: 0,
-            session_ids: Vec::new(),
             disabled: false,
             disabled_reason: None,
             entity_ack_contract: Some(SNAPSHOT_ENTITY_ACK_CONTRACT.to_string()),
@@ -5070,11 +5031,11 @@ mod tests {
             1,
         ));
         conflict.validate_entity_ack(&request).unwrap();
-        client.record_composition_start_verdicts(&request, &conflict, false);
+        client.record_composition_start_verdicts(&request, &conflict);
         assert_eq!(get(), StartVerdict::NotMeasured);
         let mut disabled = entity_ack(0, vec![]);
         disabled.disabled = true;
-        client.record_composition_start_verdicts(&request, &disabled, false);
+        client.record_composition_start_verdicts(&request, &disabled);
         assert_eq!(get(), StartVerdict::NotMeasured);
         let accepted = entity_ack(
             1,
@@ -5085,13 +5046,13 @@ mod tests {
             )],
         );
         accepted.validate_entity_ack(&request).unwrap();
-        client.record_composition_start_verdicts(&request, &accepted, false);
+        client.record_composition_start_verdicts(&request, &accepted);
         assert_eq!(get(), StartVerdict::Measured);
         // A later final-body clear (including a payload-budget clear) must
         // replace the verdict, not retain the earlier folded start.
         let mut cleared = request.clone();
         cleared.snapshots[0].session_start = None;
-        client.record_composition_start_verdicts(&cleared, &accepted, false);
+        client.record_composition_start_verdicts(&cleared, &accepted);
         assert_eq!(get(), StartVerdict::NotMeasured);
         std::fs::remove_dir_all(support).unwrap();
     }
@@ -5264,7 +5225,12 @@ mod tests {
                 Some(LocalAccountState::Connected),
             );
         client.upload_batch("relay", &request, false).unwrap();
-        client.upload_batch("relay", &request, false).unwrap();
+        // A decoded but invalid ACK keeps its receipt and is refused.
+        assert!(client
+            .upload_batch("relay", &request, false)
+            .unwrap_err()
+            .downcast_ref::<SnapshotAckRejected>()
+            .is_some());
         for status in [408, 429] {
             let error = client.upload_batch("relay", &request, false).unwrap_err();
             assert_eq!(error.downcast_ref::<UploadShed>().unwrap().status, status);
@@ -5586,7 +5552,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, copy_unproven_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, snapshot_head_cas_required, census_residue_status_contract, session_request_identity_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

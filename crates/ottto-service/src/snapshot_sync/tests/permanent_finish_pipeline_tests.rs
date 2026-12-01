@@ -830,7 +830,7 @@ pub(in crate::snapshot_sync) fn prepare_counted_cap_body_for_test(
     if at_item_cap {
         item.session_display_name = Some(String::new());
         let mut wire = item.clone();
-        prepare_snapshot_cache_for_upload(&mut wire, &test_upload_progress(), false, false);
+        prepare_snapshot_cache_for_upload(&mut wire, &test_upload_progress(), false);
         let request = snapshot_batch_request(
             source,
             "otm_test",

@@ -788,7 +788,6 @@ fn refuse_original(items: &[SnapshotItem], progress: &mut SnapshotUploadProgress
     let (result, _, _) = upload(std::slice::from_ref(original), progress, |batch| {
         let mut response = ack(batch)?;
         response.accepted = 0;
-        response.sessions_reconciled = 0;
         response.accepted_entities.clear();
         response.rejected_entities = vec![serde_json::from_value(json!({
             "source_session_id": ROOT, "snapshot_fingerprint": original.snapshot_fingerprint,

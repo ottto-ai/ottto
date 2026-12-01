@@ -537,7 +537,7 @@ impl SnapshotUploadProgress {
         item: &SnapshotItem,
         groups: &BTreeMap<String, (String, String, &BTreeSet<String>)>,
         actually_deferred: bool,
-    ) -> Result<bool> {
+    ) -> bool {
         self.record_pending_cache_head_identity(
             item.source_file_fingerprint.as_ref(),
             &item.snapshot_fingerprint,
@@ -554,35 +554,17 @@ impl SnapshotUploadProgress {
         session: &str,
         groups: &BTreeMap<String, (String, String, &BTreeSet<String>)>,
         actually_deferred: bool,
-    ) -> Result<bool> {
-        let invalid_binding = || {
-            anyhow::Error::new(SnapshotLocalStateRejected {
-                operation: "bind deferred cache head to current file entities",
-            })
+    ) -> bool {
+        // A patch without an exact current-file binding records nothing.
+        let Some((file, (index_key, group, entities))) =
+            source_file_fingerprint.and_then(|file| Some((file, groups.get(file)?)))
+        else {
+            return false;
         };
-        let Some(file) = source_file_fingerprint else {
-            return if actually_deferred {
-                Err(invalid_binding())
-            } else {
-                Ok(false)
-            };
-        };
-        let Some((index_key, group, entities)) = groups.get(file) else {
-            return if actually_deferred {
-                Err(invalid_binding())
-            } else {
-                Ok(false)
-            };
-        };
-        if !entities.contains(fingerprint) {
-            return if actually_deferred {
-                Err(invalid_binding())
-            } else {
-                Ok(false)
-            };
-        }
-        if !actually_deferred && !self.pending_cache_heads.contains_key(index_key) {
-            return Ok(false);
+        if !entities.contains(fingerprint)
+            || (!actually_deferred && !self.pending_cache_heads.contains_key(index_key))
+        {
+            return false;
         }
         let mut changed = false;
         let pending = self
@@ -613,7 +595,7 @@ impl SnapshotUploadProgress {
             .insert(fingerprint.to_owned(), session.to_owned())
             .as_deref()
             != Some(session);
-        Ok(changed)
+        changed
     }
 
     pub(super) fn rearm_held_probe_witness_files(&self, index: &mut ScanIndex) -> usize {

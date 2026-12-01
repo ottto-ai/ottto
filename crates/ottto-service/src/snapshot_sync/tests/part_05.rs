@@ -365,9 +365,7 @@ fn http_request_complete(request: &[u8]) -> bool {
 fn unchanged_head_answer_progress() -> (ScanIndex, SnapshotItem, SnapshotUploadProgress, String) {
     let (index, mut item) = pending_head_index_item();
     let mut progress = test_upload_progress();
-    progress
-        .record_pending_cache_head(&item, &cache_head_file_groups(&index), true)
-        .unwrap();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     let session = cache_session_key(&item.source_session_id);
     let head = "e".repeat(64);
     progress
