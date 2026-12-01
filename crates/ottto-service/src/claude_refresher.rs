@@ -198,9 +198,6 @@ pub(crate) fn maybe_refresh(
     live: &ClaudeLiveLogin,
     enabled: bool,
 ) -> RefreshDecision {
-    if let Some(line) = needs_login_transition(slot_id, live) {
-        eprintln!("{line}");
-    }
     maybe_refresh_with(
         slot_id,
         slot,
@@ -242,18 +239,33 @@ fn needs_login_reason(live: &ClaudeLiveLogin) -> Option<Option<&'static str>> {
     }
 }
 
-/// One log line when a login moves into needs-login (or is first seen
+/// Log one line when a login moves into needs-login (or is first seen
 /// there after a daemon start) and one when it is usable again; nothing on
-/// the passes in between. Names the login by the first 8 hex digits of SHA-256 of its
-/// slot id.
+/// the passes in between, nor when only the reason changes. Called from the
+/// pass's one local read of each login, whatever the network switch or
+/// owner rule then decide.
+pub(crate) fn log_needs_login_transition(slot_id: &str, live: &ClaudeLiveLogin) {
+    if let Some(line) = needs_login_transition(slot_id, live) {
+        eprintln!("{line}");
+    }
+}
+
+/// The line [`log_needs_login_transition`] writes, if any. Names the login
+/// by the first 8 hex digits of SHA-256 of its slot id.
 fn needs_login_transition(slot_id: &str, live: &ClaudeLiveLogin) -> Option<String> {
     let reason = needs_login_reason(live)?;
-    let previous = NEEDS_LOGIN
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(slot_id.to_string(), reason)
-        .flatten();
+    let previous = {
+        let mut seen = NEEDS_LOGIN
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = seen.get(slot_id).copied().flatten();
+        // Keep the reason it entered with until it leaves.
+        if previous.is_none() || reason.is_none() {
+            seen.insert(slot_id.to_string(), reason);
+        }
+        previous
+    };
     let digest = <sha2::Sha256 as sha2::Digest>::digest(slot_id.as_bytes());
     let target = crate::hex::LowerHex(&digest[..4]);
     match (previous, reason) {
@@ -262,9 +274,6 @@ fn needs_login_transition(slot_id: &str, live: &ClaudeLiveLogin) -> Option<Strin
         )),
         (Some(previous), None) => Some(format!(
             "claude_login needs_login=left target={target} was={previous}"
-        )),
-        (Some(previous), Some(reason)) if previous != reason => Some(format!(
-            "claude_login needs_login=entered target={target} reason={reason} was={previous}"
         )),
         _ => None,
     }
@@ -724,22 +733,17 @@ mod tests {
                 None
             );
         }
-        // A different reason is a new line.
+        // A different reason while still waiting is no new line.
         expired
             .metadata
             .as_mut()
             .expect("metadata")
             .has_refresh_token = false;
-        assert_eq!(
-            needs_login_transition(slot_id, &expired).as_deref(),
-            Some(&*format!(
-                "claude_login needs_login=entered target={target} reason=no_refresh_token was=deadline_passed"
-            ))
-        );
+        assert_eq!(needs_login_transition(slot_id, &expired), None);
         assert_eq!(
             needs_login_transition(slot_id, &usable).as_deref(),
             Some(&*format!(
-                "claude_login needs_login=left target={target} was=no_refresh_token"
+                "claude_login needs_login=left target={target} was=deadline_passed"
             ))
         );
         assert_eq!(needs_login_transition(slot_id, &usable), None);

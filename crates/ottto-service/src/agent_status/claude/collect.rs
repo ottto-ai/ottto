@@ -771,6 +771,7 @@ pub(in crate::agent_status) fn collect_claude_status(
     let local = read_claude_slot_locally(&ClaudeConfigDirSlot::Default);
     let mut login_state = local.state;
     let default_live = local.live_login();
+    crate::claude_refresher::log_needs_login_transition("default", &default_live);
     // "Keep my Claude accounts signed in": the default login gets the same
     // single waiting background refresh as registered slots.
     let refresh = if claude_oauth_usage_network_disabled() {

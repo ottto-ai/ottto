@@ -413,7 +413,9 @@ waits for the customer to sign in again. The daemon log then gets one
 `claude_login needs_login=entered` line for that login (target: the first 8
 hex digits of SHA-256 of its slot id; reason `deadline_passed`,
 `no_refresh_token` or `signed_out_by_cli`), and one `needs_login=left` line
-once it is usable again; the passes in between log nothing. The last state is
+once it is usable again; the passes in between, and a change of reason while
+it waits, log nothing. Each pass's local read logs it, also while background
+reads are off. The last state is
 kept in memory only, so a daemon restart logs a login still waiting once. The
 default login's
 `claude_relogin_approaching` diagnostic carries that login's account and
