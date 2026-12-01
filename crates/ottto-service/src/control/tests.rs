@@ -13612,6 +13612,49 @@ fn expired_setup_run_token_maps_to_reconnect_required_verification() {
     assert_eq!(result.message.code, "setup_run_token_expired");
 }
 
+/// [behaviour] Pi Repair keeps its ordinary plan: the token-authorized CLI
+/// press names the provider re-auth, and a companion dry run only proposes.
+#[test]
+#[serial]
+fn pi_repair_names_provider_reauth_and_a_companion_dry_run_proposes() {
+    let _lock = lock_backend_test_env();
+    let root = control_test_root("repair-pi-ordinary-plan");
+    let _home_guard = EnvVarGuard::set_path("HOME", &root);
+    let daemon = daemon();
+    let repair = |token: Option<&str>,
+                  client_kind: LocalClientKind,
+                  dry_run: bool,
+                  peer: Option<LocalClientPeer>| {
+        let response = handle_request_with_peer(
+            &daemon,
+            LocalControlRequest {
+                request_id: "req_repair_pi".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                token: token.map(str::to_string),
+                client_kind: Some(client_kind),
+                client_install_owner: None,
+                command: LocalControlCommand::Repair {
+                    source: SourceKind::Pi,
+                    dry_run,
+                },
+            },
+            peer,
+        );
+        assert!(response.ok, "{response:?}");
+        serde_json::from_value::<RepairPlan>(response.payload.expect("payload"))
+            .expect("repair plan")
+    };
+    let cli = repair(Some("token"), LocalClientKind::Cli, false, None);
+    assert_eq!(cli.authority.message.code, "pi_provider_reauth_required");
+    let proposed = repair(
+        None,
+        LocalClientKind::CompanionApp,
+        true,
+        Some(LocalClientPeer::trusted_for_tests()),
+    );
+    assert_eq!(proposed.status, RepairPlanStatus::Proposed);
+}
+
 #[test]
 #[serial]
 fn daemon_internal_is_never_a_request_caller_and_is_refused_beyond_verification() {

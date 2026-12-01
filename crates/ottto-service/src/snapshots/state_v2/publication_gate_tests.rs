@@ -1,6 +1,6 @@
 //! Collection admission and same-process publication recovery over synthetic input.
 use super::*;
-use crate::snapshots::{ScanIndexLoadOrigin, SnapshotSource};
+use crate::snapshots::{self as s, ScanIndexLoadOrigin, SnapshotSource};
 
 const SOURCES: [SnapshotSource; 3] = [
     SnapshotSource::ClaudeCode,
@@ -140,7 +140,10 @@ fn interrupted_fresh_publication_recovers_and_keeps_the_first_save() {
             assert_eq!(index.generation, 1);
             drop(index);
             cold_close_for_test(&f.path).unwrap();
-            let index = ScanIndex::load(&f.path).unwrap();
+            let (index, origin) =
+                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source).unwrap();
+            assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
+            assert!(!origin.is_fresh(&index), "a saved route is no longer fresh");
             assert_eq!(
                 index.historical_replay_generation.as_deref(),
                 Some("saved-replay")

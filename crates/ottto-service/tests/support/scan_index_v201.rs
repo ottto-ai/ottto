@@ -85,7 +85,8 @@ fn detached_decoder_preserves_missing_renamed_syntax_and_version_behavior() {
 fn bound_load_replaces_old_root_once_and_holds_if_its_fence_is_lost() {
     use ottto_service::snapshots::ScanIndex;
     let s = Scratch::new();
-    let namespace = s.0.join("b".repeat(64));
+    // Native publication refuses a symlinked ancestor, as a temp dir can be.
+    let namespace = fs::canonicalize(&s.0).unwrap().join("b".repeat(64));
     fs::create_dir(&namespace).unwrap();
     let root = namespace.join("claude_code-scan-index.json");
     let mut index = ScanIndex::default();
