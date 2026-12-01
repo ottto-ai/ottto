@@ -688,14 +688,7 @@ fn contract_read_cap(outcome: InterruptedOutcome) {
                         },
                         |state| state.save_fixture(&fixture.retained.progress_path),
                     );
-                    assert_eq!(
-                        result.unwrap(),
-                        ResumableUploadResult::Deferred {
-                            count: 1,
-                            isolated: 1,
-                            identity_503: 0
-                        }
-                    );
+                    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
                     assert_eq!(accepted, 0);
                 }
             }

@@ -522,15 +522,7 @@ fn codex_union_native_transport_restart(priority: bool, lose_member_after_ack: b
 fn same_source_fixture_ack(
     items: &[&SnapshotItem],
 ) -> Result<crate::snapshot_client::SnapshotBatchResponse> {
-    integrated_ack(&SnapshotBatchRequest {
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        source: "codex".into(),
-        machine_id: "a".repeat(64),
-        collector_version: Some(collector_version()),
-        snapshots: items.to_vec(),
-        upload_policy: SnapshotUploadPolicy::default(),
-        client_report: crate::client_report::ClientReport::empty(),
-    })
+    integrated_ack(&codex_batch_request(items.to_vec()))
 }
 
 /// The fixture ACK on the production head-CAS contract: a cache-bearing
@@ -541,15 +533,7 @@ fn head_cas_fixture_ack(
     enforce_head_cas: bool,
     head: &str,
 ) -> Result<crate::snapshot_client::SnapshotBatchResponse> {
-    let request = SnapshotBatchRequest {
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        source: "codex".into(),
-        machine_id: "a".repeat(64),
-        collector_version: Some(collector_version()),
-        snapshots: items.to_vec(),
-        upload_policy: SnapshotUploadPolicy::default(),
-        client_report: crate::client_report::ClientReport::empty(),
-    };
+    let request = codex_batch_request(items.to_vec());
     let headed = enforce_head_cas
         || request
             .snapshots
@@ -839,15 +823,7 @@ fn codex_route(
     mode: crate::snapshots::sampled_scan::transition_fixture::Mode,
     items: &[SnapshotItem],
 ) -> crate::snapshots::sampled_scan::transition_fixture::RouteResult {
-    let request = SnapshotBatchRequest {
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        source: "codex".into(),
-        machine_id: "a".repeat(64),
-        collector_version: Some(collector_version()),
-        snapshots: items.to_vec(),
-        upload_policy: SnapshotUploadPolicy::default(),
-        client_report: crate::client_report::ClientReport::empty(),
-    };
+    let request = codex_batch_request(items.to_vec());
     crate::snapshots::sampled_scan::transition_fixture::RouteResult::emitted(
         mode,
         SnapshotSource::Codex,

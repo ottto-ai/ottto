@@ -281,14 +281,7 @@ fn mixed_page_sends_each_patch_class_in_its_own_request() {
     });
     assert_eq!(wires.len(), 1);
     assert!(wires[0]["head_cas_contract"].is_string());
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert!(before
         .head_conflict_challenges
         .contains_key(&cache_session_key("birth-withheld")));
@@ -729,14 +722,7 @@ fn lost_ack_replays_unchanged_and_a_fresh_challenge_clears_again() {
     let (result, wires) = page(&mut progress, &[patched], |request, wire| {
         Ok(store.post(request, wire))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert!(wires[0]["head_cas_contract"].is_string());
     assert_eq!(
         progress.head_conflict_challenges[&key].challenge,
@@ -815,15 +801,7 @@ fn ordinary_fence_outcomes_settle_the_owed_challenge_by_their_own_rules() {
             "{outcome}"
         );
         if retryable {
-            assert_eq!(
-                result,
-                ResumableUploadResult::Deferred {
-                    count: 1,
-                    isolated: 1,
-                    identity_503: 0
-                },
-                "{outcome}"
-            );
+            assert_eq!(result, ResumableUploadResult::deferred(1, 1), "{outcome}");
             assert_eq!(progress.head_conflict_challenges[&key].answer_attempts, 0);
         }
         assert!(
@@ -1275,14 +1253,7 @@ fn copies_of_a_headed_session_wait_one_page_and_drop_nothing() {
     let (result, wires) = page(&mut b, std::slice::from_ref(&copy_b), |request, wire| {
         Ok(store.post(request, wire))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(envelope(&wires[0])["base_head_etag"], stale);
     assert!(b.head_conflict_challenges.contains_key(&key));
     assert!(b

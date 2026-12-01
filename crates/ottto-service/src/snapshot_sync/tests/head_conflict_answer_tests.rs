@@ -277,14 +277,7 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
     let (result, refused_wire) = cycle(&mut progress, &item, 1_000, |item| {
         conflict(item, &challenge(0xc))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(envelope(&refused_wire)["base_head_etag"], stale_head());
     assert_eq!(
         progress.accepted_cache_heads[&key],
@@ -450,11 +443,7 @@ fn witness_only_ack_rejection_recovers_through_the_next_conflict() {
     });
     assert_eq!(
         result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 0,
-            identity_503: 0
-        },
+        ResumableUploadResult::deferred(1, 0),
         "mismatched witness echo is not a settlement"
     );
     // The named body is set aside under its bounded retry, never accepted.
@@ -503,14 +492,7 @@ fn witness_only_ack_rejection_recovers_through_the_next_conflict() {
     let (result, _) = cycle(&mut progress, &item, 1_001, |item| {
         conflict(item, &challenge(0xd))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(
         progress.head_conflict_challenges[&key].challenge,
         challenge(0xd)
@@ -527,14 +509,7 @@ fn witness_only_ack_rejection_recovers_through_the_next_conflict() {
         ack.accepted_entities[0].body_witness_digest = Some("0".repeat(64));
         ack
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 0,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 0));
     assert!(progress.accepted_body_witnesses.is_empty());
     assert_eq!(
         refusals(),
@@ -610,14 +585,7 @@ fn a_named_witness_refusal_sets_aside_only_its_body_and_resends_the_owed_answer(
     let (result, _) = cycle(&mut seeded, &owed, 1_000, |item| {
         conflict(item, &challenge(0xc))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     let held = |progress: &SnapshotUploadProgress, item: &SnapshotItem| {
         progress.contains_body(
             &item.snapshot_fingerprint,
@@ -778,14 +746,7 @@ fn refused_answers_hold_only_the_identical_answer_for_at_most_an_hour() {
     let (result, wire) = cycle(&mut progress, &item, 1_001, |item| {
         conflict(item, &challenge(0xb))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(envelope(&wire)["conflict_head_challenge"], challenge(0xa));
     let record = progress.head_conflict_challenges[&key].clone();
     assert_eq!(record.challenge, challenge(0xb));
@@ -804,14 +765,7 @@ fn refused_answers_hold_only_the_identical_answer_for_at_most_an_hour() {
     let (result, wire) = cycle(&mut progress, &item, 1_002, |item| {
         conflict(item, &challenge(0xb))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(envelope(&wire)["conflict_head_challenge"], challenge(0xb));
     let record = progress.head_conflict_challenges[&key].clone();
     assert_eq!(record.answer_attempts, 2);
@@ -843,14 +797,7 @@ fn refused_answers_hold_only_the_identical_answer_for_at_most_an_hour() {
         let (result, wire) = cycle(&mut progress, &item, at, |item| {
             conflict(item, &challenge(0xb))
         });
-        assert_eq!(
-            result.unwrap(),
-            ResumableUploadResult::Deferred {
-                count: 1,
-                isolated: 1,
-                identity_503: 0
-            }
-        );
+        assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
         assert_eq!(envelope(&wire)["base_head_etag"], stale_head());
         assert!(envelope(&wire).get("conflict_head_challenge").is_none());
         let current = &progress.head_conflict_challenges[&key];
@@ -863,14 +810,7 @@ fn refused_answers_hold_only_the_identical_answer_for_at_most_an_hour() {
     let (result, wire) = cycle(&mut progress, &item, due, |item| {
         conflict(item, &challenge(0xb))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(envelope(&wire)["conflict_head_challenge"], challenge(0xb));
     assert_eq!(progress.head_conflict_challenges[&key].answer_attempts, 3);
     assert!(progress.permanent_rejections.is_empty());
@@ -897,14 +837,7 @@ fn refused_answers_hold_only_the_identical_answer_for_at_most_an_hour() {
     let (result, _) = cycle(&mut progress, &overflow, 2_000, |item| {
         conflict(item, &challenge(0xa))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(progress.head_conflict_challenges.len(), cap + 1);
     assert_eq!(
         progress.head_conflict_challenges[&cache_session_key(&overflow.source_session_id)]
@@ -1021,14 +954,7 @@ fn plain_conflict_is_probed_within_an_hour() {
         },
         |_| Ok(()),
     );
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert!(progress.head_conflict_challenges.is_empty());
     let probe =
         progress.quarantined_fingerprints[&item.snapshot_fingerprint].retry_after_unix_seconds;
@@ -1339,14 +1265,7 @@ fn a_stale_refusal_is_answered_by_exactly_one_native_full() {
     let (result, stale) = cycle(&mut progress, &item, 1_001, |item| {
         conflict(item, &challenge(0xb))
     });
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
     assert_eq!(envelope(&stale)["conflict_head_challenge"], challenge(0xa));
     assert_eq!(
         progress.head_conflict_challenges[&key].challenge,
@@ -1896,14 +1815,7 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
         |_| true,
         |request, wire| storing_server(&stored, false, request, wire),
     );
-    assert_eq!(
-        result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 0,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 0));
     assert_eq!(wires[0]["cache_state_ack_contract"], "cache_state_ack:v1");
     let old_server_usage = usage(&wires[0]);
     let refused = refusals();

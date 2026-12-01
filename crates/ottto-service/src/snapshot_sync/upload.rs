@@ -625,6 +625,18 @@ pub(super) enum ResumableUploadResult {
     },
 }
 
+#[cfg(test)]
+impl ResumableUploadResult {
+    /// A deferred pass with no identity-unavailable 503s.
+    pub(super) fn deferred(count: usize, isolated: usize) -> Self {
+        Self::Deferred {
+            count,
+            isolated,
+            identity_503: 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct SnapshotBatchPreflightRejected {
     pub(super) reason: String,
