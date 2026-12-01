@@ -201,8 +201,6 @@ pub(super) fn fold_local_evidence(
     // The history-upgrade emission seam: after the local evidence fold, before
     // every ordinary and correction upload path can see a held body.
     index.veto_claude_history_emission(source, &mut scan_result.snapshots);
-    // Diagnostics only: counted from the finished bodies, borrowed.
-    crate::local_resource_diagnostics::usage_gaps(source.api_slug(), &scan_result.snapshots);
 
     // Recheck after the potentially long scan, not only when status was
     // acquired. A cached login must not claim sessions created after a switch.
@@ -492,7 +490,6 @@ pub(super) fn retire_upload_progress(
     let FinishEnv {
         source,
         upload_progress_path,
-        daemon,
         ..
     } = *env;
     let PassEnd {
@@ -552,9 +549,6 @@ pub(super) fn retire_upload_progress(
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("finish_cycle")?;
     upload_progress.finish_cycle(upload_progress_path)?;
-    crate::local_resource_diagnostics::pass_retained(source.api_slug(), || {
-        daemon.transcript_cache.retained_heap_bytes(index)
-    });
     Ok(())
 }
 

@@ -404,7 +404,6 @@ fn apply_claude_reported_usage_with_index_and_rows(
         // the ownership fold.
         item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
     }
-    sources::claude::context_file_birth::alarm_first_resource_withhold(&context_file_birth);
     note_claude_reemission_stop(&context_file_birth, file_birth_tripwire.over_bound_roots());
 
     let mut disposition = ClaudeUsageAuthorityDisposition {

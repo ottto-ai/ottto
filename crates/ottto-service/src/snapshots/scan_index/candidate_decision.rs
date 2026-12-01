@@ -481,7 +481,6 @@ impl ScanIndex {
 
     pub(in crate::snapshots) fn migrate(&mut self, candidate: CandidateFile) {
         let key = local_index_key(&candidate.path);
-        rearm_cause::reproven(&key);
         let old = self.files.get(&key);
         let last_snapshot_fingerprint =
             old.and_then(|entry| entry.last_snapshot_fingerprint.clone());
@@ -501,7 +500,6 @@ impl ScanIndex {
         parse_outcome: ScanParseOutcome,
     ) {
         let key = local_index_key(&candidate.path);
-        rearm_cause::reproven(&key);
         let scan_identity_version = self
             .files
             .get(&key)

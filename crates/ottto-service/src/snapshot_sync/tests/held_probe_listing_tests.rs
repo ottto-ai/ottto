@@ -65,7 +65,6 @@ fn held_probe_legacy_file_rearms_once() {
     let (reparsed, parsed, _) = pipeline.measured_cycle(now + 60, true);
     let finalized = FINALIZED_PROBE_ITEMS.with(|slot| slot.borrow_mut().take().unwrap());
     assert_eq!(parsed, 1, "the unchanged legacy file must be parsed once");
-    assert_eq!(reparsed.held_probe_rearms, 1);
     assert_eq!(finalized.len(), 1);
     assert!(finalized[0].cache_observations.is_some());
     let entry = reparsed.index.files.values().next().unwrap();
@@ -81,7 +80,7 @@ fn held_probe_legacy_file_rearms_once() {
 
     let (quiet, parsed, bytes) = pipeline.measured_cycle(now + 120, false);
     assert!(quiet.result.is_ok(), "{:?}", quiet.result);
-    assert_eq!((parsed, bytes, quiet.held_probe_rearms), (0, 0, 0));
+    assert_eq!((parsed, bytes), (0, 0));
     let receipt = quiet
         .index
         .files
@@ -107,7 +106,7 @@ fn held_probe_legacy_file_rearms_once() {
     reset_held_probe_process();
     let (restarted, parsed, bytes) = pipeline.measured_cycle(now + 180, true);
     assert!(restarted.result.is_ok(), "{:?}", restarted.result);
-    assert_eq!((parsed, bytes, restarted.held_probe_rearms), (0, 0, 0));
+    assert_eq!((parsed, bytes), (0, 0));
     assert_eq!(
         restarted
             .index

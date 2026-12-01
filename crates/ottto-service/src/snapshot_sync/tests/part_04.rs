@@ -1510,7 +1510,7 @@ fn the_census_residue_receipt_matches_the_backend_admitted_wire_fixture() {
 
 #[test]
 #[serial(source_manifests)]
-fn fenced_census_native_scan_projection_stays_private_and_off_wire() {
+fn native_codex_scan_diagnostics_stay_off_the_status_wire() {
     let _guard = SourceManifestTestGuard::new();
     let support = test_terminal_status_support_dir();
     let roots = support.join("isolated-home/.codex/sessions");
@@ -1530,50 +1530,6 @@ fn fenced_census_native_scan_projection_stays_private_and_off_wire() {
         .expect("native Codex scan diagnostic");
     diagnostic.generation = 17;
     diagnostic.state_titles.first_failure_root_digest = Some([241; 32]);
-    index.generation = 18;
-    let (private_index, _) = pending_head_index_item();
-    index.files.insert(
-        "PRIVATE_PATH_CANARY".into(),
-        private_index.files.values().next().unwrap().clone(),
-    );
-    let before_index = serde_json::to_vec(&index).unwrap();
-    let before_snapshots = serde_json::to_vec(&scan.snapshots).unwrap();
-    let mut calls = 0;
-    codex_scan_diagnostics::after_existing_census_fence(
-        SnapshotSource::Codex,
-        support,
-        || {
-            calls += 1;
-            Ok(())
-        },
-        || codex_scan_diagnostics::write_fenced_census(support, &scan, &index),
-    )
-    .unwrap();
-    assert_eq!(calls, 1);
-    let path = support.join("snapshots/codex-fenced-census-v1.json");
-    let bytes = std::fs::read(&path).unwrap();
-    let evidence: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(evidence["scan_input_generation"], 17);
-    assert_eq!(evidence["index"]["generation"], 18);
-    assert_eq!(evidence["index"]["file_count"], 1);
-    assert_eq!(evidence["producer_pid"], std::process::id());
-    assert_eq!(evidence["gates"]["census_complete"], scan.census_complete);
-    let text = String::from_utf8(bytes).unwrap();
-    for excluded in [
-        "PRIVATE_PATH_CANARY",
-        "first_failure_root_digest",
-        "lineage",
-        "fingerprint",
-        "namespace",
-        "root_digest",
-    ] {
-        assert!(!text.contains(excluded), "private field {excluded}");
-    }
-    assert_eq!(serde_json::to_vec(&index).unwrap(), before_index);
-    assert_eq!(
-        serde_json::to_vec(&scan.snapshots).unwrap(),
-        before_snapshots
-    );
     let captured = Arc::new(Mutex::new(Vec::new()));
     let client = SnapshotApiClient::new(snapshot_status_server_with_hints(
         captured.clone(),
@@ -1605,29 +1561,14 @@ fn fenced_census_native_scan_projection_stays_private_and_off_wire() {
     for private in [
         "local_codex_diagnostics",
         "local_codex_counting_v2",
-        "index",
-        "scope",
-        "producer_pid",
+        "first_failure_root_digest",
         "scan_input_generation",
-        "index_view",
     ] {
         assert!(
             terminal.get(private).is_none(),
             "local field leaked to status HTTP: {private}"
         );
     }
-    scan.local_codex_diagnostics = None;
-    codex_scan_diagnostics::after_existing_census_fence(
-        SnapshotSource::Codex,
-        support,
-        || Ok(()),
-        || codex_scan_diagnostics::write_fenced_census(support, &scan, &index),
-    )
-    .unwrap();
-    assert!(
-        !path.exists(),
-        "missing scan evidence must not retain offered diagnostic"
-    );
 }
 
 #[test]
