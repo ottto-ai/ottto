@@ -643,19 +643,21 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     env.cleanup();
 }
 
-/// The previous release's gate (one run per UTC day) over the saved run
-/// record: whether it would start another run on `today`.
+/// The previous release's day rule (one run per UTC day) applied to the run
+/// record this build saved, decoded strictly: whether it would start
+/// another run on `today`. Its record type and decoder are unchanged.
 fn previous_release_runs(dir: &Path, today: Day) -> bool {
     let record: super::super::checkpoint::RunRecord =
         super::super::checkpoint::read_json(&dir.join("run.json"))
             .unwrap()
-            .unwrap_or_default();
+            .unwrap();
     !(record.schema == STATE_SCHEMA && record.last_run_day.is_some_and(|day| day >= today))
 }
 
 /// [regress] A run killed before it saved its spend leaves the day's later
 /// runs no full reads, never a second budget; the next day has the whole
-/// budget. The previous release reads what this build saved and runs no
+/// budget. (A run that ends saves its spend: the previous-writer fixture
+/// carries a saved spend to the next slot.) The previous release reads what this build saved and runs no
 /// more that day.
 #[test]
 fn killed_run_leaves_no_second_budget_and_the_previous_release_waits() {
@@ -682,21 +684,25 @@ fn killed_run_leaves_no_second_budget_and_the_previous_release_waits() {
         )
     );
     assert!(!previous_release_runs(&dir, day));
-    // The next slot runs with no full-read budget left.
-    let mut next = begin_run(&dir, at(8)).unwrap().unwrap();
-    assert_eq!(next.repair_used, REPAIR_BYTES_PER_DAY);
-    // A run that ends saves its real spend; the next slot gets the rest.
-    next.repair_used = 100;
-    super::super::checkpoint::write_json(&path, &next).unwrap();
-    assert_eq!(begin_run(&dir, at(16)).unwrap().unwrap().repair_used, 100);
+    // The later slots that day run with no full-read budget left.
+    for hours in [8, 16] {
+        let next = begin_run(&dir, at(hours)).unwrap().unwrap();
+        assert_eq!(next.repair_used, REPAIR_BYTES_PER_DAY);
+    }
     // The next day has the whole budget.
     assert_eq!(begin_run(&dir, at(24)).unwrap().unwrap().repair_used, 0);
     assert!(!previous_release_runs(&dir, day + 1));
     assert!(previous_release_runs(&dir, day + 2));
-    // A record that does not read counts the day's budget as spent.
+    // A record that does not read, or has another schema, counts the day's
+    // budget as spent.
     fs::write(&path, b"not json").unwrap();
     assert_eq!(
         begin_run(&dir, at(32)).unwrap().unwrap().repair_used,
+        REPAIR_BYTES_PER_DAY
+    );
+    super::super::checkpoint::write_json(&path, &json!({"schema": STATE_SCHEMA + 1})).unwrap();
+    assert_eq!(
+        begin_run(&dir, at(40)).unwrap().unwrap().repair_used,
         REPAIR_BYTES_PER_DAY
     );
     fs::remove_dir_all(dir).unwrap();
