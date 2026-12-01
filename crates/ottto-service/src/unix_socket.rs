@@ -48,6 +48,8 @@ fn serve_unix_socket_with_limit_and_handler(
     max_requests: Option<usize>,
     handler: RequestHandler,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    ottto_core::local_client::darwin_socket_path::check(path, true)?;
     if path.exists() {
         fs::remove_file(path).with_context(|| format!("remove stale socket {}", path.display()))?;
     }

@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod daemon_peer;
+#[cfg(target_os = "macos")]
+pub mod darwin_socket_path;
 
 use crate::{OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV};
 use anyhow::{Context, Result};
@@ -192,14 +194,25 @@ pub fn default_socket_path() -> PathBuf {
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Ottto")
-            .join(OTTTO_SERVICE_SOCKET_NAME);
+        return socket_path_for_home(std::path::Path::new(&home));
     }
-
     std::env::temp_dir().join(OTTTO_SERVICE_SOCKET_NAME)
+}
+
+/// Normal computed socket path, shared by launchd registration and clients.
+pub fn socket_path_for_home(home: &std::path::Path) -> PathBuf {
+    let legacy = home
+        .join("Library/Application Support/Ottto")
+        .join(OTTTO_SERVICE_SOCKET_NAME);
+    #[cfg(target_os = "macos")]
+    return darwin_socket_path::select(
+        legacy,
+        std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+            .as_deref()
+            .map(std::path::Path::new),
+    );
+    #[cfg(not(target_os = "macos"))]
+    legacy
 }
 
 #[cfg(unix)]
@@ -230,7 +243,8 @@ pub fn request_unix_socket_with_timeout(
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     #[cfg(target_os = "macos")]
-    daemon_peer::verify(&stream)
+    darwin_socket_path::check(path, false)
+        .and_then(|()| daemon_peer::verify(&stream))
         .context("verify daemon identity before writing request")
         .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
 
@@ -314,7 +328,8 @@ fn request_unix_socket_until_retrying(
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
     #[cfg(target_os = "macos")]
-    daemon_peer::verify(&stream)
+    darwin_socket_path::check(path, false)
+        .and_then(|()| daemon_peer::verify(&stream))
         .context("verify daemon identity before writing request")
         .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
     let retryable = |kind: ErrorKind| {
