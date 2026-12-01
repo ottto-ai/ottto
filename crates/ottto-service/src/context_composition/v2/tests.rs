@@ -1178,6 +1178,7 @@ fn later_opening_verdict_transitions_do_not_reread_counted_bytes() {
     env.cleanup();
 }
 
+/// [behaviour] An install starts every file at its end, live ones included.
 #[test]
 fn first_run_is_forward_only_even_for_live_files() {
     let env = Env::uninstalled("composition-v2-first-run");
@@ -1202,6 +1203,11 @@ fn first_run_is_forward_only_even_for_live_files() {
         (0, 0, 0)
     );
     assert_eq!((stats.install_forward_only, stats.dormant_found), (2, 2));
+    // An install pins each file at its end, with no scope, never waiting.
+    assert!(read_index(&env.state, Source::Claude)
+        .files
+        .values()
+        .all(|pin| pin.scope.is_none() && pin.start == pin.size && !pin.waiting));
 
     // Each file only counts what is appended after install.
     let appended = claude_turn(&cwd, day, 3);
@@ -1245,72 +1251,6 @@ fn write_session(env: &Env, source: Source, name: &str, day: Date) -> (PathBuf, 
     };
     write_records(&path, &records);
     (path, records)
-}
-
-#[test]
-fn earlier_build_install_backlog_keeps_draining() {
-    let env = Env::uninstalled("composition-earlier-install-backlog");
-    let now = base_now();
-    let cwd = env.cwd();
-    let older = env.root.join("p/older.jsonl");
-    write_records(&older, &claude_turn(&cwd, now.date(), 1));
-    File::options()
-        .write(true)
-        .open(&older)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
-        .unwrap();
-    let newer = env.root.join("p/newer.jsonl");
-    write_records(&newer, &claude_turn(&cwd, now.date(), 2));
-    env.run(Source::Claude, now - time::Duration::days(1), None);
-    earlier_build_install_backlog(&env, Source::Claude, &[&older, &newer]);
-    let older_size = fs::metadata(&older).unwrap().len();
-    let newer_size = fs::metadata(&newer).unwrap().len();
-    let run = |day: i64, budget: u64| {
-        env.run_with(
-            Source::Claude,
-            now + time::Duration::days(day),
-            None,
-            budget,
-            &mut FolderResolver::default(),
-        )
-    };
-
-    // Budget for one file: the newest is read whole, the other waits.
-    let stats = run(0, newer_size);
-    assert_eq!(
-        (stats.bytes_repair, stats.bytes_new, stats.files_read),
-        (newer_size, 0, 1)
-    );
-    assert_eq!(
-        (stats.full_read_waiting_files, stats.full_read_backlog_bytes),
-        (1, older_size)
-    );
-    // No budget: still waiting, never dropped.
-    let stats = run(1, 0);
-    assert_eq!((stats.bytes_repair, stats.files_read), (0, 0));
-    assert_eq!(
-        (stats.full_read_waiting_files, stats.full_read_backlog_bytes),
-        (1, older_size)
-    );
-    // Budget again: the rest drains, whole and from its start.
-    let stats = run(2, REPAIR_BYTES_PER_DAY);
-    assert_eq!((stats.bytes_repair, stats.files_read), (older_size, 1));
-    assert_eq!(
-        (stats.full_read_waiting_files, stats.full_read_backlog_bytes),
-        (0, 0)
-    );
-    let scope = env.scope(Source::Claude);
-    for path in [&older, &newer] {
-        let checkpoint = scope
-            .files
-            .values()
-            .find(|c| Path::new(&c.path) == path)
-            .unwrap();
-        assert_eq!(checkpoint.offset, fs::metadata(path).unwrap().len());
-    }
-    assert_eq!(v2_rows(&scope.agg), whole_rows_of(&[&older, &newer]));
-    env.cleanup();
 }
 
 #[test]
@@ -2358,22 +2298,11 @@ fn read_index(state: &Path, source: Source) -> Index {
         .unwrap()
 }
 
-/// Turn install pins (each at its file's end) into the backlog an earlier
-/// build's install left for files live at install: unscoped, from offset
-/// zero, waiting for a full read within the repair budget.
-fn earlier_build_install_backlog(env: &Env, source: Source, paths: &[&Path]) {
-    let mut index = read_index(&env.state, source);
-    for path in paths {
-        let pin = index
-            .files
-            .values_mut()
-            .find(|pin| Path::new(&pin.path) == *path)
-            .unwrap();
-        assert!(pin.scope.is_none() && pin.start == pin.size && !pin.waiting);
-        pin.start = 0;
-        pin.waiting = true;
-    }
-    super::checkpoint::write_json(&harvest::index_path(&env.state, source), &index).unwrap();
+/// Rewrite `path` in place with `records`: new bytes under a new inode.
+fn rewrite_by_rename(path: &Path, records: &[Value]) {
+    let replacement = path.with_extension("tmp");
+    write_records(&replacement, records);
+    fs::rename(&replacement, path).unwrap();
 }
 
 #[test]
@@ -3719,43 +3648,6 @@ fn damage_shard(manifest: &Path, key: &str, damage: &str) {
 }
 
 #[test]
-fn full_reads_stop_at_their_granted_end() {
-    let env = Env::uninstalled("composition-v2-repair-end");
-    let now = base_now();
-    let day = now.date();
-    let cwd = env.cwd();
-    let path = env.root.join("p/s.jsonl");
-    write_records(&path, &claude_turn(&cwd, day, 1));
-    // A full read waiting from an earlier build's install.
-    env.run(Source::Claude, now - time::Duration::days(1), None);
-    earlier_build_install_backlog(&env, Source::Claude, &[&path]);
-    let granted = fs::metadata(&path).unwrap().len();
-    // The file grows between discovery and its open; the budget holds only
-    // its size at discovery.
-    let more = claude_turn(&cwd, day, 2);
-    harvest::tests::set_grow_before_open(&path, body(&more).into_bytes());
-    let stats = env.run_with(
-        Source::Claude,
-        now,
-        None,
-        granted,
-        &mut FolderResolver::default(),
-    );
-    assert_eq!(
-        (stats.bytes_repair, stats.bytes_new, stats.repair_waiting),
-        (granted, 0, 0)
-    );
-    // The appended bytes are read forward by the next run.
-    let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
-    assert_eq!(
-        (stats.bytes_repair, stats.bytes_new),
-        (0, body(&more).len() as u64)
-    );
-    assert_eq!(v2_rows(&env.scope(Source::Claude).agg), whole_rows(&path));
-    env.cleanup();
-}
-
-#[test]
 fn new_state_folders_are_flushed_into_their_parents() {
     let root = scratch("composition-v2-durable-dirs");
     let file = root.join("a/b/state.json");
@@ -4466,5 +4358,6 @@ mod a2;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
+mod full_reads;
 #[path = "tests/upload_policy_tests.rs"]
 mod upload_policy_tests;

@@ -1023,6 +1023,16 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
     let first = fixture.slot_collection(0);
     assert_eq!(first.state, ClaudeConfigSlotCollectionStateV1::Fresh);
     assert_eq!(profile_calls(), 0, "a matching account file needs no proof");
+    let first_profile = first.account_profile.clone().expect("first profile");
+    assert!(first_profile.plan_type.is_some(), "the read plan is kept");
+    assert_eq!(
+        (
+            first_profile.account_id.as_deref(),
+            first_profile.organization_id.as_deref()
+        ),
+        (Some(SLOT_ACCOUNTS[0].0), Some(SLOT_ACCOUNTS[0].1)),
+        "the verified read's raw ids are kept"
+    );
 
     fixture.write_identity(&dir, OTHER_ACCOUNT);
     fixture.item_token(&slot, -TimeDuration::hours(1), "token-slot-a-lapsed");
@@ -1084,6 +1094,82 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
     assert_eq!(
         profile.email.as_deref(),
         Some("account-slot-a@example.invalid")
+    );
+    assert_eq!(profile, first_profile, "the kept profile is not re-dated");
+    // The uploaded row carries this slot's own last verified ids and labels
+    // for the proven pair; its plan stays local, dated when it was read.
+    let approved_pair = |hashes: (Option<&String>, Option<&String>)| {
+        hashes == (Some(&approved.0), Some(&approved.1))
+    };
+    let uploaded = collection
+        .snapshots
+        .iter()
+        .find(|snapshot| {
+            snapshot.account.as_ref().is_some_and(|account| {
+                approved_pair((
+                    account.account_identifier_hash.as_ref(),
+                    account.organization_identifier_hash.as_ref(),
+                ))
+            })
+        })
+        .expect("approved upload");
+    let account = uploaded.account.as_ref().expect("account");
+    assert_eq!(
+        [
+            account.account_id.as_deref(),
+            account.organization_id.as_deref(),
+            account.email.as_deref(),
+            account.plan_type.as_deref(),
+            account.subscription_product.as_deref(),
+        ],
+        [
+            Some(SLOT_ACCOUNTS[0].0),
+            Some(SLOT_ACCOUNTS[0].1),
+            Some("account-slot-a@example.invalid"),
+            None,
+            None,
+        ]
+    );
+    let pair_plans = |observations: &[AgentStatusPlanObservation]| {
+        observations
+            .iter()
+            .filter(|observation| {
+                approved_pair((
+                    observation.account_identifier_hash.as_ref(),
+                    observation.organization_identifier_hash.as_ref(),
+                ))
+            })
+            .map(|observation| {
+                (
+                    observation.account_id.clone(),
+                    observation.plan_type.clone(),
+                    observation.subscription_product.clone(),
+                    observation.observed_at.clone(),
+                    observation.evidence_method.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let raw_account = Some(SLOT_ACCOUNTS[0].0.to_string());
+    assert_eq!(
+        pair_plans(&uploaded.plan_observations),
+        vec![(
+            raw_account.clone(),
+            None,
+            None,
+            Some(uploaded.captured_at.clone()),
+            Some("cli_json".to_string()),
+        )]
+    );
+    assert_eq!(
+        pair_plans(&collection.source_health_snapshot.plan_observations),
+        vec![(
+            raw_account,
+            first_profile.plan_type.clone(),
+            first_profile.subscription_product.clone(),
+            Some(first_profile.captured_at.clone()),
+            Some(CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD.to_string()),
+        )]
     );
     assert_eq!(
         *PROFILE_TOKENS.lock().unwrap(),

@@ -110,8 +110,6 @@ use ottto_protocol::MachineIdentity;
 use ottto_protocol::ProviderDailyReferenceBackendGrantResponseV1;
 use ottto_protocol::ProviderDailyReferenceControlAction;
 use ottto_protocol::RedactedValue;
-use ottto_protocol::RelayRuntimeState;
-use ottto_protocol::RelayState;
 use ottto_protocol::ReleaseChannel;
 use ottto_protocol::RepairAction;
 use ottto_protocol::RepairActionApproval;
@@ -221,7 +219,6 @@ use accounts::claude::reconnect_claude_account;
 use accounts::claude::reconnect_claude_account_target;
 #[cfg(test)]
 use accounts::claude::recover_failed_claude_browser_registry_mutation;
-use accounts::claude::register_claude_account_path;
 use accounts::claude::remove_claude_account;
 pub(crate) use accounts::claude::remove_claude_registration_with_relay_cleanup;
 #[cfg(test)]
@@ -1304,11 +1301,6 @@ fn handle_command(
                 })?,
             )
         }
-        LocalControlCommand::AuthStatus => {
-            let mut status = status_for(daemon, &authorization)?;
-            status.account = crate::effective_account_binding(&status);
-            to_value(status)
-        }
         LocalControlCommand::AgentStatusRefresh {
             source,
             quota_refresh,
@@ -1327,13 +1319,6 @@ fn handle_command(
             // poison check: the cached read uses no daemon state.
             require_local_caller(daemon, &authorization)?;
             to_value(crate::agent_status_refresh::cached(source.as_ref()))
-        }
-        LocalControlCommand::PersonalMeterLocalSnapshot { source } => {
-            let status = status_for(daemon, &authorization)?;
-            to_value(crate::personal_meter_local_snapshot_from_status(
-                &status,
-                source.as_ref(),
-            ))
         }
         LocalControlCommand::AgentContext { query } => agent_context(daemon, &authorization, query),
         LocalControlCommand::AgentCosts { query } => agent_costs(daemon, &authorization, query),
@@ -1392,13 +1377,6 @@ fn handle_command(
         } => {
             require_authorized_local_client(daemon, &authorization)?;
             to_value(remove_claude_account(schema_version, &slot_id)?)
-        }
-        LocalControlCommand::ClaudeAccountRegisterPath {
-            schema_version,
-            config_dir,
-        } => {
-            require_authorized_local_client(daemon, &authorization)?;
-            to_value(register_claude_account_path(schema_version, config_dir)?)
         }
         LocalControlCommand::ClaudeAccountPrepare {
             schema_version,
@@ -1637,48 +1615,6 @@ fn handle_command(
             upload_approval,
             api_base_url,
         ),
-        LocalControlCommand::RelayStart => {
-            let relay = RelayState {
-                state: RelayRuntimeState::Starting,
-                endpoint: None,
-                last_connected_at: None,
-                last_error: None,
-            };
-            match &authorization {
-                RequestAuthorization::Token(token) => {
-                    daemon.set_relay_state(token, relay)?;
-                    to_value(daemon.status(token)?.relay)
-                }
-                RequestAuthorization::TrustedCompanionApp => {
-                    daemon.set_relay_state_for_trusted_client(relay)?;
-                    to_value(daemon.status_for_trusted_client()?.relay)
-                }
-                RequestAuthorization::Untrusted | RequestAuthorization::DaemonInternal => {
-                    Err(LocalApiError::LocalClientNotTrusted)
-                }
-            }
-        }
-        LocalControlCommand::RelayStop => {
-            let relay = RelayState {
-                state: RelayRuntimeState::Stopping,
-                endpoint: None,
-                last_connected_at: None,
-                last_error: None,
-            };
-            match &authorization {
-                RequestAuthorization::Token(token) => {
-                    daemon.set_relay_state(token, relay)?;
-                    to_value(daemon.status(token)?.relay)
-                }
-                RequestAuthorization::TrustedCompanionApp => {
-                    daemon.set_relay_state_for_trusted_client(relay)?;
-                    to_value(daemon.status_for_trusted_client()?.relay)
-                }
-                RequestAuthorization::Untrusted | RequestAuthorization::DaemonInternal => {
-                    Err(LocalApiError::LocalClientNotTrusted)
-                }
-            }
-        }
         LocalControlCommand::Verify { source, repair } => {
             // A person's Verify (the app or `ottto verify`) is a setup check.
             let result =
@@ -1786,7 +1722,7 @@ fn handle_command(
             expected_account_fingerprint,
         )?),
         LocalControlCommand::UpdateCheck => to_value(check_update_state()),
-        LocalControlCommand::UninstallPlan | LocalControlCommand::Uninstall => {
+        LocalControlCommand::UninstallPlan => {
             require_authorized_local_client(daemon, &authorization)?;
             let home = local_lifecycle_home()?;
             to_value(plan_local_uninstall(&home))

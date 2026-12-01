@@ -1,7 +1,7 @@
 //! Caller outcomes through the request entry: every command's cell for each
 //! caller column and the launch identity fence, backend-token authority, Verify
 //! effects, public updates, check precedence, internal against manual
-//! verification, and output profiles.
+//! verification, output profiles, and removed commands.
 
 use super::*;
 use crate::test_effects::{Effect, Recording, Scalar};
@@ -138,12 +138,6 @@ const ROWS: &[Row] = &[
         cells: [I, N, N, N, A, A, I, I, I, P, P, A],
     },
     Row {
-        name: "AuthStatus",
-        authority: "Local",
-        sample: || LocalControlCommand::AuthStatus,
-        cells: [I, N, N, N, A, A, O, O, O, P, P, A],
-    },
-    Row {
         name: "AgentStatusRefresh",
         authority: "Local",
         sample: || LocalControlCommand::AgentStatusRefresh {
@@ -157,12 +151,6 @@ const ROWS: &[Row] = &[
         authority: "LocalNoPoisonCheck",
         sample: || LocalControlCommand::AgentStatusCached { source: None },
         cells: [I, N, N, N, A, A, O, O, O, O, O, A],
-    },
-    Row {
-        name: "PersonalMeterLocalSnapshot",
-        authority: "Local",
-        sample: || LocalControlCommand::PersonalMeterLocalSnapshot { source: None },
-        cells: [I, N, N, N, A, A, O, O, O, P, P, A],
     },
     Row {
         name: "AgentContext",
@@ -336,15 +324,6 @@ const ROWS: &[Row] = &[
         sample: || LocalControlCommand::ClaudeAccountRemove {
             schema_version: 0,
             slot_id: "missing".into(),
-        },
-        cells: [I, N, N, N, A, A, I, I, I, P, P, A],
-    },
-    Row {
-        name: "ClaudeAccountRegisterPath",
-        authority: "Local",
-        sample: || LocalControlCommand::ClaudeAccountRegisterPath {
-            schema_version: 0,
-            config_dir: "".into(),
         },
         cells: [I, N, N, N, A, A, I, I, I, P, P, A],
     },
@@ -625,18 +604,6 @@ const ROWS: &[Row] = &[
         cells: [I, N, N, N, A, A, O, O, O, P, P, A],
     },
     Row {
-        name: "RelayStart",
-        authority: "Local",
-        sample: || LocalControlCommand::RelayStart,
-        cells: [I, N, N, N, A, A, O, O, O, P, P, A],
-    },
-    Row {
-        name: "RelayStop",
-        authority: "Local",
-        sample: || LocalControlCommand::RelayStop,
-        cells: [I, N, N, N, A, A, O, O, O, P, P, A],
-    },
-    Row {
         name: "DiagnosticsCollect",
         authority: "Local",
         sample: || LocalControlCommand::DiagnosticsCollect {
@@ -664,12 +631,6 @@ const ROWS: &[Row] = &[
         sample: || LocalControlCommand::UninstallExecute { confirm: false },
         cells: [I, N, N, N, A, A, I, I, I, P, P, A],
     },
-    Row {
-        name: "Uninstall",
-        authority: "Local",
-        sample: || LocalControlCommand::Uninstall,
-        cells: [I, N, N, N, A, A, O, O, O, P, P, A],
-    },
 ];
 
 fn row_name(command: &LocalControlCommand) -> &'static str {
@@ -684,10 +645,8 @@ fn row_name(command: &LocalControlCommand) -> &'static str {
         LocalControlCommand::AccountNicknameSet { .. } => "AccountNicknameSet",
         LocalControlCommand::Status { .. } => "Status",
         LocalControlCommand::Receipts { .. } => "Receipts",
-        LocalControlCommand::AuthStatus => "AuthStatus",
         LocalControlCommand::AgentStatusRefresh { .. } => "AgentStatusRefresh",
         LocalControlCommand::AgentStatusCached { .. } => "AgentStatusCached",
-        LocalControlCommand::PersonalMeterLocalSnapshot { .. } => "PersonalMeterLocalSnapshot",
         LocalControlCommand::AgentContext { .. } => "AgentContext",
         LocalControlCommand::AgentCosts { .. } => "AgentCosts",
         LocalControlCommand::AgentSessions { .. } => "AgentSessions",
@@ -710,7 +669,6 @@ fn row_name(command: &LocalControlCommand) -> &'static str {
             "ClaudeAccountSetUpkeepConsent"
         }
         LocalControlCommand::ClaudeAccountRemove { .. } => "ClaudeAccountRemove",
-        LocalControlCommand::ClaudeAccountRegisterPath { .. } => "ClaudeAccountRegisterPath",
         LocalControlCommand::ClaudeAccountPrepare { .. } => "ClaudeAccountPrepare",
         LocalControlCommand::ClaudeAccountPrepareTarget { .. } => "ClaudeAccountPrepareTarget",
         LocalControlCommand::ClaudeAccountReconnect { .. } => "ClaudeAccountReconnect",
@@ -749,13 +707,10 @@ fn row_name(command: &LocalControlCommand) -> &'static str {
         }
         LocalControlCommand::Repair { .. } => "Repair",
         LocalControlCommand::Verify { .. } => "Verify",
-        LocalControlCommand::RelayStart => "RelayStart",
-        LocalControlCommand::RelayStop => "RelayStop",
         LocalControlCommand::DiagnosticsCollect { .. } => "DiagnosticsCollect",
         LocalControlCommand::UpdateCheck => "UpdateCheck",
         LocalControlCommand::UninstallPlan => "UninstallPlan",
         LocalControlCommand::UninstallExecute { .. } => "UninstallExecute",
-        LocalControlCommand::Uninstall => "Uninstall",
     }
 }
 
@@ -1128,7 +1083,7 @@ fn assert_boundary(
 fn matrix_names_are_unique_exhaustive_and_cells_match_authority() {
     let names: BTreeSet<_> = ROWS.iter().map(|row| row.name).collect();
     let samples: BTreeSet<_> = ROWS.iter().map(|row| row_name(&(row.sample)())).collect();
-    assert_eq!(ROWS.len(), 70);
+    assert_eq!(ROWS.len(), 64);
     assert_eq!(names.len(), ROWS.len());
     assert_eq!(names, samples);
     assert_eq!(
@@ -1950,7 +1905,6 @@ fn output_profiles_preserve_account_and_icon_boundaries() {
             true,
             true,
         ),
-        ("auth status", LocalControlCommand::AuthStatus, false, true),
         ("account", LocalControlCommand::Account, false, false),
         ("verify", verify_command(false), false, false),
     ] {
@@ -1979,7 +1933,7 @@ fn output_profiles_preserve_account_and_icon_boundaries() {
         assert_cell(&response, O, label);
         let payload = response.payload.unwrap();
         match label {
-            "status" | "auth status" => assert_keys(&payload, &status_keys),
+            "status" => assert_keys(&payload, &status_keys),
             "account" => assert_keys(
                 &payload,
                 &[
@@ -2034,4 +1988,43 @@ fn output_profiles_preserve_account_and_icon_boundaries() {
         }
         assert_eq!(fixture.backend.count(), 0, "{label}");
     }
+}
+
+/// [behaviour] A request for a removed command, valid when it was served, now
+/// gets the generic unknown-command rejection; local files and relay state stay
+/// equal to their snapshots.
+#[test]
+#[serial]
+fn removed_commands_are_rejected_as_unknown() {
+    let files = ControlFilesFixture::new();
+    FileClaudeConfigSlotSettingsStore::default()
+        .register_path(1, "/tmp/claude-work/".to_string())
+        .expect("seed an external slot");
+    let daemon = daemon();
+    let relay = daemon.inner.lock().unwrap().relay.clone();
+    for command in [
+        r#""command":"auth_status""#,
+        r#""command":"personal_meter_local_snapshot","source":"codex""#,
+        r#""command":"relay_start""#,
+        r#""command":"relay_stop""#,
+        r#""command":"uninstall""#,
+        r#""command":"claude_account_register_path","schema_version":1,"config_dir":"/tmp/claude-x/""#,
+    ] {
+        let version = if command.contains("claude_account") {
+            ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION
+        } else {
+            PROTOCOL_VERSION
+        };
+        let json = format!(
+            r#"{{"request_id":"req_removed","protocol_version":{version},"token":"token","client_kind":"companion_app",{command}}}"#
+        );
+        let peer = Some(LocalClientPeer::trusted_for_tests());
+        let raw = files.assert_unchanged(|| handle_request_json_with_peer(&daemon, &json, peer));
+        let response: LocalControlResponse = serde_json::from_str(&raw).expect("response");
+        assert!(!response.ok && response.payload.is_none(), "{command}");
+        let error = response.error.expect("error");
+        assert_eq!(error.code, CliErrorCode::InvalidRequest, "{command}");
+        assert!(error.message.contains("unknown variant"), "{command}");
+    }
+    assert_eq!(daemon.inner.lock().unwrap().relay, relay);
 }
