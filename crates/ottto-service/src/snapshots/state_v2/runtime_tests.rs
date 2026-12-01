@@ -1627,8 +1627,11 @@ fn saved_published_route_truncates_old_baseline_and_keeps_custody() {
     // A route whose store is gone beside an old baseline publishes fresh,
     // counts the old name once and leaves the baseline as it was.
     let ((fresh, origin), events) = crate::local_resource_diagnostics::capture(|| {
-        ScanIndex::load_for_snapshot_source_with_origin(&f.path, SnapshotSource::ClaudeCode)
-            .unwrap()
+        ScanIndex::load_for_snapshot_source_with_origin(
+            &f.path,
+            crate::snapshots::SnapshotSource::ClaudeCode,
+        )
+        .unwrap()
     });
     assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
     assert_eq!(fresh.generation, 0);
