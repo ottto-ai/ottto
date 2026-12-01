@@ -1,9 +1,8 @@
 //! Codex lines, one at a time.
 //!
-//! Resumable like the Claude handler. Measurement follows the kinds_version 1
-//! parser (`super::super::codex`); in addition the inner items Codex writes
-//! while a call runs (`item_completed`: commands with their parsed reads,
-//! add-on calls, web searches) are kept with the open call and handed to the
+//! Resumable like the Claude handler. The inner items Codex writes while a
+//! call runs (`item_completed`: commands with their parsed reads, add-on
+//! calls, web searches) are kept with the open call and handed to the
 //! classifier with the call's output.
 //! A compaction checkpoint ends the previous window and enters the measured
 //! replacement history, classifying retained messages by content.
@@ -21,15 +20,14 @@ use super::decode::{
 use super::file::LineSink;
 use super::MAX_ITEMS_PER_CALL;
 use crate::composition_kinds::{
-    self as kinds, Author, ContentLabel, InnerItem, Kind, KindsVersion, LineCtx, ParsedCommand,
-    Part, Verdict,
+    self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
 use serde_json::Value;
 use std::borrow::Cow;
 use std::path::Path;
 
 /// Session identity and copied-history mode from the first `session_meta`
-/// record (as the kinds_version 1 parser and the session sink read it).
+/// record (as the session sink reads it).
 pub(super) struct HeadIdentity {
     pub(super) session: String,
     pub(super) copied: CopiedMode,
@@ -180,7 +178,7 @@ pub(super) fn request1_input_closed(line: &[u8], agent_path: Option<&str>) -> bo
 
 /// Handle one Codex line.
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
-    if !state.request1_closed && out.kinds == KindsVersion::V2 {
+    if !state.request1_closed {
         state.request1_closed = request1_input_closed(line, state.agent_path.as_deref());
     }
     if codex_never_counted(line) {
@@ -296,9 +294,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             }
         }
         "agent_message"
-            if out.kinds == KindsVersion::V2
-                && agent_message(&payload, state.agent_path.as_deref())
-                    == AgentMessage::Inbound =>
+            if agent_message(&payload, state.agent_path.as_deref()) == AgentMessage::Inbound =>
         {
             // Another agent's message to this thread is input to its next
             // request, never a response of its own.
@@ -431,11 +427,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         // A search run inside an open call is in that call's output (an
         // in-cell `web.search` item): count it once, there.
         "web_search_end"
-            if out.kinds == KindsVersion::V2
-                && state
-                    .last_call
-                    .as_deref()
-                    .is_some_and(|id| state.open_calls.contains_key(id)) =>
+            if state
+                .last_call
+                .as_deref()
+                .is_some_and(|id| state.open_calls.contains_key(id)) =>
         {
             out.stats.web_search_in_call += 1;
         }
@@ -625,40 +620,21 @@ fn message(
     if role != "developer" && role != "user" {
         return;
     }
-    let (chars, images) = content_chars_and_images(payload.content);
-    if role == "developer" && out.kinds == KindsVersion::V1 {
-        // kinds_version 1 counts a developer message whole, even when empty.
-        if let Verdict::Count { kind, part } =
-            kinds::codex_message(ctx, role, ContentLabel::Absent, "")
-        {
+    let (_, images) = content_chars_and_images(payload.content);
+    // Every text block of both roles is classified.
+    for (kind, part, joined) in text_groups(ctx, role, payload) {
+        if !joined.is_empty() {
             let slot = Slot::plain(kind, part);
             out.record(
                 state,
                 day,
                 slot,
-                tokens_for_chars(chars),
+                tokens_for_chars(joined.chars()),
                 0,
                 None,
                 ts,
                 copied,
             );
-        }
-    } else {
-        // kinds_version 2 classifies every text block of both roles.
-        for (kind, part, joined) in text_groups(ctx, role, payload) {
-            if !joined.is_empty() {
-                let slot = Slot::plain(kind, part);
-                out.record(
-                    state,
-                    day,
-                    slot,
-                    tokens_for_chars(joined.chars()),
-                    0,
-                    None,
-                    ts,
-                    copied,
-                );
-            }
         }
     }
     if images > 0 {
