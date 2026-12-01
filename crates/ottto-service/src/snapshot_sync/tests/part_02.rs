@@ -524,7 +524,7 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
     let root = test_dir("snapshot-replay-generation-progress");
     let items = test_fingerprints(2);
     let destination = format!("{:064x}", 99);
-    // The old ledger bytes sit beside an empty committed native graph.
+    // The ledger rows sit beside an empty committed native graph.
     std::fs::create_dir_all(&root).expect("create progress fixture directory");
     let mut route = ScanIndex::default();
     let index_path = crate::snapshots::e2_pipeline_scan_fixture::bind_fixture_route(
@@ -538,9 +538,9 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
     let old_generation = format!("codex:codex_session_exclusive_usage:v2:{destination}");
     let new_generation = format!("codex:codex_session_exclusive_usage:v3:{destination}");
 
-    // Model the exact pre-change v3 file from the admission gap: it has no
-    // replay-generation field, one current entity was ACKed, and another
-    // was quarantined while both backend heads still need replacement.
+    // A ledger with no replay generation: one current entity was ACKed, and
+    // another was quarantined while both backend heads still need
+    // replacement.
     let mut progress = test_upload_progress();
     progress.record([items[0].as_str()]);
     progress.quarantine([items[1].as_str()]);
@@ -551,18 +551,12 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
         BTreeSet::from([items[1].clone()]),
     );
     old_index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
-    let mut current_v3 = serde_json::to_value(&progress).expect("serialize v3 progress");
-    current_v3
-        .as_object_mut()
-        .expect("progress is an object")
-        .remove("historical_replay_generation");
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&current_v3).expect("serialize pre-change v3 progress"),
-    )
-    .expect("save pre-change v3 progress");
+    assert!(progress.historical_replay_generation.is_none());
+    progress
+        .save_fixture(&path)
+        .expect("save the ledger without a replay generation");
 
-    // The route's first load imports the old bytes as its native rows.
+    // The route's load reads that ledger from its rows.
     let mut rearmed = load_routed_progress(
         &route,
         &index_path,
@@ -570,6 +564,8 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
         snapshot_quarantine_witness(SnapshotSource::Codex),
     );
     assert!(rearmed.historical_replay_generation.is_none());
+    assert!(rearmed.accepted_fingerprints.contains(&items[0]));
+    assert!(rearmed.quarantined_fingerprints.contains_key(&items[1]));
     assert!(prepare_upload_progress_for_cycle(
         &mut rearmed,
         &old_index,

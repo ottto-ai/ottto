@@ -224,8 +224,7 @@ impl SnapshotUploadProgress {
     /// Before a consumer reads identity hints: load the stored rows of
     /// `sessions` not resident, under the stored scope. A row from before a
     /// key epoch change or under another epoch stays unloaded; one from
-    /// before a replay change loads without retained proof. The JSON ledger
-    /// keeps every hint resident.
+    /// before a replay change loads without retained proof.
     pub(super) fn load_identity<'s>(
         &mut self,
         sessions: impl IntoIterator<Item = &'s str>,
