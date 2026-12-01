@@ -813,7 +813,11 @@ fn local_copy_refusal_deletion_and_progress_first_restart() {
     for accepted_before in [false, true] {
         for deleted in [false, true] {
             with_e2(|| {
-                let mut c = corpus("local-copy-refusal-delete");
+                // Each arm owns its directory: a progress route's latch
+                // outlives a wiped directory of the same name.
+                let mut c = corpus(&format!(
+                    "local-copy-refusal-delete-{accepted_before}-{deleted}"
+                ));
                 let holder = c.root(ROOT, &resumed(ROOT, &[A, B]));
                 let path = c.write_at(
                     &file(COPY),
