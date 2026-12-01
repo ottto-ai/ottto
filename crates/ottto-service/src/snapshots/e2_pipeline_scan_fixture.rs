@@ -149,13 +149,17 @@ pub(crate) fn open_route_for_test(
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
     let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
-    let (index, _) =
+    let (index, origin) =
         ScanIndex::load_for_snapshot_source_with_origin(path, binding.source.snapshot())?;
     anyhow::ensure!(
         index.v2().persistence_v2.is_some(),
         "fixture_requires_native_custody"
     );
-    E2ScanFixture::register_route_for_test(path);
+    // Only a route this call published belongs to the fixture; a caller's
+    // existing route keeps its owner.
+    if origin == ScanIndexLoadOrigin::Missing {
+        E2ScanFixture::register_route_for_test(path);
+    }
     Ok(index)
 }
 
