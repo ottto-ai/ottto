@@ -62,30 +62,11 @@ pub enum LocalHealthUploadFailureKind {
 }
 
 impl LocalDaemon {
-    pub fn set_relay_state(&self, token: &str, relay: RelayState) -> Result<(), LocalApiError> {
-        self.control_token.authorize(token)?;
-        self.set_relay_state_authorized(relay)
-    }
-
     pub fn set_relay_state_for_trusted_client(
         &self,
         relay: RelayState,
     ) -> Result<(), LocalApiError> {
-        self.set_relay_state_authorized(relay)
-    }
-
-    fn set_relay_state_authorized(&self, relay: RelayState) -> Result<(), LocalApiError> {
         let mut state = self.state()?;
-        // Control intents do not recover a failed listener. Only a runtime
-        // Connected observation may clear its failure; Failed may update it.
-        if state.relay.state == RelayRuntimeState::Failed
-            && !matches!(
-                relay.state,
-                RelayRuntimeState::Failed | RelayRuntimeState::Connected
-            )
-        {
-            return Ok(());
-        }
         if state.relay != relay {
             // Start the failure grace at the transition, even without a status
             // read, and end any previous streak on recovery.

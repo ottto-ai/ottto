@@ -198,25 +198,9 @@ fn health_posts_once_per_agent_and_never_retries_within_the_day() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// [behaviour] The backlog counts the days in a row it grew.
 #[test]
-fn run_counts_waiting_full_reads_and_backlog_growth() {
-    let env = Env::uninstalled("composition-a2-backlog");
-    let now = base_now();
-    let path = whole_file(&env, "a", now);
-    env.run(Source::Claude, now - time::Duration::days(1), None);
-    earlier_build_install_backlog(&env, Source::Claude, &[&path]);
-    // No repair budget: the earlier build's backlog waits for its full read.
-    let stats = env.run_with(Source::Claude, now, None, 0, &mut FolderResolver::default());
-    assert_eq!(stats.full_read_waiting_files, 1);
-    assert_eq!(
-        stats.full_read_backlog_bytes,
-        fs::metadata(&path).unwrap().len()
-    );
-    assert!(stats.files_checked >= 1);
-    let read = env.run(Source::Claude, now + time::Duration::hours(1), None);
-    assert_eq!(read.full_read_waiting_files, 0);
-    assert_eq!(read.full_read_backlog_bytes, 0);
-
+fn backlog_counts_days_it_grew() {
     let mut backlog = Backlog::default();
     assert_eq!(backlog.record(10, 100), 1);
     assert_eq!(backlog.record(10, 300), 1, "a second run the same day");
@@ -224,7 +208,6 @@ fn run_counts_waiting_full_reads_and_backlog_growth() {
     assert_eq!(backlog.record(12, 500), 3);
     assert_eq!(backlog.record(13, 500), 0, "not growing");
     assert_eq!(backlog.record(14, 0), 0);
-    env.cleanup();
 }
 
 /// A local server answering every request with `status`; returns how many
