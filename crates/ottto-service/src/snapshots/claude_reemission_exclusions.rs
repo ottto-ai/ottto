@@ -112,16 +112,6 @@ pub(crate) enum MissingCause {
     IntentUnreadable,
 }
 
-impl MissingCause {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::SeenMarker => "seen_marker",
-            Self::IntentSet => "intent_set",
-            Self::IntentUnreadable => "intent_unreadable",
-        }
-    }
-}
-
 crate::heap_layout_bound::no_heap!(true; MissingCause);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -765,10 +755,6 @@ mod tests {
         assert_eq!(
             unreadable.missing_cause(),
             Some(MissingCause::IntentUnreadable)
-        );
-        assert_eq!(
-            unreadable.missing_cause().map(MissingCause::as_str),
-            Some("intent_unreadable")
         );
         assert_eq!(
             unreadable.status(),

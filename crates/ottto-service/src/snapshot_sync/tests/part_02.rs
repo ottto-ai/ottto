@@ -466,14 +466,7 @@ fn account_ack_retry_checkpoints_released_witness_then_becomes_noop() {
             // The refusal names the body: it is set aside, never settled.
             assert_eq!(
                 (outcome, calls),
-                (
-                    ResumableUploadResult::Deferred {
-                        count: 1,
-                        isolated: 0,
-                        identity_503: 0
-                    },
-                    1
-                ),
+                (ResumableUploadResult::deferred(1, 0), 1),
                 "missing/wrong proof or capability domain cannot settle retry"
             );
             assert_eq!(accepted, 0);
@@ -696,14 +689,7 @@ fn same_replay_generation_restores_cleared_conflict_progress_until_retry() {
         |state| state.save_fixture(&progress_path),
     )
     .expect("conflict remains retryable");
-    assert_eq!(
-        result,
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result, ResumableUploadResult::deferred(1, 1));
     assert_eq!(accepted, 0);
 
     index.mark_bounded_sweep_unsettled();
@@ -1357,14 +1343,7 @@ fn entity_ack_conflict_checkpoints_siblings_drains_later_batch_and_clears_on_rev
     )
     .expect("a per-entity conflict is retryable, not a whole-page failure");
 
-    assert_eq!(
-        result,
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result, ResumableUploadResult::deferred(1, 1));
     assert_eq!(uploaded_batches, vec![first_batch.clone(), later_batch]);
     assert_eq!(accepted, SNAPSHOT_BATCH_LIMIT as u64);
     assert_eq!(persisted.len(), 2);
@@ -1462,14 +1441,7 @@ fn entity_ack_all_conflict_page_stays_pending_and_surfaces_deferred_error() {
     )
     .expect("an all-conflict page remains retryable");
 
-    assert_eq!(
-        result,
-        ResumableUploadResult::Deferred {
-            count: 3,
-            isolated: 3,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result, ResumableUploadResult::deferred(3, 3));
     assert_eq!(accepted, 0);
     assert!(progress.accepted_fingerprints.is_empty());
     assert_eq!(

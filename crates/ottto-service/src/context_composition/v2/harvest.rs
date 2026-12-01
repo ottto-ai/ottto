@@ -30,6 +30,7 @@
 //! so a session whose worktree is removed before the next run still counts
 //! in its repository.
 
+use super::super::discovery::transcript_copy_key;
 use super::super::harvest::{
     agent_source_label, destination_identity, local_harvest_disabled, org_disabled_marker_path,
     read_marker, write_marker,
@@ -1010,12 +1011,20 @@ pub(super) fn index_path(dir: &Path, source: Source) -> PathBuf {
     dir.join(format!("index-{}.json", source.label()))
 }
 
-fn copy_key_text(path: &Path) -> String {
-    super::super::discovery::transcript_copy_key(path)
+/// A pin keeps the key it was stored under, with its checkpoint: a file whose
+/// copy key an earlier key rule spelled differently is found under its pin's
+/// key. Only pins whose own copy key has no pin are listed.
+fn stored_keys_by_copy_key(index: &Index) -> BTreeMap<String, String> {
+    index
+        .files
         .iter()
-        .map(|part| part.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+        .filter(|(_, pin)| !pin.path.is_empty())
+        .filter_map(|(key, pin)| {
+            let copy_key = transcript_copy_key(Path::new(&pin.path));
+            (copy_key != *key && !index.files.contains_key(&copy_key))
+                .then(|| (copy_key, key.clone()))
+        })
+        .collect()
 }
 
 /// Stream directory entries. Unchanged files update their pin in place;
@@ -1060,6 +1069,7 @@ fn walk(
             }
         }
     }
+    let stored_keys = stored_keys_by_copy_key(index);
     let mut found: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut archived = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -1069,7 +1079,8 @@ fn walk(
         {
             return;
         }
-        let key = copy_key_text(&path);
+        let key = transcript_copy_key(&path);
+        let key = stored_keys.get(&key).cloned().unwrap_or(key);
         if compressed {
             archived.insert(key);
             return;

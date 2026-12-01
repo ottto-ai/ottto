@@ -342,7 +342,7 @@ fn claude_prompt_is_harness_wrapper(text: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::snapshots) enum ClaudeForkLineProvenance {
+pub(crate) enum ClaudeForkLineProvenance {
     None,
     Inherited,
     Invalid,
@@ -352,7 +352,7 @@ pub(in crate::snapshots) enum ClaudeForkLineProvenance {
 /// `--fork-session`, SDK fork, and rewind writers stamp every copied record
 /// with both the direct source session and original message UUID. A malformed
 /// marker is not safe to count or skip, so it quarantines the file instead.
-pub(in crate::snapshots) fn claude_fork_line_provenance(value: &Value) -> ClaudeForkLineProvenance {
+pub(crate) fn claude_fork_line_provenance(value: &Value) -> ClaudeForkLineProvenance {
     let Some(forked_from) = value.get("forkedFrom") else {
         return ClaudeForkLineProvenance::None;
     };

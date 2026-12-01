@@ -8,6 +8,8 @@ mod claude_responses;
 mod codex_ownership;
 mod construct;
 mod items;
+#[cfg(test)]
+mod tests;
 
 pub(in crate::snapshots) fn row_key_from_model_usage(row: &SnapshotModelUsage) -> RowKey {
     row_key_with_selector_hash(row, selector_hash(&row.selector_context))
