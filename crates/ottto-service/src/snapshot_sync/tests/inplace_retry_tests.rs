@@ -286,11 +286,7 @@ fn never_retried_in_place() {
     });
     assert_eq!(
         driven.result.unwrap(),
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
+        ResumableUploadResult::deferred(1, 1)
     );
     assert_eq!(driven.posts.len(), 1);
     assert!(driven.waits.is_empty());

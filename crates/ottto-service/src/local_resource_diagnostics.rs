@@ -514,9 +514,8 @@ pub(crate) fn claude_usage_unknown_numeric_keys(keys: u64) {
 /// Sidecar read attempts and actual input bytes since the last Claude page.
 /// Repeated reads count again; missing/refused files add nothing. No identities.
 /// Absent scalars are zero, keeping quiet pages lean on the shared carrier.
-/// Retention: pairs deleted (and their bytes), pairs kept by a protection,
-/// copy or write fence (of them, by the copy rule), pairs kept by a read or
-/// unlink fault, and held pairs (and their bytes) with no listed transcript.
+/// The telemetry sweep counts held pairs, held pairs and bytes with no
+/// listed transcript, and backlog listing or pair metadata faults.
 #[derive(Default, Serialize)]
 struct ClaudeSidecarReparse {
     #[serde(skip_serializing_if = "is_zero")]
@@ -524,13 +523,7 @@ struct ClaudeSidecarReparse {
     #[serde(skip_serializing_if = "is_zero")]
     claude_sidecar_reparse_bytes: u64,
     #[serde(skip_serializing_if = "is_zero")]
-    claude_telemetry_retired_roots: u64,
-    #[serde(skip_serializing_if = "is_zero")]
-    claude_telemetry_retired_bytes: u64,
-    #[serde(skip_serializing_if = "is_zero")]
     claude_telemetry_held_roots: u64,
-    #[serde(skip_serializing_if = "is_zero")]
-    claude_telemetry_held_copied: u64,
     #[serde(skip_serializing_if = "is_zero")]
     claude_telemetry_read_fault: u64,
     #[serde(skip_serializing_if = "is_zero")]
@@ -538,17 +531,14 @@ struct ClaudeSidecarReparse {
     #[serde(skip_serializing_if = "is_zero")]
     claude_telemetry_held_no_transcript_bytes: u64,
 }
-process_static!(fn with_claude_sidecar_reparse: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9]);
+process_static!(fn with_claude_sidecar_reparse: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6]);
 pub(crate) fn claude_sidecar_reparse(files: u64, bytes: u64) {
-    add_claude_sidecar_counts([files, bytes, 0, 0, 0, 0, 0, 0, 0]);
+    add_claude_sidecar_counts([files, bytes, 0, 0, 0, 0]);
 }
-/// One Claude telemetry retention run.
+/// One Claude telemetry metadata sweep.
 #[derive(Default, PartialEq, Eq)]
 pub(crate) struct ClaudeTelemetryRetention {
-    pub(crate) retired_roots: u64,
-    pub(crate) retired_bytes: u64,
     pub(crate) held_roots: u64,
-    pub(crate) held_copied: u64,
     pub(crate) read_fault: u64,
     pub(crate) held_no_transcript_roots: u64,
     pub(crate) held_no_transcript_bytes: u64,
@@ -557,16 +547,13 @@ pub(crate) fn claude_telemetry_retention(run: ClaudeTelemetryRetention) {
     add_claude_sidecar_counts([
         0,
         0,
-        run.retired_roots,
-        run.retired_bytes,
         run.held_roots,
-        run.held_copied,
         run.read_fault,
         run.held_no_transcript_roots,
         run.held_no_transcript_bytes,
     ]);
 }
-fn add_claude_sidecar_counts(deltas: [u64; 9]) {
+fn add_claude_sidecar_counts(deltas: [u64; 6]) {
     with_claude_sidecar_reparse(|counts| {
         for (counter, delta) in counts.iter().zip(deltas) {
             let _ = counter.try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(delta)));
@@ -577,13 +564,10 @@ fn take_claude_sidecar_reparse() -> ClaudeSidecarReparse {
     with_claude_sidecar_reparse(|counts| ClaudeSidecarReparse {
         claude_sidecar_reparse_files: counts[0].swap(0, Relaxed),
         claude_sidecar_reparse_bytes: counts[1].swap(0, Relaxed),
-        claude_telemetry_retired_roots: counts[2].swap(0, Relaxed),
-        claude_telemetry_retired_bytes: counts[3].swap(0, Relaxed),
-        claude_telemetry_held_roots: counts[4].swap(0, Relaxed),
-        claude_telemetry_held_copied: counts[5].swap(0, Relaxed),
-        claude_telemetry_read_fault: counts[6].swap(0, Relaxed),
-        claude_telemetry_held_no_transcript_roots: counts[7].swap(0, Relaxed),
-        claude_telemetry_held_no_transcript_bytes: counts[8].swap(0, Relaxed),
+        claude_telemetry_held_roots: counts[2].swap(0, Relaxed),
+        claude_telemetry_read_fault: counts[3].swap(0, Relaxed),
+        claude_telemetry_held_no_transcript_roots: counts[4].swap(0, Relaxed),
+        claude_telemetry_held_no_transcript_bytes: counts[5].swap(0, Relaxed),
     })
 }
 
@@ -742,8 +726,7 @@ const PAGE_SELECTION_START: usize = UNACKED_LOST_START + 4;
 const CHANGE_REASON_START: usize = PAGE_SELECTION_START + 10;
 const FILE_READ_START: usize = change_reason::END;
 const HOLD_WAKE_START: usize = FILE_READ_START + 3;
-const USAGE_GAP_START: usize = HOLD_WAKE_START + 2;
-const FORCED_SEED_START: usize = USAGE_GAP_START + 4;
+const FORCED_SEED_START: usize = HOLD_WAKE_START + 2;
 const TAIL_LOAD_START: usize = FORCED_SEED_START + FORCED_SEEDS;
 const UNSELECTED_REASONS: usize = TAIL_LOAD_START + 2;
 process_static!(
@@ -1015,12 +998,6 @@ pub(crate) fn codex_memo_lifecycle_totals(source: &str) {
             &codex_memo_lifecycle::snapshot(),
         );
     }
-}
-
-/// Local alarm, once per process: a Claude context fold first withheld
-/// session scalars for a resource limit. Counts only.
-pub(crate) fn claude_context_resource_withhold(counts: &impl Serialize) {
-    traversal_point("claude_context_resource_withhold", "claude_code", counts);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -1298,21 +1275,6 @@ impl Probe {
         self.set_withheld_memo(memo);
         self
     }
-    pub(crate) fn rearm_full_selected(
-        &self,
-        key: &str,
-        mode: crate::transcript_acquisition::ReadMode,
-    ) {
-        rearm_cause::selected(self.started, key, mode);
-    }
-    pub(crate) fn rearm_full_completed(
-        &self,
-        key: &str,
-        mode: crate::transcript_acquisition::ReadMode,
-        bytes: u64,
-    ) {
-        rearm_cause::completed(self.started, key, mode, bytes);
-    }
     /// Frozen selection bucket; group replays have none.
     pub(crate) fn full_parse_reason(
         &self,
@@ -1331,9 +1293,6 @@ impl Probe {
     }
     pub(crate) fn full_by_parse_reason(&self) -> claude_reread::FullByParseReason {
         rearm_cause::full_by_parse_reason(self.started)
-    }
-    pub(crate) fn rearm_fulls(&self) -> rearm_cause::Counts {
-        rearm_cause::page(self.started)
     }
     pub(crate) fn start() -> Self {
         Self {
@@ -1421,8 +1380,6 @@ impl Probe {
             file_reads: BTreeMap<&'static str, u64>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             hold_wake: BTreeMap<&'static str, u64>,
-            #[serde(flatten)]
-            usage_gaps: BTreeMap<&'static str, u64>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             forced_family_seeds: BTreeMap<&'static str, u64>,
         }
@@ -1477,7 +1434,6 @@ impl Probe {
                     ("oldest_expired_secs", HOLD_WAKE_START + 1),
                 ],
             ),
-            usage_gaps: drain(source, &USAGE_GAPS),
             reread: if claude {
                 self.page_events.with_current()
             } else {
@@ -1657,7 +1613,6 @@ pub(crate) fn source_prepare<T>(
                 probe.started,
                 probe.process,
                 [malloc_in_use_bytes, malloc_allocated_bytes],
-                None,
                 MallocCheckpoints::default(),
             ))
         });
@@ -1731,10 +1686,7 @@ fn source_finish_inner<T>(
     window.finish_sample = Some(after);
     window.pass = source_slot(source)
         .and_then(|slot| with_passes(|p| p.lock().unwrap_or_else(|e| e.into_inner())[slot].take()))
-        .map(|(start, before, zone_start, retained, _)| {
-            let (retained_heap_bytes, retained_cost_us) = retained
-                .map(|(bytes, cost)| (Some(bytes), cost))
-                .unwrap_or_default();
+        .map(|(start, before, zone_start, _)| {
             let counters = before
                 .and_then(|p| p.disk)
                 .zip(after.and_then(|p| p.disk))
@@ -1750,26 +1702,17 @@ fn source_finish_inner<T>(
                 malloc_allocated_bytes_start: zone_start[1],
                 malloc_in_use_bytes: zone_end.0,
                 malloc_allocated_bytes: zone_end.1,
-                sample_cost_us: wall_us(started).saturating_add(retained_cost_us),
-                retained_heap_bytes,
+                sample_cost_us: wall_us(started),
                 outcomes,
             }
         });
     drop(window);
     result
 }
-#[derive(Default, Serialize)]
-pub(crate) struct RetainedBytes {
-    #[serde(flatten)]
-    pub(crate) totals: BTreeMap<&'static str, Option<u64>>,
-    pub(crate) side_maps_parts: BTreeMap<&'static str, Option<u64>>,
-}
-crate::heap_layout_bound::fields!(RetainedBytes; totals, side_maps_parts);
 type PassStart = (
     Instant,
     Option<ProcessSample>,
     [Option<u64>; 2],
-    Option<(RetainedBytes, u64)>,
     MallocCheckpoints,
 );
 #[derive(Default)]
@@ -1783,7 +1726,7 @@ fn pass_malloc<T>(source: &str, f: impl FnOnce(&mut MallocCheckpoints) -> T) -> 
     with_passes(|p| {
         p.lock().unwrap_or_else(|e| e.into_inner())[slot]
             .as_mut()
-            .map(|pass| f(&mut pass.4))
+            .map(|pass| f(&mut pass.3))
     })
 }
 pub(crate) fn index_clone_start(source: &str) {
@@ -1792,18 +1735,6 @@ pub(crate) fn index_clone_start(source: &str) {
         points.index_clone = Some(sample);
         points.page_end = None;
     });
-}
-pub(crate) fn pass_retained(source: &str, measure: impl FnOnce() -> RetainedBytes) {
-    let started = Instant::now();
-    let bytes = measure();
-    let cost_us = wall_us(started);
-    if let Some(slot) = source_slot(source) {
-        with_passes(|p| {
-            if let Some(pass) = p.lock().unwrap_or_else(|e| e.into_inner())[slot].as_mut() {
-                pass.3 = Some((bytes, cost_us));
-            }
-        });
-    }
 }
 mod pass_outcomes;
 pub(crate) use pass_outcomes::pass_outcomes;
@@ -1845,8 +1776,6 @@ struct PassSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     malloc_allocated_bytes: Option<u64>,
     sample_cost_us: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retained_heap_bytes: Option<RetainedBytes>,
     #[serde(flatten)]
     outcomes: PassOutcomes,
 }
@@ -2161,58 +2090,9 @@ pub(crate) fn hold_wake(source: &str, keys: u64, oldest_expired_secs: u64) {
         n.fetch_max(oldest_expired_secs, Relaxed)
     });
 }
-const USAGE_GAPS: [(&str, usize); 4] = [
-    ("usage_rows_missing_model_rows", USAGE_GAP_START),
-    ("usage_rows_missing_model_sessions", USAGE_GAP_START + 1),
-    ("zero_request_body_with_tokens_bodies", USAGE_GAP_START + 2),
-    (
-        "zero_request_body_with_tokens_sessions",
-        USAGE_GAP_START + 3,
-    ),
-];
-/// Gaps in one source's finished bodies (Claude after its local evidence
-/// fold): requests on rows with tokens whose model is the parsers' implicit
-/// one, and bodies with tokens but no request, each with its sessions.
-/// Borrowed and counted once the bodies are final; never a gate. The sync
-/// finish runs after the scan's page line, so these land on the next one.
-pub(crate) fn usage_gaps(source: &str, bodies: &[crate::snapshots::SnapshotItem]) {
-    let mut sessions = [std::collections::BTreeSet::new(), Default::default()];
-    let (mut rows, mut zero_request_bodies) = (0_u64, 0_u64);
-    for body in bodies {
-        let implicit = body
-            .model_usage
-            .iter()
-            .filter(|row| {
-                row.model == crate::snapshots::IMPLICIT_USAGE_MODEL
-                    && crate::detected_uses::row_total_tokens(row) > 0
-            })
-            .fold(0_u64, |sum, row| sum.saturating_add(row.request_count));
-        if implicit > 0 {
-            rows = rows.saturating_add(implicit);
-            sessions[0].insert(body.source_session_id.as_str());
-        }
-        if body.request_count == 0
-            && crate::snapshots::claude_request_census::claude_conserved_tokens(body) > 0
-        {
-            zero_request_bodies += 1;
-            sessions[1].insert(body.source_session_id.as_str());
-        }
-    }
-    let [missing, zero] = sessions.map(|ids| ids.len() as u64);
-    for ((_, slot), amount) in USAGE_GAPS
-        .iter()
-        .zip([rows, missing, zero_request_bodies, zero])
-    {
-        source_count(source, *slot, |n| n.fetch_add(amount, Relaxed));
-    }
-}
-
 impl crate::heap_layout_bound::HeapLayoutBound for StageWindow {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {
         crate::heap_layout_bound::HeapLayoutBound::heap_bound(&self.probe, c)?;
-        if let Some(pass) = &self.pass {
-            crate::heap_layout_bound::HeapLayoutBound::heap_bound(&pass.retained_heap_bytes, c)?;
-        }
         crate::heap_layout_bound::HeapLayoutBound::heap_bound(&self.control, c)?;
         crate::heap_layout_bound::HeapLayoutBound::heap_bound(&self.footprint, c)
     }
@@ -2290,13 +2170,11 @@ impl Drop for StageSum {
 pub(crate) fn codex_census_fence(
     phase: crate::codex_scan_diagnostics::CensusFencePhase,
     outcome: crate::codex_scan_diagnostics::CensusFenceOutcome,
-    invalidation: crate::codex_scan_diagnostics::CensusInvalidation,
 ) {
     #[derive(Serialize)]
     struct Counts {
         phase: crate::codex_scan_diagnostics::CensusFencePhase,
         outcome: crate::codex_scan_diagnostics::CensusFenceOutcome,
-        invalidation: crate::codex_scan_diagnostics::CensusInvalidation,
     }
     emit(&Record {
         schema_version: SCHEMA_VERSION,
@@ -2306,11 +2184,7 @@ pub(crate) fn codex_census_fence(
         // A point observation has no measured resource window. Do not take
         // extra CPU/RSS samples or invent numeric measurements for this event.
         observation: Observation::point(),
-        counts: Counts {
-            phase,
-            outcome,
-            invalidation,
-        },
+        counts: Counts { phase, outcome },
     });
 }
 
@@ -2323,112 +2197,6 @@ struct StageCounts {
 /// Fixed-schema traversal decisions only; no CPU/RSS sample or wire event.
 pub(crate) fn traversal_transition(source: &str, counts: &impl Serialize) {
     traversal_point("bounded_traversal_transition", source, counts);
-}
-#[derive(Serialize)]
-struct ListMissingCause {
-    cause: &'static str,
-}
-
-/// Local alarm, once per Claude cycle while it lasts: the re-emission list was
-/// installed once and its file is now missing, so the one-time history
-/// re-read is paused. `cause` names why it reads installed: the seen-marker,
-/// Set intent, or intent that could not be read (addendum 3). No path, id or
-/// wire event.
-pub(crate) fn claude_reemission_list_missing(cause: &'static str) {
-    traversal_point(
-        "claude_reemission_list_missing_after_install",
-        "claude_code",
-        &ListMissingCause { cause },
-    );
-}
-/// Local alarm, at most hourly: Claude history owes an upgrade to the active
-/// body-witness revision while the protected list was never installed, so
-/// the history gate holds it. Counts only; no path, id or wire event.
-pub(crate) fn claude_history_upgrade_owed_without_list(counts: &impl Serialize) {
-    traversal_point(
-        "claude_history_upgrade_owed_without_list",
-        "claude_code",
-        counts,
-    );
-}
-static HISTORY_PROOF_CORRECTION_DEFERRED_TOTAL: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-#[derive(Serialize)]
-struct HistoryProofCorrectionDeferred {
-    history_proof_correction_deferred: u64,
-    history_proof_correction_deferred_total: u64,
-}
-
-/// Local counter: proof-correction members
-/// the history gate holds, deferred instead of blocking settlement. This
-/// settlement's count and a saturating process total. Counts only; no path,
-/// id or wire event.
-pub(crate) fn claude_history_proof_correction_deferred(members: usize) {
-    let members = u64::try_from(members).unwrap_or(u64::MAX);
-    let previous = HISTORY_PROOF_CORRECTION_DEFERRED_TOTAL
-        .try_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |total| Some(total.saturating_add(members)),
-        )
-        .unwrap_or(u64::MAX);
-    traversal_point(
-        "claude_history_proof_correction_deferred",
-        "claude_code",
-        &HistoryProofCorrectionDeferred {
-            history_proof_correction_deferred: members,
-            history_proof_correction_deferred_total: previous.saturating_add(members),
-        },
-    );
-}
-/// Local diagnostic, at most hourly: the backfill state's
-/// `prior_history_unverified` marker has been read set since the given time
-/// (first seen by this process). Counts and times only; no path, id or wire
-/// event.
-pub(crate) fn claude_prior_history_unverified(counts: &impl Serialize) {
-    traversal_point("claude_prior_history_unverified", "claude_code", counts);
-}
-/// Local alarm, once per refusal: a body-witness revision with no history
-/// policy row was not activated, and the previous active revision was kept.
-/// Counts only; no path, id or wire event.
-pub(crate) fn claude_history_revision_activation_refused(counts: &impl Serialize) {
-    traversal_point(
-        "claude_history_revision_activation_refused",
-        "claude_code",
-        counts,
-    );
-}
-static REEMISSION_FAMILY_CLOSURE_ROOT_ABSENT_EXCLUDED_TOTAL: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-#[derive(Serialize)]
-struct ReemissionFamilyClosureRootAbsentExcluded {
-    claude_reemission_family_closure_root_absent_excluded: u64,
-    claude_reemission_family_closure_root_absent_excluded_total: u64,
-}
-
-/// Local counter: subagent members the
-/// history gate held only through their listed family root while the root
-/// file is absent. This page's count and a saturating process total. Counts
-/// only; no path, id or wire event.
-pub(crate) fn claude_reemission_family_closure_root_absent_excluded(members: u64) {
-    let previous = REEMISSION_FAMILY_CLOSURE_ROOT_ABSENT_EXCLUDED_TOTAL
-        .try_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |total| Some(total.saturating_add(members)),
-        )
-        .unwrap_or(u64::MAX);
-    traversal_point(
-        "claude_reemission_family_closure_root_absent_excluded",
-        "claude_code",
-        &ReemissionFamilyClosureRootAbsentExcluded {
-            claude_reemission_family_closure_root_absent_excluded: members,
-            claude_reemission_family_closure_root_absent_excluded_total: previous
-                .saturating_add(members),
-        },
-    );
 }
 /// Local alarm: the one-time Claude history re-read latched its stop until
 /// the daemon restarts, once when it sets and at most
@@ -2696,8 +2464,6 @@ crate::heap_layout_bound::no_heap!(false; AcquisitionAdmission);
 
 #[derive(Debug, Serialize)]
 pub(crate) struct PageEvents {
-    #[serde(skip_serializing_if = "rearm_cause::Counts::is_empty")]
-    pub(crate) full_cause: rearm_cause::Counts,
     #[serde(skip_serializing_if = "claude_reread::FullByParseReason::is_empty")]
     pub(crate) full_by_parse_reason: claude_reread::FullByParseReason,
     pub(crate) full_reasons: FullReasons,
@@ -3078,7 +2844,6 @@ mod tests {
         let (_, rows) = capture(|| {
             claude_telemetry_retention(ClaudeTelemetryRetention {
                 held_roots: 3,
-                held_copied: 1,
                 held_no_transcript_roots: 2,
                 held_no_transcript_bytes: 7,
                 ..Default::default()
@@ -3087,7 +2852,6 @@ mod tests {
         });
         let counts = &rows[0]["counts"];
         assert_eq!(counts["claude_telemetry_held_roots"], 3);
-        assert_eq!(counts["claude_telemetry_held_copied"], 1);
         assert_eq!(counts["claude_telemetry_held_no_transcript_roots"], 2);
         assert_eq!(counts["claude_telemetry_held_no_transcript_bytes"], 7);
     }
@@ -3195,51 +2959,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn history_proof_correction_deferral_is_counted() {
-        let ((), lines) = capture(|| {
-            claude_history_proof_correction_deferred(2);
-            claude_history_proof_correction_deferred(3);
-        });
-        assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0]["stage"],
-            "claude_history_proof_correction_deferred"
-        );
-        assert_eq!(lines[1]["counts"]["history_proof_correction_deferred"], 3);
-        let first = lines[0]["counts"]["history_proof_correction_deferred_total"]
-            .as_u64()
-            .unwrap();
-        let second = lines[1]["counts"]["history_proof_correction_deferred_total"]
-            .as_u64()
-            .unwrap();
-        assert!(first >= 2 && second >= first + 3, "{first} {second}");
-    }
-    #[test]
-    fn family_closure_root_absent_exclusion_is_counted() {
-        let ((), lines) = capture(|| {
-            claude_reemission_family_closure_root_absent_excluded(1);
-            claude_reemission_family_closure_root_absent_excluded(2);
-        });
-        assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0]["stage"],
-            "claude_reemission_family_closure_root_absent_excluded"
-        );
-        assert_eq!(
-            lines[1]["counts"]["claude_reemission_family_closure_root_absent_excluded"],
-            2
-        );
-        let first = lines[0]["counts"]
-            ["claude_reemission_family_closure_root_absent_excluded_total"]
-            .as_u64()
-            .unwrap();
-        let second = lines[1]["counts"]
-            ["claude_reemission_family_closure_root_absent_excluded_total"]
-            .as_u64()
-            .unwrap();
-        assert!(first >= 1 && second >= first + 2, "{first} {second}");
-    }
     fn max_read_counts() -> ReadCounts {
         let gate = AssessedBool {
             assessed: usize::MAX,
@@ -3266,7 +2985,6 @@ mod tests {
                 prepare_failed: usize::MAX,
             },
             page_events: PageEvents {
-                full_cause: Default::default(),
                 full_by_parse_reason: Default::default(),
                 full_reasons: {
                     use crate::transcript_acquisition::FULL_REASON_COUNT;
@@ -3309,35 +3027,22 @@ mod tests {
 
     #[test]
     fn census_fence_events_have_closed_fields_and_bounded_encoding() {
-        use crate::codex_scan_diagnostics::{
-            CensusFenceOutcome as O, CensusFencePhase as P, CensusInvalidation as I,
-        };
+        use crate::codex_scan_diagnostics::{CensusFenceOutcome as O, CensusFencePhase as P};
         let (_, rows) = capture(|| {
             for phase in [P::Outer, P::Inner] {
-                for outcome in [
-                    O::Passed,
-                    O::Rejected,
-                    O::Published,
-                    O::ProjectionUnavailable,
-                    O::ClockUnavailable,
-                    O::EncodingFailed,
-                    O::PrivateWriteFailed,
-                ] {
-                    for invalidation in [I::NotAttempted, I::Removed, I::AlreadyMissing, I::Failed]
-                    {
-                        codex_census_fence(phase, outcome, invalidation);
-                    }
+                for outcome in [O::Passed, O::Rejected] {
+                    codex_census_fence(phase, outcome);
                 }
             }
         });
-        assert_eq!(rows.len(), 56);
+        assert_eq!(rows.len(), 4);
         for row in rows {
             assert_eq!(row["stage"], "codex_census_fence");
             assert_eq!(row["source"], "codex");
             assert_eq!(row["observation"]["wall_elapsed_us"], 0);
             assert!(row["observation"]["shared_process_cpu_delta_us"].is_null());
             assert!(row["observation"]["process_lifetime_max_rss_bytes"].is_null());
-            assert_eq!(row["counts"].as_object().unwrap().len(), 3);
+            assert_eq!(row["counts"].as_object().unwrap().len(), 2);
             let text = serde_json::to_string(&row).unwrap();
             assert!(text.len() < 1024);
             for forbidden in [
@@ -3655,35 +3360,6 @@ mod tests {
         assert_eq!(pass["paced_power_battery"].as_u64(), Some(0));
     }
 
-    #[test]
-    fn retained_heap_is_on_each_source_finish_and_unknown_stays_unknown() {
-        for source in ["claude_code", "codex", "pi"] {
-            let (_, records) = capture(|| {
-                source_prepare(source, || (), |_| false);
-                source_finish(source, false, || {
-                    pass_retained(source, || RetainedBytes {
-                        totals: BTreeMap::from([
-                            ("files_bytes", Some(123)),
-                            ("side_maps_bytes", None),
-                        ]),
-                        side_maps_parts: BTreeMap::from([
-                            ("growth_retention", Some(123)),
-                            ("persistence_controls", None),
-                        ]),
-                    });
-                    Ok(())
-                })
-                .unwrap();
-            });
-            let retained = &records[1]["counts"]["pass"]["retained_heap_bytes"];
-            assert_eq!(retained["files_bytes"], 123);
-            assert!(retained["side_maps_bytes"].is_null());
-            assert_eq!(retained["side_maps_parts"]["growth_retention"], 123);
-            assert!(retained["side_maps_parts"]["persistence_controls"].is_null());
-            assert_eq!(retained.as_object().unwrap().len(), 3);
-            assert!(records[0]["counts"].get("pass").is_none());
-        }
-    }
     #[test]
     fn footprint_fields_are_stage_only_for_all_native_sources() {
         for source in ["claude_code", "codex", "pi"] {
@@ -4122,92 +3798,6 @@ mod tests {
             &original
         ));
         assert!(records.is_empty());
-    }
-
-    /// [behaviour] A model-less Codex or Pi response gets the parsers'
-    /// implicit model and counts, beside a body with tokens and no request,
-    /// on its own source's next page line; a named-model body adds nothing.
-    #[test]
-    fn usage_gaps_count_implicit_model_rows_and_token_only_bodies() {
-        use crate::snapshots::{SnapshotItem, IMPLICIT_USAGE_MODEL};
-        use serde_json::json;
-        let dir = std::env::temp_dir().join(format!("ottto-usage-gaps-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let parse = |id: &str, lines: [serde_json::Value; 2]| -> SnapshotItem {
-            let path = dir.join(format!("{id}.jsonl"));
-            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-            std::fs::write(&path, text).unwrap();
-            type Parse = fn(&std::path::Path, &str, String) -> anyhow::Result<Vec<SnapshotItem>>;
-            let parse: Parse = if id.starts_with("pi") {
-                crate::snapshots::parse_pi_jsonl_file
-            } else {
-                crate::snapshots::parse_codex_jsonl_file
-            };
-            parse(&path, "2026-10-05T00:00:00Z", id.to_string())
-                .unwrap()
-                .remove(0)
-        };
-        let codex = |id: &str, model: Option<&str>| {
-            let mut info = json!({"total_token_usage": {"input_tokens": 10, "output_tokens": 5},
-                "last_token_usage": {"input_tokens": 10, "output_tokens": 5}});
-            if let Some(model) = model {
-                info["model"] = json!(model);
-            }
-            parse(
-                id,
-                [
-                    json!({"timestamp": "2026-10-04T10:00:00Z", "type": "session_meta", "payload": {"id": id}}),
-                    json!({"timestamp": "2026-10-04T10:00:01Z", "type": "event_msg",
-                    "payload": {"type": "token_count", "info": info}}),
-                ],
-            )
-        };
-        let missing = codex("gap-missing", None);
-        let mut token_only = codex("gap-token-only", Some("gpt-6"));
-        token_only.request_count = 0;
-        let normal = codex("gap-normal", Some("gpt-6"));
-        let pi = parse(
-            "pi-gap",
-            [
-                json!({"type": "session", "id": "pi-gap", "timestamp": "2026-10-04T10:00:00Z"}),
-                json!({"type": "message_end", "message": {"timestamp": 1_791_108_001_000_u64,
-                "usage": {"input": 10, "output": 5}}}),
-            ],
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        for body in [&missing, &pi] {
-            assert_eq!(body.model_usage[0].model, IMPLICIT_USAGE_MODEL);
-        }
-        let page = |source: &str| {
-            let (_, rows) = capture(|| {
-                Probe::start().collection(
-                    source,
-                    CollectionCounts {
-                        scanned_files: 1,
-                        semantic_noops: 0,
-                        sampled_acquisition: None,
-                        full_causes: Default::default(),
-                    },
-                )
-            });
-            rows.into_iter()
-                .find(|row| row["stage"] == "native_collection_page")
-                .unwrap()["counts"]
-                .clone()
-        };
-        usage_gaps("codex", &[missing, token_only, normal]);
-        usage_gaps("pi", &[pi]);
-        let (codex_page, pi_page) = (page("codex"), page("pi"));
-        for (key, _) in USAGE_GAPS {
-            assert_eq!(codex_page[key], 1, "{key}");
-            let pi_count = u64::from(key.starts_with("usage_rows"));
-            assert_eq!(
-                pi_page.get(key).map_or(0, |n| n.as_u64().unwrap()),
-                pi_count,
-                "{key}"
-            );
-            assert!(page("codex").get(key).is_none(), "{key} not drained");
-        }
     }
 
     /// [behaviour] Full parse reasons report selections and completed bytes on the existing page event.

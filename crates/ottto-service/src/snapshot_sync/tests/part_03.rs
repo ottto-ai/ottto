@@ -19,14 +19,7 @@ fn item_specific_422_isolates_poison_and_checkpoints_valid_siblings() {
             Ok(accept_fingerprints(batch))
         }, |_| Ok(()),
     ).expect("indexed rejection holds only the refused entity");
-    assert_eq!(
-        result,
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 0,
-            identity_503: 0
-        }
-    );
+    assert_eq!(result, ResumableUploadResult::deferred(1, 0));
     assert_eq!(accepted, 24);
     assert_eq!(progress.accepted_fingerprints.len(), 24);
     // A retryable rejection now has durable custody rather than retrying every cycle.

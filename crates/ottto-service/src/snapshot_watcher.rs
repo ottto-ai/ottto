@@ -462,6 +462,16 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Gives this thread its own pending queue for `run`: other tests' scans
+    /// take from the process queue and cannot drain this one mid-test.
+    fn with_own_pending<T>(run: impl FnOnce() -> T) -> T {
+        let queue: &'static Mutex<PendingSnapshotPathsState> = Box::leak(Box::default());
+        let previous = SCOPED_PENDING.with(|pending| pending.replace(Some(queue)));
+        let result = run();
+        SCOPED_PENDING.with(|pending| pending.set(previous));
+        result
+    }
+
     #[test]
     fn snapshot_file_event_is_source_specific() {
         let event = SnapshotFileEvent {
@@ -563,21 +573,21 @@ mod tests {
 
     #[test]
     fn pending_paths_are_coalesced_and_truthfully_report_overflow() {
-        let _guard = pending_state_test_guard();
-        let source = SnapshotSource::Pi;
-        let _ = take_pending_snapshot_paths(source);
-        let paths = (0..=MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE)
-            .map(|index| PathBuf::from(format!("/tmp/session-{index}.jsonl")))
-            .collect::<BTreeSet<_>>();
-        record_pending_snapshot_paths(source, &paths);
+        with_own_pending(|| {
+            let source = SnapshotSource::Pi;
+            let paths = (0..=MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE)
+                .map(|index| PathBuf::from(format!("/tmp/session-{index}.jsonl")))
+                .collect::<BTreeSet<_>>();
+            record_pending_snapshot_paths(source, &paths);
 
-        let pending = take_pending_snapshot_paths(source);
-        assert_eq!(pending.paths.len(), MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE);
-        assert!(pending.overflowed);
-        assert_eq!(
-            take_pending_snapshot_paths(source),
-            PendingSnapshotPaths::default()
-        );
+            let pending = take_pending_snapshot_paths(source);
+            assert_eq!(pending.paths.len(), MAX_PENDING_SNAPSHOT_PATHS_PER_SOURCE);
+            assert!(pending.overflowed);
+            assert_eq!(
+                take_pending_snapshot_paths(source),
+                PendingSnapshotPaths::default()
+            );
+        });
     }
 
     #[test]

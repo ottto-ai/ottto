@@ -173,6 +173,8 @@ pub(super) struct ClaudeLine<'a> {
     pub(super) attachment: Raw<'a>,
     #[serde(borrow)]
     pub(super) cwd: Raw<'a>,
+    #[serde(rename = "forkedFrom", borrow)]
+    pub(super) forked_from: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]

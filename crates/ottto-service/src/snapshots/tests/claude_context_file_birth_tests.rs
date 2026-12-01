@@ -1124,22 +1124,9 @@ fn remembered_tripwire_fails_closed_when_full() {
     assert_eq!(verdict, ClaudeFileBirthVerdict::Tripwire);
     assert!(counts.remembered_veto_overflowed);
     assert_eq!(counts.total.withheld_tripwire_remembered_session_count, 1);
-    // A full list is a resource withhold. The accessor
-    // reports it and the first one raises the local alarm, once.
+    // A full list is a resource withhold, and the accessor reports it.
     assert!(!ClaudeContextFileBirthCounts::default().resource_withheld());
     assert!(counts.resource_withheld());
-    let ((), alarms) = crate::local_resource_diagnostics::capture(|| {
-        sources::claude::context_file_birth::alarm_first_resource_withhold(&counts);
-        sources::claude::context_file_birth::alarm_first_resource_withhold(&counts);
-    });
-    assert_eq!(alarms.len(), 1);
-    assert_eq!(alarms[0]["stage"], "claude_context_resource_withhold");
-    assert_eq!(alarms[0]["source"], "claude_code");
-    assert_eq!(alarms[0]["counts"]["remembered_veto_overflowed"], true);
-    assert_eq!(
-        alarms[0]["counts"]["withheld_evidence_bound_session_count"],
-        0
-    );
     let _ = fs::remove_dir_all(dir);
 }
 

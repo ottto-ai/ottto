@@ -1279,11 +1279,6 @@ impl OwnedSourceScan {
                         tail_source::counters::replay(self.source, cause, bytes);
                     }
                 }
-                self.resource_probe.rearm_full_completed(
-                    &local_index_key(&active.candidate.path),
-                    plan.mode(),
-                    plan.metrics().native_bytes,
-                );
                 self.resource_probe.full_parse_reason(
                     plan.mode(),
                     active.parse_reason,

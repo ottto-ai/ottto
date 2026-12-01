@@ -467,6 +467,20 @@ pub(in crate::agent_status) fn claude_default_alternative_auth_now(
     )
 }
 
+/// Whether a `claude -p` run on the default login authenticates with
+/// something other than its stored OAuth login: a Bedrock or Vertex route, an
+/// API key, auth token or key helper, or (when that login is unusable) a
+/// stored Console key. Verify then neither blames nor skips that login.
+pub(crate) fn claude_default_print_mode_uses_alternative_auth(oauth_usable: bool) -> bool {
+    claude_alternative_auth_for_slot(
+        &ClaudeConfigDirSlot::Default,
+        &|key| std::env::var(key).ok(),
+        oauth_usable,
+        true,
+    )
+    .is_some()
+}
+
 /// [`claude_alternative_auth`] for one login, read from that login's own
 /// settings, `.claude.json` approvals and stored Console key. `ambient` is the
 /// environment the Claude Code process for this login runs with.
@@ -771,6 +785,7 @@ pub(in crate::agent_status) fn collect_claude_status(
     let local = read_claude_slot_locally(&ClaudeConfigDirSlot::Default);
     let mut login_state = local.state;
     let default_live = local.live_login();
+    crate::claude_refresher::log_needs_login_transition("default", &default_live);
     // "Keep my Claude accounts signed in": the default login gets the same
     // single waiting background refresh as registered slots.
     let refresh = if claude_oauth_usage_network_disabled() {

@@ -418,10 +418,32 @@ refresh lock (any age); it is left to finish. If the registered-slot settings
 cannot be read, the saved slot states are kept for at most 6 passes or 1 hour,
 then marked stale.
 
+The Verify smoke runs on the default login only. When that login can only fail
+(Claude Code blanked it, it has no refresh token, or its
+`refreshTokenExpiresAt` has passed) and no API key, auth token, key helper,
+Bedrock or Vertex route is configured for `claude -p`, Verify starts no run and
+makes no provider call: it returns `claude_oauth_reauth_required`, the same
+code a run gets when Claude Code answers with its own "Failed to authenticate"
+error in any wording (including "this login reached its time limit and cannot
+be renewed"). A Verify whose live check fails or is held back on the stored
+default login carries one `route_results` entry with that login's
+`account_identifier_hash` (read from `.claude.json`), so the app can show it on
+that login's row; a passing check, a run that used another configured auth, or
+the skip for an account added in Ottto carries none. The result's text is
+plain; Claude Code's own output, redacted, stays in that entry's `diagnostic`.
+
 `refreshTokenExpiresAt` (about 28 days after a browser sign-in) is an absolute
 login horizon. Three days and one day before it, the slot (and the default
 login) report `relogin_approaching`; once elapsed it reports `needs_login` and
-waits for the customer to sign in again. The default login's
+waits for the customer to sign in again. The daemon log then gets one
+`claude_login needs_login=entered` line for that login (target: the first 8
+hex digits of SHA-256 of its slot id; reason `deadline_passed`,
+`no_refresh_token` or `signed_out_by_cli`), and one `needs_login=left` line
+once it is usable again; the passes in between, and a change of reason while
+it waits, log nothing. Each pass's local read logs it, also while background
+reads are off. The last state is
+kept in memory only, so a daemon restart logs a login still waiting once. The
+default login's
 `claude_relogin_approaching` diagnostic carries that login's account and
 organization hashes when its identity is proven.
 

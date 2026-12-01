@@ -2,6 +2,20 @@ use super::*;
 mod upload_borrowed_tests {
     include!("upload_borrowed_tests.rs");
 }
+
+/// A Codex batch request with the fixed test machine and collector version.
+fn codex_batch_request<T>(snapshots: Vec<T>) -> SnapshotBatchRequest<T> {
+    SnapshotBatchRequest {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        source: "codex".into(),
+        machine_id: "a".repeat(64),
+        collector_version: Some(collector_version()),
+        snapshots,
+        upload_policy: SnapshotUploadPolicy::default(),
+        client_report: crate::client_report::ClientReport::empty(),
+    }
+}
+
 #[test]
 fn owner_return_presence_uses_only_selected_source_custody() {
     let root = crate::test_scratch::ScratchDir::canonical("owner-return-presence");
@@ -232,15 +246,7 @@ fn cache_pending_head_lifecycle_survives_finish_and_targets_only_accepted_head()
         &unique_poison_scope(),
         &mut progress,
         |items, enforce| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let mut response = entity_ack_response(1);
             response
                 .unchanged_entities
@@ -443,15 +449,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         &scope,
         &mut progress,
         |items, enforce| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let mut response = entity_ack_response(items.len() as u64);
             response.unchanged_entities = items
                 .iter()
@@ -488,15 +486,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         |item| item.snapshot_fingerprint.as_str(),
         snapshot_upload_body_witness,
         |batch| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: batch.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(batch.to_vec());
             let mut response = entity_ack_response(2);
             for item in batch {
                 let reference = crate::snapshot_client::SnapshotEntityRef {
@@ -524,14 +514,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         |progress| progress.save_fixture(&progress_path),
     )
     .unwrap();
-    assert_eq!(
-        outcome,
-        ResumableUploadResult::Deferred {
-            count: 1,
-            isolated: 1,
-            identity_503: 0
-        }
-    );
+    assert_eq!(outcome, ResumableUploadResult::deferred(1, 1));
     index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
     index.save_fixture(&index_path).unwrap();
     progress.retire_pending_cache_heads(
@@ -619,15 +602,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         |item| item.snapshot_fingerprint.as_str(),
         snapshot_upload_body_witness,
         |batch| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: batch.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(batch.to_vec());
             let mut response = entity_ack_response(1);
             response
                 .accepted_entities
@@ -729,15 +704,7 @@ fn cache_pending_head_stamp_preserves_actual_quarantine_candidate_retry() {
         &unique_poison_scope(),
         &mut progress,
         |items, enforce| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let mut response = entity_ack_response(1);
             response
                 .unchanged_entities
@@ -835,15 +802,7 @@ fn cache_effective_wire_projection_matches_index_retractions_and_held_local_evid
         |item| item.snapshot_fingerprint.as_str(),
         snapshot_upload_body_witness,
         |items| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let item = &request.snapshots[0];
             let mut response = entity_ack_response(1);
             response
@@ -1023,15 +982,7 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
         |item| item.snapshot_fingerprint.as_str(),
         snapshot_upload_body_witness,
         |items| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let item = &request.snapshots[0];
             let mut response = entity_ack_response(1);
             response
@@ -1103,15 +1054,7 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
         &mut progress,
         |items, enforce| {
             stages.push(enforce);
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let item = &request.snapshots[0];
             let mut response = entity_ack_response(1);
             response
@@ -1152,15 +1095,7 @@ fn cache_effective_wire_unchanged_capability_enable_reads_nothing() {
         |item| item.snapshot_fingerprint.as_str(),
         snapshot_upload_body_witness,
         |items| {
-            let request = SnapshotBatchRequest {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                source: "codex".into(),
-                machine_id: "a".repeat(64),
-                collector_version: Some(collector_version()),
-                snapshots: items.to_vec(),
-                upload_policy: SnapshotUploadPolicy::default(),
-                client_report: crate::client_report::ClientReport::empty(),
-            };
+            let request = codex_batch_request(items.to_vec());
             let item = &request.snapshots[0];
             let mut response = entity_ack_response(1);
             response
@@ -1485,15 +1420,7 @@ fn cache_capability_toggle_headless_settlement_recovers_current_predecessor() {
         progress
             .accepted_cache_states
             .insert(key.clone(), state.clone());
-        let request = SnapshotBatchRequest {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            source: "codex".into(),
-            machine_id: "a".repeat(64),
-            collector_version: Some(collector_version()),
-            snapshots: vec![item.clone()],
-            upload_policy: SnapshotUploadPolicy::default(),
-            client_report: crate::client_report::ClientReport::empty(),
-        };
+        let request = codex_batch_request(vec![item.clone()]);
         let mut response = entity_ack_response(1);
         let reference = crate::snapshot_client::SnapshotEntityRef {
             source_session_id: item.source_session_id.clone(),
@@ -1655,15 +1582,7 @@ fn combined_revision_wire_uses_same_scan_index_and_ack_predecessor() {
             &mut item,
             progress.accepted_cache_states.get(&key),
         );
-        let request = SnapshotBatchRequest {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            source: "codex".into(),
-            machine_id: "a".repeat(64),
-            collector_version: Some(collector_version()),
-            snapshots: vec![item.clone()],
-            upload_policy: SnapshotUploadPolicy::default(),
-            client_report: crate::client_report::ClientReport::empty(),
-        };
+        let request = codex_batch_request(vec![item.clone()]);
         validate_snapshot_batch_request(&request).unwrap();
         let wire_bytes = serde_json::to_vec(&request).unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&wire_bytes).unwrap();

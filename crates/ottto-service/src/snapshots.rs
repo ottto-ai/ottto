@@ -9,7 +9,6 @@ use crate::codex_scan_diagnostics::{
 use crate::local_resource_diagnostics::claude_absence::Parent;
 use crate::local_resource_diagnostics::claude_contract;
 use crate::local_resource_diagnostics::claude_reread::IgnoredVeto;
-use crate::local_resource_diagnostics::rearm_cause;
 use crate::local_resource_diagnostics::{
     line_delivery_unselected, page_selection, CapCounts, PageSelection, UnselectedReason,
 };
@@ -240,14 +239,12 @@ pub(crate) use sources::claude::account::withheld as withheld_account;
 mod withheld_owner_charge_tests;
 use crate::local_resource_diagnostics::CodexZstCause;
 use cache_observations::{CacheObservations, OwnedRequest, RequestSlot};
-pub(crate) use claude_history_upgrade::{
-    note_prior_history_unverified, PriorHistory, MAX_GATED_CLAUDE_REVISION,
-};
 use claude_history_upgrade::{
     HistoryDecision, HistoryEmission, HistoryHold, HistoryPage, NoListPolicy,
 };
+pub(crate) use claude_history_upgrade::{PriorHistory, MAX_GATED_CLAUDE_REVISION};
 use claude_reemission_exclusions::ReemissionExclusions;
-use claude_request_census::{ClaudeRequestCensus, ClaudeRequestCensusShadowState};
+use claude_request_census::ClaudeRequestCensus;
 use codex_compressed_input::{is_compressed_codex_rollout, refuse_compressed_codex, OpenedInput};
 #[cfg(test)]
 pub(crate) use sampled_scan::codex_cursor::{cursor_limit_for_test, with_test_limits_for_test};
@@ -471,7 +468,6 @@ pub(crate) const MAX_CLAUDE_USAGE_AUTHORITY_FAILURES_FOR_TEST: u8 =
 
 #[cfg(test)]
 pub(crate) use sources::claude::census::authority::ClaudeAuthorityRecordForTest;
-pub use sources::claude::census::authority::ClaudeRequestCensusShadowCounts;
 pub use sources::claude::census::authority::ClaudeUsageAuthorityDisposition;
 use sources::claude::census::authority::{
     claude_index_file_body_accepted, claude_usage_authority_deadline_is_bounded,
@@ -632,9 +628,6 @@ pub struct SourceScanResult {
     )]
     pub(crate) codex_counting_v2: Option<Box<crate::codex_scan_diagnostics::CountingV2Receipts>>,
     codex_join_validation: Option<codex_file_join::Validation>,
-    /// Request-census shadow, measured by a complete Claude terminal scan.
-    /// Count-only; the local evidence line reports it.
-    pub(crate) claude_request_census_shadow: Option<ClaudeRequestCensusShadowCounts>,
     /// The paused cursor job's continuation ticket, minted
     /// at this page's pause (`PauseEnd::Paused` only). None on every other
     /// end, and on an unaccelerated attempt.
@@ -906,20 +899,6 @@ pub(crate) fn write_claude_reemission_list_for_test(support_dir: &Path, roots: &
     fs::write(path, lines).expect("write the re-emission list");
 }
 
-/// Whether a throttled alarm last raised at `last` is due at `now`, at least
-/// `interval` later; takes its slot when it is.
-fn take_throttled_alarm_slot(
-    last: &mut Option<std::time::Instant>,
-    now: std::time::Instant,
-    interval: std::time::Duration,
-) -> bool {
-    let due = last.map_or(true, |at| now.saturating_duration_since(at) >= interval);
-    if due {
-        *last = Some(now);
-    }
-    due
-}
-
 use sources::claude::census::usage_ledger::{
     classify_claude_legacy_request_owners, claude_api_cache_creation, claude_api_reasoning_matches,
     claude_snapshot_request_id_hashes, claude_trace_owner_session_id,
@@ -1089,6 +1068,7 @@ use sources::claude::desktop_titles::{
     ClaudeDesktopTitleIndexEntry, ClaudeTitleMetadata,
 };
 
+pub(crate) use scan::accumulator::PlacedClaudeUsage;
 #[cfg(test)]
 use scan::accumulator::SELECTOR_CONTEXT_ALLOWED;
 use scan::accumulator::{
@@ -1097,7 +1077,6 @@ use scan::accumulator::{
     ActivityCallTool, BucketRowAccumulator, CodexOwnershipBoundary, RowKey, SelectorCapture,
     SelectorHashes, SnapshotAccumulator, UsageBucketState, CODEX_THREAD_TIER,
 };
-pub(crate) use scan::accumulator::{PlacedClaudeUsage, IMPLICIT_USAGE_MODEL};
 
 use scan::entry::{codex_census_walk_pending, codex_frozen_census_valid, CodexParentUnresolvable};
 #[cfg(test)]
@@ -1274,10 +1253,8 @@ use sources::codex::line::{
 };
 
 pub(crate) use sources::claude::line::session_artifact_accepted;
-use sources::claude::line::{
-    apply_claude_code_line, claude_fork_line_provenance, claude_response_tool_uses,
-    ClaudeForkLineProvenance,
-};
+use sources::claude::line::{apply_claude_code_line, claude_response_tool_uses};
+pub(crate) use sources::claude::line::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 #[cfg(test)]
 use sources::claude::line::{extract_session_artifacts, parse_artifact_url};
 

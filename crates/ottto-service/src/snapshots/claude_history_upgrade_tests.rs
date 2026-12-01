@@ -1026,10 +1026,10 @@ fn no_list_policy_follows_the_prior_history_evidence() {
 }
 
 /// Activating a revision with no history-policy row keeps
-/// the previous active revision, raises one local alarm and counts it; with
+/// the previous active revision and counts the refusal; with
 /// a row it activates. The static release check above stays the second line.
 #[test]
-fn activation_without_a_policy_row_keeps_the_previous_revision_and_alarms() {
+fn activation_without_a_policy_row_keeps_the_previous_revision_and_counts() {
     with_max_gated_claude_revision(3, || {
         let mut index = ScanIndex::default();
         index.activate_effective_upload_body_witness_revision(2);
@@ -1050,10 +1050,8 @@ fn activation_without_a_policy_row_keeps_the_previous_revision_and_alarms() {
             .claude_reemission_exclusions
             .members_walked("walked-root", &stamp));
         let refused = local_count(LocalCount::ActivationRefused);
-        let ((), alarms) = crate::local_resource_diagnostics::capture(|| {
-            with_max_gated_claude_revision(2, || {
-                index.activate_effective_upload_body_witness_revision(3);
-            });
+        with_max_gated_claude_revision(2, || {
+            index.activate_effective_upload_body_witness_revision(3);
         });
         assert_eq!(index.active_effective_upload_body_witness_revision, 2);
         assert!(
@@ -1070,24 +1068,12 @@ fn activation_without_a_policy_row_keeps_the_previous_revision_and_alarms() {
                 .members_walked("walked-root", &stamp),
             "begin_pass runs on a refused activation too"
         );
-        assert_eq!(alarms.len(), 1, "{alarms:?}");
-        assert_eq!(
-            alarms[0]["stage"],
-            "claude_history_revision_activation_refused"
-        );
-        assert_eq!(alarms[0]["counts"]["refused_revision"], 3);
-        assert_eq!(alarms[0]["counts"]["kept_revision"], 2);
         assert_eq!(local_count(LocalCount::ActivationRefused), refused + 1);
 
-        let ((), none) = crate::local_resource_diagnostics::capture(|| {
-            index.activate_effective_upload_body_witness_revision(3);
-        });
+        index.activate_effective_upload_body_witness_revision(3);
         assert_eq!(index.active_effective_upload_body_witness_revision, 3);
-        assert!(none.is_empty());
         assert_eq!(local_count(LocalCount::ActivationRefused), refused + 1);
-        let _ = crate::local_resource_diagnostics::capture(|| {
-            index.activate_effective_upload_body_witness_revision(4);
-        });
+        index.activate_effective_upload_body_witness_revision(4);
         assert_eq!(index.active_effective_upload_body_witness_revision, 3);
     });
 }

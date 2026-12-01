@@ -203,7 +203,6 @@ impl SourceScanResult {
         roots: &[PathBuf],
         backfill_window_days: u64,
     ) {
-        let mut queued = 0_u64;
         for (key, _) in self.completed_parses() {
             if !previous.claude_account_deferred_holds.contains_key(key)
                 || index.claude_account_deferred_holds.contains_key(key)
@@ -224,14 +223,6 @@ impl SourceScanResult {
                 roots,
                 backfill_window_days,
                 &[PathBuf::from(key)],
-            );
-            queued += 1;
-        }
-        if queued > 0 {
-            crate::local_resource_diagnostics::traversal_point(
-                "sampled_audit_account_release",
-                "claude_code",
-                &serde_json::json!({"retry_queued": queued}),
             );
         }
     }
