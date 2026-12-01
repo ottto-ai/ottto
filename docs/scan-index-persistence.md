@@ -214,26 +214,7 @@ streaming scratch. Integration runs the existing lenient semantic decoder on it.
 All nested map values and held raw values remain under the shared field table.
 This reader adds no new semantic field list and no acquisition or retry authority.
 
-## Hard minimum downgrade and release notes contract
-
-The minimum supported downgrade from the future shard-writing release N+1 is
-**release N: the first published release containing this reader AND its completed
-production integration**. A component-only merge does not meet that definition.
-The numeric version of N is not assigned by this component PR. Before publishing
-N+1, release notes MUST name the actual published N version and its reader commit,
-and MUST say: **Minimum downgrade version: N. Do not install an earlier version
-against a sharded scan index. Never delete, rename or replace the index to make a
-downgrade start. Downgrade to N, allow a successful legacy save, then evaluate any
-older downgrade against the existing logical-schema contracts.**
-
-This is a hard release prerequisite: do not enable or publish the writer switch
-until N is published and installed on an operator Mac with at least one
-successful save cycle, its version is confirmed, and the release notes are ready.
-The writer component remains draft until that prerequisite and the integration
-qualification are met. No arbitrary version number is invented here. There is
-no promise that forcibly running an unsupported pre-N binary is intercepted by
-its installer. The intact original-path manifest remains an additional strict
-schema refusal for 0.1.201; it is not the supported downgrade path.
+## Previous release carry
 
 The `Previous release carry` workflow
 (`.github/workflows/previous-release-carry.yml`, script
@@ -266,13 +247,6 @@ previous release's real source with test probes appended.
 Dispatch it for each release candidate with `target=<candidate sha>` and
 `previous=<previous release's source sha>`.
 
-A metadata-only legacy copy is rejected as the primary protection. An absent or
-renamed original file becomes a fresh index in the old loader. Corrupt JSON can
-be quarantined and rebuilt. A valid legacy stub could discard large-map state
-if any marker is ignored, while retaining a full live legacy copy defeats the
-write reduction. The minimum-version contract avoids those reset paths by
-requiring a reader that actually understands every committed shard.
-
 ## Historical comparison with release 0.1.201
 
 This comparison uses the 0.1.201 release and the development version at the
@@ -304,11 +278,10 @@ source guard with its integrated-reader compatibility coverage where appropriate
 
 ## Replacement and validation boundaries
 
-Historical: this section records reader release N's legacy JSON path. A daemon
-now converts each source's v1 index to the state-v2 SQLite store and uses the
-store from then on (see [State-v2 store](#state-v2-store)); the legacy path below
-is what a load without a support directory, such as a unit test or tool, still
-takes.
+Historical: this section records reader release N's legacy JSON path. A bound
+daemon route never reads or converts a legacy index (see
+[State-v2 store](#state-v2-store)); the legacy path below is what a load without
+a support directory, such as a unit test or tool, still takes.
 
 Caller holds the existing checkpoint flock across open, semantic decode, full
 semantic CAS/claim merge and legacy replacement. Retain the exact loaded root
@@ -484,8 +457,7 @@ page while UNKNOWN, restore the original bytes, then reload a complete view.
 They exercise E2, finalization, context adoption and the manifest boundary,
 compare resumed nonzero money and exact emitted bodies with an undamaged control,
 and prohibit transcript reads while held and after restoration. The old partial
-view remains unavailable; recovery never clears its flags in place. Writer
-activation remains disabled until the installed-reader release gate is met.
+view remains unavailable; recovery never clears its flags in place.
 
 ## Reserved future repair filenames
 
@@ -503,41 +475,17 @@ The writer's current-root GC also leaves these names untouched. It does not pin
 objects reachable only from a prior root: a downgrade can lose that future
 restore option while preserving current-root correctness. This reservation
 does not implement retention, restore, an acquisition cause or a repair exit.
-The minimum-N/downgrade-stall release-note requirement above remains binding.
 
-## State-v2 ACK crash reconciliation
+## Upload progress and ACK handoff
 
-The upload body and entity-ACK protocol stay unchanged. For an authenticated v2
-source, an owner-only `<index>.v2-ack-receipt` companion durably records the exact
-next upload-progress bytes before replacing the existing progress file. It binds
-the DB identity (including source and destination namespace), source generation,
-progress generation, and both predecessor and replacement digests. The progress
-file's fields remain unchanged; it is written as compact JSON, older daemons wrote
-it pretty-printed, and every reader accepts either, since a receipt binds whichever
-exact bytes were written. A save whose serialized ledger equals the bytes already
-on disk writes neither file and claims no generation: under the progress lock, the
-current receipt must still seal those bytes, and only the directory sync is
-retried. Sources not on state v2 do not create companions.
-The diagnostic upload history (`ottto receipts`) is truncated per row and expires
-after 30 days; it cannot authorize recovery or substitute for a missing exact receipt.
-
-For **receipt-first** crashes, replay the newest companion before applying any
-source-DB handoff. Only its exact predecessor or replacement is accepted; replay
-restores complete cache-head/refusal state as well as exact accepted body witnesses.
-The runtime route performs this replay before returning a fresh or cached graph,
-under its checkpoint lock and the existing progress lock. Progress loading repeats
-that idempotent check before decoding; no recovery path reacquires the route lock.
-For **DB-first** crashes, the committed `accepted.ack_handoff` retains the original
-exact-body cleanup obligation. Reconcile progress first, durably remove only matching
-ACKs, and then clear the DB handoff. A newer body receipt cannot be retired by an
-older body's handoff. An upload error creates no acceptance, and an index save error
-creates no retirement authority. Delivery is not claimed to be exactly once.
-
-Missing/unbound receipts, identity mismatches, source rollback, corrupted receipts
-and unexpected progress bytes hold the source without quarantine/reset. Counts-only
-`ack_recovery_hold` and `ack_receipt_reconciled` events expose refusal/replay.
-Receipts carry exact progress bytes of any size; no pre-POST size admission. Empty v2
-progress remains durable so a missing ledger cannot silently reopen old work.
+Upload progress is read and written only as the store's progress rows (see
+below); a route's first load commits empty rows. The old JSON progress ledger
+and its `<index>.v2-ack-receipt` companion are never read, renamed or deleted
+on load. For **DB-first** crashes, the committed `accepted.ack_handoff` retains
+the original exact-body cleanup obligation; a newer body cannot be retired by
+an older body's handoff. An upload error creates no acceptance, and an index
+save error creates no retirement authority. Delivery is not claimed to be
+exactly once.
 
 Fresh native publication is independent of upload progress. A preserved
 `v1-readonly` baseline from an earlier writer has a separate cleanup lifecycle.
@@ -550,19 +498,16 @@ The startup sweep truncates ordinary scan-index and upload-progress quarantine
 copies to zero bytes when the newest of the filename timestamp, mtime, ctime and
 available birth time is at least seven days old. The sweep requires the existing
 checkpoint lock, an exited writer, and stable same-user single-link regular files.
-The retained names still establish prior history and the scan-index rebuild cooldown.
 
 Schema revision one uses the forward-only `user_version` runner and checks
 `minimum_writer_capability` before writes. Nonempty revision-zero layouts are
 refused rather than adopted. There are no destructive migration steps or automatic
-backup restoration; newer schema/writer capabilities hold the source. Exact ACK
-receipt reconciliation remains required before collection or settlement. Writer
+backup restoration; newer schema/writer capabilities hold the source. Writer
 capability 7 writes Tail head envelope 2, which adds the write generation count;
 rolling back below this release holds collection until roll-forward.
 
-Uninstall also removes the exact ACK companion. Maintenance reports
-its count/bytes through `ack_receipt_inventory`; inventory alone grants no recovery
-or GC authority. Baseline age/escalation gauges refresh after store open,
+Maintenance reports any leftover ACK companion's count/bytes through
+`ack_receipt_inventory`; inventory alone grants no recovery or GC authority. Baseline age/escalation gauges refresh after store open,
 on authenticated saves and at maintenance/load boundaries.
 `baseline_truncated` counts baseline files truncated and bytes cleared from the
 baseline and its shards. The startup sweep reports `quarantine_truncated` with
@@ -586,8 +531,7 @@ bounded header page per progress kind it meets and resumes after that kind's las
 possible key; the graph baseline never names them and the graph hydrate never loads
 them. The ledger row sizes against the 64 MiB value bound, as the whole traversal
 fields do. A progress refusal that leaves nothing durable keeps the graph session
-current; a published or ambiguous COMMIT reloads it. No production path writes these
-rows yet.
+current; a published or ambiguous COMMIT reloads it.
 
 If restart staging excludes any file, the complete save is discarded and the
 committed graph is reloaded. No acceptance, ACK handoff, rebuild-debt retirement
