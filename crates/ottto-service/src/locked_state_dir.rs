@@ -7,9 +7,8 @@
 //! hold it (a CLI command, a test) gets `None` and writes nothing.
 //!
 //! Dropping the state-directory lock unlocks it. The holder here is a process
-//! static, never dropped (like `StateDirLock::hold_until_exit`), so the lock
-//! is released at process exit (or crash) and not before. Nothing here
-//! relies on when that happens.
+//! static, never dropped, so the lock is released at process exit (or crash)
+//! and not before. Nothing here relies on when that happens.
 //!
 //! It also owns the low-level file primitives state writers share: an
 //! exclusive `flock` guard and the temp-then-rename writers. Each caller

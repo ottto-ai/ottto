@@ -280,10 +280,6 @@ impl crate::telemetry_attach::ReportedRequest for ClaudeLocalOtelEvidence {
     fn request_key(&self) -> &str {
         &self.request_id
     }
-
-    fn reported_cost_micros(&self) -> Option<u64> {
-        self.cost_usd_micros
-    }
 }
 
 /// Health diagnostics for a strict sidecar read. The legacy loader intentionally
