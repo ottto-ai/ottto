@@ -591,7 +591,7 @@ pub(crate) fn merge_current_plan_quota(
     }
 }
 
-pub(crate) fn quota_window_matches_snapshot_account(
+fn quota_window_matches_snapshot_account(
     snapshot: &AgentStatusSnapshot,
     window: &AgentQuotaWindow,
 ) -> bool {

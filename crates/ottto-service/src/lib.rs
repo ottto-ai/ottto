@@ -148,7 +148,6 @@ pub use daemon::state::PendingAuthClaim;
 pub use daemon::state::StagedAccountSwitch;
 pub use daemon::state::ACCOUNT_NOT_FOUND_MESSAGE_CODE;
 pub use daemon::status::effective_account_binding;
-pub use daemon::status::personal_meter_local_snapshot_from_status;
 use daemon::status::projected_scan_index_refusal;
 #[cfg(test)]
 use daemon::status::status_from_state_with_relay_finding;
@@ -178,7 +177,6 @@ use source_health::load_source_state;
 use source_health::merge_current_plan_quota;
 #[cfg(test)]
 use source_health::prune_detected_uses_for_health;
-use source_health::quota_window_matches_snapshot_account;
 use source_health::seed_registered_sources;
 use source_health::source_descriptor;
 use source_health::source_display_name;
