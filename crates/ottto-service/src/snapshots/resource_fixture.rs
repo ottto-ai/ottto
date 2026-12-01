@@ -409,8 +409,7 @@ impl<'a> Driver<'a> {
                             self.reselect_active,
                         ),
                     );
-                    self.fixture
-                        .begin_pass(source, &self.corpus.support, self.session.path());
+                    self.fixture.begin_pass(source);
                 },
                 |_| false,
             );

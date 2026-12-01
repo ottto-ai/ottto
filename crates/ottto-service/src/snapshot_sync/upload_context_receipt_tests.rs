@@ -134,7 +134,7 @@ pub(crate) fn partial_context_checkpoint(
     items: &[SnapshotItem],
     fresh: bool,
 ) -> ScanIndex {
-    let scratch = crate::test_scratch::ScratchDir::new("context-partial-checkpoint");
+    let scratch = crate::test_scratch::ScratchDir::canonical("context-partial-checkpoint");
     let mut progress = SnapshotUploadProgress::new(
         "a".repeat(64),
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &"d".repeat(64)),
@@ -148,16 +148,20 @@ pub(crate) fn partial_context_checkpoint(
     if fresh {
         progress.fresh_context_body_acks = exact;
     }
-    let progress_path = scratch.join("progress.json");
     let index_path = scratch.join("index.json");
-    progress.save_fixture(&progress_path).unwrap();
-    let restored: SnapshotUploadProgress =
-        serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
-    assert!(restored.context_receipt_candidates.is_empty());
-    assert!(restored.fresh_context_body_acks.is_empty());
+    let progress_path = crate::snapshot_sync::snapshot_upload_progress_path(&index_path);
     crate::snapshots::e2_pipeline_scan_fixture::bind_source_for_test(&index_path, source);
     let previous =
         crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(previous, &index_path);
+    progress.save_fixture(&progress_path).unwrap();
+    let restored = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &"a".repeat(64),
+        progress.active_quarantine_witness.clone().unwrap(),
+    )
+    .unwrap();
+    assert!(restored.context_receipt_candidates.is_empty());
+    assert!(restored.fresh_context_body_acks.is_empty());
     let mut index = index.clone();
     index.retain_persistence_baseline_from(&previous);
     index.generation = previous.generation;
@@ -313,13 +317,17 @@ impl Uploader {
     pub(crate) fn drop_body_contexts(&mut self) {
         self.progress.accepted_body_contexts.clear();
     }
+    /// The ledger's canonical rows path, routed beside the fixture index.
+    fn progress_path(&self) -> std::path::PathBuf {
+        crate::snapshot_sync::snapshot_upload_progress_path(&self.scratch.join("index.json"))
+    }
     pub(crate) fn new(source: SnapshotSource) -> Self {
         Self {
             progress: SnapshotUploadProgress::new(
                 "a".repeat(64),
                 snapshot_quarantine_witness(source),
             ),
-            scratch: crate::test_scratch::ScratchDir::new("context-real-uploader"),
+            scratch: crate::test_scratch::ScratchDir::canonical("context-real-uploader"),
             posts: Vec::new(),
             received_item_bytes: 0,
             received_catchup_bytes: 0,
@@ -389,7 +397,7 @@ impl Uploader {
     ) -> Result<(u64, u64)> {
         self.progress
             .prepare_context_receipt_candidates(index, previous, items);
-        let path = self.scratch.join("progress.json");
+        let path = self.progress_path();
         let catchup = items
             .iter()
             .filter(|item| {
@@ -548,11 +556,11 @@ impl Uploader {
         self.progress
             .retire_acks_after_index_save(index, &BTreeSet::new(), locally_held);
         let retired = before - self.progress.accepted_body_witnesses.len();
-        let path = self.scratch.join("progress.json");
+        let path = self.progress_path();
         self.progress.finish_cycle_fixture(&path)?;
         // finish_cycle may remove a fully adopted ledger. A new service cycle
         // loads it again rather than retaining the deleted file's CAS generation.
-        self.progress = SnapshotUploadProgress::load(
+        self.progress = SnapshotUploadProgress::load_fixture(
             &path,
             &"a".repeat(64),
             self.progress.active_quarantine_witness.clone().unwrap(),
@@ -563,8 +571,8 @@ impl Uploader {
     /// under the successor's namespace with every accepted body.
     pub(crate) fn relogin(&mut self, links: usize) {
         let accepted = self.progress.accepted_body_witnesses.clone();
-        self.progress = SnapshotUploadProgress::load(
-            &self.scratch.join("progress.json"),
+        self.progress = SnapshotUploadProgress::load_fixture(
+            &self.progress_path(),
             &crate::snapshot_sync::relogin_namespace(&"a".repeat(64), links),
             self.progress.active_quarantine_witness.clone().unwrap(),
         )
@@ -572,8 +580,8 @@ impl Uploader {
         assert_eq!(self.progress.accepted_body_witnesses, accepted);
     }
     pub(crate) fn restart(&mut self, source: SnapshotSource, context: &str) {
-        self.progress = SnapshotUploadProgress::load(
-            &self.scratch.join("progress.json"),
+        self.progress = SnapshotUploadProgress::load_fixture(
+            &self.progress_path(),
             &"a".repeat(64),
             crate::snapshots::snapshot_quarantine_witness_for_context(source, context),
         )
@@ -581,9 +589,7 @@ impl Uploader {
     }
     /// A restart: the ledger is saved, then reloaded from disk.
     pub(crate) fn save_and_restart(&mut self, source: SnapshotSource, context: &str) {
-        self.progress
-            .save_fixture(&self.scratch.join("progress.json"))
-            .unwrap();
+        self.progress.save_fixture(&self.progress_path()).unwrap();
         self.restart(source, context);
     }
     /// The ledger's durable exact ACK for `entity`.
@@ -623,14 +629,19 @@ impl Uploader {
     pub(crate) fn replay(&mut self, generation: &str) {
         assert!(self.progress.prepare_historical_replay(generation));
     }
+    /// A writer without entity stamps rewrites the ledger row: its codec
+    /// drops the unknown field, so the reloaded ledger has no stamps.
     pub(crate) fn forget_stamps(&mut self) {
         let mut old = serde_json::to_value(&self.progress).unwrap();
         old.as_object_mut()
             .unwrap()
             .remove("accepted_body_contexts");
-        let path = self.scratch.join("progress.json");
-        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        self.progress = SnapshotUploadProgress::load(
+        let old: SnapshotUploadProgress = serde_json::from_value(old).unwrap();
+        assert!(old.accepted_body_contexts.is_empty());
+        self.progress.accepted_body_contexts.clear();
+        let path = self.progress_path();
+        self.progress.save_fixture(&path).unwrap();
+        self.progress = SnapshotUploadProgress::load_fixture(
             &path,
             &"a".repeat(64),
             self.progress.active_quarantine_witness.clone().unwrap(),
@@ -660,7 +671,6 @@ impl Uploader {
 
 #[test]
 fn upload_context_progress_released_201_202_203_ignore_stamps_and_old_is_unknown() {
-    let scratch = crate::test_scratch::ScratchDir::new("context-progress-codec");
     let mut progress = SnapshotUploadProgress::new(
         "a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -673,14 +683,9 @@ fn upload_context_progress_released_201_202_203_ignore_stamps_and_old_is_unknown
     let old: released_progress::SnapshotUploadProgress = serde_json::from_value(encoded).unwrap();
     let old_json = serde_json::to_value(old).unwrap();
     assert!(old_json.get("accepted_body_contexts").is_none());
-    let path = scratch.join("old.json");
-    std::fs::write(&path, serde_json::to_vec(&old_json).unwrap()).unwrap();
-    let loaded = SnapshotUploadProgress::load(
-        &path,
-        &"a".repeat(64),
-        snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-    )
-    .unwrap();
+    // The ledger row shares this codec: an older writer's row decodes with no
+    // stamps and every accepted body.
+    let loaded: SnapshotUploadProgress = serde_json::from_value(old_json).unwrap();
     assert!(loaded.accepted_body_contexts.is_empty());
     assert_eq!(
         loaded.accepted_body_witnesses,

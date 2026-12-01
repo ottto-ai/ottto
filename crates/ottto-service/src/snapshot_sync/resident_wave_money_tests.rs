@@ -21,7 +21,7 @@ struct Wave {
 
 fn final_view(
     mut routes: Vec<RouteResult>,
-    progress: &SnapshotUploadProgress,
+    progress: &mut SnapshotUploadProgress,
     prior: Option<&RouteResult>,
 ) -> RouteResult {
     let mut result = if routes.is_empty() {
@@ -78,6 +78,14 @@ fn final_view(
             )
         })
         .collect();
+    // Hints are durable rows; the production on-demand load makes them
+    // resident, as an upload batch or a finish does for its sessions.
+    progress
+        .load_identity(result.snapshots.keys().map(String::as_str))
+        .unwrap();
+    // A hint read back from its row carries that row's digest; the compared
+    // value is the hint itself.
+    progress.accepted_identity_buckets.forget_stored_for_test();
     result.accepted_identity_buckets = Some(json!(result
         .snapshots
         .keys()
@@ -241,9 +249,18 @@ fn drain_from(
         }
         assert!(page.scan.charge_deferred);
         if restart {
-            let progress_path = c.base.join("resident-progress.json");
+            let progress_path =
+                snapshot_upload_progress_path(&c.base.join("resident-scan-index.json"));
+            let resident = progress.accepted_identity_buckets.clone();
+            let sessions = routes
+                .iter()
+                .chain(prior)
+                .flat_map(|route| route.snapshots.keys().cloned())
+                .filter(|id| resident.get(id).is_some())
+                .collect::<Vec<_>>();
+            assert!(!sessions.is_empty(), "the wave ACKed identity hints");
             progress.save_fixture(&progress_path).unwrap();
-            progress = SnapshotUploadProgress::load(
+            progress = SnapshotUploadProgress::load_fixture(
                 &progress_path,
                 &format!("{:064x}", 99),
                 snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -252,6 +269,18 @@ fn drain_from(
             progress
                 .accepted_identity_buckets
                 .bind_test_key(Some([0x42; 32]));
+            // The production on-demand load restores exactly the hints the
+            // wave held in RAM before the restart, from their durable rows.
+            progress
+                .load_identity(sessions.iter().map(String::as_str))
+                .unwrap();
+            for id in &sessions {
+                assert_eq!(
+                    serde_json::to_value(progress.accepted_identity_buckets.get(id)).unwrap(),
+                    serde_json::to_value(resident.get(id)).unwrap(),
+                    "{id}"
+                );
+            }
             scanner = E2ScanFixture::capturing_identity();
             scanner.on_committed_route(
                 &crate::snapshots::e2_pipeline_scan_fixture::route_of(&index).unwrap(),
@@ -260,7 +289,7 @@ fn drain_from(
     }
     assert!(complete, "eventual drain for finite stable work");
     assert!(!routes.is_empty() || prior.is_some());
-    let route = final_view(routes, &progress, prior);
+    let route = final_view(routes, &mut progress, prior);
     let receipts = index
         .files
         .iter()
@@ -542,9 +571,9 @@ fn resident_wave_held_money_survives_refusal_not_stored_partial_and_ack_crash() 
                 Ok(response)
             });
             if refusal == "crash_after_ack" {
-                let path = c.base.join("ack-crash-progress.json");
+                let path = snapshot_upload_progress_path(&c.base.join("ack-crash-scan-index.json"));
                 progress.save_fixture(&path).unwrap();
-                progress = SnapshotUploadProgress::load(
+                progress = SnapshotUploadProgress::load_fixture(
                     &path,
                     &format!("{:064x}", 99),
                     snapshot_quarantine_witness(SnapshotSource::ClaudeCode),

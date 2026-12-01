@@ -23,10 +23,13 @@ pub(crate) fn route_entries() -> Option<usize> {
     runtime::route_entries()
 }
 #[cfg(test)]
+pub(crate) use runtime::retired_record_dir;
+pub(crate) use runtime::source_erasure_alarm;
+#[cfg(test)]
 pub(crate) use runtime::{
     before_progress_import_for_test, claim_growth_for_test, damage_identity_row_for_test,
     drop_progress_ledger_chunk_for_test, edit_progress_rows_for_test,
-    fail_next_progress_commit_for_test, import_progress_rows_for_test,
+    fail_next_progress_commit_for_test, identity_rows_for_test, import_progress_rows_for_test,
     lose_next_progress_commit_reply_for_test, take_progress_pages_for_test,
     take_progress_set_aside_for_test,
 };
@@ -34,15 +37,13 @@ pub(crate) use runtime::{
 pub(crate) use runtime::{
     close_removed_routes_for_test, cold_close_for_test, release_collection_page_limit_for_test,
 };
-pub(crate) use runtime::{remove_retired_record_dir, retired_record_dir, source_erasure_alarm};
 pub(super) mod telemetry;
 #[cfg(any(test, target_os = "macos"))]
 pub(super) use runtime::invalidate_tree;
 pub(crate) use runtime::BaselineRelease;
 pub(crate) use runtime::Hold;
 pub(super) use runtime::{
-    after_v1_locked, collection_page_limit, fence_published, guard_containment_locked,
-    guard_external, idle, load_locked, publish_rebuilt_locked, published, recovery_save_guard,
+    collection_page_limit, guard_external, idle, load_locked, published, recovery_save_guard,
     runtime_path, save_locked,
 };
 #[cfg(test)]

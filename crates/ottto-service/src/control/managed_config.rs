@@ -127,11 +127,6 @@ pub(super) fn repair_source(
         return Ok(plan);
     }
     crate::snapshot_sync::reset_relay_authorization_backoff();
-    if let Some(plan) = scan_index_rebuild_override_repair(daemon, authorization, &source, &plan) {
-        daemon.arm_tracking_confirmation(&source, &plan)?;
-        return Ok(plan);
-    }
-
     // Pi has no local telemetry config to patch; its failure mode is an
     // expired/consumed provider OAuth credential that only a provider re-sign-in
     // can fix (Ottto can't re-mint the rotating token). Offer that actionable
@@ -207,89 +202,6 @@ pub(super) fn repair_source(
     }
     daemon.arm_tracking_confirmation(&source, &plan)?;
     Ok(plan)
-}
-
-/// User Repair override of the 24-hour scan-index rebuild-loop guard.
-///
-/// Origin: only the companion's Repair button counts. It sends a token-less
-/// `repair` (`dry_run: false`) as `client_kind: companion_app`, which
-/// `request_authorization` grants as `TrustedCompanionApp` only for a
-/// same-uid, Developer ID-signed Companion peer; the CLI (`ottto fix`) and
-/// agents present the control token. Verify, including `repair: true`, never
-/// reaches `repair_source`, and automatic retries are loads, not commands.
-/// A source the guard is not pausing takes the ordinary Repair path.
-pub(super) fn scan_index_rebuild_override_repair(
-    daemon: &LocalDaemon,
-    authorization: &RequestAuthorization,
-    source: &SourceKind,
-    plan: &RepairPlan,
-) -> Option<RepairPlan> {
-    if *authorization != RequestAuthorization::TrustedCompanionApp {
-        return None;
-    }
-    let snapshot_source = crate::snapshot_sync::snapshot_source_of_kind(source);
-    let outcome = crate::snapshots::arm_scan_index_rebuild_manual_override(
-        snapshot_source,
-        SystemTime::now(),
-    );
-    let retry = crate::snapshots::scan_index_rebuild_auto_retry_at(snapshot_source)
-        .map(|at| format!(" Ottto retries by itself at {at}."))
-        .unwrap_or_default();
-    let mut plan = plan.clone();
-    plan.actions.clear();
-    match outcome {
-        crate::snapshots::ScanIndexRebuildOverride::NotPaused => return None,
-        crate::snapshots::ScanIndexRebuildOverride::Armed => {
-            plan.status = RepairPlanStatus::Running;
-            plan.authority.message = StableMessage {
-                code: "scan_index_rebuild_override_armed".to_string(),
-                text: format!(
-                    "{} local record will be rebuilt on the next sync; older sessions are re-checked slowly.",
-                    source_display_name(source)
-                ),
-            };
-            // Run that sync now instead of waiting for the next cycle.
-            #[cfg(not(test))]
-            if let Err(error) =
-                crate::snapshot_sync::spawn_one_shot_local_snapshot_sync(daemon.clone())
-            {
-                eprintln!(
-                    "local snapshot sync after user Repair override unavailable: {}",
-                    crate::snapshot_sync::safe_error(&error)
-                );
-            }
-            #[cfg(test)]
-            let _ = daemon;
-        }
-        crate::snapshots::ScanIndexRebuildOverride::IdentityUnrecoverable => {
-            plan.status = RepairPlanStatus::Blocked;
-            plan.authority.message = StableMessage {
-                code: crate::snapshots::SCAN_INDEX_REBUILD_OVERRIDE_IDENTITY_UNRECOVERABLE_CODE
-                    .to_string(),
-                text: format!(
-                    "{} local record is too damaged for Repair to rebuild safely.{retry}",
-                    source_display_name(source)
-                ),
-            };
-        }
-        crate::snapshots::ScanIndexRebuildOverride::Refused(code) => {
-            plan.status = RepairPlanStatus::Blocked;
-            plan.authority.message = StableMessage {
-                code: code.to_string(),
-                text: format!("Repair could not safely recover the local record. The source stays paused and its files are kept.{retry}"),
-            };
-        }
-        crate::snapshots::ScanIndexRebuildOverride::Cooldown => {
-            plan.status = RepairPlanStatus::Blocked;
-            plan.authority.message = StableMessage {
-                code: crate::snapshots::SCAN_INDEX_REBUILD_OVERRIDE_COOLDOWN_CODE.to_string(),
-                text: format!(
-                    "Repair was already used for this source in the last 24 hours.{retry}"
-                ),
-            };
-        }
-    }
-    Some(plan)
 }
 
 /// Build an actionable Pi recovery plan: a manual provider re-sign-in (which the

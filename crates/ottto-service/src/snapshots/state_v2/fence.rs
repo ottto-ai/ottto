@@ -4,7 +4,7 @@ use super::*;
 use anyhow::{bail, ensure, Context};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,10 +83,10 @@ pub(super) const ARTIFACTS: &[(&str, Cleanup, Option<&str>)] = &[
     (".v2.sqlite.import-shm", Cleanup::Unpublished, None),
     (
         ".v1-readonly",
-        Cleanup::Unpublished,
+        Cleanup::SourceOnly,
         Some("baseline_inventory"),
     ),
-    (".v1-readonly.shards", Cleanup::Unpublished, None),
+    (".v1-readonly.shards", Cleanup::SourceOnly, None),
     (".v2-fence.tmp", Cleanup::Unpublished, None),
     (
         ".v2-ack-receipt",
@@ -134,8 +134,7 @@ pub(super) fn read(path: &Path) -> Result<Option<Fence>> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    // A bounded sniff never feeds a large v1 index to serde. Invalid small v1
-    // JSON remains v1 containment's decision unless final DB evidence exists.
+    // Only sniff for fence claims. Older graph formats are never decoded here.
     let oversized = file.metadata()?.len() > 4096;
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
@@ -173,8 +172,8 @@ pub(super) fn read(path: &Path) -> Result<Option<Fence>> {
     Ok(Some(fence))
 }
 
-// A damaged/oversized fence must not become v1 containment just because the
-// complete strict parse fails. Published fences put schema_version first.
+// Recognize damaged or oversized fence claims even when the strict parse
+// fails. Published fences put schema_version first.
 fn declares_v2(bytes: &[u8]) -> bool {
     struct Hint<'a>(&'a std::cell::Cell<bool>);
     impl<'de> serde::de::Visitor<'de> for Hint<'_> {
@@ -243,9 +242,7 @@ pub(super) fn reconcile(
     Ok(Some((identity, final_db)))
 }
 
-/// The locked input's OS identity, including mutation clocks. Rebuilt graphs
-/// retain this proof across a returned pre-rename failure, including a missing
-/// quarantine root. A changed root never grants publication authority.
+/// Metadata commitment to the root a staged publication may replace.
 #[derive(PartialEq, Eq)]
 pub(super) struct InputStamp(u64, u64, u64, i64, i64, i64, i64);
 pub(super) fn input_stamp(path: &Path) -> Result<Option<InputStamp>> {
@@ -270,17 +267,16 @@ pub(super) fn input_stamp(path: &Path) -> Result<Option<InputStamp>> {
 }
 
 /// Retry only this process's authenticated, fully verified staged publication.
-/// The caller retains CheckpointLock and the original input commitments.
+/// The caller retains CheckpointLock and the root metadata commitment.
 pub(super) fn resume_publication(path: &Path, identity: &Identity) -> Result<()> {
     let temp = sibling(path, ".v2-fence.tmp");
     let staged = read(&temp)?.ok_or(Hold::DbUnavailable)?;
     ensure!(staged.identity() == *identity, Hold::ForeignBinding);
     sqlite::Sqlite::probe(&sibling(path, ".v2.sqlite.import"), identity).map_err(Hold::storage)?;
-    fs::rename(&temp, path).map_err(publication_io)?;
+    install_fence(&temp, path)?;
     super::super::sync_checkpoint_parent(path).map_err(Hold::storage)
 }
 
-/// Safe creation is deliberately shared by fence and preserved-baseline files.
 pub(super) fn create_private(path: &Path) -> Result<File> {
     sqlite::private_parent(path)?;
     Ok(OpenOptions::new()
@@ -291,37 +287,18 @@ pub(super) fn create_private(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-pub(super) fn preserve_file(from: &Path, to: &Path) -> Result<u64> {
-    let mut input = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(from)?;
-    let before = input.metadata()?;
-    ensure!(
-        before.is_file() && before.nlink() == 1 && before.uid() == unsafe { libc::geteuid() },
-        "state_v2_unsafe_baseline"
-    );
-    let mut output = create_private(to)?;
-    let bytes = std::io::copy(&mut input, &mut output)?;
-    let after = input.metadata()?;
-    let named = fs::symlink_metadata(from)?;
-    ensure!(
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-            && named.dev() == before.dev()
-            && named.ino() == before.ino()
-            && bytes == before.len(),
-        "state_v2_baseline_changed"
-    );
-    output.set_permissions(fs::Permissions::from_mode(0o400))?;
-    output.sync_all()?;
-    super::super::sync_checkpoint_parent(to)?;
-    Ok(bytes)
+/// The fence rename is the publication point. Probe old names before replacing
+/// the root and report their presence once, with no names or contents.
+fn install_fence(temp: &Path, path: &Path) -> Result<()> {
+    let old_state = exists(path)?
+        || exists(&sibling(path, ".shards"))?
+        || exists(&sibling(path, ".v1-readonly"))?
+        || exists(&sibling(path, ".v1-readonly.shards"))?;
+    fs::rename(temp, path).map_err(publication_io)?;
+    if old_state {
+        telemetry::old_state_ignored();
+    }
+    Ok(())
 }
 
 fn publication_io(error: std::io::Error) -> anyhow::Error {
@@ -338,7 +315,7 @@ thread_local! {
     pub(super) static FAIL_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The importer must finish and fsync baseline + .import BEFORE calling this.
+/// The publisher must finish and fsync the staging DB before calling this.
 /// Set latch BEFORE the first rename attempt; every subsequent error is a hold.
 pub(super) fn publish(path: &Path, identity: &Identity, latch: &mut bool) -> Result<()> {
     let temp = sibling(path, ".v2-fence.tmp");
@@ -351,7 +328,7 @@ pub(super) fn publish(path: &Path, identity: &Identity, latch: &mut bool) -> Res
     if FAIL_BEFORE_RENAME.replace(false) {
         return Err(Hold::ReloadRequired.into());
     }
-    fs::rename(&temp, path).map_err(publication_io)?;
+    install_fence(&temp, path)?;
     super::super::sync_checkpoint_parent(path).map_err(|_| Hold::DbUnavailable)?;
     let pair = reconcile(path, &identity.binding, true)?;
     if pair.is_none() {

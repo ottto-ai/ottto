@@ -1544,15 +1544,10 @@ mod growth_tests {
         fn persist(&self, index: &ScanIndex) {
             let path = self.storage_path();
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let progress = serde_json::to_vec(&serde_json::json!({
-                "schema_version": 3,
-                "destination_namespace_hash": "a".repeat(64),
-            }))
-            .unwrap();
             if index.v2().persistence_v2.is_some() {
                 index.clone().save(&path).unwrap();
             } else {
-                state_v2::money_test_support::publish(index, &path, &progress);
+                state_v2::money_test_support::publish(index, &path);
             }
         }
         fn grow(&self) {
@@ -1959,7 +1954,7 @@ mod growth_tests {
             let path = session.path();
             for daemon in [false, true] {
                 let index = if daemon {
-                    ScanIndex::load_for_snapshot_source(path, source.snapshot(), &fixture.root)
+                    ScanIndex::load_for_snapshot_source(path, source.snapshot())
                 } else {
                     ScanIndex::load(path)
                 }
@@ -1981,12 +1976,8 @@ mod growth_tests {
         for source in [Source::Claude, Source::Codex] {
             let fixture = Fixture::new();
             let (session, _) = ColdSession::publish(source, &ScanIndex::default(), &fixture.root);
-            let mut index = ScanIndex::load_for_snapshot_source(
-                session.path(),
-                source.snapshot(),
-                &fixture.root,
-            )
-            .unwrap();
+            let mut index =
+                ScanIndex::load_for_snapshot_source(session.path(), source.snapshot()).unwrap();
             assert!(growth_active(&index));
             let candidate = identified_for_source(&fixture, &index, source.snapshot());
             let mut file = open_candidate_beneath_root(&candidate).unwrap();

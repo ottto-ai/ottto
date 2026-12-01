@@ -654,127 +654,74 @@ mod tests {
         assert_eq!(status.sources[0].state, SourceState::Healthy);
     }
 
+    /// [format] A valid fence with damaged SQLite holds and projects the
+    /// source-specific recovery status while preserving the published files.
     #[test]
-    fn rebuild_loop_pause_is_a_server_visible_canonical_source_blocker() {
+    fn damaged_native_scan_index_projects_a_source_blocker() {
         use snapshots::{ScanIndex, SnapshotSource};
-        let daemon = daemon().with_account(account("user_1", "ron@example.com"));
+        let daemon = daemon().with_account(account("fixture_user", "fixture@example.invalid"));
         let mut sibling = codex_health();
         sibling.source = SourceKind::Pi;
         sibling.descriptor = source_descriptor(&SourceKind::Pi);
         daemon
             .update_sources(TOKEN, vec![codex_health(), sibling])
             .unwrap();
-        let scratch = crate::test_scratch::ScratchDir::new("rebuild-loop-source-health");
-        let path = scratch.as_ref().join("index.json");
-        snapshots::e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::Codex);
-        snapshots::e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{");
-        let (_, origin) = snapshots::e2_pipeline_scan_fixture::load_source_for_test(
-            &path,
-            SnapshotSource::Codex,
-            scratch.as_ref(),
-        )
-        .unwrap();
-        assert_eq!(origin, snapshots::ScanIndexLoadOrigin::Loaded);
-        let original = b"{ ";
-        snapshots::e2_pipeline_scan_fixture::legacy_input_for_test(&path, original);
-        let error = ScanIndex::load_for_snapshot_source_with_origin(
-            &path,
-            SnapshotSource::Codex,
-            scratch.as_ref(),
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("scan_index_rebuild_loop"));
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let scratch = crate::test_scratch::ScratchDir::canonical("native-index-source-health");
+        let path = scratch.join("codex-scan-index.json");
+        let source = SnapshotSource::Codex;
+        snapshots::e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
+        drop(ScanIndex::load_for_snapshot_source(&path, source).unwrap());
+        snapshots::state_v2::cold_close_for_test(&path).unwrap();
+        let fence = std::fs::read(&path).unwrap();
+        let database = path.with_extension("json.v2.sqlite");
+        let good_db = std::fs::read(&database).unwrap();
+        let damaged = b"damaged SQLite";
+        std::fs::write(&database, damaged).unwrap();
+        let reason = snapshots::scan_index_health::Reason::ShardUnavailable;
+        let before = snapshots::scan_index_health::shard_transitions(source);
+        for _ in 0..2 {
+            assert_eq!(
+                ScanIndex::load_for_snapshot_source(&path, source)
+                    .unwrap_err()
+                    .downcast_ref::<snapshots::state_v2::Hold>(),
+                Some(&snapshots::state_v2::Hold::DbUnavailable)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), fence);
+            assert_eq!(std::fs::read(&database).unwrap(), damaged);
+        }
+        assert_eq!(
+            snapshots::scan_index_health::shard_transitions(source),
+            before + 1
+        );
         let status = daemon.status(TOKEN).unwrap();
         let health = status.canonical_health.unwrap();
-        let source = health
+        let row = health
             .sources
             .iter()
-            .find(|s| s.app == SourceKind::Codex)
+            .find(|row| row.app == SourceKind::Codex)
             .unwrap();
-        assert_eq!(source.state, LocalHealthSourceState::RepairRequired);
-        assert_eq!(
-            source.blocking_reason.as_deref(),
-            Some("scan_index_rebuild_loop")
-        );
-        assert_eq!(source.authority, LocalHealthAuthority::Runtime);
-        assert!(source
-            .clear_condition
-            .as_deref()
-            .unwrap()
-            .contains("never delete the index"));
-        // The automatic retry time rides in the existing clear_condition:
-        // 24 hours after the quarantine witness this pause read.
-        let retry_at = source
-            .clear_condition
-            .as_deref()
-            .unwrap()
-            .split_once("auto_retry_at=")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .map(|(at, _)| at)
-            .expect("clear_condition names auto_retry_at");
-        let retry_at =
-            time::OffsetDateTime::parse(retry_at, &time::format_description::well_known::Rfc3339)
-                .unwrap();
-        let day_out = time::OffsetDateTime::now_utc() + time::Duration::days(1);
-        assert!((retry_at - day_out).abs() < time::Duration::minutes(5));
-        assert!(health
+        assert_eq!(row.state, LocalHealthSourceState::Unknown);
+        assert_eq!(row.authority, LocalHealthAuthority::Runtime);
+        assert_eq!(row.blocking_reason.as_deref(), Some(reason.code()));
+        assert_eq!(row.next_action.as_deref(), Some(reason.action()));
+        let blocker = health
             .blockers
             .iter()
-            .any(|b| b.code == "scan_index_rebuild_loop"
-                && b.clear_condition.contains("auto_retry_at=")));
+            .find(|b| b.code == reason.code())
+            .unwrap();
         assert_eq!(
-            health
-                .sources
-                .iter()
-                .find(|s| s.app == SourceKind::Pi)
-                .unwrap()
-                .state,
-            LocalHealthSourceState::Healthy
+            blocker.severity,
+            ottto_protocol::LocalHealthSeverity::Warning
         );
         assert!(health
-            .blockers
+            .sources
             .iter()
-            .any(|b| b.code == "scan_index_rebuild_loop"
-                && b.severity == LocalHealthSeverity::Blocking));
-        assert_ne!(health.overall.state, LocalHealthOverallState::Healthy);
-        // This is the same typed payload upload_local_health_projection posts.
-        let wire = serde_json::to_value(&health).unwrap();
-        assert!(wire["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["blocking_reason"] == "scan_index_rebuild_loop"));
-        assert!(wire["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|b| b["code"] == "scan_index_rebuild_loop"));
-
-        // Reviewed repair restores a compatible index; the next actual load
-        // clears only this source's runtime pause without a daemon restart.
-        std::fs::write(&path, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-        let (_, origin) = snapshots::e2_pipeline_scan_fixture::load_source_for_test(
-            &path,
-            SnapshotSource::Codex,
-            scratch.as_ref(),
-        )
-        .unwrap();
-        assert_eq!(origin, snapshots::ScanIndexLoadOrigin::Loaded);
+            .filter(|row| row.app == SourceKind::Pi)
+            .all(|row| row.blocking_reason.as_deref() != Some(reason.code())));
+        std::fs::write(&database, good_db).unwrap();
+        drop(ScanIndex::load_for_snapshot_source(&path, source).unwrap());
         let health = daemon.status(TOKEN).unwrap().canonical_health.unwrap();
-        assert!(!health
-            .blockers
-            .iter()
-            .any(|b| b.code == "scan_index_rebuild_loop"));
-        assert_eq!(
-            health
-                .sources
-                .iter()
-                .find(|s| s.app == SourceKind::Codex)
-                .unwrap()
-                .state,
-            LocalHealthSourceState::Healthy
-        );
+        assert!(health.blockers.iter().all(|b| b.code != reason.code()));
     }
 
     #[test]

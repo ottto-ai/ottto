@@ -254,7 +254,6 @@ impl PipelineFixture {
         let (mut index, _) = crate::snapshots::e2_pipeline_scan_fixture::load_source_for_test(
             &self.index_path,
             SnapshotSource::ClaudeCode,
-            &self.support,
         )
         .expect("load native scan index");
         let hour = OffsetDateTime::parse(collected_at, &Rfc3339)
@@ -1307,10 +1306,10 @@ fn codex_partial_ack_keeps_the_unacknowledged_new_file_owed_without_a_restart() 
         snapshot_upload_body_witness(&acknowledged),
     );
     let index_path = dir.join("codex-index.json");
-    let progress_path = dir.join("codex-progress.json");
-    progress.save_fixture(&progress_path).unwrap();
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let committed =
         crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(&committed, &index_path);
+    progress.save_fixture(&progress_path).unwrap();
     working.retain_persistence_baseline_from(&committed);
     working.generation = committed.generation;
     let mut index = checkpoint_partial_snapshot_index(
@@ -1458,12 +1457,8 @@ fn upgrade_with_owed_bits_reads_zero_transcript_bytes() {
         assert!(upgraded.get("evidence_owed").is_none(), "{key}");
         assert_eq!(upgraded, serde_json::to_value(entry).unwrap(), "{key}");
     }
-    // The restart loads the older release's store itself, pending rows and
-    // owed bits included.
-    crate::snapshots::e2_pipeline_scan_fixture::legacy_input_for_test(
-        &fixture.index_path,
-        &serde_json::to_vec(&legacy).unwrap(),
-    );
+    // Seed the decoded graph into a native store for the quiet restart.
+    crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(&decoded, &fixture.index_path);
     let upgraded = ScanIndex::load(&fixture.index_path).expect("the persisted index loads");
     assert_eq!(upgraded.files.len(), index.files.len());
     assert_quiet_restart_traversal(&mut fixture, "upgrade");

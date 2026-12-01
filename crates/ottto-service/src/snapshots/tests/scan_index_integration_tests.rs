@@ -76,16 +76,17 @@ impl Fixture {
         object["bytes"] = json!(payload.len());
     }
     fn read(&self) -> ScanIndex {
-        read_scan_index_representation(&self.root, "load", "claude_code").unwrap()
-    }
-    fn load(&self) -> ScanIndex {
-        ScanIndex::load_for_snapshot_source_with_origin(
+        scan_index_integration::read_scan_index_representation_read_only(
             &self.root,
-            SnapshotSource::ClaudeCode,
-            &self.scratch,
+            "load",
+            "claude_code",
         )
         .unwrap()
-        .0
+    }
+    fn load(&self) -> ScanIndex {
+        ScanIndex::load_for_snapshot_source_with_origin(&self.root, SnapshotSource::ClaudeCode)
+            .unwrap()
+            .0
     }
 }
 impl Drop for Fixture {
@@ -121,10 +122,9 @@ fn integrated_each_map_and_cause_retains_custody_without_release_retirement_fenc
                 continue;
             }
             let mut fixture = Fixture::new();
-            // The healthy control imports its own native route. Damage belongs
-            // to a separate old-release input, before its first admission.
+            // Compare the read-only partial view to a complete read-only view.
             let control = Fixture::new();
-            let healthy = control.load();
+            let healthy = control.read();
             assert!(healthy.persistence_available());
             match cause {
                 UnavailableCause::Missing => fs::remove_file(fixture.bucket_path(map)).unwrap(),
@@ -148,7 +148,6 @@ fn integrated_each_map_and_cause_retains_custody_without_release_retirement_fenc
             }
             fixture.write_root();
             let before = fs::read(&fixture.root).unwrap();
-            crate::local_resource_diagnostics::take_scan_index_storage_observations();
             let mut loaded = fixture.read();
             assert!(!loaded.persistence_available());
             assert_eq!(
@@ -175,31 +174,6 @@ fn integrated_each_map_and_cause_retains_custody_without_release_retirement_fenc
                     serde_json::to_vec(&healthy.claude_request_census).unwrap()
                 );
             }
-            let stats = crate::local_resource_diagnostics::take_scan_index_storage_observations();
-            assert_eq!(
-                stats
-                    .iter()
-                    .flat_map(|(_, counts, _)| counts.iter().flatten())
-                    .sum::<u64>(),
-                1
-            );
-            assert_eq!(
-                stats
-                    .iter()
-                    .map(|(_, c, _)| c[map][cause as usize])
-                    .sum::<u64>(),
-                1
-            );
-            let refusal = ScanIndex::load_for_snapshot_source_with_origin(
-                &fixture.root,
-                SnapshotSource::ClaudeCode,
-                &fixture.scratch,
-            )
-            .unwrap_err();
-            assert_eq!(
-                refusal.downcast_ref::<state_v2::Hold>(),
-                Some(&state_v2::Hold::DbUnavailable)
-            );
             assert!(loaded.decode_holds_family("arbitrary-family"));
             assert!(loaded.decode_holds_entity("arbitrary-body"));
             let old_move_hold = loaded.claude_history_move_released;
@@ -249,95 +223,8 @@ fn integrated_each_map_and_cause_retains_custody_without_release_retirement_fenc
     }
 }
 
-/// The sharded old-release store imports once; its next save commits to the
-/// state database and leaves only the native fence at the index path.
 #[test]
-fn integrated_reader_imports_shards_and_saves_native_with_committed_generation() {
-    let fixture = Fixture::new();
-    let mut loaded = fixture.load();
-    assert!(loaded.persistence_available());
-    assert!(loaded.v2().persistence_v2.is_some());
-    let old_generation = loaded.generation;
-    loaded.save(&fixture.root).unwrap();
-    assert_eq!(loaded.generation, old_generation + 1);
-    let raw: Value = serde_json::from_slice(&fs::read(&fixture.root).unwrap()).unwrap();
-    assert_eq!(raw["schema_version"], 4);
-    assert_eq!(raw["storage_format"], 2);
-    assert_eq!(raw["files"], json!({}));
-    assert!(fixture.root.with_extension("json.v2.sqlite").exists());
-    let restored = fixture.load();
-    assert_eq!(restored.generation, loaded.generation);
-    assert_eq!(
-        serde_json::to_vec(&restored).unwrap(),
-        serde_json::to_vec(&loaded).unwrap()
-    );
-}
-
-#[test]
-fn integrated_fresh_init_orphans_are_discarded_and_failure_observations_are_drained() {
-    let fixture = Fixture::new();
-    fs::remove_file(&fixture.root).unwrap();
-    crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    let loaded = fixture.load();
-    assert!(loaded.persistence_available());
-    assert!(!fixture.shards.exists());
-    let observations = crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    assert_eq!(observations.iter().map(|(n, _, _)| n).sum::<u64>(), 1);
-    let fixture = Fixture::new();
-    fs::remove_file(fixture.shards.join(format!(
-        "metadata-{}.json",
-        fixture.manifest["objects"][0]["digest"].as_str().unwrap()
-    )))
-    .unwrap();
-    crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    assert!(ScanIndex::load(&fixture.root).is_err());
-    let observations = crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    assert_eq!(
-        observations.iter().map(|(n, _, _)| n).sum::<u64>(),
-        0,
-        "the native inventory hold precedes the legacy reader"
-    );
-    assert!(fixture.root.exists());
-}
-
-/// A fresh install may find the real progress lock, but never prior progress
-/// state: that refuses before any native publication. Once fresh generation-zero custody is
-/// published, a later JSON ledger beside it does not revoke that custody.
-#[test]
-fn fresh_init_allows_the_real_progress_lock_but_never_prior_progress_state() {
-    for prior_state in [false, true] {
-        let fixture = Fixture::new();
-        fs::remove_file(&fixture.root).unwrap();
-        fs::remove_dir_all(&fixture.shards).unwrap();
-        let progress_lock = fixture
-            .root
-            .with_file_name("claude_code-scan-index-v3-upload-progress.lock");
-        fs::write(&progress_lock, []).unwrap();
-        fs::set_permissions(&progress_lock, fs::Permissions::from_mode(0o644)).unwrap();
-        let progress_state = fixture
-            .root
-            .with_file_name("claude_code-scan-index-v3-upload-progress.json");
-        if prior_state {
-            fs::write(&progress_state, b"{}").unwrap();
-            assert!(ScanIndex::load_for_snapshot_source_with_origin(
-                &fixture.root,
-                SnapshotSource::ClaudeCode,
-                &fixture.scratch,
-            )
-            .is_err());
-            assert!(!fixture.root.exists(), "no fresh fence");
-            assert!(!fixture.root.with_extension("json.v2.sqlite").exists());
-            assert_eq!(fs::read(&progress_state).unwrap(), b"{}");
-        } else {
-            assert_eq!(fixture.load().generation, 0);
-            fs::write(&progress_state, b"{}").unwrap();
-            assert_eq!(ScanIndex::load(&fixture.root).unwrap().generation, 0);
-        }
-    }
-}
-
-#[test]
-fn authorized_legacy_quarantine_rebuild_keeps_opaque_custody_until_replacement() {
+fn fresh_publication_keeps_first_save_cas() {
     let fixture = Fixture::new();
     fs::remove_dir_all(&fixture.shards).unwrap();
     fs::write(
@@ -345,23 +232,10 @@ fn authorized_legacy_quarantine_rebuild_keeps_opaque_custody_until_replacement()
         b"{\"schema_version\":2,\"files\":{},\"generation\":\"broken",
     )
     .unwrap();
-    let error = ScanIndex::load_for_snapshot_source_with_origin(
-        &fixture.root,
-        SnapshotSource::ClaudeCode,
-        &fixture.scratch,
-    )
-    .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::ReloadRequired)
-    );
-    let (mut rebuilt, origin) = ScanIndex::load_for_snapshot_source_with_origin(
-        &fixture.root,
-        SnapshotSource::ClaudeCode,
-        &fixture.scratch,
-    )
-    .unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
+    let (mut rebuilt, origin) =
+        ScanIndex::load_for_snapshot_source_with_origin(&fixture.root, SnapshotSource::ClaudeCode)
+            .unwrap();
+    assert_eq!(origin, ScanIndexLoadOrigin::Missing);
     assert!(origin.is_fresh(&rebuilt));
     assert_eq!(rebuilt.generation, 0);
     let mut stale = rebuilt.clone();
@@ -415,7 +289,7 @@ fn observed_fresh_load_keeps_first_save_custody_across_same_pass_progress() {
     fs::remove_dir_all(&fixture.shards).unwrap();
     let mut fresh = fixture.load();
     assert_eq!(fresh.generation, 0);
-    assert!(fresh.persistence_root.is_some());
+    assert!(fresh.v2().persistence_v2.is_some());
     let mut stale = fresh.clone();
     let progress = fixture
         .root
@@ -428,7 +302,7 @@ fn observed_fresh_load_keeps_first_save_custody_across_same_pass_progress() {
     assert!(stale.save(&fixture.root).is_err());
     assert!(
         !fixture.root.exists(),
-        "a prior publication marker forbids resetting a lost root"
+        "native custody forbids resetting a lost fence"
     );
 }
 
@@ -437,7 +311,6 @@ fn integrated_manifest_refuses_each_unknown_map_and_counts_before_window_parsing
     for map in 0..3 {
         let fixture = Fixture::new();
         fs::remove_file(fixture.bucket_path(map)).unwrap();
-        e2_pipeline_scan_fixture::assert_import_support_for_test(&fixture.root);
         let index = fixture.read();
         let (result, rows) = crate::local_resource_diagnostics::capture(|| {
             index.manifest_for_window(SnapshotSource::ClaudeCode, "invalid", "invalid")
@@ -591,16 +464,15 @@ fn recovery_emission_boundaries(
     (scan, manifest, held)
 }
 
-/// Damage belongs to an old-release input before its first admission: an
-/// imported native route never reads the legacy shards again. A restart after
-/// restoration imports the same graph as the healthy control.
+/// A restored shard reconstructs the complete read-only view with the same
+/// retained evidence as the undamaged control.
 #[test]
 fn integrated_each_damaged_map_holds_then_restores_equal_money_without_transcript_reads() {
     for map in 0..3 {
         let control_fixture = Fixture::new();
         let fixture = Fixture::new();
-        let healthy = control_fixture.load();
-        assert!(healthy.v2().persistence_v2.is_some());
+        let healthy = control_fixture.read();
+        assert!(healthy.persistence_available());
         let (prepared, evidence) = { prepared_recovery_page(&control_fixture, &healthy) };
         assert_eq!(prepared.len(), 1, "positive prepared E2 page");
         let mut control = healthy.clone();
@@ -660,14 +532,11 @@ fn integrated_each_damaged_map_holds_then_restores_equal_money_without_transcrip
         assert_eq!(serde_json::to_vec(&unknown.files).unwrap(), old_files);
 
         fs::write(&payload, original).unwrap();
-        // The damaged load paused the import; a restart admits it again.
-        state_v2::cold_close_for_test(&fixture.root).unwrap();
         let ((restored, resumed_scan, resumed_manifest, resumed_held), reads) =
             terminal_contract_retry::source_acquisitions(|| {
                 with_transcript_io_denied(|| {
-                    let mut restored = fixture.load();
+                    let mut restored = fixture.read();
                     assert!(restored.persistence_available());
-                    assert!(restored.v2().persistence_v2.is_some());
                     assert!(
                         !unknown.persistence_available(),
                         "old views never clear in place"
@@ -699,59 +568,15 @@ fn integrated_each_damaged_map_holds_then_restores_equal_money_without_transcrip
 }
 
 #[test]
-fn integrated_missing_root_reserved_only_stalls_before_default_save_or_transcript_read() {
-    let fixture = Fixture::new();
-    fs::remove_file(&fixture.root).unwrap();
-    fs::remove_dir_all(&fixture.shards).unwrap();
-    fs::create_dir(&fixture.shards).unwrap();
-    fs::set_permissions(&fixture.shards, fs::Permissions::from_mode(0o700)).unwrap();
-    let files = [
-        fixture
-            .shards
-            .join(format!("prior-root-{:020}-{}.json", 5, "a".repeat(64))),
-        fixture.shards.join("verified-complete.json"),
-    ];
-    for path in &files {
-        fs::write(path, b"opaque future control").unwrap();
-    }
-    crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    let (result, reads) = terminal_contract_retry::source_acquisitions(|| {
-        with_transcript_io_denied(|| {
-            ScanIndex::load_for_snapshot_source_with_origin(
-                &fixture.root,
-                SnapshotSource::ClaudeCode,
-                &fixture.scratch,
-            )
-        })
-    });
-    assert!(reads.is_empty());
-    let error = result.expect_err("missing root must refuse before default index");
-    assert_eq!(
-        error.downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::DbUnavailable)
-    );
-    assert!(!fixture.root.exists(), "no fresh save");
-    assert_eq!(fs::read_dir(&fixture.shards).unwrap().count(), 2);
-    for path in files {
-        assert_eq!(fs::read(path).unwrap(), b"opaque future control");
-    }
-    let observations = crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    assert_eq!(observations.iter().map(|(_, _, n)| n).sum::<u64>(), 1);
-    assert_eq!(observations.iter().map(|(n, _, _)| n).sum::<u64>(), 0);
-}
-
-#[test]
 fn integrated_no_store_true_first_install_still_initializes_without_transcript_reads() {
     let fixture = Fixture::new();
     fs::remove_file(&fixture.root).unwrap();
     fs::remove_dir_all(&fixture.shards).unwrap();
-    crate::local_resource_diagnostics::take_scan_index_storage_observations();
     let ((), reads) = terminal_contract_retry::source_acquisitions(|| {
         with_transcript_io_denied(|| {
             let (mut index, origin) = ScanIndex::load_for_snapshot_source_with_origin(
                 &fixture.root,
                 SnapshotSource::ClaudeCode,
-                &fixture.scratch,
             )
             .unwrap();
             assert!(matches!(origin, ScanIndexLoadOrigin::Missing));
@@ -762,14 +587,11 @@ fn integrated_no_store_true_first_install_still_initializes_without_transcript_r
         })
     });
     assert!(reads.is_empty());
-    let observations = crate::local_resource_diagnostics::take_scan_index_storage_observations();
-    assert_eq!(observations.iter().map(|(_, _, n)| n).sum::<u64>(), 0);
 }
 
-/// A large v1 manifest imports, saves and refuses v1 containment exactly like a
-/// compact v1 manifest: the bounded fence sniff never routes it elsewhere.
+/// [format] A large old manifest starts fresh like a compact old manifest.
 #[test]
-fn large_v1_manifest_import_save_and_containment_match_compact_v1() {
+fn large_and_compact_old_manifests_start_fresh() {
     let compact = Fixture::new();
     let large = Fixture::new();
     assert_eq!(large.manifest["storage_format"], json!(1));
@@ -778,13 +600,12 @@ fn large_v1_manifest_import_save_and_containment_match_compact_v1() {
     assert!(bytes.len() > 4096);
     assert!(bytes.len() < scan_index_persistence::MAX_ROOT_BYTES);
     fs::write(&large.root, &bytes).unwrap();
-    // No sentinel or environment opt-in: exercise the real source-aware
-    // import, native save and the shared containment admission guard.
     let mut expected = compact.load();
     let mut actual = large.load();
     assert!(expected.v2().persistence_v2.is_some());
     assert!(actual.v2().persistence_v2.is_some());
     assert!(actual.persistence_available());
+    assert_eq!(expected.generation, 0);
     assert_eq!(actual.generation, expected.generation);
     assert_eq!(
         serde_json::to_vec(&actual).unwrap(),
@@ -794,8 +615,6 @@ fn large_v1_manifest_import_save_and_containment_match_compact_v1() {
         let raw: Value = serde_json::from_slice(&fs::read(&fixture.root).unwrap()).unwrap();
         assert_eq!(raw["schema_version"], 4);
         assert_eq!(raw["files"], json!({}));
-        let _lock = CheckpointLock::acquire(&fixture.root).unwrap();
-        assert!(state_v2::guard_containment_locked(&fixture.root).is_err());
     }
     expected.save(&compact.root).unwrap();
     actual.save(&large.root).unwrap();

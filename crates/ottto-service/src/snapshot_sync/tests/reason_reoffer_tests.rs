@@ -413,7 +413,7 @@ fn reoffer_lease_is_bound_to_the_exact_refused_body() {
 fn reoffer_reservation_survives_restart_and_failed_save_grants_nothing() {
     let root = test_dir("reoffer-restart");
     std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     let (mut progress, index) = refused(&[(1, original_pair(0))]);
     progress.save_fixture(&path).unwrap();
 
@@ -427,7 +427,7 @@ fn reoffer_reservation_survives_restart_and_failed_save_grants_nothing() {
     let mut stale = progress.clone();
     assert!(select(&mut stale, &index, NOW));
     assert!(stale.save_fixture(&path).is_err());
-    let reloaded = SnapshotUploadProgress::load(
+    let reloaded = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -444,7 +444,7 @@ fn reoffer_reservation_survives_restart_and_failed_save_grants_nothing() {
     assert!(select(&mut claimed, &index, NOW));
     claimed.save_fixture(&path).unwrap();
     drop(claimed);
-    let mut restarted = SnapshotUploadProgress::load(
+    let mut restarted = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -596,10 +596,10 @@ fn retained_refusal_preserves_newer_retry_debt_without_early_transmission() {
     progress.quarantine_retryable_body(&fp(1), &body(1), quarantine_retry_after(&fp(1)));
     let retry = progress.quarantined_fingerprints[&fp(1)].clone();
     let root = test_dir("reoffer-newer-conflict-retirement");
-    let path = root.join("progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     progress.save_fixture(&path).unwrap();
     progress.finish_cycle_fixture(&path).unwrap();
-    let mut progress = SnapshotUploadProgress::load(
+    let mut progress = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),

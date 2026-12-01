@@ -524,7 +524,7 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
     let root = test_dir("snapshot-replay-generation-progress");
     let items = test_fingerprints(2);
     let destination = format!("{:064x}", 99);
-    // The old ledger bytes sit beside an empty committed native graph.
+    // The ledger rows sit beside an empty committed native graph.
     std::fs::create_dir_all(&root).expect("create progress fixture directory");
     let mut route = ScanIndex::default();
     let index_path = crate::snapshots::e2_pipeline_scan_fixture::bind_fixture_route(
@@ -538,9 +538,9 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
     let old_generation = format!("codex:codex_session_exclusive_usage:v2:{destination}");
     let new_generation = format!("codex:codex_session_exclusive_usage:v3:{destination}");
 
-    // Model the exact pre-change v3 file from the admission gap: it has no
-    // replay-generation field, one current entity was ACKed, and another
-    // was quarantined while both backend heads still need replacement.
+    // A ledger with no replay generation: one current entity was ACKed, and
+    // another was quarantined while both backend heads still need
+    // replacement.
     let mut progress = test_upload_progress();
     progress.record([items[0].as_str()]);
     progress.quarantine([items[1].as_str()]);
@@ -551,18 +551,12 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
         BTreeSet::from([items[1].clone()]),
     );
     old_index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
-    let mut current_v3 = serde_json::to_value(&progress).expect("serialize v3 progress");
-    current_v3
-        .as_object_mut()
-        .expect("progress is an object")
-        .remove("historical_replay_generation");
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&current_v3).expect("serialize pre-change v3 progress"),
-    )
-    .expect("save pre-change v3 progress");
+    assert!(progress.historical_replay_generation.is_none());
+    progress
+        .save_fixture(&path)
+        .expect("save the ledger without a replay generation");
 
-    // The route's first load imports the old bytes as its native rows.
+    // The route's load reads that ledger from its rows.
     let mut rearmed = load_routed_progress(
         &route,
         &index_path,
@@ -570,6 +564,8 @@ fn replay_generation_reuploads_prior_acks_once_and_resumes_its_own_progress() {
         snapshot_quarantine_witness(SnapshotSource::Codex),
     );
     assert!(rearmed.historical_replay_generation.is_none());
+    assert!(rearmed.accepted_fingerprints.contains(&items[0]));
+    assert!(rearmed.quarantined_fingerprints.contains_key(&items[1]));
     assert!(prepare_upload_progress_for_cycle(
         &mut rearmed,
         &old_index,
@@ -914,7 +910,7 @@ fn resumable_progress_rejects_conflicting_bodies_for_one_semantic_entity() {
 
 /// [regress] off busy progress preserves damaged v1 before containment.
 #[test]
-fn off_busy_progress_preserves_damaged_v1_before_containment() {
+fn busy_progress_preserves_old_root_before_publication() {
     let root = crate::test_scratch::private_dir("off-progress-before-v1");
     let namespace = root.join("snapshots/destinations").join("b".repeat(64));
     std::fs::create_dir_all(&namespace).unwrap();
@@ -927,7 +923,6 @@ fn off_busy_progress_preserves_damaged_v1_before_containment() {
         &index_path,
         &progress_path,
         SnapshotSource::ClaudeCode,
-        &root,
         &"b".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
     )
@@ -941,43 +936,16 @@ fn off_busy_progress_preserves_damaged_v1_before_containment() {
         .to_string_lossy()
         .contains(".corrupt.")));
     drop(busy);
-    // Releasing progress permits the native G=0 publication. Adoption waits
-    // for the next ordinary pass, with the damaged bytes kept as its witness.
-    let error = load_source_checkpoints(
-        &index_path,
-        &progress_path,
-        SnapshotSource::ClaudeCode,
-        &root,
-        &"b".repeat(64),
-        snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-    )
-    .expect_err("fresh publication requires the next pass");
-    assert_eq!(
-        error.downcast_ref::<crate::snapshots::state_v2::Hold>(),
-        Some(&crate::snapshots::state_v2::Hold::ReloadRequired)
-    );
-    let witness = std::fs::read_dir(&namespace)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".corrupt.")
-        })
-        .expect("quarantine witness");
-    assert_eq!(std::fs::read(witness).unwrap(), damaged);
-    assert!(index_path.exists());
+    // Releasing the progress lock admits publication on this pass.
     let (_, origin, _) = load_source_checkpoints(
         &index_path,
         &progress_path,
         SnapshotSource::ClaudeCode,
-        &root,
         &"b".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
     )
     .unwrap();
-    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Loaded);
+    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
     assert!(index_path.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1018,7 +986,6 @@ fn published_custody_authenticates_before_damaged_progress_containment() {
                 &index_path,
                 &progress_path,
                 source,
-                &root,
                 &"b".repeat(64),
                 snapshot_quarantine_witness(source),
             )
@@ -1717,7 +1684,7 @@ fn oversized_local_preflight_poison_cannot_pin_later_traversal_pages() {
     }
 
     let index_path = root.join("pi-scan-index-v3.json");
-    let progress_path = root.join("pi-upload-progress-v2.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let mut index = ScanIndex::default();
     let mut first = crate::snapshots::scan_source_roots_with_test_limit(
         SnapshotSource::Pi,
@@ -1845,7 +1812,18 @@ fn oversized_local_preflight_poison_cannot_pin_later_traversal_pages() {
     assert!(progress
         .quarantined_fingerprints
         .contains_key(&poison_fingerprint));
-    assert!(progress_path.is_file(), "quarantine must be durable first");
+    let durable = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &progress.destination_namespace_hash,
+        progress.active_quarantine_witness.clone().unwrap(),
+    )
+    .expect("reload upload progress rows");
+    assert!(
+        durable
+            .quarantined_fingerprints
+            .contains_key(&poison_fingerprint),
+        "quarantine must be durable first"
+    );
 
     // Mirror the completed caller boundary: the server-held sibling and
     // quarantined poison become durable together with the traversal cursor,
@@ -1854,9 +1832,7 @@ fn oversized_local_preflight_poison_cannot_pin_later_traversal_pages() {
     index
         .save_fixture(&index_path)
         .expect("save settled traversal page");
-    progress
-        .clear(&progress_path)
-        .expect("clear redundant upload progress");
+    clear_fixture_progress(&mut progress, &progress_path).expect("clear redundant upload progress");
 
     let mut resumed = ScanIndex::load(&index_path).expect("reload traversal cursor");
     let second = crate::snapshots::scan_source_roots_with_test_limit(
@@ -2278,7 +2254,7 @@ fn snapshot_upload_restart_resumes_after_durable_timeout_checkpoint() {
 
     assert!(is_snapshot_batch_split_failure(&first_error));
     assert_eq!(accepted, SNAPSHOT_BATCH_LIMIT as u64);
-    let mut resumed = SnapshotUploadProgress::load(
+    let mut resumed = SnapshotUploadProgress::load_fixture(
         &path,
         &progress.destination_namespace_hash,
         test_quarantine_witness(),
@@ -2368,7 +2344,7 @@ fn gateway_timeout_bisection_converges_from_entity_cursor_after_ambiguous_commit
     assert_eq!(remotely_held.len(), SNAPSHOT_BATCH_LIMIT);
     assert_eq!(progress.accepted_fingerprints.len(), SNAPSHOT_BATCH_LIMIT);
 
-    let mut resumed = SnapshotUploadProgress::load(
+    let mut resumed = SnapshotUploadProgress::load_fixture(
         &path,
         &progress.destination_namespace_hash,
         test_quarantine_witness(),
@@ -2403,7 +2379,7 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
     let poison_scope = &unique_poison_scope();
     let root = test_dir("snapshot-backfill-finalization-crash");
     let index_path = root.join("pi-scan-index-v3.json");
-    let progress_path = root.join("pi-upload-progress-v2.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let destination = format!("{:064x}", 77);
     let fingerprint = format!("{:064x}", 78);
 
@@ -2429,7 +2405,7 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
 
     // A restart before the marker save re-derives the same entity but the
     // accepted ledger makes the network portion a no-op.
-    let mut resumed = SnapshotUploadProgress::load(
+    let mut resumed = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &destination,
         snapshot_quarantine_witness(SnapshotSource::Pi),
@@ -2457,12 +2433,43 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
     let mut state = load_backfill_state(&root);
     mark_backfill_complete_for_destination(&mut state, SnapshotSource::Pi, &destination);
     save_backfill_state(&root, &state).expect("save replay completion marker");
-    resumed.clear(&progress_path).expect("clear final ledger");
+    // The pass's last progress step. The saved index does not hold the
+    // entity, so no index save transfers its ACK: the ledger stays its
+    // durable custodian.
+    resumed
+        .finish_cycle(&progress_path)
+        .expect("finish the final ledger");
     assert!(
         !pending_backfill_sources_for_destination(&load_backfill_state(&root), &destination)
             .contains(&SnapshotSource::Pi)
     );
-    assert!(!progress_path.exists());
+    let mut finished = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &destination,
+        snapshot_quarantine_witness(SnapshotSource::Pi),
+    )
+    .expect("reload finished ledger");
+    assert_eq!(finished.generation, resumed.generation);
+    assert_eq!(
+        finished.accepted_fingerprints,
+        BTreeSet::from([fingerprint.clone()]),
+        "the ACK stays durable after completion"
+    );
+    assert!(finished.quarantined_fingerprints.is_empty());
+    // A restart after completion still settles with no upload.
+    let mut accepted = 0;
+    let result = upload_resumable_batches(
+        std::slice::from_ref(&fingerprint),
+        poison_scope,
+        &mut finished,
+        &mut accepted,
+        String::as_str,
+        |_| panic!("an ACK kept after completion must not be uploaded again"),
+        |state| state.save_fixture(&progress_path),
+    )
+    .expect("restart after completion settles from the durable ledger");
+    assert_eq!(result, ResumableUploadResult::Completed);
+    assert_eq!(accepted, 0);
     ScanIndex::load(&index_path).expect("completed replay index remains durable");
     let _ = std::fs::remove_dir_all(root);
     crate::snapshots::state_v2::close_removed_routes_for_test();

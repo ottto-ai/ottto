@@ -50,6 +50,16 @@ fn corpus() -> (Corpus, PathBuf) {
     (c, root)
 }
 fn enrich(c: &Corpus, page: &mut Page, progress: &mut SnapshotUploadProgress) {
+    // As finish does, the page's sessions load their durable hints first.
+    let sessions = page
+        .scan
+        .snapshots
+        .iter()
+        .map(|item| item.source_session_id.clone())
+        .collect::<Vec<_>>();
+    progress
+        .load_identity(sessions.iter().map(String::as_str))
+        .unwrap();
     page.enrich_with(c, Some(&mut progress.accepted_identity_buckets));
     // The same hand-off source finish calls, not a copy of it.
     page.scan.queue_side_call_hints(
@@ -80,9 +90,9 @@ fn pending(index: &ScanIndex, path: &Path) -> bool {
 }
 fn restart(c: &Corpus, page: &mut Page, progress: &mut SnapshotUploadProgress) -> E2ScanFixture {
     page.index = c.reload(&mut page.index);
-    let path = c.base.join("late-progress.json");
+    let path = snapshot_upload_progress_path(&c.base.join("late-scan-index.json"));
     progress.save_fixture(&path).unwrap();
-    *progress = SnapshotUploadProgress::load(
+    *progress = SnapshotUploadProgress::load_fixture(
         &path,
         &format!("{:064x}", 99),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -118,6 +128,11 @@ fn route(items: &[SnapshotItem], progress: &mut SnapshotUploadProgress, mode: Mo
     let mut result = RouteResult::emitted(mode, SnapshotSource::ClaudeCode, sent, items);
     result.normalized = json!([{"source":"claude_code",
         "snapshots":result.snapshots.values().collect::<Vec<_>>() }]);
+    // Hints are durable rows; the production on-demand load makes them
+    // resident, as an upload batch or a finish does for its sessions.
+    progress
+        .load_identity(result.snapshots.keys().map(String::as_str))
+        .unwrap();
     result.accepted_identity_buckets = Some(json!(result
         .snapshots
         .keys()
@@ -228,6 +243,10 @@ fn late_member_native_pages_match_cold_money_and_placement() {
                 ));
                 let index_path =
                     crate::snapshots::e2_pipeline_scan_fixture::route_of(&page.index).unwrap();
+                // As the pass does, the refused page's ledger is durable
+                // before its partial checkpoint.
+                let progress_path = snapshot_upload_progress_path(&index_path);
+                refused.save_fixture(&progress_path).unwrap();
                 page.index = checkpoint_partial_snapshot_index(
                     &page.index,
                     &page.committed,
@@ -236,7 +255,7 @@ fn late_member_native_pages_match_cold_money_and_placement() {
                     Some(&page.scan),
                     &BTreeSet::new(),
                     &index_path,
-                    &c.base.join("refused-progress.json"),
+                    &progress_path,
                     || Ok(()),
                 )
                 .unwrap();

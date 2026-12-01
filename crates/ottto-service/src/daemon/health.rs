@@ -991,31 +991,6 @@ fn local_health_source_for_status(
     if let Some((reason, since)) = projected_scan_index_refusal(events, snapshot_source) {
         return scan_index_refused_source(&source.source, projection_revision, since, reason);
     }
-    if snapshots::scan_index_rebuild_paused(snapshot_source) {
-        return LocalHealthSourceV1 {
-            source_id: format!("src_{}", source_slug(&source.source)),
-            app: source.source.clone(),
-            state: LocalHealthSourceState::RepairRequired,
-            authority: LocalHealthAuthority::Runtime,
-            authority_at: current_rfc3339_timestamp(),
-            projection_revision: projection_revision.saturating_sub(1),
-            blocking_reason: Some(snapshots::SCAN_INDEX_REBUILD_LOOP_CODE.to_string()),
-            next_action: Some("review_scan_index_repair".to_string()),
-            // The automatic retry time is the guard's own witness stamp plus
-            // 24 hours; a user Repair may run one gated rebuild sooner.
-            // A refused override names its code; the source and
-            // its index stay as they were.
-            clear_condition: Some(format!(
-                "successful compatible scan-index load after a user Repair (one gated rebuild per 24 h) or the automatic retry{}{}; preserve the index and quarantine witnesses, never delete the index",
-                snapshots::scan_index_rebuild_auto_retry_at(snapshot_source)
-                    .map(|at| format!(" (auto_retry_at={at})"))
-                    .unwrap_or_default(),
-                snapshots::scan_index_rebuild_override_refusal(snapshot_source)
-                    .map(|code| format!(" (override_refused={code})"))
-                    .unwrap_or_default()
-            )),
-        };
-    }
     let has_verify_attention =
         source.last_verified_at.is_some() && has_verification_failure_problem(source);
     // A healthy scan may retain a successful Verify timestamp as history.

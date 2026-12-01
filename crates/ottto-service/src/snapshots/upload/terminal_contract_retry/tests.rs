@@ -81,12 +81,8 @@ fn terminal_contract_load_is_paced_and_preserves_account_and_history_state() {
     index.save_fixture(&path).unwrap();
     with_contract(2, || {
         let before = sampled_scan::now_seconds();
-        let mut loaded = ScanIndex::load_for_snapshot_source(
-            &path,
-            SnapshotSource::ClaudeCode,
-            scratch.as_ref(),
-        )
-        .unwrap();
+        let mut loaded =
+            ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode).unwrap();
         let record = &loaded.quarantined_snapshot_fingerprints[&fingerprint];
         assert_eq!(record.reconstruction_contract, 2);
         assert_eq!(
@@ -170,12 +166,8 @@ fn terminal_contract_retry_reads_only_the_owning_file() {
     let path = scratch.join("index.json");
     index.save_fixture(&path).unwrap();
     with_contract(2, || {
-        let mut loaded = ScanIndex::load_for_snapshot_source(
-            &path,
-            SnapshotSource::ClaudeCode,
-            scratch.as_ref(),
-        )
-        .unwrap();
+        let mut loaded =
+            ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode).unwrap();
         assert_eq!(
             scan(&mut loaded).scanned_file_count,
             0,

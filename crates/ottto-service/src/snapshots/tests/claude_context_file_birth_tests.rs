@@ -1800,8 +1800,7 @@ fn claude_backfill_index_load_without_seen_marker_does_not_latch() {
             e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{truncated");
         }
         e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
-        e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::ClaudeCode, &home)
-            .unwrap();
+        e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::ClaudeCode).unwrap();
         assert!(!claude_reemission_stop_latched());
         assert_eq!(claude_reemission_stop_reason(), "none");
     }
@@ -1816,31 +1815,29 @@ fn claude_backfill_index_load_preserves_other_sources_and_existing_indexes() {
     fs::create_dir_all(marker.parent().unwrap()).unwrap();
     fs::write(marker, "").unwrap();
     for source in [SnapshotSource::Codex, SnapshotSource::Pi] {
-        // Production sources own separate checkpoints and rebuild budgets.
+        // Production sources own separate checkpoints.
         let path = home.join(format!("other-{}-index.json", source.api_slug()));
         e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-        e2_pipeline_scan_fixture::load_source_for_test(&path, source, &home).unwrap();
+        e2_pipeline_scan_fixture::load_source_for_test(&path, source).unwrap();
         assert!(!claude_reemission_stop_latched());
         e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{truncated");
         e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-        e2_pipeline_scan_fixture::load_source_for_test(&path, source, &home).unwrap();
+        e2_pipeline_scan_fixture::load_source_for_test(&path, source).unwrap();
         assert!(!claude_reemission_stop_latched());
     }
     // Both conditions matter: a populated generation-0 index and an empty
     // saved index with a nonzero generation must not be treated as fresh.
     let path = home.join("existing-index.json");
     baseline.generation = 0;
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&baseline).unwrap());
     e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
-    e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::ClaudeCode, &home)
-        .unwrap();
+    e2_pipeline_scan_fixture::seed_index_for_test(&baseline, &path);
+    e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::ClaudeCode).unwrap();
     assert!(!claude_reemission_stop_latched());
     baseline.files.clear();
     baseline.generation = 1;
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&baseline).unwrap());
     e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
-    e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::ClaudeCode, &home)
-        .unwrap();
+    e2_pipeline_scan_fixture::seed_index_for_test(&baseline, &path);
+    e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::ClaudeCode).unwrap();
     assert!(!claude_reemission_stop_latched());
     let _ = fs::remove_dir_all(home);
 }

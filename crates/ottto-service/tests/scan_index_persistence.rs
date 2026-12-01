@@ -65,7 +65,10 @@ impl Drop for Scratch {
     }
 }
 fn opened(store: &LockedStore) -> (Value, LoadedRoot) {
-    let (mut input, root): (Box<dyn Read>, _) = match store.open().unwrap() {
+    let (mut input, root): (Box<dyn Read>, _) = match store
+        .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        .unwrap()
+    {
         Opened::Sharded(reader, root) => (Box::new(reader), root),
         Opened::Legacy(file, root) => (Box::new(file), root),
         Opened::Missing(_) => panic!("missing"),
@@ -84,7 +87,10 @@ fn frozen_sharded_generation_is_seekable_and_next_save_is_legacy() {
     assert_eq!(actual, expected);
     assert_eq!(root.generation(), Some(7));
     assert!(!root.is_legacy());
-    let Opened::Sharded(mut reader, _) = store.open().unwrap() else {
+    let Opened::Sharded(mut reader, _) = store
+        .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        .unwrap()
+    else {
         panic!()
     };
     let end = reader.seek(SeekFrom::End(0)).unwrap();
@@ -96,7 +102,6 @@ fn frozen_sharded_generation_is_seekable_and_next_save_is_legacy() {
     reader.read_to_end(&mut all).unwrap();
     assert_eq!(tail, all[(end / 2) as usize..]);
     drop(reader);
-    assert!(store.require_legacy_rebuild().is_err());
     assert_eq!(opened(&store).0, expected);
     // N writes no immutable shard files and does not remove predecessor shards.
     assert_eq!(
@@ -105,21 +110,6 @@ fn frozen_sharded_generation_is_seekable_and_next_save_is_legacy() {
             .count(),
         4
     );
-}
-#[test]
-fn equal_generation_root_change_missing_and_bad_encoder_refuse() {
-    let s = Scratch::new();
-    s.install();
-    let store = s.store();
-    let before = fs::read(s.root()).unwrap();
-    assert!(store.require_legacy_rebuild().is_err());
-    assert_eq!(fs::read(s.root()).unwrap(), before);
-    let mut manifest: Value = serde_json::from_slice(&before).unwrap();
-    manifest["padding_bytes"] = json!(1);
-    fs::write(s.root(), serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert!(store.require_legacy_rebuild().is_err());
-    fs::remove_file(s.root()).unwrap();
-    assert!(store.open().is_err());
 }
 #[test]
 fn corrupt_missing_shard_and_future_manifest_never_rebuild() {
@@ -144,7 +134,10 @@ fn corrupt_missing_shard_and_future_manifest_never_rebuild() {
             }
         }
         let before = fs::read(s.root()).unwrap();
-        assert!(matches!(store.open(), Err(_) | Ok(Opened::Partial(_, _))));
+        assert!(matches!(
+            store.open_read_only_with_map_validator(&mut |_, _| Ok(())),
+            Err(_) | Ok(Opened::Partial(_, _))
+        ));
         assert_eq!(fs::read(s.root()).unwrap(), before);
         assert!(fs::read_dir(&s.0).unwrap().all(|entry| !entry
             .unwrap()
@@ -157,7 +150,10 @@ fn corrupt_missing_shard_and_future_manifest_never_rebuild() {
 fn missing_then_legacy_write_uses_existing_format() {
     let s = Scratch::new();
     let store = s.store();
-    let Opened::Missing(_) = store.open().unwrap() else {
+    let Opened::Missing(_) = store
+        .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+        .unwrap()
+    else {
         panic!()
     };
     let value = json!({
@@ -166,10 +162,22 @@ fn missing_then_legacy_write_uses_existing_format() {
     });
     fs::write(s.root(), serde_json::to_vec(&value).unwrap()).unwrap();
     let (_, root) = opened(&store);
-    store.require_legacy_rebuild().unwrap();
     assert!(root.is_legacy());
     assert_eq!(opened(&store).0, value);
     assert!(ottto_service::snapshots::ScanIndex::load(&s.root()).is_ok());
+    // The same owned-directory validator rejects a real foreign directory.
+    // No root/lock creation occurs: LockedStore validates its parent first.
+    if fs::metadata("/").unwrap().uid() != unsafe { libc::geteuid() } {
+        assert!(LockedStore::new(
+            std::path::Path::new("/scan-index.json"),
+            Binding {
+                source: Source::Claude,
+                namespace_hash: "a".repeat(64),
+            },
+            FIELDS
+        )
+        .is_err());
+    }
 }
 
 #[path = "support/scan_index_v201.rs"]
@@ -184,14 +192,24 @@ fn legacy_optional_depth_and_syntax_reach_existing_semantic_decoder() {
         "]".repeat(300)
     );
     fs::write(s.root(), bytes).unwrap();
-    assert!(matches!(s.store().open().unwrap(), Opened::Legacy(_, _)));
+    assert!(matches!(
+        s.store()
+            .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+            .unwrap(),
+        Opened::Legacy(_, _)
+    ));
     assert!(ottto_service::snapshots::ScanIndex::load(&s.root()).is_ok());
     fs::write(
         s.root(),
         b"{\"files\":{},\"schema_version\":2,\"generation\":\"unterminated",
     )
     .unwrap();
-    assert!(matches!(s.store().open().unwrap(), Opened::Legacy(_, _)));
+    assert!(matches!(
+        s.store()
+            .open_read_only_with_map_validator(&mut |_, _| Ok(()))
+            .unwrap(),
+        Opened::Legacy(_, _)
+    ));
     assert!(ottto_service::snapshots::ScanIndex::load(&s.root()).is_err());
     assert!(s.root().exists());
 }
@@ -210,7 +228,8 @@ fn fifo_shard_refuses_without_waiting_for_a_writer() {
     let name = std::ffi::CString::new(object.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     assert!(matches!(
-        s.store().open(),
+        s.store()
+            .open_read_only_with_map_validator(&mut |_, _| Ok(())),
         Err(_) | Ok(Opened::Partial(_, _))
     ));
 }
@@ -228,7 +247,8 @@ fn storage_tag_without_outer_fence_never_becomes_empty_legacy() {
         }
         fs::write(s.root(), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(matches!(
-            s.store().open(),
+            s.store()
+                .open_read_only_with_map_validator(&mut |_, _| Ok(())),
             Err(_) | Ok(Opened::Partial(_, _))
         ));
     }
@@ -242,7 +262,8 @@ fn storage_tag_without_outer_fence_never_becomes_empty_legacy() {
     .unwrap();
     fs::remove_file(s.root()).unwrap();
     assert!(matches!(
-        s.store().open(),
+        s.store()
+            .open_read_only_with_map_validator(&mut |_, _| Ok(())),
         Err(_) | Ok(Opened::Partial(_, _))
     ));
 }
@@ -258,7 +279,6 @@ fn whitespace_padded_legacy_controls_keep_their_generation() {
     let store = s.store();
     let (logical, root) = opened(&store);
     assert_eq!(root.generation(), Some(7));
-    store.require_legacy_rebuild().unwrap();
     assert_eq!(logical["generation"], 7);
     assert_eq!(opened(&store).0, logical);
 }
@@ -272,104 +292,15 @@ fn syntax_failure_never_erases_an_observed_storage_fence() {
         let s = Scratch::new();
         fs::write(s.root(), bytes).unwrap();
         assert!(matches!(
-            s.store().open(),
+            s.store()
+                .open_read_only_with_map_validator(&mut |_, _| Ok(())),
             Err(_) | Ok(Opened::Partial(_, _))
         ));
         assert_eq!(fs::read_to_string(s.root()).unwrap(), bytes);
-        assert!(s.0.join("scan-index.json.storage-prior").exists());
-        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 2);
+        // The read-only reader writes no sibling: the root is the only entry.
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 1);
     }
 }
 
 #[path = "support/scan_index_r3.rs"]
 mod r3;
-
-/// [format] Optional restore siblings never waive unsafe or unknown prior state,
-/// including a witness arriving between Missing and the first save.
-#[test]
-fn optional_restore_siblings_fail_closed_before_cleanup_or_encoding() {
-    use std::os::unix::fs::symlink;
-    for late in [false, true] {
-        for kind in [
-            "symlink",
-            "marker_symlink",
-            "non_private_dir",
-            "file",
-            "marker_dir",
-            "other",
-        ] {
-            let s = Scratch::new();
-            let store = s.store();
-            let baseline = if late {
-                let Opened::Missing(root) = store.open().unwrap() else {
-                    panic!("fresh")
-                };
-                Some(root)
-            } else {
-                None
-            };
-            let target = s.0.join("outside");
-            fs::create_dir(&target).unwrap();
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::write(target.join("content"), b"untouched").unwrap();
-            let witness = s.0.join(match kind {
-                "marker_symlink" | "marker_dir" => "scan-index.private-labels",
-                "other" => "scan-index.durable-tail.extra",
-                _ => "scan-index.durable-tail",
-            });
-            match kind {
-                "symlink" | "marker_symlink" => symlink(&target, &witness).unwrap(),
-                "non_private_dir" | "marker_dir" => {
-                    fs::create_dir(&witness).unwrap();
-                    fs::set_permissions(
-                        &witness,
-                        fs::Permissions::from_mode(if kind == "non_private_dir" {
-                            0o755
-                        } else {
-                            0o700
-                        }),
-                    )
-                    .unwrap();
-                }
-                _ => {
-                    fs::write(&witness, b"prior state").unwrap();
-                    fs::set_permissions(&witness, fs::Permissions::from_mode(0o600)).unwrap();
-                }
-            }
-            let temp =
-                s.0.join(format!("scan-index.json.storage-tmp-{}", "a".repeat(32)));
-            fs::write(&temp, b"not discarded").unwrap();
-            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
-            let before = fs::read_dir(&s.0)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect::<std::collections::BTreeSet<_>>();
-            let _ = baseline;
-            assert!(store.open().is_err(), "{kind}");
-            assert_eq!(fs::read(&temp).unwrap(), b"not discarded");
-            assert_eq!(fs::read(target.join("content")).unwrap(), b"untouched");
-            assert_eq!(
-                before,
-                fs::read_dir(&s.0)
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name())
-                    .collect::<std::collections::BTreeSet<_>>(),
-                "{kind}"
-            );
-            assert!(!s.root().exists());
-        }
-    }
-    // The same owned-directory validator rejects a real foreign directory.
-    // No root/lock creation occurs: LockedStore validates its parent first.
-    if fs::metadata("/").unwrap().uid() != unsafe { libc::geteuid() } {
-        assert!(LockedStore::new(
-            std::path::Path::new("/scan-index.json"),
-            Binding {
-                source: Source::Claude,
-                namespace_hash: "a".repeat(64),
-            },
-            FIELDS
-        )
-        .is_err());
-    }
-}

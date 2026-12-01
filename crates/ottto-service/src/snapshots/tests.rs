@@ -205,7 +205,7 @@ fn restored_unindexed_files_are_requeued_for_every_source() {
         old["traversal"]["counts"]["oversized_file_count"] = json!(1);
         let index_path = root.join("index.json");
         fs::write(&index_path, serde_json::to_vec(&old).unwrap()).unwrap();
-        let restored = ScanIndex::load_for_snapshot_source(&index_path, source, &root).unwrap();
+        let restored = ScanIndex::load_for_snapshot_source(&index_path, source).unwrap();
         let pending = &restored.traversal.as_ref().unwrap().pending_candidates;
         assert_eq!(
             pending.len(),
@@ -215,7 +215,7 @@ fn restored_unindexed_files_are_requeued_for_every_source() {
         assert_eq!(pending[0].path, path);
         assert!(pending[0].census_member);
         assert!(!restored.files.contains_key(&key));
-        let again = ScanIndex::load_for_snapshot_source(&index_path, source, &root).unwrap();
+        let again = ScanIndex::load_for_snapshot_source(&index_path, source).unwrap();
         assert!(
             again
                 .traversal
@@ -1431,15 +1431,14 @@ fn claude_capability_activity_normalizes_built_in_mcp_names_and_dedupes_tool_use
 }
 
 #[test]
-fn scan_index_recovers_from_truncated_json_and_replaces_it_atomically() {
+fn scan_index_ignores_truncated_old_json_and_saves_natively() {
     let root = temp_dir("scan-index-recovery");
     let path = root.join("codex-scan-index.json");
     e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::Codex);
     e2_pipeline_scan_fixture::legacy_input_for_test(&path, br#"{"files":{"partial""#);
-    let recovered =
-        e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::Codex, &root)
-            .expect("quarantine publishes and the next pass adopts fresh custody")
-            .0;
+    let recovered = e2_pipeline_scan_fixture::load_source_for_test(&path, SnapshotSource::Codex)
+        .expect("fresh publication adopts native custody")
+        .0;
     assert!(recovered.files.is_empty());
 
     let mut replacement = ScanIndex {

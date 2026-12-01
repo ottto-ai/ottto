@@ -96,11 +96,14 @@ fn stale_refusals_stay_owed_and_only_changed_bytes_retry() {
     assert!(progress.active_quarantine_retries.is_empty());
     assert_eq!(offer(&item, source, STALE, &mut progress), 0);
     let scratch = crate::test_scratch::ScratchDir::new("stale-refusal-restart");
-    let path = scratch.join("progress.json");
+    let path = snapshot_upload_progress_path(&scratch.join("index.json"));
     progress.save_fixture(&path).unwrap();
-    let mut restored =
-        SnapshotUploadProgress::load(&path, &"a".repeat(64), snapshot_quarantine_witness(source))
-            .unwrap();
+    let mut restored = SnapshotUploadProgress::load_fixture(
+        &path,
+        &"a".repeat(64),
+        snapshot_quarantine_witness(source),
+    )
+    .unwrap();
     assert!(restored
         .permanent_rejections
         .contains_key(&item.snapshot_fingerprint));

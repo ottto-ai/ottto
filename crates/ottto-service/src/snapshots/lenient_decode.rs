@@ -492,29 +492,12 @@ pub(super) enum Error {
     #[error("lenient_hold_budget_exceeded")]
     HoldBudget,
 }
-impl Error {
-    pub(super) fn quarantines(&self) -> bool {
-        matches!(self, Self::Syntax(_) | Self::HoldBudget)
-    }
-    /// Content-free kind for refusal lines.
-    pub(super) fn kind(&self) -> &'static str {
-        match self {
-            Self::Syntax(_) => "syntax",
-            Self::Io(_) => "io",
-            Self::Refused(_) => "strict_decode",
-            Self::HoldBudget => "hold_budget",
-        }
-    }
-}
-
 /// Which fields one `Decoder::index` pass decodes; every other field is
 /// skipped by its lexical span, unread.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     /// Controls and counters, before any record can spend hold admission.
     Headers,
-    /// The headers plus `IDENTITY_CARRY_FIELDS` (`read_identity_carry`).
-    IdentityCarry,
     Full,
 }
 fn header_field(name: &str) -> bool {
@@ -523,27 +506,6 @@ fn header_field(name: &str) -> bool {
         "schema_version" | "generation" | "accepted_snapshot_fingerprint_ledger_version"
     )
 }
-/// The session-identity state a user Repair override rebuild
-/// carries from the damaged index (`ScanIndex::carry_identity_from`), and the
-/// replay generations without which the rebuild would arm a replay the
-/// damaged index had completed (that replay clears carried state). Each uses
-/// the load's own field decoder, and the accepted ledger keeps the load's rule
-/// that a malformed fingerprint vouched for nothing.
-pub(super) const IDENTITY_CARRY_FIELDS: &[&str] = &[
-    "session_account_bindings",
-    "claude_account_deferred_holds",
-    "claude_request_identity_contract",
-    "accepted_snapshot_fingerprints",
-    "file_snapshot_fingerprints",
-    "accepted_incidence_pending_census",
-    "accepted_rebuild_incidence",
-    "accepted_rebuild_pending_since_unix_seconds",
-    "accepted_rebuild_last_alarm_unix_seconds",
-    "historical_replay_generation",
-    // Exact-ACK stamps of the carried acknowledgements. Damage only
-    // means owed, as on a load.
-    "upload_context_proof",
-];
 #[derive(Default)]
 struct Counts {
     drops: ScanIndexLoadDrops,
@@ -1284,42 +1246,6 @@ pub(super) fn read_file(
     }
     result
 }
-/// Decode only the headers and `IDENTITY_CARRY_FIELDS` of an
-/// index that cannot load whole (syntax, hold budget or a Codex key
-/// collision), with the same per-field decoders as a load. File records,
-/// holds and every other field are skipped unread, so damaged records spend
-/// no admission here. Any error means the identity state is unrecoverable:
-/// the override must not rebuild.
-pub(super) fn read_identity_carry(
-    file: File,
-    source: &'static str,
-) -> std::result::Result<ScanIndex, Error> {
-    let before = sampled_scan::codex_cursor::OpenStamp::capture(&file)?;
-    let mut reader = BufReader::new(file);
-    let input_len = reader.seek(SeekFrom::End(0))?;
-    reader.seek(SeekFrom::Start(0))?;
-    let census_resource = validate_original(&mut reader)?;
-    let mut decoder = Decoder {
-        reader,
-        input_len,
-        held_bytes: 0,
-        held_count: 0,
-        holds: Holds::default(),
-        counts: Counts::default(),
-        family_spans: BTreeMap::new(),
-        census_resource,
-        persistence_map: false,
-        original_holds: None,
-    };
-    let mut carry = decoder.index(Pass::IdentityCarry)?;
-    controls(&carry, source)?;
-    carry.decode_holds = decoder.holds;
-    if sampled_scan::codex_cursor::OpenStamp::capture(decoder.reader.get_ref())? != before {
-        return Err(Error::Refused("input changed during decode"));
-    }
-    Ok(carry)
-}
-
 /// Refuse a schema or accepted-ledger version this build does not read. Only
 /// the current ledger loads: an older one is held for a reset, never migrated.
 pub(super) fn controls(index: &ScanIndex, source: &'static str) -> std::result::Result<(), Error> {
@@ -1698,27 +1624,12 @@ impl<R: BufRead + Seek> Decoder<R> {
         self.eat(b'}')?;
         Ok(values)
     }
-    fn accepted(
-        &mut self,
-        span: Span,
-        bounded_carry: bool,
-    ) -> std::result::Result<BTreeSet<String>, Error> {
+    fn accepted(&mut self, span: Span) -> std::result::Result<BTreeSet<String>, Error> {
         self.reader.seek(SeekFrom::Start(span.start))?;
         self.eat(b'[')?;
         let mut values = BTreeSet::new();
-        let mut charged = 0u64;
-        let mut entries = 0usize;
         while self.ws()? != Some(b']') {
             let value = self.span()?;
-            charged = charged
-                .saturating_add(value.len.saturating_mul(2))
-                .saturating_add(256);
-            entries = entries.saturating_add(1);
-            if bounded_carry
-                && (entries >= CARRIED_ACK_ENTRIES_MAX || charged > CARRIED_ACK_BYTES_MAX as u64)
-            {
-                return Err(Error::Refused(CARRIED_ACK_BUDGET_REFUSAL));
-            }
             match self.typed::<String>(value) {
                 Ok(key) if is_snapshot_fingerprint(&key) => {
                     values.insert(key);
@@ -1861,9 +1772,6 @@ impl<R: BufRead + Seek> Decoder<R> {
                         _ if match pass {
                             Pass::Full => false,
                             Pass::Headers => !header_field(name),
-                            Pass::IdentityCarry => {
-                                !header_field(name) && !IDENTITY_CARRY_FIELDS.contains(&name)
-                            }
                         } => {}
                         "schema_version" => index.schema_version = self.typed(value)?,
                         "generation" => index.generation = self.typed(value)?,
@@ -2027,16 +1935,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                         }
                         "codex_counting_tombstones" => {} // Retired counting history.
                         "file_snapshot_fingerprints" => {
-                            if pass == Pass::IdentityCarry
-                                && value.len > CARRIED_ACK_BYTES_MAX as u64
-                            {
-                                return Err(Error::Refused(CARRIED_ACK_BUDGET_REFUSAL));
-                            }
-                            index.file_snapshot_fingerprints = if pass == Pass::IdentityCarry {
-                                self.carried_incidence(value)?.into()
-                            } else {
-                                self.typed(value)?
-                            }
+                            index.file_snapshot_fingerprints = self.typed(value)?
                         }
                         "snapshot_activity_at" => {
                             index.snapshot_activity_at = self
@@ -2044,13 +1943,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                                 .into()
                         }
                         "accepted_snapshot_fingerprints" => {
-                            if pass == Pass::IdentityCarry
-                                && value.len > CARRIED_ACK_BYTES_MAX as u64
-                            {
-                                return Err(Error::Refused(CARRIED_ACK_BUDGET_REFUSAL));
-                            }
-                            index.accepted_snapshot_fingerprints =
-                                self.accepted(value, pass == Pass::IdentityCarry)?.into()
+                            index.accepted_snapshot_fingerprints = self.accepted(value)?.into()
                         }
                         "accepted_snapshot_fingerprint_ledger_version" => {
                             index.accepted_snapshot_fingerprint_ledger_version =

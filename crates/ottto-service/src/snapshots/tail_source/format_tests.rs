@@ -1,12 +1,10 @@
 //! Tests on real committed Tail state: a shorter file reads main's counted
 //! Full, a key rotation is a counted explicit-action reconstruction
-//! while an attribution toggle scrubs and reuses, the legacy record directory
-//! is erased and counted before the first load, the first format round-trips
+//! while an attribution toggle scrubs and reuses, the first format round-trips
 //! the lineage clocks and the rule epoch, and the shared hour pages carry usage
 //! buckets.
 use super::super::claude::tests::lines;
-use super::super::claude::Claude;
-use super::super::seam::tests::{route, scope};
+use super::super::seam::tests::route;
 use super::tests::{append, cold, committed, committed_lines, counted, len, loaded, read};
 use super::*;
 use crate::local_resource_diagnostics::capture;
@@ -110,50 +108,6 @@ fn an_attribution_toggle_scrubs_the_digest_and_reuses_the_head() {
         assert_eq!(warm, cold(&route, &path), "{name}");
     }
     assert_eq!(counters::total("tail_reconstruct", "key_epoch"), 0);
-}
-
-/// [behaviour] The pass's start removes the retired record directory,
-/// counted, before the pass's first Tail load.
-#[test]
-fn legacy_erasure_is_counted_before_the_first_load() {
-    let mut route = route();
-    let (path, key) = committed(&mut route, "a.jsonl", 3);
-    crate::locked_state_dir::test_locks::hold(&route.dir);
-    let legacy = state_v2::retired_record_dir(&route.path);
-    std::fs::create_dir_all(legacy.join("ab")).unwrap();
-    std::fs::write(legacy.join("ab/synthetic.rec"), b"retired").unwrap();
-    let cache = sampled_scan::SharedCache::default();
-    let id = HeadIdentity::new(
-        &route.path,
-        SnapshotSource::ClaudeCode,
-        &route.dir,
-        &path,
-        false,
-    );
-    let fresh = super::settlement_tests::candidate(&path);
-    let (load, records) = capture(|| {
-        begin_source_pass(&cache, &route.dir, SnapshotSource::ClaudeCode, &route.path);
-        let mut held = File::open(&path).unwrap();
-        load::<Claude>(
-            &route.index,
-            &route.path,
-            &key,
-            &id,
-            &mut held,
-            &scope(),
-            &fresh,
-            &SnapshotAccumulator::new(SnapshotSource::ClaudeCode),
-        )
-    });
-    assert!(matches!(load, Load::Reused(_, Some(_))));
-    assert!(!legacy.exists());
-    // The pass removed the directory before this load hit.
-    let removed = records
-        .iter()
-        .find(|record| record["stage"] == "tail_legacy_dir")
-        .expect("the pass reports the removal");
-    assert_eq!(removed["counts"]["removed"], 1);
-    assert_eq!(counters::total("tail_db_loads", "hit"), 1);
 }
 
 /// [format] The lineage clocks (copied history included) and each

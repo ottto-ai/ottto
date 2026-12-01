@@ -21,15 +21,15 @@ fn erase_locked(path: &Path) -> Result<()> {
         fence::remove_artifact(&fence::sibling(path, suffix))?;
     }
     super::super::super::sync_checkpoint_parent(path)?;
-    remove_retired_record_dir(&retired_record_dir(path))?;
+    fence::remove_artifact(&retired_record_dir(path))?;
     super::super::super::sync_checkpoint_parent(path)?;
     // Retain the invalidated route's custody latch: erased artifacts must not
     // let this process resume v1 or re-create v2 without an explicit new lineage.
     Ok(())
 }
 
-pub(super) fn load_with(path: &Path, importable: bool) -> Result<Option<ScanIndex>> {
-    Ok(load_locked(path, importable, published(path)?)?.0)
+pub(super) fn load_with(path: &Path) -> Result<Option<ScanIndex>> {
+    Ok(load_locked(path)?.map(|(index, _)| index))
 }
 pub(super) fn save_with(path: &Path, index: &mut ScanIndex) -> Result<bool> {
     save_with_mode(path, index, false)
@@ -186,36 +186,24 @@ fn off_v1_growth_is_unknown_and_diagnostics_need_no_registry() {
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
-/// [regress] Uninstall must not flock or latch a paused v1 import route.
+/// [regress] Uninstall closes every live route session, including a bound
+/// route the load published fresh, and leaves its fence in place.
 #[test]
-fn uninstall_leaves_unpublished_routes_to_existing_cleanup() {
-    let f = Fixture::new();
-    fs::write(&f.path, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-    assert!(load_with(&f.path, true).unwrap().is_none());
-    let before = fs::read(&f.path).unwrap();
-    // An ordinary v1 owner must not prevent uninstall from reaching its
-    // established cleanup, and an absent checkpoint lock must stay absent.
-    invalidate_tree(&f.support).unwrap();
-    assert!(!f.path.with_extension("lock").exists());
-    let lock = crate::snapshots::CheckpointLock::acquire(&f.path).unwrap();
-    invalidate_tree(&f.support).unwrap();
-    drop(lock);
-    with_state(&f.path, |state| {
-        assert!(!state.latched);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(fs::read(&f.path).unwrap(), before);
-    let live = Fixture::new();
-    live.published();
-    let index = load_with(&live.path, false).unwrap().unwrap();
-    let runtime = index.v2().persistence_v2.as_ref().unwrap();
-    assert!(runtime.session.lock().unwrap().is_some());
-    let fence = fs::read(&live.path).unwrap();
-    invalidate_tree(&live.support).unwrap();
-    assert!(runtime.session.lock().unwrap().is_none());
-    assert!(guard_external(&live.path, Some(runtime), index.generation).is_err());
-    assert_eq!(fs::read(&live.path).unwrap(), fence);
+fn uninstall_closes_live_routes_and_keeps_their_fences() {
+    for fresh in [true, false] {
+        let live = Fixture::new();
+        if !fresh {
+            live.published();
+        }
+        let index = load_with(&live.path).unwrap().unwrap();
+        let runtime = index.v2().persistence_v2.as_ref().unwrap();
+        assert!(runtime.session.lock().unwrap().is_some());
+        let fence = fs::read(&live.path).unwrap();
+        invalidate_tree(&live.support).unwrap();
+        assert!(runtime.session.lock().unwrap().is_none());
+        assert!(guard_external(&live.path, Some(runtime), index.generation).is_err());
+        assert_eq!(fs::read(&live.path).unwrap(), fence);
+    }
 }
 /// [format] f5 missing v1 garbled fences never authenticate final db.
 #[test]
@@ -235,12 +223,9 @@ fn missing_v1_garbled_fences_never_authenticate_final_db() {
         let db = fence::sibling(&f.path, ".v2.sqlite");
         let before = fs::read(&db).unwrap();
         assert_eq!(
-            load_with(&f.path, false)
-                .unwrap_err()
-                .downcast_ref::<Hold>(),
+            load_with(&f.path).unwrap_err().downcast_ref::<Hold>(),
             Some(&Hold::FenceLost)
         );
-        assert!(guard_containment_locked(&f.path).is_err());
         assert!(save_with(&f.path, &mut ScanIndex::default()).is_err());
         assert_eq!(fs::read(db).unwrap(), before);
         assert!(!fence::sibling(&f.path, ".v2.sqlite.import").exists());
@@ -280,8 +265,7 @@ fn publication_failures_keep_latch_and_artifacts_and_restart_recovers() {
                 .unwrap();
             assert_eq!(pair.0, f.identity());
             assert!(pair.1.exists());
-            assert!(load_with(&f.path, false).unwrap().is_some());
-            assert!(guard_containment_locked(&f.path).is_err());
+            assert!(load_with(&f.path).unwrap().is_some());
         }
     }
 }
@@ -291,84 +275,18 @@ fn publication_failures_keep_latch_and_artifacts_and_restart_recovers() {
 fn published_route_saves_natively_and_unmapped_custody_holds() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     assert!(save_with(&f.path, &mut index).unwrap());
     assert_eq!(index.generation, G + 1);
     // A fresh route must decode the missing semantic rows, never treat them as empty.
     let f = Fixture::new();
     f.import(false);
     fence::publish(&f.path, &f.identity(), &mut false).unwrap();
-    assert!(load_locked(&f.path, false, published(&f.path).unwrap()).is_err());
+    assert!(load_locked(&f.path).is_err());
 }
-/// [format] publication pending pause does not touch v1.
+/// [format] damaged and oversized fence claims hold before publication.
 #[test]
-fn publication_pending_pause_does_not_touch_v1() {
-    let f = Fixture::new();
-    let mut raw = serde_json::to_value(ScanIndex::default()).unwrap();
-    raw["future_money"] = serde_json::json!({"owed": 1});
-    let bytes = serde_json::to_vec(&raw).unwrap();
-    fs::write(&f.path, &bytes).unwrap();
-    assert!(load_with(&f.path, true).unwrap().is_none());
-    let mut index = ScanIndex::default();
-    let error = after_v1_locked(&f.path, &mut index).unwrap_err();
-    assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::DbUnavailable));
-    assert_eq!(fs::read(&f.path).unwrap(), bytes);
-    assert_eq!(fs::read_dir(f.path.parent().unwrap()).unwrap().count(), 1);
-}
-
-/// [behaviour] a support-dir load imports v1 or a missing root and publishes custody.
-#[test]
-fn support_dir_load_imports_and_publishes() {
-    use crate::snapshots::{ScanIndexLoadOrigin, SnapshotSource};
-    let source = SnapshotSource::ClaudeCode;
-    let f = Fixture::new();
-    fs::write(&f.path, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-    let index = ScanIndex::load_for_snapshot_source(&f.path, source, &f.support).unwrap();
-    assert!(index.v2().persistence_v2.is_some());
-    assert!(published(&f.path).unwrap());
-    assert_eq!(
-        index.generation, 1,
-        "present originals still advance on import"
-    );
-
-    let f = Fixture::new();
-    let (index, origin) =
-        ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support).unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Missing);
-    assert!(index.v2().persistence_v2.is_some());
-    assert!(published(&f.path).unwrap());
-    let (mut reopened, origin) =
-        ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support).unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
-    assert!(origin.is_fresh(&reopened));
-    assert_eq!(reopened.generation, index.generation);
-    assert_eq!(
-        reopened.accepted_snapshot_fingerprints,
-        index.accepted_snapshot_fingerprints
-    );
-    assert!(save_with(&f.path, &mut reopened).unwrap());
-    let (saved, origin) =
-        ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support).unwrap();
-    assert!(saved.files.is_empty() && saved.generation >= 1);
-    assert!(!origin.is_fresh(&saved));
-}
-
-/// [format] absent parent containment guard never promotes a database.
-#[test]
-fn absent_parent_containment_guard_never_promotes_a_database() {
-    let f = Fixture::new();
-    f.imported();
-    let mut file = fence::create_private(&f.path).unwrap();
-    serde_json::to_writer(&mut file, &fence::Fence::new(&f.identity())).unwrap();
-    drop(file);
-    assert!(guard_containment_locked(&f.path).is_err());
-    assert!(fence::sibling(&f.path, ".v2.sqlite.import").exists());
-    assert!(!fence::sibling(&f.path, ".v2.sqlite").exists());
-}
-
-/// [format] damaged and oversized fence claims hold before v1 containment.
-#[test]
-fn damaged_and_oversized_fence_claims_hold_before_v1_containment() {
+fn damaged_and_oversized_fence_claims_hold_before_publication() {
     for bytes in [
         b"{\"storage_format\":2,".to_vec(),
         b"{\"storage_format\":3,".to_vec(),
@@ -381,8 +299,7 @@ fn damaged_and_oversized_fence_claims_hold_before_v1_containment() {
     ] {
         let f = Fixture::new();
         fs::write(&f.path, &bytes).unwrap();
-        assert!(load_with(&f.path, false).is_err());
-        assert!(guard_containment_locked(&f.path).is_err());
+        assert!(load_with(&f.path).is_err());
         assert_eq!(fs::read(&f.path).unwrap(), bytes);
     }
 }
@@ -393,7 +310,7 @@ fn generation_and_capability_are_checked_before_external_effects() {
     for future_writer in [false, true] {
         let f = Fixture::new();
         f.published();
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         let check = crate::snapshots::state_v2_side_effect_guard(&f.path, &index);
         check().unwrap();
         {
@@ -421,12 +338,12 @@ fn generation_and_capability_are_checked_before_external_effects() {
 fn another_graph_save_cannot_advance_a_stale_external_guard() {
     let f = Fixture::new();
     f.published();
-    let mut first = load_with(&f.path, false).unwrap().unwrap();
+    let mut first = load_with(&f.path).unwrap().unwrap();
     let load = telemetry::take_thread_event_for_test("load_span").unwrap();
     assert!(load["duration_ms"].is_u64());
     assert_eq!(load["generation"], G);
     assert_eq!(load.as_object().unwrap().len(), 2);
-    let second = load_with(&f.path, false).unwrap().unwrap();
+    let second = load_with(&f.path).unwrap().unwrap();
     let stale = crate::snapshots::state_v2_side_effect_guard(&f.path, &second);
     stale().unwrap();
     let saved = save_with(&f.path, &mut first).unwrap();
@@ -448,7 +365,7 @@ fn another_graph_save_cannot_advance_a_stale_external_guard() {
 fn claim_only_save_retains_the_committed_ownership_baseline() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     assert!(save_with_mode(&f.path, &mut index, true).unwrap());
     with_state(&f.path, |state| {
         assert_eq!(
@@ -470,7 +387,7 @@ fn claim_only_save_retains_the_committed_ownership_baseline() {
 fn real_mapper_runtime_saves_admitted_state_and_keeps_runtime_policy() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     index.historical_replay_generation = Some("synthetic-policy".into());
     index.active_upload_context_fingerprint = Some("active-synthetic-policy".into());
     assert!(save_locked(&f.path, &mut index, false).is_ok());
@@ -508,7 +425,7 @@ fn real_mapper_runtime_saves_admitted_state_and_keeps_runtime_policy() {
         Some("active-synthetic-policy")
     );
     assert!(index.v2().persistence_v2.is_some());
-    let current = load_with(&f.path, false).unwrap().unwrap();
+    let current = load_with(&f.path).unwrap().unwrap();
     assert_eq!(
         current.historical_replay_generation,
         index.historical_replay_generation
@@ -518,47 +435,20 @@ fn real_mapper_runtime_saves_admitted_state_and_keeps_runtime_policy() {
 
 /// [format] newly adopted import can save without an intervening load.
 #[test]
-fn newly_adopted_import_can_save_without_an_intervening_load() {
+fn newly_published_store_can_save_without_an_intervening_load() {
     let f = Fixture::new();
-    fs::write(&f.path, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-    // Use the real inventory/import/publication path: publication writes no
-    // progress receipt; upload progress moves in on its own first load.
-    assert!(load_with(&f.path, true).unwrap().is_none());
-    let mut index = ScanIndex::default();
-    after_v1_locked(&f.path, &mut index).unwrap();
+    // Publication is independent of the upload progress ledger.
+    let mut index = ScanIndex::load(&f.path).unwrap();
     assert!(index.v2().persistence_v2.is_some());
     assert!(!fence::sibling(&f.path, ".v2-ack-receipt").exists());
-    assert_eq!(index.generation, 1);
+    assert_eq!(index.generation, 0);
     let runtime = index.v2().persistence_v2.clone().unwrap();
     assert!(save_with(&f.path, &mut index).unwrap());
-    assert_eq!(index.generation, 2);
+    assert_eq!(index.generation, 1);
     assert!(Arc::ptr_eq(
         &runtime,
         index.v2().persistence_v2.as_ref().unwrap()
     ));
-}
-
-/// [format] import without original inventory refuses publication, even with
-/// the conversion hook installed.
-#[test]
-fn import_without_original_inventory_refuses_publication() {
-    let f = Fixture::new();
-    let bytes = b"synthetic-v1-authority";
-    fs::write(&f.path, bytes).unwrap();
-    assert!(load_with(&f.path, true).unwrap().is_none());
-    let mut index = ScanIndex::default();
-    let error = after_v1_locked(&f.path, &mut index).unwrap_err();
-    assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::DbUnavailable));
-    assert!(index.v2().persistence_v2.is_none());
-    assert_eq!(fs::read(&f.path).unwrap(), bytes);
-    for (suffix, _, _) in fence::ARTIFACTS
-        .iter()
-        .filter(|(_, cleanup, _)| *cleanup != fence::Cleanup::SourceOnly)
-    {
-        assert!(!fence::sibling(&f.path, suffix).exists());
-    }
-    assert!(!fence::sibling(&f.path, ".v2.sqlite").exists());
-    assert!(!fence::sibling(&f.path, ".v2-ack-receipt").exists());
 }
 
 // Real mapper coverage for the raw decoder/load route.
@@ -680,23 +570,15 @@ mod hydrate_parity {
         let f = Fixture::new();
         let v1 = f.support.join("v1-index.json");
         fs::write(&v1, bytes).unwrap();
-        // One clock for every load's own time checks.
-        let now = SystemTime::now();
         let (mut expected, _) =
-            ScanIndex::load_inner_with_support(&v1, Some(s::SnapshotSource::ClaudeCode), None, now)
-                .unwrap();
+            ScanIndex::load_inner(&v1, Some(s::SnapshotSource::ClaudeCode)).unwrap();
         publish(&f, &mapped);
         expected.generation = 1;
         let fence_bytes = fs::read(&f.path).unwrap();
         let load = || {
-            ScanIndex::load_inner_with_support(
-                &f.path,
-                Some(s::SnapshotSource::ClaudeCode),
-                None,
-                now,
-            )
-            .unwrap()
-            .0
+            ScanIndex::load_inner(&f.path, Some(s::SnapshotSource::ClaudeCode))
+                .unwrap()
+                .0
         };
         let actual = load();
         // Both production save modes enter this exact current-snapshot CAS.
@@ -751,7 +633,7 @@ mod hydrate_parity {
             let f = Fixture::new();
             publish(&f, &index);
             let before = fs::read(&f.path).unwrap();
-            let error = load_locked(&f.path, false, published(&f.path).unwrap()).unwrap_err();
+            let error = load_locked(&f.path).unwrap_err();
             assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::Future));
             assert_eq!(fs::read(&f.path).unwrap(), before);
         }
@@ -785,13 +667,13 @@ mod hydrate_parity {
             let before = custody();
             for _ in 0..2 {
                 // Each refusal is a cold open: it must not commit even its phase.
-                let error = load_locked(&f.path, false, published(&f.path).unwrap()).unwrap_err();
+                let error = load_locked(&f.path).unwrap_err();
                 assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::OlderLedger));
                 assert_eq!(custody(), before, "ledger {version}");
             }
             assert!(save_with(&f.path, &mut seed()).is_err());
             assert_eq!(custody(), before, "ledger {version}");
-            let error = load_locked(&f.path, false, published(&f.path).unwrap()).unwrap_err();
+            let error = load_locked(&f.path).unwrap_err();
             assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::OlderLedger));
         }
     }
@@ -824,7 +706,7 @@ mod hydrate_parity {
             let tagged = with_version(stored);
             let f = Fixture::new();
             publish(&f, &tagged);
-            let mut loaded = load_with(&f.path, false).unwrap().unwrap();
+            let mut loaded = load_with(&f.path).unwrap().unwrap();
             assert_eq!(
                 loaded.files[key].scan_identity_version.as_deref(),
                 Some(stored.as_str()),
@@ -832,7 +714,7 @@ mod hydrate_parity {
             );
             s::sampled_audit::normalize_marker_storage(&mut loaded);
             save_with(&f.path, &mut loaded).unwrap();
-            let reloaded = load_with(&f.path, false).unwrap().unwrap();
+            let reloaded = load_with(&f.path).unwrap().unwrap();
             assert_eq!(
                 reloaded.files[key]
                     .scan_identity_version
@@ -863,7 +745,7 @@ mod hydrate_parity {
         index.legacy_settlement_reconcile_after_fingerprint = Some("a".repeat(64));
         let f = Fixture::new();
         publish(&f, &index);
-        let mut loaded = load_with(&f.path, false).unwrap().unwrap();
+        let mut loaded = load_with(&f.path).unwrap().unwrap();
         assert_eq!(loaded.legacy_settlement_reconcile_after_fingerprint, None);
         save_with(&f.path, &mut loaded).unwrap();
         with_session_db(&loaded, |db| {
@@ -913,22 +795,12 @@ mod hydrate_parity {
         let f = Fixture::new();
         let v1 = f.support.join("v1-index.json");
         fs::write(&v1, serde_json::to_vec(&index).unwrap()).unwrap();
-        let (mut expected, _) = ScanIndex::load_inner_with_support(
-            &v1,
-            Some(s::SnapshotSource::ClaudeCode),
-            None,
-            SystemTime::now(),
-        )
-        .unwrap();
+        let (mut expected, _) =
+            ScanIndex::load_inner(&v1, Some(s::SnapshotSource::ClaudeCode)).unwrap();
         publish(&f, &index);
         let earliest = crate::snapshot_sync::quarantine_retry_after(&fingerprint);
-        let (mut actual, _) = ScanIndex::load_inner_with_support(
-            &f.path,
-            Some(s::SnapshotSource::ClaudeCode),
-            None,
-            SystemTime::now(),
-        )
-        .unwrap();
+        let (mut actual, _) =
+            ScanIndex::load_inner(&f.path, Some(s::SnapshotSource::ClaudeCode)).unwrap();
         let latest = crate::snapshot_sync::quarantine_retry_after(&fingerprint);
         let record = &actual.quarantined_snapshot_fingerprints[&fingerprint];
         assert_eq!(record.contract_retry_claims, Some(0));
@@ -1143,9 +1015,7 @@ fn row_over_the_decode_bound_refuses_its_save_without_a_hold() {
     };
     let run = |fault: bool| {
         let f = Fixture::new();
-        let progress = br#"{"generation":0}"#;
-        let mut index =
-            super::super::money_test_support::publish(&real_shaped_graph(), &f.path, progress);
+        let mut index = super::super::money_test_support::publish(&real_shaped_graph(), &f.path);
         assert_eq!(index.generation, G);
         if fault {
             assert_eq!(collection_page_limit(&index, 250), 250);
@@ -1193,7 +1063,7 @@ fn row_over_the_decode_bound_refuses_its_save_without_a_hold() {
         assert_eq!(index.generation, G + 1);
         assert_eq!(collection_page_limit(&index, 250), 250);
         let saved = serde_json::to_vec(&index).unwrap();
-        let reloaded = load_with(&f.path, false).unwrap().unwrap();
+        let reloaded = load_with(&f.path).unwrap().unwrap();
         assert_eq!(reloaded.generation, G + 1);
         assert_eq!(serde_json::to_vec(&reloaded).unwrap(), saved);
         let key = mapper::key("scan_state.traversal", "", 0).unwrap();
@@ -1237,11 +1107,11 @@ fn row_over_the_decode_bound_refuses_its_save_without_a_hold() {
 fn sqlite_full_holds_across_reopen_until_a_complete_save_succeeds() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     fill_session(&mut index);
     let error = save_with(&f.path, &mut index).unwrap_err();
     assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::SaveFull));
-    let mut retry = load_with(&f.path, false).unwrap().unwrap();
+    let mut retry = load_with(&f.path).unwrap().unwrap();
     assert_eq!(retry.generation, G);
     let guard = crate::snapshots::state_v2_side_effect_guard(&f.path, &retry);
     assert_eq!(
@@ -1280,7 +1150,7 @@ fn sqlite_full_holds_across_reopen_until_a_complete_save_succeeds() {
 fn store_reload_demand_outside_a_save_reopens_on_next_load() {
     let f = Fixture::new();
     f.published();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     with_session_db(&index, |db| {
         db.control("erasure_pending", &G).unwrap();
         db.control("erasure_since", &0_u64).unwrap();
@@ -1288,7 +1158,7 @@ fn store_reload_demand_outside_a_save_reopens_on_next_load() {
         assert!(db.maintenance(true).is_err());
         assert!(db.reload_required());
     });
-    let reloaded = load_with(&f.path, false).unwrap().unwrap();
+    let reloaded = load_with(&f.path).unwrap().unwrap();
     assert_eq!(reloaded.generation, G);
     with_session_db(&reloaded, |db| {
         assert!(!db.reload_required());
@@ -1296,19 +1166,7 @@ fn store_reload_demand_outside_a_save_reopens_on_next_load() {
     });
 }
 
-/// [format] unpublished import does not reorder v1 progress admission.
-#[test]
-fn unpublished_import_does_not_reorder_v1_progress_admission() {
-    let f = Fixture::new();
-    fs::write(&f.path, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-    assert!(load_with(&f.path, true).unwrap().is_none());
-    assert!(states().lock().unwrap().contains_key(&f.path));
-    assert!(!published(&f.path).unwrap());
-    f.published();
-    assert!(published(&f.path).unwrap());
-}
-
-/// [money] Unknown state preserves v1 before publication, holds afterward, and rollback keeps the last good graph.
+/// [money] Unknown native fields hold, and rollback keeps the last good graph.
 #[test]
 fn unknown_fields_and_interrupted_save_never_reset_progress_or_publish_partial_custody() {
     let f = Fixture::new();
@@ -1318,24 +1176,13 @@ fn unknown_fields_and_interrupted_save_never_reset_progress_or_publish_partial_c
         Ok(path.to_owned())
     })
     .unwrap();
-    let mut raw = serde_json::to_value(ScanIndex::default()).unwrap();
-    raw["future_money"] = serde_json::json!({"owed": 19});
-    fs::write(&f.path, serde_json::to_vec(&raw).unwrap()).unwrap();
-    assert!(load_with(&f.path, true).unwrap().is_none());
-    assert_eq!(
-        ScanIndex::load(&f.path).unwrap_err().downcast_ref::<Hold>(),
-        Some(&Hold::DbUnavailable)
-    );
-    assert_eq!(fs::read(&progress_path).unwrap(), progress);
-    assert!(!fence::sibling(&f.path, ".v2.sqlite").exists());
-
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/scan_index/real-shaped-v1.json"
     ))
     .unwrap();
     let mut seed: ScanIndex = serde_json::from_value(fixture["logical"].clone()).unwrap();
     seed.generation = 0;
-    let mut current = super::super::money_test_support::publish(&seed, &f.path, progress);
+    let mut current = super::super::money_test_support::publish(&seed, &f.path);
     let committed = current.clone();
     let committed_generation = current.generation;
     let committed_context = current.historical_replay_generation.clone();
@@ -1434,8 +1281,7 @@ fn aged_published_key_gets_normal_read_and_keeps_owed_debt() {
     );
     seed.accepted_rebuild_incidence
         .insert(key.clone(), BTreeSet::from(["owed".into()]));
-    let progress = br#"{"generation":0}"#;
-    let mut index = super::super::money_test_support::publish(&seed, &f.path, progress);
+    let mut index = super::super::money_test_support::publish(&seed, &f.path);
     let fence_before = fs::read(&f.path).unwrap();
     let scan = |index: &mut ScanIndex| {
         scan_source_roots_with_test_limit(
@@ -1509,8 +1355,7 @@ fn paced_growth_read_defers_at_both_admission_sites() {
             )
             .unwrap(),
         );
-        let progress = br#"{"generation":0}"#;
-        let mut index = super::super::money_test_support::publish(&seed, &f.path, progress);
+        let mut index = super::super::money_test_support::publish(&seed, &f.path);
         let cache = std::sync::Arc::new(sampled_scan::SharedCache::default());
         // Unsampled pages take the StateMissing site; sampled pages the
         // acquisition site.
@@ -1652,8 +1497,7 @@ fn expired_growth_claim_rides_the_next_selecting_page() {
         )
         .unwrap(),
     );
-    let mut index =
-        super::super::money_test_support::publish(&seed, &f.path, br#"{"generation":0}"#);
+    let mut index = super::super::money_test_support::publish(&seed, &f.path);
     let page = |index: &mut ScanIndex, now: u64| {
         scan_source_roots_with_test_limit(
             SnapshotSource::ClaudeCode,
@@ -1707,23 +1551,13 @@ fn expired_growth_claim_rides_the_next_selecting_page() {
     );
 }
 
-/// [behaviour] A bound legacy source adopts SQLite even without a support directory.
-#[test]
-fn bound_v1_load_without_support_adopts_native_custody_before_saving() {
-    let f = Fixture::new();
-    let bytes = serde_json::to_vec(&ScanIndex::default()).unwrap();
-    fs::write(&f.path, &bytes).unwrap();
-    let mut index = ScanIndex::load(&f.path).unwrap();
-    assert!(index.v2().persistence_v2.is_some());
-    assert_eq!(index.generation, 1);
-    index.save(&f.path).unwrap();
-    assert_eq!(index.generation, 2);
-    assert!(fence::sibling(&f.path, ".v2.sqlite").exists());
-    assert_eq!(
-        fs::read(fence::sibling(&f.path, ".v1-readonly")).unwrap(),
-        bytes
-    );
-    assert!(published(&f.path).unwrap());
+/// The read-only copy of the old root that an earlier release left beside a
+/// route when it published the route's store.
+fn old_release_baseline(baseline: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    ottto_core::write_owner_only_file_atomic(baseline, bytes).unwrap();
+    fs::set_permissions(baseline, fs::Permissions::from_mode(0o400)).unwrap();
 }
 
 /// A published and saved route clears old baseline bytes while retaining rollback evidence.
@@ -1733,12 +1567,12 @@ fn saved_published_route_truncates_old_baseline_and_keeps_custody() {
 
     let f = Fixture::new();
     let bytes = serde_json::to_vec(&ScanIndex::default()).unwrap();
-    fs::write(&f.path, &bytes).unwrap();
-    let mut index = ScanIndex::load(&f.path).unwrap();
     let baseline = fence::sibling(&f.path, ".v1-readonly");
     let shards = fence::sibling(&f.path, ".v1-readonly.shards");
+    old_release_baseline(&baseline, &bytes);
     fs::create_dir(&shards).unwrap();
     fs::write(shards.join("synthetic-shard"), b"shard").unwrap();
+    let mut index = ScanIndex::load(&f.path).unwrap();
     let old =
         std::time::SystemTime::now() - telemetry::BASELINE_RETENTION - Duration::from_secs(60);
     fs::File::open(&baseline)
@@ -1790,8 +1624,24 @@ fn saved_published_route_truncates_old_baseline_and_keeps_custody() {
         f.support.join("saved-store"),
     )
     .unwrap();
-    let error = ScanIndex::load(&f.path).unwrap_err();
-    assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::DbUnavailable));
+    // A route whose store is gone beside an old baseline publishes fresh,
+    // counts the old name once and leaves the baseline as it was.
+    let ((fresh, origin), events) = crate::local_resource_diagnostics::capture(|| {
+        ScanIndex::load_for_snapshot_source_with_origin(
+            &f.path,
+            crate::snapshots::SnapshotSource::ClaudeCode,
+        )
+        .unwrap()
+    });
+    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
+    assert_eq!(fresh.generation, 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row["counts"]["latest"]["old_state_ignored"] == 1)
+            .count(),
+        1
+    );
     assert_eq!(fs::metadata(&baseline).unwrap().len(), 0);
 }
 
@@ -1801,9 +1651,9 @@ fn baseline_cleanup_requires_age_and_a_process_save() {
     for saved in [false, true] {
         let f = Fixture::new();
         let bytes = serde_json::to_vec(&ScanIndex::default()).unwrap();
-        fs::write(&f.path, &bytes).unwrap();
-        let mut index = ScanIndex::load(&f.path).unwrap();
         let baseline = fence::sibling(&f.path, ".v1-readonly");
+        old_release_baseline(&baseline, &bytes);
+        let mut index = ScanIndex::load(&f.path).unwrap();
         if saved {
             index.save(&f.path).unwrap();
         } else {
@@ -1821,50 +1671,41 @@ fn baseline_cleanup_requires_age_and_a_process_save() {
     }
 }
 
-/// [format] Legacy refusal debt survives exact decoding and ordinary save removes it on native and imported stores.
+/// [format] Native load and save retire stored file-size debt.
 #[test]
 fn retired_file_size_debt_clears_through_normal_save_and_reopen() {
-    for native in [false, true] {
-        let f = Fixture::new();
-        let traversal = serde_json::from_value(serde_json::json!({
+    let f = Fixture::new();
+    let traversal = serde_json::from_value(serde_json::json!({
             "context_fingerprint":"synthetic", "census_window_end":"2026-10-27T08:00:00Z",
             "scan_roots":[], "pending_directories":[], "pending_candidates":[], "observed_index_keys":[],
             "reconciliation_upper_bound":null, "reconciliation_after":null, "reconciliation_started":false,
             "oversized_discovery":{"synthetic_path_hash":{"content_hash":"synthetic_content_hash","observations":1}},
             "counts":{"oversized_file_count":1}
         })).unwrap();
-        let pre = ScanIndex {
-            traversal: Some(traversal),
-            ..ScanIndex::default()
-        };
-        if native {
-            f.import_graph(Some(&pre));
-            fence::publish(&f.path, &f.identity(), &mut false).unwrap();
-        } else {
-            fs::write(&f.path, serde_json::to_vec(&pre).unwrap()).unwrap();
-        }
-        let mut index = ScanIndex::load_for_snapshot_source(
-            &f.path,
-            crate::snapshots::SnapshotSource::ClaudeCode,
-            &f.support,
-        )
-        .unwrap();
-        assert!(index.v2().persistence_v2.is_some());
-        let assert_cleared = |index: &ScanIndex| {
-            let traversal = index.traversal.as_ref().unwrap();
-            assert!(traversal.oversized_discovery.is_empty());
-            assert_eq!(traversal.counts.oversized_file_count, 0);
-        };
-        assert_cleared(&index);
-        assert!(save_with(&f.path, &mut index).unwrap());
-        with_session_db(&index, |db| {
-            let (stored, _) = import::hydrate_context(db).unwrap();
-            assert_cleared(&stored);
-        });
-        drop(index);
-        let reopened = load_with(&f.path, false).unwrap().unwrap();
-        assert_cleared(&reopened);
-    }
+    let pre = ScanIndex {
+        traversal: Some(traversal),
+        ..ScanIndex::default()
+    };
+    f.import_graph(Some(&pre));
+    fence::publish(&f.path, &f.identity(), &mut false).unwrap();
+    let mut index =
+        ScanIndex::load_for_snapshot_source(&f.path, crate::snapshots::SnapshotSource::ClaudeCode)
+            .unwrap();
+    assert!(index.v2().persistence_v2.is_some());
+    let assert_cleared = |index: &ScanIndex| {
+        let traversal = index.traversal.as_ref().unwrap();
+        assert!(traversal.oversized_discovery.is_empty());
+        assert_eq!(traversal.counts.oversized_file_count, 0);
+    };
+    assert_cleared(&index);
+    assert!(save_with(&f.path, &mut index).unwrap());
+    with_session_db(&index, |db| {
+        let (stored, _) = import::hydrate_context(db).unwrap();
+        assert_cleared(&stored);
+    });
+    drop(index);
+    let reopened = load_with(&f.path).unwrap().unwrap();
+    assert_cleared(&reopened);
 }
 
 /// Upload-progress rows in the custody store.
@@ -1952,7 +1793,7 @@ mod progress_rows {
     fn progress_commit_moves_only_its_own_generation() {
         let f = Fixture::new();
         f.published();
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         let stamp = session_stamp(&index);
         let capability = control(&index, "minimum_writer_capability");
         assert_eq!(capability, Some(sqlite::writer_capability_for_test()));
@@ -2028,7 +1869,7 @@ mod progress_rows {
         for ((name, value), outcome) in cases {
             let f = Fixture::new();
             f.published();
-            let index = load_with(&f.path, false).unwrap().unwrap();
+            let index = load_with(&f.path).unwrap().unwrap();
             with_session_db(&index, |db| {
                 sqlite::fence_commit_writing(db, "progress_generation");
                 sqlite::on_reopen_write_control(name, value);
@@ -2079,7 +1920,7 @@ mod progress_rows {
         }
         let f = Fixture::new();
         f.published();
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         let first = page(&["a", "b"], 1);
         let empty = progress::Baseline::default();
         let progress::Outcome::Committed(baseline) = commit(&f, &index, empty, &first).unwrap()
@@ -2183,7 +2024,7 @@ mod progress_rows {
         for damage in [None, Some("missing"), Some("extra"), Some("gap")] {
             let f = Fixture::new();
             f.published();
-            let index = load_with(&f.path, false).unwrap().unwrap();
+            let index = load_with(&f.path).unwrap().unwrap();
             telemetry::take_thread_event_for_test("progress_ledger_bytes");
             let empty = progress::Baseline::default();
             let progress::Outcome::Committed(baseline) = commit(&f, &index, empty, &big).unwrap()
@@ -2271,7 +2112,7 @@ mod progress_rows {
             support,
         };
         f.published();
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         // An identity row rides the page commit, so the carry covers it too.
         let mut points = |tx: &mut dyn Transaction, progress_generation: u64| -> Result<bool> {
             let row = json!({ "progress_generation": progress_generation, "accepted": {} });
@@ -2319,7 +2160,7 @@ mod progress_rows {
     fn verify_progress_rows_carry_reupgrade() {
         let root = carry_dir();
         let path = PathBuf::from(fs::read_to_string(root.join("index-path.txt")).unwrap());
-        let index = load_with(&path, false).unwrap().unwrap();
+        let index = load_with(&path).unwrap().unwrap();
         let mut actual = Json::Null;
         with_session_db(&index, |db| actual = stored_rows(db));
         let expected: Json =
@@ -2340,7 +2181,7 @@ mod progress_rows {
     fn progress_rows_stay_out_of_graph_counts_and_walk() {
         let f = Fixture::new();
         f.published();
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         with_session_db(&index, |db| {
             let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
             db.audit_headers().unwrap();
@@ -2378,7 +2219,7 @@ mod progress_rows {
     }
 }
 
-/// A previous layout gains empty membership without changing delivery proof.
+/// [format] A previous writer’s published store preserves delivery proof.
 #[test]
 fn layout_seven_upgrade_preserves_delivery_proof_and_persists_exact_request_ack() {
     use crate::snapshots::claude_money_birth_store::location_key;
@@ -2449,14 +2290,24 @@ fn layout_seven_upgrade_preserves_delivery_proof_and_persists_exact_request_ack(
             Some(receipt.clone())
         );
     };
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let fence_bytes = fs::read(&f.path).unwrap();
+    let ((mut index, origin), events) = crate::local_resource_diagnostics::capture(|| {
+        ScanIndex::load_for_snapshot_source_with_origin(&f.path, SnapshotSource::ClaudeCode)
+            .unwrap()
+    });
+    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Loaded);
+    assert_eq!(index.generation, G);
+    assert_eq!(fs::read(&f.path).unwrap(), fence_bytes);
+    assert!(events
+        .iter()
+        .all(|row| row["counts"]["latest"]["old_state_ignored"].is_null()));
     with_session_db(&index, |db| {
         assert_eq!(db.read_control::<u32>("catalogue_layout").unwrap(), Some(7));
     });
     assert!(index.upload_context_proof.request_contributions.is_empty());
     delivery_unchanged(&index);
     assert!(save_with(&f.path, &mut index).unwrap());
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     with_session_db(&index, |db| {
         assert_eq!(
             db.read_control::<u32>("catalogue_layout").unwrap(),
@@ -2481,7 +2332,7 @@ fn layout_seven_upgrade_preserves_delivery_proof_and_persists_exact_request_ack(
     let expected = BTreeMap::from([(slot, rows)]);
     assert_eq!(index.upload_context_proof.request_contributions, expected);
     assert!(save_with(&f.path, &mut index).unwrap());
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.upload_context_proof.request_contributions, expected);
     delivery_unchanged(&index);
 }
@@ -2495,7 +2346,7 @@ fn accepted_request_rows_round_trip_replace_and_reject_future_layouts() {
     use std::sync::Arc;
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let slot = "a".repeat(32);
     let row = SlotRows {
         fingerprint: "b".repeat(64),
@@ -2514,7 +2365,7 @@ fn accepted_request_rows_round_trip_replace_and_reject_future_layouts() {
             Some(catalogue::LAYOUT)
         );
     });
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.upload_context_proof.request_contributions[&slot], row);
     assert!(index
         .upload_context_proof
@@ -2529,7 +2380,7 @@ fn accepted_request_rows_round_trip_replace_and_reject_future_layouts() {
         .unwrap()
         .rows = Box::new([]);
     assert!(save_with(&f.path, &mut index).unwrap());
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert!(index.upload_context_proof.request_contributions[&slot]
         .rows
         .is_empty());
@@ -2542,7 +2393,7 @@ fn accepted_request_rows_round_trip_replace_and_reject_future_layouts() {
         db.control("catalogue_layout", &(catalogue::LAYOUT + 1))
             .unwrap()
     });
-    let error = load_with(&f.path, false).unwrap_err();
+    let error = load_with(&f.path).unwrap_err();
     assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::Future));
 }
 
@@ -2554,7 +2405,7 @@ fn contribution_reference_fixture() -> (Fixture, ScanIndex, String, String) {
     use crate::snapshots::upload_context_receipt::SlotRows;
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let holder = f
         .support
         .join("1338a80a-f36e-4cbc-a5bb-50fc66430ba5.jsonl")
@@ -2623,7 +2474,7 @@ fn contribution_references_survive_census_replacement_and_last_census_release() 
     let original = original.unwrap();
     drop(index);
     cold_close_for_test(&f.path).unwrap();
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(
         index.upload_context_proof.request_contributions[&slot],
         expected
@@ -2653,7 +2504,7 @@ fn contribution_references_survive_census_replacement_and_last_census_release() 
         replacement = Some(sets[0].clone());
     });
     let replacement = replacement.unwrap();
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(
         index.upload_context_proof.request_contributions[&slot],
         expected
@@ -2670,7 +2521,7 @@ fn contribution_references_survive_census_replacement_and_last_census_release() 
     assert!(save_with(&f.path, &mut index).unwrap());
     drop(index);
     cold_close_for_test(&f.path).unwrap();
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(
         index.upload_context_proof.request_contributions[&slot],
         expected
@@ -2726,7 +2577,7 @@ fn missing_contribution_only_reference_refuses_the_store() {
     });
     drop(index);
     cold_close_for_test(&f.path).unwrap();
-    assert!(load_with(&f.path, false).is_err());
+    assert!(load_with(&f.path).is_err());
 }
 
 #[test]
@@ -2757,7 +2608,7 @@ fn inline_contribution_rows_reopen_and_intern_on_replacement() {
     });
     drop(index);
     cold_close_for_test(&f.path).unwrap();
-    index = load_with(&f.path, false).unwrap().unwrap();
+    index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(
         index.upload_context_proof.request_contributions[&slot],
         expected
@@ -2795,7 +2646,7 @@ fn malformed_accepted_request_rows_refuse_the_native_store() {
     }
     let f = Fixture::new();
     f.published();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     with_session_db(&index, |db| {
         let mut tx = db.begin(TxnMode::Write).unwrap();
         let key = RowKey::record("proof.request_contribution", b"slot".to_vec(), 1).unwrap();
@@ -2803,5 +2654,5 @@ fn malformed_accepted_request_rows_refuse_the_native_store() {
             value: br#"{"fingerprint":"bad","body_witness":"bad","rows":[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"AA=="]]}"# }).unwrap();
         assert_eq!(tx.commit(G, G + 1), DurableCommitOutcome::Committed(G + 1));
     });
-    assert!(load_with(&f.path, false).is_err());
+    assert!(load_with(&f.path).is_err());
 }

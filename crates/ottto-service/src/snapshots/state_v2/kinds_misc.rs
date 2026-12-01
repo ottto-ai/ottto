@@ -5,7 +5,7 @@ use anyhow::{bail, ensure, Context};
 use std::collections::{BTreeMap, BTreeSet};
 fn field_mode(kind: &str) -> mapper::Members {
     macro_rules! lookup {
-        ($f:ident, Misc, (misc $c:ident $mode:ident), [$kind:literal], $h:ident) => {
+        ($f:ident, Misc, (misc $mode:ident), [$kind:literal], $h:ident) => {
             if kind == $kind {
                 return mapper::Members::$mode;
             }
@@ -357,13 +357,13 @@ pub(super) fn rows(index: &ScanIndex, rows: &mut mapper::Rows<'_>, cx: &mut Kind
     macro_rules! save {
         // Stamps go one row per entity; field_mode finds no two-kind entry,
         // so the stamp-free header stays one Field row.
-        (upload_context_proof, Misc, (misc $($c:ident)*), [$head:literal, $stamps:literal, $contributions:literal], $h:ident) => {
+        (upload_context_proof, Misc, (misc $mode:ident), [$head:literal, $stamps:literal, $contributions:literal], $h:ident) => {
             let proof = &index.upload_context_proof;
             write_field(&proof.header(), "upload_context_proof", $head, rows, cx)?;
             rows.map($stamps, &proof.entity_stamps)?;
             rows.map($contributions, &proof.request_contributions)?;
         };
-        (claude_desktop_store_inventory, Misc, (misc $($c:ident)*), [$kind:literal], $h:ident) => {
+        (claude_desktop_store_inventory, Misc, (misc $mode:ident), [$kind:literal], $h:ident) => {
             // Like the v1 serializer: only versioned cursor fences persist.
             let inventory = &index.claude_desktop_store_inventory;
             let inventory = if super::super::claude_desktop_store_inventory_is_legacy(inventory) {
@@ -373,7 +373,7 @@ pub(super) fn rows(index: &ScanIndex, rows: &mut mapper::Rows<'_>, cx: &mut Kind
             };
             write_field(inventory, "claude_desktop_store_inventory", $kind, rows, cx)?;
         };
-        ($f:ident, Misc, (misc $($c:ident)*), [$kind:literal], $h:ident) => {
+        ($f:ident, Misc, (misc $mode:ident), [$kind:literal], $h:ident) => {
             write_field(&index.$f, stringify!($f), $kind, rows, cx)?;
         };
         ($($t:tt)*) => {};
@@ -418,7 +418,7 @@ pub(super) fn hydrate_txn(
     // so the next save removes them.
     macro_rules! load {
         // A layout-5 header holds every stamp inline; the next save splits it.
-        (upload_context_proof, Misc, (misc $($c:ident)*), [$head:literal, $stamps:literal, $contributions:literal], $h:ident) => {
+        (upload_context_proof, Misc, (misc $mode:ident), [$head:literal, $stamps:literal, $contributions:literal], $h:ident) => {
             use super::super::upload_context_receipt::{EntityStamp, ProofState, SlotRows};
             let mut proof: ProofState =
                 read_field($head, tx, Some(&mut cx.digests), Default::default)?;
@@ -434,7 +434,7 @@ pub(super) fn hydrate_txn(
                 )?);
             index.upload_context_proof = proof;
         };
-        ($f:ident, Misc, (misc $($c:ident)*), [$kind:literal], $h:ident) => {
+        ($f:ident, Misc, (misc $mode:ident), [$kind:literal], $h:ident) => {
             index.$f = read_field($kind, tx, Some(&mut cx.digests), || ScanIndex::default().$f)?;
         };
         ($($t:tt)*) => {};

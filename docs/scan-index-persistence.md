@@ -2,10 +2,15 @@
 
 ## State-v2 store
 
-State-v2 is the scan-index store for Claude, Codex and Pi. A daemon load that
-names its support directory converts the source's v1 index to it, publishes a
-durable fence and uses the store from then on. A load without a support directory
-(unit tests, tools) stays on v1 unless the store is already published.
+State-v2 is the scan-index store for Claude, Codex and Pi. A bound route with
+no published store initializes an empty graph at generation zero. The daemon
+uses a bounded sniff to identify fence claims at the index path. It replaces
+a non-fence root at publication without decoding, hashing or copying the old
+graph, and leaves legacy siblings in place. A publication that sees an old
+root, shard directory or baseline emits one counts-only `old_state_ignored`
+observation. A final database without a valid fence holds as
+`state_v2_fence_lost`. Existing stores follow normal custody verification and
+hydrate. Detached JSON loads and read-only legacy inspection remain available.
 
 Its format-1 schema uses four physical tables: control, records, shared_values
 and value_chunks. Typed per-kind headers project bounded selection fields;
@@ -36,10 +41,8 @@ does not replace the mutable account/usage segmentation policy
 Mutable rows (account and usage families included) commit past their 1 MiB sizing
 target up to the 64 MiB physical row limit, and decode under the same bound; the
 target only drives `row_cap_alarm`. Values above a row's physical limit refuse
-with `state_v2_value_admission`. Before a durable fence,
-the existing import pause and alarm retain v1 collection and leave upload progress
-unchanged. After a fence, the existing named storage hold and diagnostics apply;
-no stale-v1 fallback or reset is permitted. See the recovery guidance below.
+with `state_v2_value_admission`. A failed publication or load holds through the
+native error and diagnostics. See the recovery guidance below.
 
 Request-set lookup commitments are nonunique. Reuse requires streamed equality
 of the complete evidence tuple, including encoding, payload, full fingerprint,
@@ -129,27 +132,14 @@ separate inventory/cleanup owners; a DB VACUUM does not certify their erasure.
 APFS snapshots and physical SSD erasure are outside the promise. No application
 deletion or money-debt retirement is authorized merely by this storage maintenance.
 
-There is no rebuild. The retired restart-record directory is removed whole each pass and never
-read; conversion adds no admission gate and requires no transcript re-read hours.
+The retired restart-record directory remains part of source erasure.
 
-## Active reader behavior
+## Legacy reader
 
-Historical: this section records reader release N's legacy JSON path. A daemon
-now converts each source's v1 index to the state-v2 SQLite store and uses the
-store from then on (see [State-v2 store](#state-v2-store)); the legacy path below
-is what a load without a support directory, such as a unit test or tool, still
-takes.
-
-This is the reader component. It reads legacy logical-schema-2 JSON and storage
-format 1, and always writes legacy JSON with the existing semantic serializer.
-After a sharded load, the next synchronous save atomically replaces the manifest
-with a complete legacy index. It does not create, modify or collect shard files.
-The shard encoder, migration switch and shard GC belong to a separate writer PR.
-
-The production reader registers the private storage adapter, existing semantic
-map codecs, explicit availability, bounded custody charging and local counters.
-It accepts both representations and still writes legacy at every synchronous
-save, retaining the full existing semantic compare-and-swap merge.
+The metadata inspection command still reads legacy logical-schema-2 JSON and
+storage format 1. Its map decoder, availability state and custody accounting
+apply to read-only inspection. Bound daemon collection uses SQLite. The
+following compatibility sections describe the legacy representation.
 
 ## SOURCE packet: candidate representation
 
@@ -224,26 +214,7 @@ streaming scratch. Integration runs the existing lenient semantic decoder on it.
 All nested map values and held raw values remain under the shared field table.
 This reader adds no new semantic field list and no acquisition or retry authority.
 
-## Hard minimum downgrade and release notes contract
-
-The minimum supported downgrade from the future shard-writing release N+1 is
-**release N: the first published release containing this reader AND its completed
-production integration**. A component-only merge does not meet that definition.
-The numeric version of N is not assigned by this component PR. Before publishing
-N+1, release notes MUST name the actual published N version and its reader commit,
-and MUST say: **Minimum downgrade version: N. Do not install an earlier version
-against a sharded scan index. Never delete, rename or replace the index to make a
-downgrade start. Downgrade to N, allow a successful legacy save, then evaluate any
-older downgrade against the existing logical-schema contracts.**
-
-This is a hard release prerequisite: do not enable or publish the writer switch
-until N is published and installed on an operator Mac with at least one
-successful save cycle, its version is confirmed, and the release notes are ready.
-The writer component remains draft until that prerequisite and the integration
-qualification are met. No arbitrary version number is invented here. There is
-no promise that forcibly running an unsupported pre-N binary is intercepted by
-its installer. The intact original-path manifest remains an additional strict
-schema refusal for 0.1.201; it is not the supported downgrade path.
+## Previous release carry
 
 The `Previous release carry` workflow
 (`.github/workflows/previous-release-carry.yml`, script
@@ -276,13 +247,6 @@ previous release's real source with test probes appended.
 Dispatch it for each release candidate with `target=<candidate sha>` and
 `previous=<previous release's source sha>`.
 
-A metadata-only legacy copy is rejected as the primary protection. An absent or
-renamed original file becomes a fresh index in the old loader. Corrupt JSON can
-be quarantined and rebuilt. A valid legacy stub could discard large-map state
-if any marker is ignored, while retaining a full live legacy copy defeats the
-write reduction. The minimum-version contract avoids those reset paths by
-requiring a reader that actually understands every committed shard.
-
 ## Historical comparison with release 0.1.201
 
 This comparison uses the 0.1.201 release and the development version at the
@@ -314,11 +278,10 @@ source guard with its integrated-reader compatibility coverage where appropriate
 
 ## Replacement and validation boundaries
 
-Historical: this section records reader release N's legacy JSON path. A daemon
-now converts each source's v1 index to the state-v2 SQLite store and uses the
-store from then on (see [State-v2 store](#state-v2-store)); the legacy path below
-is what a load without a support directory, such as a unit test or tool, still
-takes.
+Historical: this section records reader release N's legacy JSON path. A bound
+daemon route never reads or converts a legacy index (see
+[State-v2 store](#state-v2-store)); the legacy path below is what a load without
+a support directory, such as a unit test or tool, still takes.
 
 Caller holds the existing checkpoint flock across open, semantic decode, full
 semantic CAS/claim merge and legacy replacement. Retain the exact loaded root
@@ -359,9 +322,9 @@ release, fence opening, acquisition re-read, whole-index quarantine or reset.
 A partial generation cannot be saved/exported over its unavailable evidence.
 Root binding/format or metadata-integrity failures still refuse because their
 files/custody authority cannot be established. Known sibling data stays usable.
-The production adapter must supply the existing semantic map decoder through
-`open_with_map_validator`; semantic decoder failure becomes scoped Unknown,
-never a default empty census. Structural `open` is available only in tests; already-serialized publication reconciliation uses a private structural helper. Production load cannot use a public no-op validator.
+The read-only adapter supplies the existing semantic map decoder through
+`open_read_only_with_map_validator`. Semantic decoder failure becomes scoped
+Unknown.
 
 Unshipped draft roots have no compatibility inference: missing map inventories
 or bucket descriptors remain Unknown, and absent reference generations never
@@ -369,22 +332,6 @@ become current generations. A known-empty map requires its explicit, paired empt
 inventory. Unpaired metadata refuses the root; paired metadata remains readable
 while affected maps block export and publication. Fixtures cover descriptor loss
 for each of the three maps and the rejected unshipped draft shape.
-
-`ReadStats` exposes `index_shard_unavailable{map,cause}`,
-`scanindex_orphan_init_discarded` and `root_missing_reserved_only` on the existing
-storage diagnostics envelope. These are fixed map/cause axes or scalar counts,
-never keys, paths or digests. Integration drains counts on successful and failed
-loads/publications and carries Unknown through semantic readers and Clone/subsets.
-The reserved-root refusal adds one inline u64 to transient store read statistics
-and one process-wide AtomicU64; it adds no retained ScanIndex or entry fields.
-
-A new private `<index>.storage-prior` marker (`scan_index_prior_root_v1` plus
-newline, 0600) retains negative evidence after root recognition or successful publication. It grants
-no acceptance/acquisition/receipt authority. Missing root plus marker, legacy or
-quarantine sibling stays fail-closed. No-root recovery first checks payload names
-for reserved repair evidence, then validates all owned names/binding/digests
-before unlinking owned fresh-init debris.
-No transcripts or durable-tail files are traversed or removed.
 
 The byte fixture runs the SAME real legacy ScanIndex serializer before and after
 a real-shaped shard round-trip, comparing complete serialized byte arrays and
@@ -426,8 +373,7 @@ predates the version-2 ledger) is never migrated. Every JSON and native load and
 save refuses it, keeps its bytes (a native open reads the versions before its
 first write), and records the support-directed `index_shard_unavailable` status
 instead; stderr names the older store once per source per process. Collection
-for that source stays paused until the local data is reset. The user Repair override cannot rebuild it either, because its
-identity carry refuses the same ledger.
+for that source stays paused until the local data is reset.
 
 Each source transition emits one content-free log. The next daemon status emits
 one `ScanIndexCollectionChanged` event with only source slug, fixed reason,
@@ -442,7 +388,7 @@ known `degraded` / `warning` enums. Updated companion/web consumers provide the
 short label and hover text; older consumers retain a degraded warning and the
 clear-condition text. No field, enum tag, parser or scan-identity bump.
 
-## Production reader integration
+## Read-only reader integration
 
 Each map is validated by its existing record decoder and admission policy. Held,
 repaired or discarded records make the entire map unavailable; census validation
@@ -471,25 +417,9 @@ per-file context receipt change. Existing namespace
 directories may be owner-readable 0755 if owned and not writable by others;
 shard directories remain 0700 and new payloads/root/markers remain 0600.
 
-`take_read_stats()` is drained after every storage open, including errors, and
-after publication. The existing local_resources envelope reports cumulative
-`scanindex_orphan_init_discarded` and `index_shard_unavailable` counts with only
-the three fixed map labels and six fixed causes. No key, path or digest is a
-dimension. Storage versions, logical schema, parser and scan identity are unchanged.
-
-Integrated fixtures cover every map/cause, metadata/known-sibling retention,
-Clone/subset/recovery, no retirement/release/fence/re-read/export, fresh orphans,
-error-path stats draining, legacy rewrite/generation and admission/heap custody.
-Runtime and macOS layout results are CI evidence, not inferred from compilation.
-The N+1 release pairing and actual downgrade-stall release notes remain required.
-
-An upload-progress lock alone is permitted during fresh initialization; an
-actual progress file remains evidence of prior state. Existing authorized legacy
-quarantine keeps an opaque, ephemeral recovery token bound to the exact preserved
-legacy file and destination. The first replacement save verifies that custody
-and that the root is still absent before publishing legacy; it consumes the
-token. No sharded/Partial/missing-root load can mint it. Crash/restart without the
-token retains strict refusal. Token hashes are CAS custody, never P4 receipts.
+Integrated read-only fixtures cover every map and cause, retention of metadata
+and sibling maps, Clone/subset custody, and refusal to release, re-read or
+export unavailable evidence.
 
 Partial metadata retains the existing absolute hold ceiling (8 MiB / 4,096
 records) under shared admission: losing an unrelated map cannot defund negative
@@ -518,23 +448,16 @@ Approved presentation copy is centralized in `scan_index_health.rs`
 presentation change; the open-string reason and known degraded/warning states
 preserve compatibility without a new protocol enum tag.
 
-The action remains `contact_support`. The existing interactive user Repair
-route handles a whole-index rebuild-loop pause, not UNKNOWN maps: successful
-partial loads clear that separate pause; arming returns `NotPaused`. Its override
-reads identity from a legacy root and replaces the whole index from a carried
-rebuild, whereas schema-3 metadata and healthy siblings must survive. It cannot
-be presented as map repair. No shard quarantine, automatic repair, new
-acquisition or recovery bypass is enabled here. A separately reviewed map-scoped
-repair/restore route is an open release blocker; its rebuild cause and custody
-rules require approval before implementation.
+Native store damage that prevents hydration projects `contact_support` through
+the existing source blocker. The read-only adapter exposes a partial legacy
+view only to the inspection caller.
 
 Per-map recovery fixtures corrupt a real shard, retain a previously prepared E2
 page while UNKNOWN, restore the original bytes, then reload a complete view.
 They exercise E2, finalization, context adoption and the manifest boundary,
 compare resumed nonzero money and exact emitted bodies with an undamaged control,
 and prohibit transcript reads while held and after restoration. The old partial
-view remains unavailable; recovery never clears its flags in place. Writer
-activation remains disabled until the installed-reader release gate is met.
+view remains unavailable; recovery never clears its flags in place.
 
 ## Reserved future repair filenames
 
@@ -543,87 +466,48 @@ The reader reserves N+1 repair filenames (class L, E7 design) inside the payload
 `verified-complete.json`. Two prior-root records are tolerated during a crash
 window. These names are opaque: N never opens or validates their contents as
 objects, writes them, or removes them during recovery. With a valid current
-root they do not change loading. With a missing root, ANY reserved repair file
-keeps the `scan_index_root_missing_with_shards` refusal, before orphan cleanup,
-empty initialization or publication. This counts `root_missing_reserved_only`
-on the storage diagnostics line, including mixed orphan/control directories.
-Absent prior-state markers cannot prove first installation; opaque controls
-are evidence of possible history, never authority for a fresh index. With no
-store at all, true first installation still initializes normally.
-Malformed lookalikes remain unrecognized and refuse fresh-init recovery.
+root they do not change inspection. A missing root with shards refuses
+read-only inspection as `scan_index_root_missing_with_shards`. Fresh native
+publication uses its own fence and DB custody evidence and leaves these names
+untouched.
 
 The writer's current-root GC also leaves these names untouched. It does not pin
 objects reachable only from a prior root: a downgrade can lose that future
 restore option while preserving current-root correctness. This reservation
 does not implement retention, restore, an acquisition cause or a repair exit.
-The minimum-N/downgrade-stall release-note requirement above remains binding.
 
-## State-v2 ACK crash reconciliation
+## Upload progress and ACK handoff
 
-The upload body and entity-ACK protocol stay unchanged. For an authenticated v2
-source, an owner-only `<index>.v2-ack-receipt` companion durably records the exact
-next upload-progress bytes before replacing the existing progress file. It binds
-the DB identity (including source and destination namespace), source generation,
-progress generation, and both predecessor and replacement digests. The progress
-file's fields remain unchanged; it is written as compact JSON, older daemons wrote
-it pretty-printed, and every reader accepts either, since a receipt binds whichever
-exact bytes were written. A save whose serialized ledger equals the bytes already
-on disk writes neither file and claims no generation: under the progress lock, the
-current receipt must still seal those bytes, and only the directory sync is
-retried. Sources not on state v2 do not create companions.
-The diagnostic upload history (`ottto receipts`) is truncated per row and expires
-after 30 days; it cannot authorize recovery or substitute for a missing exact receipt.
+Upload progress is read and written only as the store's progress rows (see
+below); a route's first load commits empty rows. The old JSON progress ledger
+and its `<index>.v2-ack-receipt` companion are never read, renamed or deleted
+on load. For **DB-first** crashes, the committed `accepted.ack_handoff` retains
+the original exact-body cleanup obligation; a newer body cannot be retired by
+an older body's handoff. An upload error creates no acceptance, and an index
+save error creates no retirement authority. Delivery is not claimed to be
+exactly once.
 
-For **receipt-first** crashes, replay the newest companion before applying any
-source-DB handoff. Only its exact predecessor or replacement is accepted; replay
-restores complete cache-head/refusal state as well as exact accepted body witnesses.
-The runtime route performs this replay before returning a fresh or cached graph,
-under its checkpoint lock and the existing progress lock. Progress loading repeats
-that idempotent check before decoding; no recovery path reacquires the route lock.
-For **DB-first** crashes, the committed `accepted.ack_handoff` retains the original
-exact-body cleanup obligation. Reconcile progress first, durably remove only matching
-ACKs, and then clear the DB handoff. A newer body receipt cannot be retired by an
-older body's handoff. An upload error creates no acceptance, and an index save error
-creates no retirement authority. Delivery is not claimed to be exactly once.
-
-Missing/unbound receipts, identity mismatches, source rollback, corrupted receipts
-and unexpected progress bytes hold the source without quarantine/reset. Counts-only
-`ack_recovery_hold` and `ack_receipt_reconciled` events expose refusal/replay.
-Receipts carry exact progress bytes of any size; no pre-POST size admission. Empty v2
-progress remains durable so a missing ledger cannot silently reopen old work.
-
-Before publication, the import owner must seal the proved original progress bytes
-with `ProgressRecovery::seal_import`; this operation does not infer ownership from a
-filename. The import owner independently reads back the receipt and verifies its
-DB identity/generation against the closed-over source snapshot while holding the
-progress lock through database fsync and fence publication. Original inventory
-commitments and the copied `v1-readonly` baseline are verified before publication.
-There is one retained pre-import baseline, including its referenced immutable
-shards; saves and hydration create no additional backup copies. With a published
-fence, an open store and a committed save in this process, maintenance truncates
-the baseline to zero bytes at a modification age of 14 days and empties the
-preserved shard directory. Both names remain as prior-history evidence. A build
-resuming an unpublished import still verifies the original bytes. Uninstall
-deletes it and its shards immediately alongside the DB/WAL/SHM, import remnants,
-exact ACK companion and restart records; turning a source off and forget keep them.
+Fresh native publication is independent of upload progress. A preserved
+`v1-readonly` baseline from an earlier writer has a separate cleanup lifecycle.
+With a published fence, an open store and a committed save in this process,
+maintenance truncates its bytes at a modification age of 14 days and empties
+the preserved shard directory. Uninstall deletes those names alongside native
+storage, staging remnants, the exact ACK companion and restart records.
 
 The startup sweep truncates ordinary scan-index and upload-progress quarantine
 copies to zero bytes when the newest of the filename timestamp, mtime, ctime and
 available birth time is at least seven days old. The sweep requires the existing
 checkpoint lock, an exited writer, and stable same-user single-link regular files.
-The retained names still establish prior history and the scan-index rebuild cooldown.
 
 Schema revision one uses the forward-only `user_version` runner and checks
 `minimum_writer_capability` before writes. Nonempty revision-zero layouts are
 refused rather than adopted. There are no destructive migration steps or automatic
-backup restoration; newer schema/writer capabilities hold the source. Exact ACK
-receipt reconciliation remains required before collection or settlement. Writer
+backup restoration; newer schema/writer capabilities hold the source. Writer
 capability 7 writes Tail head envelope 2, which adds the write generation count;
 rolling back below this release holds collection until roll-forward.
 
-Uninstall also removes the exact ACK companion. Maintenance reports
-its count/bytes through `ack_receipt_inventory`; inventory alone grants no recovery
-or GC authority. Baseline age/escalation gauges refresh after import preservation,
+Maintenance reports any leftover ACK companion's count/bytes through
+`ack_receipt_inventory`; inventory alone grants no recovery or GC authority. Baseline age/escalation gauges refresh after store open,
 on authenticated saves and at maintenance/load boundaries.
 `baseline_truncated` counts baseline files truncated and bytes cleared from the
 baseline and its shards. The startup sweep reports `quarantine_truncated` with
@@ -647,8 +531,7 @@ bounded header page per progress kind it meets and resumes after that kind's las
 possible key; the graph baseline never names them and the graph hydrate never loads
 them. The ledger row sizes against the 64 MiB value bound, as the whole traversal
 fields do. A progress refusal that leaves nothing durable keeps the graph session
-current; a published or ambiguous COMMIT reloads it. No production path writes these
-rows yet.
+current; a published or ambiguous COMMIT reloads it.
 
 If restart staging excludes any file, the complete save is discarded and the
 committed graph is reloaded. No acceptance, ACK handoff, rebuild-debt retirement
@@ -694,14 +577,12 @@ Custody stores and upload history allow read-only SQLite mappings up to 21474181
 The effective ceiling is read back at open; larger databases continue through ordinary reads.
 WAL/FULL, fullfsync, secure_delete and erasure maintenance retain their settings.
 A mapped-file I/O fault or external truncation can terminate the service; supervised installs restart and recover through SQLite.
-Each save or import that writes rows reports `row_cap_max`, the largest written
+Each save or publication that writes rows reports `row_cap_max`, the largest written
 row's logical bytes as a percent of its sizing target with its kind name, and
 `row_cap_alarm` at 75% or more, including above 100%, which commits and never
 refuses; digest-unchanged rows are not rewritten or seen.
 
-For an unknown field or other state-v2 load failure, an unpublished source keeps
-collecting through v1 and reports `import_paused` / `import_paused_alarm`.
-After the durable fence, collection holds. A key, kind, control or version
+A state-v2 load failure holds collection. A key, kind, control or version
 written by a newer build holds as "update Ottto" (downgrade); any other failure
 holds with a named state-v2 error and the existing local-data repair status and
 alarm. Keep the database, fence, baseline
