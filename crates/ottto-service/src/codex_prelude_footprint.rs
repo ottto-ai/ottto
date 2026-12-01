@@ -402,16 +402,11 @@ impl CodexPreludeParser {
                 }
                 return PreludeStep::Done;
             }
-            "response_item" => match payload.get("type").and_then(Value::as_str) {
-                Some("message") => match payload.get("role").and_then(Value::as_str) {
-                    Some("developer" | "user") => note_message(prelude, payload, on_block),
-                    _ => prelude.input_closed = true,
-                },
-                // The model's own output: request 1's input is over.
-                Some(
-                    "reasoning" | "function_call" | "custom_tool_call" | "local_shell_call"
-                    | "web_search_call",
-                ) => prelude.input_closed = true,
+            "response_item" => match classify_response_item(payload) {
+                ResponseItem::InputMessage => note_message(prelude, payload, on_block),
+                ResponseItem::AssistantMessage
+                | ResponseItem::UnknownRoleMessage
+                | ResponseItem::ModelOutput => prelude.input_closed = true,
                 _ => {}
             },
             _ => {}
@@ -445,15 +440,44 @@ fn note_session_meta(prelude: &mut CodexPrelude, session_id: &mut Option<String>
             .is_some_and(|id| !id.is_empty())
         || present("history_base")
         || present("subagent_history_start_ordinal");
-    prelude.base_instructions_chars = match meta.get("base_instructions") {
-        Some(Value::String(text)) => char_count(text),
-        Some(value) => value
-            .get("text")
-            .and_then(Value::as_str)
-            .map(char_count)
-            .unwrap_or(0),
-        None => 0,
-    };
+    prelude.base_instructions_chars = base_instructions(meta).map_or(0, char_count);
+}
+
+pub(crate) fn base_instructions(meta: &Value) -> Option<&str> {
+    match meta.get("base_instructions")? {
+        Value::String(text) => Some(text.as_str()),
+        value => value.get("text").and_then(Value::as_str),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseItem {
+    InputMessage,
+    AssistantMessage,
+    UnknownRoleMessage,
+    ModelOutput,
+    AdditionalTools,
+    ToolOutput,
+    Other,
+}
+
+pub(crate) fn classify_response_item(payload: &Value) -> ResponseItem {
+    match payload.get("type").and_then(Value::as_str) {
+        Some("message") => match payload.get("role").and_then(Value::as_str) {
+            Some("developer" | "user") => ResponseItem::InputMessage,
+            Some("assistant") => ResponseItem::AssistantMessage,
+            _ => ResponseItem::UnknownRoleMessage,
+        },
+        Some(
+            "reasoning" | "function_call" | "custom_tool_call" | "local_shell_call"
+            | "web_search_call",
+        ) => ResponseItem::ModelOutput,
+        Some("additional_tools") => ResponseItem::AdditionalTools,
+        Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output") => {
+            ResponseItem::ToolOutput
+        }
+        _ => ResponseItem::Other,
+    }
 }
 
 pub(crate) fn labeled_message(payload: &Value) -> Option<(&[Value], &[Value])> {
@@ -468,6 +492,11 @@ pub(crate) fn labeled_message(payload: &Value) -> Option<(&[Value], &[Value])> {
         )
         .filter(|(blocks, kinds)| blocks.len() == kinds.len())
         .map(|(blocks, kinds)| (blocks.as_slice(), kinds.as_slice()))
+}
+
+pub(crate) fn labeled_text<'a>(block: &'a Value, label: &Value) -> Option<(BlockKind, &'a str)> {
+    let text = block.get("text").and_then(Value::as_str)?;
+    Some((BlockKind::of(label.as_str()?), text))
 }
 
 /// Harness text outside `world_state`, by its `content_item_kinds` label.
@@ -492,11 +521,9 @@ fn note_message(
             prelude.blocks_incomplete = true;
             continue;
         }
-        let (Some(text), Some(kind)) = (block.get("text").and_then(Value::as_str), kind.as_str())
-        else {
+        let Some((kind, text)) = labeled_text(block, kind) else {
             continue;
         };
-        let kind = BlockKind::of(kind);
         let chars = char_count(text);
         match kind {
             BlockKind::Hooks => prelude.hook_chars += chars,

@@ -433,20 +433,21 @@ impl McpRoster {
     }
 
     pub(super) fn observe_codex(&mut self, value: &Value, opening: bool) {
+        use crate::codex_prelude_footprint::{
+            classify_response_item, labeled_message, labeled_text, BlockKind, ResponseItem,
+        };
+
         let Some(payload) = value.get("payload") else {
             return;
         };
         match str_at(value, "type") {
             Some("world_state") => self.codex_world(payload, opening),
             Some("response_item")
-                if str_at(payload, "type") == Some("message")
-                    && matches!(str_at(payload, "role"), Some("developer" | "user")) =>
+                if classify_response_item(payload) == ResponseItem::InputMessage =>
             {
-                if let Some(blocks) = crate::codex_prelude_footprint::labeled_message(payload) {
-                    for (block, kind) in blocks.0.iter().zip(blocks.1) {
-                        if kind.as_str() == Some("tools.deferred_namespaces")
-                            && let Some(text) = str_at(block, "text")
-                        {
+                if let Some((blocks, kinds)) = labeled_message(payload) {
+                    for (block, kind) in blocks.iter().zip(kinds) {
+                        if let Some((BlockKind::DeferredTools, text)) = labeled_text(block, kind) {
                             self.codex_block(text, opening);
                         }
                     }
