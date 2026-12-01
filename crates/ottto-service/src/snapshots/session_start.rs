@@ -902,7 +902,11 @@ impl SessionStartState {
             input_closed: true,
             pairing: codex_tokens::Pairing {
                 ui: Some((10, 3)),
-                native: Some((10, 3, [2; 32])),
+                native: Some(codex_tokens::NativeHalf {
+                    input: 10,
+                    cached: 3,
+                    response: [2; 32],
+                }),
                 turn: Some(1),
                 fenced: false,
             },
@@ -1781,7 +1785,11 @@ impl SessionStartState {
             CodexStartTokens::RestoredV1 => stored
                 .codex_opening_identity()
                 .map_or(codex_tokens::Prior::None, codex_tokens::Prior::V1),
-            tokens => tokens.prior(),
+            CodexStartTokens::Sealed(sealed) => {
+                codex_tokens::Prior::Sealed(sealed.proof, sealed.outcome)
+            }
+            CodexStartTokens::Open(open) => open.prior,
+            CodexStartTokens::Unknown | CodexStartTokens::Seeded(_) => codex_tokens::Prior::None,
         };
         if self.codex_tokens == CodexStartTokens::Unknown {
             self.codex_tokens = CodexStartTokens::Seeded(prior);
@@ -2498,10 +2506,15 @@ fn codex_tokens_row(
                         (Some(turn), None) => open.pairing.turn = Some(turn),
                         _ => {}
                     }
+                    let half = codex_tokens::NativeHalf {
+                        input,
+                        cached,
+                        response,
+                    };
                     match open.pairing.native {
-                        None => open.pairing.native = Some((input, cached, response)),
+                        None => open.pairing.native = Some(half),
                         // The same record again (a replay) is the same half.
-                        Some(seen) if seen == (input, cached, response) => {}
+                        Some(seen) if seen == half => {}
                         Some(_) => open.pairing.fenced = true,
                     }
                 }

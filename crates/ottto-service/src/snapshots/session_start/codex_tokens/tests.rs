@@ -22,7 +22,11 @@ fn passing() -> (Provisional, SealInputs) {
         input_closed: true,
         pairing: Pairing {
             ui: Some((1_000, 600)),
-            native: Some((1_000, 600, [9; 32])),
+            native: Some(NativeHalf {
+                input: 1_000,
+                cached: 600,
+                response: [9; 32],
+            }),
             turn: Some(42),
             fenced: false,
         },
@@ -62,7 +66,7 @@ fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_breakdown() {
         let (mut open, mut inputs) = passing();
         match change {
             0 => open.pairing.fenced = true,
-            1 => open.pairing.native = Some((1_000, 599, [9; 32])),
+            1 => open.pairing.native.as_mut().unwrap().cached = 599,
             2 => inputs.request0 = Some((1_001, 600)),
             3 => inputs.first_turn = Some(999),
             _ => open.pairing.native = None,
@@ -313,7 +317,12 @@ mod previous_writer {
                 let pairing = &open.pairing;
                 pairing.ui.map(|(i, c)| [i, c]).put(e)?;
                 pairing.native.is_some().put(e)?;
-                if let Some((input, cached, response)) = pairing.native {
+                if let Some(NativeHalf {
+                    input,
+                    cached,
+                    response,
+                }) = pairing.native
+                {
                     input.put(e)?;
                     cached.put(e)?;
                     e.raw(&response)?;
@@ -374,7 +383,7 @@ fn layout_one_token_states() -> [CodexStartTokens; 7] {
     };
     populated.pairing.fenced = true;
     populated.pairing.turn = Some(0);
-    populated.pairing.native.as_mut().unwrap().2 = std::array::from_fn(|i| (i * 7) as u8);
+    populated.pairing.native.as_mut().unwrap().response = std::array::from_fn(|i| (i * 7) as u8);
     let reason = Sealed {
         outcome: Outcome::Reason(Reason::OriginatorGated),
         system_source: SystemSource::Metadata,
@@ -513,6 +522,29 @@ fn a_state_that_disagrees_with_its_header_is_corrupt() {
     assert!(CodexStartTokens::take_state(0, None, &flags).is_ok());
     flags[2] = 4;
     assert_eq!(CodexStartTokens::take_state(0, None, &flags), Err(Corrupt));
+
+    let empty = previous_writer::extension(CodexStartTokens::Open(Provisional::default()));
+    assert_eq!(empty, [&[1, 0, 0, 0, 23][..], &[0; 23][..]].concat());
+    let mut start = SessionStartState::default();
+    for (offset, byte) in [(0, 3), (1, 127), (3, 2), (4, 3), (6, 2), (22, 3)] {
+        let mut extension = empty.clone();
+        extension[5 + offset] = byte;
+        assert_eq!(start.take_codex_prelude_extension(&extension), Err(Corrupt));
+    }
+    let mut long_tag = empty.clone();
+    long_tag[4] += 1;
+    // The metadata option takes a raw discriminator, so an overlong zero is invalid.
+    long_tag[20] = 0x80;
+    long_tag.insert(21, 0);
+    assert_eq!(start.take_codex_prelude_extension(&long_tag), Err(Corrupt));
+
+    let mut short_state = empty.clone();
+    short_state[4] += 1;
+    let mut trailing = empty;
+    trailing.push(0);
+    for extension in [short_state, trailing] {
+        assert_eq!(start.take_codex_prelude_extension(&extension), Err(Corrupt));
+    }
 }
 
 #[test]
