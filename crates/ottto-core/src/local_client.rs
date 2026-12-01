@@ -201,16 +201,22 @@ pub fn default_socket_path() -> PathBuf {
 
 /// Normal computed socket path, shared by launchd registration and clients.
 pub fn socket_path_for_home(home: &std::path::Path) -> PathBuf {
+    socket_path_for_scope(
+        home,
+        std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+}
+
+pub fn socket_path_for_scope(home: &std::path::Path, state: Option<&std::path::Path>) -> PathBuf {
+    #[cfg(not(target_os = "macos"))]
+    let _ = state;
     let legacy = home
         .join("Library/Application Support/Ottto")
         .join(OTTTO_SERVICE_SOCKET_NAME);
     #[cfg(target_os = "macos")]
-    return darwin_socket_path::select(
-        legacy,
-        std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
-            .as_deref()
-            .map(std::path::Path::new),
-    );
+    return darwin_socket_path::select(legacy, state);
     #[cfg(not(target_os = "macos"))]
     legacy
 }
