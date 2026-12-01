@@ -712,6 +712,7 @@ fn same_path_replacement_keeps_receiver_rows_until_replacement_ack() {
     });
 }
 
+/// [contract] Carried accepted rows survive a bounded page without proving delivery.
 #[test]
 #[serial(client_report)]
 fn accepted_rows_without_receipts_never_supply_delivery_authority() {
@@ -719,8 +720,43 @@ fn accepted_rows_without_receipts_never_supply_delivery_authority() {
         let mut c = Corpus::new("accepted-row-rebuild");
         let holder = c.root(ROOT, &resumed(ROOT, &[A]));
         let first = seed(&c);
-        let mut index = ScanIndex::default();
-        index.upload_context_proof = first.upload_context_proof.clone();
+        let state = serde_json::to_value(&first).unwrap();
+        let mut carried = serde_json::to_value(ScanIndex::default()).unwrap();
+        for field in [
+            "session_account_bindings",
+            "claude_account_deferred_holds",
+            "claude_request_identity_contract",
+            "accepted_snapshot_fingerprints",
+            "upload_context_proof",
+            "historical_replay_generation",
+        ] {
+            if let Some(value) = state.get(field) {
+                carried[field] = value.clone();
+            }
+        }
+        let accepted: BTreeSet<String> =
+            serde_json::from_value(state["accepted_snapshot_fingerprints"].clone()).unwrap();
+        let mut unassigned = accepted.clone();
+        let mut incidence = BTreeMap::new();
+        for (key, members) in first.file_snapshot_fingerprints.iter() {
+            let members = members
+                .intersection(&accepted)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if !members.is_empty() {
+                unassigned.retain(|fp| !members.contains(fp));
+                incidence.insert(key.clone(), members);
+            }
+        }
+        if !unassigned.is_empty() {
+            incidence.insert(String::new(), unassigned);
+        }
+        carried["accepted_rebuild_incidence"] = serde_json::to_value(incidence).unwrap();
+        carried["accepted_incidence_pending_census"] = serde_json::Value::Bool(true);
+        let mut index = crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+            &c.base.join("carried-scan-index.json"),
+            &serde_json::to_vec(&carried).unwrap(),
+        );
         assert_eq!(
             index.upload_context_proof.request_contributions,
             first.upload_context_proof.request_contributions
