@@ -306,6 +306,8 @@ use claude::selection::claude_stale_saved_slot_states;
 #[cfg(test)]
 use claude::selection::claude_uploaded_candidate_snapshot;
 #[cfg(test)]
+use claude::selection::claude_uploaded_remembered_plans;
+#[cfg(test)]
 use claude::selection::claude_usage_checks_paused_diagnostics;
 use claude::selection::collect_claude_status_snapshots;
 #[cfg(test)]
@@ -371,6 +373,7 @@ use claude::slot_status::degraded_claude_slot_snapshot;
 use claude::slot_status::degraded_claude_slot_snapshots;
 #[cfg(test)]
 use claude::slot_status::exact_claude_slot_account_profile;
+use claude::slot_status::fill_proven_claude_slot_identity;
 use claude::slot_status::inherit_claude_slot_account_profile;
 use claude::slot_status::local_claude_quota_snapshot;
 use claude::slot_status::local_claude_quota_snapshot_is_fresh_for_account;
@@ -378,6 +381,7 @@ use claude::slot_status::local_claude_quota_snapshot_within_retention;
 use claude::slot_status::mark_quota_meters_stale;
 use claude::slot_status::projected_claude_quota_access_state;
 use claude::slot_status::remember_claude_slot_account_profile;
+use claude::slot_status::remembered_claude_plan_observation;
 use claude::slot_status::retain_exact_claude_slot_binding;
 #[cfg(test)]
 use claude::slot_status::retain_previous_complete_claude_read;
@@ -389,6 +393,7 @@ use claude::slot_status::stale_local_claude_quota_snapshot;
 #[cfg(test)]
 use claude::slot_status::CLAUDE_BLOCKED_REFRESH_FAILURE_WORKER_CODES;
 use claude::slot_status::CLAUDE_CACHE_REUSED_MESSAGE;
+pub(crate) use claude::slot_status::CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD;
 #[cfg(test)]
 use claude::slots::append_claude_worker_diagnostic;
 use claude::slots::claude_account_from_local_metadata;
@@ -601,6 +606,7 @@ use codex::quota::codex_app_server_rate_limit_snapshots;
 use collect::append_codex_workspace_observations_at;
 use collect::append_current_plan_observation;
 use collect::append_registered_claude_plan_observations;
+use collect::append_remembered_claude_plan_observations;
 use collect::base_snapshot;
 use collect::billing_identity_evidence_for;
 pub(crate) use collect::claude_session_registrations;
@@ -611,7 +617,6 @@ use collect::executable_exists;
 pub(crate) use collect::home_dir;
 use collect::home_path;
 use collect::not_installed_snapshot;
-#[cfg(test)]
 use collect::plan_observation_from_snapshot_account;
 use collect::run_codex_home_command;
 use collect::run_command_capture;

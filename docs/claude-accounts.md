@@ -93,6 +93,16 @@ status but does not upload it: a pair of hashes the server cannot check against
 raw ids is never sent on its own. A healthy reading for the same binding always
 wins over a failed duplicate slot.
 
+A registered slot whose local `.claude.json` names another account still
+collects when its stored token is proved to belong to the approved account and
+organization. Its row then carries the raw ids, email and organization label
+from that slot's own last verified read of the same pair, never from the other
+account's file or from the proof's response. Its plan is not put on the
+uploaded row, which would date it to this pass: local status repeats it, dated
+when it was read, only for the slot whose row is uploaded for that pair. That
+local plan is never used to attribute sessions to the account, so it does not
+change how often the account's usage is read.
+
 Meter authority and anchor durability are separate. The best coherent meter
 bundle wins in this order: fresh complete, fresh partial, stale complete, stale
 partial; newer provider observation wins inside a tier. A registered anchor

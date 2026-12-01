@@ -751,6 +751,44 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    /// [behaviour] A command tag the daemon no longer serves gets the generic socket rejection.
+    #[test]
+    #[serial]
+    fn unix_socket_rejects_removed_command_tag_as_invalid_request() {
+        let path = std::env::temp_dir().join(format!(
+            "ottto-service-test-{}-{}.sock",
+            std::process::id(),
+            "removed-command"
+        ));
+        let daemon = daemon();
+        let server_path = path.clone();
+        let server = thread::spawn(move || serve_unix_socket_once(&server_path, daemon));
+
+        wait_for_socket(&path);
+        let mut stream = UnixStream::connect(&path).expect("connect socket");
+        let request = format!(
+            r#"{{"request_id":"req_removed","protocol_version":{LOCAL_CONTROL_PROTOCOL_VERSION},"token":"token","client_kind":"cli","command":"auth_status"}}"#
+        );
+        stream.write_all(request.as_bytes()).expect("write request");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read response");
+        let response: LocalControlResponse =
+            serde_json::from_str(&response).expect("parse response");
+
+        assert!(!response.ok);
+        assert!(response.payload.is_none());
+        let error = response.error.expect("error");
+        assert_eq!(error.code, ottto_protocol::CliErrorCode::InvalidRequest);
+        assert!(error.message.contains("unknown variant"));
+
+        server.join().expect("server thread should join").unwrap();
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     #[serial]
     fn unix_socket_keeps_serving_after_client_disconnects_before_response() {

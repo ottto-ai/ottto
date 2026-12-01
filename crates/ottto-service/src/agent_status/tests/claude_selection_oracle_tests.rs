@@ -1530,4 +1530,248 @@ mod money_equivalence_tests {
                     "backend":[[null,null,account,organization,"max",3]]}}),
         );
     }
+
+    /// [money] A registered slot whose stored token is proved to own its
+    /// pair while its `.claude.json` names another account uploads the raw ids
+    /// and labels of its own exact profile for that pair; the plan stays local,
+    /// dated when it was read, and only from the slot whose row is uploaded.
+    #[test]
+    fn proven_slot_identity() {
+        let hash = |kind: &str, raw: &str| billing_identity_hash("anthropic", kind, raw).unwrap();
+        let (account, organization, personal) = (
+            hash("account", "synthetic-account"),
+            hash("organization", "synthetic-organization"),
+            hash("organization", "synthetic-personal-organization"),
+        );
+        let profile = |organization_hash: &str, organization_id: &str, product: &str, at: &str| {
+            json!({"account_identifier_hash":account,"organization_identifier_hash":organization_hash,
+                "captured_at":at,"email":"synthetic@example.invalid","organization_label":"Synthetic",
+                "plan_type":"team","subscription_product":product,
+                "account_id":"synthetic-account","organization_id":organization_id})
+        };
+        let state = |proven: bool, profile: Value| {
+            let mut state = status(&account, &organization, "fresh");
+            if proven {
+                state.token_owner_account_hash = Some(account.clone());
+                state.token_owner_organization_hash = Some(organization.clone());
+            }
+            state.account_profile = Some(serde_json::from_value(profile).unwrap());
+            state
+        };
+        let premium = profile(
+            &organization,
+            "synthetic-organization",
+            "claude_team_premium",
+            "2026-08-04T09:00:00Z",
+        );
+        let states = BTreeMap::from([
+            ("proven".to_string(), state(true, premium.clone())),
+            ("unproven".to_string(), state(false, premium.clone())),
+            (
+                "tampered".to_string(),
+                state(
+                    true,
+                    profile(
+                        &organization,
+                        "synthetic-other-organization",
+                        "claude_team_premium",
+                        "2026-08-04T09:00:00Z",
+                    ),
+                ),
+            ),
+            (
+                "personal_org".to_string(),
+                state(
+                    true,
+                    profile(
+                        &personal,
+                        "synthetic-personal-organization",
+                        "claude_max_20x",
+                        "2026-08-04T09:00:00Z",
+                    ),
+                ),
+            ),
+            // Same pair as "proven", newer and another tier, not uploaded.
+            (
+                "duplicate".to_string(),
+                state(
+                    true,
+                    profile(
+                        &organization,
+                        "synthetic-organization",
+                        "claude_team_standard",
+                        "2026-08-05T00:00:00Z",
+                    ),
+                ),
+            ),
+        ]);
+        // The proven resolution reads no labels, ids or plan.
+        let proven_candidate = |slot: &str| {
+            let mut candidate = candidate(slot, &account, &organization, 4, 12);
+            let account = candidate.snapshot.account.as_mut().unwrap();
+            account.email = None;
+            account.organization_label = None;
+            account.account_id = None;
+            account.organization_id = None;
+            account.plan_type = None;
+            account.subscription_product = None;
+            append_current_plan_observation(&mut candidate.snapshot);
+            candidate
+        };
+        let identity = |account: &AgentAccountStatus| {
+            json!([
+                account.account_id,
+                account.organization_id,
+                account.email,
+                account.organization_label,
+                account.plan_type,
+                account.subscription_product
+            ])
+        };
+        let observations = |observations: &[AgentStatusPlanObservation]| -> Value {
+            observations
+                .iter()
+                .map(|o| {
+                    json!([
+                        o.account_id,
+                        o.organization_id,
+                        o.account_label,
+                        o.organization_label,
+                        o.plan_type,
+                        o.subscription_product,
+                        o.observed_at,
+                        o.evidence_method
+                    ])
+                })
+                .collect()
+        };
+        let mut actual = serde_json::Map::new();
+        for slot in ["proven", "unproven", "tampered", "personal_org"] {
+            let candidate = proven_candidate(slot);
+            let binding = candidate.binding.clone();
+            let uploaded = claude_uploaded_candidate_snapshot(
+                candidate,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &states,
+                &BTreeSet::new(),
+            );
+            let remembered = claude_uploaded_remembered_plans(
+                &[(slot.to_string(), binding)],
+                std::slice::from_ref(&uploaded),
+                &states,
+            );
+            let backend =
+                crate::snapshot_sync::backend_agent_status_rows(std::slice::from_ref(&uploaded));
+            actual.insert(
+                slot.to_string(),
+                json!({"account":identity(uploaded.account.as_ref().unwrap()),
+                    "observations":observations(&uploaded.plan_observations),
+                    "backend":backend.iter().map(|row| {
+                        let account = row.account.as_ref().unwrap();
+                        json!([account.account_id, account.organization_id, account.plan_type,
+                            account.subscription_product, observations(&row.plan_observations)])
+                    }).collect::<Vec<_>>(),
+                    "local_plans":observations(&remembered)}),
+            );
+        }
+        // Two slots share the pair: only the uploaded slot's own plan shows.
+        let shared = |uploaded_slot: &str| {
+            let candidate = proven_candidate(uploaded_slot);
+            let binding = candidate.binding.clone();
+            let uploaded = claude_uploaded_candidate_snapshot(
+                candidate,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &states,
+                &BTreeSet::new(),
+            );
+            observations(&claude_uploaded_remembered_plans(
+                &[(uploaded_slot.to_string(), binding)],
+                &[uploaded],
+                &states,
+            ))
+        };
+        actual.insert("shared_proven_uploaded".to_string(), shared("proven"));
+        let mut plan_less = states.clone();
+        plan_less
+            .get_mut("duplicate")
+            .unwrap()
+            .account_profile
+            .as_mut()
+            .unwrap()
+            .subscription_product = None;
+        plan_less
+            .get_mut("duplicate")
+            .unwrap()
+            .account_profile
+            .as_mut()
+            .unwrap()
+            .plan_type = None;
+        let candidate = proven_candidate("duplicate");
+        let binding = candidate.binding.clone();
+        let uploaded = claude_uploaded_candidate_snapshot(
+            candidate,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &plan_less,
+            &BTreeSet::new(),
+        );
+        actual.insert(
+            "shared_plan_less_uploaded".to_string(),
+            observations(&claude_uploaded_remembered_plans(
+                &[("duplicate".to_string(), binding)],
+                &[uploaded],
+                &plan_less,
+            )),
+        );
+        let poll = |ids: [Option<&str>; 2], labels: bool| {
+            json!([
+                ids[0],
+                ids[1],
+                labels.then_some("synthetic@example.invalid"),
+                labels.then_some("Synthetic"),
+                null,
+                null,
+                CAPTURED,
+                "cli_json"
+            ])
+        };
+        let ids = [Some("synthetic-account"), Some("synthetic-organization")];
+        let untouched = |row: Value| {
+            json!({"account":[null,null,null,null,null,null],"observations":[row.clone()],
+                "backend":[[null,null,null,null,[row]]],"local_plans":[]})
+        };
+        let premium_plan = json!([
+            "synthetic-account",
+            "synthetic-organization",
+            "synthetic@example.invalid",
+            "Synthetic",
+            "team",
+            "claude_team_premium",
+            "2026-08-04T09:00:00Z",
+            "claude_slot_remembered_profile"
+        ]);
+        emit(
+            "claude_status_s23_proven_slot_identity",
+            json!({"states":&states}),
+            Value::Object(actual),
+            json!({
+                "proven":{"account":["synthetic-account","synthetic-organization",
+                        "synthetic@example.invalid","Synthetic",null,null],
+                    "observations":[poll(ids, true)],
+                    "backend":[["synthetic-account","synthetic-organization",null,null,[poll(ids, true)]]],
+                    "local_plans":[premium_plan.clone()]},
+                "unproven":untouched(poll([None, None], false)),
+                "tampered":{"account":[null,null,"synthetic@example.invalid","Synthetic",null,null],
+                    "observations":[poll([None, None], true)],
+                    "backend":[[null,null,null,null,[poll([None, None], true)]]],
+                    "local_plans":[[null,null,"synthetic@example.invalid","Synthetic","team",
+                        "claude_team_premium","2026-08-04T09:00:00Z","claude_slot_remembered_profile"]]},
+                "personal_org":untouched(poll([None, None], false)),
+                "shared_proven_uploaded":[premium_plan],
+                "shared_plan_less_uploaded":[]
+            }),
+        );
+    }
 }

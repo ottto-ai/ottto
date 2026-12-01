@@ -1723,6 +1723,56 @@ fn attributes_from_exact_snapshot_account_identity() {
     );
 }
 
+/// [regress] A plan repeated locally from a token-owner-proven slot's last
+/// profile never completes a session's organization or product. The usage
+/// read schedule counts a session as that account's activity only with both
+/// its account and organization, so the account keeps today's idle cadence.
+#[test]
+fn remembered_slot_plan_never_completes_session_attribution() {
+    let mut snapshot = test_snapshot("child", "2026-07-19T10:04:00Z");
+    snapshot.model_usage[0].account_identifier_hash = Some("slot_hash".to_string());
+    snapshot.usage_buckets[0].model_usage[0].account_identifier_hash =
+        Some("slot_hash".to_string());
+    let attributed = |method: Option<&str>| {
+        let mut status = test_status();
+        if let Some(method) = method {
+            let mut observation =
+                test_plan_observation("unused", "slot_hash", AgentStatusConfidence::High);
+            observation.source_session_id = None;
+            observation.evidence_method = Some(method.to_string());
+            status.plan_observations.push(observation);
+        }
+        let active =
+            active_session_from_snapshot(SnapshotSource::ClaudeCode, &snapshot, Some(&status));
+        (
+            active.account_identifier_hash,
+            active.organization_identifier_hash,
+            active.subscription_product,
+            active.account_attribution_source,
+        )
+    };
+    let without = attributed(None);
+    assert_eq!(
+        without,
+        (
+            Some("slot_hash".to_string()),
+            None,
+            None,
+            Some("snapshot_account_identity".to_string())
+        )
+    );
+    assert_eq!(
+        attributed(Some(
+            crate::agent_status::CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD
+        )),
+        without
+    );
+    // Control: a plan read this pass does complete both.
+    let read = attributed(Some("cli_json"));
+    assert_eq!(read.1.as_deref(), Some("organization_hash"));
+    assert_eq!(read.2.as_deref(), Some("claude_subscription"));
+}
+
 #[test]
 fn codex_bound_sessions_complete_their_local_account_workspace_key() {
     let account = |id| ottto_core::billing_identity_hash("openai", "account", id).unwrap();
