@@ -132,7 +132,7 @@ fn legacy_erasure_is_counted_before_the_first_load() {
     );
     let fresh = super::settlement_tests::candidate(&path);
     let (load, records) = capture(|| {
-        begin_source_pass(&cache, &route.dir, SnapshotSource::ClaudeCode, &route.path);
+        begin_source_pass(&cache, SnapshotSource::ClaudeCode);
         let mut held = File::open(&path).unwrap();
         load::<Claude>(
             &route.index,

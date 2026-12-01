@@ -271,7 +271,7 @@ impl Disk {
         }
     }
     fn begin(&self, owner: &E2ScanFixture, source: SnapshotSource) {
-        owner.begin_pass(source, &self.dir, self.path(source));
+        owner.begin_pass(source);
         if source == self.source {
             owner.on_committed_route(&self.route);
         }

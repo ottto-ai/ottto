@@ -953,9 +953,8 @@ impl E2ScanFixture {
     }
 
     /// Begins this owner's pass, as the daemon does before a scan.
-    /// `state_dir` holds the index and the single-writer lock.
-    pub(crate) fn begin_pass(&self, source: SnapshotSource, state_dir: &Path, index_path: &Path) {
-        begin_source_pass(&self.cache, state_dir, source, index_path);
+    pub(crate) fn begin_pass(&self, source: SnapshotSource) {
+        begin_source_pass(&self.cache, source);
     }
 
     /// `index`'s files lose their continuation.

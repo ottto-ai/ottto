@@ -21,7 +21,7 @@ fn erase_locked(path: &Path) -> Result<()> {
         fence::remove_artifact(&fence::sibling(path, suffix))?;
     }
     super::super::super::sync_checkpoint_parent(path)?;
-    remove_retired_record_dir(&retired_record_dir(path))?;
+    fence::remove_artifact(&retired_record_dir(path))?;
     super::super::super::sync_checkpoint_parent(path)?;
     // Retain the invalidated route's custody latch: erased artifacts must not
     // let this process resume v1 or re-create v2 without an explicit new lineage.

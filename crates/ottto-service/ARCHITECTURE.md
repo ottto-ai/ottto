@@ -560,9 +560,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   through the existing receipt proof on a later listing.
   Codex checks its ownership-affecting sidecar binding before reusing a head; changed
   ownership evidence reconstructs through the counted Full path. Pi stores its usage ledger,
-  totals and fork state on the same Tail seam. Each pass removes the
-  retired restart-record directory beside a scan index (`sampled_scan/retired_records.rs`): counted,
-  retried, never via full erasure.
+  totals and fork state on the same Tail seam. The retired restart-record
+  directory remains part of source erasure.
 - **Workspace observations.** Native completion records a resolved repository binding in the
   session's Workspace fact before staging Tail state. The binding survives restart and directory
   removal; unsuccessful lookups remain unbound and can resolve on later ordinary selected work. Git

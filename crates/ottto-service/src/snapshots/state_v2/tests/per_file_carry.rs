@@ -99,7 +99,7 @@ fn append(path: &Path, request: u32) {
 }
 
 fn scan_and_save(scanner: &E2ScanFixture, manifest: &Manifest, index: ScanIndex) -> ScanIndex {
-    scanner.begin_pass(SOURCE, &manifest.support, &manifest.index_path);
+    scanner.begin_pass(SOURCE);
     let (mut index, mut scan, _) = scanner.scan(
         std::slice::from_ref(&manifest.corpus_root),
         &manifest.support,

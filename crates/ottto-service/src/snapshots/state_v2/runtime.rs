@@ -1333,16 +1333,6 @@ pub(crate) fn retired_record_dir(index_path: &Path) -> PathBuf {
     index_path.with_extension("durable-tail")
 }
 
-/// Removes that directory, never following a link, and syncs its parent.
-/// `Ok(false)`: nothing was there.
-pub(crate) fn remove_retired_record_dir(records: &Path) -> Result<bool> {
-    let removed = fence::remove_artifact(records)?;
-    if removed {
-        super::super::sync_checkpoint_parent(records)?;
-    }
-    Ok(removed)
-}
-
 pub(crate) fn source_erasure_alarm(consecutive_failures: u32) {
     telemetry::event("source_erasure_failure_alarm", &consecutive_failures);
 }
