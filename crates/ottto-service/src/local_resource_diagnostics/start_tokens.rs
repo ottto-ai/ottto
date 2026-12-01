@@ -144,7 +144,8 @@ pub(super) fn flush() {
     emit("codex_start_sealed", SEALED_KEYS, sealed, false);
     let meter = with_meter(take_counts);
     let high_water = crate::start_token_meter::take_high_water() as u64;
-    // The high-water gauge follows the ten drained counters in the payload.
-    let counts = std::array::from_fn(|i| meter.get(i).copied().unwrap_or(high_water));
+    let mut counts = [0; 11];
+    counts[..10].copy_from_slice(&meter);
+    counts[10] = high_water;
     emit("start_token_meter", METER_KEYS, counts, false);
 }

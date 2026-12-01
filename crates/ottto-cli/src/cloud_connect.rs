@@ -335,6 +335,7 @@ fn call(
     Ok(value)
 }
 
+/// The service's own cap on a cloud command's `timeout_ms`.
 const COMMAND_BUDGET: Duration = Duration::from_millis(CLOUD_CONNECT_MAX_TIMEOUT_MS);
 
 /// How long an exchange may outlast its command's budget: the service starts that budget only
