@@ -408,14 +408,17 @@ then marked stale.
 
 The Verify smoke runs on the default login only. When that login can only fail
 (Claude Code blanked it, it has no refresh token, or its
-`refreshTokenExpiresAt` has passed), Verify starts no run and makes no provider
-call: it returns `claude_oauth_reauth_required`, the same code a run gets when
-Claude Code answers with any "Failed to authenticate" wording (including "this
-login reached its time limit and cannot be renewed"). Every Verify result for
-the default login carries one `route_results` entry with that login's
-`account_identifier_hash`, so the app can show it on that login's row. The
-result's text is plain; Claude Code's own output, redacted, stays in that
-entry's `diagnostic`.
+`refreshTokenExpiresAt` has passed) and no API key, auth token, key helper,
+Bedrock or Vertex route is configured for `claude -p`, Verify starts no run and
+makes no provider call: it returns `claude_oauth_reauth_required`, the same
+code a run gets when Claude Code answers with its own "Failed to authenticate"
+error in any wording (including "this login reached its time limit and cannot
+be renewed"). A Verify whose live check fails or is held back on the stored
+default login carries one `route_results` entry with that login's
+`account_identifier_hash` (read from `.claude.json`), so the app can show it on
+that login's row; a passing check, a run that used another configured auth, or
+the skip for an account added in Ottto carries none. The result's text is
+plain; Claude Code's own output, redacted, stays in that entry's `diagnostic`.
 
 `refreshTokenExpiresAt` (about 28 days after a browser sign-in) is an absolute
 login horizon. Three days and one day before it, the slot (and the default

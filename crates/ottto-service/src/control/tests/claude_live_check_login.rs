@@ -57,6 +57,8 @@ fn every_claude_sign_in_again_wording_is_reauth() {
     for unrelated in [
         "Unable to fetch usage credits due to network error",
         "API Error: 529 Overloaded",
+        "MCP server \"github\": failed to authenticate (HTTP 403)",
+        "warning: the cache lease cannot be renewed",
     ] {
         assert!(!command_diagnostic_requires_claude_reauth(Some(unrelated)));
     }
@@ -176,6 +178,40 @@ fn claude_smoke_skips_a_default_login_that_needs_sign_in() {
         assert_eq!(route.status, SourceVerificationStatus::ReconnectRequired);
         assert!(!route.verified);
     }
+}
+
+/// A configured API key (or Bedrock or Vertex route) is what `claude -p`
+/// uses, so an expired stored login neither skips the run nor takes the
+/// blame for its outcome.
+#[test]
+#[serial]
+fn claude_smoke_with_alternative_auth_runs_and_names_no_login() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("smoke-alt-auth");
+    fake.default_account("smoke-alt-auth-account-uuid");
+    let now = time::OffsetDateTime::now_utc();
+    fake.write_default_login(serde_json::json!({
+        "accessToken": "fixture-access",
+        "refreshToken": "fixture-refresh",
+        "expiresAt": (now - time::Duration::hours(3)).unix_timestamp() * 1_000,
+        "refreshTokenExpiresAt": (now - time::Duration::hours(1)).unix_timestamp() * 1_000,
+        "scopes": ["user:inference"],
+    }));
+    let settings = fake.root.join("home").join(".claude").join("settings.json");
+    std::fs::write(&settings, r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#).unwrap();
+
+    let smoke = run_claude_smoke_prompt();
+    assert!(smoke.succeeded, "{}", smoke.message);
+    assert_eq!(fake.spawns().len(), 1, "the configured route was checked");
+
+    crate::test_scratch::write_executable(
+        &fake.root.join("bin").join("claude"),
+        b"#!/bin/sh\necho 'API Error: 403 bedrock access denied' >&2\nexit 1\n",
+        0o755,
+    );
+    let smoke = run_claude_smoke_prompt();
+    assert!(!smoke.succeeded);
+    let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
+    assert!(result.route_results.is_empty(), "no login takes the blame");
 }
 
 /// The skip for an account added in Ottto names no default login, and a

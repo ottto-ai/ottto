@@ -124,11 +124,13 @@ pub(in crate::control) fn run_claude_smoke_prompt() -> SmokeResult {
     // A default login the daemon already knows is unusable (signed out by
     // Claude Code, no refresh token, or past its absolute deadline) can only
     // fail the prompt: say so without starting Claude Code or calling the
-    // provider.
+    // provider. A configured API key, Bedrock or Vertex route still runs.
     let login = crate::agent_status::read_claude_live_login_for_slot(
         &ottto_core::ClaudeConfigDirSlot::Default,
     );
-    if let Some(state) = default_login_needs_sign_in(login.state) {
+    if let Some(state) = default_login_needs_sign_in(login.state)
+        .filter(|_| !crate::agent_status::claude_default_print_mode_uses_alternative_auth(false))
+    {
         return SmokeResult {
             command_found: true,
             succeeded: false,
@@ -760,10 +762,16 @@ pub(in crate::control) fn command_diagnostic_requires_claude_reauth(
         || normalized.contains("oauth token expired")
         || (normalized.contains("token is expired")
             && (normalized.contains("sign in again") || normalized.contains("/login")))
-        // Every Claude Code wording of a login it cannot use, including
-        // "this login reached its time limit and cannot be renewed".
-        || normalized.contains("failed to authenticate")
-        || normalized.contains("cannot be renewed")
+        // Claude Code's own "Failed to authenticate…" error (it leads its
+        // output), in any wording, including "this login reached its time
+        // limit and cannot be renewed"; elsewhere in the output only with a
+        // login context, so another tool's auth error is not a sign-in.
+        || normalized.trim_start().starts_with("failed to authenticate")
+        || ((normalized.contains("failed to authenticate")
+            || normalized.contains("cannot be renewed"))
+            && ["oauth", "login", "sign in", "api error: 401", "authentication_error"]
+                .iter()
+                .any(|context| normalized.contains(context)))
 }
 
 pub(in crate::control) fn classify_source_smoke_failure(
@@ -824,7 +832,10 @@ pub(in crate::control) fn smoke_failure_verification_result_with_config(
         smoke.error_code.as_deref() == Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
     let ottto_signed_in =
         smoke.error_code.as_deref() == Some(crate::agent_status::CLAUDE_OTTTO_SIGNED_IN);
-    let claude_default_login = source == SourceKind::ClaudeCode && !ottto_signed_in;
+    // Only a run that used the stored login is that login's outcome.
+    let claude_default_login = source == SourceKind::ClaudeCode
+        && !ottto_signed_in
+        && !crate::agent_status::claude_default_print_mode_uses_alternative_auth(true);
     let mut result = verification_result_with_config(
         source,
         config,
