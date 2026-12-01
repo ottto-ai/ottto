@@ -435,16 +435,6 @@ pub(crate) fn remove_claude_registration_with_relay_cleanup(
     Ok(status)
 }
 
-pub(in crate::control) fn register_claude_account_path(
-    schema_version: u16,
-    config_dir: String,
-) -> Result<ottto_protocol::ClaudeAccountsStatusV1, LocalApiError> {
-    FileClaudeConfigSlotSettingsStore::default()
-        .register_path(schema_version, config_dir)
-        .map_err(claude_config_slot_settings_error)
-        .map(complete_claude_registry_mutation)
-}
-
 pub(in crate::control) fn prepare_claude_account(
     schema_version: u16,
     operation_id: String,

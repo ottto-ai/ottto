@@ -2834,10 +2834,6 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
             schema_version: 1,
             slot_id: "claude_slot_0123456789abcdef0123456789abcdef".to_string(),
         },
-        LocalControlCommand::ClaudeAccountRegisterPath {
-            schema_version: 1,
-            config_dir: "/tmp/claude-work/".to_string(),
-        },
         LocalControlCommand::ClaudeAccountPrepare {
             schema_version: 1,
             operation_id: "claude_setup_0123456789abcdef0123456789abcdef".to_string(),
@@ -2877,18 +2873,19 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
         );
     }
 
+    // Saved state can hold an external slot; the daemon keeps serving it.
+    FileClaudeConfigSlotSettingsStore::default()
+        .register_path(1, "/tmp/claude-work/".to_string())
+        .expect("register an external slot");
     let registered = handle_request(
         &test_daemon,
         LocalControlRequest {
-            request_id: "req_account_register".to_string(),
+            request_id: "req_accounts_registered".to_string(),
             protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
             token: Some("token".to_string()),
             client_kind: Some(LocalClientKind::CompanionApp),
             client_install_owner: None,
-            command: LocalControlCommand::ClaudeAccountRegisterPath {
-                schema_version: 1,
-                config_dir: "/tmp/claude-work/".to_string(),
-            },
+            command: LocalControlCommand::ClaudeAccountsStatus,
         },
     );
     assert!(registered.ok, "{registered:?}");
@@ -7485,7 +7482,7 @@ fn raw_local_control_json_counts_command_class() {
             "codex_accounts_status",
         ),
         (refresh, "agent_status_refresh"),
-        (LocalControlCommand::AuthStatus, "other"),
+        (LocalControlCommand::Account, "other"),
     ] {
         let request = LocalControlRequest {
             request_id: "r".to_string(),
@@ -11613,7 +11610,7 @@ fn rebind_busy_approved_port_falls_back_after_three_attempts_and_serves() {
 
 #[test]
 #[serial]
-fn relay_runtime_failure_health_survives_control_and_config_intents() {
+fn relay_runtime_failure_health_survives_config_intents() {
     use ottto_protocol::{LocalHealthSeverity, RelayRuntimeState, RelayState};
 
     let (root, _guards) = managed_claude_relay_fixture();
@@ -11692,25 +11689,6 @@ fn relay_runtime_failure_health_survives_control_and_config_intents() {
         status.generated_at = "2099-01-01T00:00:00Z".into();
         crate::refresh_canonical_local_health(&mut status);
         assert_eq!(failure_blockers(&status)[0].since, since);
-        for command in [
-            LocalControlCommand::RelayStart,
-            LocalControlCommand::RelayStop,
-        ] {
-            let response = handle_command(
-                &daemon,
-                RequestAuthorization::Token("token".into()),
-                command,
-                InstallOwner::Unknown,
-                false,
-            )
-            .unwrap();
-            assert_eq!(
-                serde_json::from_value::<RelayState>(response).unwrap(),
-                failed
-            );
-            let current = daemon.status_for_trusted_client().unwrap();
-            assert_eq!(failure_blockers(&current)[0].since, since);
-        }
         verify_source(
             &daemon,
             &RequestAuthorization::Token("token".into()),
@@ -13942,7 +13920,7 @@ fn daemon_internal_is_never_a_request_caller_and_is_refused_beyond_verification(
                     token: token.map(str::to_owned),
                     client_kind: kind.clone(),
                     client_install_owner: None,
-                    command: LocalControlCommand::AuthStatus,
+                    command: LocalControlCommand::Account,
                 };
                 let expected = if let Some(token) = token {
                     RequestAuthorization::Token(token.into())
@@ -13984,8 +13962,6 @@ fn daemon_internal_is_never_a_request_caller_and_is_refused_beyond_verification(
         // host's launch agents and keychain.
         for command in [
             LocalControlCommand::AgentStatusCached { source: None },
-            LocalControlCommand::RelayStart,
-            LocalControlCommand::RelayStop,
             LocalControlCommand::UninstallExecute { confirm: false },
         ] {
             let result = handle_command(

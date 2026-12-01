@@ -172,18 +172,8 @@ pub(super) fn append_registered_claude_plan_observations(
     source_health_snapshot: &mut AgentStatusSnapshot,
     snapshots: &[AgentStatusSnapshot],
 ) {
-    let current_identity = source_health_snapshot
-        .account
-        .as_ref()
-        .and_then(claude_plan_identity_from_account);
-    let mut described = source_health_snapshot
-        .plan_observations
-        .iter()
-        .filter(|observation| {
-            observation.subscription_product.is_some() || observation.plan_type.is_some()
-        })
-        .filter_map(claude_plan_identity_from_observation)
-        .collect::<BTreeSet<_>>();
+    let (current_identity, mut described) =
+        claude_described_plan_identities(source_health_snapshot);
     for snapshot in snapshots.iter().take(CLAUDE_PLAN_OBSERVATION_ACCOUNT_LIMIT) {
         let Some(account) = snapshot.account.as_ref() else {
             continue;
@@ -201,6 +191,55 @@ pub(super) fn append_registered_claude_plan_observations(
         if let Some(observation) = plan_observation_from_snapshot_account(snapshot, is_current) {
             source_health_snapshot.plan_observations.push(observation);
         }
+    }
+}
+
+/// An account+organization hash pair.
+type ClaudePlanIdentity = (String, String);
+
+/// The source-health account's pair, and every pair it already describes
+/// with a plan.
+fn claude_described_plan_identities(
+    source_health_snapshot: &AgentStatusSnapshot,
+) -> (Option<ClaudePlanIdentity>, BTreeSet<ClaudePlanIdentity>) {
+    let current_identity = source_health_snapshot
+        .account
+        .as_ref()
+        .and_then(claude_plan_identity_from_account);
+    let described = source_health_snapshot
+        .plan_observations
+        .iter()
+        .filter(|observation| {
+            observation.subscription_product.is_some() || observation.plan_type.is_some()
+        })
+        .filter_map(claude_plan_identity_from_observation)
+        .collect::<BTreeSet<_>>();
+    (current_identity, described)
+}
+
+/// Add plans repeated from token-owner-proven slots' own last profiles (see
+/// `remembered_claude_plan_observation`) to the local source-health snapshot
+/// only, after every plan read this pass: a pair already described with a
+/// plan keeps that one. Each row comes from the slot whose row is uploaded
+/// for its pair, so a duplicate slot's plan never shows.
+pub(super) fn append_remembered_claude_plan_observations(
+    source_health_snapshot: &mut AgentStatusSnapshot,
+    observations: Vec<AgentStatusPlanObservation>,
+) {
+    let (current_identity, mut described) =
+        claude_described_plan_identities(source_health_snapshot);
+    for mut observation in observations
+        .into_iter()
+        .take(CLAUDE_PLAN_OBSERVATION_ACCOUNT_LIMIT)
+    {
+        let Some(identity) = claude_plan_identity_from_observation(&observation) else {
+            continue;
+        };
+        if !described.insert(identity.clone()) {
+            continue;
+        }
+        observation.is_current = Some(current_identity.as_ref() == Some(&identity));
+        source_health_snapshot.plan_observations.push(observation);
     }
 }
 

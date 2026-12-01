@@ -226,7 +226,7 @@ mod tests {
             assert!(serde_json::from_value::<LocalControlRequest>(wire).is_err());
         }
         assert_eq!(
-            expected_local_control_protocol_version(&LocalControlCommand::AuthStatus),
+            expected_local_control_protocol_version(&LocalControlCommand::UpdateCheck),
             15
         );
     }
