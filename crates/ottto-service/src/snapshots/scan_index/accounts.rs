@@ -16,65 +16,6 @@ impl ScanIndex {
             .insert(path.to_path_buf())
     }
 
-    pub(crate) fn local_codex_census_aggregates(
-        &self,
-    ) -> codex_scan_diagnostics::CensusIndexAggregates {
-        let traversal = self.traversal.as_ref();
-        let directory = traversal
-            .and_then(|t| t.codex_join_directory_census.as_ref())
-            .map(codex_file_join::DirectoryCensus::local_diagnostic_counts);
-        let bounded = self.files.len() <= codex_scan_diagnostics::MAX_FENCED_CENSUS_ENTRIES
-            && traversal.map_or(true, |t| {
-                t.codex_rollout_paths.len() <= codex_scan_diagnostics::MAX_FENCED_CENSUS_ENTRIES
-            });
-        let mut result = codex_scan_diagnostics::CensusIndexAggregates {
-            schema_version: self.schema_version,
-            generation: self.generation,
-            file_count: self.files.len() as u64,
-            traversal_present: traversal.is_some(),
-            pending_directories: traversal.map(|t| t.pending_directories.len() as u64),
-            pending_candidates: traversal.map(|t| t.pending_candidates.len() as u64),
-            directory_census_present: directory.is_some(),
-            directory_census_stable: directory.map(|(stable, _)| stable),
-            directory_count: directory.map(|(_, count)| count),
-            reconciliation_started: traversal.map(|t| t.reconciliation_started),
-            watcher_hint_seen: traversal.map(|t| t.watcher_hint_seen),
-            retry_attempt: traversal.map(|t| t.unhealthy_retry_attempt),
-            retry_not_before_unix_seconds: traversal
-                .and_then(|t| t.unhealthy_retry_not_before_unix_seconds),
-            protected_aggregation_complete: bounded,
-            protected_history: bounded.then_some(0),
-            protected_absent_from_observed_rollouts: (bounded && traversal.is_some()).then_some(0),
-            protected_absent_valid_owner: (bounded && traversal.is_some()).then_some(0),
-        };
-        if bounded {
-            // One capped pass, borrowed set membership, no index/key clone or IO.
-            for (key, entry) in &self.files {
-                if !entry.codex_history_is_protected() {
-                    continue;
-                }
-                *result.protected_history.as_mut().expect("bounded") += 1;
-                if traversal.is_some_and(|t| !t.codex_rollout_paths.contains(key)) {
-                    *result
-                        .protected_absent_from_observed_rollouts
-                        .as_mut()
-                        .expect("traversal") += 1;
-                    if entry
-                        .codex_protected_owner
-                        .as_deref()
-                        .is_some_and(valid_codex_protected_owner)
-                    {
-                        *result
-                            .protected_absent_valid_owner
-                            .as_mut()
-                            .expect("traversal") += 1;
-                    }
-                }
-            }
-        }
-        result
-    }
-
     /// Attach only the owner proved for this session. A missing or conflicting
     /// Claude revision is held for a later complete scan; the durable proof
     /// remains intact.
@@ -313,14 +254,11 @@ impl ScanIndex {
     /// Select before taking the committed baseline and scanning. Nonzero
     /// revisions adopt each unchanged file once; zero opts out of adoption.
     /// A revision with no history-policy row is refused: the previous active
-    /// revision stays, and one local alarm is raised and counted.
+    /// revision stays, and the refusal is counted.
     pub fn activate_effective_upload_body_witness_revision(&mut self, revision: u64) {
         // A refused revision keeps only the previous revision and its flag;
         // the per-pass resets below run either way.
-        if claude_history_upgrade::admit_activation(
-            revision,
-            self.active_effective_upload_body_witness_revision,
-        ) {
+        if claude_history_upgrade::admit_activation(revision) {
             self.active_effective_upload_body_witness_revision = revision;
             self.active_effective_upload_body_witness_revision_monotone = false;
         }
@@ -356,7 +294,7 @@ impl ScanIndex {
 
     /// Claude only, before scanning: read the local list of sessions the
     /// adoption re-read must not re-emit. A list that was installed once and
-    /// is now missing pauses adoption and raises the local alarm.
+    /// is now missing pauses adoption.
     /// A member-only line is closed over its indexed family root.
     pub fn load_claude_reemission_exclusions(&mut self, support_dir: &Path) {
         let mut exclusions = ReemissionExclusions::load(support_dir);
@@ -396,10 +334,6 @@ impl ScanIndex {
         for (key, marks) in unlisted {
             self.re_owe_effective_upload_body_witness_revision(&key, 2);
             self.claude_money_birth_store.set_money_marks(&key, marks);
-        }
-
-        if let Some(cause) = self.claude_reemission_exclusions.missing_cause() {
-            crate::local_resource_diagnostics::claude_reemission_list_missing(cause.as_str());
         }
     }
 }

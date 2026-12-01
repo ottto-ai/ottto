@@ -9,7 +9,6 @@ pub(super) struct RestHeap {
     malloc_in_use_bytes: Option<u64>,
     sqlite_memory_used_bytes: u64,
     sqlite_memory_highwater_bytes: u64,
-    rearm_clear_tags: usize,
     rearm_open_pages: usize,
     counted_poison_scopes: Option<usize>,
     counted_poison_fingerprints: Option<usize>,
@@ -25,7 +24,6 @@ pub(super) struct RestHeap {
 }
 
 pub(super) fn collect() -> RestHeap {
-    let (rearm_clear_tags, rearm_open_pages) = super::rearm_cause::rest_entries();
     let poison = crate::snapshot_sync::counted_poison_entries();
     let notices = crate::claude_local_otel::telemetry_notices::rest_entries();
     let kept = crate::claude_local_otel::relay_journal_kept();
@@ -41,8 +39,7 @@ pub(super) fn collect() -> RestHeap {
         malloc_in_use_bytes: super::footprint::malloc_in_use(),
         sqlite_memory_used_bytes: u64::try_from(used).unwrap_or(0),
         sqlite_memory_highwater_bytes: u64::try_from(highwater).unwrap_or(0),
-        rearm_clear_tags,
-        rearm_open_pages,
+        rearm_open_pages: super::rearm_cause::open_pages(),
         counted_poison_scopes: poison.map(|(scopes, _)| scopes),
         counted_poison_fingerprints: poison.map(|(_, fingerprints)| fingerprints),
         telemetry_notice_dirs: notices.map(|(dirs, _)| dirs),
@@ -79,11 +76,10 @@ mod tests {
     fn rest_heap_row_is_counts_only_and_reads_without_side_effects() {
         let first = collect();
         let second = collect();
-        assert_eq!(first.rearm_clear_tags, second.rearm_clear_tags);
         assert_eq!(first.claude_token_owners, second.claude_token_owners);
         let row = serde_json::to_value(&first).unwrap();
         let fields = row.as_object().unwrap();
-        assert_eq!(fields.len(), 16);
+        assert_eq!(fields.len(), 15);
         assert!(fields.values().all(|v| v.is_null() || v.is_u64()));
         assert!(fields.contains_key("sqlite_memory_used_bytes"));
         assert!(fields.contains_key("repository_identities"));

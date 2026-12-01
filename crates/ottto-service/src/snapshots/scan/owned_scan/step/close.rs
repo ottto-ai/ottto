@@ -157,10 +157,6 @@ impl OwnedSourceScan {
                 || self.index.claude_reemission_exclusions.pauses_adoption()
                 || claude_reemission_stop_latched())
         {
-            claude_history_upgrade::alarm_if_owed_without_list(
-                &self.history_upgrade,
-                self.index.claude_reemission_exclusions.state(),
-            );
             // Count-only attribution of why Claude files were selected
             // on this page. No path, session, or identifier is named.
             eprintln!(
@@ -195,11 +191,6 @@ impl OwnedSourceScan {
                 claude_request_census::identity_incomplete_hold_totals().1,
                 claude_request_census::census_hold_release_full_fields(),
             );
-            if self.history_upgrade.family_closure_root_absent_excluded > 0 {
-                crate::local_resource_diagnostics::claude_reemission_family_closure_root_absent_excluded(
-                    self.history_upgrade.family_closure_root_absent_excluded,
-                );
-            }
         }
         // Retire paths removed by watcher hints, unless revalidated, held or protected.
         // A remove/rename hint can arrive after bounded reconciliation has already
@@ -750,9 +741,6 @@ impl OwnedSourceScan {
             ),
         };
         // Page diagnostics and the final value.
-        if self.source == SnapshotSource::ClaudeCode {
-            rearm_cause::retain(&self.index);
-        }
         let sampled_acquisition = self.sampling.as_ref().map(|context| {
             if context.same_size_touch_proven > 0 {
                 crate::local_resource_diagnostics::traversal_point("same_size_touch_proven", self.source.api_slug(),
@@ -779,7 +767,6 @@ impl OwnedSourceScan {
                 completed_guard_bytes: context.sample_bytes,
                 acquisition_admission: context.admission,
                 page_events: crate::local_resource_diagnostics::PageEvents {
-                    full_cause: self.resource_probe.rearm_fulls(),
                     full_by_parse_reason: self.resource_probe.full_by_parse_reason(),
                     full_reasons: crate::local_resource_diagnostics::FullReasons(
                         context.full_reasons,

@@ -90,8 +90,8 @@ pub(crate) struct EntityStamp {
     pub body_witness: String,
 }
 
-/// The inputs of the active upload context, digested, so a hash change can
-/// name what changed. Local scheduling data: only booleans reach a log.
+/// The inputs of the active upload context, digested. Local scheduling data
+/// kept with the index; no decision reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ContextInputs {
     policy: String,
@@ -1098,36 +1098,13 @@ impl ScanIndex {
         self.upload_context_proof.entity_stamps = stamps;
     }
 
-    /// One counts-only line when the active context's inputs change.
+    /// Keep the active context's inputs and count its upload policy bits.
     pub(crate) fn note_upload_context_inputs(
         &mut self,
         source: SnapshotSource,
         inputs: ContextInputs,
         policy: SnapshotUploadPolicy,
     ) {
-        if let Some(previous) = self
-            .upload_context_proof
-            .inputs
-            .as_ref()
-            .filter(|previous| **previous != inputs)
-        {
-            crate::local_resource_diagnostics::traversal_point(
-                "upload_context_input_change",
-                source.api_slug(),
-                &BTreeMap::from([
-                    ("policy", previous.policy != inputs.policy),
-                    ("namespace", previous.namespace != inputs.namespace),
-                    (
-                        "cache_flag",
-                        previous.cache_observations != inputs.cache_observations,
-                    ),
-                    (
-                        "resumed_prefix",
-                        previous.resumed_prefix != inputs.resumed_prefix,
-                    ),
-                ]),
-            );
-        }
         self.upload_context_proof.inputs = Some(inputs);
         let policy = [
             policy.session_titles_enabled,
