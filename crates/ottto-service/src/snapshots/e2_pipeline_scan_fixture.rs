@@ -145,8 +145,10 @@ pub(crate) fn open_route_for_test(
     path: &Path,
     witness: Option<&SnapshotQuarantineWitness>,
 ) -> Result<ScanIndex> {
-    let mut probe = ScanIndex::default();
-    probe.active_quarantine_witness = witness.cloned();
+    let probe = ScanIndex {
+        active_quarantine_witness: witness.cloned(),
+        ..ScanIndex::default()
+    };
     bind_input_for_test(&probe, path);
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;

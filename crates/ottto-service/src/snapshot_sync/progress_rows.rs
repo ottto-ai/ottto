@@ -651,10 +651,26 @@ impl SnapshotUploadProgress {
         self.save(path)
     }
 
+    /// The pass's finish for a fixture. A rowless fixture first takes its
+    /// route's rows as a pass's first load does (the empty progress at P = 1,
+    /// or the route's rows at this fixture's generation); the real finish
+    /// then writes the fixture's state in one transaction, so a failed finish
+    /// leaves only a state production writes.
     #[cfg(test)]
     pub(super) fn finish_cycle_fixture(&mut self, path: &Path) -> Result<()> {
         if self.rows.is_none() {
-            self.attach_fixture_rows(path)?;
+            let witness = (self.active_quarantine_witness.clone())
+                .context("fixture upload progress lacks a source witness")?;
+            let mut first = Self::new(self.destination_namespace_hash.clone(), witness);
+            first.generation = self.generation;
+            if first.attach_fixture_rows(path)? {
+                self.accepted_identity_scope = IdentityScope {
+                    key_epoch: self.accepted_identity_buckets.resident_epoch(),
+                    ..IdentityScope::default()
+                };
+            }
+            self.generation = first.generation;
+            self.rows = first.rows;
         }
         self.finish_cycle(path)
     }

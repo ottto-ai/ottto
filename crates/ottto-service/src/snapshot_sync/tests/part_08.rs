@@ -600,6 +600,10 @@ impl SameSourceAckFixture {
         baseline
             .save_fixture_for_source(&index_path, SnapshotSource::Codex)
             .unwrap();
+        // The pass prepares its working graph from the committed one, with
+        // its native persistence and generation.
+        working.retain_persistence_baseline_from(&baseline);
+        working.generation = baseline.generation;
         let mut items = Self::prepare(&root, &mut working, None).snapshots;
         items.sort_by(|a, b| a.source_session_id.cmp(&b.source_session_id));
         assert_eq!(items.len(), 3);

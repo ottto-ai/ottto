@@ -173,6 +173,7 @@ fn selected_page(
         .rows
         .as_ref()
         .map(|rows| rows.index_path_for_test().to_owned());
+    let scratch = native_index.is_none();
     let path = native_index
         .as_deref()
         .map(snapshot_upload_progress_path)
@@ -247,6 +248,13 @@ fn selected_page(
             restored.accepted_body_witnesses,
             progress.accepted_body_witnesses
         );
+    }
+    if scratch {
+        // The scratch route ends with this call; the caller keeps the whole
+        // logical progress in RAM (no identity key, so no hint lives only in
+        // rows), and its next cycle saves it into a fresh route.
+        assert!(progress.accepted_identity_buckets.epoch().is_none());
+        progress.rows = None;
     }
     (result, wires)
 }
