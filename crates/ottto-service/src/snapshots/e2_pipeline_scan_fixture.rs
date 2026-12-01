@@ -149,11 +149,8 @@ pub(crate) fn open_route_for_test(
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
     let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
-    let (index, _) = ScanIndex::load_for_snapshot_source_with_origin(
-        path,
-        binding.source.snapshot(),
-        &parent.join("fixture-support"),
-    )?;
+    let (index, _) =
+        ScanIndex::load_for_snapshot_source_with_origin(path, binding.source.snapshot())?;
     anyhow::ensure!(
         index.v2().persistence_v2.is_some(),
         "fixture_requires_native_custody"
