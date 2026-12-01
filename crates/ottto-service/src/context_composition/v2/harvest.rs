@@ -5,11 +5,11 @@
 //! start is saved before it reads, so a crash never repeats a slot. New bytes
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
-//! size when granted, and the rest wait for a later day (counted). One file
-//! larger than the whole budget is read whole by each run that starts with
-//! the day's whole budget, and nothing more is read in full that day. A run
-//! stops at `RUN_WALL_CAP`; each scope commits on its own, so a cut run never
-//! counts anything twice.
+//! size when granted, and the rest wait for a later day (counted). A run
+//! that starts with the day's whole budget reads one file larger than it
+//! whole (the longest unread first, the agents taking turns by day), and
+//! nothing more is read in full that day. A run stops at `RUN_WALL_CAP`; each
+//! scope commits on its own, so a cut run never counts anything twice.
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
@@ -488,6 +488,13 @@ pub(super) fn source_order(slot: i64) -> [(SnapshotSource, Source); 2] {
     }
 }
 
+/// Whose file larger than the whole budget a run may read: the day's agent
+/// (the agents take turns by UTC day), when the run starts with the day's
+/// whole budget.
+pub(super) fn large_turn(today: Day, repair_used: u64) -> Option<Source> {
+    (repair_used == 0).then(|| source_order(today.into())[0].1)
+}
+
 /// Run once if this slot's run has not started yet.
 fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) -> Result<()> {
     if local_harvest_disabled(support_dir) {
@@ -539,9 +546,13 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         resolver: &mut resolver,
         repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
         repair_budget: REPAIR_BYTES_PER_DAY,
-        large_open: record.repair_used == 0,
+        large_turn: large_turn(today, record.repair_used),
     };
-    for (snapshot_source, source) in source_order(slot) {
+    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
+        // The day's agent read first without taking its turn: the other may.
+        if n == 1 && run.large_turn.is_some() {
+            run.large_turn = Some(source);
+        }
         if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
             continue;
         }
@@ -895,9 +906,10 @@ pub(super) struct Run<'a> {
     pub(super) repair_left: u64,
     /// The whole day's full-read budget.
     pub(super) repair_budget: u64,
-    /// The run started with the whole budget and no file larger than it has
-    /// been granted yet.
-    pub(super) large_open: bool,
+    /// The agent that may still read a file larger than the whole budget
+    /// this run (`large_turn`, then the other agent if the day's agent read
+    /// first and took none); none once one is granted.
+    pub(super) large_turn: Option<Source>,
     pub(super) start_verdicts: crate::snapshots::start_verdict_store::Verdicts,
 }
 
@@ -1756,24 +1768,26 @@ fn run_source_inner(
     }
 
     // Full reads waiting for budget: one larger than the whole day's budget
-    // first, oldest first; then the rest, newest first.
+    // first, the one read longest ago first (its last read's time stays put
+    // while it waits); then the rest, newest first.
     let mut waiting: Vec<&mut Work> = work
         .iter_mut()
         .filter(|item| index.files.get(&item.key).is_some_and(|pin| pin.waiting))
         .collect();
     let budget = run.repair_budget;
+    let last_read = |item: &Work| index.files.get(&item.key).map(|pin| pin.mtime);
     waiting.sort_by(|a, b| {
         let larger = (a.found.size > budget, b.found.size > budget);
         larger.1.cmp(&larger.0).then_with(|| {
             if larger.0 {
-                a.found.stamp.cmp(&b.found.stamp)
+                last_read(a).cmp(&last_read(b))
             } else {
                 b.found.stamp.cmp(&a.found.stamp)
             }
         })
     });
     for item in waiting {
-        item.mode = grant(run, &mut stats, item.found.size);
+        item.mode = grant(run, &mut stats, source, item.found.size);
         if item.mode == Mode::Full {
             item.reserved = Some(item.found.size);
         }
@@ -1981,18 +1995,18 @@ fn finish(stats: &mut SourceStats, started: Instant, cpu_started: Option<u64>) {
     };
 }
 
-/// Grant a full read from the budget: read it now or wait. The first file
-/// larger than the whole day's budget in a run that started with the whole
-/// budget is read whole, even after smaller grants (another source may have
-/// gone first), and ends the day's full reads. A day's first run always starts
-/// with the whole budget, so such a file waits but is never skipped.
-pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, size: u64) -> Mode {
+/// Grant a full read from the budget: read it now or wait. A file larger
+/// than the whole day's budget is read whole when its agent has the run's
+/// turn (`Run::large_turn`), even after smaller grants, and ends the day's
+/// full reads. A day's first run always starts with the whole budget, so
+/// such a file waits but is never skipped.
+pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, source: Source, size: u64) -> Mode {
     if size <= run.repair_left {
         run.repair_left -= size;
         return Mode::Full;
     }
-    if size > run.repair_budget && run.large_open {
-        run.large_open = false;
+    if size > run.repair_budget && run.large_turn == Some(source) {
+        run.large_turn = None;
         run.repair_left = 0;
         return Mode::Full;
     }
@@ -2438,7 +2452,7 @@ fn read_file(
         if mode == Mode::Full {
             // A file larger than the budget gives back its turn, not bytes.
             match reserved.take() {
-                Some(size) if size > run.repair_budget => run.large_open = true,
+                Some(size) if size > run.repair_budget => run.large_turn = Some(source),
                 Some(size) => run.repair_left += size,
                 None => {}
             }
@@ -2460,7 +2474,7 @@ fn read_file(
                 // (counted in `bytes_repair`), and the read replaces the
                 // file's own share. Cold files and reset state never take
                 // this path.
-                mode = grant(run, stats, size);
+                mode = grant(run, stats, source, size);
                 if mode == Mode::Forward {
                     return Ok(Some(Outcome::Waiting));
                 }
