@@ -176,19 +176,38 @@ fn identity_budget_reserves_predecessor_retractions_without_mutating_local_patch
     );
 }
 
-/// [regress] one maximal session's hints stay bounded in JSON and decode
-/// peak: the per-row bound (sessions are uncapped; each is one identity row).
+/// [regress] one maximal session's hints stay bounded in JSON and load peak:
+/// the per-row bound (sessions are uncapped; each is one identity row). The
+/// peak is the native read a pass makes: its route's progress rows, then the
+/// session's identity row.
 #[test]
-fn maximal_session_progress_json_and_actual_decode_peak_are_bounded() {
+fn maximal_session_progress_json_and_actual_load_peak_are_bounded() {
     let mut progress = progress();
     progress.accepted_identity_buckets =
         crate::snapshots::claude_request_identity::AcceptedBuckets::maximal_session_for_test();
     let bytes = serde_json::to_vec(&progress).unwrap();
     // Worst per-session caps in the real progress envelope; other ACK owners empty.
+    let route = Route::new();
+    let mut writer = route.load(Some(KEY));
+    writer.accepted_identity_buckets = progress.accepted_identity_buckets.clone();
+    writer.save(&route.progress_path()).unwrap();
+    assert!(
+        writer.accepted_identity_buckets.is_empty(),
+        "the row is durable"
+    );
     let (restored, allocation) = crate::retry_allocation_probe::measure_caller_thread(|| {
-        serde_json::from_slice::<SnapshotUploadProgress>(&bytes).unwrap()
+        let mut restored = route.load(Some(KEY));
+        restored.load_identity(["max-0"]).unwrap();
+        restored
     });
-    assert!(!restored.accepted_identity_buckets.is_empty());
+    let hint = |progress: &SnapshotUploadProgress| {
+        serde_json::to_value(progress.accepted_identity_buckets.get("max-0").unwrap()).unwrap()
+    };
+    assert_eq!(
+        hint(&restored),
+        hint(&progress),
+        "the exact maximal hint loads"
+    );
     let json_bytes = bytes.len();
     let load_peak = allocation.requested_peak_with_overlap;
     eprintln!("E2_ACCEPTED_PROGRESS_JSON_BYTES={json_bytes} E2_ACCEPTED_PROGRESS_LOAD_PEAK_BYTES={load_peak}");

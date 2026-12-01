@@ -1244,7 +1244,8 @@ fn v2_identity_ledger_above_old_bound_recovers_cold_placement() {
     use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, Mode};
     let cold = money_oracle::placement_tests::placement_fixture();
     let scratch = crate::test_scratch::ScratchDir::canonical("v2-placement-above-bound");
-    let path = snapshot_upload_progress_path(&scratch.join("index.json"));
+    let index_path = scratch.join("index.json");
+    let path = snapshot_upload_progress_path(&index_path);
     let mut progress = test_upload_progress();
     progress.accepted_identity_buckets =
         crate::snapshots::claude_request_identity::AcceptedBuckets::for_test();
@@ -1264,6 +1265,35 @@ fn v2_identity_ledger_above_old_bound_recovers_cold_placement() {
         "past the former bound"
     );
     progress.save_fixture(&path).unwrap();
+    // Every durable progress row: the keyed maps, the ledger, the generation
+    // and the identity row of each cold session.
+    let names = (cold.snapshots.keys())
+        .filter_map(|session| progress.accepted_identity_buckets.row_name(session))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(names.len(), cold.snapshots.len());
+    let durable_rows = || {
+        let read = {
+            let owner = SnapshotProgressLock::acquire(&path).unwrap().for_v2(&path);
+            crate::snapshots::read_progress_rows(&index_path, &owner).unwrap()
+        };
+        let points = (read.rows)
+            .read_points::<serde_json::Value>(&names, |_, _| true)
+            .unwrap();
+        assert_eq!(points.len(), names.len(), "every identity row is stored");
+        serde_json::json!({
+            "cache_state": read.cache_state,
+            "cache_head": read.cache_head,
+            "ledger": read.ledger,
+            "generation": read.rows.generation(),
+            "identity": points,
+        })
+    };
+    let saved = durable_rows();
+    assert_eq!(
+        saved["cache_state"].as_object().unwrap().len(),
+        progress.accepted_cache_states.len(),
+        "every seeded cache row is stored"
+    );
     // The restart follows same-account re-logins A→B→C.
     let mut restored = SnapshotUploadProgress::load_fixture(
         &path,
@@ -1272,12 +1302,25 @@ fn v2_identity_ledger_above_old_bound_recovers_cold_placement() {
     )
     .unwrap();
     assert_eq!(restored.generation, progress.generation, "the saved ledger");
+    assert_eq!(
+        restored.accepted_cache_states, progress.accepted_cache_states,
+        "every keyed cache state survives the restart"
+    );
+    assert!((0..115)
+        .all(|n| (restored.accepted_cache_states)
+            .contains_key(&cache_session_key(&format!("old-{n}")))));
+    assert_eq!(restored.accepted_cache_heads, progress.accepted_cache_heads);
     restored
         .accepted_identity_buckets
         .bind_test_key(Some([0x42; 32]));
     restored
         .load_identity(cold.snapshots.keys().map(String::as_str))
         .unwrap();
+    assert_eq!(
+        durable_rows(),
+        saved,
+        "the restart leaves the rows unchanged"
+    );
     let ledger = cold
         .snapshots
         .keys()

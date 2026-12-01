@@ -2466,18 +2466,43 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
     let mut state = load_backfill_state(&root);
     mark_backfill_complete_for_destination(&mut state, SnapshotSource::Pi, &destination);
     save_backfill_state(&root, &state).expect("save replay completion marker");
-    clear_fixture_progress(&mut resumed, &progress_path).expect("clear final ledger");
+    // The pass's last progress step. The saved index does not hold the
+    // entity, so no index save transfers its ACK: the ledger stays its
+    // durable custodian.
+    resumed
+        .finish_cycle(&progress_path)
+        .expect("finish the final ledger");
     assert!(
         !pending_backfill_sources_for_destination(&load_backfill_state(&root), &destination)
             .contains(&SnapshotSource::Pi)
     );
-    let cleared = SnapshotUploadProgress::load_fixture(
+    let mut finished = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &destination,
         snapshot_quarantine_witness(SnapshotSource::Pi),
     )
-    .expect("reload cleared ledger");
-    assert!(cleared.accepted_fingerprints.is_empty());
+    .expect("reload finished ledger");
+    assert_eq!(finished.generation, resumed.generation);
+    assert_eq!(
+        finished.accepted_fingerprints,
+        BTreeSet::from([fingerprint.clone()]),
+        "the ACK stays durable after completion"
+    );
+    assert!(finished.quarantined_fingerprints.is_empty());
+    // A restart after completion still settles with no upload.
+    let mut accepted = 0;
+    let result = upload_resumable_batches(
+        std::slice::from_ref(&fingerprint),
+        poison_scope,
+        &mut finished,
+        &mut accepted,
+        String::as_str,
+        |_| panic!("an ACK kept after completion must not be uploaded again"),
+        |state| state.save_fixture(&progress_path),
+    )
+    .expect("restart after completion settles from the durable ledger");
+    assert_eq!(result, ResumableUploadResult::Completed);
+    assert_eq!(accepted, 0);
     ScanIndex::load(&index_path).expect("completed replay index remains durable");
     let _ = std::fs::remove_dir_all(root);
     crate::snapshots::state_v2::close_removed_routes_for_test();

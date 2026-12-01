@@ -484,12 +484,11 @@ fn assert_money_maps(progress: &SnapshotUploadProgress) {
     }
 }
 
-/// A published route whose progress rows a previous writer committed: real
-/// ACKs page by page from a rowless first save (the route's first rows under
-/// the import marker, as an older release's import or first load left
-/// them), keyed cache evidence and every money map, and a graph that settled
-/// those ACKs. Returns the session and that writer's progress with its
-/// identity hints loaded (the oracle).
+/// A published route whose progress rows an earlier pass of this build
+/// committed: real ACKs page by page from a rowless first save (the route's
+/// first rows under the import marker), keyed cache evidence and every money
+/// map, and a graph that settled those ACKs. Returns the session and that
+/// writer's progress with its identity hints loaded (the oracle).
 fn published_with_rows(
     source: SnapshotSource,
     c: &Corpus,
@@ -1263,14 +1262,16 @@ fn progress_rows_first_rows_are_pinned_byte_for_byte() {
     });
 }
 
-/// [format] For every source, progress rows a previous writer committed (P
+/// [format] For every source, progress rows an earlier pass committed (P
 /// past its first rows' import marker, accepted fingerprints and body
 /// witnesses, keyed cache evidence, identity rows, refusals and quarantine)
-/// load unchanged, the marker stays, and a restart of the settled route
-/// reads no transcript byte and sends nothing.
+/// load unchanged, each identity row exactly under the bound key, the marker
+/// stays, and a restart of the settled route reads no transcript byte and
+/// sends nothing. This build writes those rows: no previous release's rows
+/// are checked in, so this proves the reload, not a cross-release read.
 #[test]
 #[serial]
-fn progress_rows_of_a_previous_writer_load_unchanged_and_restart_quietly() {
+fn progress_rows_of_an_earlier_pass_load_unchanged_and_restart_quietly() {
     with_e2(|| {
         for source in SOURCES {
             let (c, _) = native_corpus_in(
@@ -1282,14 +1283,25 @@ fn progress_rows_of_a_previous_writer_load_unchanged_and_restart_quietly() {
             let path = session.path();
             let marker = rows(path).import.expect("the first rows' marker");
             let (index, mut loaded) = load(source, &c, path).unwrap();
-            assert_eq!(
-                durable(&loaded),
-                durable(&written),
-                "{source:?}: the rows load unchanged"
-            );
             loaded
                 .load_identity(["progress-rows-switch", "progress-rows-side-call"])
                 .unwrap();
+            for name in ["progress-rows-switch", "progress-rows-side-call"] {
+                let hint = |progress: &SnapshotUploadProgress| {
+                    let hint = progress.accepted_identity_buckets.get(name);
+                    serde_json::to_value(hint.expect("a hint under the bound key")).unwrap()
+                };
+                assert_eq!(
+                    hint(&loaded),
+                    hint(&written),
+                    "{source:?}: {name}: the exact identity row"
+                );
+            }
+            assert_eq!(
+                serde_json::to_value(&loaded).unwrap(),
+                serde_json::to_value(&written).unwrap(),
+                "{source:?}: the rows load unchanged"
+            );
             assert_money_maps(&loaded);
             assert_quiet(source, &c, index);
             assert_eq!(rows(path).import, Some(marker), "{source:?}: the marker");
