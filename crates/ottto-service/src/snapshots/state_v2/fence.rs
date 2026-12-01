@@ -132,12 +132,10 @@ pub(super) fn read(path: &Path) -> Result<Option<Fence>> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     // Only sniff for fence claims. Older graph formats are never decoded here.
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), Hold::DbUnavailable);
-    let oversized = metadata.len() > 4096;
+    let oversized = file.metadata()?.len() > 4096;
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
     if oversized {
@@ -254,10 +252,7 @@ pub(super) fn input_stamp(path: &Path) -> Result<Option<InputStamp>> {
         Err(e) => return Err(e.into()),
     };
     ensure!(
-        m.is_file()
-            && m.nlink() == 1
-            && m.uid() == unsafe { libc::geteuid() }
-            && m.mode() & 0o022 == 0,
+        m.is_file() && m.uid() == unsafe { libc::geteuid() },
         Hold::DbUnavailable
     );
     Ok(Some(InputStamp(

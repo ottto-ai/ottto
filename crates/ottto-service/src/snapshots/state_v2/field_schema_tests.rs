@@ -467,9 +467,9 @@ fn fills() -> Vec<(&'static str, Fill)> {
     use super::super::super::catalogue::scan_index_fields;
     let mut fills: Vec<(&'static str, Fill)> = Vec::new();
     macro_rules! fill {
-        ($f:ident, $g:ident, (control $c:ident), $k:tt, $h:ident) => {};
+        ($f:ident, $g:ident, (control), $k:tt, $h:ident) => {};
         ($f:ident, $g:ident, ($codec:ident none), $k:tt, $h:ident) => {};
-        ($f:ident, $g:ident, ($codec:ident $check:ident $($mode:ident)?), $k:tt, $h:ident) => {
+        ($f:ident, $g:ident, ($codec:ident $($mode:ident)?), $k:tt, $h:ident) => {
             fills.push((
                 stringify!($f),
                 (|index: &mut ScanIndex, synth: &mut Synth| -> Result<()> {

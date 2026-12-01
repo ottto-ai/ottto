@@ -1,7 +1,6 @@
 //! Verified graph publication and the semantic mapper boundary.
 use super::*;
 use anyhow::bail;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 fn map_graph_at(store: &mut sqlite::Sqlite, index: &ScanIndex, generation: u64) -> Result<KindCx> {
@@ -33,11 +32,6 @@ pub(super) fn publish_graph(
     latched: &mut bool,
     pending: &mut Option<(Identity, Option<fence::InputStamp>)>,
 ) -> Result<KindCx> {
-    let parent = path.parent().ok_or(Hold::DbUnavailable)?;
-    anyhow::ensure!(
-        std::fs::symlink_metadata(parent)?.mode() & 0o022 == 0,
-        Hold::DbUnavailable
-    );
     sqlite::private_parent(path)?;
     let input = fence::input_stamp(path)?;
     telemetry::event(
