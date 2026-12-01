@@ -1624,8 +1624,21 @@ fn saved_published_route_truncates_old_baseline_and_keeps_custody() {
         f.support.join("saved-store"),
     )
     .unwrap();
-    let error = ScanIndex::load(&f.path).unwrap_err();
-    assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::DbUnavailable));
+    // A route whose store is gone beside an old baseline publishes fresh,
+    // counts the old name once and leaves the baseline as it was.
+    let ((fresh, origin), events) = crate::local_resource_diagnostics::capture(|| {
+        ScanIndex::load_for_snapshot_source_with_origin(&f.path, SnapshotSource::ClaudeCode)
+            .unwrap()
+    });
+    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
+    assert_eq!(fresh.generation, 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row["counts"]["latest"]["old_state_ignored"] == 1)
+            .count(),
+        1
+    );
     assert_eq!(fs::metadata(&baseline).unwrap().len(), 0);
 }
 

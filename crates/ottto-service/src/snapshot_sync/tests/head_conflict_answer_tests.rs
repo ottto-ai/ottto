@@ -1164,6 +1164,9 @@ fn released_0205_rewrite_preserves_money_ledgers_and_drops_only_recovery_metadat
         .accepted_identity_buckets
         .bind_test_key(Some([0x42; 32]));
     upgraded.load_identity(["synthetic-compat"]).unwrap();
+    // A hint read back from its row carries that row's digest; the compared
+    // value is the hint itself.
+    upgraded.accepted_identity_buckets.forget_stored_for_test();
     assert!(
         upgraded.head_conflict_challenges.is_empty(),
         "pacing continuity is deliberately lost"

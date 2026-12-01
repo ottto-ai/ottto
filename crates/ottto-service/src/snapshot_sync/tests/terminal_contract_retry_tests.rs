@@ -755,18 +755,16 @@ fn terminal_contract_stale_index_and_same_generation_cas_keep_maximum_claim() {
             index.quarantined_snapshot_fingerprints[&fixture.fingerprint].contract_retry_claims,
             Some(2)
         );
-        // Older records embedded in a current generation cannot lower either
-        // CAS, including an index copy from before this contract version.
+        // Older records embedded in a current generation cannot lower the
+        // index CAS, including an index copy from before this contract
+        // version. Upload progress keeps its rows' own records.
         for old_version in [2, 1] {
             let mut old = stale[&fixture.fingerprint].clone();
             old.reconstruction_contract = old_version;
             index
                 .quarantined_snapshot_fingerprints
-                .insert(fixture.fingerprint.clone(), old.clone());
-            index.save_fixture(&fixture.retained.index_path).unwrap();
-            progress
-                .quarantined_fingerprints
                 .insert(fixture.fingerprint.clone(), old);
+            index.save_fixture(&fixture.retained.index_path).unwrap();
             progress
                 .save_fixture(&fixture.retained.progress_path)
                 .unwrap();

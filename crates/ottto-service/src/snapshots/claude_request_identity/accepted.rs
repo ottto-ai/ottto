@@ -64,7 +64,7 @@ impl Serialize for AcceptedBuckets {
         self.0.serialize(encoder)
     }
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AcceptedSession {
     // Required: unkeyed v1 records have no epoch and decode as unknown.
@@ -90,37 +90,6 @@ pub(crate) struct AcceptedSession {
     #[serde(default, rename = "missing", skip_serializing)]
     _missing: Dropped,
 }
-/// Equal hints hold the same value under the same key. `stored` only says
-/// what the session's identity row last held, so a hint read back from its
-/// row equals the one that was written.
-impl PartialEq for AcceptedSession {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            key_epoch,
-            key,
-            stored: _,
-            _last_ack: last_ack,
-            starts,
-            shares,
-            incomplete,
-            _proved: proved,
-            _missing: missing,
-        } = self;
-        (
-            key_epoch, key, last_ack, starts, shares, incomplete, proved, missing,
-        ) == (
-            &other.key_epoch,
-            &other.key,
-            &other._last_ack,
-            &other.starts,
-            &other.shares,
-            &other.incomplete,
-            &other._proved,
-            &other._missing,
-        )
-    }
-}
-impl Eq for AcceptedSession {}
 /// A released field's value: decoded and dropped, never written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Dropped;

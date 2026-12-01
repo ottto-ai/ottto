@@ -2151,13 +2151,9 @@ fn lost_list_intent_pipeline(name: &str, set: bool, malformed: bool) {
             "positive Absent policy paces one history body"
         );
     }
-    assert!(
-        std::fs::read_dir(index_path.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt.")),
-        "index was quarantined"
-    );
+    // The unreadable old root was never decoded: the route published a fresh
+    // native store over it.
+    assert!(index_path.with_extension("json.v2.sqlite").is_file());
 }
 
 #[test]

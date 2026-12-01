@@ -675,8 +675,7 @@ impl SnapshotUploadProgress {
     }
 
     /// The route's progress at the canonical progress `path`, as the next
-    /// pass loads it for the route's graph (`load_for_index`), with every
-    /// stored identity row resident (`load_every_identity_row`).
+    /// pass loads it for the route's graph (`load_for_index`).
     #[cfg(test)]
     pub(super) fn load_fixture(
         path: &Path,
@@ -688,14 +687,11 @@ impl SnapshotUploadProgress {
             &index_path,
             Some(&witness),
         )?;
-        let mut progress = Self::load_for_index(&index, &index_path, path, namespace, witness)?;
-        progress.load_every_identity_row()?;
-        Ok(progress)
+        Self::load_for_index(&index, &index_path, path, namespace, witness)
     }
 
-    /// Make every identity row of this progress's route resident, as the
-    /// single-file progress kept every hint: a fixture that compares a
-    /// restarted progress's hints with a cold one's reads them in RAM. Only
+    /// Make every identity row of this progress's route resident, for a
+    /// fixture that discards the route and keeps the progress in RAM. Only
     /// rows a load admits: written at or after the stored discard barrier
     /// and, once a key is bound, under its epoch. A resident hint stays.
     #[cfg(test)]
