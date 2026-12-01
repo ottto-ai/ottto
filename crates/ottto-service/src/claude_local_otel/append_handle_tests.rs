@@ -90,48 +90,6 @@ fn capacity_evicts_fifo() {
     assert_eq!(handles.opens, 3);
 }
 
-/// [behaviour] Retention evicts successfully unlinked, missing and failed members,
-/// but preserves the complete pair on a generation mismatch.
-#[test]
-fn retention_unlink_evicts_under_held_guard() {
-    let dir = ScratchDir::new("append-retention");
-    let mut handles = handles(2);
-    let root = "retained";
-    let api = append(&mut handles, &dir, root);
-    let trace = trace_evidence_path(&dir, root);
-    fs::create_dir_all(trace.parent().unwrap()).unwrap();
-    handles.append(&trace, b"{}\n").unwrap();
-    let stem = telemetry_stem(root);
-    let pair_at = || TelemetryPair {
-        request_ids: BTreeSet::new(),
-        first_observed: 0,
-        last_write: 0,
-        bytes: 0,
-        generations: [
-            telemetry_member(&api).unwrap(),
-            telemetry_member(&trace).unwrap(),
-        ],
-    };
-    let stale = pair_at();
-    handles.append(&api, b"{}\n").unwrap();
-    assert!(!unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &stale).unwrap());
-    assert_eq!(handles.open.len(), 2);
-    let pair = pair_at();
-    fail_telemetry_unlink_for_test(2);
-    assert!(unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &pair).is_err());
-    assert!(!api.exists());
-    assert!(trace.exists());
-    assert!(handles.open.is_empty());
-    handles.append(&trace, b"{}\n").unwrap();
-    fs::remove_file(&trace).unwrap();
-    // Leave one present member so the pair still exists; trace is absent but cached.
-    fs::write(&api, b"{}\n").unwrap();
-    let pair = pair_at();
-    assert!(unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &pair).unwrap());
-    assert!(handles.open.is_empty());
-    assert!(!api.exists() && !trace.exists());
-}
-
 /// [behaviour] A request already admitted but waiting on the owner cannot recreate
 /// evidence after uninstall; an intervening cycle clear never resets the fence.
 #[test]

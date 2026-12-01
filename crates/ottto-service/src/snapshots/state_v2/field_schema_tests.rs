@@ -677,7 +677,7 @@ fn unwritten(kind: &str) -> bool {
 }
 
 /// Fields whose readers take only their own encoding: the fixture's values.
-const KEPT: [&str; 2] = ["claude_request_census", "claude_request_census_shadow"];
+const KEPT: [&str; 1] = ["claude_request_census"];
 /// The base index with every other stored field filled from its type.
 fn sample() -> ScanIndex {
     let mut index = fixture();

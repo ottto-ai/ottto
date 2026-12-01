@@ -356,16 +356,85 @@ fn all_groups_share_one_snapshot_and_roundtrip_real_v1_without_losing_context_or
     assert!(cx.retired.is_empty());
 }
 
-/// [format] incomplete census group cannot escape as a partially hydrated graph.
+/// [format] A missing scalar required by older readers, or a missing
+/// census member still counted by its manifest, refuses the whole graph.
 #[test]
 fn incomplete_census_group_cannot_escape_as_a_partially_hydrated_graph() {
-    let (_scratch, mut db) = Scratch::store();
-    commit_populate(&mut db, &fixture());
+    for kind in ["v1_field.census_shadow", "file.census"] {
+        let (_scratch, mut db) = Scratch::store();
+        commit_populate(&mut db, &fixture());
+        let mut tx = db.begin(TxnMode::Write).unwrap();
+        let mut rows = tx
+            .scan_kind(&RecordKind::parse(kind).unwrap(), None, 2)
+            .unwrap();
+        assert_eq!(rows.len(), if kind == "file.census" { 2 } else { 1 });
+        assert!(tx.delete(&rows.pop().unwrap().key).unwrap());
+        assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
+        assert!(hydrate(&mut db, Scratch::binding()).is_err(), "{kind}");
+    }
+}
+
+/// [format] Preserve released census rows and rollback compatibility across
+/// a graph save that empties the old writer's populated shadow scalar.
+/// Writer capability 7 deliberately guards the rollback floor. A later
+/// stored-format change will update it.
+#[test]
+fn released_native_census_survives_emptying_shadow() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let (scratch, mut db) = Scratch::live_store();
+    let path = scratch.0.join("index.v2.sqlite.import");
+    let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
+    let index = fixture();
+    commit_populate(&mut db, &index);
+    let key = mapper::key("v1_field.census_shadow", "", 0).unwrap();
+    let released = br#"{"o":true,"f":7,"d":3}"#;
     let mut tx = db.begin(TxnMode::Write).unwrap();
-    tx.delete(&RowKey::record("v1_field.census_shadow", Vec::new(), 0).unwrap())
-        .unwrap();
+    tx.put(RowInput {
+        key: &key,
+        fixed: &Fixed::None,
+        value_version: 1,
+        value: released,
+    })
+    .unwrap();
     assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
-    assert!(hydrate(&mut db, Scratch::binding()).is_err());
+
+    let image = |db: &mut sqlite::Sqlite| {
+        assert_eq!(db.read_control::<u32>("catalogue_layout").unwrap(), Some(9));
+        assert_eq!(
+            db.read_control::<u64>("minimum_writer_capability").unwrap(),
+            Some(7)
+        );
+        let mut tx = db.begin(TxnMode::Read).unwrap();
+        let header = tx
+            .get(&key)
+            .unwrap()
+            .expect("required compatibility scalar");
+        let shadow = mapper::bytes(&mut tx, &header).unwrap();
+        let mut census = BTreeMap::new();
+        mapper::rows(&mut tx, "file.census", |tx, header| {
+            let bytes = mapper::bytes(tx, &header)?;
+            census.insert(header.key, bytes);
+            Ok(())
+        })
+        .unwrap();
+        (shadow, census)
+    };
+    let (old_shadow, rows) = image(&mut db);
+    assert_eq!(old_shadow.as_slice(), released);
+    assert_eq!(rows.len(), 2, "manifest and released census member");
+
+    let (mut restored, mut cx) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(restored.claude_request_census, index.claude_request_census);
+    assert_eq!(image(&mut db), (old_shadow, rows.clone()));
+    let previous = baseline(&restored, &mut cx).unwrap();
+    super::save_graph(&mut db, &identity, previous, &mut restored, &mut cx).unwrap();
+    drop(db);
+    let mut db = sqlite::Sqlite::open(&path, &identity).unwrap();
+    assert_eq!(image(&mut db), (b"{}".to_vec(), rows));
+    let (reopened, _) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(reopened.claude_request_census, index.claude_request_census);
 }
 
 struct Stored(Vec<u8>);

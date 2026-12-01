@@ -703,24 +703,32 @@ fn authority_terminal_debt_has_its_own_label_until_settled() {
     f.close();
 }
 
-/// [behaviour] The retirement roster exists only for a complete walk begun in this
+/// [behaviour] The telemetry roster exists only for a complete walk begun in this
 /// process with no walk issue (symlink, unreadable, too wide, disappeared, or
 /// no Tail route).
 #[test]
 fn roster_only_for_a_complete_walk_without_issues() {
-    let roster = |started_at: Option<u64>, incomplete: bool, issue: bool| {
+    let roster = |started_at: Option<u64>, incomplete: bool, issue: bool, unavailable: bool| {
         let mut walk = Walk::EMPTY;
         walk.started_at = started_at;
         walk.incomplete = incomplete;
         walk.issue = issue;
-        walk.listed.insert("k".into(), Some(1));
+        walk.unavailable = unavailable;
+        walk.listed.insert("k".into());
         walk.complete_roster()
-            .map(|roster| (roster.started_at_ms, roster.listed.len()))
     };
-    assert_eq!(roster(Some(5), false, false), Some((5, 1)));
-    assert_eq!(roster(None, false, false), None, "resumed after a restart");
-    assert_eq!(roster(Some(5), true, false), None, "listing error");
-    assert_eq!(roster(Some(5), false, true), None, "walk issue");
+    assert_eq!(
+        roster(Some(5), false, false, false),
+        Some(BTreeSet::from(["k".into()]))
+    );
+    assert_eq!(
+        roster(None, false, false, false),
+        None,
+        "resumed after a restart"
+    );
+    assert_eq!(roster(Some(5), true, false, false), None, "listing error");
+    assert_eq!(roster(Some(5), false, true, false), None, "walk issue");
+    assert_eq!(roster(Some(5), false, false, true), None, "unavailable");
 }
 
 /// [regress] The page clock is read before its listing. A file written during

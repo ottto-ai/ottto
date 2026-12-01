@@ -3,10 +3,9 @@
 use super::*;
 use crate::snapshots::claude_money_birth_store::location_key;
 use crate::snapshots::claude_request_census::{
-    claude_census_disjointness_complete, claude_census_member_status,
-    settle_claude_request_census_terminal, ClaudeCensusMemberStatus, ClaudeRequestBirth,
-    ClaudeRequestCensus, ClaudeRequestCensusRecord, ClaudeRequestCensusShape,
-    CLAUDE_REQUEST_CENSUS_DERIVATION,
+    claude_census_disjointness_complete, claude_census_member_status, request_hash_counts,
+    ClaudeCensusMemberStatus, ClaudeRequestBirth, ClaudeRequestCensus, ClaudeRequestCensusRecord,
+    ClaudeRequestCensusShape, CLAUDE_REQUEST_CENSUS_DERIVATION,
 };
 const MONEY_WINDOW: &str = "2026-08-02T09:00:00Z";
 
@@ -205,7 +204,7 @@ fn money_retired_ledger_keys_drop_on_load() {
     };
     let before = answers(&index);
     assert_eq!(before.1, ClaudeCensusMemberStatus::Disjoint);
-    let mut loaded = money_load_edited(&index, |json| {
+    let loaded = money_load_edited(&index, |json| {
         let census = &mut json["claude_request_census"];
         let record = census[key].clone();
         for ledger in [
@@ -222,9 +221,14 @@ fn money_retired_ledger_keys_drop_on_load() {
         vec![key.to_owned()]
     );
     assert_eq!(answers(&loaded), before);
-    let counts = settle_claude_request_census_terminal(&mut loaded, &BTreeSet::new(), MONEY_WINDOW);
+    let census = loaded.claude_request_census_for_test();
+    let counts = request_hash_counts(census);
     assert_eq!(
-        (counts.records, counts.hashes, counts.duplicate_hashes),
+        (
+            census.records().count(),
+            census.hash_total(),
+            counts.values().filter(|&&count| count > 1).count(),
+        ),
         (1, 2, 0)
     );
 }
@@ -351,6 +355,55 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     assert_eq!(money_decode_one(partial_birth), None);
 }
 
+/// Close a prepared warm walk with every fixture key observed. The entries
+/// are synthetic; discovery must neither re-read them nor prove them absent.
+fn close_money_census(index: &mut ScanIndex, window: &str) {
+    let root = crate::test_scratch::ScratchDir::canonical("money-census-terminal");
+    let mut scan = OwnedSourceScan::new_with_identity_capture(
+        SnapshotSource::ClaudeCode,
+        &[root.to_path_buf()],
+        std::mem::take(index),
+        window,
+        BACKFILL_WINDOW_DAYS,
+        10,
+        None,
+        &[],
+        false,
+        false,
+    );
+    let observed = scan
+        .index
+        .files
+        .keys()
+        .chain(
+            scan.index
+                .claude_request_census_for_test()
+                .records()
+                .map(|(key, _)| key),
+        )
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    scan.index
+        .traversal
+        .as_mut()
+        .unwrap()
+        .observed_index_keys
+        .extend(observed);
+    loop {
+        match scan.step(None) {
+            OwnedSourceScanStep::Pending(next) => scan = next,
+            OwnedSourceScanStep::Complete {
+                index: next, scan, ..
+            } => {
+                assert!(scan.census_complete);
+                assert_eq!(scan.census_window_end, window);
+                *index = next;
+                break;
+            }
+        }
+    }
+}
+
 /// [money] H1. A holder untouched for more than 35 days keeps every request
 /// id through complete terminals, so it still proves a copy's prefix.
 /// Pipeline counterpart:
@@ -367,7 +420,7 @@ fn holder_older_than_35_days_stays_proven() {
     );
     let before = index.claude_request_census_for_test().clone();
     for window in ["2026-09-08T09:00:00Z", "2027-09-01T00:00:00Z"] {
-        settle_claude_request_census_terminal(&mut index, &BTreeSet::new(), window);
+        close_money_census(&mut index, window);
         assert_eq!(index.claude_request_census_for_test(), &before, "{window}");
     }
     let record = index
@@ -478,7 +531,7 @@ fn held_new_census_survives_restart() {
     let held = index.claude_request_census_for_test().clone();
     let mut restarted = money_load_edited(&index, |_| {});
     assert_eq!(restarted.claude_request_census_for_test(), &held);
-    settle_claude_request_census_terminal(&mut restarted, &BTreeSet::new(), MONEY_WINDOW);
+    close_money_census(&mut restarted, MONEY_WINDOW);
     assert_eq!(restarted.claude_request_census_for_test(), &held);
 }
 
@@ -501,7 +554,7 @@ fn upgrade_with_retired_and_overbudget_records_stays_hashless() {
         });
     });
     for _ in 0..2 {
-        settle_claude_request_census_terminal(&mut loaded, &BTreeSet::new(), MONEY_WINDOW);
+        close_money_census(&mut loaded, MONEY_WINDOW);
         let census = loaded.claude_request_census_for_test();
         assert_eq!(census.len_for_test(), 2);
         assert_eq!(census.hash_total_for_test(), 0);
