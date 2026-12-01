@@ -510,7 +510,7 @@ impl Scope {
         damaged
     }
 
-    /// Recovery and test inspection only. The daily path never hydrates all
+    /// Recovery and test inspection only. A normal run never hydrates all
     /// checkpoints; it holds one changed shard at a time.
     pub(super) fn load_all_shards(&mut self, path: &Path) -> Result<(), ()> {
         let mut all = std::mem::take(&mut self.files);

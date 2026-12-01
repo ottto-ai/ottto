@@ -39,7 +39,10 @@ pub(super) struct LineStats {
     pub(super) prefix_skipped: u64,
     pub(super) bad_lines: u64,
     pub(super) classifier_skipped: u64,
-    pub(super) dropped_calls: u64,
+    /// Calls closed with no result: their turn ended or the history was
+    /// compacted.
+    pub(super) unanswered_calls: u64,
+    /// Codex items with no open call to belong to.
     pub(super) dropped_items: u64,
     /// File names left out of the totals: not display-safe (the tokens
     /// still count, under no file).

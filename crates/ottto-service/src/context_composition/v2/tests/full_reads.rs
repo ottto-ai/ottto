@@ -1,10 +1,27 @@
-//! Full reads: a file rewritten in place waits for the repair budget, and
-//! a full read an earlier build's install left waiting starts at its file's
-//! current end instead (none of those bytes is counted).
+//! Full reads: a file rewritten in place waits for the repair budget, one
+//! larger than the whole budget is admitted by a run that starts with the
+//! whole budget, and a full read an earlier build's install left waiting
+//! starts at its file's current end instead (none of those bytes is counted).
 
 use super::super::checkpoint::{file_identity, stamp, write_packed};
-use super::super::harvest::index_path;
+use super::super::harvest::{cancel_grant, grant, index_path, large_turn, Mode};
 use super::*;
+
+/// Rewrite `path` in place with `records` (a new inode), modified `ago`
+/// before now.
+fn rewrite_aged(path: &Path, records: &[Value], ago: Duration) {
+    rewrite_by_rename(path, records);
+    set_age(path, ago);
+}
+
+fn set_age(path: &Path, ago: Duration) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+}
 
 struct Fixture {
     grows: PathBuf,
@@ -172,13 +189,11 @@ fn waiting_full_reads_drain_newest_first() {
     // Both rewritten in place (new inodes); `older` keeps the older stamp.
     // The newer one is larger: a grant in the wrong order would read the
     // older one and leave no budget for the newer.
-    rewrite_by_rename(&older, &claude_turn(&cwd, now.date(), 3));
-    File::options()
-        .write(true)
-        .open(&older)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
-        .unwrap();
+    rewrite_aged(
+        &older,
+        &claude_turn(&cwd, now.date(), 3),
+        Duration::from_secs(3600),
+    );
     let mut records = claude_turn(&cwd, now.date(), 4);
     records.extend(claude_turn(&cwd, now.date(), 5));
     rewrite_by_rename(&newer, &records);
@@ -284,5 +299,139 @@ fn full_reads_stop_at_their_granted_end() {
         (0, body(&more).len() as u64)
     );
     assert_eq!(v2_rows(&env.scope(Source::Claude).agg), whole_rows(&path));
+    env.cleanup();
+}
+
+/// [regress] The sources share one run's budget, so the source read first can
+/// take part of it. A larger-than-budget file is still admitted when its
+/// agent has the run's turn; the agents take turns by UTC day; while it is
+/// admitted the day stays spent; a run that starts with part of the day's
+/// budget spent leaves it waiting.
+#[test]
+fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
+    fn run(resolver: &mut FolderResolver, repair_left: u64) -> Run<'_> {
+        Run {
+            start_verdicts: Default::default(),
+            state_dir: PathBuf::new(),
+            now: base_now(),
+            deadline: Instant::now() + Duration::from_secs(120),
+            resolver,
+            repair_left,
+            repair_budget: 100,
+            large_turn: (repair_left == 100).then_some(Source::Claude),
+            large_set_aside: None,
+        }
+    }
+    let today = day_of(base_now().date());
+    let turns = [large_turn(today, 0), large_turn(today + 1, 0)];
+    assert!(turns.contains(&Some(Source::Claude)) && turns.contains(&Some(Source::Codex)));
+    assert_eq!(large_turn(today, 1), None);
+    let mut resolver = FolderResolver::default();
+    let mut stats = SourceStats::default();
+    let mut grants = |run: &mut Run<'_>, sizes: &[(Source, u64)]| -> Vec<Mode> {
+        sizes
+            .iter()
+            .map(|&(source, size)| grant(run, &mut stats, source, size))
+            .collect()
+    };
+    let (claude, codex) = (Source::Claude, Source::Codex);
+    let (full, wait) = (Mode::Full, Mode::Forward);
+    let mut day_start = run(&mut resolver, 100);
+    // Not Codex's turn; Claude's larger file is read after Codex took 40;
+    // then nothing more in full that day.
+    let modes = [
+        (codex, 40),
+        (codex, 150),
+        (claude, 150),
+        (claude, 200),
+        (claude, 1),
+    ];
+    assert_eq!(
+        grants(&mut day_start, &modes),
+        [full, wait, full, wait, wait]
+    );
+    // A canceled smaller read gives nothing back while a larger one is
+    // admitted; a canceled larger read gives back its turn and the 60 left.
+    cancel_grant(&mut day_start, codex, 40);
+    assert_eq!(day_start.repair_left, 0);
+    cancel_grant(&mut day_start, claude, 150);
+    assert_eq!(day_start.repair_left, 60);
+    assert_eq!(grants(&mut day_start, &[(claude, 200)]), [full]);
+    assert_eq!(day_start.repair_left, 0);
+    let mut later = run(&mut resolver, 60);
+    assert_eq!(
+        grants(&mut later, &[(claude, 150), (claude, 60)]),
+        [wait, full]
+    );
+    assert_eq!(stats.repair_waiting, 4);
+}
+
+/// [regress] A rewritten file larger than the day's budget restarted at its
+/// end, so its new history was never read. Now the one with the oldest saved
+/// modification time is read whole, first, by a run that starts with the
+/// whole budget, whatever its size or rewrite time; it keeps its share while
+/// it waits, even past the idle cutoff; smaller files fit around it.
+#[test]
+fn larger_than_budget_full_reads_wait_then_read_whole() {
+    let env = Env::new("composition-v2-oversized-full-reads");
+    let now = base_now();
+    let cwd = env.cwd();
+    let paths =
+        ["big_old", "big_new", "small"].map(|name| env.root.join(format!("p/{name}.jsonl")));
+    // Last read: big_old first, then big_new, then small.
+    for ((n, path), hours) in (1..).zip(&paths).zip([3, 2, 1]) {
+        write_records(path, &claude_turn(&cwd, now.date(), n));
+        set_age(path, Duration::from_secs(hours * 3600));
+    }
+    env.run(Source::Claude, now, None);
+    let turns = |first: u32, count: u32| -> Vec<Value> {
+        (first..first + count)
+            .flat_map(|n| claude_turn(&cwd, now.date(), n))
+            .collect()
+    };
+    // big_old is rewritten later and smaller than big_new, yet goes first:
+    // the modification time saved with its last read is older.
+    rewrite_aged(&paths[0], &turns(4, 2), Duration::from_secs(1800));
+    rewrite_aged(&paths[1], &turns(6, 3), Duration::from_secs(3600));
+    rewrite_aged(&paths[2], &turns(9, 1), Duration::ZERO);
+    let sizes = paths.clone().map(|path| fs::metadata(path).unwrap().len());
+    assert!(sizes[0] < sizes[1]);
+    // The two rewrites of several turns are larger than the day's budget.
+    let total = sizes[2] + 1;
+    // Past the idle cutoff for the files' first reads.
+    let run = |day: i64, left: u64| {
+        env.run_budget(
+            Source::Claude,
+            now + time::Duration::days(day),
+            None,
+            (left, total),
+            &mut FolderResolver::default(),
+        )
+    };
+    let waiting = |name: &str| read_index(&env.state, Source::Claude).files[name].waiting;
+    let read = |stats: &SourceStats| {
+        (
+            stats.bytes_repair,
+            stats.files_read,
+            stats.full_read_waiting_files,
+        )
+    };
+    // No budget left: all three wait.
+    assert_eq!(read(&run(13, 0)), (0, 0, 3));
+    // Untouched budget: the larger file with the oldest saved time is read.
+    assert_eq!(read(&run(14, total)), (sizes[0], 1, 2));
+    assert!(!waiting("big_old.jsonl") && waiting("big_new.jsonl") && waiting("small.jsonl"));
+    // Touched budget: the larger file waits, the small one fits.
+    assert_eq!(read(&run(15, total - 1)), (sizes[2], 1, 1));
+    assert!(waiting("big_new.jsonl"));
+    // The next untouched day reads the other larger file whole.
+    let stats = run(16, total);
+    assert_eq!(read(&stats), (sizes[1], 1, 0));
+    assert_eq!(stats.checkpoint_restarts, 0);
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    assert_eq!(
+        v2_rows(&env.scope(Source::Claude).agg),
+        whole_rows_of(&refs)
+    );
     env.cleanup();
 }

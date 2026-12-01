@@ -782,6 +782,24 @@ impl Env {
         repair_left: u64,
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
+        self.run_budget(
+            source,
+            now,
+            capture,
+            (repair_left, REPAIR_BYTES_PER_DAY),
+            resolver,
+        )
+    }
+
+    /// A run with `budget` = (full-read bytes left, the day's whole budget).
+    fn run_budget(
+        &self,
+        source: Source,
+        now: OffsetDateTime,
+        capture: Option<&mut dyn Uploader>,
+        (repair_left, repair_budget): (u64, u64),
+        resolver: &mut dyn ScopeResolver,
+    ) -> SourceStats {
         let mut run = Run {
             start_verdicts: crate::snapshots::start_verdict_store::load(
                 &self.state,
@@ -793,6 +811,9 @@ impl Env {
             deadline: Instant::now() + Duration::from_secs(120),
             resolver,
             repair_left,
+            repair_budget,
+            large_turn: (repair_left == repair_budget && repair_budget > 0).then_some(source),
+            large_set_aside: None,
         };
         let target = capture.map(|capture| UploadTarget {
             uploader: capture,
@@ -1113,6 +1134,9 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             deadline,
             resolver: &mut resolver,
             repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: None,
+            large_set_aside: None,
             start_verdicts: Default::default(),
         };
         let stats = run_source(&mut run, source, std::slice::from_ref(&env.root), None);
@@ -1225,16 +1249,6 @@ fn first_run_is_forward_only_even_for_live_files() {
     env.run(Source::Claude, now + time::Duration::hours(2), None);
     let second = total_tokens(&env.scope(Source::Claude).agg);
     assert_eq!(second * 2, first * 3);
-
-    // Same-day restart: the run gate refuses a second run today.
-    let record = begin_run(&env.state, now).unwrap();
-    assert!(record.is_some());
-    assert!(begin_run(&env.state, now + time::Duration::hours(2))
-        .unwrap()
-        .is_none());
-    assert!(begin_run(&env.state, now + time::Duration::days(1))
-        .unwrap()
-        .is_some());
     env.cleanup();
 }
 
@@ -1767,7 +1781,8 @@ fn changed_days_upload() {
     assert!(rows.iter().all(|row| row["date"] == ymd(later)));
     assert_eq!(capture.payloads[1]["window_start"], ymd(later));
 
-    // A failed upload is retried the next day with the same days.
+    // A failed upload is retried by a later run (here the next day) with the
+    // same days.
     write_records(
         &env.root.join("p/s3.jsonl"),
         &claude_turn(&cwd, later + time::Duration::days(1), 3),
@@ -1867,6 +1882,9 @@ fn scope_key_is_stable_across_worktrees() {
             deadline: Instant::now() + Duration::from_secs(120),
             resolver,
             repair_left: REPAIR_BYTES_PER_DAY,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: Some(Source::Claude),
+            large_set_aside: None,
         };
         run_source(
             &mut run,
@@ -2337,6 +2355,9 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
             deadline: Instant::now() + Duration::from_secs(120),
             resolver: &mut resolver,
             repair_left: REPAIR_BYTES_PER_DAY,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: Some(Source::Claude),
+            large_set_aside: None,
         };
         run_source(&mut run, Source::Claude, std::slice::from_ref(&root), None)
     };
@@ -2348,7 +2369,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
         &claude_turn(&main.to_string_lossy(), now.date(), 1),
     );
     run(now);
-    // Between two daily runs: a worktree is created, used and removed; an
+    // Between two runs: a worktree is created, used and removed; an
     // hourly wake sees it while it exists.
     let worktree = base.join("wt-task");
     git_in(
@@ -2515,9 +2536,28 @@ fn larger_copy_with_the_same_read_bytes_takes_over() {
     env.cleanup();
 }
 
+/// [format] Open calls were capped at 4,096, the oldest dropped. A parse
+/// state as the previous release saved it at that cap loads whole, more calls
+/// open past it, and every call stays until it is answered or closed.
 #[test]
-fn oldest_open_call_is_evicted_first() {
-    let mut state = ParseState::default();
+fn previous_writer_open_calls_load_and_stay_until_closed() {
+    let calls: Vec<Value> = (0..4096)
+        .map(|n| {
+            json!({"id": format!("c{n:05}"), "kind": "command_output",
+                "part": "other_commands", "tool": "exec", "items": [], "seq": n})
+        })
+        .collect();
+    let stored: StoredParse = serde_json::from_value(json!({
+        "session": "s", "open_calls": calls, "call_seq": 4096, "last_call": "c04095",
+    }))
+    .unwrap();
+    let mut state = stored.into_state().unwrap();
+    assert!(state.request1_closed);
+    assert_eq!(
+        (state.open_calls.len(), state.open_calls["c00000"].seq),
+        (4096, 0)
+    );
+    assert_eq!(state.last_call.as_deref(), Some("c04095"));
     let class = || {
         use crate::composition_kinds::{codex_call, Author, LineCtx, Request1};
         codex_call(
@@ -2526,17 +2566,42 @@ fn oldest_open_call_is_evicted_first() {
             "",
         )
     };
-    assert!(!state.open_call("z-first".into(), class()));
-    for n in 0..MAX_OPEN_CALLS - 1 {
-        assert!(!state.open_call(format!("a{n:05}").into(), class()));
+    for n in 4096..5000 {
+        state.open_call(format!("c{n:05}").into(), class());
     }
-    assert!(state.open_call("a-last".into(), class()));
-    assert!(!state.open_calls.contains_key("z-first"));
-    assert!(state.open_calls.contains_key("a00000"));
-    // The order survives a checkpoint.
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
-    assert!(state.open_call("b-next".into(), class()));
-    assert!(!state.open_calls.contains_key("a00000"));
+    assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
+    assert_eq!(state.close_calls(), 5000);
+    assert!(state.open_calls.is_empty() && state.last_call.is_none());
+    assert_eq!(state.call_seq, 5000);
+}
+
+/// [behaviour] A Codex call still open when its turn ends or is aborted is
+/// closed; a late result still counts its tokens, without the call's tool.
+#[test]
+fn codex_turn_end_closes_open_calls() {
+    let dir = scratch("composition-v2-codex-turn-end");
+    let path = dir.join("rollout.jsonl");
+    let call = json!({"type":"response_item","payload":{"type":"function_call","name":"probe","call_id":"c9","arguments":"{}"}});
+    let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"LATE OUTPUT"}});
+    for end in ["task_complete", "turn_aborted"] {
+        let end = json!({"type":"event_msg","payload":{"type":end,"turn_id":"t1"}});
+        let mut answered = codex_sess();
+        answered.extend([call.clone(), output.clone(), end.clone()]);
+        write_records(&path, &answered);
+        let answered = read_whole(Source::Codex, &[&path]);
+        let mut late = codex_sess();
+        late.extend([call.clone(), end, output.clone()]);
+        write_records(&path, &late);
+        let late = read_whole(Source::Codex, &[&path]);
+        assert_eq!(
+            (answered.stats.unanswered_calls, late.stats.unanswered_calls),
+            (0, 1)
+        );
+        assert_eq!(total_tokens(&late.agg), total_tokens(&answered.agg));
+        assert_eq!(late.agg.all_tools.len() + 1, answered.agg.all_tools.len());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -4352,10 +4417,10 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
 
 mod a34;
 
-mod a2;
 mod claude_copies;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
+mod runs;
 mod upload_policy_tests;
