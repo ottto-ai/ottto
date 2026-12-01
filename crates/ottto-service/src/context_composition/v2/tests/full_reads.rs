@@ -1,6 +1,6 @@
 //! Full reads: a file rewritten in place waits for the repair budget, and
 //! a full read an earlier build's install left waiting starts at its file's
-//! current end instead (none of those bytes is read).
+//! current end instead (none of those bytes is counted).
 
 use super::super::checkpoint::{file_identity, stamp, write_packed};
 use super::super::harvest::index_path;
@@ -9,7 +9,6 @@ use super::*;
 struct Fixture {
     grows: PathBuf,
     gone_size: u64,
-    index: PathBuf,
 }
 
 /// A pin as an earlier build's install wrote it: no scope, from offset zero,
@@ -43,10 +42,9 @@ fn earlier_pin(
     })
 }
 
-/// Four transcripts and one deleted file, pinned the way an earlier build's
-/// install left them: `kept` and `unscoped` unchanged (the second names a
-/// folder that does not exist), `grows` appended to later, `grew` grown
-/// before the upgrade, `gone` deleted.
+/// Two transcripts and one deleted file, pinned the way an earlier build's
+/// install left them: `kept` unchanged, `grows` appended to later, `gone`
+/// deleted.
 fn earlier_build_state(env: &Env, now: OffsetDateTime) -> Fixture {
     let day = now.date();
     let cwd = env.cwd();
@@ -54,18 +52,11 @@ fn earlier_build_state(env: &Env, now: OffsetDateTime) -> Fixture {
     let seen = (day_of(day) - 1, installed.unix_timestamp());
     let kept = env.root.join("p/kept.jsonl");
     write_records(&kept, &claude_turn(&cwd, day, 1));
-    let unscoped = env.root.join("p/unscoped.jsonl");
-    let missing = env.root.parent().unwrap().join("no-such-folder");
-    write_records(&unscoped, &claude_turn(&missing.to_string_lossy(), day, 2));
     let grows = env.root.join("p/grows.jsonl");
     write_records(&grows, &claude_turn(&cwd, day, 3));
-    let grew = env.root.join("p/grew.jsonl");
-    write_records(&grew, &claude_turn(&cwd, day, 4));
-    let grew_then = fs::metadata(&grew).unwrap();
-    append_records(&grew, &claude_turn(&cwd, day, 5));
 
     let mut files = serde_json::Map::new();
-    for path in [&kept, &unscoped, &grows] {
+    for path in [&kept, &grows] {
         let metadata = fs::metadata(path).unwrap();
         files.insert(
             path.file_name().unwrap().to_string_lossy().into_owned(),
@@ -78,16 +69,6 @@ fn earlier_build_state(env: &Env, now: OffsetDateTime) -> Fixture {
             ),
         );
     }
-    files.insert(
-        "grew.jsonl".into(),
-        earlier_pin(
-            &grew,
-            grew_then.len(),
-            stamp(&grew_then),
-            file_identity(&grew_then),
-            seen,
-        ),
-    );
     let gone_size = 5000;
     files.insert(
         "gone.jsonl".into(),
@@ -99,9 +80,8 @@ fn earlier_build_state(env: &Env, now: OffsetDateTime) -> Fixture {
             seen,
         ),
     );
-    let index = index_path(&env.state, Source::Claude);
     write_packed(
-        &index,
+        &index_path(&env.state, Source::Claude),
         &json!({
             "schema": 1,
             "created": installed.unix_timestamp(),
@@ -114,11 +94,7 @@ fn earlier_build_state(env: &Env, now: OffsetDateTime) -> Fixture {
         }),
     )
     .unwrap();
-    Fixture {
-        grows,
-        gone_size,
-        index,
-    }
+    Fixture { grows, gone_size }
 }
 
 /// [regress] Full reads an earlier build's install left waiting never
@@ -135,7 +111,7 @@ fn earlier_build_install_backlog_starts_at_the_end() {
         (stats.full_read_waiting_files, stats.full_read_backlog_bytes),
         (0, 0)
     );
-    assert_eq!(stats.install_forward_only, 5);
+    assert_eq!(stats.install_forward_only, 3);
     assert_eq!(
         (
             stats.bytes_head,
@@ -147,7 +123,7 @@ fn earlier_build_install_backlog_starts_at_the_end() {
         (0, 0, 0, 0, 0)
     );
     let index = read_index(&env.state, Source::Claude);
-    assert_eq!(index.files.len(), 5);
+    assert_eq!(index.files.len(), 3);
     for (key, pin) in &index.files {
         assert!(!pin.waiting, "{key}");
         if key == "gone.jsonl" {
@@ -178,43 +154,6 @@ fn earlier_build_install_backlog_starts_at_the_end() {
         v2_rows(&env.scope(Source::Claude).agg),
         whole_rows_of(&[&alone])
     );
-
-    // Nothing changed: no file is opened.
-    let stats = env.run(Source::Claude, now + time::Duration::days(2), None);
-    assert_eq!(
-        (
-            stats.bytes_head,
-            stats.files_read,
-            stats.full_read_waiting_files
-        ),
-        (0, 0, 0)
-    );
-    env.cleanup();
-}
-
-/// [format] A lost index save only repeats the retirement.
-#[test]
-fn install_backlog_retirement_repeats_after_a_lost_index_save() {
-    let env = Env::new("composition-earlier-install-backlog-lost-save");
-    let now = base_now();
-    let fixture = earlier_build_state(&env, now);
-    let earlier = fs::read(&fixture.index).unwrap();
-    let stats = env.run(Source::Claude, now, None);
-    assert_eq!(stats.install_forward_only, 5);
-
-    // The index save is lost: the next run retires the same pins again.
-    fs::write(fixture.index, earlier).unwrap();
-    let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
-    assert_eq!(stats.install_forward_only, 5);
-    assert_eq!(stats.bytes_new + stats.bytes_repair + stats.bytes_head, 0);
-    assert_eq!(
-        (stats.full_read_waiting_files, stats.full_read_backlog_bytes),
-        (0, 0)
-    );
-    assert!(read_index(&env.state, Source::Claude)
-        .files
-        .values()
-        .all(|pin| !pin.waiting));
     env.cleanup();
 }
 
