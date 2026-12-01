@@ -621,13 +621,10 @@ pub(crate) fn setup_snapshot(
 fn setup_snapshot_of(
     collection: Result<Arc<AgentStatusCollection>, LocalApiError>,
 ) -> Option<ottto_protocol::AgentStatusSnapshot> {
-    Some(
-        collection
-            .ok()?
-            .setup_snapshot()?
-            .clone()
-            .redacted_for_backend(),
-    )
+    crate::snapshot_sync::backend_agent_status_rows(std::slice::from_ref(
+        collection.ok()?.setup_snapshot()?,
+    ))
+    .pop()
 }
 
 /// Revalidate the existing local auth-file witness immediately before binding

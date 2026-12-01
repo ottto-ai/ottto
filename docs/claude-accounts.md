@@ -85,8 +85,13 @@ otherwise it is meterless. Its typed quota-access state says whether collection 
 partial, temporarily unavailable, paused, needs reconnection, or needs local
 attention. This lets a dashboard distinguish "already configured and retrying"
 from "not configured" without receiving a config path, slot id, credential
-deadline, token, or local diagnostic payload. A healthy reading for the same
-binding always wins over a failed duplicate slot.
+deadline, token, or local diagnostic payload. The witness names the account by
+its hashes and by the raw provider account and organization ids that the
+slot's own last verified read saw, kept on this Mac only when both hash to that
+exact binding. A login that has no such read yet keeps its witness in local
+status but does not upload it: a pair of hashes the server cannot check against
+raw ids is never sent on its own. A healthy reading for the same binding always
+wins over a failed duplicate slot.
 
 Meter authority and anchor durability are separate. The best coherent meter
 bundle wins in this order: fresh complete, fresh partial, stale complete, stale
