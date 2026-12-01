@@ -1338,6 +1338,7 @@ fn later_opening_verdict_transitions_do_not_reread_counted_bytes() {
     env.cleanup();
 }
 
+/// [behaviour] An install starts every file at its end, live ones included.
 #[test]
 fn first_run_is_forward_only_even_for_live_files() {
     let env = Env::uninstalled("composition-v2-first-run");

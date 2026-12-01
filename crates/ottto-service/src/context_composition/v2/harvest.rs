@@ -19,8 +19,8 @@
 //! was born after the last saved scan started is new and read from its
 //! start; any other file with no pin (or no known birth time) starts at its
 //! current size, counted. A pin an earlier build's install left waiting for a
-//! full read starts at its file's current end, counted the same way; none of
-//! its bytes is read.
+//! full read starts at its file's current end, counted the same way; its
+//! earlier bytes are never counted.
 //!
 //! Bad state is quarantined and counted. On a later run its files restart
 //! at their current ends; no prior generation or transcript history is replayed.
@@ -888,9 +888,11 @@ pub(super) struct SourceStats {
     pub(super) quarantined: u64,
     pub(super) new_files: u64,
     pub(super) dormant_found: u64,
-    /// Files an install or agent reset started at their current end, or a
-    /// pin an earlier build's install left waiting: their earlier bytes are
-    /// never read.
+    /// Files an install or agent reset started at their current end, and
+    /// pins an earlier build's install left waiting (missing files included;
+    /// a lost index save counts them again): their earlier bytes are never
+    /// counted. Retiring those pins lowers the full-read backlog without
+    /// repair bytes.
     pub(super) install_forward_only: u64,
     /// Fresh openings left unread while their snapshot verdict is pending.
     pub(super) verdict_deferred: u64,
@@ -1227,10 +1229,11 @@ fn reconcile_pins(
 }
 
 /// A pin with no scope is never waiting. A full read an earlier build's
-/// install left waiting starts at its file's current end instead (a missing
-/// file keeps its last size), counted as `install_forward_only`. None of its
-/// bytes is read. It runs before any read, so a lost index save only repeats
-/// it.
+/// install left waiting starts at the end of the file found under its key
+/// instead (a missing file keeps its last size), counted as
+/// `install_forward_only`; its earlier bytes are never counted. Nothing is
+/// written before the run's index save: if that save is lost, the next run
+/// retires the pin again at the file's end then.
 fn retire_install_backlog(
     index: &mut Index,
     present: &BTreeMap<String, Found>,
@@ -1242,15 +1245,15 @@ fn retire_install_backlog(
         .filter(|(_, pin)| pin.waiting && pin.scope.is_none())
     {
         pin.waiting = false;
-        pin.start = pin.start.max(pin.size);
-        if let Some(file) = present.get(key) {
-            if file.identity == (pin.dev, pin.ino) {
+        match present.get(key) {
+            Some(file) => {
+                pin.path = file.path.to_string_lossy().into_owned();
+                (pin.dev, pin.ino) = file.identity;
                 pin.start = file.size;
                 pin.size = file.size;
                 pin.mtime = file.stamp;
-            } else {
-                pin.start = pin.start.max(file.size);
             }
+            None => pin.start = pin.start.max(pin.size),
         }
         stats.install_forward_only += 1;
     }

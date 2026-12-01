@@ -198,9 +198,11 @@ fn health_posts_once_per_agent_and_never_retries_within_the_day() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// [behaviour] A run counts waiting full reads and how many days the backlog
+/// grew.
 #[test]
 fn run_counts_waiting_full_reads_and_backlog_growth() {
-    let env = Env::new("composition-a2-backlog");
+    let env = Env::new("composition-repair-backlog");
     let now = base_now();
     let path = whole_file(&env, "a", now);
     env.run(Source::Claude, now, None);

@@ -8,7 +8,6 @@ use super::*;
 
 struct Fixture {
     grows: PathBuf,
-    grew: PathBuf,
     gone_size: u64,
     index: PathBuf,
 }
@@ -117,12 +116,13 @@ fn earlier_build_state(env: &Env, now: OffsetDateTime) -> Fixture {
     .unwrap();
     Fixture {
         grows,
-        grew,
         gone_size,
         index,
     }
 }
 
+/// [regress] Full reads an earlier build's install left waiting never
+/// drained: they now start at the end and none of their bytes is read.
 #[test]
 fn earlier_build_install_backlog_starts_at_the_end() {
     let env = Env::new("composition-earlier-install-backlog");
@@ -157,10 +157,6 @@ fn earlier_build_install_backlog_starts_at_the_end() {
             assert_eq!((pin.start, pin.size), (size, size), "{key}");
         }
     }
-    assert_eq!(
-        index.files["grew.jsonl"].size,
-        fs::metadata(&fixture.grew).unwrap().len()
-    );
 
     // Bytes appended after the upgrade are read, and only those.
     let appended = claude_turn(&env.cwd(), now.date(), 6);
@@ -196,6 +192,7 @@ fn earlier_build_install_backlog_starts_at_the_end() {
     env.cleanup();
 }
 
+/// [format] A lost index save only repeats the retirement.
 #[test]
 fn install_backlog_retirement_repeats_after_a_lost_index_save() {
     let env = Env::new("composition-earlier-install-backlog-lost-save");
@@ -221,6 +218,8 @@ fn install_backlog_retirement_repeats_after_a_lost_index_save() {
     env.cleanup();
 }
 
+/// [behaviour] Rewritten files wait for the repair budget, never dropped,
+/// and are read whole, newest first.
 #[test]
 fn waiting_full_reads_drain_newest_first() {
     let env = Env::new("composition-waiting-full-reads");
@@ -232,6 +231,8 @@ fn waiting_full_reads_drain_newest_first() {
     write_records(&newer, &claude_turn(&cwd, now.date(), 2));
     env.run(Source::Claude, now, None);
     // Both rewritten in place (new inodes); `older` keeps the older stamp.
+    // The newer one is larger: a grant in the wrong order would read the
+    // older one and leave no budget for the newer.
     rewrite_by_rename(&older, &claude_turn(&cwd, now.date(), 3));
     File::options()
         .write(true)
@@ -239,7 +240,9 @@ fn waiting_full_reads_drain_newest_first() {
         .unwrap()
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
         .unwrap();
-    rewrite_by_rename(&newer, &claude_turn(&cwd, now.date(), 4));
+    let mut records = claude_turn(&cwd, now.date(), 4);
+    records.extend(claude_turn(&cwd, now.date(), 5));
+    rewrite_by_rename(&newer, &records);
     let older_size = fs::metadata(&older).unwrap().len();
     let newer_size = fs::metadata(&newer).unwrap().len();
     let run = |day: i64, budget: u64| {
@@ -269,6 +272,8 @@ fn waiting_full_reads_drain_newest_first() {
         (stats.full_read_waiting_files, stats.full_read_backlog_bytes),
         (1, older_size)
     );
+    let index = read_index(&env.state, Source::Claude);
+    assert!(!index.files["newer.jsonl"].waiting && index.files["older.jsonl"].waiting);
     // No budget: still waiting, never dropped.
     let stats = run(3, 0);
     assert_eq!((stats.bytes_repair, stats.files_read), (0, 0));
@@ -296,6 +301,8 @@ fn waiting_full_reads_drain_newest_first() {
     env.cleanup();
 }
 
+/// [behaviour] A full read stops at the size it was granted; bytes appended
+/// meanwhile are read forward by the next run.
 #[test]
 fn full_reads_stop_at_their_granted_end() {
     let env = Env::new("composition-v2-repair-end");
