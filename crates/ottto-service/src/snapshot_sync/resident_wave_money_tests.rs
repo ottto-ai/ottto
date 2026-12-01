@@ -83,6 +83,9 @@ fn final_view(
     progress
         .load_identity(result.snapshots.keys().map(String::as_str))
         .unwrap();
+    // A hint read back from its row carries that row's digest; the compared
+    // value is the hint itself.
+    progress.accepted_identity_buckets.forget_stored_for_test();
     result.accepted_identity_buckets = Some(json!(result
         .snapshots
         .keys()

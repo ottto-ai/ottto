@@ -515,8 +515,17 @@ fn published_with_rows(
         &progress.fresh_context_body_acks,
     );
     page.index.save_fixture(&index_path).unwrap();
+    // Every hint the pass stored, its own sessions' and the seeded ones,
+    // resident through the production on-demand load.
+    let mut sessions = page
+        .scan
+        .snapshots
+        .iter()
+        .map(|item| item.source_session_id.clone())
+        .collect::<Vec<_>>();
+    sessions.extend(["progress-rows-switch", "progress-rows-side-call"].map(String::from));
     progress
-        .load_identity(["progress-rows-switch", "progress-rows-side-call"])
+        .load_identity(sessions.iter().map(String::as_str))
         .unwrap();
     assert!(
         progress.accepted_cache_heads.len() >= 3 && progress.accepted_cache_states.len() >= 3,
@@ -1278,10 +1287,20 @@ fn progress_rows_of_an_earlier_pass_load_unchanged_and_restart_quietly() {
             let path = session.path();
             let marker = rows(path).import.expect("the first rows' marker");
             let (index, mut loaded) = load(source, path).unwrap();
+            let names = serde_json::to_value(&written.accepted_identity_buckets)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            if source == SnapshotSource::ClaudeCode {
+                assert!(names.len() > 2, "the pass's own sessions hold hints too");
+            }
             loaded
-                .load_identity(["progress-rows-switch", "progress-rows-side-call"])
+                .load_identity(names.iter().map(String::as_str))
                 .unwrap();
-            for name in ["progress-rows-switch", "progress-rows-side-call"] {
+            for name in names.iter().map(String::as_str) {
                 let hint = |progress: &SnapshotUploadProgress| {
                     let hint = progress.accepted_identity_buckets.get(name);
                     serde_json::to_value(hint.expect("a hint under the bound key")).unwrap()
