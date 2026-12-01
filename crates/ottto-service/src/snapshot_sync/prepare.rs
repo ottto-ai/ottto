@@ -543,18 +543,6 @@ pub(crate) fn resumed_prefix_upload_context(context: String, enabled: bool) -> S
     }
 }
 
-/// Keep capability-qualified ACK contexts in the loader's 64-hex domain.
-pub(crate) fn copy_unproven_upload_context(context: String, enabled: bool) -> String {
-    if enabled {
-        format!(
-            "{:x}",
-            Sha256::digest(format!("{context}:copy_unproven:v1"))
-        )
-    } else {
-        context
-    }
-}
-
 /// The replay generation of a cycle (pure; shared as above).
 pub(super) fn cycle_replay_generation(
     source: SnapshotSource,
@@ -917,11 +905,8 @@ pub(super) fn prepare_sync_source_inner(
     );
     let base_upload_context = upload_context.clone();
     let claude = source == SnapshotSource::ClaudeCode;
-    let copy_unproven_enabled =
-        claude && activity_hint.copy_unproven_contract.as_deref() == Some("copy_unproven:v1");
     // Context adoption invalidates stale pending pages on capability downgrade.
     let upload_context = resumed_prefix_upload_context(upload_context, claude);
-    let upload_context = copy_unproven_upload_context(upload_context, copy_unproven_enabled);
     let destination_index_path = snapshot_destination_scoped_index_path(
         &snapshot_index_path(support_dir, source),
         &upload_destination_namespace,
@@ -983,7 +968,6 @@ pub(super) fn prepare_sync_source_inner(
     }
     continuation::observe(source, &upload_context, upload_policy);
     activate_source_upload_context(source, upload_context, &mut index, &mut upload_progress);
-    index.copy_unproven_enabled = copy_unproven_enabled;
     index.set_copy_prefix_base_upload_context(claude.then_some(base_upload_context));
     index.note_upload_context_inputs(
         source,
@@ -991,7 +975,6 @@ pub(super) fn prepare_sync_source_inner(
             &policy_bytes,
             checkpoint_namespace.as_deref(),
             cache_observations_enabled,
-            copy_unproven_enabled,
             claude,
         ),
         upload_policy,

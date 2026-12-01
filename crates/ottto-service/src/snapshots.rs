@@ -387,7 +387,7 @@ use wire::{
     SCAN_INDEX_SCHEMA_VERSION, SNAPSHOT_ACCEPTED_LEDGER_VERSION,
 };
 pub use wire::{
-    AccountSource, ClaudeRemovedUsage, CopyUnprovenCounts, SessionAccountEvidence, SessionArtifact,
+    AccountSource, ClaudeRemovedUsage, SessionAccountEvidence, SessionArtifact,
     SnapshotActivityCount, SnapshotActivitySummary, SnapshotBatchRequest, SnapshotCapabilityBucket,
     SnapshotCapabilityCount, SnapshotCost, SnapshotIdentityPart, SnapshotItem, SnapshotModelUsage,
     SnapshotOrigin, SnapshotProvenance, SnapshotRequestEvidence, SnapshotSemanticEnvelope,
@@ -1072,6 +1072,7 @@ use sources::claude::desktop_titles::{
     ClaudeDesktopTitleIndexEntry, ClaudeTitleMetadata,
 };
 
+pub(crate) use scan::accumulator::PlacedClaudeUsage;
 #[cfg(test)]
 use scan::accumulator::SELECTOR_CONTEXT_ALLOWED;
 use scan::accumulator::{
@@ -1080,7 +1081,6 @@ use scan::accumulator::{
     ActivityCallTool, BucketRowAccumulator, CodexOwnershipBoundary, RowKey, SelectorCapture,
     SelectorHashes, SnapshotAccumulator, UsageBucketState, CODEX_THREAD_TIER,
 };
-pub(crate) use scan::accumulator::{copy_unproven_selector_hash, PlacedClaudeUsage};
 
 use scan::entry::{codex_census_walk_pending, codex_frozen_census_valid, CodexParentUnresolvable};
 #[cfg(test)]

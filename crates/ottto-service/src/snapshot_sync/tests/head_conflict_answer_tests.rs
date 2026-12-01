@@ -75,8 +75,6 @@ pub(super) fn empty_ack() -> SnapshotBatchResponse {
     SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: 0,
-        sessions_reconciled: 0,
-        session_ids: Vec::new(),
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -1078,7 +1076,7 @@ fn healthy_sessions_send_the_unchanged_wire_and_keep_no_challenge() {
     );
     let reserved = identity_cache_wire_reserve(&item, &progress, false);
     let mut projected = item.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, &progress, true, false);
+    prepare_snapshot_cache_for_upload(&mut projected, &progress, true);
     attach_head_conflict_answers(
         std::slice::from_mut(&mut projected),
         &progress,
@@ -1689,7 +1687,7 @@ fn full_replacement_marks_only_the_owed_empty_state_answer() {
         .insert(key.clone(), stale_head());
     let reserved = identity_cache_wire_reserve(&item, &reserving, true);
     let mut projected = item.clone();
-    prepare_snapshot_cache_for_upload(&mut projected, &reserving, true, false);
+    prepare_snapshot_cache_for_upload(&mut projected, &reserving, true);
     attach_head_conflict_answers(
         std::slice::from_mut(&mut projected),
         &reserving,
@@ -1866,7 +1864,7 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
     let stored = std::cell::RefCell::new(server_state.clone());
     let project = |progress: &SnapshotUploadProgress, item: &SnapshotItem| {
         let mut sent = item.clone();
-        prepare_snapshot_cache_for_upload(&mut sent, progress, true, true);
+        prepare_snapshot_cache_for_upload(&mut sent, progress, true);
         sent
     };
     let refusals = || {
@@ -2060,9 +2058,7 @@ fn headed_is_not_patch_ack_and_only_exact_with_head_retires() {
     let head = "e".repeat(64);
     let mut progress = super::tests::class_split_tests::fresh_progress();
     owe_w1(&mut progress, &w1);
-    progress
-        .record_pending_cache_head(&w1, &cache_head_file_groups(&index), true)
-        .unwrap();
+    progress.record_pending_cache_head(&w1, &cache_head_file_groups(&index), true);
     w0_page(&mut progress, &w1, true, |item| {
         unchanged(item, Some(&head))
     });
@@ -2148,7 +2144,7 @@ fn source_and_money_equivalence() {
 
     let mut pi = w1.clone();
     let progress = fresh_progress();
-    prepare_snapshot_cache_for_upload(&mut pi, &progress, false, false);
+    prepare_snapshot_cache_for_upload(&mut pi, &progress, false);
     assert!(pi.cache_observations.is_none() && pi.cache_base_head_etag.is_none());
     assert_eq!(snapshot_upload_batch_class(&pi), 0, "no CAS");
 }

@@ -145,7 +145,7 @@ fn drain_from(
                 && crate::snapshot_sync::evidence_chunks_for_test() - chunks_before > 1,
         );
         page.finish();
-        let sent = under_required_cas(&page.scan.snapshots, &progress);
+        let sent = under_cas(&page.scan.snapshots, &progress);
         if restart && pages == 2 && !sent.is_empty() {
             // Refuse one paced page, then retry its unchanged owed bodies at
             // the upload deadline through the existing exact-ACK uploader.
@@ -515,7 +515,7 @@ fn resident_wave_held_money_survives_refusal_not_stored_partial_and_ack_crash() 
             assert!(page.scan.charge_deferred);
             page.enrich(&c);
             page.finish();
-            let offered = under_required_cas(&page.scan.snapshots, &progress);
+            let offered = under_cas(&page.scan.snapshots, &progress);
             assert!(
                 !offered.is_empty(),
                 "the ACK control must send a native body"
@@ -535,7 +535,6 @@ fn resident_wave_held_money_survives_refusal_not_stored_partial_and_ack_crash() 
                     {
                         let mut refused = response.accepted_entities.remove(at);
                         response.accepted -= 1;
-                        response.sessions_reconciled -= 1;
                         refused.head_challenge = refused.head_etag.take().map(|_| "c".repeat(64));
                         response.conflict_entities.push(refused);
                     }

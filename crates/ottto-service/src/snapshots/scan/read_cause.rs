@@ -169,7 +169,7 @@ mod tests {
             (
                 R::UploadContext,
                 |index| {
-                    let inputs = || UploadContextInputs::new(b"{}", None, false, false, true);
+                    let inputs = || UploadContextInputs::new(b"{}", None, false, true);
                     index.activate_upload_context("b".repeat(64));
                     index.note_upload_context_inputs(
                         SnapshotSource::ClaudeCode,
@@ -315,10 +315,11 @@ mod tests {
         index.activate_upload_context("f".repeat(64));
         index.note_upload_context_inputs(
             SnapshotSource::Codex,
-            UploadContextInputs::new(b"{}", None, false, true, true),
+            UploadContextInputs::new(b"{}", None, false, true),
             SnapshotUploadPolicy::default(),
         );
         let new = serde_json::to_value(&index.upload_context_proof).unwrap();
         assert!(new.get("direction").is_none());
+        assert_eq!(new["inputs"]["copy_contract"], false);
     }
 }

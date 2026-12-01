@@ -73,9 +73,6 @@ pub(crate) fn snapshot_semantic_component_hashes(
     if let Some(value) = item.resolver_conflict_count {
         ownership.insert("resolver_conflict_count".into(), json!(value));
     }
-    if let Some(value) = item.copy_unproven_counts {
-        usage_accounting["copy_unproven_counts"] = json!(value);
-    }
     if !ownership.is_empty() {
         usage_accounting["request_ownership"] = Value::Object(ownership);
     }

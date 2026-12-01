@@ -282,13 +282,7 @@ impl HistoryFixture {
         exclude_held_effective_body_witness_revision(&mut index, &scan.snapshots, &disposition);
         let proof_corrections =
             index.capture_claude_proof_corrections(&mut scan, &disposition, |snapshot| {
-                effective_snapshot_upload_body_witness(
-                    snapshot,
-                    &progress,
-                    false,
-                    false,
-                    &disposition,
-                )
+                effective_snapshot_upload_body_witness(snapshot, &progress, false, &disposition)
             });
         let corrections = cutoff_corrections.len() + proof_corrections.len();
         finalize_scan_after_policy_with_body_witness(
@@ -296,13 +290,7 @@ impl HistoryFixture {
             &mut scan,
             &mut index,
             |snapshot| {
-                effective_snapshot_upload_body_witness(
-                    snapshot,
-                    &progress,
-                    false,
-                    false,
-                    &disposition,
-                )
+                effective_snapshot_upload_body_witness(snapshot, &progress, false, &disposition)
             },
         );
         let holds = LocalHoldSettlement::classify(

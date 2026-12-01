@@ -13,8 +13,6 @@ fn cache_event_ack_restart_correction_and_missing_proof() {
     let mut response = crate::snapshot_client::SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: 1,
-        sessions_reconciled: 1,
-        session_ids: Vec::new(),
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -408,8 +406,6 @@ fn account_ack_retry_checkpoints_released_witness_then_becomes_noop() {
         let response = crate::snapshot_client::SnapshotBatchResponse {
             conflict_rescans: Default::default(),
             accepted: 1,
-            sessions_reconciled: 0,
-            session_ids: Vec::new(),
             disabled: false,
             disabled_reason: None,
             entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.to_string()),
@@ -676,8 +672,6 @@ fn same_replay_generation_restores_cleared_conflict_progress_until_retry() {
             Ok(crate::snapshot_client::SnapshotBatchResponse {
                 conflict_rescans: Default::default(),
                 accepted: 0,
-                sessions_reconciled: 0,
-                session_ids: Vec::new(),
                 disabled: false,
                 disabled_reason: None,
                 entity_ack_contract: Some(
@@ -1077,8 +1071,6 @@ fn entity_ack_response(count: u64) -> crate::snapshot_client::SnapshotBatchRespo
     crate::snapshot_client::SnapshotBatchResponse {
         conflict_rescans: Default::default(),
         accepted: count,
-        sessions_reconciled: count,
-        session_ids: Vec::new(),
         disabled: false,
         disabled_reason: None,
         entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -1266,8 +1258,6 @@ fn entity_ack_rejection_counts_one_poison_after_durable_quarantine() {
             Ok(crate::snapshot_client::SnapshotBatchResponse {
                 conflict_rescans: Default::default(),
                 accepted: 1,
-                sessions_reconciled: 1,
-                session_ids: Vec::new(),
                 disabled: false,
                 disabled_reason: None,
                 entity_ack_contract: Some(
@@ -1553,8 +1543,6 @@ fn entity_ack_rejection_is_not_counted_before_quarantine_persists() {
             Ok(crate::snapshot_client::SnapshotBatchResponse {
                 conflict_rescans: Default::default(),
                 accepted: 0,
-                sessions_reconciled: 0,
-                session_ids: Vec::new(),
                 disabled: false,
                 disabled_reason: None,
                 entity_ack_contract: Some(
