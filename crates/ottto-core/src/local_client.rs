@@ -1,16 +1,9 @@
 use crate::{OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV};
-#[cfg(unix)]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ottto_protocol::{LocalControlRequest, LocalControlResponse};
-use std::io;
-#[cfg(unix)]
-use std::io::{Read, Write};
-#[cfg(unix)]
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Read/write bound for ordinary control-socket commands. These reply quickly,
@@ -208,7 +201,7 @@ pub fn default_socket_path() -> PathBuf {
 
 #[cfg(unix)]
 pub fn request_unix_socket(
-    path: &Path,
+    path: &std::path::Path,
     request: &LocalControlRequest,
 ) -> Result<LocalControlResponse> {
     request_unix_socket_with_timeout(path, request, LOCAL_CONTROL_SOCKET_TIMEOUT)
@@ -222,11 +215,49 @@ pub fn request_unix_socket(
 /// avoid kickstarting a daemon that is merely busy.
 #[cfg(unix)]
 pub fn request_unix_socket_with_timeout(
-    path: &Path,
+    path: &std::path::Path,
     request: &LocalControlRequest,
     timeout: Duration,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
-    exchange(path, request, ExchangeTimeout::PerCall(timeout))
+    use std::os::unix::net::UnixStream;
+
+    // A failure to connect means the daemon is not accepting connections; an
+    // autostart is the right recovery for it.
+    let mut stream = UnixStream::connect(path)
+        .with_context(|| format!("connect socket {}", path.display()))
+        .map_err(LocalRequestError::Connect)?;
+
+    // Once connected, every remaining step (timeout setup, write, read, parse)
+    // is a transport failure: the daemon is alive, so a read timeout means it is
+    // busy, not absent.
+    let mut stage = LocalRequestStage::Write;
+    let mut exchange = || -> Result<LocalControlResponse> {
+        stream
+            .set_write_timeout(Some(timeout))
+            .with_context(|| format!("set socket write timeout {}", path.display()))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .with_context(|| format!("set socket read timeout {}", path.display()))?;
+        let request = serde_json::to_vec(request)?;
+        stream
+            .write_all(&request)
+            .with_context(|| format!("write socket request {}", path.display()))?;
+        stream
+            .shutdown(Shutdown::Write)
+            .with_context(|| format!("finish socket request {}", path.display()))?;
+
+        stage = LocalRequestStage::Read;
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .with_context(|| format!("read socket response {}", path.display()))?;
+        stage = LocalRequestStage::Parse;
+        serde_json::from_str(&response)
+            .with_context(|| format!("parse socket response {}", path.display()))
+    };
+
+    let result = exchange();
+    result.map_err(|error| LocalRequestError::Transport(stage, error))
 }
 
 /// Like [`request_unix_socket_with_timeout`], but the whole exchange (connect, write, then read)
@@ -243,130 +274,101 @@ pub fn request_unix_socket_with_timeout(
 /// loop is momentarily behind would otherwise look like one that is not running.
 #[cfg(unix)]
 pub fn request_unix_socket_until(
-    path: &Path,
+    path: &std::path::Path,
     request: &LocalControlRequest,
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
-    exchange(
-        path,
-        request,
-        ExchangeTimeout::Until(deadline, REFUSED_CONNECT_RETRY),
-    )
+    request_unix_socket_until_retrying(path, request, deadline, REFUSED_CONNECT_RETRY)
 }
 
 /// [`request_unix_socket_until`] with no retry of a refused connect, for callers that already
 /// poll a starting daemon (the autostart boot loop) and must not add a window to every probe.
 #[cfg(unix)]
 pub fn request_unix_socket_until_once(
-    path: &Path,
+    path: &std::path::Path,
     request: &LocalControlRequest,
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
-    exchange(
-        path,
-        request,
-        ExchangeTimeout::Until(deadline, Duration::ZERO),
-    )
+    request_unix_socket_until_retrying(path, request, deadline, Duration::ZERO)
 }
 
 #[cfg(unix)]
-enum ExchangeTimeout {
-    PerCall(Duration),
-    Until(Instant, Duration),
-}
-
-#[cfg(unix)]
-fn exchange(
-    path: &Path,
+fn request_unix_socket_until_retrying(
+    path: &std::path::Path,
     request: &LocalControlRequest,
-    timeout: ExchangeTimeout,
+    deadline: Instant,
+    refused_retry: Duration,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
-    use std::io::ErrorKind::{Interrupted, NotConnected, TimedOut, WouldBlock, WriteZero};
+    use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
 
-    let mut stream = match timeout {
-        ExchangeTimeout::PerCall(_) => UnixStream::connect(path).map_err(anyhow::Error::from),
-        ExchangeTimeout::Until(deadline, retry) => connect_until_accepting(path, deadline, retry),
-    }
-    .with_context(|| format!("connect socket {}", path.display()))
-    .map_err(LocalRequestError::Connect)?;
-    let retryable = |kind| matches!(kind, Interrupted | WouldBlock | TimedOut);
+    let mut stream: UnixStream = connect_until_accepting(path, deadline, refused_retry)
+        .with_context(|| format!("connect socket {}", path.display()))
+        .map_err(LocalRequestError::Connect)?;
+    let retryable = |kind: ErrorKind| {
+        matches!(
+            kind,
+            ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+        )
+    };
+    let left = || time_left(deadline, "");
     let mut stage = LocalRequestStage::Write;
-    let mut round_trip = || -> Result<LocalControlResponse> {
-        let deadline = match timeout {
-            ExchangeTimeout::PerCall(timeout) => {
-                stream
-                    .set_write_timeout(Some(timeout))
-                    .with_context(|| format!("set socket write timeout {}", path.display()))?;
-                stream
-                    .set_read_timeout(Some(timeout))
-                    .with_context(|| format!("set socket read timeout {}", path.display()))?;
-                None
-            }
-            ExchangeTimeout::Until(deadline, _) => {
-                // Set the read backstop before the daemon can answer. After the peer closes,
-                // XNU can refuse setsockopt with EINVAL even with the answer still unread.
-                stream.set_read_timeout(Some(time_left(deadline, "")?))?;
-                Some(deadline)
-            }
-        };
+    let mut exchange = || -> Result<LocalControlResponse> {
+        // The only read timeout, set before the daemon can answer: a backstop, since each read
+        // below starts only once `poll` reports something to read. Never set after the daemon
+        // may have answered: when it closes, XNU marks this socket unable to send or receive and
+        // refuses `setsockopt` with EINVAL, even with the answer still unread, so a per-read
+        // timeout failed answers that a fast daemon had sent in full.
+        stream.set_read_timeout(Some(left()?))?;
         let request = serde_json::to_vec(request)?;
-        let write_context = || format!("write socket request {}", path.display());
-        if let Some(deadline) = deadline {
-            let mut remaining = request.as_slice();
-            while !remaining.is_empty() {
-                // The daemon answers once it has the whole request.
-                stream.set_write_timeout(Some(time_left(deadline, "")?))?;
-                let error = match stream.write(remaining) {
-                    Ok(0) => io::Error::from(WriteZero),
-                    Ok(written) => {
-                        remaining = &remaining[written..];
-                        continue;
-                    }
-                    Err(error) if retryable(error.kind()) => continue,
-                    Err(error) => error,
-                };
-                return Err(error).with_context(write_context);
+        let mut sent = 0;
+        while sent < request.len() {
+            // Safe to set: the daemon answers only once it has the whole request.
+            stream.set_write_timeout(Some(left()?))?;
+            match stream.write(&request[sent..]) {
+                Ok(0) => {
+                    return Err(io::Error::from(ErrorKind::WriteZero))
+                        .with_context(|| format!("write socket request {}", path.display()));
+                }
+                Ok(written) => sent += written,
+                // A timed-out call loops back to `left`, which ends the exchange at the deadline.
+                Err(error) if retryable(error.kind()) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("write socket request {}", path.display()))
+                }
             }
-        } else {
-            stream.write_all(&request).with_context(write_context)?;
         }
         match stream.shutdown(Shutdown::Write) {
-            // The daemon answered and closed first. The deadline path reads that answer below.
-            Err(error) if deadline.is_some() && error.kind() == NotConnected => {}
+            // The daemon parsed the request, answered and closed first; its answer is read below.
+            Err(error) if error.kind() == ErrorKind::NotConnected => {}
             other => {
                 other.with_context(|| format!("finish socket request {}", path.display()))?;
             }
         }
         stage = LocalRequestStage::Read;
-        let read_context = || format!("read socket response {}", path.display());
-        let response = if let Some(deadline) = deadline {
-            let mut response = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                poll_until(stream.as_raw_fd(), libc::POLLIN, deadline, "")
-                    .with_context(read_context)?;
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => response.extend_from_slice(&chunk[..read]),
-                    Err(error) if retryable(error.kind()) => {}
-                    Err(error) => return Err(error).with_context(read_context),
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            poll_until(stream.as_raw_fd(), libc::POLLIN, deadline, "")
+                .with_context(|| format!("read socket response {}", path.display()))?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => response.extend_from_slice(&chunk[..read]),
+                Err(error) if retryable(error.kind()) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("read socket response {}", path.display()))
                 }
             }
-            response
-        } else {
-            let mut response = String::new();
-            stream
-                .read_to_string(&mut response)
-                .with_context(read_context)?;
-            response.into_bytes()
-        };
+        }
         stage = LocalRequestStage::Parse;
         serde_json::from_slice(&response)
             .with_context(|| format!("parse socket response {}", path.display()))
     };
 
-    let result = round_trip();
+    let result = exchange();
     result.map_err(|error| LocalRequestError::Transport(stage, error))
 }
 
@@ -392,7 +394,7 @@ const REFUSED_CONNECT_RETRY: Duration = Duration::from_secs(3);
 /// the window has closed.
 #[cfg(unix)]
 fn connect_until_accepting(
-    path: &Path,
+    path: &std::path::Path,
     deadline: Instant,
     refused_retry: Duration,
 ) -> Result<std::os::unix::net::UnixStream> {
@@ -435,7 +437,10 @@ fn connect_until_accepting(
 ///   room. An in-progress connect is polled until it completes or the deadline passes. The
 ///   returned stream is blocking again.
 #[cfg(unix)]
-fn connect_until(path: &Path, deadline: Instant) -> Result<std::os::unix::net::UnixStream> {
+fn connect_until(
+    path: &std::path::Path,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
@@ -623,7 +628,7 @@ fn wait_connected(fd: std::os::fd::RawFd, deadline: Instant) -> Result<()> {
 
 #[cfg(not(unix))]
 pub fn request_unix_socket(
-    path: &Path,
+    path: &std::path::Path,
     _request: &LocalControlRequest,
 ) -> Result<LocalControlResponse> {
     anyhow::bail!("unix socket transport is not supported: {}", path.display())
@@ -631,7 +636,7 @@ pub fn request_unix_socket(
 
 #[cfg(not(unix))]
 pub fn request_unix_socket_with_timeout(
-    path: &Path,
+    path: &std::path::Path,
     _request: &LocalControlRequest,
     _timeout: Duration,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
@@ -643,7 +648,7 @@ pub fn request_unix_socket_with_timeout(
 
 #[cfg(not(unix))]
 pub fn request_unix_socket_until(
-    _path: &Path,
+    _path: &std::path::Path,
     _request: &LocalControlRequest,
     _deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
@@ -654,7 +659,7 @@ pub fn request_unix_socket_until(
 
 #[cfg(not(unix))]
 pub fn request_unix_socket_until_once(
-    path: &Path,
+    path: &std::path::Path,
     request: &LocalControlRequest,
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
