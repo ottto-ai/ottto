@@ -1998,7 +1998,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                         }
                         "bounded_sweep_unsettled_causes" => {
                             index.bounded_sweep_unsettled_causes = self
-                                .census(value, "bounded_sweep_unsettled_causes")?
+                                .strict_index(value, "bounded_sweep_unsettled_causes")?
                                 .bounded_sweep_unsettled_causes
                         }
                         "traversal" => index.traversal = self.typed(value)?,
@@ -2303,19 +2303,28 @@ impl<R: BufRead + Seek> Decoder<R> {
                 Ok(ClaudeRequestCensus::default())
             };
         }
-        self.reader.seek(SeekFrom::Start(span.start))?;
         if self.persistence_map {
+            self.reader.seek(SeekFrom::Start(span.start))?;
             return claude_request_census::decode_persistence_census(
                 (&mut self.reader).take(span.len),
             )
             .map_err(|_| Error::Refused("incomplete persistence census"));
         }
-        let reader = std::io::Cursor::new(br#"{"files":{},"claude_request_census":"#)
+        self.strict_index(span, "claude_request_census")
+            .map(|index| index.claude_request_census)
+    }
+    /// Decodes one top-level field through the strict index decoder; a
+    /// resource-limited span reads as the default.
+    fn strict_index(&mut self, span: Span, field: &str) -> std::result::Result<ScanIndex, Error> {
+        if span.resource {
+            return Ok(ScanIndex::default());
+        }
+        self.reader.seek(SeekFrom::Start(span.start))?;
+        let prefix = format!("{{\"files\":{{}},\"{field}\":");
+        let reader = std::io::Cursor::new(prefix)
             .chain((&mut self.reader).take(span.len))
             .chain(std::io::Cursor::new(b"}"));
-        claude_request_census::decode_index(reader)
-            .map(|index| index.claude_request_census)
-            .map_err(|_| Error::Refused("census decode"))
+        claude_request_census::decode_index(reader).map_err(|_| Error::Refused("census decode"))
     }
 }
 
