@@ -85,7 +85,7 @@ fn held_validation_rejection_prunes_old_accepted_revisions_from_progress() {
     let mut progress = test_upload_progress();
     let scratch = crate::test_scratch::ScratchDir::new("poison-revision-retirement");
     let index_path = scratch.join("index.json");
-    let progress_path = scratch.join("progress.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let mut index = ScanIndex::default();
     index.save_fixture(&index_path).unwrap();
     progress.save_fixture(&progress_path).unwrap();
@@ -129,7 +129,7 @@ fn held_validation_rejection_prunes_old_accepted_revisions_from_progress() {
         )
         .expect("held validation rejection preserves accepted siblings");
 
-        progress = SnapshotUploadProgress::load(
+        progress = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &progress.destination_namespace_hash,
             test_quarantine_witness(),
@@ -203,20 +203,13 @@ fn snapshot_upload_progress_resets_when_relay_device_changes() {
         .save_fixture(&path)
         .expect("save account A progress");
 
-    let rebuilt = SnapshotUploadProgress::load(&path, &namespace_b, test_quarantine_witness())
-        .expect("mismatched ledger is quarantined and rebuilt");
+    let rebuilt =
+        SnapshotUploadProgress::load_fixture(&path, &namespace_b, test_quarantine_witness())
+            .expect("another destination's ledger starts empty");
     assert_eq!(rebuilt.destination_namespace_hash, namespace_b);
     assert!(
-        !path.exists(),
-        "invalid live ledger moved out of the active path"
-    );
-    assert_eq!(
-        std::fs::read_dir(&root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains("corrupt"))
-            .count(),
-        1
+        !rebuilt.records_server_attested_upload(),
+        "account A's ACKs are not account B's"
     );
     let _ = std::fs::remove_dir_all(root);
     crate::snapshots::state_v2::close_removed_routes_for_test();
@@ -225,18 +218,18 @@ fn snapshot_upload_progress_resets_when_relay_device_changes() {
 #[test]
 fn snapshot_upload_progress_compare_and_swap_rejects_stale_writer() {
     let root = test_dir("snapshot-upload-progress-cas");
-    let path = root.join("progress-v2.json");
+    let path = root.join("codex-scan-index-upload-progress.json");
     let namespace = format!("{:064x}", 42);
     let mut initial = SnapshotUploadProgress::new(namespace, test_quarantine_witness());
     initial.save_fixture(&path).expect("initial progress");
 
-    let mut stale = SnapshotUploadProgress::load(
+    let mut stale = SnapshotUploadProgress::load_fixture(
         &path,
         &initial.destination_namespace_hash,
         test_quarantine_witness(),
     )
     .expect("stale view");
-    let mut winner = SnapshotUploadProgress::load(
+    let mut winner = SnapshotUploadProgress::load_fixture(
         &path,
         &initial.destination_namespace_hash,
         test_quarantine_witness(),
@@ -248,7 +241,7 @@ fn snapshot_upload_progress_compare_and_swap_rejects_stale_writer() {
     stale
         .save_fixture(&path)
         .expect_err("stale upload progress must not clobber winner");
-    let observed = SnapshotUploadProgress::load(
+    let observed = SnapshotUploadProgress::load_fixture(
         &path,
         &initial.destination_namespace_hash,
         test_quarantine_witness(),
@@ -260,160 +253,11 @@ fn snapshot_upload_progress_compare_and_swap_rejects_stale_writer() {
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
-#[test]
-fn snapshot_upload_progress_stale_clear_cannot_delete_winner() {
-    let root = test_dir("snapshot-upload-progress-clear-cas");
-    let path = root.join("progress-v2.json");
-    let namespace = format!("{:064x}", 43);
-    let mut initial = SnapshotUploadProgress::new(namespace, test_quarantine_witness());
-    initial.save_fixture(&path).expect("initial progress");
-    let stale = SnapshotUploadProgress::load(
-        &path,
-        &initial.destination_namespace_hash,
-        test_quarantine_witness(),
-    )
-    .expect("stale view");
-    let mut winner = stale.clone();
-    winner.record(["c".repeat(64).as_str()]);
-    winner
-        .save_fixture(&path)
-        .expect("winner advances generation");
-
-    stale
-        .clear(&path)
-        .expect_err("stale clear cannot delete a newer checkpoint");
-    assert!(path.exists());
-    winner.clear(&path).expect("winning generation clears");
-    assert!(!path.exists());
-    let _ = std::fs::remove_dir_all(root);
-    crate::snapshots::state_v2::close_removed_routes_for_test();
-}
-
-/// [money] The narrow CAS decode refuses a changed schema or namespace,
-/// leaving the file and generation unchanged, and merges quarantine claims
-/// only into records it holds, as from a full decode (disk-only stays out).
-#[test]
-fn snapshot_upload_progress_cas_stamps_and_quarantine_overlap() {
-    let root = test_dir("snapshot-upload-progress-cas-stamps");
-    let path = root.join("progress-v2.json");
-    let namespace = format!("{:064x}", 44);
-    let mut progress = SnapshotUploadProgress::new(namespace, test_quarantine_witness());
-    progress.quarantine_body(&"a".repeat(64), &"b".repeat(64));
-    progress.save_fixture(&path).expect("initial progress");
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let generation = progress.generation;
-    for (field, value) in [
-        (
-            "schema_version",
-            serde_json::json!(SNAPSHOT_UPLOAD_PROGRESS_SCHEMA_VERSION - 1),
-        ),
-        (
-            "destination_namespace_hash",
-            serde_json::json!("d".repeat(64)),
-        ),
-    ] {
-        let mut disk = saved.clone();
-        disk[field] = value;
-        let bytes = serde_json::to_vec_pretty(&disk).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        progress.save_fixture(&path).expect_err(field);
-        assert_eq!(progress.generation, generation, "{field}");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{field}");
-    }
-    let mut disk = saved;
-    let records = &mut disk["quarantined_fingerprints"];
-    let contract = records["a".repeat(64)]["reconstruction_contract"]
-        .as_u64()
-        .unwrap();
-    records["a".repeat(64)]["reconstruction_contract"] = serde_json::json!(contract + 1);
-    records["a".repeat(64)]["contract_retry_claims"] = serde_json::json!(1);
-    let disk_only = records["a".repeat(64)].clone();
-    records["c".repeat(64)] = disk_only;
-    let bytes = serde_json::to_vec_pretty(&disk).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    let full: SnapshotUploadProgress = serde_json::from_slice(&bytes).unwrap();
-    let mut expected = progress.quarantined_fingerprints.clone();
-    assert!(crate::snapshots::terminal_contract_retry::merge_maps(
-        &mut expected,
-        &full.quarantined_fingerprints
-    ));
-    progress.save_fixture(&path).expect("same stamps save");
-    let written: SnapshotUploadProgress =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(written.quarantined_fingerprints, expected);
-    let _ = std::fs::remove_dir_all(root);
-    crate::snapshots::state_v2::close_removed_routes_for_test();
-}
-
-#[test]
-fn snapshot_upload_progress_quarantines_truncated_state_and_rebuilds() {
-    let root = test_dir("snapshot-upload-progress-corrupt");
-    let path = root.join("progress-v2.json");
-    std::fs::create_dir_all(&root).expect("create progress root");
-    std::fs::write(&path, b"{\"schema_version\":2").expect("write truncated progress");
-    let namespace = format!("{:064x}", 44);
-    let rebuilt = SnapshotUploadProgress::load(&path, &namespace, test_quarantine_witness())
-        .expect("truncated progress is quarantined");
-    assert_eq!(
-        rebuilt,
-        SnapshotUploadProgress::new(namespace, test_quarantine_witness())
-    );
-    assert!(!path.exists());
-    assert_eq!(
-        std::fs::read_dir(&root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains("corrupt"))
-            .count(),
-        1
-    );
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn snapshot_upload_progress_quarantines_unbounded_retry_deadline() {
-    let root = test_dir("snapshot-upload-progress-unbounded-retry");
-    let path = root.join("progress-v2.json");
-    let namespace = format!("{:064x}", 46);
-    let fingerprint = "f".repeat(64);
-    let mut corrupt = SnapshotUploadProgress::new(namespace.clone(), test_quarantine_witness());
-    corrupt.quarantined_fingerprints.insert(
-        fingerprint,
-        SnapshotQuarantineRecord {
-            contract_retry_claims: None,
-            reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
-            witness: test_quarantine_witness(),
-            retry_after_unix_seconds: u64::MAX,
-            upload_body_witness: None,
-            failed_reconstruction_count: 1,
-            disposition: SnapshotQuarantineDisposition::RetryPending,
-        },
-    );
-    corrupt
-        .save_fixture(&path)
-        .expect("persist far-future deadline");
-
-    let rebuilt = SnapshotUploadProgress::load(&path, &namespace, test_quarantine_witness())
-        .expect("far-future deadline is quarantined rather than fencing forever");
-    assert!(rebuilt.quarantined_fingerprints.is_empty());
-    assert!(!path.exists());
-    assert_eq!(
-        std::fs::read_dir(&root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains("corrupt"))
-            .count(),
-        1
-    );
-    let _ = std::fs::remove_dir_all(root);
-    crate::snapshots::state_v2::close_removed_routes_for_test();
-}
-
 /// [regress] Version 0.1.206 moved 9/9 unchanged-body deadlines by 21,444s.
 #[test]
 fn version_only_quarantine_witness_change_keeps_retry_after() {
     let root = test_dir("snapshot-upload-progress-quarantine-upgrade");
-    let path = root.join("progress-v2.json");
+    let path = root.join("codex-scan-index-upload-progress.json");
     let namespace = format!("{:064x}", 45);
     let fingerprint = "d".repeat(64);
     let old_witness = test_quarantine_witness();
@@ -425,7 +269,7 @@ fn version_only_quarantine_witness_change_keeps_retry_after() {
     let mut upgraded = test_quarantine_witness();
     upgraded.collector_version.push_str("-upgrade");
     upgraded.parser_version.push_str("-upgrade");
-    let mut repaired = SnapshotUploadProgress::load(&path, &namespace, upgraded.clone())
+    let mut repaired = SnapshotUploadProgress::load_fixture(&path, &namespace, upgraded.clone())
         .expect("load after version-only upgrade");
     repaired.prepare_quarantine_retries(&BTreeMap::new());
     assert!(repaired.contains(&fingerprint));
@@ -441,7 +285,7 @@ fn version_only_quarantine_witness_change_keeps_retry_after() {
         original.failed_reconstruction_count
     );
     repaired.save_fixture(&path).unwrap();
-    repaired = SnapshotUploadProgress::load(&path, &namespace, upgraded.clone()).unwrap();
+    repaired = SnapshotUploadProgress::load_fixture(&path, &namespace, upgraded.clone()).unwrap();
     assert!(!repaired.prepare_quarantine_retries(&BTreeMap::new()));
     assert_eq!(
         repaired.quarantined_fingerprints[&fingerprint].retry_after_unix_seconds,
@@ -450,7 +294,7 @@ fn version_only_quarantine_witness_change_keeps_retry_after() {
 
     // A real contract correction retains the existing immediate retry.
     upgraded.contract.push_str("-repair");
-    repaired = SnapshotUploadProgress::load(&path, &namespace, upgraded).unwrap();
+    repaired = SnapshotUploadProgress::load_fixture(&path, &namespace, upgraded).unwrap();
     repaired.prepare_quarantine_retries(&BTreeMap::new());
     assert!(!repaired.contains(&fingerprint));
     assert!(repaired.active_quarantine_retries.contains(&fingerprint));
@@ -651,10 +495,10 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     );
     index = serde_json::from_value(state).unwrap();
     let index_path = root.join("index.json");
-    let progress_path = root.join("progress.json");
+    let progress_path = snapshot_upload_progress_path(&root.join("index.json"));
     index.save_fixture(&index_path).unwrap();
     progress.save_fixture(&progress_path).unwrap();
-    progress = SnapshotUploadProgress::load(
+    progress = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &progress.destination_namespace_hash,
         snapshot_quarantine_witness(SnapshotSource::Pi),
@@ -675,7 +519,7 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     assert!(progress.retain_current_quarantines(&index.current_snapshot_fingerprints(), &index));
     progress.save_fixture(&progress_path).unwrap();
     index = ScanIndex::load(&index_path).unwrap();
-    progress = SnapshotUploadProgress::load(
+    progress = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &progress.destination_namespace_hash,
         snapshot_quarantine_witness(SnapshotSource::Pi),
@@ -784,7 +628,7 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     assert_eq!(paced.failed_reconstruction_count, failures);
     assert_eq!(accepted, 0);
     assert!(!progress.accepted_fingerprints.contains(&fingerprint));
-    progress = SnapshotUploadProgress::load(
+    progress = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &progress.destination_namespace_hash,
         snapshot_quarantine_witness(SnapshotSource::Pi),
@@ -981,7 +825,7 @@ fn admission_native_hourly_bodies_recover_without_losing_usage_or_siblings() {
             }));
             claude_money_e2_pipeline_tests::ack(&req.items().collect::<Vec<_>>())
         },
-        |p| p.save_fixture(&root.join("progress.json")),
+        |p| p.save_fixture(&snapshot_upload_progress_path(&root.join("index.json"))),
     )
     .unwrap();
     assert_eq!(accepted, 2);
@@ -1007,7 +851,7 @@ fn admission_native_hourly_bodies_recover_without_losing_usage_or_siblings() {
 #[test]
 fn admission_reoffer_replaces_stale_terminal_progress_and_survives_restart() {
     let root = test_dir("admission-reoffer-progress");
-    let path = root.join("progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     let namespace = "c".repeat(64);
     let fingerprint = "a".repeat(64);
     let sibling = "b".repeat(64);
@@ -1031,12 +875,14 @@ fn admission_reoffer_replaces_stale_terminal_progress_and_survives_restart() {
     let index_path = root.join("index.json");
     assert!(index.prepare_snapshot_admission_reoffer(50));
     index.save_fixture(&index_path).unwrap();
-    progress = SnapshotUploadProgress::load(&path, &namespace, test_quarantine_witness()).unwrap();
+    progress =
+        SnapshotUploadProgress::load_fixture(&path, &namespace, test_quarantine_witness()).unwrap();
     assert!(progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
     assert!(progress.active_quarantine_retries.contains(&fingerprint));
     assert!(progress.contains(&sibling));
     progress.save_fixture(&path).unwrap();
-    progress = SnapshotUploadProgress::load(&path, &namespace, test_quarantine_witness()).unwrap();
+    progress =
+        SnapshotUploadProgress::load_fixture(&path, &namespace, test_quarantine_witness()).unwrap();
     assert!(
         progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints),
         "restart keeps the unsent admission re-offer due"
@@ -1075,7 +921,8 @@ fn admission_reoffer_replaces_stale_terminal_progress_and_survives_restart() {
     index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
     assert!(!index.prepare_snapshot_admission_reoffer(50));
     let mut unrelated =
-        SnapshotUploadProgress::load(&path, &"d".repeat(64), test_quarantine_witness()).unwrap();
+        SnapshotUploadProgress::load_fixture(&path, &"d".repeat(64), test_quarantine_witness())
+            .unwrap();
     assert!(unrelated.accepted_fingerprints.is_empty());
     assert!(unrelated.quarantined_fingerprints.is_empty());
     assert!(!unrelated.prepare_quarantine_retries(&BTreeMap::new()));
@@ -1268,7 +1115,7 @@ fn resumed_context_preserves_partial_ack_progress_after_restart() {
     assert_ne!(context, base);
     assert!(is_snapshot_fingerprint(&context));
     let root = test_dir("resumed-ack-context");
-    let path = root.join("progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     let destination = "d".repeat(64);
     let entity = "e".repeat(64);
     let mut progress = SnapshotUploadProgress::new(destination.clone(), test_quarantine_witness());
@@ -1281,7 +1128,8 @@ fn resumed_context_preserves_partial_ack_progress_after_restart() {
         .insert(entity.clone(), context.clone());
     progress.save_fixture(&path).unwrap();
     let loaded =
-        SnapshotUploadProgress::load(&path, &destination, test_quarantine_witness()).unwrap();
+        SnapshotUploadProgress::load_fixture(&path, &destination, test_quarantine_witness())
+            .unwrap();
     assert_eq!(loaded.accepted_body_contexts.get(&entity), Some(&context));
     assert!(loaded.accepted_fingerprints.contains(&entity));
     let _ = std::fs::remove_dir_all(root);

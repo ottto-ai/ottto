@@ -176,33 +176,17 @@ fn identity_budget_reserves_predecessor_retractions_without_mutating_local_patch
     );
 }
 
-/// [regress] one maximal session's hints stay bounded in JSON and load peak:
-/// the per-row bound (sessions are uncapped; each is one identity row).
+/// [regress] one maximal session's hints stay bounded in JSON and decode
+/// peak: the per-row bound (sessions are uncapped; each is one identity row).
 #[test]
-fn maximal_session_progress_json_and_actual_load_peak_are_bounded() {
+fn maximal_session_progress_json_and_actual_decode_peak_are_bounded() {
     let mut progress = progress();
     progress.accepted_identity_buckets =
         crate::snapshots::claude_request_identity::AcceptedBuckets::maximal_session_for_test();
     let bytes = serde_json::to_vec(&progress).unwrap();
     // Worst per-session caps in the real progress envelope; other ACK owners empty.
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "ottto-identity-load-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("progress.json");
-    std::fs::write(&path, &bytes).unwrap();
     let (restored, allocation) = crate::retry_allocation_probe::measure_caller_thread(|| {
-        SnapshotUploadProgress::load(
-            &path,
-            &"a".repeat(64),
-            snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-        )
-        .unwrap()
+        serde_json::from_slice::<SnapshotUploadProgress>(&bytes).unwrap()
     });
     assert!(!restored.accepted_identity_buckets.is_empty());
     let json_bytes = bytes.len();
@@ -212,7 +196,6 @@ fn maximal_session_progress_json_and_actual_load_peak_are_bounded() {
     // peak; one session's peak adds the one-session Value tree to its bytes.
     assert!(json_bytes <= 500_000, "json={json_bytes}");
     assert!(load_peak <= 5_000_000, "peak={load_peak}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 /// A body with a public witness version.
 fn witnessed_body() -> Value {
@@ -477,87 +460,53 @@ fn sibling_body(n: usize, hour: u8) -> Value {
     sibling["usage_buckets"][0]["bucket_start"] = json!(format!("2026-09-01T{hour:02}:00:00Z"));
     sibling
 }
-/// [format] A legacy 16-session JSON ledger becomes one identity row per
-/// session in the single import transaction, with their scope, the marker
-/// and P = 1; a later page rewrites only the session it changed. (An older
-/// writer refuses the capability-6 store: the progress rows carry job.)
+/// [behaviour] Sixteen sessions' identity hints commit as one identity row
+/// each in the page that ACKed them; a later page rewrites only the session
+/// it changed.
 #[test]
-fn identity_rows_import_splits_a_legacy_ledger_in_one_transaction() {
-    let mut legacy = progress();
-    stored_ack(&mut legacy, &witnessed_body());
+fn identity_rows_one_per_session_and_a_later_page_rewrites_only_its_change() {
+    let route = Route::new();
+    let mut progress = route.load(Some(KEY));
+    stored_ack(&mut progress, &witnessed_body());
     let mut sessions = vec![EARLIEST.to_owned()];
     for n in 0..15 {
-        stored_ack(&mut legacy, &sibling_body(n, 10));
+        stored_ack(&mut progress, &sibling_body(n, 10));
         sessions.push(format!("synthetic-sibling-{n}"));
     }
-    let mut json = serde_json::to_value(&legacy).unwrap();
-    let hints = json["accepted_identity_buckets"].as_object_mut().unwrap();
+    let hints = (sessions.iter())
+        .map(|name| {
+            let hints = &progress.accepted_identity_buckets;
+            let hint = serde_json::to_value(hints.get(name).unwrap()).unwrap();
+            (hints.row_name(name).unwrap(), hint)
+        })
+        .collect::<BTreeMap<_, _>>();
     assert_eq!(hints.len(), 16);
-    for (n, hint) in hints.values_mut().enumerate() {
-        hint["last_ack"] = json!(n + 1);
-    }
-    let bytes = serde_json::to_vec(&json).unwrap();
-    let dir = crate::test_scratch::ScratchDir::canonical("identity-import-split");
-    let (session, index) = crate::snapshots::StateV2ColdSession::publish_with_progress(
-        crate::snapshots::scan_index_persistence::Source::Claude,
-        &ScanIndex::default(),
-        &dir,
-        &bytes,
-    );
-    let path = snapshot_upload_progress_path(session.path());
-    let mut progress = SnapshotUploadProgress::load_for_index(
-        &index,
-        session.path(),
-        &path,
-        &"a".repeat(64),
-        snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-    )
-    .unwrap();
-    assert_eq!(progress.generation, 1, "the import commits P 0 -> 1");
+    let path = route.progress_path();
+    progress.save(&path).unwrap();
+    let page = progress.generation;
     assert!(
         progress.accepted_identity_buckets.is_empty(),
         "no resident hint"
     );
-    assert_eq!(
-        progress.accepted_identity_scope.key_epoch,
-        legacy.accepted_identity_buckets.epoch(),
-        "the scope commits with the rows"
-    );
-    let read = with_state_v2_progress_owner(session.path(), None, |owner, _| {
-        crate::snapshots::read_progress_rows(session.path(), owner)
-    })
-    .unwrap();
-    assert!(read.marker.is_some(), "the marker commits with the rows");
-    let ledger = read.ledger.unwrap();
-    assert!(ledger.get("accepted_identity_buckets").is_none());
-    assert!(ledger.get("accepted_identity_scope").is_some());
-    progress.accepted_identity_buckets.bind_test_key(Some(KEY));
-    let imported = stored_rows(&progress, &sessions);
-    assert_eq!(imported.len(), 16, "one row per session");
-    for name in &sessions {
-        let (generation, hint) =
-            &imported[&legacy.accepted_identity_buckets.row_name(name).unwrap()];
-        assert_eq!(*generation, 1, "stamped with the imported P");
-        assert_eq!(
-            hint,
-            &serde_json::to_value(legacy.accepted_identity_buckets.get(name).unwrap()).unwrap()
-        );
-        assert!(hint.get("last_ack").is_none(), "the LRU stamp is dropped");
+    let stored = stored_rows(&progress, &sessions);
+    assert_eq!(stored.len(), 16, "one row per session");
+    for (name, hint) in &hints {
+        assert_eq!(stored[name], (page, hint.clone()), "stamped with its page");
     }
-    // One session changes; the other 15 rows keep the import's bytes.
+    // One session changes; the other 15 rows keep their bytes.
     stored_ack(&mut progress, &sibling_body(0, 11));
     progress.save(&path).unwrap();
     let after = stored_rows(&progress, &sessions);
-    let changed = legacy
+    let changed = progress
         .accepted_identity_buckets
         .row_name("synthetic-sibling-0")
         .unwrap();
     for (name, row) in &after {
         if *name == changed {
-            assert_eq!(row.0, 2, "the changed session is rewritten");
-            assert_ne!(row.1, imported[name].1);
+            assert_eq!(row.0, page + 1, "the changed session is rewritten");
+            assert_ne!(row.1, stored[name].1);
         } else {
-            assert_eq!(row, &imported[name], "an untouched row is never rewritten");
+            assert_eq!(row, &stored[name], "an untouched row is never rewritten");
         }
     }
 }

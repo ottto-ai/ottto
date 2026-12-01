@@ -1,9 +1,9 @@
 //! Upload progress on a published route as custody rows: two keyed cache maps
-//! plus the ledger stream, one progress transaction per page, moved in once from
-//! the JSON ledger. Each row drives the production pass load, upload/ACK with
-//! the production ledger save as its persistence, page save and pass end, and
-//! compares the emitted money with cold Full across restarts, COMMIT errors
-//! and import crash windows. A receiver credits each exact body once, so a
+//! plus the ledger stream, one progress transaction per page, the first rows
+//! committed by the route's first load. Each row drives the production pass
+//! load, upload/ACK with the production ledger save as its persistence, page
+//! save and pass end, and compares the emitted money with cold Full across
+//! restarts, COMMIT errors and first-rows crash windows. A receiver credits each exact body once, so a
 //! re-offer is visible as a duplicate. Storage expectations come last in each
 //! row, so a failure before them is a money failure.
 use super::*;
@@ -334,7 +334,7 @@ fn row_digests(index_path: &Path) -> RowDigests {
 /// The route's progress lives in rows only: the capability that writes them
 /// (rows need 6; this build writes 7, Tail head envelope 2), the import
 /// marker, the RAM generation as the CAS value, every keyed member of RAM, and
-/// no JSON ledger, ACK receipt or failed-import copy beside the index.
+/// no progress file beside the index.
 fn assert_rows_custody(index_path: &Path, progress: &SnapshotUploadProgress) {
     let rows = rows(index_path);
     assert_eq!(
@@ -354,18 +354,22 @@ fn assert_rows_custody(index_path: &Path, progress: &SnapshotUploadProgress) {
     assert!(rows.ledger, "the ledger stream's manifest");
     assert_eq!(rows.cache_state, progress.accepted_cache_states.len());
     assert_eq!(rows.cache_head, progress.accepted_cache_heads.len());
-    assert_leftovers_purged(index_path);
+    assert_no_progress_files(index_path);
 }
 
-fn assert_leftovers_purged(index_path: &Path) {
+fn assert_no_progress_files(index_path: &Path) {
     for path in [
         progress_path(index_path),
         receipt(index_path),
         failed_import(index_path),
     ] {
-        assert!(!path.exists(), "{} is purged", path.display());
+        assert!(!path.exists(), "{} is never written", path.display());
     }
-    // A leftover the load read and refused would be renamed, not purged.
+    assert_nothing_renamed_aside(index_path);
+}
+
+/// A leftover a load read and refused would be renamed aside.
+fn assert_nothing_renamed_aside(index_path: &Path) {
     let parent = index_path.parent().unwrap();
     let read = std::fs::read_dir(parent)
         .unwrap()
@@ -480,47 +484,35 @@ fn assert_money_maps(progress: &SnapshotUploadProgress) {
     }
 }
 
-/// A route whose pre-publication JSON ledger carries real ACKs, keyed cache
-/// evidence and every money map: the progress-import input. `generation`
-/// rewrites the JSON generation, as an older save would have left it. Returns
-/// the published session, its exact JSON bytes and the JSON branch's own load
-/// of those bytes (the oracle).
-fn published_with_json_ledger(
+/// A published route whose progress rows a previous writer committed: real
+/// ACKs page by page from a rowless first save (the route's first rows under
+/// the import marker, as an older release's import or first load left
+/// them), keyed cache evidence and every money map, and a graph that settled
+/// those ACKs. Returns the session and that writer's progress with its
+/// identity hints loaded (the oracle).
+fn published_with_rows(
     source: SnapshotSource,
     c: &Corpus,
-    generation: Option<u64>,
-) -> (StateV2ColdSession, Vec<u8>, SnapshotUploadProgress) {
-    let dir = c.base.join("state");
-    let index_path = dir
-        .join("snapshots/destinations")
-        .join(namespace())
-        .join(format!("{}-synthetic-scan-index.json", source.api_slug()));
-    std::fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+) -> (StateV2ColdSession, SnapshotUploadProgress) {
+    let session = published(source, c);
+    let index_path = session.path().to_owned();
     let path = progress_path(&index_path);
-    // Before publication the ledger is today's JSON: uploads keep saving it.
     let mut progress =
-        SnapshotUploadProgress::load(&path, &namespace(), snapshot_quarantine_witness(source))
-            .unwrap();
+        SnapshotUploadProgress::new(namespace(), snapshot_quarantine_witness(source));
     progress
         .accepted_identity_buckets
         .bind_test_key(Some([0x42; 32]));
     let mut page = native_page(source, c, ScanIndex::default(), 100, false);
     let (status, _) = send_with(source, &page, &mut progress, ack, |progress| {
-        progress.save_legacy_fixture(&path)
+        progress.save_fixture(&path)
     });
     assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
     for n in 1..=3 {
         seed_keyed(&mut progress, n);
     }
     seed_money_maps(&mut progress);
-    progress.save_legacy_fixture(&path).unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
-    if let Some(generation) = generation {
-        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
-        value["generation"] = json!(generation);
-        bytes = serde_json::to_vec(&value).unwrap();
-        std::fs::write(path.as_path(), &bytes).unwrap();
-    }
+    progress.save_fixture(&path).unwrap();
+    assert!(progress.generation > 1, "several progress pages");
     page.index
         .record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
     accept_upload_context_acks_for_test(
@@ -528,108 +520,16 @@ fn published_with_json_ledger(
         &page.scan.snapshots,
         &progress.fresh_context_body_acks,
     );
-    let (session, _) =
-        StateV2ColdSession::publish_with_progress(db_source(source), &page.index, &dir, &bytes);
-    assert_eq!(session.path(), index_path.as_path());
-    let oracle = json_oracle(c, &bytes, source);
-    assert!(
-        oracle.accepted_cache_heads.len() >= 3 && oracle.accepted_cache_states.len() >= 3,
-        "keyed evidence"
-    );
-    assert_money_maps(&oracle);
-    (session, bytes, oracle)
-}
-
-/// Today's JSON branch loading `bytes` elsewhere.
-fn json_oracle(c: &Corpus, bytes: &[u8], source: SnapshotSource) -> SnapshotUploadProgress {
-    static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let copy = c.base.join(format!("oracle/{n}-upload-progress.json"));
-    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(&copy, bytes).unwrap();
-    let mut oracle =
-        SnapshotUploadProgress::load(&copy, &namespace(), snapshot_quarantine_witness(source))
-            .unwrap();
-    oracle
-        .accepted_identity_buckets
-        .bind_test_key(Some([0x42; 32]));
-    std::fs::remove_file(&copy).unwrap();
-    oracle
-}
-
-/// The import moved exactly the JSON ledger into rows at progress generation
-/// 1, under a marker naming those bytes and their original generation.
-fn assert_imported(
-    index_path: &Path,
-    imported: &SnapshotUploadProgress,
-    bytes: &[u8],
-    oracle: &SnapshotUploadProgress,
-) {
-    // Identity placement moves to one identity row per session, stamped with
-    // the imported P; the ledger keeps only their scope.
-    let theirs = serde_json::to_value(&oracle.accepted_identity_buckets).unwrap();
-    assert!(
-        imported.accepted_identity_buckets.is_empty(),
-        "no resident hint"
-    );
-    let mut ours = without_generation(durable(imported));
-    ours.as_object_mut()
-        .unwrap()
-        .remove("accepted_identity_scope");
-    assert_eq!(
-        ours,
-        without_generation(durable(oracle)),
-        "the rows carry every JSON field"
-    );
-    let mut loaded = imported.clone();
-    loaded
-        .accepted_identity_buckets
-        .bind_test_key(Some([0x42; 32]));
-    loaded
+    page.index.save_fixture(&index_path).unwrap();
+    progress
         .load_identity(["progress-rows-switch", "progress-rows-side-call"])
         .unwrap();
-    assert_money_maps(&loaded);
-    let names = theirs
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    assert!(!names.is_empty(), "identity placement to move");
-    let store = imported.rows.as_ref().unwrap();
-    let stored = store
-        .read_points::<crate::snapshots::ProgressPoint<Value>>(&names, |_, _| true)
-        .unwrap();
-    for (name, hint) in theirs.as_object().unwrap() {
-        let point = &stored[name];
-        assert_eq!(point.progress_generation, 1, "stamped with the imported P");
-        assert_eq!(&point.accepted, hint, "the identity row is the JSON hint");
-    }
-    let ledger = imported.clone().ledger_row().unwrap();
-    assert!(ledger.get("accepted_identity_buckets").is_none());
-    assert!(ledger.get("accepted_identity_scope").is_some(), "the scope");
-    for keyed in [
-        "accepted_cache_states",
-        "accepted_cache_heads",
-        "generation",
-    ] {
-        assert!(ledger.get(keyed).is_none(), "{keyed} is not in the ledger");
-    }
-    assert_rows_custody(index_path, imported);
-    let rows = rows(index_path);
-    assert_eq!(rows.generation, Some(1), "the import commits P 0 -> 1");
-    assert_eq!(imported.generation, 1, "RAM holds the imported P");
-    let marker = rows.import.unwrap();
-    assert_eq!(
-        marker["sha256"],
-        json!(crate::hex::encode(&Sha256::digest(bytes))),
-        "the marker names the imported bytes"
+    assert!(
+        progress.accepted_cache_heads.len() >= 3 && progress.accepted_cache_states.len() >= 3,
+        "keyed evidence"
     );
-    assert_eq!(
-        marker["generation"],
-        json!(oracle.generation),
-        "the marker keeps the JSON generation"
-    );
+    assert_money_maps(&progress);
+    (session, progress)
 }
 
 fn published(source: SnapshotSource, c: &Corpus) -> StateV2ColdSession {
@@ -639,6 +539,24 @@ fn published(source: SnapshotSource, c: &Corpus) -> StateV2ColdSession {
         &c.base.join("state"),
     )
     .0
+}
+
+/// A published route whose first pass sent every session to `receiver` and
+/// settled: its rows hold the ACKs and the graph settled them. Returns the
+/// session and the pass's progress.
+fn settled(
+    source: SnapshotSource,
+    c: &Corpus,
+    receiver: &mut Receiver,
+) -> (StateV2ColdSession, SnapshotUploadProgress) {
+    let session = published(source, c);
+    let path = session.path();
+    let (index, mut progress) = load(source, c, path).unwrap();
+    let mut page = native_page(source, c, index, 100, true);
+    let (status, _) = send_to(source, &page, &mut progress, path, receiver);
+    assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
+    settle(&mut page, &mut progress, path);
+    (session, progress)
 }
 
 /// [money] On a published route, for every source: the first page's upload
@@ -1215,71 +1133,209 @@ fn unpublished_progress_holds_without_touching_legacy_ack_input() {
     }
 }
 
-/// [money] For every source, a released writer's legacy fixture ledger is
-/// imported by the first load after publication with exactly those bytes,
-/// every money map included, at progress generation 1 whatever the JSON
-/// generation (0 or many saves), and the route then restarts quietly.
+/// [format] A published route's first load commits the same empty first
+/// rows (P = 1, the marker over empty input) whatever an older release left
+/// beside its index: no progress file; a JSON ledger with ACKs and the ACK
+/// receipt ahead of it; or malformed leftovers. The old files are never read:
+/// each stays on disk byte for byte and none is renamed aside.
 #[test]
 #[serial]
-fn progress_rows_import_carries_the_pre_publication_json_ledger() {
+fn progress_rows_first_load_starts_empty_whatever_old_files_remain() {
+    with_e2(|| {
+        let mut committed = Vec::new();
+        for case in ["none", "ledger-and-receipt", "malformed"] {
+            let (c, _) = native_corpus_in(
+                corpus(&format!("progress-rows-first-load-{case}")),
+                SOURCE,
+                &SESSIONS,
+            );
+            let session = published(SOURCE, &c);
+            let path = session.path();
+            let mut old = Vec::new();
+            if case == "ledger-and-receipt" {
+                let identity = control(&store(path), "identity").expect("a published identity");
+                let mut ledger =
+                    SnapshotUploadProgress::new(namespace(), snapshot_quarantine_witness(SOURCE));
+                ledger.record_body(&"b".repeat(64), &"c".repeat(64));
+                let previous = serde_json::to_vec(&ledger).unwrap();
+                ledger.record_body(&"d".repeat(64), &"e".repeat(64));
+                ledger.generation += 1;
+                let next = serde_json::to_vec(&ledger).unwrap();
+                write_owned(&progress_path(path), &previous);
+                let receipt_bytes = receipt_ahead(path, identity, &previous, &next);
+                old.push((progress_path(path), previous));
+                old.push((receipt(path), receipt_bytes));
+            } else if case == "malformed" {
+                for (file, bytes) in [
+                    (progress_path(path), &b"\xffnot a ledger"[..]),
+                    (receipt(path), &b"\xffnot a receipt"[..]),
+                    (failed_import(path), &b"\xffnot a seal"[..]),
+                ] {
+                    write_owned(&file, bytes);
+                    old.push((file, bytes.to_vec()));
+                }
+            }
+            let (_, progress) = load(SOURCE, &c, path).unwrap();
+            assert!(
+                !progress.records_server_attested_upload()
+                    && progress.pending_cache_heads.is_empty(),
+                "{case}: empty progress"
+            );
+            assert_eq!(progress.generation, 1, "{case}: the first rows' P");
+            assert_eq!(
+                rows(path).import,
+                Some(json!({"sha256": crate::hex::encode(&Sha256::digest(b"")), "generation": 0})),
+                "{case}: the marker over empty input"
+            );
+            for (file, bytes) in &old {
+                assert_eq!(
+                    &std::fs::read(file).unwrap(),
+                    bytes,
+                    "{case}: {} stays as it was",
+                    file.display()
+                );
+            }
+            assert_nothing_renamed_aside(path);
+            committed.push(row_digests(path));
+        }
+        assert!(
+            committed.windows(2).all(|pair| pair[0] == pair[1]),
+            "every case commits the same first rows"
+        );
+    });
+}
+
+/// [format] For every source, progress rows a previous writer committed (P
+/// past its first rows' import marker, accepted fingerprints and body
+/// witnesses, keyed cache evidence, identity rows, refusals and quarantine)
+/// load unchanged, the marker stays, and a restart of the settled route
+/// reads no transcript byte and sends nothing.
+#[test]
+#[serial]
+fn progress_rows_of_a_previous_writer_load_unchanged_and_restart_quietly() {
     with_e2(|| {
         for source in SOURCES {
-            for generation in [Some(0), None] {
-                let (c, _) = native_corpus_in(
-                    corpus(&format!(
-                        "progress-rows-import-{}-{generation:?}",
-                        source.api_slug()
-                    )),
-                    source,
-                    &SESSIONS,
-                );
-                let (session, bytes, oracle) = published_with_json_ledger(source, &c, generation);
-                if generation.is_none() {
-                    assert!(oracle.generation > 1, "several JSON saves");
-                }
-                let path = session.path();
-                let (_, imported) = load(source, &c, path).unwrap();
-                assert_imported(path, &imported, &bytes, &oracle);
-                let (index, restored) = load(source, &c, path).unwrap();
-                assert_eq!(
-                    durable(&restored),
-                    durable(&imported),
-                    "restart reads the rows"
-                );
-                let mut restored = restored;
-                restored
-                    .accepted_identity_buckets
-                    .bind_test_key(Some([0x42; 32]));
-                restored
-                    .load_identity(["progress-rows-switch", "progress-rows-side-call"])
-                    .unwrap();
-                assert_money_maps(&restored);
-                assert_quiet(source, &c, index);
-            }
+            let (c, _) = native_corpus_in(
+                corpus(&format!("progress-rows-previous-{}", source.api_slug())),
+                source,
+                &SESSIONS,
+            );
+            let (session, written) = published_with_rows(source, &c);
+            let path = session.path();
+            let marker = rows(path).import.expect("the first rows' marker");
+            let (index, mut loaded) = load(source, &c, path).unwrap();
+            assert_eq!(
+                durable(&loaded),
+                durable(&written),
+                "{source:?}: the rows load unchanged"
+            );
+            loaded
+                .load_identity(["progress-rows-switch", "progress-rows-side-call"])
+                .unwrap();
+            assert_money_maps(&loaded);
+            assert_quiet(source, &c, index);
+            assert_eq!(rows(path).import, Some(marker), "{source:?}: the marker");
+            assert_rows_custody(path, &loaded);
         }
     });
 }
 
-/// [money] For every source, an import whose COMMIT fails without publishing
-/// leaves the JSON ledger exactly as it was and nothing imported, and holds
-/// this pass; the next load imports it at progress generation 1. An import
-/// whose COMMIT became durable but reported an error holds this pass too; the
-/// next load finds the marker and does not import again.
+/// [money] For every source, a route whose only record of an earlier pass is
+/// an older release's JSON ledger, beside a fresh graph: the first pass
+/// starts from empty rows and re-offers each body the destination already
+/// credited exactly once and byte for byte, so the receiver dedupes every one
+/// and moves no credit. The ACKs commit, the JSON stays unread, and the next
+/// restart sends nothing.
 #[test]
 #[serial]
-fn progress_rows_import_commit_error_keeps_the_json_and_reimports() {
+fn progress_rows_reoffer_once_what_only_an_old_json_ledger_held() {
+    with_e2(|| {
+        for source in SOURCES {
+            let (c, _) = native_corpus_in(
+                corpus(&format!("progress-rows-old-json-{}", source.api_slug())),
+                source,
+                &SESSIONS,
+            );
+            // The older release's pass: every body credited, its ACKs kept
+            // only in its JSON ledger.
+            let mut receiver = Receiver::default();
+            let mut old =
+                SnapshotUploadProgress::new(namespace(), snapshot_quarantine_witness(source));
+            old.accepted_identity_buckets
+                .bind_test_key(Some([0x42; 32]));
+            let old_page = native_page(source, &c, ScanIndex::default(), 100, false);
+            let (status, cold) = send_with(
+                source,
+                &old_page,
+                &mut old,
+                |batch| receiver.respond(batch),
+                |_| Ok(()),
+            );
+            assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
+            assert!(
+                !old.accepted_fingerprints.is_empty(),
+                "the old ledger's ACKs"
+            );
+            let (bodies, credit) = (receiver.bodies.clone(), receiver.credit.clone());
+            let session = published(source, &c);
+            let path = session.path();
+            let ledger = serde_json::to_vec(&old).unwrap();
+            write_owned(&progress_path(path), &ledger);
+
+            let (index, mut progress) = load(source, &c, path).unwrap();
+            assert!(
+                !progress.records_server_attested_upload(),
+                "{source:?}: the first rows start empty"
+            );
+            let mut page = native_page(source, &c, index, 100, true);
+            let (status, first) = send_to(source, &page, &mut progress, path, &mut receiver);
+            assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
+            money_oracle::assert_equivalent(&cold, &first);
+            assert_eq!(
+                receiver.duplicates,
+                bodies.len(),
+                "{source:?}: each credited body is re-offered once"
+            );
+            assert_eq!(receiver.bodies, bodies, "{source:?}: byte-identical bodies");
+            assert_eq!(receiver.credit, credit, "{source:?}: no credit moves");
+            assert_eq!(
+                progress.accepted_fingerprints, old.accepted_fingerprints,
+                "{source:?}: the ACKs commit"
+            );
+            settle(&mut page, &mut progress, path);
+            drop(page);
+            let (index, restored) = load(source, &c, path).unwrap();
+            assert_eq!(restored.accepted_fingerprints, old.accepted_fingerprints);
+            assert_quiet(source, &c, index);
+            assert_eq!(receiver.duplicates, bodies.len(), "{source:?}: only once");
+            assert_eq!(
+                std::fs::read(progress_path(path)).unwrap(),
+                ledger,
+                "{source:?}: the old ledger stays unread"
+            );
+        }
+    });
+}
+
+/// [money] For every source, a first-rows COMMIT that fails without
+/// publishing holds this pass and leaves no progress row; the next load
+/// commits the first rows. One that became durable but reported an error
+/// holds this pass too; the next load finds the marker and loads those rows.
+#[test]
+#[serial]
+fn progress_rows_first_rows_commit_error_holds_and_the_next_load_commits() {
     with_e2(|| {
         for source in SOURCES {
             for durable_commit in [false, true] {
                 let (c, _) = native_corpus_in(
                     corpus(&format!(
-                        "progress-rows-import-error-{}-{durable_commit}",
+                        "progress-rows-first-rows-error-{}-{durable_commit}",
                         source.api_slug()
                     )),
                     source,
                     &SESSIONS,
                 );
-                let (session, bytes, oracle) = published_with_json_ledger(source, &c, None);
+                let session = published(source, &c);
                 let path = session.path();
                 v2::before_progress_import_for_test(move |index| {
                     if durable_commit {
@@ -1290,78 +1346,67 @@ fn progress_rows_import_commit_error_keeps_the_json_and_reimports() {
                 });
                 assert!(
                     load(source, &c, path).is_err(),
-                    "{source:?}: a failed import COMMIT holds this pass"
+                    "{source:?}: a failed first-rows COMMIT holds this pass"
                 );
                 let after = rows(path);
                 if durable_commit {
-                    assert_eq!(after.generation, Some(1), "the durable import");
-                    assert!(after.import.is_some(), "its marker");
+                    assert_eq!(after.generation, Some(1), "the durable first rows");
+                    assert!(after.import.is_some(), "their marker");
                 } else {
-                    assert_eq!(std::fs::read(progress_path(path)).unwrap(), bytes);
                     assert!(
                         after.import.is_none()
                             && after.generation.is_none()
                             && !after.ledger
                             && after.cache_state + after.cache_head == 0,
-                        "nothing imported: {after:?}"
+                        "nothing committed: {after:?}"
                     );
                 }
-                let (_, imported) = load(source, &c, path).unwrap();
-                assert_imported(path, &imported, &bytes, &oracle);
+                let (_, loaded) = load(source, &c, path).unwrap();
+                assert!(!loaded.records_server_attested_upload());
+                assert_eq!(loaded.generation, 1, "{source:?}: P 0 -> 1 once");
+                assert_rows_custody(path, &loaded);
             }
         }
     });
 }
 
-/// [money] After the import COMMIT, before or during the purge: the marker
-/// wins, so a JSON ledger, ACK receipt or failed-import copy still beside the
-/// index is purged unread (each is malformed: reading it would refuse or
-/// quarantine it), and the rows load unchanged. A competing import that
-/// completes after this load decided to import is found inside its write
-/// transaction and never overwritten.
+/// [money] A competing writer whose first rows commit after this load decided
+/// to commit its own is found inside the write transaction and never
+/// overwritten: the load adopts the competitor's rows and marker.
 #[test]
 #[serial]
-fn progress_rows_import_marker_purges_leftovers_unread() {
+fn progress_rows_first_load_adopts_a_competing_writers_first_rows() {
     with_e2(|| {
-        for json_left in [true, false] {
-            let (c, _) = native_corpus_in(
-                corpus(&format!("progress-rows-purge-{json_left}")),
-                SOURCE,
-                &SESSIONS,
-            );
-            let (session, bytes, oracle) = published_with_json_ledger(SOURCE, &c, None);
-            let path = session.path();
-            let (_, imported) = load(SOURCE, &c, path).unwrap();
-            assert_imported(path, &imported, &bytes, &oracle);
-            if json_left {
-                write_owned(&progress_path(path), b"\xffnot a ledger");
-            }
-            write_owned(&receipt(path), b"\xffnot a receipt");
-            write_owned(&failed_import(path), b"\xffnot a seal");
-            let (_, restored) = load(SOURCE, &c, path).unwrap();
-            assert_eq!(
-                durable(&restored),
-                durable(&imported),
-                "leftovers are never read"
-            );
-            assert_rows_custody(path, &restored);
-        }
-
-        let (c, _) = native_corpus_in(corpus("progress-rows-competing-import"), SOURCE, &SESSIONS);
-        let (session, _, oracle) = published_with_json_ledger(SOURCE, &c, None);
+        let (c, _) = native_corpus_in(
+            corpus("progress-rows-competing-first-rows"),
+            SOURCE,
+            &SESSIONS,
+        );
+        let session = published(SOURCE, &c);
         let path = session.path();
-        let mut competitor = serde_json::to_value(&oracle).unwrap();
-        competitor["generation"] = json!(41);
-        competitor["accepted_cache_heads"][cache_session_key("progress-rows-competitor")] =
-            json!("f".repeat(64));
-        let competitor = serde_json::to_vec(&competitor).unwrap();
-        let expected = json_oracle(&c, &competitor, SOURCE);
-        let theirs = competitor.clone();
+        let mut competitor =
+            SnapshotUploadProgress::new(namespace(), snapshot_quarantine_witness(SOURCE));
+        competitor.record_body(&"b".repeat(64), &"c".repeat(64));
+        seed_keyed(&mut competitor, 1);
+        competitor.generation = 41;
+        let theirs = serde_json::to_vec(&competitor).unwrap();
+        let input = theirs.clone();
         v2::before_progress_import_for_test(move |index| {
-            v2::import_progress_rows_for_test(index, &theirs);
+            v2::import_progress_rows_for_test(index, &input);
         });
         let (_, loaded) = load(SOURCE, &c, path).unwrap();
-        assert_imported(path, &loaded, &competitor, &expected);
+        assert_eq!(
+            without_generation(durable(&loaded)),
+            without_generation(durable(&competitor)),
+            "the competitor's rows win"
+        );
+        assert_eq!(loaded.generation, 1, "its first rows' P");
+        assert_eq!(
+            rows(path).import,
+            Some(json!({"sha256": crate::hex::encode(&Sha256::digest(&theirs)), "generation": 41})),
+            "its marker, never overwritten"
+        );
+        assert_rows_custody(path, &loaded);
     });
 }
 
@@ -1373,8 +1418,8 @@ fn receipt_digest(bytes: &[u8]) -> Value {
     json!(hash.finalize().to_vec())
 }
 
-/// A legacy ACK receipt whose `next` progress was never renamed over
-/// `previous`, as a crash between the receipt and the JSON rename leaves it.
+/// An older release's ACK receipt whose `next` progress was never renamed over
+/// `previous`, as a crash between the receipt and the JSON rename left it.
 fn receipt_ahead(index_path: &Path, identity: Value, previous: &[u8], next: &[u8]) -> Vec<u8> {
     let generation = |bytes: &[u8]| {
         serde_json::from_slice::<Value>(bytes).unwrap()["generation"]
@@ -1389,55 +1434,6 @@ fn receipt_ahead(index_path: &Path, identity: Value, previous: &[u8], next: &[u8
     let bytes = serde_json::to_vec(&value).unwrap();
     write_owned(&receipt(index_path), &bytes);
     bytes
-}
-
-/// [money] Legacy custody beside a not-yet-imported JSON ledger. A receipt
-/// ahead of the JSON holds the exact pending ACK: the import carries the
-/// receipt's ledger, never the older JSON. A failed-import seal from an
-/// earlier publication attempt (another store id) is purged, and the JSON's
-/// ACKs import. Either way no ACK is lost and the leftovers are purged.
-#[test]
-#[serial]
-fn progress_rows_import_keeps_the_pending_ack_of_legacy_custody() {
-    with_e2(|| {
-        for receipt_arm in [true, false] {
-            let (c, _) = native_corpus_in(
-                corpus(&format!("progress-rows-legacy-{receipt_arm}")),
-                SOURCE,
-                &SESSIONS,
-            );
-            let (session, bytes, oracle) = published_with_json_ledger(SOURCE, &c, None);
-            let path = session.path();
-            let identity = control(&store(path), "identity").expect("a published identity");
-            let (expected, imported_bytes) = if receipt_arm {
-                let mut next = serde_json::to_value(&oracle).unwrap();
-                next["generation"] = json!(oracle.generation + 1);
-                next["accepted_cache_heads"][cache_session_key("progress-rows-pending")] =
-                    json!("a1".repeat(32));
-                let next = serde_json::to_vec(&next).unwrap();
-                receipt_ahead(path, identity, &bytes, &next);
-                (json_oracle(&c, &next, SOURCE), next)
-            } else {
-                let mut other = identity;
-                other["db_id"] = json!("an-earlier-publication-attempt");
-                let seal = json!({"version": 1,
-                    "scope": {"generation": other["fence_generation"], "identity": other},
-                    "previous_generation": oracle.generation, "previous_digest": receipt_digest(&bytes),
-                    "generation": oracle.generation, "digest": receipt_digest(&bytes),
-                    "progress": std::str::from_utf8(&bytes).unwrap()});
-                write_owned(&failed_import(path), &serde_json::to_vec(&seal).unwrap());
-                (oracle, bytes)
-            };
-            let (index, imported) = load(SOURCE, &c, path).unwrap();
-            if receipt_arm {
-                assert!(imported
-                    .accepted_cache_heads
-                    .contains_key(&cache_session_key("progress-rows-pending")));
-            }
-            assert_imported(path, &imported, &imported_bytes, &expected);
-            assert_quiet(SOURCE, &c, index);
-        }
-    });
 }
 
 /// One damaged keyed row of a real accepted session.
@@ -1468,22 +1464,19 @@ impl Damage {
 /// observations, over 512 rows or 655360 bytes; a head that is no hash) is set
 /// aside and counted: it stays in the store, out of RAM, every healthy sibling
 /// loads, and a restart reads no transcript. The session's next upload carries
-/// cold Full's money, and the receiver credits it once. A damaged entry of the
-/// JSON ledger awaiting import does the same: the import commits it as its row
-/// and sets it aside, and never holds the source.
+/// cold Full's money, and the receiver credits it once.
 #[test]
 #[serial]
 fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
     with_e2(|| {
-        for (damage, import) in [
-            (Damage::MissingObservations, false),
-            (Damage::TooManyRows, false),
-            (Damage::TooManyBytes, false),
-            (Damage::BadHead, false),
-            (Damage::TooManyRows, true),
+        for damage in [
+            Damage::MissingObservations,
+            Damage::TooManyRows,
+            Damage::TooManyBytes,
+            Damage::BadHead,
         ] {
             let (c, paths) = native_corpus_in(
-                corpus(&format!("progress-rows-damage-{damage:?}-{import}")),
+                corpus(&format!("progress-rows-damage-{damage:?}")),
                 SOURCE,
                 &SESSIONS,
             );
@@ -1494,30 +1487,13 @@ fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
             let key = cache_session_key(SESSIONS[0]);
             let (state, value) = damage.value();
             let mut receiver = Receiver::default();
-            let (session, healthy) = if import {
-                let (session, bytes, oracle) = published_with_json_ledger(SOURCE, &c, None);
-                let mut json: Value = serde_json::from_slice(&bytes).unwrap();
-                let map = ["accepted_cache_heads", "accepted_cache_states"][usize::from(state)];
-                json[map][&key] = value;
-                let damaged = serde_json::to_vec(&json).unwrap();
-                std::fs::write(progress_path(session.path()), damaged).unwrap();
-                (session, oracle)
-            } else {
-                let session = published(SOURCE, &c);
-                let path = session.path();
-                let (index, mut progress) = load(SOURCE, &c, path).unwrap();
-                let mut page = native_page(SOURCE, &c, index, 100, true);
-                let (status, _) = send_to(SOURCE, &page, &mut progress, path, &mut receiver);
-                assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
-                settle(&mut page, &mut progress, path);
-                drop(page);
-                let (index, _) = load(SOURCE, &c, path).unwrap();
-                v2::edit_progress_rows_for_test(path, &index, |states, heads, _| {
-                    (if state { states } else { heads }).insert(key.clone(), value);
-                });
-                (session, progress)
-            };
+            let (session, healthy) = settled(SOURCE, &c, &mut receiver);
             let path = session.path();
+            let (index, _) = load(SOURCE, &c, path).unwrap();
+            v2::edit_progress_rows_for_test(path, &index, |states, heads, _| {
+                (if state { states } else { heads }).insert(key.clone(), value);
+            });
+            drop(index);
             assert!(
                 healthy.accepted_cache_states.contains_key(&key)
                     && healthy.accepted_cache_heads.contains_key(&key),
@@ -1528,17 +1504,9 @@ fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
             assert_eq!(
                 v2::take_progress_set_aside_for_test(),
                 Some(1),
-                "{damage:?} {import}: one row set aside"
+                "{damage:?}: one row set aside"
             );
-            if import {
-                assert!(rows(path).import.is_some(), "the import committed");
-                assert_leftovers_purged(path);
-            }
             let mut expected = healthy.clone();
-            if import {
-                // The import adds the identity rows' scope to the ledger.
-                expected.accepted_identity_scope = progress.accepted_identity_scope.clone();
-            }
             if state {
                 expected.accepted_cache_states.remove(&key);
             } else {
@@ -1591,13 +1559,11 @@ fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
     });
 }
 
-/// [money] An invalid ledger holds the whole source with zero uploads, as an
-/// invalid JSON ledger does today: an invalid value, or a ledger stream that
-/// lost a chunk. So does an invalid JSON ledger awaiting import, which stays
-/// as it was and imports nothing.
+/// [money] An invalid ledger holds the whole source with zero uploads: an
+/// invalid value, or a ledger stream that lost a chunk.
 #[test]
 #[serial]
-fn progress_rows_invalid_ledger_or_import_json_holds_with_zero_uploads() {
+fn progress_rows_invalid_ledger_holds_with_zero_uploads() {
     with_e2(|| {
         for lost_chunk in [false, true] {
             let (c, _) = native_corpus_in(
@@ -1605,7 +1571,7 @@ fn progress_rows_invalid_ledger_or_import_json_holds_with_zero_uploads() {
                 SOURCE,
                 &SESSIONS,
             );
-            let (session, _, _) = published_with_json_ledger(SOURCE, &c, None);
+            let (session, _) = settled(SOURCE, &c, &mut Receiver::default());
             let path = session.path();
             let (index, _) = load(SOURCE, &c, path).unwrap();
             if lost_chunk {
@@ -1623,40 +1589,22 @@ fn progress_rows_invalid_ledger_or_import_json_holds_with_zero_uploads() {
             );
             assert_eq!(row_digests(path), before, "the hold rewrites nothing");
         }
-
-        let (c, _) = native_corpus_in(corpus("progress-rows-invalid-import"), SOURCE, &SESSIONS);
-        let (session, bytes, _) = published_with_json_ledger(SOURCE, &c, None);
-        let path = session.path();
-        let mut invalid: Value = serde_json::from_slice(&bytes).unwrap();
-        invalid["accepted_fingerprints"] = json!(["not-a-fingerprint"]);
-        let invalid = serde_json::to_vec(&invalid).unwrap();
-        std::fs::write(progress_path(path), &invalid).unwrap();
-        assert!(
-            load(SOURCE, &c, path).is_err(),
-            "invalid import JSON holds the source"
-        );
-        assert_eq!(std::fs::read(progress_path(path)).unwrap(), invalid);
-        let after = rows(path);
-        assert!(
-            after.import.is_none() && !after.ledger,
-            "nothing imported: {after:?}"
-        );
     });
 }
 
-/// [money] Codex's continuation page loads the route's rows: after the
-/// import, a malformed ledger left beside the index is never read (reading
-/// it would quarantine it), and the continuation's progress equals the rows.
+/// [money] Codex's continuation page loads the route's rows: a malformed
+/// progress file left beside the index is never read (reading it would
+/// quarantine it), and the continuation's progress equals the rows.
 #[test]
 #[serial]
 fn progress_rows_codex_continuation_loads_the_route_rows() {
     with_e2(|| {
         let source = SnapshotSource::Codex;
         let (c, _) = native_corpus_in(corpus("progress-rows-continuation"), source, &SESSIONS);
-        let (session, bytes, oracle) = published_with_json_ledger(source, &c, None);
+        let (session, settled_progress) = settled(source, &c, &mut Receiver::default());
         let path = session.path();
         let (mut index, mut progress) = load(source, &c, path).unwrap();
-        assert_imported(path, &progress, &bytes, &oracle);
+        assert_eq!(durable(&progress), durable(&settled_progress), "the rows");
         // The ordinary prepare's claim and saves, as the minting cycle ran them.
         let mut backfill = crate::backfill::BackfillState::default();
         crate::backfill::mark_backfill_complete_for_destination(
@@ -1709,7 +1657,12 @@ fn progress_rows_codex_continuation_loads_the_route_rows() {
             "the continuation loads the rows"
         );
         drop(prepared);
-        assert_leftovers_purged(path);
+        assert_eq!(
+            std::fs::read(progress_path(path)).unwrap(),
+            b"\xffnot a ledger",
+            "the leftover stays as it was"
+        );
+        assert_nothing_renamed_aside(path);
     });
 }
 
@@ -1733,11 +1686,11 @@ fn progress_rows_retired_reoffer_token_hydrates_as_done_beside_its_sibling() {
         let fixture = fixture["permanent_rejections"].as_object().unwrap().clone();
         let (retired, sibling) = ("d0".repeat(32), "d1".repeat(32));
         let (c, _) = native_corpus_in(corpus("progress-rows-retired-reoffer"), SOURCE, &SESSIONS);
-        let (session, _, _) = published_with_json_ledger(SOURCE, &c, None);
+        let (session, _) = settled(SOURCE, &c, &mut Receiver::default());
         let path = session.path();
-        let (index, imported) = load(SOURCE, &c, path).unwrap();
-        let before = durable(&imported);
-        drop(imported);
+        let (index, settled_progress) = load(SOURCE, &c, path).unwrap();
+        let before = durable(&settled_progress);
+        drop(settled_progress);
         v2::edit_progress_rows_for_test(path, &index, |_, _, ledger| {
             let refusals = ledger
                 .as_object_mut()
