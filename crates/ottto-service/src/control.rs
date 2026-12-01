@@ -516,6 +516,8 @@ use setup::actions::setup_run_attach_body;
 #[cfg(test)]
 use setup::actions::smoke::classify_source_smoke_failure;
 #[cfg(test)]
+use setup::actions::smoke::claude_default_login_route_result;
+#[cfg(test)]
 use setup::actions::smoke::claude_smoke_command;
 #[cfg(test)]
 use setup::actions::smoke::command_diagnostic_is_usage_limited;
@@ -556,6 +558,12 @@ use setup::actions::smoke::verification_marker_body;
 use setup::actions::smoke::SmokeResult;
 #[cfg(test)]
 pub(crate) use setup::actions::smoke::CLAUDE_LOGIN_REFRESH_PENDING_CODE;
+#[cfg(test)]
+use setup::actions::smoke::CLAUDE_NOT_SIGNED_IN_MESSAGE;
+#[cfg(test)]
+use setup::actions::smoke::CLAUDE_SIGN_IN_AGAIN_MESSAGE;
+#[cfg(test)]
+use setup::actions::smoke::CLAUDE_SMOKE_FAILED_MESSAGE;
 pub(crate) use setup::actions::smoke::CLAUDE_SMOKE_TIMEOUT_MESSAGE;
 #[cfg(test)]
 use setup::actions::smoke::NO_LIVE_CHECK_CODE;
