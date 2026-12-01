@@ -28,12 +28,16 @@ pub(super) fn hydrate_txn(
         );
         index.claude_request_census.insert(name, record);
     }
-    // Authenticate the row without decoding its retired value. A dirty
-    // baseline makes the next graph save replace it with the empty object.
-    if let Some(row) = mapper::root(tx, "v1_field.census_shadow")?
-        && mapper::bytes(tx, &row)?.as_slice() != b"{}"
-    {
-        cx.digests.insert(row.key, [0; 32]);
+    // Authenticate the row without decoding its retired value. The empty
+    // object seeds the digest the save computes; any other value seeds a
+    // dirty one, so the next graph save replaces it with the empty object.
+    if let Some(row) = mapper::root(tx, "v1_field.census_shadow")? {
+        let digest = if mapper::bytes(tx, &row)?.as_slice() == b"{}" {
+            mapper::digest(&BTreeMap::<String, ()>::new())?
+        } else {
+            [0; 32]
+        };
+        cx.digests.insert(row.key, digest);
     }
     Ok(())
 }
