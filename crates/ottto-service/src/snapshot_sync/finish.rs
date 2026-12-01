@@ -913,11 +913,8 @@ pub(super) const CHECKPOINT_INDEX_SAVE: &str = "partial checkpoint: save scan in
 
 /// Every partial-checkpoint failure label `safe_error` may print, so a failed
 /// checkpoint names its step instead of the bare "sync failed".
-pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 9] = [
+pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 6] = [
     CHECKPOINT_PROGRESS_LOCK,
-    "read snapshot progress for partial checkpoint",
-    "parse snapshot progress for partial checkpoint",
-    "partial checkpoint lacks a source witness",
     "snapshot progress changed before partial checkpoint",
     "conflicting snapshot bodies before partial checkpoint",
     CHECKPOINT_ACK_HANDOFF,
@@ -950,26 +947,7 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
     } else {
         progress_owner
     };
-    let durable: SnapshotUploadProgress = if progress.rows.is_some() {
-        progress.durable_rows(index_path, &progress_owner)?
-    } else {
-        match std::fs::read(progress_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("parse snapshot progress for partial checkpoint")?,
-            Err(error) if error.kind() == ErrorKind::NotFound && progress.generation == 0 => {
-                SnapshotUploadProgress::new(
-                    progress.destination_namespace_hash.clone(),
-                    progress
-                        .active_quarantine_witness
-                        .clone()
-                        .ok_or_else(|| anyhow!("partial checkpoint lacks a source witness"))?,
-                )
-            }
-            Err(error) => {
-                return Err(error).context("read snapshot progress for partial checkpoint")
-            }
-        }
-    };
+    let durable = progress.durable_rows(index_path, &progress_owner)?;
     // Refuse only a real concurrent writer, as `save()` does. The accepted
     // and quarantined sets and the upload-context stamp read `durable`.
     if !progress.same_writer(durable.stamp()) {

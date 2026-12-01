@@ -1,7 +1,7 @@
 //! Upload progress of a routed source as keyed rows of its custody store: the
 //! two keyed cache maps and the ledger (every other durable field). A
-//! route's first load moves its JSON ledger in once under the import marker;
-//! from then on the rows are the only progress the source reads or writes.
+//! route's first load commits its empty progress under the import marker;
+//! the rows are the only progress the source reads or writes.
 //!
 //! A page COMMIT is the receipt: a crash before it re-offers the exact body,
 //! and once it is durable the graph may settle against it.
@@ -15,31 +15,6 @@ const KEYED: [&str; 3] = [
     "accepted_cache_heads",
     "generation",
 ];
-
-/// A legacy ACK receipt: the exact progress bytes one save was about to
-/// rename over the bytes `previous_digest` names.
-#[derive(Deserialize)]
-struct LegacyReceipt {
-    previous_digest: Option<Vec<u8>>,
-    digest: Vec<u8>,
-    progress: String,
-}
-
-fn legacy_digest(bytes: &[u8]) -> Vec<u8> {
-    let mut hash = Sha256::new();
-    hash.update(b"ottto.state-v2.ack-progress.v1\0");
-    hash.update(bytes);
-    hash.finalize().to_vec()
-}
-
-fn index_sibling(index_path: &Path, suffix: &str) -> PathBuf {
-    let mut name = index_path.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
-}
-
-const LEGACY_RECEIPT: &str = ".v2-ack-receipt";
-const LEGACY_FAILED_IMPORT: &str = ".v2-ack-receipt.failed-import-";
 
 pub(super) fn valid_cache_state(key: &str, state: &serde_json::Value) -> bool {
     is_snapshot_fingerprint(key)
@@ -57,7 +32,7 @@ pub(super) fn valid_cache_head(key: &str, head: &str) -> bool {
 
 impl SnapshotUploadProgress {
     /// A pass's progress for its loaded index: the route's rows when the
-    /// source has native custody. Legacy JSON is read only by import_rows.
+    /// source has native custody. Older on-disk progress files are not read.
     pub(super) fn load_for_index(
         index: &ScanIndex,
         index_path: &Path,
@@ -71,9 +46,8 @@ impl SnapshotUploadProgress {
         let owner = SnapshotProgressLock::acquire(path)?.for_v2(path);
         let read = crate::snapshots::read_progress_rows(index_path, &owner)?;
         let mut progress = if read.ledger.is_none() && read.marker.is_none() {
-            Self::import_rows(index, index_path, path, &owner, namespace, &witness)?
+            Self::init_rows(index, index_path, &owner, namespace, &witness)?
         } else {
-            purge_legacy_progress(index_path, path)?;
             Self::from_rows(read, namespace, &witness)?
         };
         progress.finish_load(witness);
@@ -155,64 +129,25 @@ impl SnapshotUploadProgress {
         Ok(progress)
     }
 
-    /// The one-time import: the JSON ledger (or the exact progress a legacy
-    /// ACK receipt holds ahead of it) becomes the route's first rows with the
-    /// import marker at P = 1, its identity hints one row per session.
-    /// Unparseable input or an invalid ledger holds the source and stays on
-    /// disk; an invalid keyed entry imports as its row and is set aside, as
-    /// the row loader treats it. A failed COMMIT holds this pass, and the next
-    /// load imports again. Once the marker commits the legacy files are
-    /// purged.
-    fn import_rows(
+    /// A route's first progress load: its empty progress becomes the first
+    /// rows with the import marker at P = 1. A failed COMMIT holds this pass,
+    /// and the next load tries again.
+    fn init_rows(
         index: &ScanIndex,
         index_path: &Path,
-        path: &Path,
         owner: &SnapshotProgressLock,
         namespace: &str,
         witness: &SnapshotQuarantineWitness,
     ) -> Result<Self> {
-        let json = match std::fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("read snapshot upload progress for import"),
-        };
-        let input = match legacy_receipt_ahead(index_path, json.as_deref())? {
-            Some(next) => next,
-            None => json.unwrap_or_default(),
-        };
-        let mut progress = if input.is_empty() {
-            Self::new(namespace.to_owned(), witness.clone())
-        } else {
-            serde_json::from_slice::<Self>(&input)
-                .context("parse snapshot upload progress for import")?
-        };
+        let mut progress = Self::new(namespace.to_owned(), witness.clone());
         let marker = ProgressMarker {
-            sha256: crate::hex::encode(&Sha256::digest(&input)),
+            sha256: crate::hex::encode(&Sha256::digest(b"")),
             generation: progress.generation,
         };
-        if progress.destination_namespace_hash != namespace {
-            progress = Self::new(namespace.to_owned(), witness.clone());
-        }
-        anyhow::ensure!(
-            progress.valid(namespace),
-            "snapshot upload progress for import is invalid"
-        );
         progress.accepted_identity_scope = IdentityScope {
             key_epoch: progress.accepted_identity_buckets.resident_epoch(),
             ..IdentityScope::default()
         };
-        let states = &progress.accepted_cache_states;
-        let bad_states: Vec<String> = states
-            .iter()
-            .filter(|(key, state)| !valid_cache_state(key, state))
-            .map(|(key, _)| key.clone())
-            .collect();
-        let heads = &progress.accepted_cache_heads;
-        let bad_heads: Vec<String> = heads
-            .iter()
-            .filter(|(key, head)| !valid_cache_head(key, head))
-            .map(|(key, _)| key.clone())
-            .collect();
         let ledger = progress.ledger_row()?;
         let points = progress.accepted_identity_buckets.dirty();
         let page = (
@@ -220,34 +155,22 @@ impl SnapshotUploadProgress {
             &progress.accepted_cache_heads,
             &ledger,
         );
-        let rows = crate::snapshots::import_progress_rows(
+        match crate::snapshots::import_progress_rows(
             index, index_path, owner, page, &points, &marker,
-        )?;
-        let progress = match rows {
-            Some(mut rows) => {
-                // Stored and counted, never accepted evidence: the next body
-                // for that session is fuller, never smaller.
-                rows.set_aside(&bad_states, &bad_heads)?;
-                for key in &bad_states {
-                    progress.accepted_cache_states.remove(key);
-                }
-                for key in &bad_heads {
-                    progress.accepted_cache_heads.remove(key);
-                }
+        )? {
+            Some(rows) => {
                 progress.generation = rows.generation();
                 progress.rows = Some(Box::new(rows));
                 progress.accepted_identity_buckets.release();
-                progress
+                Ok(progress)
             }
-            // Another writer's import committed first: its rows win.
+            // Another writer's first load committed first: its rows win.
             None => Self::from_rows(
                 crate::snapshots::read_progress_rows(index_path, owner)?,
                 namespace,
                 witness,
-            )?,
-        };
-        purge_legacy_progress(index_path, path)?;
-        Ok(progress)
+            ),
+        }
     }
 
     /// Write one progress page: the changed keyed rows and the ledger, at
@@ -330,62 +253,6 @@ impl SnapshotUploadProgress {
             .insert("generation".into(), generation.into());
         serde_json::from_value(ledger).context("parse state_v2 upload progress ledger")
     }
-}
-
-/// The exact progress a legacy receipt holds ahead of `json`: a crash came
-/// between the receipt and the JSON rename. A receipt that does not parse
-/// holds the source; one that is not ahead is ignored.
-fn legacy_receipt_ahead(index_path: &Path, json: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
-    let bytes = match std::fs::read(index_sibling(index_path, LEGACY_RECEIPT)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("read legacy upload progress receipt"),
-    };
-    let receipt: LegacyReceipt =
-        serde_json::from_slice(&bytes).context("parse legacy upload progress receipt")?;
-    let next = receipt.progress.into_bytes();
-    anyhow::ensure!(
-        legacy_digest(&next) == receipt.digest,
-        "legacy upload progress receipt digest"
-    );
-    let ahead = receipt.previous_digest == json.map(legacy_digest);
-    Ok(ahead.then_some(next))
-}
-
-/// Remove the JSON ledger and legacy receipt files unread, once the rows own
-/// the route's progress.
-fn purge_legacy_progress(index_path: &Path, path: &Path) -> Result<()> {
-    let mut removed = false;
-    let mut remove = |file: &Path| -> Result<()> {
-        match std::fs::remove_file(file) {
-            Ok(()) => removed = true,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("purge legacy upload progress"),
-        }
-        Ok(())
-    };
-    remove(path)?;
-    remove(&index_sibling(index_path, LEGACY_RECEIPT))?;
-    if let (Some(parent), Some(name)) = (index_path.parent(), index_path.file_name()) {
-        let mut prefix = name.to_owned();
-        prefix.push(LEGACY_FAILED_IMPORT);
-        let prefix = prefix.to_string_lossy().into_owned();
-        let entries = match std::fs::read_dir(parent) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).context("list legacy upload progress"),
-        };
-        for entry in entries {
-            let entry = entry.context("list legacy upload progress")?;
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                remove(&entry.path())?;
-            }
-        }
-    }
-    if removed {
-        sync_progress_parent(path)?;
-    }
-    Ok(())
 }
 
 pub(super) const SNAPSHOT_UPLOAD_PROGRESS_SCHEMA_VERSION: u16 = 3;
@@ -911,18 +778,6 @@ impl SnapshotUploadProgress {
     }
 
     pub(super) fn finish_cycle(&mut self, path: &Path) -> Result<()> {
-        if self.rows.is_none()
-            && self.accepted_fingerprints.is_empty()
-            && self.permanent_rejections.is_empty()
-            && self.accepted_cache_states.is_empty()
-            && self.accepted_cache_heads.is_empty()
-            && self.pending_cache_heads.is_empty()
-            && self.head_conflict_challenges.is_empty()
-            && self.accepted_identity_buckets.is_empty()
-            && self.identity_503_pending.is_none()
-        {
-            return self.clear(path);
-        }
         // Unadopted ACKs survive until a successful index save transfers them.
         // A later conflict on the refused bytes is the stronger settlement
         // fact, even while the retained refusal gates its next daily offer.
@@ -940,29 +795,6 @@ impl SnapshotUploadProgress {
         self.active_quarantine_retries.clear();
         self.active_reason_reoffers.clear();
         self.save(path)
-    }
-
-    pub(super) fn clear(&self, path: &Path) -> Result<()> {
-        let _lock = SnapshotProgressLock::acquire(path)?;
-        let current = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
-                .context("parse snapshot upload progress before clear")?,
-            Err(error) if error.kind() == ErrorKind::NotFound && self.generation == 0 => {
-                return Ok(())
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(anyhow!("snapshot upload progress disappeared concurrently"))
-            }
-            Err(error) => return Err(error).context("read snapshot upload progress before clear"),
-        };
-        if !self.same_writer(current.stamp()) {
-            return Err(anyhow!("snapshot upload progress changed concurrently"));
-        }
-        let tombstone = unique_progress_sibling(path, "cleared");
-        std::fs::rename(path, &tombstone).context("atomically clear snapshot upload progress")?;
-        sync_progress_parent(path)?;
-        std::fs::remove_file(&tombstone).context("remove cleared snapshot upload progress")?;
-        sync_progress_parent(path)
     }
 }
 
