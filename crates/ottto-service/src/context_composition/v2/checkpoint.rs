@@ -255,7 +255,8 @@ pub(super) struct Pin {
     /// Size and modification time when last committed.
     pub(super) size: u64,
     pub(super) mtime: Stamp,
-    /// Needs a full read within the repair budget.
+    /// Needs a full read within the repair budget. Only a scoped file is
+    /// ever waiting.
     #[serde(default)]
     pub(super) waiting: bool,
     /// A compressed archive copy replaced the file: nothing more to read.

@@ -200,20 +200,21 @@ fn health_posts_once_per_agent_and_never_retries_within_the_day() {
 
 #[test]
 fn run_counts_waiting_full_reads_and_backlog_growth() {
-    let env = Env::uninstalled("composition-a2-backlog");
+    let env = Env::new("composition-a2-backlog");
     let now = base_now();
     let path = whole_file(&env, "a", now);
-    env.run(Source::Claude, now - time::Duration::days(1), None);
-    earlier_build_install_backlog(&env, Source::Claude, &[&path]);
-    // No repair budget: the earlier build's backlog waits for its full read.
-    let stats = env.run_with(Source::Claude, now, None, 0, &mut FolderResolver::default());
+    env.run(Source::Claude, now, None);
+    // Rewritten in place with no repair budget: it waits for its full read.
+    rewrite_by_rename(&path, &claude_turn(&env.cwd(), now.date(), 9));
+    let day = now + time::Duration::days(1);
+    let stats = env.run_with(Source::Claude, day, None, 0, &mut FolderResolver::default());
     assert_eq!(stats.full_read_waiting_files, 1);
     assert_eq!(
         stats.full_read_backlog_bytes,
         fs::metadata(&path).unwrap().len()
     );
     assert!(stats.files_checked >= 1);
-    let read = env.run(Source::Claude, now + time::Duration::hours(1), None);
+    let read = env.run(Source::Claude, day + time::Duration::hours(1), None);
     assert_eq!(read.full_read_waiting_files, 0);
     assert_eq!(read.full_read_backlog_bytes, 0);
 

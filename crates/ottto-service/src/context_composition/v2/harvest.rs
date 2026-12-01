@@ -18,8 +18,9 @@
 //! resets the agent the same way (counted). Later, a file with no pin that
 //! was born after the last saved scan started is new and read from its
 //! start; any other file with no pin (or no known birth time) starts at its
-//! current size, counted. Full reads still waiting from an earlier build's
-//! install keep draining within the repair budget.
+//! current size, counted. A pin an earlier build's install left waiting for a
+//! full read starts at its file's current end, counted the same way; none of
+//! its bytes is read.
 //!
 //! Bad state is quarantined and counted. On a later run its files restart
 //! at their current ends; no prior generation or transcript history is replayed.
@@ -887,8 +888,9 @@ pub(super) struct SourceStats {
     pub(super) quarantined: u64,
     pub(super) new_files: u64,
     pub(super) dormant_found: u64,
-    /// Files an install or agent reset started at their current end (a
-    /// subset of `dormant_found`): their earlier bytes are never read.
+    /// Files an install or agent reset started at their current end, or a
+    /// pin an earlier build's install left waiting: their earlier bytes are
+    /// never read.
     pub(super) install_forward_only: u64,
     /// Fresh openings left unread while their snapshot verdict is pending.
     pub(super) verdict_deferred: u64,
@@ -1224,6 +1226,36 @@ fn reconcile_pins(
     rebuilt
 }
 
+/// A pin with no scope is never waiting. A full read an earlier build's
+/// install left waiting starts at its file's current end instead (a missing
+/// file keeps its last size), counted as `install_forward_only`. None of its
+/// bytes is read. It runs before any read, so a lost index save only repeats
+/// it.
+fn retire_install_backlog(
+    index: &mut Index,
+    present: &BTreeMap<String, Found>,
+    stats: &mut SourceStats,
+) {
+    for (key, pin) in index
+        .files
+        .iter_mut()
+        .filter(|(_, pin)| pin.waiting && pin.scope.is_none())
+    {
+        pin.waiting = false;
+        pin.start = pin.start.max(pin.size);
+        if let Some(file) = present.get(key) {
+            if file.identity == (pin.dev, pin.ino) {
+                pin.start = file.size;
+                pin.size = file.size;
+                pin.mtime = file.stamp;
+            } else {
+                pin.start = pin.start.max(file.size);
+            }
+        }
+        stats.install_forward_only += 1;
+    }
+}
+
 fn disk_scopes(state_dir: &Path, source: Source) -> BTreeSet<String> {
     let prefix = format!("{}-", source.label());
     fs::read_dir(state_dir.join("scopes"))
@@ -1351,6 +1383,7 @@ fn run_source_inner(
         // Duplicate entries were counted while streaming the walk.
         present.insert(key, chosen);
     }
+    retire_install_backlog(&mut index, &present, &mut stats);
     let mut pending_openings = false;
     for (key, file) in &present {
         let needs = match index.files.get_mut(key) {
@@ -1753,8 +1786,8 @@ fn run_source_inner(
         .iter()
         .filter(|(_, pin)| pin.waiting && !pin.done && !pin.quarantined)
     {
-        // Its size now (a waiting file is always found by the walk); the
-        // pin keeps the size of its last commit.
+        // Its size now; a missing file counts at its last committed size
+        // until it is forgotten.
         stats.full_read_waiting_files += 1;
         stats.full_read_backlog_bytes += present.get(key).map_or(pin.size, |file| file.size);
     }
