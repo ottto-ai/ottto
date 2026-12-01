@@ -34,9 +34,10 @@ use table_format::{Table, O200K_PATTERN_LINEAR};
 // The table's fixed 64-bit FNV-1a, shared by every stored hash.
 pub(crate) use table_format::{fnv1a_extend, hash as fnv1a, FNV1A_BASIS};
 
-/// The longest pre-tokenizer piece the meter merges: 8 MiB (the resource
-/// budget's largest input), whose scratch is about 224 MiB.
-const MAX_PIECE_BYTES: usize = 8 * 1024 * 1024;
+/// The longest pre-tokenizer piece the meter merges: 1 MiB, whose merge
+/// scratch is about 28 MiB. A longer piece fails the count closed
+/// (`meter_unavailable`) before anything is allocated for it.
+const MAX_PIECE_BYTES: usize = 1024 * 1024;
 
 /// The wire method these counts follow.
 pub(crate) const METHOD: &str = "o200k_base_v1";
@@ -128,16 +129,23 @@ impl Meter {
     fn count(&mut self, text: &str) -> Option<u64> {
         let mut total: u64 = 0;
         let mut at = 0;
+        let mut longest = 0;
         while let Some(found) = self.pattern.find_at(text, at) {
             let piece = lookahead_piece(text, found.start(), found.end());
+            longest = longest.max(piece.len());
             // A piece's merge scratch is about 28 bytes per byte: a piece over
             // the bound is not counted (`meter_unavailable`), never allocated.
             if piece.len() > MAX_PIECE_BYTES {
+                crate::local_resource_diagnostics::start_token_meter_longest_piece(longest);
+                crate::local_resource_diagnostics::start_token_meter_event(
+                    MeterEvent::PieceOverBound,
+                );
                 return None;
             }
             total = total.checked_add(self.table.piece_tokens(&text.as_bytes()[piece.clone()]))?;
             at = piece.end;
         }
+        crate::local_resource_diagnostics::start_token_meter_longest_piece(longest);
         Some(total)
     }
 }
@@ -329,6 +337,9 @@ pub(crate) enum MeterEvent {
     /// A built meter alive anywhere in the process at a boundary (the
     /// continuation worker's own is allowed: report-only).
     AliveAtBoundary,
+    /// A piece longer than the merge bound; the count also fails
+    /// (`CountFailed`).
+    PieceOverBound,
 }
 
 /// No step may hold a lent meter on this thread at `boundary` (the start of

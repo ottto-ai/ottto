@@ -64,9 +64,9 @@ pub(crate) fn codex_start_sealed(outcome: usize) {
 
 // Start-token meter since the last flush: builds, build microseconds, drops,
 // held milliseconds, build failures, count failures, panics, out of scope,
-// lent at a boundary.
-process_static!(fn with_meter: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10]);
-const METER_KEYS: [&str; 11] = [
+// lent at a boundary, alive at a boundary, pieces over the merge bound.
+process_static!(fn with_meter: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11]);
+const METER_KEYS: [&str; 13] = [
     "builds",
     "build_us",
     "drops",
@@ -77,8 +77,21 @@ const METER_KEYS: [&str; 11] = [
     "out_of_scope",
     "lent_at_boundary",
     "alive_at_boundary",
+    "piece_over_bound",
     "alive_high_water",
+    "longest_piece_bytes",
 ];
+
+// The longest pre-tokenizer piece a count saw since the last flush, in bytes
+// (a refused piece included): how close real starts come to the merge bound.
+process_static!(fn with_longest_piece: AtomicU64 = AtomicU64::new(0));
+
+/// One count's longest piece, in bytes.
+pub(crate) fn start_token_meter_longest_piece(bytes: usize) {
+    with_longest_piece(|longest| {
+        longest.fetch_max(u64::try_from(bytes).unwrap_or(u64::MAX), Relaxed);
+    });
+}
 
 fn saturating_add(count: &AtomicU64, by: u64) {
     let _ = count.try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(by)));
@@ -110,14 +123,20 @@ pub(crate) fn start_token_meter_event(event: crate::start_token_meter::MeterEven
             MeterEvent::OutOfScope => 7,
             MeterEvent::LentAtBoundary => 8,
             MeterEvent::AliveAtBoundary => 9,
+            MeterEvent::PieceOverBound => 10,
         },
         1,
     );
 }
 
 #[cfg(test)]
-pub(crate) fn start_token_meter_counts_for_test() -> [u64; 10] {
+pub(crate) fn start_token_meter_counts_for_test() -> [u64; 11] {
     with_meter(|counts| std::array::from_fn(|i| counts[i].load(Relaxed)))
+}
+
+#[cfg(test)]
+pub(crate) fn start_token_meter_longest_piece_for_test() -> u64 {
+    with_longest_piece(|longest| longest.load(Relaxed))
 }
 
 fn take_counts<const N: usize>(counts: &[AtomicU64; N]) -> [u64; N] {
@@ -149,8 +168,33 @@ pub(super) fn flush() {
     emit("codex_start_sealed", SEALED_KEYS, sealed, false);
     let meter = with_meter(take_counts);
     let high_water = crate::start_token_meter::take_high_water() as u64;
-    let mut counts = [0; 11];
-    counts[..10].copy_from_slice(&meter);
-    counts[10] = high_water;
+    let longest_piece = with_longest_piece(|longest| longest.swap(0, Relaxed));
+    let mut counts = [0; 13];
+    counts[..11].copy_from_slice(&meter);
+    counts[11] = high_water;
+    counts[12] = longest_piece;
     emit("start_token_meter", METER_KEYS, counts, false);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The longest piece alone emits a `start_token_meter` record, and the
+    /// flush resets it.
+    #[test]
+    fn the_longest_piece_alone_is_flushed_once() {
+        let ((), records) = crate::local_resource_diagnostics::capture(|| {
+            super::start_token_meter_longest_piece(42);
+            super::flush();
+            super::flush();
+        });
+        let meter: Vec<_> = records
+            .iter()
+            .filter(|record| record["stage"] == "start_token_meter")
+            .collect();
+        assert_eq!(meter.len(), 1, "{records:?}");
+        assert_eq!(
+            meter[0]["counts"],
+            serde_json::json!({ "longest_piece_bytes": 42 })
+        );
+    }
 }
