@@ -5,7 +5,7 @@ use anyhow::ensure;
 use std::collections::BTreeMap;
 pub(super) fn rows(next: &ScanIndex, rows: &mut mapper::Rows<'_>) -> Result<()> {
     macro_rules! save {
-        ($f:ident, Files, (map $($c:ident)*), [$kind:literal], $h:ident) => {
+        ($f:ident, Files, (map), [$kind:literal], $h:ident) => {
             rows.map($kind, &next.$f)?;
         };
         ($($t:tt)*) => {};
@@ -27,7 +27,7 @@ pub(super) fn hydrate_txn(
     cx: &mut KindCx,
 ) -> Result<()> {
     macro_rules! load {
-        ($f:ident, Files, (map $($c:ident)*), [$kind:literal], $h:ident) => {
+        ($f:ident, Files, (map), [$kind:literal], $h:ident) => {
             index.$f = mapper::read_field_map(tx, $kind, None, Some(&mut cx.digests))?;
         };
         ($($t:tt)*) => {};

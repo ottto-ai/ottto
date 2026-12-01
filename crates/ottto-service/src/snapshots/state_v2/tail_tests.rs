@@ -101,7 +101,7 @@ fn progress_row() -> crate::snapshots::ScanIndexEntry {
 fn reset_refuses_a_newer_committed_revision() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let newer = StagedFile {
         revision: REVISION + 1,
         ..staged(b"newer", &[(Collection::Responses, 0, b"newer page")])
@@ -128,7 +128,7 @@ fn reset_refuses_a_newer_committed_revision() {
         Some(serde_json::json!(1))
     );
     assert!(stage_empty(&f.path));
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     let marker = tail_set_aside(&index, FILE).unwrap().unwrap();
     assert_eq!((marker.cause, marker.attempts), (SetAsideCause::Row, 1));
     assert_eq!(
@@ -145,7 +145,7 @@ fn reset_refuses_a_newer_committed_revision() {
 fn head_pages_and_fragments_roundtrip_and_replace_only_changed_rows() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let long = long_value();
     // A leading zstd magic stays opaque; it must never be expanded as a frame.
     let framed: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3];
@@ -225,7 +225,7 @@ fn head_pages_and_fragments_roundtrip_and_replace_only_changed_rows() {
 fn graph_saves_keep_tail_rows_until_retire_or_reset_erases_them() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     index.files.insert(FILE.into(), progress_row());
     stage_tail(
         &f.path,
@@ -252,7 +252,7 @@ fn graph_saves_keep_tail_rows_until_retire_or_reset_erases_them() {
     reverted.size_bytes = 2;
     index.files.insert(FILE.into(), reverted);
     save_with(&f.path, &mut index).unwrap();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     save_with(&f.path, &mut index).unwrap();
     with_state(&f.path, |state| {
         let baseline = state.save_digests.as_ref().unwrap();
@@ -329,7 +329,7 @@ fn usage_witness() -> crate::snapshots::ClaudeUsageFamilyWitness {
 fn one_file_closure_rolls_back_alone_and_the_route_reloads() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     index.files.insert(FILE.into(), progress_row());
     stage_tail(
         &f.path,
@@ -395,7 +395,7 @@ fn one_file_closure_rolls_back_alone_and_the_route_reloads() {
         assert_eq!(reload.downcast_ref::<Hold>(), Some(&Hold::ReloadRequired));
         assert!(stage_empty(&f.path), "the commit published the stage");
 
-        index = load_with(&f.path, false).unwrap().unwrap();
+        index = load_with(&f.path).unwrap().unwrap();
         assert_eq!(index.files.get(FILE).unwrap().size_bytes, 4);
         assert!(!index.confirmed_empty_files.contains(FILE), "counted out");
         shared_committed(&index);
@@ -417,7 +417,7 @@ fn one_file_closure_rolls_back_alone_and_the_route_reloads() {
     advance(&mut index);
     stage_tail(&f.path, FILE, good()).unwrap();
     save_with(&f.path, &mut index).unwrap();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.files.get(FILE).unwrap().size_bytes, 8);
     assert!(index.confirmed_empty_files.contains(FILE));
     shared_committed(&index);
@@ -436,7 +436,7 @@ fn one_file_closure_rolls_back_alone_and_the_route_reloads() {
 fn retire_drops_pending_stage_and_reset_cancels_retire() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     stage_tail(
         &f.path,
         FILE,
@@ -477,7 +477,7 @@ fn retire_drops_pending_stage_and_reset_cancels_retire() {
 fn systemic_failure_commits_neither_file_nor_marker() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     with_session_db(&index, |db| sqlite::cap_pages(db));
     // This disk-full control must require space even with compression active.
     use sha2::{Digest, Sha256};
@@ -505,7 +505,7 @@ fn systemic_failure_commits_neither_file_nor_marker() {
         Ok(())
     })
     .unwrap();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.generation, G);
     assert_eq!(all_tail_rows(&index, FILE), 0);
     assert_eq!(all_tail_rows(&index, SIBLING), 0);
@@ -519,7 +519,7 @@ fn systemic_failure_commits_neither_file_nor_marker() {
 fn debt_write_failure_never_fails_the_save() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let receipt = "b".repeat(64);
     index.files.insert(FILE.into(), progress_row());
     index.accepted_snapshot_fingerprints.insert(receipt.clone());
@@ -529,7 +529,7 @@ fn debt_write_failure_never_fails_the_save() {
     observe_tail(&f.path, SIBLING, refused).unwrap();
     assert!(save_with(&f.path, &mut index).unwrap());
     assert!(stage_empty(&f.path));
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.generation, G + 1);
     assert!(index.files.contains_key(FILE));
     assert!(index.accepted_snapshot_fingerprints.contains(&receipt));
@@ -552,7 +552,7 @@ fn debt_write_failure_never_fails_the_save() {
 fn removal_over_an_unreadable_head_sets_it_aside_and_commits() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     index.files.insert(FILE.into(), progress_row());
     save_with(&f.path, &mut index).unwrap();
     with_session_db(&index, |db| {
@@ -563,11 +563,11 @@ fn removal_over_an_unreadable_head_sets_it_aside_and_commits() {
             DurableCommitOutcome::Committed(G + 2)
         );
     });
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     index.files.remove(FILE);
     index.files.insert(SIBLING.into(), progress_row());
     save_with(&f.path, &mut index).unwrap();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.generation, G + 3);
     assert!(!index.files.contains_key(FILE));
     assert!(index.files.contains_key(SIBLING));
@@ -584,8 +584,8 @@ fn removal_over_an_unreadable_head_sets_it_aside_and_commits() {
 fn exit_commit_moves_g_and_fences_stale_siblings() {
     let f = Fixture::new();
     f.published();
-    let index = load_with(&f.path, false).unwrap().unwrap();
-    let mut sibling = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
+    let mut sibling = load_with(&f.path).unwrap().unwrap();
     let progress = f.path.with_file_name(format!(
         "{}-upload-progress.json",
         f.path.file_stem().unwrap().to_str().unwrap()
@@ -628,7 +628,7 @@ fn exit_commit_moves_g_and_fences_stale_siblings() {
     let stale = save_with(&f.path, &mut sibling).unwrap_err();
     assert_eq!(stale.downcast_ref::<Hold>(), Some(&Hold::ReloadRequired));
     assert!(crate::snapshots::state_v2_side_effect_guard(&f.path, &index)().is_err());
-    let reloaded = load_with(&f.path, false).unwrap().unwrap();
+    let reloaded = load_with(&f.path).unwrap().unwrap();
     assert_eq!(reloaded.generation, G + 1);
     let (head, pages) = read(&reloaded, FILE).unwrap();
     assert_eq!(head.unwrap().body, b"head");
@@ -644,7 +644,7 @@ fn job_publication_fences_layout_eight_readers() {
     for exit in [false, true] {
         let f = Fixture::new();
         f.published();
-        let mut index = load_with(&f.path, false).unwrap().unwrap();
+        let mut index = load_with(&f.path).unwrap().unwrap();
         with_session_db(&index, |db| {
             db.control("catalogue_layout", &8_u32).unwrap();
             let mut tx = db.begin(TxnMode::Write).unwrap();
@@ -655,7 +655,7 @@ fn job_publication_fences_layout_eight_readers() {
             );
         });
         // Load the layout-8 baseline so the graph-save case must publish its upgrade.
-        index = load_with(&f.path, false).unwrap().unwrap();
+        index = load_with(&f.path).unwrap().unwrap();
         stage_tail(&f.path, FILE, staged(b"head", &[])).unwrap();
         if exit {
             BaselineRelease::new(&f.path, &index).commit_tail().unwrap();
@@ -669,15 +669,14 @@ fn job_publication_fences_layout_eight_readers() {
             assert!(since.is_some_and(|nanos| nanos > 0));
         });
         let previous = mapper::MAX_CATALOGUE_LAYOUT.replace(8);
-        let refused = ScanIndex::load_for_snapshot_source(&f.path, source, &f.support);
+        let refused = ScanIndex::load_for_snapshot_source(&f.path, source);
         mapper::MAX_CATALOGUE_LAYOUT.set(previous);
         let error = refused.unwrap_err();
         assert!(error
             .chain()
             .any(|cause| cause.downcast_ref::<Hold>() == Some(&Hold::Future)));
         assert!(scan_index_health::current(source).is_some());
-        let mut reloaded =
-            ScanIndex::load_for_snapshot_source(&f.path, source, &f.support).unwrap();
+        let mut reloaded = ScanIndex::load_for_snapshot_source(&f.path, source).unwrap();
         assert!(scan_index_health::current(source).is_none());
         assert_eq!(reloaded.generation, G + 2);
         assert_eq!(read(&reloaded, FILE).unwrap().0.unwrap().body, b"head");
@@ -696,7 +695,7 @@ fn exit_commit_outcomes_reload_and_older_layouts_are_not_raised() {
     for published in [false, true] {
         let f = Fixture::new();
         f.published();
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         if published {
             kinds::FAIL_DIGEST_PROMOTION.with(|fail| fail.set(true));
         } else {
@@ -713,18 +712,18 @@ fn exit_commit_outcomes_reload_and_older_layouts_are_not_raised() {
         drop(release);
         assert!(stage_empty(&f.path));
         assert!(crate::snapshots::state_v2_side_effect_guard(&f.path, &index)().is_err());
-        let reloaded = load_with(&f.path, false).unwrap().unwrap();
+        let reloaded = load_with(&f.path).unwrap().unwrap();
         assert_eq!(reloaded.generation, G + u64::from(published));
         assert_eq!(read(&reloaded, FILE).unwrap().0.is_some(), published);
     }
 
     let f = Fixture::new();
     f.published();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     with_session_db(&index, |db| db.control("catalogue_layout", &2_u32).unwrap());
     stage_tail(&f.path, FILE, staged(b"head", &[])).unwrap();
     BaselineRelease::new(&f.path, &index).commit_tail().unwrap();
-    let mut reloaded = load_with(&f.path, false).unwrap().unwrap();
+    let mut reloaded = load_with(&f.path).unwrap().unwrap();
     with_session_db(&reloaded, |db| {
         assert_eq!(db.read_control::<u32>("catalogue_layout").unwrap(), Some(2));
     });
@@ -744,7 +743,7 @@ fn exit_commit_outcomes_reload_and_older_layouts_are_not_raised() {
 fn future_revision_and_newer_writer_hold() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let mut file = staged(b"head", &[(Collection::Responses, 0, b"page")]);
     file.revision = REVISION + 1;
     stage_tail(&f.path, FILE, file).unwrap();
@@ -760,7 +759,7 @@ fn future_revision_and_newer_writer_hold() {
     assert!(release.commit_tail().is_err());
     drop(release);
     assert!(telemetry::take_thread_event_for_test("tail_stage_dropped").is_some());
-    let error = load_with(&f.path, false).unwrap_err();
+    let error = load_with(&f.path).unwrap_err();
     assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::NewerSchema));
 }
 
@@ -771,7 +770,7 @@ fn future_revision_and_newer_writer_hold() {
 fn split_reads_head_keys_late_kinds_and_bootstrap_reset() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     assert!(tail_head_keys(&index).unwrap().is_empty());
     let kinds = [
         Collection::PiUsageKeys,
@@ -889,7 +888,7 @@ fn observation(added: &[&[u8]]) -> Observation {
 fn layout_four_store_exit_keeps_four_and_full_save_upgrades_to_five() {
     let f = Fixture::new();
     f.published();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     let new_roots: Vec<RowKey> = catalogue::LAYOUTS
         .iter()
         // A retired kind is never written.
@@ -903,12 +902,12 @@ fn layout_four_store_exit_keeps_four_and_full_save_upgrades_to_five() {
         }
         db.control("catalogue_layout", &4_u32).unwrap();
     });
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.tail_discovery, Default::default());
     stage_tail(&f.path, FILE, staged(b"head", &[])).unwrap();
     observe_tail(&f.path, FILE, observation(&[b"debt"])).unwrap();
     BaselineRelease::new(&f.path, &index).commit_tail().unwrap();
-    let mut reloaded = load_with(&f.path, false).unwrap().unwrap();
+    let mut reloaded = load_with(&f.path).unwrap().unwrap();
     with_session_db(&reloaded, |db| {
         assert_eq!(db.read_control::<u32>("catalogue_layout").unwrap(), Some(4));
         // Capability 3 refuses any store whose minimum is above it.
@@ -939,7 +938,7 @@ fn layout_four_store_exit_keeps_four_and_full_save_upgrades_to_five() {
 fn debt_survives_reset_and_retire_until_settled() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     stage_tail(
         &f.path,
         FILE,
@@ -1069,7 +1068,7 @@ fn malformed_job_state_can_be_cleared_without_replacing_the_reduction() {
     use crate::session_attribution::job_template::JobState;
     let f = Fixture::new();
     f.published();
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     let body = b"existing reduction";
     let common = Common {
         job: Some(FileJob {
@@ -1093,7 +1092,7 @@ fn malformed_job_state_can_be_cleared_without_replacing_the_reduction() {
         .unwrap();
         assert_eq!(tx.commit(G, G + 1), DurableCommitOutcome::Committed(G + 1));
     });
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let loaded = load_head(&index, FILE, REVISION).unwrap().unwrap();
     assert_eq!(loaded.body, body);
     assert!(loaded.job_corrupt);
@@ -1227,7 +1226,7 @@ fn write_generation_count_travels_with_its_reduction_through_saves() {
     };
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     stage_tail(&f.path, FILE, counted(b"head", 7)).unwrap();
     observe_tail(&f.path, FILE, observation(&[b"r0"])).unwrap();
     save_with(&f.path, &mut index).unwrap();
@@ -1235,7 +1234,7 @@ fn write_generation_count_travels_with_its_reduction_through_saves() {
         assert!(sqlite::previous_writer_refused_for_test(db));
     });
 
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let (head, pages) = read(&index, FILE).unwrap();
     assert_eq!(head.unwrap().write_generation, NonZeroU32::new(7));
     assert_eq!(pages[&(Collection::Responses, 0)], b"page");
@@ -1272,7 +1271,7 @@ fn write_generation_count_travels_with_its_reduction_through_saves() {
         tail::put_head_for_test(&mut tx, FILE.as_bytes(), &old).unwrap();
         assert_eq!(tx.commit(g, g + 1), DurableCommitOutcome::Committed(g + 1));
     });
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let (head, pages) = read(&index, FILE).unwrap();
     let head = head.unwrap();
     assert_eq!(head.write_generation, None);
@@ -1293,14 +1292,14 @@ fn write_generation_count_travels_with_its_reduction_through_saves() {
     save_with(&f.path, &mut index).unwrap();
     assert_eq!(count_of(&index), None, "an uncounted completion");
 
-    let mut stale = load_with(&f.path, false).unwrap().unwrap();
+    let mut stale = load_with(&f.path).unwrap().unwrap();
     stage_tail(&f.path, FILE, counted(b"head-4", 11)).unwrap();
     save_with(&f.path, &mut index).unwrap();
     assert_eq!(count_of(&index), NonZeroU32::new(11));
     stage_tail(&f.path, FILE, counted(b"stale", 13)).unwrap();
     let error = save_with(&f.path, &mut stale).unwrap_err();
     assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::ReloadRequired));
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(count_of(&index), NonZeroU32::new(11), "a stale session");
 
     stage_tail(&f.path, FILE, counted(b"head-5", 15)).unwrap();
@@ -1343,7 +1342,7 @@ fn reduction_requires_tail_representation() {
 
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let page = long_value();
     for key in [FILE, SIBLING] {
         stage_tail(
@@ -1397,7 +1396,7 @@ fn inventory_facts_need_no_reduction_and_old_envelope_has_none() {
 
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let file = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
     let facts = InventoryFacts {
         owner: "owner-id".into(),
@@ -1441,7 +1440,7 @@ fn inventory_facts_need_no_reduction_and_old_envelope_has_none() {
 fn erasure_deletes_debt_and_counts_unaccepted_files() {
     let f = Fixture::new();
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.tail_discovery.deleted_unaccepted_oldest_at, None);
     stage_tail(
         &f.path,
@@ -1485,7 +1484,7 @@ fn erasure_deletes_debt_and_counts_unaccepted_files() {
         assert_eq!(all_tail_rows(&index, key), 0, "{key}");
         assert!(tail_set_aside(&index, key).unwrap().is_none());
     }
-    let index = load_with(&f.path, false).unwrap().unwrap();
+    let index = load_with(&f.path).unwrap().unwrap();
     assert_eq!(index.tail_discovery.deleted_unaccepted_files, 2);
     assert_eq!(
         index.tail_discovery.deleted_unaccepted_oldest_at,

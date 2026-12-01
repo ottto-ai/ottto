@@ -19,7 +19,6 @@ struct Stats {
     decoded_per_pass: Decoded,
     tail_per_pass: TailPass,
     bytes_written_per_pass: Option<u64>,
-    import_peak_rss_bytes: Option<u64>,
 }
 #[derive(Default, Serialize)]
 struct Rss {
@@ -91,6 +90,13 @@ pub(super) fn event(name: &'static str, value: &impl Serialize) {
         }
     }
 }
+/// Report the publication once, outside the sticky latest-value gauges.
+pub(super) fn old_state_ignored() {
+    crate::local_resource_diagnostics::claude_state_v2(&serde_json::json!({
+        "latest": { "old_state_ignored": 1 }
+    }));
+}
+
 /// Samples in this thread's pass fold into its full plateau row. Outside a
 /// pass, omit unchanged latest snapshots except for fresh memory measurements.
 fn publish(stats: &mut Stats, memory_sample: bool) {
@@ -162,7 +168,6 @@ pub(in super::super) fn take_thread_event_for_test(name: &str) -> Option<serde_j
 pub(super) enum Kind {
     Save,
     Hydrate,
-    Import,
 }
 pub(super) struct Stage {
     kind: Kind,
@@ -187,34 +192,24 @@ impl Stage {
         self.finished = true;
         let (cpu, steady, peak) = self.probe.finish();
         if let Ok(mut stats) = stats().lock() {
-            match self.kind {
-                Kind::Import => {
-                    stats.import_peak_rss_bytes = peak;
-                }
-                Kind::Save | Kind::Hydrate => {
-                    stats.rss_bytes.steady = steady;
-                    stats.rss_bytes.peak = stats.rss_bytes.peak.into_iter().chain(peak).max();
-                }
-            }
-            if matches!(self.kind, Kind::Save | Kind::Hydrate) {
-                let (current, peak) = self.probe.memory();
-                stats.stage_memory.insert(
-                    if matches!(self.kind, Kind::Save) {
-                        "save"
-                    } else {
-                        "hydrate"
-                    },
-                    MemoryWindow {
-                        current,
-                        peak,
-                        cpu_us: cpu,
-                        wall_us: Some(self.probe.wall_us()),
-                        disk: self.probe.disk(),
-                        ..Default::default()
-                    },
-                );
-            }
-            publish(&mut stats, matches!(self.kind, Kind::Save | Kind::Hydrate));
+            stats.rss_bytes.steady = steady;
+            stats.rss_bytes.peak = stats.rss_bytes.peak.into_iter().chain(peak).max();
+            let (current, peak) = self.probe.memory();
+            stats.stage_memory.insert(
+                match self.kind {
+                    Kind::Save => "save",
+                    Kind::Hydrate => "hydrate",
+                },
+                MemoryWindow {
+                    current,
+                    peak,
+                    cpu_us: cpu,
+                    wall_us: Some(self.probe.wall_us()),
+                    disk: self.probe.disk(),
+                    ..Default::default()
+                },
+            );
+            publish(&mut stats, true);
         }
     }
 }

@@ -249,7 +249,6 @@ impl RetainedRetryFixture {
         let index = ScanIndex::load_for_snapshot_source_with_origin(
             &self.index_path,
             SnapshotSource::ClaudeCode,
-            self.scratch.as_ref(),
         )
         .unwrap()
         .0;

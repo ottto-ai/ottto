@@ -8133,12 +8133,8 @@ fn continuation_eof_parks_then_ordinary_resumes_without_rereading_and_applies_on
                     CARRIED.with(|v| {
                         v.borrow_mut().remove(&fixture.root);
                     });
-                    index = ScanIndex::load_for_snapshot_source(
-                        &path,
-                        SnapshotSource::Codex,
-                        &fixture._dir.0,
-                    )
-                    .unwrap();
+                    index =
+                        ScanIndex::load_for_snapshot_source(&path, SnapshotSource::Codex).unwrap();
                     cache = Arc::new(SharedCache::default());
                     assert!(!CodexCursorPort::new(Arc::clone(&cache)).ready(&stale));
                     NATIVE_RANGES.with(|v| *v.borrow_mut() = Some(Vec::new()));

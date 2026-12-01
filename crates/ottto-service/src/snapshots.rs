@@ -151,11 +151,10 @@ pub(crate) mod claude_request_census;
 pub(crate) mod claude_request_identity;
 pub(crate) mod claude_request_money;
 pub(crate) mod claude_telemetry_retention;
+pub(crate) mod scan_index_health;
 mod scan_index_integration;
 pub(crate) mod scan_index_persistence;
 pub(crate) mod state_v2;
-use scan_index_integration::read_scan_index_representation;
-pub(crate) mod scan_index_health;
 #[cfg(test)]
 pub(crate) use tests::claude_request_account_mixed_fixture;
 #[cfg(test)]

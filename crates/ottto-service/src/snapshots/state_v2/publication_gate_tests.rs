@@ -1,7 +1,6 @@
 //! Collection admission and same-process publication recovery over synthetic input.
 use super::*;
-use crate::snapshots::{self as s, SnapshotSource};
-use std::os::unix::fs::PermissionsExt;
+use crate::snapshots::{ScanIndexLoadOrigin, SnapshotSource};
 
 const SOURCES: [SnapshotSource; 3] = [
     SnapshotSource::ClaudeCode,
@@ -17,96 +16,179 @@ fn fixture(source: SnapshotSource) -> tests::Fixture {
     fixture
 }
 
-#[test]
-fn all_sources_resume_a_latched_publication_before_collection_then_save_and_reload() {
-    for (slot, source) in SOURCES.into_iter().enumerate() {
-        let f = fixture(source);
-        let mut seed = ScanIndex::default();
-        seed.accepted_snapshot_fingerprints.insert("a".repeat(64));
-        seed.historical_replay_generation = Some("kept-replay".into());
-        let input = serde_json::to_vec(&seed).unwrap();
-        fs::write(&f.path, &input).unwrap();
-        fence::FAIL_BEFORE_RENAME.set(true);
-        let error = ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support)
-            .unwrap_err();
-        assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::ReloadRequired));
-        assert_eq!(fs::read(&f.path).unwrap(), input);
-        assert!(s::scan_index_health::observations()[2][slot].0.is_some());
-        assert!(published(&f.path).unwrap(), "custody remains latched");
-
-        let (mut index, _) =
-            ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support).unwrap();
-        assert!(index.v2().persistence_v2.is_some());
-        assert_eq!(
-            index.accepted_snapshot_fingerprints,
-            seed.accepted_snapshot_fingerprints
-        );
-        assert_eq!(
-            index.historical_replay_generation,
-            seed.historical_replay_generation
-        );
-        assert!(s::scan_index_health::observations()[2][slot].0.is_none());
-        index.historical_replay_generation = Some("saved-replay".into());
-        index.save(&f.path).unwrap();
-        drop(index);
-        cold_close_for_test(&f.path).unwrap();
-        let (index, _) =
-            ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support).unwrap();
-        assert_eq!(
-            index.historical_replay_generation.as_deref(),
-            Some("saved-replay")
-        );
-        assert_eq!(
-            index.accepted_snapshot_fingerprints,
-            seed.accepted_snapshot_fingerprints
-        );
-    }
+fn ignored_events(rows: &[serde_json::Value]) -> usize {
+    rows.iter()
+        .filter(|row| {
+            row["stage"] == "claude_state_v2" && row["counts"]["latest"]["old_state_ignored"] == 1
+        })
+        .count()
 }
 
+/// [format] Older input at an unpublished route leaves an empty native G0.
 #[test]
-fn deterministic_inventory_refusals_keep_input_and_require_support() {
+fn unpublished_routes_publish_empty_and_report_old_names_once() {
+    let frozen: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/scan_index/real-shaped-v1.json"
+    ))
+    .unwrap();
     for source in SOURCES {
-        let f = fixture(source);
-        let mut wire = serde_json::to_value(ScanIndex::default()).unwrap();
-        wire["unrecognized_input_class"] = serde_json::json!({"kept": true});
-        let input = serde_json::to_vec(&wire).unwrap();
-        fs::write(&f.path, &input).unwrap();
-        for _ in 0..2 {
-            let error =
-                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support)
-                    .unwrap_err();
-            assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::DbUnavailable));
+        for old in [
+            "none",
+            "monolithic",
+            "sharded",
+            "shards-only",
+            "baseline-only",
+            "baseline-shards-only",
+        ] {
+            let f = fixture(source);
+            let mut retained = None;
+            match old {
+                "none" => {}
+                "monolithic" => {
+                    fs::write(&f.path, serde_json::to_vec(&frozen["logical"]).unwrap()).unwrap()
+                }
+                "sharded" | "shards-only" => {
+                    if old == "sharded" {
+                        fs::write(&f.path, frozen["root"].as_str().unwrap()).unwrap();
+                    }
+                    let shards = fence::sibling(&f.path, ".shards");
+                    fs::create_dir(&shards).unwrap();
+                    let name = frozen["payloads"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .next()
+                        .unwrap();
+                    retained = Some(shards.join(name));
+                }
+                "baseline-only" => retained = Some(fence::sibling(&f.path, ".v1-readonly")),
+                "baseline-shards-only" => {
+                    let shards = fence::sibling(&f.path, ".v1-readonly.shards");
+                    fs::create_dir(&shards).unwrap();
+                    retained = Some(shards.join("metadata.json"));
+                }
+                _ => unreachable!(),
+            }
+            if let Some(path) = &retained {
+                fs::write(path, b"unreadable graph bytes").unwrap();
+            }
+
+            let ((index, origin), events) = crate::local_resource_diagnostics::capture(|| {
+                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source).unwrap()
+            });
+            assert_eq!(origin, ScanIndexLoadOrigin::Missing, "{source:?} {old}");
+            assert_eq!(index.generation, 0);
+            assert!(index.v2().persistence_v2.is_some());
+            assert!(index.files.is_empty());
+            assert!(index.accepted_snapshot_fingerprints.is_empty());
+            assert_eq!(ignored_events(&events), usize::from(old != "none"));
+            let fence = fs::read(&f.path).unwrap();
+            drop(index);
+            cold_close_for_test(&f.path).unwrap();
+
+            let ((index, origin), events) = crate::local_resource_diagnostics::capture(|| {
+                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source).unwrap()
+            });
+            assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
+            assert_eq!(index.generation, 0);
+            assert!(origin.is_fresh(&index));
             assert_eq!(
-                s::scan_index_health::state_v2_reason(&error)
-                    .unwrap()
-                    .action(),
-                "contact_support"
+                fs::read(&f.path).unwrap(),
+                fence,
+                "the same identity reopens"
             );
-            assert_eq!(fs::read(&f.path).unwrap(), input);
-            assert!(!published(&f.path).unwrap());
+            assert_eq!(ignored_events(&events), 0);
+            if let Some(path) = &retained {
+                assert_eq!(fs::read(path).unwrap(), b"unreadable graph bytes");
+            }
         }
     }
 }
 
+/// [format] Retrying an interrupted fresh publication observes native custody
+/// and admits the first save, in the same process and following a restart.
 #[test]
-fn missing_store_adoption_clears_the_blocker_and_recovers_orphan_shards() {
-    for (slot, source) in SOURCES.into_iter().enumerate() {
-        let f = fixture(source);
-        fs::create_dir(fence::sibling(&f.path, ".shards")).unwrap();
-        fs::set_permissions(
-            fence::sibling(&f.path, ".shards"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        s::scan_index_health::observe(source, &Err(Hold::ReloadRequired.into()));
-        assert!(s::scan_index_health::observations()[2][slot].0.is_some());
-        let (index, origin) =
-            ScanIndex::load_for_snapshot_source_with_origin(&f.path, source, &f.support).unwrap();
-        assert!(matches!(origin, s::ScanIndexLoadOrigin::Missing));
-        assert_eq!(index.generation, 0);
-        assert!(index.v2().persistence_v2.is_some());
-        assert!(!fence::sibling(&f.path, ".shards").exists());
-        assert!(s::scan_index_health::observations()[2][slot].0.is_none());
+fn interrupted_fresh_publication_recovers_and_keeps_the_first_save() {
+    for source in SOURCES {
+        for restart in [false, true] {
+            let f = fixture(source);
+            let input = br#"{"files":{},"generation":42,"historical_replay_generation":"old"}"#;
+            fs::write(&f.path, input).unwrap();
+            fence::FAIL_BEFORE_RENAME.set(true);
+            let (error, events) = crate::local_resource_diagnostics::capture(|| {
+                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source).unwrap_err()
+            });
+            assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::ReloadRequired));
+            assert_eq!(ignored_events(&events), 0);
+            assert_eq!(fs::read(&f.path).unwrap(), input);
+            assert!(published(&f.path).unwrap(), "custody remains latched");
+            let staged_fence = fs::read(fence::sibling(&f.path, ".v2-fence.tmp")).unwrap();
+            if restart {
+                cold_close_for_test(&f.path).unwrap();
+            }
+            let ((mut index, origin), events) = crate::local_resource_diagnostics::capture(|| {
+                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source).unwrap()
+            });
+            assert_eq!(origin, ScanIndexLoadOrigin::Missing);
+            assert_eq!(index.generation, 0);
+            assert!(index.historical_replay_generation.is_none());
+            assert_eq!(ignored_events(&events), 1);
+            assert_eq!(staged_fence == fs::read(&f.path).unwrap(), !restart);
+
+            index.historical_replay_generation = Some("saved-replay".into());
+            index.save(&f.path).unwrap();
+            assert_eq!(index.generation, 1);
+            drop(index);
+            cold_close_for_test(&f.path).unwrap();
+            let index = ScanIndex::load(&f.path).unwrap();
+            assert_eq!(
+                index.historical_replay_generation.as_deref(),
+                Some("saved-replay")
+            );
+        }
+    }
+}
+
+/// [format] Final DB evidence requires a valid fence, even with a pending
+/// in-process publication that could otherwise rename its staged fence.
+#[test]
+fn final_database_without_valid_fence_holds_before_staged_resume() {
+    for source in SOURCES {
+        for bad_fence in [
+            None,
+            Some(b"older root".as_slice()),
+            Some(br#"{"schema_version":4"#.as_slice()),
+        ] {
+            let f = fixture(source);
+            fence::FAIL_BEFORE_RENAME.set(true);
+            assert_eq!(
+                ScanIndex::load_for_snapshot_source_with_origin(&f.path, source)
+                    .unwrap_err()
+                    .downcast_ref::<Hold>(),
+                Some(&Hold::ReloadRequired)
+            );
+            let staged = fence::sibling(&f.path, ".v2.sqlite.import");
+            let final_db = fence::sibling(&f.path, ".v2.sqlite");
+            fs::copy(&staged, &final_db).unwrap();
+            let before = fs::read(&final_db).unwrap();
+            if let Some(bytes) = bad_fence {
+                fs::write(&f.path, bytes).unwrap();
+            }
+            for restart in [false, true] {
+                if restart {
+                    cold_close_for_test(&f.path).unwrap();
+                }
+                let (error, events) = crate::local_resource_diagnostics::capture(|| {
+                    ScanIndex::load_for_snapshot_source_with_origin(&f.path, source).unwrap_err()
+                });
+                assert_eq!(error.downcast_ref::<Hold>(), Some(&Hold::FenceLost));
+                assert_eq!(ignored_events(&events), 0);
+                assert_eq!(fs::read(&final_db).unwrap(), before);
+                assert_eq!(fs::read(&f.path).ok().as_deref(), bad_fence);
+                assert!(staged.exists());
+                assert!(fence::sibling(&f.path, ".v2-fence.tmp").exists());
+            }
+        }
     }
 }
 
@@ -133,12 +215,9 @@ fn claude_raw_hold_survives_a_native_save_and_cold_reload() {
     index.save(&f.path).unwrap();
     drop(index);
     cold_close_for_test(&f.path).unwrap();
-    let (index, _) = ScanIndex::load_for_snapshot_source_with_origin(
-        &f.path,
-        SnapshotSource::ClaudeCode,
-        &f.support,
-    )
-    .unwrap();
+    let (index, _) =
+        ScanIndex::load_for_snapshot_source_with_origin(&f.path, SnapshotSource::ClaudeCode)
+            .unwrap();
     let restored: Vec<_> = index
         .decode_holds
         .v2_entries()
@@ -164,31 +243,4 @@ fn unbound_load_cannot_save_and_unadopted_bound_graph_requires_reload() {
         Some(&Hold::ReloadRequired)
     );
     assert!(!f.path.exists());
-}
-
-#[test]
-fn fresh_import_retries_unpublished_initialization_after_restart_without_losing_baselines() {
-    let f = fixture(SnapshotSource::ClaudeCode);
-    // A failed initialization has no semantic rows or fence, but leaves the
-    // engine owner and import file. The next process must still initialize.
-    let db = sqlite::Sqlite::create_import(&fence::sibling(&f.path, ".v2.sqlite.import")).unwrap();
-    drop(db);
-    let (index, _) = ScanIndex::load_for_snapshot_source_with_origin(
-        &f.path,
-        SnapshotSource::ClaudeCode,
-        &f.support,
-    )
-    .unwrap();
-    assert_eq!(index.generation, 0);
-    assert!(index.v2().persistence_v2.is_some());
-    let f = fixture(SnapshotSource::ClaudeCode);
-    let baseline = fence::sibling(&f.path, ".v1-readonly");
-    fs::write(&baseline, b"prior-state-baseline").unwrap();
-    assert!(ScanIndex::load_for_snapshot_source_with_origin(
-        &f.path,
-        SnapshotSource::ClaudeCode,
-        &f.support,
-    )
-    .is_err());
-    assert_eq!(fs::read(&baseline).unwrap(), b"prior-state-baseline");
 }

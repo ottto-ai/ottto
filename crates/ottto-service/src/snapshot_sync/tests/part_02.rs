@@ -914,7 +914,7 @@ fn resumable_progress_rejects_conflicting_bodies_for_one_semantic_entity() {
 
 /// [regress] off busy progress preserves damaged v1 before containment.
 #[test]
-fn off_busy_progress_preserves_damaged_v1_before_containment() {
+fn busy_progress_preserves_old_root_before_publication() {
     let root = crate::test_scratch::private_dir("off-progress-before-v1");
     let namespace = root.join("snapshots/destinations").join("b".repeat(64));
     std::fs::create_dir_all(&namespace).unwrap();
@@ -927,7 +927,6 @@ fn off_busy_progress_preserves_damaged_v1_before_containment() {
         &index_path,
         &progress_path,
         SnapshotSource::ClaudeCode,
-        &root,
         &"b".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
     )
@@ -941,43 +940,16 @@ fn off_busy_progress_preserves_damaged_v1_before_containment() {
         .to_string_lossy()
         .contains(".corrupt.")));
     drop(busy);
-    // Releasing progress permits the native G=0 publication. Adoption waits
-    // for the next ordinary pass, with the damaged bytes kept as its witness.
-    let error = load_source_checkpoints(
-        &index_path,
-        &progress_path,
-        SnapshotSource::ClaudeCode,
-        &root,
-        &"b".repeat(64),
-        snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-    )
-    .expect_err("fresh publication requires the next pass");
-    assert_eq!(
-        error.downcast_ref::<crate::snapshots::state_v2::Hold>(),
-        Some(&crate::snapshots::state_v2::Hold::ReloadRequired)
-    );
-    let witness = std::fs::read_dir(&namespace)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".corrupt.")
-        })
-        .expect("quarantine witness");
-    assert_eq!(std::fs::read(witness).unwrap(), damaged);
-    assert!(index_path.exists());
+    // Releasing the progress lock admits publication on this pass.
     let (_, origin, _) = load_source_checkpoints(
         &index_path,
         &progress_path,
         SnapshotSource::ClaudeCode,
-        &root,
         &"b".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
     )
     .unwrap();
-    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Loaded);
+    assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
     assert!(index_path.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1018,7 +990,6 @@ fn published_custody_authenticates_before_damaged_progress_containment() {
                 &index_path,
                 &progress_path,
                 source,
-                &root,
                 &"b".repeat(64),
                 snapshot_quarantine_witness(source),
             )

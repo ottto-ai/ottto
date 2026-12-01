@@ -714,12 +714,13 @@ fn same_path_replacement_keeps_receiver_rows_until_replacement_ack() {
 
 #[test]
 #[serial(client_report)]
-fn rows_never_supply_delivery_authority_and_rebuild_carries_them() {
+fn accepted_rows_without_receipts_never_supply_delivery_authority() {
     with_e2(|| {
         let mut c = Corpus::new("accepted-row-rebuild");
         let holder = c.root(ROOT, &resumed(ROOT, &[A]));
         let first = seed(&c);
-        let mut index = first.rebuild_identity_for_test();
+        let mut index = ScanIndex::default();
+        index.upload_context_proof = first.upload_context_proof.clone();
         assert_eq!(
             index.upload_context_proof.request_contributions,
             first.upload_context_proof.request_contributions
@@ -741,7 +742,7 @@ fn rows_never_supply_delivery_authority_and_rebuild_carries_them() {
             &row.body_witness,
             "e2-synthetic-destination"
         ));
-        // Save the first bounded rebuild page with the accepted holder absent.
+        // Save the first bounded page with the accepted holder absent.
         let fresh = c.write_at(&format!("a/{THIRD}.jsonl"), &resumed(THIRD, &[D]), BORN);
         // Hint every candidate so census reservation cannot select the holder first.
         let scanner = E2ScanFixture::default();

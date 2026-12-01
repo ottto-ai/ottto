@@ -5,8 +5,6 @@ use crate::snapshots::scan_index_persistence::Source;
 use crate::snapshots::{LoadOrigin, SnapshotSource};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 pub(super) type FixtureRow = (Source, fn() -> ScanIndex);
 pub(super) fn fixtures() -> [FixtureRow; 3] {
@@ -102,34 +100,6 @@ fn codex_fixture() -> ScanIndex {
     serde_json::from_value(value).unwrap()
 }
 
-/// A bound index path in its own support dir and namespace (live keys are
-/// binding-scoped); dropping it erases the custody.
-struct Route {
-    support: PathBuf,
-    path: PathBuf,
-}
-impl Route {
-    fn new(source: Source) -> Self {
-        use sha2::Digest;
-        let support = crate::test_scratch::canonical_private_dir("ottto-codex-on");
-        let namespace = format!(
-            "{:x}",
-            sha2::Sha256::digest(support.to_string_lossy().as_bytes())
-        );
-        let parent = support.join("snapshots/destinations").join(namespace);
-        std::fs::create_dir_all(&parent).unwrap();
-        let path = parent.join(money_test_support::synthetic_file(source, ".json"));
-        Self { support, path }
-    }
-}
-impl Drop for Route {
-    fn drop(&mut self) {
-        money_test_support::erase_published(&self.path);
-        let _ = std::fs::remove_dir_all(&self.support);
-    }
-}
-
-/// Serialized graph.
 fn view(index: &ScanIndex) -> serde_json::Value {
     serde_json::to_value(index).unwrap()
 }
@@ -146,12 +116,10 @@ fn page(mut index: ScanIndex) -> ScanIndex {
     index
 }
 
-/// [format] Each row fills every persisted field of its source at the current
-/// layout, imports through the production route, hydrates equal to its
-/// normalized v1 load, and a selected page saves and reopens equal. Live keys
-/// per source: runtime_tests' f6 table.
+/// [format] Reopen the previous release’s native layout for each source and
+/// preserve the graph through a selected-page save.
 #[test]
-fn source_rows_import_hydrate_and_save_like_v1() {
+fn previous_release_layout_reopens_and_saves_each_source() {
     let empty = serde_json::to_value(ScanIndex::default()).unwrap();
     let filled = serde_json::to_value(codex_fixture()).unwrap();
     let codex = catalogue::LAYOUTS
@@ -167,27 +135,30 @@ fn source_rows_import_hydrate_and_save_like_v1() {
         );
     }
     for (source, build) in fixtures() {
-        let snapshot_source = source.snapshot();
-        let route = Route::new(source);
-        std::fs::write(&route.path, serde_json::to_vec(&build()).unwrap()).unwrap();
-        let load = |support: Option<&Path>| {
-            let now = SystemTime::now();
-            ScanIndex::load_inner_with_support(&route.path, Some(snapshot_source), support, now)
-                .unwrap()
-                .0
-        };
-        // The normalized v1 load that the support dir lets import.
-        let imported = load(Some(route.support.as_path()));
-        assert!(
-            state_v2_growth_retention_active(&imported),
-            "{source:?}: imported and published"
-        );
-        let reopened = load(None);
+        let scratch = crate::test_scratch::ScratchDir::canonical("source-rows");
+        let (custody, published) =
+            money_test_support::ColdSession::publish(source, &build(), &scratch.join("store"));
+        // The previous release uses the same native writer and layout.
+        let path = custody.path();
+        let stored_fence = std::fs::read(path).unwrap();
+        let expected = view(&published);
+        let holds = published.decode_holds.clone();
+        drop(published);
+        super::runtime::cold_close_for_test(path).unwrap();
+        let load = || ScanIndex::load_inner(path, Some(source.snapshot())).unwrap();
+        let ((reopened, origin), events) = crate::local_resource_diagnostics::capture(load);
+        assert_eq!(origin, LoadOrigin::Loaded);
+        assert_eq!(std::fs::read(path).unwrap(), stored_fence);
+        assert!(events
+            .iter()
+            .all(|row| row["counts"]["latest"]["old_state_ignored"].is_null()));
         assert!(state_v2_growth_retention_active(&reopened));
-        assert_same(&imported, &reopened);
+        assert_eq!(view(&reopened), expected);
+        assert!(reopened.decode_holds.same_as(&holds));
+        assert_eq!(reopened.decode_holds.v2_provenance(), holds.v2_provenance());
         let mut saved = page(reopened);
-        saved.save(&route.path).unwrap();
-        assert_same(&saved, &load(None));
+        saved.save(custody.path()).unwrap();
+        assert_same(&saved, &load().0);
         money_test_support::assert_selected_saves(source, &build(), &[page(build())]);
     }
 }
@@ -206,13 +177,7 @@ fn v2_reload_keeps_per_path_first_load_membership() {
     assert!(state_v2_growth_retention_active(&published));
     ScanIndex::default().note_first_index_load(path);
     for _ in 0..2 {
-        let (index, origin) = ScanIndex::load_inner_with_support(
-            path,
-            Some(SnapshotSource::Codex),
-            None,
-            SystemTime::now(),
-        )
-        .unwrap();
+        let (index, origin) = ScanIndex::load_inner(path, Some(SnapshotSource::Codex)).unwrap();
         assert!(matches!(origin, LoadOrigin::Loaded));
         assert!(state_v2_growth_retention_active(&index));
         assert!(

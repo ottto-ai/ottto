@@ -21,7 +21,6 @@ crates/ottto-service/src/snapshots/sampled_scan.rs	path	tests/claude_sidecar_red
 crates/ottto-service/src/snapshots/sampled_scan/codex_cursor.rs	path	codex_cursor_tests.rs
 crates/ottto-service/src/snapshots/scan_index_integration.rs	path	tests/scan_index_integration_tests.rs
 crates/ottto-service/src/snapshots/state_v2/ack.rs	path	ack_tests.rs
-crates/ottto-service/src/snapshots/state_v2/import.rs	include	codex_archive_import_tests.rs
 crates/ottto-service/src/snapshots/state_v2/kinds.rs	path	kinds_tests.rs
 crates/ottto-service/src/snapshots/state_v2/kinds_tests.rs	path	codex_archive_kinds_tests.rs
 crates/ottto-service/src/snapshots/state_v2/kinds_tests.rs	path	field_schema_tests.rs

@@ -242,21 +242,25 @@ impl OracleServer {
                         "post",
                         vec![("entities", Scalar::U64(items.len() as u64))],
                     );
-                    let answers = script_worker.lock().unwrap().pop_front().unwrap_or_else(|| {
-                        let fallback = *fallback_worker.lock().unwrap();
-                        let mut keyed = by_session_worker.lock().unwrap();
-                        items
-                            .iter()
-                            .map(|item| {
-                                let session = item["source_session_id"].as_str().unwrap_or("");
-                                keyed
-                                    .iter_mut()
-                                    .find(|(key, _)| session.contains(key.as_str()))
-                                    .and_then(|(_, queued)| queued.pop_front())
-                                    .unwrap_or(fallback)
-                            })
-                            .collect()
-                    });
+                    let answers = script_worker
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            let fallback = *fallback_worker.lock().unwrap();
+                            let mut keyed = by_session_worker.lock().unwrap();
+                            items
+                                .iter()
+                                .map(|item| {
+                                    let session = item["source_session_id"].as_str().unwrap_or("");
+                                    keyed
+                                        .iter_mut()
+                                        .find(|(key, _)| session.contains(key.as_str()))
+                                        .and_then(|(_, queued)| queued.pop_front())
+                                        .unwrap_or(fallback)
+                                })
+                                .collect()
+                        });
                     assert_eq!(answers.len(), items.len(), "one answer per offered entity");
                     if answers.iter().any(|a| matches!(a, Answer::Dropped)) {
                         drop(stream);
@@ -1014,7 +1018,6 @@ impl OracleHome {
             &index_path,
             &progress_path,
             self.source,
-            &self.support,
             &destination,
             witness,
         )
@@ -2494,7 +2497,9 @@ pub(super) fn codex_join_ack_on_worker_stack(stack_bytes: usize) -> (usize, usiz
 }
 
 #[cfg(unix)]
-pub(super) fn codex_join_creator_overlap_on_worker_stack(stack_bytes: usize) -> (usize, usize, u64) {
+pub(super) fn codex_join_creator_overlap_on_worker_stack(
+    stack_bytes: usize,
+) -> (usize, usize, u64) {
     let _decoder = transition::codex_decoder_test_lock();
     let recording = Recording::start();
     let server = OracleServer::new(SnapshotSource::Codex, recording.handle());
@@ -4125,7 +4130,10 @@ fn trio_acks(server: &OracleServer) -> [usize; 3] {
 /// `fingerprint` is held in retry custody: in the upload ledger until an
 /// index save transfers it, then in the saved index.
 fn trio_held(cycle: &Cycle, fingerprint: &str) -> bool {
-    cycle.progress.quarantined_fingerprints.contains_key(fingerprint)
+    cycle
+        .progress
+        .quarantined_fingerprints
+        .contains_key(fingerprint)
         || cycle
             .index
             .quarantined_snapshot_fingerprints
@@ -5072,7 +5080,9 @@ fn a_failed_prepare_never_holds_a_tier_and_a_return_earns_its_own_claim() {
     );
     crate::backfill::record_first_census(&support, claude, &destination, AT, true).unwrap();
     assert_eq!(
-        state().first_read_tier(&destination, claude).map(|(d, _)| d),
+        state()
+            .first_read_tier(&destination, claude)
+            .map(|(d, _)| d),
         Some(30),
         "an anchored pass rejoins at the destination's tier"
     );
@@ -5080,7 +5090,11 @@ fn a_failed_prepare_never_holds_a_tier_and_a_return_earns_its_own_claim() {
     assert_eq!(pass(codex), None);
     assert_eq!(pass(pi), None, "the returned Claude holds the tier");
     assert!(pass(claude).is_some());
-    assert_eq!(claim(claude), claim(codex), "its own 30-day tier earns the claim");
+    assert_eq!(
+        claim(claude),
+        claim(codex),
+        "its own 30-day tier earns the claim"
+    );
     assert!(claim(claude).is_some());
 }
 
@@ -5101,7 +5115,10 @@ fn account_holds_alone_do_not_hold_a_tier() {
     use crate::snapshot_sync::finish::tier_settled;
     assert!(tier_settled(true, false, &holds(&[], &[], 0)));
     assert!(tier_settled(false, true, &holds(&["a"], &["a"], 0)));
-    assert!(tier_settled(false, true, &holds(&[], &[], 0)), "persisted account holds");
+    assert!(
+        tier_settled(false, true, &holds(&[], &[], 0)),
+        "persisted account holds"
+    );
     assert!(!tier_settled(false, false, &holds(&["a"], &["a"], 0)));
     assert!(!tier_settled(false, true, &holds(&["a", "b"], &["a"], 0)));
     assert!(!tier_settled(false, true, &holds(&["a"], &["a"], 1)));

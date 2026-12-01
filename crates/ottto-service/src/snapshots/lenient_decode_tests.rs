@@ -8,7 +8,7 @@ fn write_decoder_fixture(index: &ScanIndex, path: &Path) {
 }
 
 fn read_decoder_fixture(path: &Path) -> Result<ScanIndex> {
-    read_scan_index_representation(path, "load", "unattributed")
+    scan_index_integration::read_scan_index_representation_read_only(path, "load", "unattributed")
 }
 
 fn fixture() -> ScanIndex {
@@ -296,34 +296,7 @@ fn lenient_native_retry_and_terminal_scalar_repairs() {
 }
 
 #[test]
-fn lenient_original_syntax_in_optional_census_still_quarantines() {
-    for bad in [
-        "{\"files\":{},\"claude_request_census\":{\"bad\":1e+}}",
-        "{\"files\":{},\"claude_request_census\":{",
-        "{\"files\":{}} {}",
-    ] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-syntax");
-        let path = scratch.as_ref().join("index.json");
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, bad.as_bytes());
-        let mut working = ScanIndex::default();
-        assert!(working.save(&path).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
-        assert_eq!(corrupt_count(scratch.as_ref()), 0);
-        let (loaded, origin) = e2_pipeline_scan_fixture::load_source_for_test(
-            &path,
-            SnapshotSource::ClaudeCode,
-            scratch.as_ref(),
-        )
-        .unwrap();
-        assert!(loaded.files.is_empty());
-        assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
-        assert!(path.exists(), "quarantine publishes a fresh native fence");
-    }
-}
-
-#[test]
-fn lenient_budget_overflow_uses_existing_load_and_cas_outcomes() {
+fn lenient_budget_overflow_refuses_decode_and_save() {
     let scratch = crate::test_scratch::ScratchDir::new("lenient-budget");
     let path = scratch.as_ref().join("index.json");
     let mut working = fixture();
@@ -334,20 +307,13 @@ fn lenient_budget_overflow_uses_existing_load_and_cas_outcomes() {
     e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
     assert!(working.save(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    let before = scan_index_containment_lines_for_test().len();
-    assert!(e2_pipeline_scan_fixture::load_source_for_test(
-        &path,
-        SnapshotSource::ClaudeCode,
-        scratch.as_ref()
-    )
-    .unwrap()
-    .0
-    .files
-    .is_empty());
-    assert_eq!(corrupt_count(scratch.as_ref()), 1);
-    assert!(scan_index_containment_lines_for_test()[before..]
-        .iter()
-        .any(|line| line.contains("lenient_hold_budget_exceeded=1")));
+    assert!(matches!(
+        read_decoder_fixture(&path)
+            .unwrap_err()
+            .downcast_ref::<lenient_decode::Error>(),
+        Some(lenient_decode::Error::HoldBudget)
+    ));
+    assert_eq!(corrupt_count(scratch.as_ref()), 0);
 }
 
 #[test]
@@ -465,7 +431,7 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
 }
 
 #[test]
-fn lenient_shape_caps_and_hold_count_preserve_original_disk() {
+fn lenient_hold_count_cap_preserves_input() {
     let scratch = crate::test_scratch::ScratchDir::new("lenient-limits");
     let path = scratch.as_ref().join("index.json");
     let mut index = fixture();
@@ -479,16 +445,13 @@ fn lenient_shape_caps_and_hold_count_preserve_original_disk() {
     e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
     assert!(index.save(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert!(e2_pipeline_scan_fixture::load_source_for_test(
-        &path,
-        SnapshotSource::ClaudeCode,
-        scratch.as_ref()
-    )
-    .unwrap()
-    .0
-    .files
-    .is_empty());
-    assert_eq!(corrupt_count(scratch.as_ref()), 1);
+    assert!(matches!(
+        read_decoder_fixture(&path)
+            .unwrap_err()
+            .downcast_ref::<lenient_decode::Error>(),
+        Some(lenient_decode::Error::HoldBudget)
+    ));
+    assert_eq!(corrupt_count(scratch.as_ref()), 0);
 }
 
 #[test]
@@ -731,7 +694,7 @@ fn sibling_ack_survives_lenient_optional_decode_failure() {
 }
 
 #[test]
-fn main_depth_resource_refuses_but_admitted_bad_grammar_still_quarantines() {
+fn decoder_distinguishes_resource_refusal_and_syntax_damage() {
     let scratch = crate::test_scratch::ScratchDir::new("lenient-depth-resource");
     let path = scratch.as_ref().join("index.json");
     let mut seed = fixture();
@@ -754,19 +717,16 @@ fn main_depth_resource_refuses_but_admitted_bad_grammar_still_quarantines() {
         "{\"files\":{},\"unknown\":01}",
         "{\"files\":{},\"unknown\":1e}",
     ] {
-        // Independent grammar cases each get their first rebuild; a shared
-        // checkpoint would correctly refuse the second inside the cooldown.
         let scratch = crate::test_scratch::ScratchDir::new("lenient-admitted-bad-grammar");
         let path = scratch.as_ref().join("index.json");
         e2_pipeline_scan_fixture::legacy_input_for_test(&path, invalid.as_bytes());
-        let held = ScanIndex::load(&path).unwrap_err();
-        assert_eq!(
-            held.downcast_ref::<state_v2::Hold>(),
-            Some(&state_v2::Hold::ReloadRequired)
-        );
-        assert!(ScanIndex::load(&path).unwrap().files.is_empty());
-        assert!(path.exists(), "quarantine publishes the fresh native fence");
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
+        let held = read_decoder_fixture(&path).unwrap_err();
+        assert!(matches!(
+            held.downcast_ref::<lenient_decode::Error>(),
+            Some(lenient_decode::Error::Syntax(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), invalid.as_bytes());
+        assert_eq!(corrupt_count(scratch.as_ref()), 0);
     }
 }
 
@@ -827,6 +787,8 @@ fn opaque_file_incidence_preserves_existing_acks_through_both_pruners_and_restar
         seed.file_snapshot_fingerprints.remove(key);
         if exact_empty {
             seed.file_snapshot_fingerprints
+                .into_iter()
+                .collect()
                 .insert(key.into(), BTreeSet::new());
         }
         write_decoder_fixture(&seed, &path);
@@ -1029,10 +991,7 @@ fn si_strict_refusal_matrix_preserves_bytes_generation_and_sibling_binding() {
             ),
             binding
         );
-        // A boolean files entry is intentionally invalid; native admission holds.
-        e2_pipeline_scan_fixture::assert_import_support_for_test(&path);
-        // The deliberately invalid input is held unchanged. Publish its
-        // decoded graph explicitly to exercise native binding preservation.
+        // Publish the decoded graph to exercise native binding preservation.
         e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
         assert_eq!(
             raw_slot(
@@ -1074,185 +1033,6 @@ fn si_unknown_contract_persists_through_save_and_restart() {
     assert_eq!(loaded.generation, generation);
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(corrupt_count(scratch.as_ref()), 0);
-}
-
-#[test]
-fn hold_budget_floor_and_daily_rebuild_loop_guard() {
-    // Small damage below the floor is contained, not a whole-source rebuild.
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-budget-floor");
-    let path = scratch.as_ref().join("index.json");
-    let mut value = serde_json::to_value(fixture()).unwrap();
-    value["files"]["floor-held"] = serde_json::json!({"unknown": "x".repeat(128 * 1024)});
-    let bytes = serde_json::to_vec(&value).unwrap();
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    let loaded = read_decoder_fixture(&path).unwrap();
-    assert!(loaded.decode_holds_file("floor-held"));
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
-    // An unknown file member is decoder damage, never a typed writer shape.
-    e2_pipeline_scan_fixture::assert_import_support_for_test(&path);
-
-    for previous_syntax in [false, true] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-budget-loop");
-        let path = scratch.as_ref().join("index.json");
-        let mut value = serde_json::to_value(fixture()).unwrap();
-        value["files"]["excess-held"] = serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)});
-        let bytes = serde_json::to_vec(&value).unwrap();
-        fs::write(
-            &path,
-            if previous_syntax {
-                b"{".as_slice()
-            } else {
-                bytes.as_slice()
-            },
-        )
-        .unwrap();
-        assert!(e2_pipeline_scan_fixture::load_source_for_test(
-            &path,
-            SnapshotSource::ClaudeCode,
-            scratch.as_ref()
-        )
-        .unwrap()
-        .0
-        .files
-        .is_empty());
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        let before = scan_index_containment_lines_for_test().len();
-        assert!(format!("{:#}", ScanIndex::load(&path).unwrap_err())
-            .contains("lenient_hold_budget_exceeded"));
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
-        assert!(scan_index_containment_lines_for_test()[before..]
-            .iter()
-            .any(|s| s.contains("refusal_kind=rebuild_loop")
-                && s.contains("lenient_hold_budget_exceeded=1")
-                && s.contains("alarm")));
-        let now = SystemTime::now();
-        assert!(scan_index_rebuilt_recently(&path, now).unwrap());
-        assert!(!scan_index_rebuilt_recently(
-            &path,
-            now + std::time::Duration::from_secs(8 * 24 * 60 * 60)
-        )
-        .unwrap());
-        assert!(!scan_index_rebuilt_recently(&scratch.as_ref().join("another.json"), now).unwrap());
-    }
-}
-
-#[test]
-fn user_repair_override_passes_the_guard_once_and_rearms_it() {
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-user-repair-override");
-    let path = scratch.join("index.json");
-    let source = SnapshotSource::Codex;
-    e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-    let load = || e2_pipeline_scan_fixture::load_source_for_test(&path, source, scratch.as_ref());
-    let refused = |damage: &[u8]| {
-        let error = load().unwrap_err();
-        assert!(
-            error.downcast_ref::<ScanIndexRebuildLoop>().is_some(),
-            "{error:#}"
-        );
-        assert!(scan_index_rebuild_paused(source));
-        assert_eq!(fs::read(&path).unwrap(), damage);
-    };
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{");
-    assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-    // A press with no pause arms nothing for a later incident.
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::NotPaused
-    );
-    // Hold-budget damage: its session-identity fields are strictly
-    // recoverable, so a press may rebuild past the guard.
-    let damage = whole_index_damage("budget");
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &damage);
-    refused(&damage);
-    // The pause names its automatic retry: 24 hours after the witness.
-    let day = 24 * 60 * 60;
-    let retry = scan_index_rebuild_auto_retry_unix_seconds(source).unwrap();
-    let now = unix_seconds_at(SystemTime::now());
-    assert!(
-        retry > now + day - 60 && retry <= now + day + 1,
-        "{retry} vs {now}"
-    );
-    assert!(scan_index_rebuild_auto_retry_at(source).is_some());
-    // Automatic retries never override: the source load keeps refusing.
-    refused(&damage);
-
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Armed
-    );
-    // The unattributed load (audit, retry driver) cannot spend the press.
-    assert!(ScanIndex::load(&path)
-        .unwrap_err()
-        .downcast_ref::<ScanIndexRebuildLoop>()
-        .is_some());
-    assert_eq!(fs::read(&path).unwrap(), damage);
-    // A second press inside 24 hours refuses, armed or spent.
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    assert_eq!(scan_index_rebuild_manual_override_count(), 0);
-    let before = scan_index_containment_lines_for_test().len();
-    let (index, origin) = load().unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
-    assert!(index.files.is_empty());
-    assert!(!scan_index_rebuild_paused(source));
-    assert_eq!(scan_index_rebuild_manual_override_count(), 1);
-    let lines = scan_index_containment_lines_for_test();
-    let overrides = lines[before..]
-        .iter()
-        .filter(|line| line.contains("override=user_repair"))
-        .collect::<Vec<_>>();
-    assert_eq!(overrides.len(), 1);
-    assert!(overrides[0].contains("scan_index_rebuild_manual_override=1"));
-    assert!(overrides[0].contains("source=codex"));
-    assert!(lines[before..]
-        .iter()
-        .any(|line| line.contains("fallback=gated_rebuild")
-            && line.contains("history_policy=prior_history_gated_rebuild")));
-    // The override witness keeps the damaged bytes and re-arms the clock.
-    let witness = fs::read_dir(scratch.as_ref())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("index.corrupt.override.")
-        })
-        .unwrap();
-    assert_eq!(fs::read(&witness).unwrap(), damage);
-    assert_eq!(corrupt_count(scratch.as_ref()), 2);
-    assert!(scan_index_rebuilt_recently(&path, SystemTime::now()).unwrap());
-
-    // A fresh failure inside 24 hours of the override refuses again; the
-    // spent press does not carry over.
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{  ");
-    refused(b"{  ");
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    // The cooldown is the durable witness, so it survives a daemon restart.
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
-    refused(b"{  ");
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    // After 24 hours one more press is allowed; the guard still refuses
-    // every load that is not that press.
-    refused(b"{  ");
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(
-            source,
-            SystemTime::now() + std::time::Duration::from_secs(25 * 60 * 60)
-        ),
-        ScanIndexRebuildOverride::Armed
-    );
-    assert_eq!(scan_index_rebuild_manual_override_count(), 1);
 }
 
 fn every_persisted_field_fixture() -> ScanIndex {
@@ -2183,163 +1963,14 @@ fn history_gate_damage_is_local_through_load_and_legacy_reader() {
     }
 }
 
-// Every current failure shares one budget, regardless of the previous cause.
-fn whole_index_damage(kind: &str) -> Vec<u8> {
-    match kind {
-        "syntax" => b"{".to_vec(),
-        "budget" => {
-            let mut value = serde_json::to_value(fixture()).unwrap();
-            value["files"]["excess-held"] =
-                serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)});
-            serde_json::to_vec(&value).unwrap()
-        }
-        _ => panic!("unknown synthetic damage"),
-    }
-}
-
-#[test]
-fn every_whole_index_rebuild_cause_shares_the_daily_guard() {
-    for previous in ["budget", "syntax"] {
-        for current in ["budget", "syntax"] {
-            let scratch = crate::test_scratch::ScratchDir::new("lenient-all-rebuild-causes");
-            let path = scratch.join("index.json");
-            let previous_bytes = whole_index_damage(previous);
-            e2_pipeline_scan_fixture::legacy_input_for_test(&path, &previous_bytes);
-            let before = scan_index_containment_lines_for_test().len();
-            let held = ScanIndex::load_inner(&path, Some(SnapshotSource::ClaudeCode)).unwrap_err();
-            assert_eq!(
-                held.downcast_ref::<state_v2::Hold>(),
-                Some(&state_v2::Hold::ReloadRequired)
-            );
-            let (index, origin) =
-                ScanIndex::load_inner(&path, Some(SnapshotSource::ClaudeCode)).unwrap();
-            assert!(index.files.is_empty());
-            assert!(matches!(origin, LoadOrigin::Loaded));
-            assert!(path.exists(), "quarantine publishes the fresh native fence");
-            assert_eq!(corrupt_count(scratch.as_ref()), 1);
-            let backup = fs::read_dir(scratch.as_ref())
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| {
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .contains(".corrupt.")
-                })
-                .unwrap();
-            assert_eq!(fs::read(&backup).unwrap(), previous_bytes);
-            let lines = scan_index_containment_lines_for_test();
-            let success = lines[before..]
-                .iter()
-                .filter(|line| line.contains("fallback=gated_rebuild"))
-                .collect::<Vec<_>>();
-            assert_eq!(success.len(), 1);
-            assert!(success[0].contains("history_policy=prior_history_gated_rebuild"));
-
-            let bytes = whole_index_damage(current);
-            e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-            let before = scan_index_containment_lines_for_test().len();
-            let error = ScanIndex::load_inner(&path, Some(SnapshotSource::ClaudeCode)).unwrap_err();
-            assert!(
-                error.downcast_ref::<ScanIndexRebuildLoop>().is_some(),
-                "{previous} -> {current}: {error:#}"
-            );
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(fs::read(&backup).unwrap(), previous_bytes);
-            assert_eq!(corrupt_count(scratch.as_ref()), 1);
-            let lines = scan_index_containment_lines_for_test();
-            assert!(!lines[before..]
-                .iter()
-                .any(|line| line.contains("fallback=gated_rebuild")));
-            assert!(lines[before..]
-                .iter()
-                .any(|line| line.contains("refusal_kind=rebuild_loop")
-                    && line.contains("source=claude_code")
-                    && line.contains("source_paused=1")
-                    && line.contains("index_kept=1")
-                    && line.contains("alarm")));
-        }
-    }
-}
-
-#[test]
-fn load_refuses_future_quarantine_stamp_and_rebuilds_after_24_hours() {
-    let now = SystemTime::now();
-    let now_nanos = now.duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    for current in ["budget", "syntax"] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-load-cooldown-time");
-        let path = scratch.join("index.json");
-        let bytes = whole_index_damage(current);
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        // A future rename stamp remains a hold during clock rollback.
-        let stamp = now_nanos + 24 * 60 * 60 * 1_000_000_000;
-        let backup = scratch.join(format!("index.corrupt.123.{stamp}.json"));
-        fs::write(&backup, b"prior witness").unwrap();
-        let error = ScanIndex::load_inner_at(&path, None, now).unwrap_err();
-        assert!(error.downcast_ref::<ScanIndexRebuildLoop>().is_some());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
-        // The exact 24-hour boundary is still protected.
-        let boundary = UNIX_EPOCH
-            + std::time::Duration::from_nanos(
-                u64::try_from(stamp + SCAN_INDEX_REBUILD_COOLDOWN_NANOS).unwrap(),
-            );
-        assert!(ScanIndex::load_inner_at(&path, None, boundary)
-            .unwrap_err()
-            .downcast_ref::<ScanIndexRebuildLoop>()
-            .is_some());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        let before = scan_index_containment_lines_for_test().len();
-        let after_boundary = boundary + std::time::Duration::from_nanos(1);
-        let held = ScanIndex::load_inner_at(&path, None, after_boundary).unwrap_err();
-        assert_eq!(
-            held.downcast_ref::<state_v2::Hold>(),
-            Some(&state_v2::Hold::ReloadRequired)
-        );
-        let (index, origin) = ScanIndex::load_inner_at(&path, None, after_boundary).unwrap();
-        assert!(index.files.is_empty());
-        assert!(matches!(origin, LoadOrigin::Loaded));
-        assert!(path.exists(), "quarantine publishes the fresh native fence");
-        assert_eq!(corrupt_count(scratch.as_ref()), 2);
-        assert_eq!(fs::read(&backup).unwrap(), b"prior witness");
-        assert!(scan_index_containment_lines_for_test()[before..]
-            .iter()
-            .any(|line| line.contains("fallback=gated_rebuild")));
-    }
-}
-
 // The user Repair override keeps the session-identity state the
 // 24-hour guard was protecting, and its cooldown is source-wide.
 const OVERRIDE_OWNER_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OVERRIDE_OWNER_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn reset_override_state_for_restart() {
-    SCAN_INDEX_REBUILD_OVERRIDE.with(|cell| cell.set([ScanIndexRebuildOverrideState::NONE; 3]));
-    for source in [
-        SnapshotSource::ClaudeCode,
-        SnapshotSource::Codex,
-        SnapshotSource::Pi,
-    ] {
-        note_scan_index_rebuild_paused(source, false);
-    }
-}
-
-/// Hold-budget damage in the daemon's own field order (`files` before the
-/// identity fields), with `tail` fields appended after every other field.
-fn struct_order_budget_damage(index: &ScanIndex, tail: &str) -> Vec<u8> {
-    let text = serde_json::to_string(index).unwrap();
-    let excess = format!(
-        "\"files\":{{\"excess-held\":{{\"unknown\":\"{}\"}},",
-        "x".repeat(2 * 1024 * 1024)
-    );
-    assert!(text.contains("\"files\":{\"/synthetic/"));
-    let text = text.replacen("\"files\":{", &excess, 1);
-    format!("{}{tail}}}", &text[..text.len() - 1]).into_bytes()
-}
-
 /// An old owner A for `session`, a deferred hold, accepted fingerprints and
 /// the contract token.
-fn override_identity_seed(session: &str) -> ScanIndex {
+fn ack_handoff_identity_seed(session: &str) -> ScanIndex {
     let mut index = fixture();
     index.session_account_bindings.insert(
         sha256_hex(&["session_owner:v1", "machine-a", session]),
@@ -2362,7 +1993,7 @@ fn as_json<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap()
 }
 
-fn assert_identity_carried(index: &ScanIndex, seed: &ScanIndex, context: &str) {
+fn assert_identity_kept(index: &ScanIndex, seed: &ScanIndex, context: &str) {
     assert_eq!(
         as_json(&index.session_account_bindings),
         as_json(&seed.session_account_bindings),
@@ -2399,7 +2030,7 @@ fn assert_identity_carried(index: &ScanIndex, seed: &ScanIndex, context: &str) {
 }
 
 #[test]
-fn malformed_upload_ack_retirement_handoff_keeps_index_identity_without_pause() {
+fn malformed_upload_ack_retirement_handoff_keeps_index_identity() {
     for (case, damaged) in [
         ("null", serde_json::json!(null)),
         ("string", serde_json::json!("damaged-handoff")),
@@ -2415,18 +2046,16 @@ fn malformed_upload_ack_retirement_handoff_keeps_index_identity_without_pause() 
         let scratch = crate::test_scratch::ScratchDir::new("lenient-ack-handoff");
         let path = scratch.join("index.json");
         let source = SnapshotSource::ClaudeCode;
-        let seed = override_identity_seed("handoff-owner");
+        let seed = ack_handoff_identity_seed("handoff-owner");
         write_decoder_fixture(&seed, &path);
         let mut value = serde_json::to_value(&seed).unwrap();
         value["upload_ack_retirement_handoff"] = damaged;
         let bytes = serde_json::to_vec(&value).unwrap();
         e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
 
-        let before = scan_index_containment_lines_for_test().len();
         let mut loaded = read_decoder_fixture(&path).unwrap();
-        assert!(!scan_index_rebuild_paused(source), "{case}");
         assert!(loaded.upload_ack_retirement_handoff.is_none(), "{case}");
-        assert_identity_carried(&loaded, &seed, case);
+        assert_identity_kept(&loaded, &seed, case);
         assert_eq!(
             loaded.accepted_snapshot_fingerprints,
             seed.accepted_snapshot_fingerprints
@@ -2434,7 +2063,7 @@ fn malformed_upload_ack_retirement_handoff_keeps_index_identity_without_pause() 
         assert_eq!(as_json(&loaded.files), as_json(&seed.files));
         assert_eq!(
             loaded.file_snapshot_fingerprints,
-            seed.file_snapshot_fingerprints
+            seed.file_snapshot_fingerprints.into_iter().collect()
         );
         assert_eq!(loaded.snapshot_activity_at, seed.snapshot_activity_at);
         assert_eq!(loaded.generation, seed.generation);
@@ -2445,390 +2074,40 @@ fn malformed_upload_ack_retirement_handoff_keeps_index_identity_without_pause() 
             "load never rewrites {case}"
         );
         assert_eq!(corrupt_count(&scratch), 0);
-        assert!(
-            !scan_index_containment_lines_for_test()[before..]
-                .iter()
-                .any(|line| line.contains("source_paused=1")),
-            "{case}"
-        );
 
         // The CAS save must accept the repaired cleanup field, too.
         loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
         loaded.save(&path).unwrap();
         let (reloaded, origin) =
-            e2_pipeline_scan_fixture::load_source_for_test(&path, source, scratch.as_ref())
-                .unwrap();
+            e2_pipeline_scan_fixture::load_source_for_test(&path, source).unwrap();
         assert_eq!(origin, ScanIndexLoadOrigin::Loaded, "{case}");
         assert!(reloaded.upload_ack_retirement_handoff.is_none());
-        assert_identity_carried(&reloaded, &seed, case);
+        assert_identity_kept(&reloaded, &seed, case);
         assert_eq!(
             reloaded.accepted_snapshot_fingerprints,
             seed.accepted_snapshot_fingerprints
         );
         assert_eq!(
             reloaded.file_snapshot_fingerprints,
-            seed.file_snapshot_fingerprints
+            seed.file_snapshot_fingerprints.into_iter().collect()
         );
     }
-}
-
-#[test]
-fn user_repair_override_keeps_prior_identity_authoritative_through_failures() {
-    let mut item = tests::valid_v6_batch_request().snapshots.remove(0);
-    let session = item.source_session_id.clone();
-    let owner_key = sha256_hex(&["session_owner:v1", "machine-a", &session]);
-    let source = SnapshotSource::ClaudeCode;
-    let context = "budget";
-    reset_override_state_for_restart();
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-override-identity");
-    let path = scratch.join("index.json");
-    let support = scratch.join("support");
-    e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-    let load = || e2_pipeline_scan_fixture::load_source_for_test(&path, source, &support);
-    // The first incident is the pre-existing gated rebuild.
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{");
-    assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-
-    let seed = override_identity_seed(&session);
-    let damage = struct_order_budget_damage(&seed, "");
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &damage);
-    let error = load().unwrap_err();
-    assert!(
-        error.downcast_ref::<ScanIndexRebuildLoop>().is_some(),
-        "{context}: {error:#}"
-    );
-    assert_eq!(fs::read(&path).unwrap(), damage, "{context}");
-
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Armed
-    );
-    let overrides = scan_index_rebuild_manual_override_count();
-    let before = scan_index_containment_lines_for_test().len();
-    let (rebuilt, origin) = load().unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Loaded, "{context}");
-    assert!(rebuilt.files.is_empty(), "{context}");
-    assert_eq!(rebuilt.generation, 0, "{context}");
-    assert_identity_carried(&rebuilt, &seed, context);
-    assert_eq!(scan_index_rebuild_manual_override_count(), overrides + 1);
-    assert!(scan_index_containment_lines_for_test()[before..]
-        .iter()
-        .any(|line| line.contains("override=user_repair") && line.contains("identity=carried")));
-    // The damaged bytes are the override witness.
-    let witness = fs::read_dir(scratch.as_ref())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("index.corrupt.override.")
-        })
-        .unwrap();
-    assert_eq!(fs::read(&witness).unwrap(), damage, "{context}");
-    assert!(scan_index_override_stamp_path(&support, source).exists());
-
-    // Post-override failure: the replacement cycle dies before any save.
-    // The next load reads the carried rebuild, still fresh (generation 0,
-    // no files), never an empty identity graph.
-    drop(rebuilt);
-    let (mut reloaded, origin) = load().unwrap();
-    assert_eq!(origin, ScanIndexLoadOrigin::Loaded, "{context}");
-    assert_eq!(reloaded.generation, 0, "{context}");
-    assert!(reloaded.files.is_empty(), "{context}");
-    assert!(!scan_index_rebuild_paused(source));
-    assert_identity_carried(&reloaded, &seed, context);
-
-    // Post-override evidence: conflicting exact creator B defers and
-    // never replaces the retained owner A.
-    set_session_account_hash(&mut item, Some(OVERRIDE_OWNER_B));
-    let deferred = reloaded.bind_session_accounts(
-        SnapshotSource::ClaudeCode,
-        "machine-a",
-        &mut [item.clone()],
-        &[],
-    );
-    assert!(deferred.contains(&session), "{context}");
-    assert_eq!(
-        reloaded.session_account_bindings[&owner_key].account_identifier_hash,
-        OVERRIDE_OWNER_A
-    );
-
-    // A replacement page records acknowledgements and checkpoints a
-    // partial commit: the carried ones have no file incidence yet and
-    // are kept until a census re-derives it.
-    assert!(reloaded.accepted_incidence_pending_census, "{context}");
-    reloaded.record_accepted_snapshot_fingerprints(&BTreeSet::new());
-    let partial =
-        reloaded.committable_subset(&reloaded.clone(), &BTreeSet::new(), &BTreeMap::new());
-    assert_eq!(
-        partial.accepted_snapshot_fingerprints, seed.accepted_snapshot_fingerprints,
-        "{context}"
-    );
-    assert!(partial.accepted_incidence_pending_census, "{context}");
-
-    // A settled upload saves; a stale writer's CAS then fails. A stays.
-    let mut stale = reloaded.clone();
-    reloaded.save_fixture(&path).unwrap();
-    assert!(stale.save(&path).is_err(), "{context}");
-    let mut restarted = load().unwrap().0;
-    assert_eq!(restarted.generation, 1, "{context}");
-    assert_identity_carried(&restarted, &seed, context);
-    assert!(restarted
-        .bind_session_accounts(
-            SnapshotSource::ClaudeCode,
-            "machine-a",
-            &mut [item.clone()],
-            &[]
-        )
-        .contains(&session));
-    assert_eq!(
-        restarted.session_account_bindings[&owner_key].account_identifier_hash,
-        OVERRIDE_OWNER_A
-    );
-    // Only reconstructing each carried file retires its debt; census alone
-    // proves neither reconstruction nor the release of history-held files.
-    assert!(restarted.accepted_incidence_pending_census, "{context}");
-    assert!(
-        !restarted.accepted_rebuild_incidence.is_empty(),
-        "{context}"
-    );
-    assert_eq!(
-        seed.file_snapshot_fingerprints,
-        restarted.accepted_rebuild_incidence
-    );
-    restarted.record_accepted_snapshot_fingerprints(&BTreeSet::new());
-    assert_eq!(
-        restarted.accepted_snapshot_fingerprints,
-        seed.accepted_snapshot_fingerprints
-    );
-}
-
-#[test]
-fn user_repair_override_refuses_when_identity_state_is_unrecoverable() {
-    let source = SnapshotSource::ClaudeCode;
-    for (case, damage) in [
-        ("syntax", b"{ ".to_vec()),
-        (
-            "bindings",
-            struct_order_budget_damage(&fixture(), ",\"session_account_bindings\":17"),
-        ),
-    ] {
-        reset_override_state_for_restart();
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-override-unrecoverable");
-        let path = scratch.join("index.json");
-        let support = scratch.join("support");
-        e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-        let load = || e2_pipeline_scan_fixture::load_source_for_test(&path, source, &support);
-        let refused = || {
-            let error = load().unwrap_err();
-            assert!(
-                error.downcast_ref::<ScanIndexRebuildLoop>().is_some(),
-                "{case}: {error:#}"
-            );
-            assert!(scan_index_rebuild_paused(source));
-            assert_eq!(fs::read(&path).unwrap(), damage, "{case}");
-            error
-        };
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{");
-        assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &damage);
-        // The whole-index failure wins over the strict field, so the guard
-        // (not a strict refusal) is what pauses the source.
-        refused();
-        assert_eq!(
-            arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-            ScanIndexRebuildOverride::Armed
-        );
-        let overrides = scan_index_rebuild_manual_override_count();
-        let refusals = scan_index_rebuild_override_identity_unrecoverable_count();
-        let before = scan_index_containment_lines_for_test().len();
-        let error = refused();
-        assert!(
-            format!("{error:#}").contains(SCAN_INDEX_REBUILD_OVERRIDE_IDENTITY_UNRECOVERABLE_CODE),
-            "{case}: {error:#}"
-        );
-        assert_eq!(
-            SCAN_INDEX_REBUILD_OVERRIDE_IDENTITY_UNRECOVERABLE_CODE,
-            "scan_index_rebuild_override_identity_unrecoverable"
-        );
-        // No rebuild: no override witness, no stamp, counted and alarmed.
-        assert_eq!(corrupt_count(scratch.as_ref()), 1, "{case}");
-        assert!(!scan_index_override_stamp_path(&support, source).exists());
-        assert_eq!(scan_index_rebuild_manual_override_count(), overrides);
-        assert_eq!(
-            scan_index_rebuild_override_identity_unrecoverable_count(),
-            refusals + 1
-        );
-        let lines = scan_index_containment_lines_for_test();
-        let alarms = lines[before..]
-            .iter()
-            .filter(|line| {
-                line.contains("override_refused=scan_index_rebuild_override_identity_unrecoverable")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(alarms.len(), 1, "{case}");
-        assert!(alarms[0].contains(&format!(
-            "scan_index_rebuild_override_identity_unrecoverable={}",
-            refusals + 1
-        )));
-        assert!(alarms[0].contains("source=claude_code"));
-        assert!(alarms[0].contains("source_paused=1"));
-        assert!(alarms[0].contains("index_kept=1"));
-        assert!(alarms[0].contains("alarm"));
-        assert!(!lines[before..]
-            .iter()
-            .any(|line| line.contains("fallback=gated_rebuild")));
-        assert_eq!(
-            scan_index_rebuild_override_refusal(source),
-            Some(SCAN_INDEX_REBUILD_OVERRIDE_IDENTITY_UNRECOVERABLE_CODE)
-        );
-        // Automatic loads keep refusing. A later press gives the SAME refusal,
-        // never "already used": refusal did not spend the successful cooldown.
-        refused();
-        assert_eq!(
-            arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-            ScanIndexRebuildOverride::IdentityUnrecoverable
-        );
-        assert_eq!(
-            scan_index_rebuild_override_identity_unrecoverable_count(),
-            refusals + 1
-        );
-        assert_eq!(
-            with_scan_index_rebuild_override(source, |state| state.last_override_unix_seconds),
-            None
-        );
-        assert_eq!(fs::read(&path).unwrap(), damage, "{case}");
-        assert!(!scan_index_override_stamp_path(&support, source).exists());
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
-        // A compatible replacement clears the refusal. Another recoverable
-        // incident can arm immediately, without waiting the 24-hour cooldown.
-        e2_pipeline_scan_fixture::legacy_input_for_test(
-            &path,
-            &serde_json::to_vec(&fixture()).unwrap(),
-        );
-        assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-        e2_pipeline_scan_fixture::legacy_input_for_test(
-            &path,
-            &struct_order_budget_damage(&fixture(), ""),
-        );
-        assert!(load().is_err());
-        assert_eq!(
-            arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-            ScanIndexRebuildOverride::Armed
-        );
-    }
-}
-
-#[test]
-fn user_repair_override_cooldown_is_source_wide_across_destinations() {
-    reset_override_state_for_restart();
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-override-source-wide");
-    let support = scratch.join("support");
-    let destination = |namespace: &str| {
-        let dir = support.join("snapshots/destinations").join(namespace);
-        fs::create_dir_all(&dir).unwrap();
-        dir.join("claude_code-scan-index-v3.json")
-    };
-    let (a, b) = (destination(&"a".repeat(64)), destination(&"b".repeat(64)));
-    let source = SnapshotSource::ClaudeCode;
-    let load = |path: &Path| {
-        e2_pipeline_scan_fixture::bind_source_for_test(path, source);
-        e2_pipeline_scan_fixture::load_source_for_test(path, source, &support)
-    };
-    let damage = struct_order_budget_damage(&fixture(), "");
-    let refused = |path: &Path| {
-        let error = load(path).unwrap_err();
-        assert!(
-            error.downcast_ref::<ScanIndexRebuildLoop>().is_some(),
-            "{error:#}"
-        );
-        assert_eq!(fs::read(path).unwrap(), damage);
-    };
-    let pause = |path: &Path| {
-        e2_pipeline_scan_fixture::legacy_input_for_test(path, b"{");
-        assert_eq!(load(path).unwrap().1, ScanIndexLoadOrigin::Loaded);
-        e2_pipeline_scan_fixture::legacy_input_for_test(path, &damage);
-        refused(path);
-    };
-
-    // Repair consumes the override under destination A.
-    pause(&a);
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Armed
-    );
-    assert_eq!(load(&a).unwrap().1, ScanIndexLoadOrigin::Loaded);
-    let stamp = scan_index_override_stamp_path(&support, source);
-    assert!(stamp.exists());
-    assert!(!stamp.starts_with(support.join("snapshots/destinations")));
-
-    // Restart, then re-pair: a new destination namespace with no override
-    // witness of its own still sees A's override and cools for 24 hours.
-    reset_override_state_for_restart();
-    pause(&b);
-    assert!(scan_index_rebuild_witness_stamps(&b)
-        .unwrap()
-        .newest_override
-        .is_none());
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    assert_eq!(
-        SCAN_INDEX_REBUILD_OVERRIDE_COOLDOWN_CODE,
-        "scan_index_rebuild_override_cooldown"
-    );
-    refused(&b);
-    // 24 hours after A's override one press is allowed again.
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(
-            source,
-            SystemTime::now() + std::time::Duration::from_secs(25 * 60 * 60)
-        ),
-        ScanIndexRebuildOverride::Armed
-    );
-
-    // Clock rollback: a future source-wide stamp still cools.
-    let future = unix_seconds_at(SystemTime::now()) + 48 * 60 * 60;
-    fs::write(
-        &stamp,
-        format!("{{\"last_override_unix_seconds\":{future}}}"),
-    )
-    .unwrap();
-    reset_override_state_for_restart();
-    pause(&destination(&"c".repeat(64)));
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    // A malformed stamp fails closed from its own mtime.
-    fs::write(&stamp, b"not a stamp").unwrap();
-    reset_override_state_for_restart();
-    pause(&destination(&"d".repeat(64)));
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Cooldown
-    );
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(
-            source,
-            SystemTime::now() + std::time::Duration::from_secs(25 * 60 * 60)
-        ),
-        ScanIndexRebuildOverride::Armed
-    );
 }
 
 #[test]
 fn carried_ack_debt_is_fixed_while_new_sibling_revisions_prune() {
     let seed = fixture();
-    let mut rebuilt = ScanIndex::default();
-    rebuilt.carry_identity_from(seed.clone()).unwrap();
+    let mut rebuilt = ScanIndex {
+        accepted_rebuild_incidence: seed
+            .file_snapshot_fingerprints
+            .clone()
+            .into_iter()
+            .collect(),
+        accepted_incidence_pending_census: true,
+        accepted_snapshot_fingerprints: seed.accepted_snapshot_fingerprints.clone(),
+        ..Default::default()
+    };
     let initial_debt = rebuilt.accepted_rebuild_incidence.clone();
-    let initial_size = rebuilt.carried_ack_debt_size();
-    assert!(initial_size.0 > 0 && initial_size.1 > 0);
-    assert!(initial_size.0 <= CARRIED_ACK_ENTRIES_MAX);
-    assert!(initial_size.1 <= CARRIED_ACK_BYTES_MAX);
     // No census can finish, but an ordinary healthy sibling keeps changing.
     // Only the originally carried ACKs survive; superseded new ACKs do not.
     for revision in 100..200 {
@@ -2839,7 +2118,6 @@ fn carried_ack_debt_is_fixed_while_new_sibling_revisions_prune() {
         rebuilt.record_accepted_snapshot_fingerprints(&BTreeSet::from([fp.clone()]));
         rebuilt.retain_quarantined_fingerprints(&BTreeMap::new());
         assert_eq!(rebuilt.accepted_rebuild_incidence, initial_debt);
-        assert_eq!(rebuilt.carried_ack_debt_size(), initial_size);
         let mut expected = seed.accepted_snapshot_fingerprints.clone();
         expected.insert(fp);
         assert_eq!(rebuilt.accepted_snapshot_fingerprints, expected);
@@ -2849,169 +2127,10 @@ fn carried_ack_debt_is_fixed_while_new_sibling_revisions_prune() {
     rebuilt.save_fixture(&path).unwrap();
     let reloaded = ScanIndex::load(&path).unwrap();
     assert_eq!(reloaded.accepted_rebuild_incidence, initial_debt);
-    assert_eq!(reloaded.carried_ack_debt_size(), initial_size);
-    assert!(scan_index_containment_lines_for_test()
-        .iter()
-        .any(|line| line.contains(&format!(
-            "scan_index_rebuild_carried_ack_debt_entries={}",
-            initial_size.0
-        )) && line.contains(&format!(
-            "scan_index_rebuild_carried_ack_debt_bytes={}",
-            initial_size.1
-        ))));
-}
-
-#[test]
-fn carried_ack_debt_admission_refuses_before_writes_and_counts_by_code() {
-    let source = SnapshotSource::ClaudeCode;
-    for byte_exhaustion in [false, true] {
-        reset_override_state_for_restart();
-        let scratch = crate::test_scratch::ScratchDir::new("carried-ack-admission");
-        let path = scratch.join("index.json");
-        let support = scratch.join("support");
-        e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-        let load = || e2_pipeline_scan_fixture::load_source_for_test(&path, source, &support);
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{");
-        assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-        let mut seed = fixture();
-        if byte_exhaustion {
-            // A key must be admitted before allocating/retaining its String.
-            seed.file_snapshot_fingerprints.insert(
-                "x".repeat(CARRIED_ACK_BYTES_MAX),
-                BTreeSet::from(["0".repeat(64)]),
-            );
-        } else {
-            seed.file_snapshot_fingerprints.insert(
-                "many".into(),
-                (0..CARRIED_ACK_ENTRIES_MAX)
-                    .map(|n| format!("{n:064x}"))
-                    .collect(),
-            );
-        }
-        let damage = struct_order_budget_damage(&seed, "");
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &damage);
-        assert!(load()
-            .unwrap_err()
-            .downcast_ref::<ScanIndexRebuildLoop>()
-            .is_some());
-        assert_eq!(
-            arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-            ScanIndexRebuildOverride::Armed
-        );
-        let budget = scan_index_rebuild_override_refused_count(
-            SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE,
-        );
-        let identity = scan_index_rebuild_override_identity_unrecoverable_count();
-        let manual = scan_index_rebuild_manual_override_count();
-        let error = load().unwrap_err();
-        assert!(format!("{error:#}").contains(SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE));
-        assert_eq!(fs::read(&path).unwrap(), damage);
-        assert_eq!(corrupt_count(scratch.as_ref()), 1);
-        assert!(!scan_index_override_stamp_path(&support, source).exists());
-        assert_eq!(scan_index_rebuild_manual_override_count(), manual);
-        assert_eq!(
-            scan_index_rebuild_override_identity_unrecoverable_count(),
-            identity
-        );
-        assert_eq!(
-            scan_index_rebuild_override_refused_count(
-                SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE
-            ),
-            budget + 1
-        );
-        assert_eq!(
-            arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-            ScanIndexRebuildOverride::Refused(SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE)
-        );
-        assert_eq!(
-            scan_index_rebuild_override_refused_count(
-                SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE
-            ),
-            budget + 1
-        );
-        assert_eq!(
-            with_scan_index_rebuild_override(source, |state| state.last_override_unix_seconds),
-            None
-        );
-    }
-}
-
-#[test]
-fn override_persistence_refusal_leaves_cooldown_unspent() {
-    reset_override_state_for_restart();
-    let source = SnapshotSource::ClaudeCode;
-    let scratch = crate::test_scratch::ScratchDir::new("override-write-refusal");
-    let path = scratch.join("index.json");
-    let support = scratch.join("support");
-    e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-    let load = || e2_pipeline_scan_fixture::load_source_for_test(&path, source, &support);
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, b"{");
-    assert_eq!(load().unwrap().1, ScanIndexLoadOrigin::Loaded);
-    let damage = struct_order_budget_damage(&fixture(), "");
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &damage);
-    assert!(load()
-        .unwrap_err()
-        .downcast_ref::<ScanIndexRebuildLoop>()
-        .is_some());
     assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Armed
+        reloaded.accepted_snapshot_fingerprints,
+        rebuilt.accepted_snapshot_fingerprints
     );
-    let stamp = scan_index_override_stamp_path(&support, source);
-    // A synthetic obstruction makes stamp staging fail before replacement.
-    fs::create_dir_all(stamp.with_extension(format!("json.{}.tmp", std::process::id()))).unwrap();
-    let before =
-        scan_index_rebuild_override_refused_count(SCAN_INDEX_REBUILD_OVERRIDE_PERSISTENCE_CODE);
-    let identity = scan_index_rebuild_override_identity_unrecoverable_count();
-    let budget = scan_index_rebuild_override_refused_count(
-        SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE,
-    );
-    let error = load().unwrap_err();
-    assert!(format!("{error:#}").contains(SCAN_INDEX_REBUILD_OVERRIDE_PERSISTENCE_CODE));
-    assert_eq!(fs::read(&path).unwrap(), damage);
-    assert_eq!(corrupt_count(scratch.as_ref()), 1);
-    assert!(!stamp.exists());
-    assert_eq!(
-        with_scan_index_rebuild_override(source, |state| state.last_override_unix_seconds),
-        None
-    );
-    assert_eq!(
-        arm_scan_index_rebuild_manual_override(source, SystemTime::now()),
-        ScanIndexRebuildOverride::Refused(SCAN_INDEX_REBUILD_OVERRIDE_PERSISTENCE_CODE)
-    );
-    assert_eq!(
-        scan_index_rebuild_override_refused_count(SCAN_INDEX_REBUILD_OVERRIDE_PERSISTENCE_CODE),
-        before + 1
-    );
-    assert_eq!(
-        scan_index_rebuild_override_identity_unrecoverable_count(),
-        identity
-    );
-    assert_eq!(
-        scan_index_rebuild_override_refused_count(
-            SCAN_INDEX_REBUILD_OVERRIDE_CARRIED_ACK_BUDGET_CODE
-        ),
-        budget
-    );
-}
-
-/// [behaviour] The Repair override cannot rebuild an older build's ledger:
-/// its identity carry refuses it, so nothing is carried or re-offered.
-#[test]
-fn override_identity_carry_refuses_an_older_ledger() {
-    for version in [0_u8, 1] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-carry-older-ledger");
-        let path = scratch.as_ref().join("index.json");
-        let mut value = serde_json::to_value(fixture()).unwrap();
-        value["accepted_snapshot_fingerprint_ledger_version"] = serde_json::json!(version);
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(matches!(
-            lenient_decode::read_identity_carry(File::open(&path).unwrap(), "claude_code"),
-            Err(lenient_decode::Error::Refused(
-                lenient_decode::OLDER_LEDGER_REFUSAL
-            ))
-        ));
-    }
 }
 
 #[test]
@@ -3019,15 +2138,12 @@ fn carried_ack_at_entry_cap_is_never_lost_or_reoffered() {
     let original = (0..CARRIED_ACK_ENTRIES_MAX - 1)
         .map(|n| format!("{n:064x}"))
         .collect::<BTreeSet<_>>();
-    let mut seed = ScanIndex {
+    let mut rebuilt = ScanIndex {
         accepted_snapshot_fingerprints: original.clone().into(),
-        ..ScanIndex::default()
+        accepted_rebuild_incidence: BTreeMap::from([("original-held".into(), original.clone())]),
+        accepted_incidence_pending_census: true,
+        ..Default::default()
     };
-    seed.file_snapshot_fingerprints
-        .insert("original-held".into(), original.clone());
-    let mut rebuilt = ScanIndex::default();
-    rebuilt.carry_identity_from(seed).unwrap();
-    assert_eq!(rebuilt.carried_ack_debt_size().0, CARRIED_ACK_ENTRIES_MAX);
     let frozen = rebuilt.accepted_rebuild_incidence.clone();
     for revision in 10000..10100 {
         let fp = format!("{revision:064x}");
@@ -3102,12 +2218,12 @@ fn carried_ack_for_unvisited_family_hold_survives_until_reconstruction() {
     // genuine emitted/ACKed body. Extra old revisions model retained history.
     let key = local_index_key(&transcript);
     accepted.extend((10000..10000 + CARRIED_ACK_ENTRIES_MAX - 2).map(|n| format!("{n:064x}")));
-    seed.file_snapshot_fingerprints
-        .insert(key.clone(), accepted.clone());
-    seed.record_accepted_snapshot_fingerprints(&accepted);
-    let mut rebuilt = ScanIndex::default();
-    rebuilt.carry_identity_from(seed).unwrap();
-    assert_eq!(rebuilt.carried_ack_debt_size().0, CARRIED_ACK_ENTRIES_MAX);
+    let mut rebuilt = ScanIndex {
+        accepted_snapshot_fingerprints: accepted.clone().into(),
+        accepted_rebuild_incidence: BTreeMap::from([(key.clone(), accepted.clone())]),
+        accepted_incidence_pending_census: true,
+        ..Default::default()
+    };
     let original_carry = rebuilt.accepted_rebuild_incidence.clone();
     rebuilt.save_fixture(&path).unwrap();
     let mut value = serde_json::to_value(&rebuilt).unwrap();
@@ -3201,12 +2317,17 @@ fn carried_ack_age_survives_restart_and_alarms_without_eviction_until_release() 
             .iter()
             .map(|item| item.snapshot_fingerprint.clone())
             .collect::<BTreeSet<_>>();
-        seed.record_accepted_snapshot_fingerprints(&accepted);
-        if unknown {
-            seed.file_snapshot_fingerprints.clear();
-        }
-        let mut carried = ScanIndex::default();
-        carried.carry_identity_from(seed).unwrap();
+        let by_file = if unknown {
+            BTreeMap::from([(String::new(), accepted.clone())])
+        } else {
+            seed.file_snapshot_fingerprints.into_iter().collect()
+        };
+        let mut carried = ScanIndex {
+            accepted_snapshot_fingerprints: accepted.clone().into(),
+            accepted_rebuild_incidence: by_file,
+            accepted_incidence_pending_census: true,
+            ..Default::default()
+        };
         let original = carried.accepted_rebuild_incidence.clone();
         assert_eq!(original.contains_key(""), unknown);
         carried.note_carried_ack_census(source, false, at(START));
@@ -3257,16 +2378,6 @@ fn carried_ack_age_survives_restart_and_alarms_without_eviction_until_release() 
                 .count(),
             1
         );
-        let mut recarried = ScanIndex::default();
-        recarried.carry_identity_from(carried.clone()).unwrap();
-        assert_eq!(
-            recarried.accepted_rebuild_pending_since_unix_seconds,
-            Some(START)
-        );
-        assert_eq!(
-            recarried.accepted_rebuild_last_alarm_unix_seconds,
-            Some(START + WEEK + 1)
-        );
         // A partial save that still owes the original files keeps their clock.
         let partial =
             carried.committable_subset(&carried.clone(), &BTreeSet::new(), &BTreeMap::new());
@@ -3314,15 +2425,20 @@ fn carried_ack_age_survives_restart_and_alarms_without_eviction_until_release() 
 }
 
 #[test]
-fn carried_ack_clock_scalars_bound_malformed_spans_across_load_carry_and_save() {
+fn carried_ack_clock_scalars_bound_malformed_spans_across_load_and_save() {
     for field in [
         "accepted_rebuild_pending_since_unix_seconds",
         "accepted_rebuild_last_alarm_unix_seconds",
     ] {
         let scratch = crate::test_scratch::ScratchDir::new("carried-ack-clock-span");
         let path = scratch.join("index.json");
-        let mut carried = ScanIndex::default();
-        carried.carry_identity_from(fixture()).unwrap();
+        let seed = fixture();
+        let mut carried = ScanIndex {
+            accepted_snapshot_fingerprints: seed.accepted_snapshot_fingerprints,
+            accepted_rebuild_incidence: seed.file_snapshot_fingerprints.into_iter().collect(),
+            accepted_incidence_pending_census: true,
+            ..Default::default()
+        };
         carried.accepted_rebuild_pending_since_unix_seconds = Some(u64::MAX);
         carried.accepted_rebuild_last_alarm_unix_seconds = Some(u64::MAX);
         carried.save_fixture(&path).unwrap();
@@ -3350,13 +2466,6 @@ fn carried_ack_clock_scalars_bound_malformed_spans_across_load_carry_and_save() 
             carried.accepted_rebuild_incidence
         );
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        let recovered =
-            lenient_decode::read_identity_carry(File::open(&path).unwrap(), "claude_code").unwrap();
-        assert_eq!(serde_json::to_value(&recovered).unwrap().get(field), None);
-        assert_eq!(
-            recovered.accepted_snapshot_fingerprints,
-            carried.accepted_snapshot_fingerprints
-        );
         carried = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
         carried.save(&path).unwrap();
         let reloaded = ScanIndex::load(&path).unwrap();

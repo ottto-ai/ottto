@@ -61,7 +61,6 @@ fn load(
         index_path,
         &progress_path(index_path),
         source,
-        &c.support,
         &namespace(),
         snapshot_quarantine_witness(source),
     )?;

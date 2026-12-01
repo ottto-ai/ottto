@@ -2,7 +2,6 @@
 //! collection. Custody evidence always wins.
 use super::*;
 use anyhow::{bail, ensure, Context};
-use import::Pause;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -130,11 +129,8 @@ impl Hold {
     }
 }
 struct RouteState {
-    import_pause: Option<Pause>,
     latched: bool,
     pending_publication: Option<(Identity, Option<fence::InputStamp>)>,
-    inventory_ready: bool,
-    original: Option<import::Original>,
     runtimes: Vec<std::sync::Weak<Runtime>>,
     current: Option<Arc<Runtime>>,
     // Logical row commitments, consumed by the next save or discarded at idle.
@@ -270,11 +266,8 @@ fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> R
             .entry(path.to_owned())
             .or_insert_with(|| {
                 Arc::new(Mutex::new(RouteState {
-                    import_pause: None,
                     latched: false,
                     pending_publication: None,
-                    inventory_ready: false,
-                    original: None,
                     runtimes: Vec::new(),
                     current: None,
                     save_digests: None,
@@ -293,15 +286,7 @@ fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> R
     f(&mut state)
 }
 
-fn route_needed(path: &Path, custody: bool) -> Result<bool> {
-    Ok(states()
-        .lock()
-        .map_err(|_| Hold::DbUnavailable)?
-        .contains_key(path)
-        || custody)
-}
-/// Probe custody without admitting a v1 path to the route registry or decoding
-/// its index. A paused, unpublished import does not change progress ordering.
+/// Probe native custody without admitting an unpublished path to the registry.
 pub(in super::super) fn published(path: &Path) -> Result<bool> {
     if binding(path).is_none() {
         return Ok(false);
@@ -387,52 +372,42 @@ fn held<T>(result: Result<T>) -> Result<T> {
     result
 }
 
-/// Caller owns CheckpointLock, before missing-root validation or v1 decode.
-/// The returned flag says the caller's decoded legacy graph must import.
+/// Caller owns CheckpointLock. A bound route always returns native custody.
 pub(in super::super) fn load_locked(
     path: &Path,
-    _importable: bool,
-    custody: bool,
-) -> Result<(Option<ScanIndex>, bool)> {
-    // Unbound paths and sources outside `v2_on` never probe the store.
-    let Some(binding) = binding(path) else {
-        return Ok((None, false));
-    };
-    let index = load_with_custody(path, &binding, true, custody)?;
-    let try_import = index.is_none();
-    Ok((index, try_import))
+) -> Result<Option<(ScanIndex, super::super::LoadOrigin)>> {
+    binding(path)
+        .map(|binding| load_with_custody(path, &binding))
+        .transpose()
 }
 fn load_with_custody(
     path: &Path,
     binding: &super::super::scan_index_persistence::Binding,
-    importable: bool,
-    custody: bool,
-) -> Result<Option<ScanIndex>> {
-    if !importable && !route_needed(path, custody)? {
-        return Ok(None);
-    }
+) -> Result<(ScanIndex, super::super::LoadOrigin)> {
+    use super::super::LoadOrigin;
+
     let mut load_started = None;
     let result = held(with_state(path, |state| {
-        if state.latched {
+        let mut resumed = false;
+        // A final DB must reconcile with its own fence even if this process
+        // previously staged another publication.
+        if state.latched && !fence::exists(&fence::sibling(path, ".v2.sqlite"))? {
             if let Some((identity, input)) = &state.pending_publication {
                 if fence::read(path)?.is_none() {
                     ensure!(fence::input_stamp(path)? == *input, Hold::DbUnavailable);
-                    if let Some(original) = &state.original {
-                        original.unchanged()?;
-                        original.verify_baseline(path)?;
-                    }
                     fence::resume_publication(path, identity)?;
+                    resumed = true;
                 }
             }
         }
-        state.inventory_ready = false;
-        state.original = None;
-        state.import_pause = None;
         state.save_digests = None;
         let pair = fence::reconcile(path, binding, state.latched)?;
-        state.pass_written_start = (importable || pair.is_some())
-            .then(telemetry::process_written_bytes)
-            .flatten();
+        state.pass_written_start = telemetry::process_written_bytes();
+        let origin = if resumed {
+            LoadOrigin::Missing
+        } else {
+            LoadOrigin::Loaded
+        };
         if let Some((identity, db_path)) = pair {
             telemetry::hydrate_checkpoint("hydrate_route_entry", 0, None);
             load_started = Some(Instant::now());
@@ -466,7 +441,7 @@ fn load_with_custody(
                             index.v2_mut().persistence_v2 = Some(runtime.clone());
                             state.report_hold();
                             telemetry::event("route", &"v2");
-                            return Ok(Some(index));
+                            return Ok((index, origin));
                         }
                     }
                 }
@@ -495,45 +470,16 @@ fn load_with_custody(
             register(state, &index)?;
             state.report_hold();
             telemetry::event("route", &"v2");
-            return Ok(Some(index));
+            return Ok((index, origin));
         }
-        if !importable {
-            return Ok(None);
-        }
-        if !fence::exists(path)? {
-            // A preserved legacy baseline is prior history, never fresh-init
-            // authority. Only unpublished native remnants may be discarded.
-            ensure!(
-                !fence::exists(&fence::sibling(path, ".v1-readonly"))?
-                    && !fence::exists(&fence::sibling(path, ".v1-readonly.shards"))?,
-                Hold::DbUnavailable
-            );
-            telemetry::event(
-                "orphan_removed",
-                &fence::cleanup_unpublished(path, state.latched)?,
-            );
-        }
-        super::super::scan_index_integration::recover_fresh_init(
-            path,
-            binding.source.snapshot().api_slug(),
-        )?;
-        telemetry::event("import_attempt", &"retry");
-        match import::inventory_context(path) {
-            Ok(original) => {
-                state.inventory_ready = true;
-                state.original = original;
-            }
-            Err(class) => pause(state, class),
-        }
-        telemetry::event("route", &"v1");
-        Ok(None)
+        init_fresh_locked(path, binding, state).map(|index| (index, LoadOrigin::Missing))
     }));
     if let Some(started) = load_started {
         telemetry::event(
             "load_span",
             &serde_json::json!({
                 "duration_ms": started.elapsed().as_millis(),
-                "generation": result.as_ref().ok().and_then(|index| index.as_ref()).map(|index| index.generation)
+                "generation": result.as_ref().ok().map(|(index, _)| index.generation)
             }),
         );
     }
@@ -621,108 +567,44 @@ fn refusal_hold(error: super::super::lenient_decode::Error) -> anyhow::Error {
     }
 }
 
-fn pause(state: &mut RouteState, class: Pause) {
-    state.inventory_ready = false;
-    state.original = None;
-    state.import_pause = Some(class);
-    telemetry::event("import_paused", &class);
-    telemetry::event("import_paused_alarm", &1);
-}
-
-/// Import must succeed before a bound graph can collect. A paused inventory
-/// keeps the input intact and exposes its existing recovery action.
-pub(in super::super) fn after_v1_locked(path: &Path, index: &mut ScanIndex) -> Result<()> {
-    let Some(_binding) = binding(path) else {
-        return Ok(());
-    };
-    if !states()
-        .lock()
-        .map_err(|_| Hold::DbUnavailable)?
-        .contains_key(path)
-    {
-        return Ok(());
-    }
-    with_state(path, |state| {
-        if !index.persistence_available() {
-            pause(state, Pause::Partial);
-            return Err(Hold::DbUnavailable.into());
+fn init_fresh_locked(
+    path: &Path,
+    binding: &super::super::scan_index_persistence::Binding,
+    state: &mut RouteState,
+) -> Result<ScanIndex> {
+    let mut index = ScanIndex::default();
+    let result = import::publish_graph(
+        path,
+        &index,
+        0,
+        &mut state.latched,
+        &mut state.pending_publication,
+    );
+    telemetry::row_cap_save();
+    let mut cx = result.map_err(|error| {
+        if !state.latched
+            && !sqlite::disk_full(&error)
+            && error.downcast_ref::<std::io::Error>().is_some()
+        {
+            Hold::ReloadRequired.into()
+        } else {
+            Hold::storage(error)
         }
-        if !state.inventory_ready {
-            return Err(state
-                .import_pause
-                .map_or(Hold::ReloadRequired, Pause::hold)
-                .into());
-        }
-        state.inventory_ready = false;
-        let _gauge = telemetry::Stage::new(telemetry::Kind::Import);
-        let result = (|| {
-            let original = state.original.as_ref().ok_or(Pause::Mismatch)?;
-            let generation = import::import_generation(index, original)?;
-            import::publish_graph(
-                path,
-                index,
-                original,
-                generation,
-                &mut state.latched,
-                &mut state.pending_publication,
-            )
-        })();
-        // One gauge per import attempt, including one refused for an over-cap row.
-        telemetry::row_cap_save();
-        let mut cx = match result {
-            Ok(cx) => {
-                telemetry::event("import_done", &1);
-                cx
-            }
-            Err(error) if state.latched => return Err(Hold::storage(error)),
-            Err(error) => {
-                if let Some(class) = error.downcast_ref::<Pause>().copied() {
-                    pause(state, class);
-                    return Err(class.hold().into());
-                }
-                if !sqlite::disk_full(&error) && error.downcast_ref::<std::io::Error>().is_some() {
-                    pause(state, Pause::Io);
-                    return Err(Hold::ReloadRequired.into());
-                }
-                return Err(Hold::storage(error));
-            }
-        };
-        // Publication succeeded: adoption failure is a hold, never a v1 result.
-        let (identity, db_path) =
-            fence::reconcile(path, &binding_for(path)?, true)?.ok_or(Hold::DbUnavailable)?;
-        let mut db = sqlite::Sqlite::open(&db_path, &identity).map_err(Hold::storage)?;
-        db.audit_headers()?;
-        let stamp = db.stamp()?;
-        ensure!(stamp.0 == identity.fence_generation, Hold::DbUnavailable);
-        index.generation = stamp.0;
-        let digests = import::baseline(&mut db, index, &mut cx)?;
-        index.v2_mut().persistence_v2 = Some(active(db, cx, identity, path, stamp));
-        telemetry::pass_start();
-        register(state, index)?;
-        state.save_digests = Some(digests);
-        Ok(())
-    })
-}
-/// Caller has authorized a legacy rebuild and retains CheckpointLock. Fresh
-/// publication never adopts a second runtime; the next ordinary load does.
-pub(in super::super) fn publish_rebuilt_locked(path: &Path, index: &ScanIndex) -> Result<()> {
-    binding_for(path)?;
-    with_state(path, |state| {
-        state.original = None;
-        import::publish_graph(
-            path,
-            index,
-            &import::Original::default(),
-            0,
-            &mut state.latched,
-            &mut state.pending_publication,
-        )?;
-        Ok(())
-    })
-    .map_err(Hold::storage)
-}
-pub(in super::super) fn fence_published(path: &Path) -> bool {
-    fence::read(path).ok().flatten().is_some()
+    })?;
+    let (identity, db_path) = fence::reconcile(path, binding, true)?.ok_or(Hold::DbUnavailable)?;
+    let mut db = sqlite::Sqlite::open(&db_path, &identity).map_err(Hold::storage)?;
+    db.audit_headers()?;
+    let stamp = db.stamp()?;
+    ensure!(stamp.0 == identity.fence_generation, Hold::DbUnavailable);
+    index.generation = stamp.0;
+    let digests = import::baseline(&mut db, &index, &mut cx)?;
+    index.v2_mut().persistence_v2 = Some(active(db, cx, identity, path, stamp));
+    telemetry::pass_start();
+    register(state, &index)?;
+    state.save_digests = Some(digests);
+    state.report_hold();
+    telemetry::event("route", &"v2");
+    Ok(index)
 }
 fn binding_for(path: &Path) -> Result<super::super::scan_index_persistence::Binding> {
     binding(path).ok_or_else(|| Hold::ForeignBinding.into())
@@ -1031,21 +913,6 @@ pub(super) fn with_progress_read<T>(
         read(&mut tx)
     })
 }
-pub(in super::super) fn guard_containment_locked(path: &Path) -> Result<()> {
-    if binding(path).is_none() || !route_needed(path, published(path)?)? {
-        return Ok(());
-    }
-    // A containment guard never promotes a DB. This also covers a parent/root
-    // appearing during the absent-parent path where no checkpoint lock exists.
-    held(with_state(path, |state| {
-        ensure!(
-            !state.latched && !fence::evidence(path)?,
-            Hold::DbUnavailable
-        );
-        Ok(())
-    }))
-}
-
 /// Caller retains the process-lifetime LockedStateDir. This guard is repeated
 /// at each external boundary; COMMIT fencing alone is too late for uploads.
 pub(in super::super) fn guard_external(
@@ -1314,7 +1181,6 @@ fn erasure_inventory(path: &Path) -> Result<()> {
 fn invalidate_locked(path: &Path) -> Result<()> {
     with_state(path, |state| {
         state.latched = true;
-        state.inventory_ready = false;
         state.save_digests = None;
         state.tail = Default::default();
         state.current = None;

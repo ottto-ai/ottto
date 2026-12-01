@@ -163,9 +163,7 @@ fn write_per_file_carry_fixture() {
     };
     write_transcript(&manifest.corpus_root, RICH, Some(&workspace));
     write_transcript(&manifest.corpus_root, PLAIN, None);
-    let index =
-        ScanIndex::load_for_snapshot_source(&manifest.index_path, SOURCE, &manifest.support)
-            .unwrap();
+    let index = ScanIndex::load_for_snapshot_source(&manifest.index_path, SOURCE).unwrap();
     assert!(published(&manifest.index_path).unwrap());
     let index = scan_and_save(&E2ScanFixture::clocked_collection(), &manifest, index);
     let formats: BTreeMap<_, _> = manifest
