@@ -879,15 +879,10 @@ def check_zip_extra(extra):
 # ---------------------------------------------------------------- scanner
 
 class Representation:
-    """One searched view of bytes; omit marks verified-signed or approved-legal intervals.
+    """One searched view of bytes; omit marks verified-signed or approved-legal intervals."""
 
-    signed_data: SHA-256 digests of decoded data values (a plist <data> item) that are the
-    verified signing certificate itself; only those values keep the signer omission when a
-    walk decodes them into a representation of their own."""
-
-    def __init__(self, role, key, signed=False, legal=False, intervals=(), signed_data=frozenset()):
+    def __init__(self, role, key, signed=False, legal=False, intervals=()):
         self.role, self.key, self.signed, self.legal, self.intervals = role, key, signed, legal, intervals
-        self.signed_data = signed_data
 
     def omitted(self, marker, start, end):
         if marker.signer and self.signed:
@@ -1037,43 +1032,51 @@ class Gate:
             raise Incomplete("json_parse")
         self.walk_values(document, rep)
 
-    def walk_values(self, value, rep, key=""):
+    def walk_values(self, value, rep, profile_leaf=None):
         counter = [0]
 
-        def visit(item, field_key):
+        def visit(item, path, field_key):
             counter[0] += 1
             if isinstance(item, dict):
                 for k, v in item.items():
-                    self.scan_text(str(k), rep, counter[0], "key")
-                    visit(v, str(k))
+                    key = str(k)
+                    self.scan_text(key, rep, counter[0], "key")
+                    visit(v, (*path, key), key)
             elif isinstance(item, list):
-                for v in item:
-                    visit(v, field_key)
+                for index, v in enumerate(item):
+                    visit(v, (*path, index), field_key)
             elif isinstance(item, str):
-                self.scan_text(item, rep, counter[0])
+                text_rep = rep
+                if profile_leaf and path == ("TeamName",):
+                    text_rep = Representation(rep.role, rep.key, signed=True)
+                self.scan_text(item, text_rep, counter[0])
                 if "%" in item and (item.lower().startswith(("http://", "https://"))
                                     or field_key.lower().endswith("url")):
                     self.scan_text(url_decoded(item), rep, counter[0], "url")
             elif isinstance(item, (bytes, bytearray)):
                 item = bytes(item)
-                self.scan_bytes(item, Representation(rep.role, (rep.key, "data", counter[0]),
-                                                     signed=bool(rep.signed_data) and sha256(item) in rep.signed_data))
+                signed = (profile_leaf is not None and len(path) == 2 and path[0] == "DeveloperCertificates"
+                          and isinstance(path[1], int) and sha256(item) == profile_leaf)
+                self.scan_bytes(item, Representation(rep.role, (rep.key, "data", counter[0]), signed=signed))
             elif isinstance(item, (int, float)) and not isinstance(item, bool):
                 # A consumer that reserializes the document (the attestation action sends the
                 # SBOM as a parsed object) can print a number in another form.
                 for form in number_forms(item):
                     self.scan_text(form, rep, counter[0], "number")
-        visit(value, key)
+        visit(value, (), "")
 
-    def scan_plist(self, data, rep):
-        self.scan_bytes(data, rep)
+    def scan_plist(self, data, rep, profile_leaf=None):
+        # A verified profile's serialization repeats signer literals already covered by the
+        # signed CMS byte scan. Apply the field-specific policy to the parsed values below.
+        raw_rep = Representation(rep.role, rep.key, signed=True) if profile_leaf else rep
+        self.scan_bytes(data, raw_rep)
         if re.search(rb"<!ENTITY", data, re.I):
             raise Incomplete("plist_entity")
         try:
             document = plistlib.loads(data, dict_type=NoDuplicateDict)
         except Exception:
             raise Incomplete("plist_parse")
-        self.walk_values(document, rep)
+        self.walk_values(document, rep, profile_leaf=profile_leaf)
 
     def scan_xml(self, data, rep):
         self.scan_bytes(data, rep)
@@ -1231,9 +1234,7 @@ class Gate:
         legal = legal_name is not None and self.legal_ok(legal_name, data)
         rep = Representation(role, rep_key, legal=legal)
         if rel == PROFILE_REL:
-            # signer: literals are omitted only when the app's own signature verified and the
-            # profile lists that signature's pinned leaf. The decoded plist is searched too; of
-            # its decoded <data> values only that leaf certificate keeps the omission.
+            # A profile qualifies only when it lists the verified app signature's pinned leaf.
             verified = signed_ok(rel, data) if signed_ok else []
             leaf = getattr(verified, "leaf", None)
             rep.signed = leaf is not None
@@ -1242,8 +1243,7 @@ class Gate:
             if content is None:
                 self.finding(role, "structure", "profile_decode")
             else:
-                self.scan_plist(content, Representation(role, (rep_key, "profile"), signed=rep.signed,
-                                                        signed_data=frozenset([leaf] if leaf else ())))
+                self.scan_plist(content, Representation(role, (rep_key, "profile")), profile_leaf=leaf)
         elif is_macho(data[:4]):
             slot = ("companion" if rel == "Contents/MacOS/Ottto" else "product") if rel in PRODUCT_SLOTS else None
             if rel.startswith(SPARKLE_DIR):
