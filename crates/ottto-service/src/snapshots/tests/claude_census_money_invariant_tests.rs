@@ -36,23 +36,20 @@ fn money_census_round_trip(census: &ClaudeRequestCensus) -> ClaudeRequestCensus 
         .clone()
 }
 
-/// Writes `index` as v1 JSON with `edit` applied, then loads it back.
+/// Seed the typed projection through the native store.
 fn money_load_edited(index: &ScanIndex, edit: impl FnOnce(&mut serde_json::Value)) -> ScanIndex {
     let mut json = serde_json::to_value(index).expect("index json");
     edit(&mut json);
     let scratch = crate::test_scratch::ScratchDir::new("money-census-edited");
     let path = scratch.join("index.json");
-    std::fs::write(&path, serde_json::to_vec(&json).expect("json")).expect("write");
-    ScanIndex::load(&path).expect("a census record never quarantines the index")
+    e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(json).expect("typed fixture index"),
+        &path,
+    )
 }
 
 fn money_decode_one(record: serde_json::Value) -> Option<ClaudeRequestCensusRecord> {
-    money_load_edited(&ScanIndex::default(), |index| {
-        index["claude_request_census"] = serde_json::json!({ "/money/projects/a.jsonl": record });
-    })
-    .claude_request_census_for_test()
-    .get("/money/projects/a.jsonl")
-    .cloned()
+    serde_json::from_value(record).ok()
 }
 
 fn hashes_base64(hashes: &[u64]) -> String {
@@ -333,18 +330,8 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     let raw = serde_json::to_string(&base()).unwrap();
     for field in ["bi", "r", "ur"] {
         let record = raw.replacen('{', &format!("{{\"{field}\":1e400,"), 1);
-        let mut index = serde_json::to_value(ScanIndex::default()).unwrap();
-        index["claude_request_census"] =
-            serde_json::json!({ "/money/projects/a.jsonl": "RECORD-PLACEHOLDER" });
-        let text = serde_json::to_string(&index)
-            .unwrap()
-            .replace("\"RECORD-PLACEHOLDER\"", &record);
-        let scratch = crate::test_scratch::ScratchDir::new("money-census-overflow");
-        let path = scratch.join("index.json");
-        std::fs::write(&path, text).unwrap();
-        let loaded = ScanIndex::load(&path).expect("never quarantined");
         assert!(
-            loaded.claude_request_census_for_test().is_empty(),
+            serde_json::from_str::<ClaudeRequestCensusRecord>(&record).is_err(),
             "{field}: 1e400 is malformed"
         );
     }

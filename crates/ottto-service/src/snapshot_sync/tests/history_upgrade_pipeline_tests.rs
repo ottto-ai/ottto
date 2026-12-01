@@ -15,7 +15,7 @@
 use super::pipeline_transcript_line as history_line;
 use super::*;
 use crate::snapshots::e2_pipeline_scan_fixture::{
-    legacy_input_for_test, load_source_for_test, seed_json_for_test,
+    legacy_input_for_test, load_source_for_test, replace_index_for_test,
 };
 
 const HISTORY_MACHINE_ID: &str = "machine-history-upgrade";
@@ -751,7 +751,10 @@ fn published_carried_history_survives_census_and_release() {
     }
     carried["accepted_rebuild_incidence"] = state["file_snapshot_fingerprints"].clone();
     carried["accepted_incidence_pending_census"] = true.into();
-    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&carried).unwrap());
+    replace_index_for_test(
+        &serde_json::from_value(carried).unwrap(),
+        &fixture.index_path,
+    );
     let assert_acks = |index: &ScanIndex| {
         assert!(accepted
             .iter()
@@ -852,7 +855,10 @@ fn published_carried_history_releases_vanished_file_at_healthy_terminal() {
     }
     carried["accepted_rebuild_incidence"] = state["file_snapshot_fingerprints"].clone();
     carried["accepted_incidence_pending_census"] = true.into();
-    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&carried).unwrap());
+    replace_index_for_test(
+        &serde_json::from_value(carried).unwrap(),
+        &fixture.index_path,
+    );
     let assert_acks = |index: &ScanIndex| {
         assert!(accepted
             .iter()
@@ -1554,7 +1560,7 @@ fn resumed_pre_gate_index_on_a_new_destination_records_the_cutoff() {
     let object = saved.as_object_mut().expect("index object");
     assert!(object.remove("claude_history_gate_loaded").is_some());
     object.remove("claude_history_cutoff_unix_seconds");
-    seed_json_for_test(&index_path, &serde_json::to_vec(&saved).unwrap());
+    replace_index_for_test(&serde_json::from_value(saved).unwrap(), &index_path);
     let newcomer = "a8888888-8888-4888-8888-888888888888";
     std::fs::write(
         fixture.root.join(format!("{newcomer}.jsonl")),
@@ -1663,7 +1669,7 @@ fn session_created_after_a_pre_gate_index_last_receipt_is_uploaded() {
     let object = saved.as_object_mut().expect("index object");
     object.remove("claude_history_gate_loaded");
     object.remove("claude_history_cutoff_unix_seconds");
-    seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&saved).unwrap());
+    replace_index_for_test(&serde_json::from_value(saved).unwrap(), &fixture.index_path);
     let newcomer = "a9999999-9999-4999-8999-999999999999";
     std::fs::write(
         fixture.root.join(format!("{newcomer}.jsonl")),
@@ -2770,7 +2776,7 @@ fn e2_always_on_contract_reowes_no_uncaptured_history() {
         old.save_fixture(&fixture.index_path).unwrap();
         let mut saved = serde_json::to_value(&old).unwrap();
         saved["claude_request_identity_contract"] = serde_json::json!("");
-        seed_json_for_test(&fixture.index_path, &serde_json::to_vec(&saved).unwrap());
+        replace_index_for_test(&serde_json::from_value(saved).unwrap(), &fixture.index_path);
         let witnesses = |index: &ScanIndex| {
             index
                 .files

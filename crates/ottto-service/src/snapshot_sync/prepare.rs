@@ -673,7 +673,6 @@ pub(super) fn load_source_checkpoints(
     let (index, origin) =
         ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
     crate::snapshots::state_v2_before_collection(&index)?;
-    index.require_persistence_available()?;
     // A fresh store may publish during this load: progress follows the index.
     let progress = SnapshotUploadProgress::load_for_index(
         &index,

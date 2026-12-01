@@ -1,4 +1,4 @@
-//! Load the bound native store or inspect an unbound index file.
+//! Load a bound native store.
 
 use crate::snapshots::*;
 
@@ -96,43 +96,14 @@ impl ScanIndex {
             return Ok((index, origin));
         }
 
-        let origin = if path.exists() {
-            LoadOrigin::Loaded
-        } else {
-            LoadOrigin::Missing
-        };
-        let label = scan_index_source_label(source);
-        let mut index = match origin {
-            LoadOrigin::Loaded => {
-                let file = File::open(path).map_err(|_| {
-                    lenient_decode::Error::Refused("storage generation requires repair")
-                });
-                file.and_then(|file| lenient_decode::read_file(file, "load", label))
-                    .map_err(|error| match error {
-                        // Detached files have no authority to replace a damaged root.
-                        lenient_decode::Error::Syntax(_) | lenient_decode::Error::HoldBudget => {
-                            anyhow::Error::new(state_v2::Hold::ForeignBinding).context(error)
-                        }
-                        _ => anyhow::Error::new(error)
-                            .context(format!("parse scan index {}", path.display())),
-                    })?
-            }
-            LoadOrigin::Missing => Self::default(),
-        };
-        lenient_decode::controls(&index, label)
-            .with_context(|| format!("parse scan index {}", path.display()))?;
-        index.finish_decoded_load(source);
-        index.clear_retired_file_size_debt();
-        Ok((index, origin))
+        Ok((Self::default(), LoadOrigin::Missing))
     }
 
     fn finish_decoded_load(&mut self, source: Option<SnapshotSource>) {
         let active_witness = source.map(snapshot_quarantine_witness);
-        if self.persistence_available() {
-            terminal_contract_retry::rearm(
-                &mut self.quarantined_snapshot_fingerprints,
-                active_witness.as_ref(),
-            );
-        }
+        terminal_contract_retry::rearm(
+            &mut self.quarantined_snapshot_fingerprints,
+            active_witness.as_ref(),
+        );
     }
 }

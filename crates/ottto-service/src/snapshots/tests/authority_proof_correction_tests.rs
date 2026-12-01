@@ -263,12 +263,26 @@ fn only_owed_or_changed_members_bypass_the_terminal_gate() {
     assert_eq!(apc_decision(&index, &changed), PARSE_FOR_AUTHORITY);
 }
 
-/// Write one mutated saved index and load it. Returns the loaded index and
-/// whether the loader quarantined the file for a rebuild.
+/// Publish authority slots as raw native custody and load the resulting route.
 fn apc_load_value(scratch: &Path, name: &str, value: &Value) -> (ScanIndex, bool) {
     let path = scratch.join(format!("{name}.json"));
-    fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-    let loaded = ScanIndex::load(&path).expect("load or quarantine");
+    let mut projected = value.clone();
+    let records = projected
+        .as_object_mut()
+        .unwrap()
+        .remove("claude_usage_authority_quarantine");
+    let mut seed: ScanIndex = serde_json::from_value(projected).unwrap();
+    if let Some(Value::Object(records)) = records {
+        for (key, raw) in records {
+            e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut seed,
+                "claude_usage_authority_quarantine",
+                &key,
+                &raw.to_string(),
+            );
+        }
+    }
+    let loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
     let quarantined = !path.exists()
         && fs::read_dir(scratch)
             .unwrap()
@@ -1730,7 +1744,13 @@ fn contained_unbound_authority_record_does_not_latch_claude_reemission_stop() {
     let scratch = crate::test_scratch::ScratchDir::new("authority-load-no-rebuild-stop");
     let index = apc_unbound_fixture();
     let path = scratch.join("index.json");
-    fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+    e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
+    state_v2::money_test_support::write_index_fixture(
+        &index,
+        &path,
+        &Default::default(),
+        index.generation,
+    );
     let marker = ReemissionExclusions::seen_marker_path(&scratch);
     fs::create_dir_all(marker.parent().unwrap()).unwrap();
     fs::write(marker, "").unwrap();

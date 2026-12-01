@@ -341,9 +341,7 @@ pub(crate) fn idle_finish(index: &ScanIndex) -> bool {
 
 /// The first kind of index debt that needs a walk, if any.
 fn owes(index: &ScanIndex, days: u64, now: u64) -> Option<&'static str> {
-    if !index.persistence_available() {
-        Some("persistence")
-    } else if index.bounded_sweep_had_unsettled_upload {
+    if index.bounded_sweep_had_unsettled_upload {
         Some("unsettled_upload")
     } else if !index.decode_holds.is_empty() {
         Some("decode_hold")

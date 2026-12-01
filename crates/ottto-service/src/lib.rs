@@ -193,6 +193,3 @@ mod owned_heap;
 
 #[cfg(test)]
 mod retry_allocation_probe;
-
-#[cfg(all(test, unix))]
-mod scan_index_persistence_contract_tests;

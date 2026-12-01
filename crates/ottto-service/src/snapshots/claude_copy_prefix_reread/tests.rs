@@ -1,14 +1,17 @@
 use super::*;
 
-fn run(scope: &Path, support: &Path, apply: bool) -> Result<Estimate> {
-    super::run(
-        scope,
-        support,
-        &scope.parent().unwrap().join("scan-index.json"),
-        apply,
-        false,
+fn publish(index: &ScanIndex, paths: &[PathBuf], support: &Path, nonce: &str) -> Request {
+    let listed = plan(
+        paths.iter().map(|path| member(path).unwrap()).collect(),
         BACKFILL_WINDOW_DAYS,
+        Some(nonce.into()),
     )
+    .unwrap();
+    let request = closure(index, &listed).unwrap();
+    let dir = support.join("snapshots");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(REQUEST), serde_json::to_vec(&request).unwrap()).unwrap();
+    request
 }
 fn prepare(index: &mut ScanIndex, support: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let at = time::OffsetDateTime::now_utc()
@@ -35,12 +38,8 @@ fn setup(name: &str) -> (PathBuf, PathBuf, ScanIndex, Vec<PathBuf>) {
     for entry in index.files.values_mut() {
         entry.effective_upload_body_witness_revision = 3;
     }
-    // This metadata-only CLI deliberately inspects a legacy input view.
     let view = home.join("scan-index.json");
     e2_pipeline_scan_fixture::save_owner_for_test(SnapshotSource::ClaudeCode, &mut index, &view);
-    e2_pipeline_scan_fixture::legacy_view_for_test(&index, &view);
-    let scope = home.join("scope.json");
-    fs::write(scope, serde_json::to_vec(&paths).unwrap()).unwrap();
     (home, root, index, paths)
 }
 
@@ -126,23 +125,27 @@ fn mode_changes_read_and_upload_zero_unaffected_files() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// [behaviour] Checks selection against the requested files. The command forecast was retired.
 #[test]
-fn mode_context_reads_only_requested_set_and_matches_estimate() {
+fn mode_context_reads_only_requested_set() {
     let (home, root, mut index, paths) = setup("copy-prefix-context-scoped");
     let support = home.join("support");
-    let counts = run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     activate_mode(&mut index, "ctx-1", true);
     let pending = prepare(&mut index, &support, std::slice::from_ref(&root)).unwrap();
     let (index, scan, opened) = walk(&root, index, &pending);
     assert_eq!(opened, pending, "only affected files open, earlier first");
-    assert_eq!(opened.len(), counts.files);
-    assert_eq!(scan.scanned_file_count, counts.files);
+    assert_eq!(opened.len(), paths.len());
+    assert_eq!(scan.scanned_file_count, paths.len());
     assert_eq!(
         opened
             .iter()
             .map(|p| fs::metadata(p).unwrap().len())
             .sum::<u64>(),
-        counts.bytes
+        paths
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum::<u64>()
     );
     let scoped_sources = paths
         .iter()
@@ -172,31 +175,34 @@ fn mode_context_reads_only_requested_set_and_matches_estimate() {
 #[cfg(unix)]
 #[test]
 fn configured_root_symlink_uses_the_same_resolved_scope_as_discovery() {
-    let (home, root, mut index, _) = setup("copy-prefix-configured-symlink");
+    let (home, root, mut index, paths) = setup("copy-prefix-configured-symlink");
     let configured = home.join("configured-project");
     std::os::unix::fs::symlink(&root, &configured).unwrap();
     let support = home.join("support");
-    let counts = run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     activate_mode(&mut index, "ctx-1", true);
     let pending = prepare(&mut index, &support, std::slice::from_ref(&configured)).unwrap();
     let (_, scan, opened) = walk(&configured, index, &pending);
     assert_eq!(opened, pending);
-    assert_eq!(scan.scanned_file_count, counts.files);
+    assert_eq!(scan.scanned_file_count, paths.len());
     assert_eq!(
         opened
             .iter()
             .map(|p| fs::metadata(p).unwrap().len())
             .sum::<u64>(),
-        counts.bytes
+        paths
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum::<u64>()
     );
     fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
 fn combined_context_and_revision_debt_never_reads_past_native_page_budget() {
-    let (home, root, mut index, _) = setup("copy-prefix-combined-budget");
+    let (home, root, mut index, paths) = setup("copy-prefix-combined-budget");
     let support = home.join("support");
-    run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     activate_mode(&mut index, "ctx-1", true);
     let pending = prepare(&mut index, &support, std::slice::from_ref(&root)).unwrap();
     assert_eq!(pending.len(), 3);
@@ -223,9 +229,9 @@ fn combined_context_and_revision_debt_never_reads_past_native_page_budget() {
 
 #[test]
 fn scoped_mode_budget_preserves_independent_source_refresh() {
-    let (home, root, mut index, _) = setup("copy-prefix-independent-source");
+    let (home, root, mut index, paths) = setup("copy-prefix-independent-source");
     let support = home.join("support");
-    run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     activate_mode(&mut index, "ctx-1", true);
     let pending = prepare(&mut index, &support, std::slice::from_ref(&root)).unwrap();
     let key = local_index_key(&pending[0]);
@@ -254,53 +260,10 @@ fn scoped_mode_budget_preserves_independent_source_refresh() {
 }
 
 #[test]
-fn estimate_reports_out_of_window_members_and_apply_refuses_without_state() {
-    let (home, _, index, paths) = setup("copy-prefix-window-estimate");
-    fs::File::open(&paths[0])
-        .unwrap()
-        .set_modified(UNIX_EPOCH)
-        .unwrap();
-    let support = home.join("never-created-window-support");
-    let before = serde_json::to_value(&index).unwrap();
-    let counts = run(&home.join("scope.json"), &support, false).unwrap();
-    assert_eq!(
-        (counts.files, counts.runnable_files, counts.blocked_files),
-        (3, 2, 1)
-    );
-    assert!(run(&home.join("scope.json"), &support, true).is_err());
-    assert!(!support.exists());
-    assert_eq!(serde_json::to_value(&index).unwrap(), before);
-    fs::remove_dir_all(home).unwrap();
-}
-
-fn estimate_admits_large_singleton_above_the_history_page_budget() {
-    let (home, _, index, paths) = setup("copy-prefix-native-file-cap");
-    let size = body_witness_adoption_byte_budget() + 1;
-    // Sparse metadata only: neither allocate nor read a transcript this big.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&paths[0])
-        .unwrap()
-        .set_len(size)
-        .unwrap();
-    let support = home.join("never-created-oversize-support");
-    let before = serde_json::to_value(&index).unwrap();
-    let counts = run(&home.join("scope.json"), &support, false).unwrap();
-    assert_eq!(
-        (counts.files, counts.runnable_files, counts.blocked_files),
-        (3, 3, 0)
-    );
-    assert!(run(&home.join("scope.json"), &support, true).is_ok());
-    assert!(support.exists());
-    assert_eq!(serde_json::to_value(&index).unwrap(), before);
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
 fn aged_or_changed_scan_window_refuses_before_any_reowe() {
-    let (home, root, mut index, _) = setup("copy-prefix-window-runtime");
+    let (home, root, mut index, paths) = setup("copy-prefix-window-runtime");
     let support = home.join("support");
-    run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     let before = serde_json::to_value(&index).unwrap();
     let at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -322,38 +285,24 @@ fn aged_or_changed_scan_window_refuses_before_any_reowe() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// [behaviour] Checks selection against the requested files. The command forecast was retired.
 #[test]
-fn estimate_is_metadata_only_and_changes_no_files_or_index() {
-    let (home, _, index, _) = setup("copy-prefix-estimate");
-    let support = home.join("never-created-support");
-    let before = serde_json::to_value(&index).unwrap();
-    let scope = home.join("scope.json");
-    let bytes = fs::read(&scope).unwrap();
-    let got = run(&scope, &support, false).unwrap();
-    assert_eq!(got.files, 3);
-    assert!(got.bytes > 0);
-    assert_eq!(got.pages, 1);
-    assert!(!support.exists());
-    assert_eq!(fs::read(scope).unwrap(), bytes);
-    assert_eq!(serde_json::to_value(&index).unwrap(), before);
-    // No contents need to be parseable (metadata is the only input).
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn scheduled_set_matches_estimate_scoped_order_and_native_page_budget() {
+fn scheduled_set_preserves_scoped_order_and_native_page_budget() {
     let (home, root, mut index, paths) = setup("copy-prefix-scheduled");
     let support = home.join("new-parent/nested-support");
-    let got = run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     let roots = vec![root.clone()];
     let pending = prepare(&mut index, &support, &roots).unwrap();
-    assert_eq!(pending.len(), got.files);
+    assert_eq!(pending.len(), paths.len());
     assert_eq!(
         pending
             .iter()
             .map(|p| fs::metadata(p).unwrap().len())
             .sum::<u64>(),
-        got.bytes
+        paths
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum::<u64>()
     );
     // Build the ordinary traversal, then select the exact prepared set.
     ensure_bounded_traversal(
@@ -429,7 +378,7 @@ fn scheduled_set_matches_estimate_scoped_order_and_native_page_budget() {
 fn changed_scope_cannot_rearm() {
     let (home, root, mut index, paths) = setup("copy-prefix-refused");
     let support = home.join("support");
-    run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     let before = serde_json::to_value(&index).unwrap();
     fs::write(&paths[0], "changed").unwrap();
     assert!(prepare(&mut index, &support, std::slice::from_ref(&root)).is_err());
@@ -453,8 +402,7 @@ fn changed_scope_cannot_rearm() {
 fn refused_spent_request_is_retired_without_touching_debt() {
     let (home, root, mut index, paths) = setup("copy-prefix-retire-spent");
     let support = home.join("support");
-    let scope = home.join("scope.json");
-    run(&scope, &support, true).unwrap();
+    publish(&index, &paths, &support, "request");
     let roots = std::slice::from_ref(&root);
     let pending = prepare(&mut index, &support, roots).unwrap();
     assert_eq!(pending.len(), 3);
@@ -479,15 +427,7 @@ fn refused_spent_request_is_retired_without_touching_debt() {
     assert_eq!(index.copy_prefix_last_accepted_nonce, accepted);
     assert!(prepare(&mut index, &support, roots).unwrap().is_empty());
     // A later explicit replacement publishes new intent, refused as today.
-    super::run(
-        &scope,
-        &support,
-        &home.join("scan-index.json"),
-        true,
-        true,
-        BACKFILL_WINDOW_DAYS,
-    )
-    .unwrap();
+    publish(&index, &paths, &support, "replacement");
     let next: Request = bounded_json(&file).unwrap();
     assert!(next.nonce.is_some() && next.nonce != accepted);
     assert!(prepare(&mut index, &support, roots).is_err());
@@ -518,7 +458,6 @@ fn twin_setup(name: &str) -> (PathBuf, PathBuf, ScanIndex, PathBuf, BTreeSet<Pat
     }
     let view = home.join("scan-index.json");
     e2_pipeline_scan_fixture::save_owner_for_test(SnapshotSource::ClaudeCode, &mut index, &view);
-    e2_pipeline_scan_fixture::legacy_view_for_test(&index, &view);
     let family = claude_index_path_member_ref(&main).unwrap().root;
     let expected = index
         .files
@@ -529,45 +468,15 @@ fn twin_setup(name: &str) -> (PathBuf, PathBuf, ScanIndex, PathBuf, BTreeSet<Pat
         .map(PathBuf::from)
         .collect::<BTreeSet<_>>();
     assert_eq!(expected.len(), 3, "main pair and its non-twin subagent");
-    fs::write(
-        home.join("scope.json"),
-        serde_json::to_vec(&vec![&main]).unwrap(),
-    )
-    .unwrap();
     (home, root, index, main, expected)
 }
 
+/// [behaviour] Checks selection against the requested files. The command forecast was retired.
 #[test]
-fn one_listed_twin_estimates_and_reads_the_complete_native_family() {
+fn one_listed_twin_reads_the_complete_native_family() {
     let (home, root, mut index, main, expected) = twin_setup("copy-prefix-twin-closure");
     let support = home.join("twin-support");
-    let counts = run(&home.join("scope.json"), &support, false).unwrap();
-    assert_eq!(
-        (
-            counts.listed_files,
-            counts.files,
-            counts.added_by_twins_files
-        ),
-        (1, 3, 2)
-    );
-    assert_eq!(counts.listed_bytes, fs::metadata(&main).unwrap().len());
-    assert_eq!(
-        counts.bytes,
-        expected
-            .iter()
-            .map(|p| fs::metadata(p).unwrap().len())
-            .sum::<u64>()
-    );
-    assert_eq!(
-        counts.added_by_twins_bytes,
-        counts.bytes - counts.listed_bytes
-    );
-    assert_eq!(counts.runnable_files, counts.files);
-    assert!(!support.exists());
-    assert_eq!(
-        counts,
-        run(&home.join("scope.json"), &support, true).unwrap()
-    );
+    publish(&index, &[main], &support, "request");
     activate_mode(&mut index, "ctx-1", true);
     let pending = prepare(&mut index, &support, std::slice::from_ref(&root)).unwrap();
     assert_eq!(pending.iter().cloned().collect::<BTreeSet<_>>(), expected);
@@ -577,60 +486,18 @@ fn one_listed_twin_estimates_and_reads_the_complete_native_family() {
         expected,
         "zero unaffected body reads"
     );
-    assert_eq!(opened.len(), counts.files, "one read per physical member");
-    assert_eq!(scan.scanned_file_count, counts.files);
+    assert_eq!(opened.len(), expected.len(), "one read per physical member");
+    assert_eq!(scan.scanned_file_count, expected.len());
     assert_eq!(
         opened
             .iter()
             .map(|p| fs::metadata(p).unwrap().len())
             .sum::<u64>(),
-        counts.bytes
+        expected
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum::<u64>()
     );
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn no_twins_leave_the_listed_scope_and_forecast_unchanged() {
-    let (home, _, _, _) = setup("copy-prefix-no-twin-closure");
-    let counts = run(&home.join("scope.json"), &home.join("absent"), false).unwrap();
-    assert_eq!(
-        (
-            counts.listed_files,
-            counts.files,
-            counts.added_by_twins_files
-        ),
-        (3, 3, 0)
-    );
-    assert_eq!(counts.listed_bytes, counts.bytes);
-    assert_eq!(counts.added_by_twins_bytes, 0);
-    assert_eq!(
-        (
-            counts.pages,
-            counts.pacing_floor_seconds,
-            counts.pacing_cold_seconds
-        ),
-        (1, 0, 0)
-    );
-    fs::remove_dir_all(home).unwrap();
-}
-
-fn large_twin_family_member_is_admitted_as_first_group() {
-    let (home, _, _, main, expected) = twin_setup("copy-prefix-twin-closure-cap");
-    let added = expected.iter().find(|p| **p != main).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(added)
-        .unwrap()
-        .set_len(body_witness_adoption_byte_budget() + 1)
-        .unwrap();
-    let support = home.join("absent-cap-support");
-    let counts = run(&home.join("scope.json"), &support, false).unwrap();
-    assert_eq!(counts.listed_files, 1);
-    assert_eq!(counts.blocked_files, 0);
-    assert_eq!(counts.blocked_bytes, 0);
-    assert_eq!(counts.runnable_files + counts.blocked_files, counts.files);
-    assert!(run(&home.join("scope.json"), &support, true).is_ok());
-    assert!(support.exists());
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -638,7 +505,7 @@ fn large_twin_family_member_is_admitted_as_first_group() {
 fn closure_growth_refuses_preparation_before_reowing_any_member() {
     let (home, root, mut index, main, expected) = twin_setup("copy-prefix-twin-closure-growth");
     let support = home.join("support");
-    run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, std::slice::from_ref(&main), &support, "request");
     // PathBuf orders components: a root's subagent directory can precede
     // its main filename. Copy the explicit main, never an arbitrary member.
     let old = &main;
@@ -659,7 +526,7 @@ fn closure_growth_refuses_preparation_before_reowing_any_member() {
         )
         .is_none());
     let request: Request = bounded_json(&support.join("snapshots").join(REQUEST)).unwrap();
-    let (grown, _) = closure(&index, &request).unwrap();
+    let grown = closure(&index, &request).unwrap();
     assert_eq!(grown.members.len(), expected.len() + 1);
     assert!(grown.members.iter().any(|m| m.path == new));
     let before = serde_json::to_value(&index).unwrap();
@@ -669,14 +536,13 @@ fn closure_growth_refuses_preparation_before_reowing_any_member() {
 }
 
 fn twin_closure_native_reader_admits_first_large_group() {
-    let (home, root, mut index, _, _expected) = twin_setup("copy-prefix-twin-closure-byte-budget");
+    let (home, root, mut index, main, _expected) =
+        twin_setup("copy-prefix-twin-closure-byte-budget");
     let support = home.join("support");
-    run(&home.join("scope.json"), &support, true).unwrap();
+    publish(&index, &[main], &support, "request");
     activate_mode(&mut index, "ctx-1", true);
     let pending = prepare(&mut index, &support, std::slice::from_ref(&root)).unwrap();
     with_body_witness_adoption_byte_budget(1, || {
-        let counts = run(&home.join("scope.json"), &home.join("absent-budget"), false).unwrap();
-        assert_eq!(counts.blocked_files, 0);
         let (_, scan, opened) = walk(&root, index, &pending);
         assert!(!opened.is_empty());
         assert!(scan.scanned_file_count > 0);
@@ -685,46 +551,11 @@ fn twin_closure_native_reader_admits_first_large_group() {
     fs::remove_dir_all(home).unwrap();
 }
 
-fn combined_twin_bytes_are_admitted_as_the_first_page_group() {
-    let (home, _, _, _, expected) = twin_setup("copy-prefix-twin-group-bytes");
-    let mains = expected
-        .iter()
-        .filter(|p| {
-            claude_index_path_member_ref(p)
-                .unwrap()
-                .subagent_stem
-                .is_none()
-        })
-        .collect::<Vec<_>>();
-    let twin_bytes = mains
-        .iter()
-        .map(|p| fs::metadata(p).unwrap().len())
-        .sum::<u64>();
-    let cap = twin_bytes - 1;
-    assert!(mains.iter().all(|p| fs::metadata(p).unwrap().len() <= cap));
-    with_body_witness_adoption_byte_budget(cap, || {
-        let support = home.join("absent-group-support");
-        let counts = run(&home.join("scope.json"), &support, false).unwrap();
-        assert_eq!(counts.blocked_files, 0);
-        assert_eq!(counts.blocked_bytes, 0);
-        assert!(run(&home.join("scope.json"), &support, true).is_ok());
-        assert!(support.exists());
-    });
-    fs::remove_dir_all(home).unwrap();
-}
-
 #[path = "proof_recovery_tests.rs"]
 mod proof_recovery_tests;
 
-/// [regress] First-unit admission replaces permanent size refusal for singleton, twin and combined groups.
+/// [regress] Native selection admits the first group even above the byte budget.
 #[test]
 fn first_group_admission_cases() {
-    for case in [
-        estimate_admits_large_singleton_above_the_history_page_budget as fn(),
-        large_twin_family_member_is_admitted_as_first_group as fn(),
-        twin_closure_native_reader_admits_first_large_group as fn(),
-        combined_twin_bytes_are_admitted_as_the_first_page_group as fn(),
-    ] {
-        case();
-    }
+    twin_closure_native_reader_admits_first_large_group();
 }

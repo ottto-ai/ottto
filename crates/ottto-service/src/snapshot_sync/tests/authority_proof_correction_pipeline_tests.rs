@@ -2453,9 +2453,9 @@ fn controlled_unbound_record_rearms_its_family_and_reforms_bound() {
             .unwrap_or_else(|| "5".repeat(64));
         value["files"][&key]["source_file_fingerprint"] = serde_json::json!(revision);
     }
-    let seeded = crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+    let seeded = crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(value).unwrap(),
         &fixture.index_path,
-        &serde_json::to_vec(&value).unwrap(),
     );
     crate::snapshots::e2_pipeline_scan_fixture::edit_record_for_test(
         &seeded,

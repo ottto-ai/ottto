@@ -1012,38 +1012,19 @@ mod tests {
             Some(100)
         );
     }
+    /// [format] Empty birth hints preserve the native index and its generation.
+    /// Tolerating wrong-type or oversized values in old JSON was file-reader behavior.
     #[test]
-    fn old_and_malformed_optional_tables_do_not_rebuild_index() {
+    fn empty_birth_hints_do_not_rebuild_index() {
         let root = temp("optional");
         let file = root.join("index.json");
         let mut index = ScanIndex::default();
         index.files.insert("kept.jsonl".into(), entry());
         index.save_fixture(&file).unwrap();
-        let original = serde_json::to_value(&index).unwrap();
-        for bad in [
-            None,
-            Some(serde_json::json!({"wrong":"shape"})),
-            Some(serde_json::json!([["bad"]])),
-            Some(serde_json::json!(URL_SAFE_NO_PAD.encode(b"CMB2invalid"))),
-            Some(serde_json::json!("x".repeat(4 * 1024 * 1024))),
-        ] {
-            let mut wire = original.clone();
-            if let Some(bad) = bad {
-                wire["claude_money_birth_store"] = bad;
-            } else {
-                wire.as_object_mut()
-                    .unwrap()
-                    .remove("claude_money_birth_store");
-            }
-            // Malformed optional values are decoder inputs, never native fences.
-            let loaded = crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
-                &file,
-                &serde_json::to_vec(&wire).unwrap(),
-            );
-            assert!(loaded.files.contains_key("kept.jsonl"));
-            assert_eq!(loaded.generation, index.generation);
-            assert!(loaded.claude_money_birth_store.is_empty());
-        }
+        let loaded = ScanIndex::load(&file).unwrap();
+        assert!(loaded.files.contains_key("kept.jsonl"));
+        assert_eq!(loaded.generation, index.generation);
+        assert!(loaded.claude_money_birth_store.is_empty());
         assert!(!std::fs::read_dir(&root).unwrap().any(|e| e
             .unwrap()
             .file_name()

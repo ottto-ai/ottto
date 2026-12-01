@@ -82,15 +82,15 @@ pub(super) fn scope_hold() {
                 "unhealthy_retry_attempt":u8::from(failed),"counts":{"unreadable_path_count":u64::from(failed)}});
         indices.push(serde_json::from_value::<ScanIndex>(raw).unwrap());
     }
-    let mut raw = value(ScanIndex::default()).unwrap();
-    raw["claude_usage_family_witnesses"] = json!({ROOT:{"members":[false],"opaque":"future"}});
-    let path = c.base.join("held-index.json");
-    indices.push(
-        crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
-            &path,
-            &encode(&raw).unwrap(),
-        ),
+    let mut seed = ScanIndex::default();
+    crate::snapshots::e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut seed,
+        "claude_usage_family_witnesses",
+        ROOT,
+        r#"{"members":[false],"opaque":"future"}"#,
     );
+    let path = c.base.join("held-index.json");
+    indices.push(crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path));
     for index in indices {
         let (absent, backed) = crate::snapshots::claude_request_money::e2::telemetry_scope(
             &index,

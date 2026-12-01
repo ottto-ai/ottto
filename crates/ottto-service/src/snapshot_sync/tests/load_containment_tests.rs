@@ -56,10 +56,6 @@ fn lc_scan_page(
     scan
 }
 
-fn lc_damage(path: &Path, mutate: impl FnOnce(&mut serde_json::Value)) {
-    crate::snapshots::e2_pipeline_scan_fixture::mutate_index_for_test(path, mutate);
-}
-
 fn lc_item<'a>(scan: &'a crate::snapshots::SourceScanResult, session: &str) -> &'a SnapshotItem {
     scan.snapshots
         .iter()
@@ -93,9 +89,10 @@ fn repaired_activity_clock_keeps_stable_accepted_only_file_out_of_upload_selecti
         .values()
         .all(|entry| entry.last_snapshot_fingerprint.is_some()
             && entry.last_upload_body_witness.is_some()));
-    lc_damage(&path, |value| {
-        value["snapshot_activity_at"][&fingerprint] = serde_json::json!("bad-clock")
-    });
+    index
+        .snapshot_activity_at
+        .insert(fingerprint.clone(), Some("bad-clock".into()));
+    crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(&index, &path);
     let mut index = ScanIndex::load(&path).unwrap();
     assert!(!index.snapshot_activity_at.contains_key(&fingerprint));
     let mut scan = lc_scan_page(&root, &mut index, false);
@@ -175,10 +172,12 @@ fn lc_repaired_retry_upload(mixed: bool) {
         .values()
         .all(|entry| entry.last_snapshot_fingerprint.is_some()
             && entry.last_upload_body_witness.is_some()));
-    lc_damage(&path, |value| {
-        value["quarantined_snapshot_fingerprints"][&retry.snapshot_fingerprint]
-            ["retry_after_unix_seconds"] = serde_json::json!(u64::MAX)
-    });
+    index
+        .quarantined_snapshot_fingerprints
+        .get_mut(&retry.snapshot_fingerprint)
+        .unwrap()
+        .retry_after_unix_seconds = u64::MAX;
+    crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(&index, &path);
     let mut index = ScanIndex::load(&path).unwrap();
     assert_eq!(index.generation, generation);
     let repaired = index.quarantined_snapshot_fingerprints[&retry.snapshot_fingerprint].clone();

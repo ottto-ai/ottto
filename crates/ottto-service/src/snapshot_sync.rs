@@ -412,12 +412,6 @@ mod stale_owed;
 const DEFAULT_API_BASE_URL: &str = "https://api.ottto.net";
 const SNAPSHOT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-pub(crate) fn copy_prefix_pacing_seconds() -> (u64, u64) {
-    (
-        SNAPSHOT_SYNC_INTERVAL.as_secs(),
-        MAX_CYCLE_INTERVAL.as_secs(),
-    )
-}
 // Both scan workers' stack. Headroom, not a fix: the release cycle fits the
 // 2 MiB spawn default (scan_worker_stack_margin_receipt), and an overflow
 // would abort the daemon.

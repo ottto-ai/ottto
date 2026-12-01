@@ -4,19 +4,6 @@ use crate::snapshots::claude_request_census::{self as census, ClaudeRequestCensu
 use crate::snapshots::e2_pipeline_scan_fixture::{self as fixture, E2ScanFixture};
 use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, scan_money};
 
-fn publish(home: &Path, support: &Path, replace: bool) -> Request {
-    super::super::run(
-        &home.join("scope.json"),
-        support,
-        &home.join("scan-index.json"),
-        true,
-        replace,
-        BACKFILL_WINDOW_DAYS,
-    )
-    .unwrap();
-    bounded_json(&support.join("snapshots").join(REQUEST)).unwrap()
-}
-
 const SCAN_AT: &str = "2026-08-02T08:00:00Z";
 const ORGS: [&str; 2] = [
     "11111111-1111-4111-8111-111111111111",
@@ -162,7 +149,6 @@ impl ProofChain {
             fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
             fs::write(sidecar, rows).unwrap();
         }
-        fs::write(home.join("scope.json"), serde_json::to_vec(&paths).unwrap()).unwrap();
         Self {
             home,
             root,
@@ -255,7 +241,6 @@ impl ProofChain {
         self.accept(&mut index, &mut scan);
         let view = self.home.join("scan-index.json");
         fixture::save_owner_for_test(SnapshotSource::ClaudeCode, &mut index, &view);
-        fixture::legacy_view_for_test(&index, &view);
         let items = scan.snapshots;
         assert!(items.iter().map(|item| item.request_count).sum::<u64>() > 7);
         (index, items)
@@ -286,11 +271,8 @@ fn retired_unchanged_holder_authorized_reread_removes_prefix_once() {
     with_max_gated_claude_revision(3, || {
         let chain = ProofChain::new("copy-prefix-retired-regression");
         let (mut index, _) = chain.residue();
-        let request = publish(&chain.home, &chain.support, false);
+        let request = publish(&index, &chain.paths, &chain.support, "first");
         let request_path = chain.support.join("snapshots").join(REQUEST);
-        let bytes = fs::read(&request_path).unwrap();
-        assert!(run(&chain.home.join("scope.json"), &chain.support, true).is_err());
-        assert_eq!(fs::read(&request_path).unwrap(), bytes);
         assert_eq!(chain.prepare(&mut index).len(), 6);
         assert_eq!(index.copy_prefix_last_accepted_nonce, request.nonce);
         let (mut index, mut recovered) = chain.raw(index);
@@ -318,7 +300,6 @@ fn retired_unchanged_holder_authorized_reread_removes_prefix_once() {
         chain.accept(&mut index, &mut recovered);
         let restart = chain.home.join("restart-scan-index.json");
         fixture::save_for_test(&mut index, &restart);
-        fixture::legacy_view_for_test(&index, &chain.home.join("scan-index.json"));
         let mut index = ScanIndex::load(&restart).unwrap();
         assert!(chain.prepare(&mut index).is_empty());
         let temp = chain.support.join("same-request.json");
@@ -337,7 +318,7 @@ fn retired_unchanged_holder_authorized_reread_removes_prefix_once() {
         fs::write(&request_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(chain.prepare(&mut index).is_empty());
 
-        let replacement = publish(&chain.home, &chain.support, true);
+        let replacement = publish(&index, &chain.paths, &chain.support, "replacement");
         assert_ne!(replacement.nonce, index.copy_prefix_last_accepted_nonce);
         assert_eq!(
             chain.prepare(&mut index).len(),
@@ -392,7 +373,7 @@ fn copy_prefix_proof_recovery_totals_and_placement() {
         chain.accept(&mut cold_index, &mut cold);
         let cold_route = scan_money(SnapshotSource::ClaudeCode, &cold_index, &cold);
         let (mut index, prior) = chain.residue();
-        publish(&chain.home, &chain.support, false);
+        publish(&index, &chain.paths, &chain.support, "first");
         chain.prepare(&mut index);
         let restart = chain.home.join("restart-scan-index.json");
         fixture::save_for_test(&mut index, &restart);

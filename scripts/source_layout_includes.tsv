@@ -58,5 +58,4 @@ crates/ottto-service/src/snapshots/transcript_acquisition_tests.rs	path	retain_r
 crates/ottto-service/src/snapshots/upload_context_receipt_tests.rs	path	tests/privacy_flip_launch_tests.rs
 crates/ottto-service/src/snapshots/upload_context_receipt_tests.rs	path	privacy_flip_tests.rs
 crates/ottto-service/src/snapshots/upload_context_receipt_tests.rs	path	tests/upload_context_released_entry_fixture.rs
-crates/ottto-service/tests/scan_index_persistence.rs	path	../src/snapshots/scan_index_persistence.rs
 crates/ottto-service/build.rs	path	src/snapshots/session_start/start_token_meter/table_format.rs

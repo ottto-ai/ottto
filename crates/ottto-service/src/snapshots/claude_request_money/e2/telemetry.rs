@@ -603,10 +603,6 @@ pub(crate) fn side_calls_page(
     index: &ScanIndex,
     discovery: &mut SideCallDiscovery,
 ) -> BTreeSet<String> {
-    if !index.persistence_available() {
-        return items.iter().map(|i| i.source_session_id.clone()).collect();
-    }
-
     let _spent = PageSpent::start("page.side_calls");
     let mut unresolved = BTreeSet::new();
 

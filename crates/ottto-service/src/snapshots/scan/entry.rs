@@ -400,7 +400,6 @@ pub(in crate::snapshots) fn scan_source_roots_with_limit_and_attribution(
     hinted_paths: &[PathBuf],
     watcher_overflowed: bool,
 ) -> Result<SourceScanResult> {
-    index.require_persistence_available()?;
     state_v2::before_collection(index)?;
 
     let mut state = OwnedSourceScan::new(

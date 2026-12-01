@@ -1912,15 +1912,6 @@ pub(crate) fn finish_page_planned(
     page_holds: PageCopyHolds<'_>,
     records: &ContributionLocations<'_>,
 ) -> BTreeSet<String> {
-    if !index.persistence_available() {
-        let held: BTreeSet<_> = items.iter().map(|i| i.source_session_id.clone()).collect();
-        if !held.is_empty() {
-            *hold_reasons.entry("index_unavailable").or_default() += held.len() as u64;
-        }
-        items.clear();
-        return held;
-    }
-
     let _spent = PageSpent::start("page.finish");
     struct Session {
         entity: ClaudeEntityBody,

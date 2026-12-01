@@ -474,32 +474,6 @@ mod hydrate_parity {
         let records: BTreeMap<String, &RawValue> = serde_json::from_str(root[field].get()).unwrap();
         records[key].get().into()
     }
-    fn attach_raw(index: &mut ScanIndex, field: &str, key: &str, raw: &str) {
-        // Reuse the v1 hold codec to derive its platform-specific bookkeeping
-        // charge rather than duplicating the private HeldRaw layout in a fixture.
-        let probe = lenient_decode::read(
-            std::io::Cursor::new(
-                br#"{"files":{"probe":{"size_bytes":[]}},"accepted_snapshot_fingerprint_ledger_version":2}"#,
-            ),
-            "cas",
-            "unattributed",
-        )
-        .unwrap();
-        let (_, _, bytes, _, charge) = probe.decode_holds.v2_entries().next().unwrap();
-        let overhead =
-            charge - bytes.len() as u64 - serde_json::to_vec("probe").unwrap().len() as u64;
-        index
-            .decode_holds
-            .v2_insert(
-                field,
-                key.into(),
-                raw.as_bytes().to_vec(),
-                None,
-                overhead + raw.len() as u64 + serde_json::to_vec(key).unwrap().len() as u64,
-            )
-            .unwrap();
-        index.decode_holds.v2_finish((0, 0));
-    }
     fn publish(f: &Fixture, index: &ScanIndex) {
         let mut db =
             sqlite::Sqlite::create_import(&fence::sibling(&f.path, ".v2.sqlite.import")).unwrap();
@@ -558,20 +532,12 @@ mod hydrate_parity {
         }
         index
     }
-    fn compare(bytes: &[u8], mapped: ScanIndex) -> ScanIndex {
+    // Compare the load and CAS paths with the native raw-slot normalization.
+    fn compare(mapped: ScanIndex) -> ScanIndex {
         let since = unix_now();
-        // Exercise the shared API with the stage used by both ordinary and
-        // claim-only CAS. SAVE owns installing its current-snapshot caller.
-        let expected =
-            lenient_decode::read(std::io::Cursor::new(bytes), "cas", "claude_code").unwrap();
-        let mut current = mapped.clone();
-        lenient_decode::post_decode_hydrated(&mut current, "cas", "claude_code").unwrap();
-        assert_graph(&settled(expected, since), &settled(current, since));
+        let mut expected = mapped.clone();
+        lenient_decode::post_decode_hydrated(&mut expected, "cas", "claude_code").unwrap();
         let f = Fixture::new();
-        let v1 = f.support.join("v1-index.json");
-        fs::write(&v1, bytes).unwrap();
-        let (mut expected, _) =
-            ScanIndex::load_inner(&v1, Some(s::SnapshotSource::ClaudeCode)).unwrap();
         publish(&f, &mapped);
         expected.generation = 1;
         let fence_bytes = fs::read(&f.path).unwrap();
@@ -608,16 +574,9 @@ mod hydrate_parity {
         let expected = settled(expected, since);
         assert_graph(&expected, &settled(actual.clone(), since));
         assert_graph(&expected, &settled(load(), since)); // hydrate again on the same connection
-        assert_eq!(fs::read(&v1).unwrap(), bytes);
         assert_eq!(fs::read(&f.path).unwrap(), fence_bytes);
         assert!(!fence::sibling(&f.path, ".v1-readonly").exists());
         actual
-    }
-    fn typed_case(index: ScanIndex) -> ScanIndex {
-        let bytes = serde_json::to_vec(&index).unwrap();
-        // Mapped codecs, like serde, reconstruct decoded evidence.
-        let mapped = serde_json::from_slice(&bytes).unwrap();
-        compare(&bytes, mapped)
     }
     /// [format] future controls refuse before hydrate normalization and keep custody.
     #[test]
@@ -762,7 +721,7 @@ mod hydrate_parity {
         index
             .quarantined_snapshot_fingerprints
             .insert("b".repeat(64), quarantine);
-        let actual = typed_case(index);
+        let actual = compare(index);
         assert!(s::snapshot_quarantine_deadline_is_bounded(
             &actual.quarantined_snapshot_fingerprints[&"b".repeat(64)]
         ));
@@ -774,7 +733,7 @@ mod hydrate_parity {
         index.accepted_snapshot_fingerprints.insert("bad".into());
         index.claude_history_cutoff_unix_seconds = Some(s::MALFORMED_CLAUDE_HISTORY_CUTOFF);
         index.claude_history_gate_loaded = true;
-        let actual = typed_case(index);
+        let actual = compare(index);
         assert!(!actual.snapshot_activity_at.contains_key(&"c".repeat(64)));
         assert!(!actual.accepted_snapshot_fingerprints.contains("bad"));
         assert!(!actual.claude_history_gate_loaded);
@@ -793,10 +752,15 @@ mod hydrate_parity {
             .quarantined_snapshot_fingerprints
             .insert(fingerprint.clone(), quarantine);
         let f = Fixture::new();
-        let v1 = f.support.join("v1-index.json");
-        fs::write(&v1, serde_json::to_vec(&index).unwrap()).unwrap();
-        let (mut expected, _) =
-            ScanIndex::load_inner(&v1, Some(s::SnapshotSource::ClaudeCode)).unwrap();
+        let mut expected = index.clone();
+        let expected_record = expected
+            .quarantined_snapshot_fingerprints
+            .get_mut(&fingerprint)
+            .unwrap();
+        expected_record.contract_retry_claims = Some(0);
+        expected_record.reconstruction_contract = s::terminal_contract_retry::current_contract();
+        expected_record.failed_reconstruction_count = s::MAX_SNAPSHOT_RECONSTRUCTION_FAILURES - 1;
+        expected_record.disposition = s::SnapshotQuarantineDisposition::RetryPending;
         publish(&f, &index);
         let earliest = crate::snapshot_sync::quarantine_retry_after(&fingerprint);
         let (mut actual, _) =
@@ -831,15 +795,15 @@ mod hydrate_parity {
             .unwrap()
             .legacy_owner_roots
             .insert("unbound-owner".into());
-        let actual = typed_case(index);
+        let actual = compare(index);
         assert!(actual.claude_usage_authority_quarantine.is_empty());
         assert!(actual.files["/synthetic/family.jsonl"]
             .source_file_fingerprint
             .is_empty());
     }
-    /// [money] raw quarantine repairs and opaque file freezes match v1 custody.
+    /// [money] raw quarantine repairs and opaque file freezes match native CAS custody.
     #[test]
-    fn raw_quarantine_repairs_and_opaque_file_freezes_match_v1_custody() {
+    fn raw_quarantine_repairs_and_opaque_file_freezes_match_native_cas() {
         let mut index = seed();
         let fingerprint = "b".repeat(64);
         index.quarantined_snapshot_fingerprints.insert(
@@ -855,15 +819,14 @@ mod hydrate_parity {
         let mut value: serde_json::Value = serde_json::from_str(&old).unwrap();
         value["retry_after_unix_seconds"] = "mistyped-original".into();
         let raw = serde_json::to_string_pretty(&value).unwrap();
-        let bytes = canonical.replace(&old, &raw).into_bytes();
         index.quarantined_snapshot_fingerprints.clear();
-        attach_raw(
+        s::e2_pipeline_scan_fixture::attach_raw_for_test(
             &mut index,
             "quarantined_snapshot_fingerprints",
             &fingerprint,
             &raw,
         );
-        let actual = compare(&bytes, index);
+        let actual = compare(index);
         assert!(actual.decode_holds.is_empty());
         assert_eq!(actual.decode_holds.v2_provenance().1, 1);
 
@@ -874,10 +837,9 @@ mod hydrate_parity {
         let mut value: serde_json::Value = serde_json::from_str(&old).unwrap();
         value["size_bytes"] = serde_json::json!([]);
         let raw = serde_json::to_string_pretty(&value).unwrap();
-        let bytes = canonical.replace(&old, &raw).into_bytes();
         index.files.clear();
-        attach_raw(&mut index, "files", key, &raw);
-        let actual = compare(&bytes, index);
+        s::e2_pipeline_scan_fixture::attach_raw_for_test(&mut index, "files", key, &raw);
+        let actual = compare(index);
         assert!(actual.decode_holds_family("family"));
         assert!(actual.claude_usage_authority_quarantine.is_empty());
     }
@@ -902,50 +864,14 @@ mod hydrate_parity {
             let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
             value["retry_after_unix_seconds"] = "mistyped-original".into();
             let raw = serde_json::to_string_pretty(&value).unwrap();
-            let bytes = String::from_utf8(canonical)
-                .unwrap()
-                .replace(&original, &raw)
-                .into_bytes();
-            // A forced-unbound v1 read supplies the exact held slot's lexical
-            // charge. The mapped graph itself retains only this raw authority;
-            // all pending/witness siblings are still typed and must be frozen.
-            let mut unbound: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            unbound["claude_usage_family_witnesses"]["family"]["legacy_owner_roots"] =
-                serde_json::json!(["unbound-owner"]);
-            let unbound_bytes = serde_json::to_string(&unbound).unwrap();
-            let compact_raw = raw_slot(
-                unbound_bytes.as_bytes(),
+            index.claude_usage_authority_quarantine.clear();
+            s::e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut index,
                 "claude_usage_authority_quarantine",
                 "family",
+                &raw,
             );
-            let unbound_bytes = unbound_bytes.replace(&compact_raw, &raw);
-            let held = lenient_decode::read(
-                std::io::Cursor::new(unbound_bytes.as_bytes()),
-                "cas",
-                "unattributed",
-            )
-            .unwrap();
-            let (_, _, raw_bytes, owner, charge) = held
-                .decode_holds
-                .v2_entries()
-                .find(|(field, key, ..)| {
-                    *field == "claude_usage_authority_quarantine" && *key == "family"
-                })
-                .unwrap();
-            assert_eq!(raw_bytes, raw.as_bytes());
-            index.claude_usage_authority_quarantine.clear();
-            index
-                .decode_holds
-                .v2_insert(
-                    "claude_usage_authority_quarantine",
-                    "family".into(),
-                    raw_bytes.to_vec(),
-                    owner,
-                    charge,
-                )
-                .unwrap();
-            index.decode_holds.v2_finish((0, 0));
-            let actual = compare(&bytes, index);
+            let actual = compare(index);
             assert_eq!(actual.decode_holds_family("family"), !bound);
             assert!(actual
                 .accepted_snapshot_fingerprints

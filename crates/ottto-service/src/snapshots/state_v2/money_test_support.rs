@@ -249,6 +249,28 @@ pub(crate) fn publish_fixture_at_generation(
     retained: &FixtureProgress,
     generation: u64,
 ) -> ScanIndex {
+    write_index_fixture(index, path, retained, generation);
+    // A rare CI failure here showed only `state_v2_db_unavailable`. The shared
+    // telemetry cannot say which test caused it, so name this thread's own
+    // content-free cause. No cause means a direct hold, not a storage error.
+    telemetry::take_thread_event_for_test("db_unavailable");
+    telemetry::take_thread_event_for_test("db_unavailable_cause");
+    ScanIndex::load(path).unwrap_or_else(|error| {
+        panic!(
+            "fixture reload after publish: {error}; reason={:?}; cause={:?}",
+            telemetry::take_thread_event_for_test("db_unavailable"),
+            telemetry::take_thread_event_for_test("db_unavailable_cause"),
+        )
+    })
+}
+
+/// Publish synthetic rows before exercising load, including expected refusals.
+pub(in super::super) fn write_index_fixture(
+    index: &ScanIndex,
+    path: &Path,
+    retained: &FixtureProgress,
+    generation: u64,
+) {
     let binding = super::super::scan_index_integration::scan_index_storage_binding(path).unwrap();
     let identity = Identity {
         format: FORMAT,
@@ -284,18 +306,6 @@ pub(crate) fn publish_fixture_at_generation(
     )
     .unwrap();
     fence::publish(path, &identity, &mut false).unwrap();
-    // A rare CI failure here showed only `state_v2_db_unavailable`. The shared
-    // telemetry cannot say which test caused it, so name this thread's own
-    // content-free cause. No cause means a direct hold, not a storage error.
-    telemetry::take_thread_event_for_test("db_unavailable");
-    telemetry::take_thread_event_for_test("db_unavailable_cause");
-    ScanIndex::load(path).unwrap_or_else(|error| {
-        panic!(
-            "fixture reload after publish: {error}; reason={:?}; cause={:?}",
-            telemetry::take_thread_event_for_test("db_unavailable"),
-            telemetry::take_thread_event_for_test("db_unavailable_cause"),
-        )
-    })
 }
 
 pub(in super::super) use runtime::erase_published;

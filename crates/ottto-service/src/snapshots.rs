@@ -112,7 +112,7 @@ pub use sources::claude::context_file_birth::{
 pub(crate) use sources::claude::context_file_birth::{
     ClaudeFileBirth, ClaudeFileBirthVerdict, ClaudeVetoApiRows,
 };
-pub mod claude_copy_prefix_reread;
+pub(crate) mod claude_copy_prefix_reread;
 mod claude_history_upgrade;
 
 #[cfg(test)]

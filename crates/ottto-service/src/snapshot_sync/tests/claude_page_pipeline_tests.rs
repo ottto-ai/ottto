@@ -1534,9 +1534,9 @@ fn grown_listed_family(
             .expect("authority records")
             .remove(PIPELINE_HELD_SESSION)
             .is_some());
-        crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+        crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+            &serde_json::from_value(value).unwrap(),
             &fixture.index_path,
-            &serde_json::to_vec(&value).unwrap(),
         );
     }
     let seeded = ScanIndex::load(&fixture.index_path).expect("load the seeded index");

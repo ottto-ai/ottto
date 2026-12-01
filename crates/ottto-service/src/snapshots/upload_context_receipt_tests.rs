@@ -947,10 +947,8 @@ fn legacy_round_trip(version: &str) {
         *value = serde_json::to_value(decoded).unwrap();
         assert!(value.get("upload_context_receipt").is_none(), "{version}");
     }
-    f.index = e2_pipeline_scan_fixture::seed_json_for_test(
-        &saved_path,
-        &serde_json::to_vec(&old).unwrap(),
-    );
+    f.index.files = serde_json::from_value(old["files"].clone()).unwrap();
+    f.index = e2_pipeline_scan_fixture::replace_index_for_test(&f.index, &saved_path);
     // Downgrade saves also pass progress through the old unknown-field codec.
     f.uploader.forget_stamps();
     f.index

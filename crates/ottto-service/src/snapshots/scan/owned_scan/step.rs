@@ -81,11 +81,6 @@ impl OwnedSourceScan {
         mut self,
         attribution_context: Option<&crate::session_attribution::SessionAttributionContext>,
     ) -> Result<OwnedSourceScanStep, crate::source_rotation::LocalRefusal> {
-        if !self.index.persistence_available() {
-            return Err(crate::source_rotation::LocalRefusal(
-                "scan_index_map_unavailable",
-            ));
-        }
         if self.walk_idle {
             // The walk gate held this pass: nothing is listed or read.
             let scan = SourceScanResult {

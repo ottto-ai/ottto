@@ -25,27 +25,6 @@ struct Request {
     nonce: Option<String>,
 }
 
-/// Counts/durations only; never expose local scope identities.
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct Estimate {
-    window_days: u64,
-    listed_files: usize,
-    listed_bytes: u64,
-    #[serde(rename = "closure_files")]
-    files: usize,
-    #[serde(rename = "closure_bytes")]
-    bytes: u64,
-    added_by_twins_files: usize,
-    added_by_twins_bytes: u64,
-    pages: usize,
-    blocked_files: usize,
-    runnable_files: usize,
-    runnable_bytes: u64,
-    blocked_bytes: u64,
-    pacing_floor_seconds: u64,
-    pacing_cold_seconds: u64,
-}
-
 fn bounded_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -132,68 +111,10 @@ fn read_groups(request: &Request) -> Vec<Vec<&Member>> {
 fn group_runnable(group: &[&Member], now: u64, days: u64) -> bool {
     group.iter().all(|m| runnable(m, now, days))
 }
-fn estimate(
-    request: &Request,
-    listed: &Request,
-    added_by_twins: &BTreeSet<PathBuf>,
-    now: u64,
-) -> Estimate {
-    let mut pages: usize = 0;
-    let mut files = 0;
-    let mut bytes = 0_u64;
-    let mut blocked = 0;
-    let mut runnable_files = 0;
-    let mut runnable_bytes = 0;
-    let mut blocked_bytes = 0;
-    for group in read_groups(request) {
-        let group_bytes = group.iter().map(|m| m.bytes).sum::<u64>();
-        if !group_runnable(&group, now, request.window_days) {
-            blocked += group.len();
-            blocked_bytes += group_bytes;
-            continue;
-        }
-        if files == 0
-            || files + group.len() > body_witness_adoption_page_budget()
-            || bytes.saturating_add(group_bytes) > body_witness_adoption_byte_budget()
-        {
-            pages += 1;
-            files = 0;
-            bytes = 0;
-        }
-        files += group.len();
-        bytes += group_bytes;
-        runnable_files += group.len();
-        runnable_bytes += group_bytes;
-    }
-    let gaps = pages.saturating_sub(1) as u64;
-    let (floor, cold) = crate::snapshot_sync::copy_prefix_pacing_seconds();
-    Estimate {
-        window_days: request.window_days,
-        listed_files: listed.members.len(),
-        listed_bytes: listed.members.iter().map(|m| m.bytes).sum(),
-        added_by_twins_files: added_by_twins.len(),
-        added_by_twins_bytes: request
-            .members
-            .iter()
-            .filter(|m| added_by_twins.contains(&m.path))
-            .map(|m| m.bytes)
-            .sum(),
-        blocked_bytes,
-        files: request.members.len(),
-        bytes: request.members.iter().map(|m| m.bytes).sum(),
-        pages,
-        blocked_files: blocked,
-        runnable_files,
-        runnable_bytes,
-        pacing_floor_seconds: gaps * floor,
-        pacing_cold_seconds: gaps * cold,
-    }
-}
-
 /// Compute precisely the native family expansion from the index metadata.
 /// All indexed keys are retained here: an unfinished census cannot narrow the
 /// operator's request. Preparation rejects any change before re-owing a file.
-fn closure(index: &ScanIndex, listed: &Request) -> Result<(Request, BTreeSet<PathBuf>)> {
+fn closure(index: &ScanIndex, listed: &Request) -> Result<Request> {
     let paths = listed
         .members
         .iter()
@@ -225,14 +146,7 @@ fn closure(index: &ScanIndex, listed: &Request) -> Result<(Request, BTreeSet<Pat
     .into_values()
     .map(PathBuf::from)
     .collect::<BTreeSet<_>>();
-    let mut twin_set = claude_history_upgrade::claude_read_closure(
-        paths.iter().copied(),
-        keys.iter().copied(),
-        &twins,
-        &BTreeSet::new(),
-    );
-    // Authority quarantine can independently force a native family. Scheduling
-    // its complete family is conservative and makes the forecast exact too.
+    // A quarantined authority can independently force a native family.
     let forced = paths
         .iter()
         .filter_map(|path| claude_index_path_member_ref(path))
@@ -245,124 +159,12 @@ fn closure(index: &ScanIndex, listed: &Request) -> Result<(Request, BTreeSet<Pat
         &twins,
         &forced,
     );
-    twin_set.extend(holders.iter().cloned());
     closed.extend(holders);
-    let listed_paths = paths.into_iter().collect::<BTreeSet<_>>();
-    let added_by_twins = twin_set
-        .into_iter()
-        .filter(|p| !listed_paths.contains(p.as_path()))
-        .collect();
-    Ok((
-        plan(
-            closed.iter().map(|p| member(p)).collect::<Result<_>>()?,
-            listed.window_days,
-            listed.nonce.clone(),
-        )?,
-        added_by_twins,
-    ))
-}
-
-/// Private listed main/proof-holder paths plus an explicit native index define
-/// the cohort. Read only index metadata and filesystem metadata, never bodies.
-/// Apply publishes the full closure; it neither enables nor runs collection.
-pub fn run(
-    scope: &Path,
-    support: &Path,
-    index_path: &Path,
-    apply: bool,
-    replace: bool,
-    window_days: u64,
-) -> Result<Estimate> {
-    let paths: Vec<PathBuf> = bounded_json(scope)?;
-    ensure!(!paths.is_empty(), "scope requires files");
-    ensure!(
-        paths
-            .iter()
-            .all(|p| claude_index_path_member_ref(p).is_some_and(|m| m.subagent_stem.is_none())),
-        "scope requires Claude main files"
-    );
-    let listed = plan(
-        paths.iter().map(|p| member(p)).collect::<Result<_>>()?,
-        window_days,
-        None,
-    )?;
-    // Unlike ScanIndex::load this reader takes no checkpoint lock, repairs
-    // nothing and creates no state. Invalid/incomplete state fails closed.
-    let index = scan_index_integration::read_scan_index_representation_read_only(
-        index_path,
-        "estimate",
-        "claude_code",
-    )?;
-    ensure!(
-        index.persistence_available() && index.decode_holds.is_empty(),
-        "scope index unavailable"
-    );
-    ensure!(
-        listed
-            .members
-            .iter()
-            .all(|m| index.files.contains_key(&local_index_key(&m.path))),
-        "scope is not indexed"
-    );
-    let (mut request, added_by_twins) = closure(&index, &listed)?;
-    let counts = estimate(
-        &request,
-        &listed,
-        &added_by_twins,
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-    );
-    if apply {
-        ensure!(
-            counts.blocked_files == 0,
-            "scope outside existing window or page budget"
-        );
-        let mut nonce = [0_u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("request nonce unavailable"))?;
-        request.nonce = Some(format!("{:x}", Sha256::digest(nonce)));
-        let encoded = serde_json::to_vec(&request)?;
-        ensure!(
-            encoded.len() as u64 <= MAX_REQUEST_BYTES,
-            "scope exceeds existing local bound"
-        );
-        let dir = std::path::absolute(support.join("snapshots"))?;
-        let created = dir
-            .ancestors()
-            .take_while(|path| !path.is_dir())
-            .collect::<Vec<_>>();
-        fs::create_dir_all(&dir)?;
-        // Persist every new directory entry, starting at its existing parent.
-        // An apply success must survive a crash even for a new support path.
-        for path in created.into_iter().rev() {
-            sync_checkpoint_parent(path)?;
-        }
-        // Publish the complete private file atomically. Existing intent wins
-        // unless the operator explicitly requested replacement.
-        let temp = dir.join(format!(".copy-prefix-request-{}", std::process::id()));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let result = (|| -> Result<()> {
-            use std::io::Write;
-            file.write_all(&encoded)?;
-            file.sync_all()?;
-            let published = dir.join(REQUEST);
-            if replace {
-                fs::rename(&temp, &published)?;
-            } else {
-                fs::hard_link(&temp, &published)?;
-            }
-            sync_checkpoint_parent(&published)?;
-            Ok(())
-        })();
-        let _ = fs::remove_file(&temp);
-        result?;
-    }
-    Ok(counts)
+    plan(
+        closed.iter().map(|p| member(p)).collect::<Result<_>>()?,
+        listed.window_days,
+        listed.nonce.clone(),
+    )
 }
 
 /// Called under the existing sync lock, before the partial-commit baseline.
@@ -415,7 +217,7 @@ fn prepare_request(
     window_days: u64,
 ) -> Result<Vec<PathBuf>> {
     let mut request = plan(request.members, request.window_days, request.nonce)?;
-    let (closed, _) = closure(index, &request)?;
+    let closed = closure(index, &request)?;
     ensure!(
         closed
             .members

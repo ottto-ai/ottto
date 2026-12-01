@@ -54,7 +54,6 @@ fn covering_record<'a>(
 
 fn complete(index: &ScanIndex, window: u64, terminal: bool, hashes: &BTreeMap<u64, usize>) -> bool {
     terminal
-        && index.persistence_available()
         && index.files.keys().all(|key| {
             !indexed_member(index, key)
                 || claude_index_path_family_member(Path::new(key)).is_none()

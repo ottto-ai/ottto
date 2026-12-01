@@ -1362,7 +1362,6 @@ fn claim_growth_full(index: &mut ScanIndex, key: &str, now: u64) -> Result<bool>
     let expected = own_growth_claim_generation(index, &context.path).unwrap_or(index.generation);
     // The committed graph shares this lineage's normalization; only claim
     // rows differ, so its availability is this graph's.
-    index.require_persistence_available()?;
     let mut claim = index
         .v2()
         .growth_retention
@@ -1572,32 +1571,18 @@ mod growth_tests {
         }
     }
     fn restart_lenient(index: &ScanIndex) -> ScanIndex {
-        if index.v2.is_some() || index.decode_holds.contains_field("growth_retention") {
-            let root = crate::test_scratch::canonical_private_dir("growth-row-restart");
-            let mut restored = state_v2::money_test_support::roundtrip_rows(
-                index,
-                &root.join("state.v2.sqlite.import"),
-            );
-            super::super::lenient_decode::post_decode_hydrated(
-                &mut restored,
-                "fixture",
-                "claude_code",
-            )
+        let root = crate::test_scratch::canonical_private_dir("growth-row-restart");
+        let mut restored = state_v2::money_test_support::roundtrip_rows(
+            index,
+            &root.join("state.v2.sqlite.import"),
+        );
+        super::super::lenient_decode::post_decode_hydrated(&mut restored, "fixture", "claude_code")
             .unwrap();
-            fs::remove_dir_all(root).unwrap();
-            restored.v2_mut().persistence_v2 = index.v2().persistence_v2.clone();
-            restored
-        } else {
-            let mut bytes = Vec::new();
-            super::super::lenient_decode::write_index(&mut bytes, index).unwrap();
-            super::super::lenient_decode::read(
-                std::io::Cursor::new(bytes),
-                "fixture",
-                "claude_code",
-            )
-            .unwrap()
-        }
+        fs::remove_dir_all(root).unwrap();
+        restored.v2_mut().persistence_v2 = index.v2().persistence_v2.clone();
+        restored
     }
+
     fn restart(index: &ScanIndex) -> ScanIndex {
         // V1 deliberately drops this field. Its independent v2 rows retain it.
         let serde: ScanIndex = serde_json::from_slice(&serde_json::to_vec(index).unwrap()).unwrap();

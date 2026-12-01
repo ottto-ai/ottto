@@ -1,16 +1,5 @@
 use super::*;
 
-fn write_decoder_fixture(index: &ScanIndex, path: &Path) {
-    e2_pipeline_scan_fixture::bind_input_for_test(index, path);
-    let mut bytes = Vec::new();
-    lenient_decode::write_index(&mut bytes, index).unwrap();
-    e2_pipeline_scan_fixture::legacy_input_for_test(path, &bytes);
-}
-
-fn read_decoder_fixture(path: &Path) -> Result<ScanIndex> {
-    scan_index_integration::read_scan_index_representation_read_only(path, "load", "unattributed")
-}
-
 fn fixture() -> ScanIndex {
     let mut index = ScanIndex::default();
     for n in 0..16 {
@@ -61,56 +50,39 @@ fn assert_sibling(index: &ScanIndex) {
     );
 }
 
+/// [format] Native normalization drops invalid typed activity and accepted records
+/// while preserving valid siblings. Malformed old JSON member types were reader-only.
 #[test]
 fn lenient_positive_matrix_load_and_cas_save() {
-    for (field, key, bad) in [
-        ("snapshot_activity_at", format!("{:064x}", 1), "17"),
-        ("snapshot_activity_at", format!("{:064x}", 1), "1e400"),
-        ("snapshot_activity_at", format!("{:064x}", 1), "{}"),
-        ("accepted_snapshot_fingerprints", String::new(), "17"),
-        (
-            "accepted_snapshot_fingerprints",
-            String::new(),
-            "{\"invalid\":true}",
-        ),
-    ] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-positive");
-        let path = scratch.as_ref().join("index.json");
-        let working = fixture();
-        write_decoder_fixture(&working, &path);
-        let mut value = serde_json::to_value(&working).unwrap();
-        let sentinel = "HOSTILE_RAW_TOKEN";
-        if field == "snapshot_activity_at" {
-            value[field][&key] = Value::String(sentinel.into());
-        } else {
-            value[field]
-                .as_array_mut()
-                .unwrap()
-                .push(Value::String(sentinel.into()));
-        }
-        let bytes = serde_json::to_string(&value)
-            .unwrap()
-            .replace(&format!("\"{sentinel}\""), bad)
-            .into_bytes();
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        let before = scan_index_containment_lines_for_test().len();
-        let loaded = read_decoder_fixture(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(loaded.generation, working.generation);
-        assert_sibling(&loaded);
-        assert!(loaded.decode_holds.is_empty());
-        assert_eq!(corrupt_count(scratch.as_ref()), 0);
-        let lines = scan_index_containment_lines_for_test();
-        assert!(lines[before..]
-            .iter()
-            .any(|line| line.contains("index kept")));
-        assert!(lines[before..]
-            .iter()
-            .all(|line| !line.contains("HOSTILE") && !line.contains("synthetic")));
-        let mut native = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-        native.save(&path).unwrap();
-        assert_sibling(&ScanIndex::load(&path).unwrap());
-    }
+    let scratch = crate::test_scratch::ScratchDir::new("lenient-positive");
+    let path = scratch.join("index.json");
+    let mut working = fixture();
+    let bad_clock = format!("{:064x}", 1);
+    working
+        .snapshot_activity_at
+        .insert(bad_clock.clone(), Some("HOSTILE_RAW_TOKEN".into()));
+    working
+        .accepted_snapshot_fingerprints
+        .insert("HOSTILE_RAW_TOKEN".into());
+    let before = scan_index_containment_lines_for_test().len();
+    let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&working, &path);
+    assert_eq!(loaded.generation, 1);
+    assert_sibling(&loaded);
+    assert!(loaded.decode_holds.is_empty());
+    assert!(!loaded.snapshot_activity_at.contains_key(&bad_clock));
+    assert!(!loaded
+        .accepted_snapshot_fingerprints
+        .contains("HOSTILE_RAW_TOKEN"));
+    assert_eq!(corrupt_count(&scratch), 0);
+    let lines = scan_index_containment_lines_for_test();
+    assert!(lines[before..]
+        .iter()
+        .any(|line| line.contains("index kept")));
+    assert!(lines[before..]
+        .iter()
+        .all(|line| !line.contains("HOSTILE") && !line.contains("synthetic")));
+    loaded.save(&path).unwrap();
+    assert_sibling(&ScanIndex::load(&path).unwrap());
 }
 
 #[test]
@@ -141,7 +113,7 @@ fn lenient_opaque_holds_refuse_new_cas_then_round_trip_original_slot() {
         let scratch = crate::test_scratch::ScratchDir::new("lenient-hold");
         let path = scratch.as_ref().join("index.json");
         let mut working = fixture();
-        write_decoder_fixture(&working, &path);
+        working.generation = 1;
         let generation = working.generation;
         let mut value = serde_json::to_value(&working).unwrap();
         if value.get(field).is_none() {
@@ -150,17 +122,19 @@ fn lenient_opaque_holds_refuse_new_cas_then_round_trip_original_slot() {
         value[field][&key] = bad.clone();
         let bytes = serde_json::to_vec_pretty(&value).unwrap();
         let original_slot = raw_slot(&bytes, field, &key);
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
+        let mut seed = working.clone();
+        e2_pipeline_scan_fixture::attach_raw_for_test(&mut seed, field, &key, &original_slot);
+        let lines_before = scan_index_containment_lines_for_test().len();
+        let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
+        let fence = fs::read(&path).unwrap();
         let result = working.save(&path);
         assert!(
             result.is_err(),
             "an unadopted working graph cannot replace decoder input"
         );
         assert_eq!(working.generation, generation);
-        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), fence);
         assert_eq!(corrupt_count(scratch.as_ref()), 0);
-        let lines_before = scan_index_containment_lines_for_test().len();
-        let mut loaded = read_decoder_fixture(&path).unwrap();
         let lines = scan_index_containment_lines_for_test();
         assert_eq!(lines.len() - lines_before, 1);
         assert!(lines[lines_before].contains("decode_held=1"));
@@ -205,49 +179,6 @@ fn lenient_opaque_holds_refuse_new_cas_then_round_trip_original_slot() {
 }
 
 #[test]
-fn lenient_control_matrix_refuses_without_quarantine_or_rewrite() {
-    for field in [
-        "schema_version",
-        "generation",
-        "accepted_snapshot_fingerprint_ledger_version",
-    ] {
-        for bad in [
-            "null",
-            "{}",
-            "-1",
-            "1e400",
-            "18446744073709551616000",
-            "256",
-            "2.0",
-            "\"not-a-token\"",
-        ] {
-            // Some matrix values are valid native controls; test only hostile combinations.
-            if field == "generation" && bad == "256" {
-                continue;
-            }
-            let scratch = crate::test_scratch::ScratchDir::new("lenient-controls");
-            let path = scratch.as_ref().join("index.json");
-            let mut working = fixture();
-            write_decoder_fixture(&working, &path);
-            let generation = working.generation;
-            let mut value = serde_json::to_value(&working).unwrap();
-            value[field] = Value::String("CONTROL_TOKEN".into());
-            let bytes = serde_json::to_string(&value)
-                .unwrap()
-                .replace("\"CONTROL_TOKEN\"", bad)
-                .into_bytes();
-            e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-            assert!(read_decoder_fixture(&path).is_err(), "{field} {bad}");
-            let result = working.save(&path);
-            assert!(result.is_err(), "{field} {bad}");
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(working.generation, generation);
-            assert_eq!(corrupt_count(scratch.as_ref()), 0);
-        }
-    }
-}
-
-#[test]
 fn lenient_native_retry_and_terminal_scalar_repairs() {
     for disposition in ["retry_pending", "unproven_terminal", "superseded_terminal"] {
         for leaf in ["failed_reconstruction_count", "retry_after_unix_seconds"] {
@@ -255,7 +186,6 @@ fn lenient_native_retry_and_terminal_scalar_repairs() {
                 let scratch = crate::test_scratch::ScratchDir::new("lenient-scalars");
                 let path = scratch.as_ref().join("index.json");
                 let working = fixture();
-                write_decoder_fixture(&working, &path);
                 let mut value = serde_json::to_value(&working).unwrap();
                 let record = &mut value["quarantined_snapshot_fingerprints"]["e".repeat(64)];
                 record["disposition"] = Value::String(disposition.into());
@@ -263,8 +193,21 @@ fn lenient_native_retry_and_terminal_scalar_repairs() {
                 let bytes = serde_json::to_string(&value)
                     .unwrap()
                     .replace("\"BAD_SCALAR\"", bad);
-                e2_pipeline_scan_fixture::legacy_input_for_test(&path, bytes.as_bytes());
-                let loaded = read_decoder_fixture(&path).unwrap();
+                let fingerprint = "e".repeat(64);
+                let raw = raw_slot(
+                    bytes.as_bytes(),
+                    "quarantined_snapshot_fingerprints",
+                    &fingerprint,
+                );
+                let mut seed = working.clone();
+                seed.quarantined_snapshot_fingerprints.remove(&fingerprint);
+                e2_pipeline_scan_fixture::attach_raw_for_test(
+                    &mut seed,
+                    "quarantined_snapshot_fingerprints",
+                    &fingerprint,
+                    &raw,
+                );
+                let loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
                 assert!(loaded.decode_holds.is_empty());
                 let repaired = &loaded.quarantined_snapshot_fingerprints[&"e".repeat(64)];
                 assert_eq!(
@@ -296,67 +239,6 @@ fn lenient_native_retry_and_terminal_scalar_repairs() {
 }
 
 #[test]
-fn lenient_budget_overflow_refuses_decode_and_save() {
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-budget");
-    let path = scratch.as_ref().join("index.json");
-    let mut working = fixture();
-    write_decoder_fixture(&working, &path);
-    let mut value = serde_json::to_value(&working).unwrap();
-    value["files"]["huge-held"] = serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)});
-    let bytes = serde_json::to_vec(&value).unwrap();
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    assert!(working.save(&path).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert!(matches!(
-        read_decoder_fixture(&path)
-            .unwrap_err()
-            .downcast_ref::<lenient_decode::Error>(),
-        Some(lenient_decode::Error::HoldBudget)
-    ));
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
-}
-
-#[test]
-fn lenient_legacy_defaults_duplicate_headers_and_generation_refusals() {
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-defaults");
-    let path = scratch.as_ref().join("index.json");
-    e2_pipeline_scan_fixture::legacy_input_for_test(
-        &path,
-        b"{\"files\":{},\"accepted_snapshot_fingerprint_ledger_version\":2}",
-    );
-    let mut index = read_decoder_fixture(&path).unwrap();
-    assert_eq!(index.generation, 0);
-    let original = b"{\"files\":{},\"generation\":0,\"gener\\u0061tion\":0}";
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, original);
-    assert!(read_decoder_fixture(&path).is_err());
-    assert!(index.save(&path).is_err());
-    assert_eq!(fs::read(&path).unwrap(), original);
-    index = fixture();
-    index = e2_pipeline_scan_fixture::seed_index_for_test(&index, &path);
-    let mut stale = index.clone();
-    index.save(&path).unwrap();
-    assert_eq!(
-        stale
-            .save(&path)
-            .unwrap_err()
-            .downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::ReloadRequired)
-    );
-    let native_bytes = fs::read(&path).unwrap();
-    assert_eq!(ScanIndex::load(&path).unwrap().generation, index.generation);
-    assert_eq!(fs::read(&path).unwrap(), native_bytes);
-    index.generation = u64::MAX;
-    write_decoder_fixture(&index, &path);
-    let bytes = fs::read(&path).unwrap();
-    assert_eq!(read_decoder_fixture(&path).unwrap().generation, u64::MAX);
-    assert!(
-        index.save(&path).is_err(),
-        "an invalidated native owner cannot overwrite legacy input"
-    );
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-}
-
-#[test]
 fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
     for terminal in [false, true] {
         let scratch = crate::test_scratch::ScratchDir::new("lenient-authority");
@@ -378,17 +260,20 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
                 owed_member_ids: BTreeSet::from(["family".into()]),
             });
         }
-        write_decoder_fixture(&index, &path);
         let mut value = serde_json::to_value(&index).unwrap();
         value["claude_usage_authority_quarantine"]["family"]["failed_reconstruction_count"] =
             serde_json::json!(300);
         value["claude_usage_authority_quarantine"]["family"]["retry_after_unix_seconds"] =
             serde_json::json!(u64::MAX);
-        e2_pipeline_scan_fixture::legacy_input_for_test(
-            &path,
-            &serde_json::to_vec(&value).unwrap(),
+        let mut seed = index.clone();
+        seed.claude_usage_authority_quarantine.remove("family");
+        e2_pipeline_scan_fixture::attach_raw_for_test(
+            &mut seed,
+            "claude_usage_authority_quarantine",
+            "family",
+            &value["claude_usage_authority_quarantine"]["family"].to_string(),
         );
-        let mut loaded = read_decoder_fixture(&path).unwrap();
+        let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
         assert!(loaded.decode_holds.is_empty());
         let record = &loaded.claude_usage_authority_quarantine["family"];
         assert_eq!(
@@ -412,8 +297,21 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
             serde_json::json!([17]);
         let bytes = serde_json::to_vec(&value).unwrap();
         let original = raw_slot(&bytes, "claude_usage_authority_quarantine", "family");
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        let mut held = read_decoder_fixture(&path).unwrap();
+        loaded.claude_usage_authority_quarantine.remove("family");
+        loaded.claude_usage_family_witnesses.remove("family");
+        e2_pipeline_scan_fixture::attach_raw_for_test(
+            &mut loaded,
+            "claude_usage_authority_quarantine",
+            "family",
+            &original,
+        );
+        e2_pipeline_scan_fixture::attach_raw_for_test(
+            &mut loaded,
+            "claude_usage_family_witnesses",
+            "family",
+            &raw_slot(&bytes, "claude_usage_family_witnesses", "family"),
+        );
+        let mut held = e2_pipeline_scan_fixture::replace_index_for_test(&loaded, &path);
         assert!(held.decode_holds_family("family"));
         held.drop_unbound_claude_authority_records("test");
         held = e2_pipeline_scan_fixture::seed_index_for_test(&held, &path);
@@ -430,41 +328,20 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
     }
 }
 
+/// [format] Native raw custody retains its fixed admission across save and cold reload.
+/// The retired reader's padding-dependent admission is no longer exercised.
 #[test]
-fn lenient_hold_count_cap_preserves_input() {
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-limits");
-    let path = scratch.as_ref().join("index.json");
-    let mut index = fixture();
-    write_decoder_fixture(&index, &path);
-    let mut value = serde_json::to_value(&index).unwrap();
-    value["unknown_padding"] = Value::String("p".repeat(1024 * 1024));
-    for n in 0..4097 {
-        value["files"][format!("held-{n}")] = Value::Bool(false);
-    }
-    let bytes = serde_json::to_vec(&value).unwrap();
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    assert!(index.save(&path).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert!(matches!(
-        read_decoder_fixture(&path)
-            .unwrap_err()
-            .downcast_ref::<lenient_decode::Error>(),
-        Some(lenient_decode::Error::HoldBudget)
-    ));
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
-}
-
-#[test]
-fn native_hold_save_uses_fixed_admission_after_legacy_padding_is_dropped() {
+fn native_hold_save_uses_fixed_admission() {
     let scratch = crate::test_scratch::ScratchDir::canonical("native-held-admission");
     let path = scratch.join("index.json");
-    let mut value = serde_json::to_value(fixture()).unwrap();
-    value["files"]["opaque-large"] = serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)});
-    value["unknown_padding"] = serde_json::json!("p".repeat(20 * 1024 * 1024));
-    let mut loaded =
-        e2_pipeline_scan_fixture::seed_json_for_test(&path, &serde_json::to_vec(&value).unwrap());
+    let mut seed = fixture();
+    let raw = serde_json::json!({"unknown": "x".repeat(2 * 1024 * 1024)}).to_string();
+    e2_pipeline_scan_fixture::attach_raw_for_test(&mut seed, "files", "opaque-large", &raw);
+    let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
     let expected = loaded.decode_holds.clone();
     assert!(!expected.is_empty());
+    assert!(expected.held_bytes() > 2 * 1024 * 1024);
+    assert!(expected.held_bytes() <= 8 * 1024 * 1024);
     let generation = loaded.generation;
     loaded.save(&path).unwrap();
     assert_eq!(loaded.generation, generation + 1);
@@ -475,38 +352,42 @@ fn native_hold_save_uses_fixed_admission_after_legacy_padding_is_dropped() {
     assert_sibling(&restarted);
 }
 
+/// [format] Native custody refuses an extra raw slot without changing admitted holds.
+/// The removed file reader's whole-document refusal and bytes are not involved.
 #[test]
-fn lenient_unkeyed_or_unaddressable_debt_refuses_without_rebuild() {
-    for field in [
-        "files",
-        "accepted_snapshot_fingerprints",
-        "quarantined_snapshot_fingerprints",
-    ] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-unkeyed");
-        let path = scratch.as_ref().join("index.json");
-        let mut index = fixture();
-        write_decoder_fixture(&index, &path);
-        let mut value = serde_json::to_value(&index).unwrap();
-        value[field] = Value::Bool(false);
-        let bytes = serde_json::to_vec(&value).unwrap();
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        assert!(read_decoder_fixture(&path).is_err());
-        assert!(index.save(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(corrupt_count(scratch.as_ref()), 0);
+fn native_raw_hold_count_cap_preserves_admitted_slots() {
+    let mut holds = lenient_decode::Holds::default();
+    for n in 0..4096 {
+        holds
+            .v2_insert("files", format!("held-{n}"), b"false".to_vec(), None, 256)
+            .unwrap();
     }
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-unaddressable");
-    let path = scratch.as_ref().join("index.json");
-    let index = fixture();
-    write_decoder_fixture(&index, &path);
-    let mut value = serde_json::to_value(&index).unwrap();
-    value["quarantined_snapshot_fingerprints"]["damaged-identity"] =
-        serde_json::json!({"disposition":"unknown"});
-    let bytes = serde_json::to_vec(&value).unwrap();
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    assert!(read_decoder_fixture(&path).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
+    let original = holds.clone();
+    assert!(holds
+        .v2_insert("files", "extra".into(), b"false".to_vec(), None, 256)
+        .is_err());
+    assert!(holds.same_as(&original));
+}
+
+/// [format] An unaddressable raw quarantine key refuses native hydrate without replacing custody.
+/// A whole collection of an old wrong type has no native row representation.
+#[test]
+fn native_unaddressable_raw_quarantine_refuses_without_rebuild() {
+    let scratch = crate::test_scratch::ScratchDir::new("native-unaddressable-hold");
+    let path = scratch.join("index.json");
+    let mut index = fixture();
+    e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut index,
+        "quarantined_snapshot_fingerprints",
+        "damaged-identity",
+        r#"{"disposition":"unknown"}"#,
+    );
+    e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
+    state_v2::money_test_support::write_index_fixture(&index, &path, &Default::default(), 1);
+    let fence = fs::read(&path).unwrap();
+    assert!(ScanIndex::load(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), fence);
+    assert_eq!(corrupt_count(&scratch), 0);
 }
 
 #[test]
@@ -523,16 +404,21 @@ fn repaired_records_can_advance_after_load_but_new_cas_damage_still_requires_rel
         index
             .snapshot_activity_at
             .insert(fingerprint.clone(), Some("2026-10-22T00:00:00Z".into()));
-        write_decoder_fixture(&index, &path);
         let mut value = serde_json::to_value(&index).unwrap();
         value["quarantined_snapshot_fingerprints"][&fingerprint]["failed_reconstruction_count"] =
             serde_json::json!(300);
-        e2_pipeline_scan_fixture::legacy_input_for_test(
-            &path,
-            &serde_json::to_vec(&value).unwrap(),
-        );
-        let mut loaded = read_decoder_fixture(&path).unwrap();
-        loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
+        let seed_raw = |value: &Value, index: &ScanIndex| {
+            let mut seed = index.clone();
+            seed.quarantined_snapshot_fingerprints.remove(&fingerprint);
+            e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut seed,
+                "quarantined_snapshot_fingerprints",
+                &fingerprint,
+                &value["quarantined_snapshot_fingerprints"][&fingerprint].to_string(),
+            );
+            e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path)
+        };
+        let mut loaded = seed_raw(&value, &index);
         loaded.retain_quarantined_fingerprints(&BTreeMap::new());
         loaded.record_accepted_snapshot_fingerprints(&BTreeSet::from([fingerprint.clone()]));
         assert!(!loaded
@@ -542,9 +428,8 @@ fn repaired_records_can_advance_after_load_but_new_cas_damage_still_requires_rel
             value["quarantined_snapshot_fingerprints"][&fingerprint]
                 ["failed_reconstruction_count"] = serde_json::json!(400);
         }
-        let bytes = serde_json::to_vec(&value).unwrap();
         if changed_again {
-            e2_pipeline_scan_fixture::seed_json_for_test(&path, &bytes);
+            seed_raw(&value, &index);
         }
         let generation = loaded.generation;
         let result = loaded.save(&path);
@@ -564,12 +449,17 @@ fn repaired_records_can_advance_after_load_but_new_cas_damage_still_requires_rel
     let path = scratch.as_ref().join("index.json");
     let mut index = fixture();
     index.insert_retry_pending_claude_authority_for_test("family");
-    write_decoder_fixture(&index, &path);
     let mut value = serde_json::to_value(&index).unwrap();
     value["claude_usage_authority_quarantine"]["family"]["failed_reconstruction_count"] =
         serde_json::json!(300);
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&value).unwrap());
-    let mut loaded = read_decoder_fixture(&path).unwrap();
+    index.claude_usage_authority_quarantine.remove("family");
+    e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut index,
+        "claude_usage_authority_quarantine",
+        "family",
+        &value["claude_usage_authority_quarantine"]["family"].to_string(),
+    );
+    let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&index, &path);
     loaded.insert_unproven_terminal_claude_authority_for_test("family", &"1".repeat(64));
     loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
     loaded.save(&path).unwrap();
@@ -594,12 +484,13 @@ fn held_entity_finalization_keeps_file_membership_and_never_confirms_empty() {
     index
         .file_snapshot_fingerprints
         .insert(key.clone(), BTreeSet::from([fingerprint.clone()]));
-    write_decoder_fixture(&index, &path);
-    let mut value = serde_json::to_value(&index).unwrap();
-    value["quarantined_snapshot_fingerprints"][&fingerprint] =
-        serde_json::json!({"disposition": "unknown"});
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&value).unwrap());
-    let mut loaded = read_decoder_fixture(&path).unwrap();
+    e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut index,
+        "quarantined_snapshot_fingerprints",
+        &fingerprint,
+        r#"{"disposition":"unknown"}"#,
+    );
+    let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&index, &path);
     let mut empty_index = ScanIndex::default();
     let mut scan = scan_source_roots_with_test_limit(
         SnapshotSource::Pi,
@@ -643,113 +534,12 @@ fn held_entity_finalization_keeps_file_membership_and_never_confirms_empty() {
     assert!(!restarted.confirmed_empty_files.contains(&key));
 }
 
-fn write_deep_optional(path: &Path, prefix: &[u8], depth: usize) {
-    use std::io::Write;
-    e2_pipeline_scan_fixture::legacy_input_for_test(path, b"");
-    let mut file = BufWriter::new(File::create(path).unwrap());
-    file.write_all(&prefix[..prefix.len() - 1]).unwrap();
-    let field = b",\"claude_request_census\":";
-    file.write_all(field).unwrap();
-    for byte in *b"[]" {
-        let block = [byte; 8192];
-        if byte == b']' {
-            file.write_all(b"0").unwrap();
-        }
-        for _ in 0..depth / block.len() {
-            file.write_all(&block).unwrap();
-        }
-        file.write_all(&block[..depth % block.len()]).unwrap();
-    }
-    file.write_all(b"}").unwrap();
-    file.flush().unwrap();
-}
-
-/// [money] An invalid optional census must not erase a sibling's durable ACK
-/// during load, the CAS writer, or restart. Depth 257 crosses the decoder
-/// limit with a small fixture; allocation measurements add no money behaviour.
-#[test]
-fn sibling_ack_survives_lenient_optional_decode_failure() {
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-census-sibling-ack");
-    let path = scratch.as_ref().join("index.json");
-    let mut seed = fixture();
-    seed.files.retain(|key, _| key == "/synthetic/15.jsonl");
-    seed.file_snapshot_fingerprints
-        .retain(|key, _| key == "/synthetic/15.jsonl");
-    let sibling = format!("{:064x}", 15);
-    seed.snapshot_activity_at.retain(|key, _| key == &sibling);
-    seed.accepted_snapshot_fingerprints
-        .retain(|key| key == &sibling);
-    write_decoder_fixture(&seed, &path);
-    let prefix = fs::read(&path).unwrap();
-    write_deep_optional(&path, &prefix, 257);
-    let loaded = read_decoder_fixture(&path).unwrap();
-    assert_sibling(&loaded);
-    assert!(loaded.claude_request_census.is_empty());
-    let mut ordinary = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-    ordinary.save(&path).unwrap();
-    let restarted = ScanIndex::load(&path).unwrap();
-    assert_sibling(&restarted);
-    assert!(restarted.claude_request_census.is_empty());
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
-}
-
-#[test]
-fn decoder_distinguishes_resource_refusal_and_syntax_damage() {
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-depth-resource");
-    let path = scratch.as_ref().join("index.json");
-    let mut seed = fixture();
-    write_decoder_fixture(&seed, &path);
-    let bytes = format!(
-        "{{\"files\":{{}},\"unknown\":{}0{}}}",
-        "[".repeat(1000),
-        "]".repeat(1000)
-    )
-    .into_bytes();
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    assert!(format!("{:#}", read_decoder_fixture(&path).unwrap_err()).contains("resource cap"));
-    assert!(seed.save(&path).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
-    for invalid in [
-        "{\"files\":{},\"unknown\":[}",
-        "{\"files\":{},\"unknown\":[0 1]}",
-        "{\"files\":{},\"claude_request_census\":[0,]}",
-        "{\"files\":{},\"unknown\":01}",
-        "{\"files\":{},\"unknown\":1e}",
-    ] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-admitted-bad-grammar");
-        let path = scratch.as_ref().join("index.json");
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, invalid.as_bytes());
-        let held = read_decoder_fixture(&path).unwrap_err();
-        assert!(matches!(
-            held.downcast_ref::<lenient_decode::Error>(),
-            Some(lenient_decode::Error::Syntax(_))
-        ));
-        assert_eq!(fs::read(&path).unwrap(), invalid.as_bytes());
-        assert_eq!(corrupt_count(scratch.as_ref()), 0);
-    }
-}
-
-#[test]
-fn populated_valid_wire_matches_the_retained_native_codec() {
-    let mut index = fixture();
-    index.insert_retry_pending_claude_authority_for_test("valid-family");
-    index.resume_after_path = Some("/synthetic/7.jsonl".into());
-    let bytes = serde_json::to_vec_pretty(&index).unwrap();
-    let native = claude_request_census::decode_index(std::io::Cursor::new(&bytes)).unwrap();
-    let isolated =
-        lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-    assert_eq!(serde_json::to_vec_pretty(&native).unwrap(), bytes);
-    assert_eq!(serde_json::to_vec_pretty(&isolated).unwrap(), bytes);
-}
-
 #[test]
 fn unbound_type_repair_freezes_siblings_without_retaining_repair_keys() {
     let scratch = crate::test_scratch::ScratchDir::new("lenient-fixed-provenance-hold");
     let path = scratch.as_ref().join("index.json");
     let mut seed = fixture();
     seed.insert_retry_pending_claude_authority_for_test("family");
-    write_decoder_fixture(&seed, &path);
     let mut value = serde_json::to_value(&seed).unwrap();
     value["claude_usage_family_witnesses"]["family"]["legacy_owner_roots"] =
         serde_json::json!(["different-owner"]);
@@ -758,8 +548,21 @@ fn unbound_type_repair_freezes_siblings_without_retaining_repair_keys() {
     let bytes = serde_json::to_vec(&value).unwrap();
     let authority = raw_slot(&bytes, "claude_usage_authority_quarantine", "family");
     let witness = raw_slot(&bytes, "claude_usage_family_witnesses", "family");
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    let mut loaded = read_decoder_fixture(&path).unwrap();
+    seed.claude_usage_authority_quarantine.remove("family");
+    seed.claude_usage_family_witnesses.remove("family");
+    e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut seed,
+        "claude_usage_authority_quarantine",
+        "family",
+        &authority,
+    );
+    e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut seed,
+        "claude_usage_family_witnesses",
+        "family",
+        &witness,
+    );
+    let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
     assert!(loaded.decode_holds_family("family"));
     assert!(loaded.claude_usage_authority_quarantine.is_empty());
     assert_eq!(loaded.decode_holds.provenance_receipt().1, 0);
@@ -789,14 +592,9 @@ fn opaque_file_incidence_preserves_existing_acks_through_both_pruners_and_restar
             seed.file_snapshot_fingerprints
                 .insert(key.into(), BTreeSet::new());
         }
-        write_decoder_fixture(&seed, &path);
-        let mut value = serde_json::to_value(&seed).unwrap();
-        value["files"][key] = Value::Bool(false);
-        e2_pipeline_scan_fixture::legacy_input_for_test(
-            &path,
-            &serde_json::to_vec(&value).unwrap(),
-        );
-        let mut loaded = read_decoder_fixture(&path).unwrap();
+        seed.files.remove(key);
+        e2_pipeline_scan_fixture::attach_raw_for_test(&mut seed, "files", key, "false");
+        let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
         assert!(loaded.decode_holds_file(key));
         assert_eq!(loaded.decode_has_opaque_file_incidence(), !exact_empty);
         assert!(loaded.accepted_snapshot_fingerprints.contains(&ack));
@@ -845,8 +643,7 @@ fn held_owner_range_survives_clone_original_drop_and_restart() {
     for valid in [false, true] {
         let scratch = crate::test_scratch::ScratchDir::new("lenient-shared-owner-range");
         let path = scratch.as_ref().join("index.json");
-        let seed = fixture();
-        write_decoder_fixture(&seed, &path);
+        let mut seed = fixture();
         let owner = if valid {
             codex_protected_owner("held-owner")
         } else {
@@ -858,8 +655,9 @@ fn held_owner_range_survives_clone_original_drop_and_restart() {
             serde_json::json!({"size_bytes": [], "codex_protected_owner": &owner});
         let bytes = serde_json::to_vec(&value).unwrap();
         let original_slot = raw_slot(&bytes, "files", key);
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        let loaded = read_decoder_fixture(&path).unwrap();
+        seed.files.remove(key);
+        e2_pipeline_scan_fixture::attach_raw_for_test(&mut seed, "files", key, &original_slot);
+        let loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
         let mut cloned = loaded.clone();
         drop(loaded);
         assert_eq!(
@@ -885,83 +683,10 @@ fn held_owner_range_survives_clone_original_drop_and_restart() {
     }
 }
 
-// Valid native empty/optional cells are explicit controls, not damage.
+/// [format] An unrelated raw hold preserves the sibling binding through CAS.
+/// The malformed top-level scalar and collection refusal matrix exercised old JSON.
 #[test]
-fn si_strict_refusal_matrix_preserves_bytes_generation_and_sibling_binding() {
-    let fields = [
-        "session_account_bindings",
-        "claude_account_deferred_holds",
-        "claude_request_identity_contract",
-        "bounded_sweep_had_unsettled_upload",
-    ];
-    for field in fields {
-        for bad in [
-            Value::Null,
-            serde_json::json!(17),
-            serde_json::json!([]),
-            serde_json::json!({}),
-            serde_json::json!("x"),
-            serde_json::json!({"bad":17}),
-        ] {
-            let mut seed = fixture();
-            seed.generation = 37;
-            seed.session_account_bindings.insert(
-                "sibling-session".into(),
-                SessionAccountBinding {
-                    account_identifier_hash: "a".repeat(64),
-                    workspace_identifier_hash: Some("b".repeat(64)),
-                },
-            );
-            let mut value = serde_json::to_value(&seed).unwrap();
-            value[field] = bad.clone();
-            // serde permits empty maps/sets/struct sequences, strings for the
-            // optional token, and null for Option. Pin those lawful cells too.
-            let valid = match field {
-                "claude_request_identity_contract" => bad.is_null() || bad.is_string(),
-                "bounded_sweep_had_unsettled_upload" => false,
-                _ => bad == serde_json::json!({}),
-            };
-            let bytes = serde_json::to_vec_pretty(&value).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<ScanIndex>(&bytes).is_ok(),
-                valid,
-                "{field}: {bad}"
-            );
-            let scratch = crate::test_scratch::ScratchDir::new("si-strict-refusal");
-            let path = scratch.as_ref().join("index.json");
-            e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-            let before = scan_index_containment_lines_for_test().len();
-            let loaded = read_decoder_fixture(&path);
-            let mut working = seed.clone();
-            let saved = working.save(&path);
-            if valid {
-                let decoded = loaded.unwrap();
-                let mut native = e2_pipeline_scan_fixture::seed_index_for_test(&decoded, &path);
-                native.save(&path).unwrap();
-                continue;
-            }
-            assert!(loaded.is_err(), "{field}: {bad}");
-            assert!(saved.is_err(), "{field}: {bad}");
-            assert_eq!(working.generation, 37);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(corrupt_count(scratch.as_ref()), 0);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap()["generation"],
-                37
-            );
-            let lines = scan_index_containment_lines_for_test();
-            assert_eq!(
-                lines[before..]
-                    .iter()
-                    .filter(|s| s.contains("refusal_kind=strict_decode"))
-                    .count(),
-                1
-            );
-            assert!(lines[before..]
-                .iter()
-                .all(|s| !s.contains("sibling-session") && !s.contains("bad")));
-        }
-    }
+fn held_file_preserves_sibling_binding() {
     // Actual contained damage elsewhere permits commit without touching this
     // independent binding's canonical slot, through the CAS save.
     {
@@ -979,8 +704,14 @@ fn si_strict_refusal_matrix_preserves_bytes_generation_and_sibling_binding() {
         value["files"]["/synthetic/0.jsonl"] = serde_json::json!(false);
         let bytes = serde_json::to_vec_pretty(&value).unwrap();
         let binding = raw_slot(&bytes, "session_account_bindings", "sibling-session");
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        let loaded = read_decoder_fixture(&path).unwrap();
+        seed.files.remove("/synthetic/0.jsonl");
+        e2_pipeline_scan_fixture::attach_raw_for_test(
+            &mut seed,
+            "files",
+            "/synthetic/0.jsonl",
+            "false",
+        );
+        let loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
         assert_eq!(
             raw_slot(
                 &serde_json::to_vec_pretty(&loaded).unwrap(),
@@ -1002,14 +733,15 @@ fn si_strict_refusal_matrix_preserves_bytes_generation_and_sibling_binding() {
     }
 }
 
+/// [format] A typed unknown identity contract survives native restart.
+/// The old wrong-type JSON refusal has no native producer.
 #[test]
 fn si_unknown_contract_persists_through_save_and_restart() {
     let scratch = crate::test_scratch::ScratchDir::new("si-unknown-contract");
     let path = scratch.as_ref().join("index.json");
     let mut seed = fixture();
     seed.claude_request_identity_contract = Some("FUTURE_UNKNOWN".into());
-    write_decoder_fixture(&seed, &path);
-    let mut loaded = read_decoder_fixture(&path).unwrap();
+    let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
     assert_eq!(
         loaded.claude_request_identity_contract.as_deref(),
         Some("FUTURE_UNKNOWN")
@@ -1022,15 +754,6 @@ fn si_unknown_contract_persists_through_save_and_restart() {
         loaded.claude_request_identity_contract
     );
     let generation = loaded.generation;
-    let mut bad = serde_json::to_value(&loaded).unwrap();
-    bad["claude_request_identity_contract"] = serde_json::json!(17);
-    let bytes = serde_json::to_vec(&bad).unwrap();
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-    assert!(read_decoder_fixture(&path).is_err());
-    assert!(loaded.save(&path).is_err());
-    assert_eq!(loaded.generation, generation);
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(corrupt_count(scratch.as_ref()), 0);
 }
 
 fn every_persisted_field_fixture() -> ScanIndex {
@@ -1214,7 +937,7 @@ fn every_persisted_field_fixture() -> ScanIndex {
 }
 
 #[test]
-fn every_persisted_field_serializes_and_crosses_the_lenient_boundary() {
+fn every_persisted_field_serializes_and_crosses_the_serde_boundary() {
     let index = every_persisted_field_fixture();
     let bytes = serde_json::to_vec_pretty(&index).unwrap();
     let encoded: BTreeMap<String, &serde_json::value::RawValue> =
@@ -1263,8 +986,7 @@ fn every_persisted_field_serializes_and_crosses_the_lenient_boundary() {
             })
             .collect()
     );
-    let decoded =
-        lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
+    let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
     assert!(decoded.decode_holds.is_empty());
     assert_eq!(serde_json::to_vec_pretty(&decoded).unwrap(), bytes);
 }
@@ -1293,9 +1015,7 @@ fn retired_desktop_census_witness_decodes_and_drops() {
         older[field] = value;
         let bytes = serde_json::to_vec(&older).unwrap();
         let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        let streaming =
-            lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-        for decoded in [native, streaming] {
+        for decoded in [native] {
             assert!(decoded.decode_holds.is_empty(), "{field}");
             assert_eq!(serde_json::to_value(&decoded).unwrap(), current, "{field}");
         }
@@ -1346,9 +1066,7 @@ fn retired_codex_state_only_fields_decode_and_drop() {
         serde_json::json!(["session"]);
     let bytes = serde_json::to_vec(&older).unwrap();
     let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-    let streaming =
-        lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-    for decoded in [native, streaming] {
+    for decoded in [native] {
         assert!(decoded.decode_holds.is_empty());
         assert_eq!(serde_json::to_value(&decoded).unwrap(), current);
     }
@@ -1415,9 +1133,7 @@ fn main_and_pre_merge_e2_indexes_keep_appended_fields() {
         for form in forms {
             let bytes = serde_json::to_vec(&form).unwrap();
             let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-            let streaming =
-                lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-            for decoded in [native, streaming] {
+            for decoded in [native] {
                 assert!(decoded.decode_holds.is_empty());
                 assert_sibling(&decoded);
                 assert_eq!(
@@ -1431,54 +1147,6 @@ fn main_and_pre_merge_e2_indexes_keep_appended_fields() {
 }
 
 const DESKTOP_INVENTORY: &str = "claude_desktop_store_inventory";
-
-#[test]
-fn desktop_inventory_production_load_save_drops_key_with_exact_bytes() {
-    let scratch = crate::test_scratch::ScratchDir::new("desktop-inventory-load-save");
-    let path = scratch.as_ref().join("index.json");
-    let seed = fixture();
-    let without = serde_json::to_string(&seed).unwrap();
-    let load_and_save = |input: &str, inventory: Option<&str>| {
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, input.as_bytes());
-        let mut loaded = read_decoder_fixture(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), input.as_bytes());
-        assert!(loaded.decode_holds.is_empty());
-        assert_eq!(loaded.generation, seed.generation);
-        assert_eq!(loaded.claude_desktop_store_inventory.as_deref(), inventory);
-        loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-        loaded.save(&path).unwrap();
-        let saved = serde_json::to_vec(&ScanIndex::load(&path).unwrap()).unwrap();
-        let value: Value = serde_json::from_slice(&saved).unwrap();
-        assert!(value.get(DESKTOP_INVENTORY).is_none());
-        saved
-    };
-    let baseline = load_and_save(&without, None);
-    let digest = "a".repeat(64);
-    for (case, fields, inventory) in [
-        (
-            "valid",
-            format!("\"{DESKTOP_INVENTORY}\":\"{digest}\""),
-            Some(digest.as_str()),
-        ),
-        (
-            "wrong-length",
-            format!("\"{DESKTOP_INVENTORY}\":\"{}\"", "a".repeat(63)),
-            None,
-        ),
-        (
-            "duplicate",
-            format!(
-                "\"{DESKTOP_INVENTORY}\":\"{digest}\",\"{DESKTOP_INVENTORY}\":\"{}\"",
-                "b".repeat(64)
-            ),
-            Some(digest.as_str()),
-        ),
-    ] {
-        let input = format!("{{{fields},{}", &without[1..]);
-        let saved = load_and_save(&input, inventory);
-        assert_eq!(saved, baseline, "{case}: production save bytes");
-    }
-}
 
 #[test]
 fn desktop_inventory_keeps_existing_positional_index_slots() {
@@ -1519,9 +1187,7 @@ fn desktop_inventory_keeps_existing_positional_index_slots() {
     for (slots, expected) in [(shorter, &legacy), (full, &current)] {
         let bytes = serde_json::to_vec(&Value::Array(slots)).unwrap();
         let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        let streaming =
-            lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-        for decoded in [native, streaming] {
+        for decoded in [native] {
             assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
         }
     }
@@ -1549,9 +1215,7 @@ fn growth_retention_keeps_existing_positional_index_slots() {
     for form in [positional, unknown] {
         let bytes = serde_json::to_vec(&form).unwrap();
         let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        let streaming =
-            lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-        for decoded in [native, streaming] {
+        for decoded in [native] {
             assert!(decoded.v2.is_none());
             assert_eq!(serde_json::to_value(decoded).unwrap(), current);
         }
@@ -1592,9 +1256,7 @@ fn copy_removals_keep_existing_positional_index_slots() {
         ))
         .unwrap();
         let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        let streaming =
-            lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-        for decoded in [native, streaming] {
+        for decoded in [native] {
             assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
         }
     }
@@ -1671,7 +1333,6 @@ fn actual_transcript_rescans_keep_file_and_family_holds_out_of_publication() {
                     .unwrap(),
                 );
             }
-            write_decoder_fixture(&index, &path);
             let (field, held_key) = if family_slot {
                 ("claude_usage_family_witnesses", session.to_owned())
             } else {
@@ -1685,8 +1346,13 @@ fn actual_transcript_rescans_keep_file_and_family_holds_out_of_publication() {
             value[field][&held_key] = serde_json::json!({"members": [false], "opaque": "future"});
             let bytes = serde_json::to_vec_pretty(&value).unwrap();
             let original = raw_slot(&bytes, field, &held_key);
-            e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-            let mut loaded = read_decoder_fixture(&path).unwrap();
+            if family_slot {
+                index.claude_usage_family_witnesses.remove(&held_key);
+            } else {
+                index.files.remove(&held_key);
+            }
+            e2_pipeline_scan_fixture::attach_raw_for_test(&mut index, field, &held_key, &original);
+            let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&index, &path);
             assert!(loaded.decode_holds_file(&key));
             // Pins the NewFile decision independently of the scan's earlier
             // candidate guard, including when the held native entry is absent.
@@ -1889,75 +1555,52 @@ fn actual_transcript_rescans_keep_file_and_family_holds_out_of_publication() {
     }
 }
 
-/// Every reader shares fail-closed scalar repairs. An intact cutoff
-/// must not hide a damaged move hold after this destination bootstraps.
+/// [format] Native cutoff normalization preserves fail-closed move debt through restart and release.
+/// A malformed old boolean or optional scalar was repaired only by the whole-file reader.
 #[test]
-fn history_gate_damage_is_local_through_load_and_legacy_reader() {
-    for bad in [
-        serde_json::json!("damaged"),
-        serde_json::json!(-1),
-        serde_json::json!(1.5),
-        serde_json::json!([]),
-        serde_json::json!({"bad": true}),
-        serde_json::json!(null),
-    ] {
-        for damage_cutoff in [false, true] {
-            let scratch = crate::test_scratch::ScratchDir::new("history-gate-cas");
-            let path = scratch.join("index.json");
-            let mut working = fixture();
-            working.claude_history_gate_loaded = true;
-            working.claude_history_cutoff_unix_seconds = Some(1);
-            write_decoder_fixture(&working, &path);
-            let mut value = serde_json::to_value(&working).unwrap();
-            value["claude_history_move_not_full"] = bad.clone();
-            value["claude_history_move_released"] = bad.clone();
-            if damage_cutoff {
-                value["claude_history_cutoff_unix_seconds"] = bad.clone();
-                value["claude_history_gate_loaded"] = bad.clone();
-            }
-            let bytes = serde_json::to_vec(&value).unwrap();
-            e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-            let loaded = read_decoder_fixture(&path).unwrap();
-            // Inspect the legacy file reader's decode as well as the load:
-            // the later save of the native graph must not conceal missing
-            // normalization.
-            let current =
-                lenient_decode::read_file(File::open(&path).unwrap(), "cas", "unattributed")
-                    .unwrap();
-            for mut index in [loaded.clone(), current] {
-                assert_sibling(&index);
-                assert!(index.claude_history_move_not_full);
-                assert!(!index.claude_history_move_released);
-                if damage_cutoff {
-                    assert_eq!(index.claude_history_cutoff_unix_seconds, None);
-                    assert!(!index.claude_history_gate_loaded);
-                } else {
-                    assert_eq!(index.claude_history_cutoff_unix_seconds, Some(1));
-                    assert!(index.claude_history_gate_loaded);
-                }
-                index.note_claude_history_cutoff(PriorHistory::Here, false, false);
-                assert!(index.claude_history_gate_loaded);
-                assert!(index.claude_history_cutoff_unix_seconds.is_some());
-                assert_eq!(index.claude_no_list_policy, NoListPolicy::HoldMoveNotFull);
-            }
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(corrupt_count(scratch.as_ref()), 0);
-            let mut working = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-            working.save(&path).unwrap();
-            let mut restarted = ScanIndex::load(&path).unwrap();
-            assert_sibling(&restarted);
-            assert_eq!(restarted.generation, working.generation);
-            restarted.note_claude_history_cutoff(PriorHistory::Here, false, false);
-            assert_eq!(
-                restarted.claude_no_list_policy,
-                NoListPolicy::HoldMoveNotFull
-            );
-            restarted.note_claude_history_cutoff(PriorHistory::Here, true, false);
-            assert_eq!(restarted.claude_no_list_policy, NoListPolicy::Pace);
-            assert!(!restarted.claude_history_move_not_full);
-            assert!(restarted.claude_history_move_released);
-            assert_eq!(corrupt_count(scratch.as_ref()), 0);
+fn native_history_gate_keeps_move_hold_through_restart_and_release() {
+    for damage_cutoff in [false, true] {
+        let scratch = crate::test_scratch::ScratchDir::new("history-gate-cas");
+        let path = scratch.join("index.json");
+        let mut working = fixture();
+        working.claude_history_gate_loaded = true;
+        working.claude_history_cutoff_unix_seconds = Some(if damage_cutoff {
+            MALFORMED_CLAUDE_HISTORY_CUTOFF
+        } else {
+            1
+        });
+        working.claude_history_move_not_full = true;
+        let loaded = e2_pipeline_scan_fixture::seed_index_for_test(&working, &path);
+        let mut index = loaded.clone();
+        assert_sibling(&index);
+        assert!(index.claude_history_move_not_full);
+        assert!(!index.claude_history_move_released);
+        if damage_cutoff {
+            assert_eq!(index.claude_history_cutoff_unix_seconds, None);
+            assert!(!index.claude_history_gate_loaded);
+        } else {
+            assert_eq!(index.claude_history_cutoff_unix_seconds, Some(1));
+            assert!(index.claude_history_gate_loaded);
         }
+        index.note_claude_history_cutoff(PriorHistory::Here, false, false);
+        assert!(index.claude_history_gate_loaded);
+        assert!(index.claude_history_cutoff_unix_seconds.is_some());
+        assert_eq!(index.claude_no_list_policy, NoListPolicy::HoldMoveNotFull);
+        let mut working = loaded;
+        working.save(&path).unwrap();
+        let mut restarted = ScanIndex::load(&path).unwrap();
+        assert_sibling(&restarted);
+        assert_eq!(restarted.generation, working.generation);
+        restarted.note_claude_history_cutoff(PriorHistory::Here, false, false);
+        assert_eq!(
+            restarted.claude_no_list_policy,
+            NoListPolicy::HoldMoveNotFull
+        );
+        restarted.note_claude_history_cutoff(PriorHistory::Here, true, false);
+        assert_eq!(restarted.claude_no_list_policy, NoListPolicy::Pace);
+        assert!(!restarted.claude_history_move_not_full);
+        assert!(restarted.claude_history_move_released);
+        assert_eq!(corrupt_count(scratch.as_ref()), 0);
     }
 }
 
@@ -2024,69 +1667,53 @@ fn assert_identity_kept(index: &ScanIndex, seed: &ScanIndex, context: &str) {
     );
 }
 
+/// [format] An absent handoff preserves identity, ACKs and incidence through native save and reload.
+/// Null and wrong-type legacy handoff repair belonged to the whole-file reader.
 #[test]
-fn malformed_upload_ack_retirement_handoff_keeps_index_identity() {
-    for (case, damaged) in [
-        ("null", serde_json::json!(null)),
-        ("string", serde_json::json!("damaged-handoff")),
-        (
-            "negative-generation",
-            serde_json::json!({
-                "destination_namespace_hash": "c".repeat(64),
-                "committed_generation": -1,
-                "bodies": {"d".repeat(64): "e".repeat(64)}
-            }),
-        ),
-    ] {
-        let scratch = crate::test_scratch::ScratchDir::new("lenient-ack-handoff");
-        let path = scratch.join("index.json");
-        let source = SnapshotSource::ClaudeCode;
-        let seed = ack_handoff_identity_seed("handoff-owner");
-        write_decoder_fixture(&seed, &path);
-        let mut value = serde_json::to_value(&seed).unwrap();
-        value["upload_ack_retirement_handoff"] = damaged;
-        let bytes = serde_json::to_vec(&value).unwrap();
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
+fn absent_upload_ack_retirement_handoff_keeps_index_identity() {
+    let case = "absent-handoff";
+    let scratch = crate::test_scratch::ScratchDir::new("lenient-ack-handoff");
+    let path = scratch.join("index.json");
+    let source = SnapshotSource::ClaudeCode;
+    let seed = ack_handoff_identity_seed("handoff-owner");
+    let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
+    let fence = fs::read(&path).unwrap();
+    assert!(loaded.upload_ack_retirement_handoff.is_none(), "{case}");
+    assert_identity_kept(&loaded, &seed, case);
+    assert_eq!(
+        loaded.accepted_snapshot_fingerprints,
+        seed.accepted_snapshot_fingerprints
+    );
+    assert_eq!(as_json(&loaded.files), as_json(&seed.files));
+    assert_eq!(
+        loaded.file_snapshot_fingerprints,
+        seed.file_snapshot_fingerprints
+    );
+    assert_eq!(loaded.snapshot_activity_at, seed.snapshot_activity_at);
+    assert_eq!(loaded.generation, seed.generation + 1);
+    assert!(loaded.decode_holds.is_empty(), "{case}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        fence,
+        "load never rewrites {case}"
+    );
+    assert_eq!(corrupt_count(&scratch), 0);
 
-        let mut loaded = read_decoder_fixture(&path).unwrap();
-        assert!(loaded.upload_ack_retirement_handoff.is_none(), "{case}");
-        assert_identity_kept(&loaded, &seed, case);
-        assert_eq!(
-            loaded.accepted_snapshot_fingerprints,
-            seed.accepted_snapshot_fingerprints
-        );
-        assert_eq!(as_json(&loaded.files), as_json(&seed.files));
-        assert_eq!(
-            loaded.file_snapshot_fingerprints,
-            seed.file_snapshot_fingerprints
-        );
-        assert_eq!(loaded.snapshot_activity_at, seed.snapshot_activity_at);
-        assert_eq!(loaded.generation, seed.generation);
-        assert!(loaded.decode_holds.is_empty(), "{case}");
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            bytes,
-            "load never rewrites {case}"
-        );
-        assert_eq!(corrupt_count(&scratch), 0);
-
-        // The CAS save must accept the repaired cleanup field, too.
-        loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-        loaded.save(&path).unwrap();
-        let (reloaded, origin) =
-            e2_pipeline_scan_fixture::load_source_for_test(&path, source).unwrap();
-        assert_eq!(origin, ScanIndexLoadOrigin::Loaded, "{case}");
-        assert!(reloaded.upload_ack_retirement_handoff.is_none());
-        assert_identity_kept(&reloaded, &seed, case);
-        assert_eq!(
-            reloaded.accepted_snapshot_fingerprints,
-            seed.accepted_snapshot_fingerprints
-        );
-        assert_eq!(
-            reloaded.file_snapshot_fingerprints,
-            seed.file_snapshot_fingerprints
-        );
-    }
+    // The CAS save must accept the repaired cleanup field, too.
+    loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
+    loaded.save(&path).unwrap();
+    let (reloaded, origin) = e2_pipeline_scan_fixture::load_source_for_test(&path, source).unwrap();
+    assert_eq!(origin, ScanIndexLoadOrigin::Loaded, "{case}");
+    assert!(reloaded.upload_ack_retirement_handoff.is_none());
+    assert_identity_kept(&reloaded, &seed, case);
+    assert_eq!(
+        reloaded.accepted_snapshot_fingerprints,
+        seed.accepted_snapshot_fingerprints
+    );
+    assert_eq!(
+        reloaded.file_snapshot_fingerprints,
+        seed.file_snapshot_fingerprints
+    );
 }
 
 #[test]
@@ -2254,11 +1881,13 @@ fn carried_ack_for_unvisited_family_hold_survives_until_reconstruction() {
     };
     let original_carry = rebuilt.accepted_rebuild_incidence.clone();
     rebuilt.save_fixture(&path).unwrap();
-    let mut value = serde_json::to_value(&rebuilt).unwrap();
-    value["claude_usage_family_witnesses"] =
-        serde_json::json!({session: {"members": [false], "opaque": "future"}});
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&value).unwrap());
-    let mut held = read_decoder_fixture(&path).unwrap();
+    e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut rebuilt,
+        "claude_usage_family_witnesses",
+        session,
+        r#"{"members":[false],"opaque":"future"}"#,
+    );
+    let mut held = e2_pipeline_scan_fixture::replace_index_for_test(&rebuilt, &path);
     assert!(held.decode_holds_file(&key));
     let walk = scan(&mut held, "2026-10-22T00:01:00Z");
     assert!(!walk.census_complete);
@@ -2290,10 +1919,10 @@ fn carried_ack_for_unvisited_family_hold_survives_until_reconstruction() {
     fs::write(&transcript, original_transcript).unwrap();
     // A compatible repair understands/removes the bad witness; the missing
     // derived file entry now forces actual reconstruction on a healthy pass.
-    let mut repaired = serde_json::to_value(&restarted).unwrap();
-    repaired["claude_usage_family_witnesses"] = serde_json::json!({});
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&repaired).unwrap());
-    let mut healthy = read_decoder_fixture(&path).unwrap();
+    let mut repaired = restarted;
+    repaired.decode_holds = Default::default();
+    repaired.claude_usage_family_witnesses.clear();
+    let mut healthy = e2_pipeline_scan_fixture::replace_index_for_test(&repaired, &path);
     let release = scan(&mut healthy, "2026-10-22T00:02:00Z");
     assert!(release.census_complete);
     assert_eq!(release.scanned_file_count, 1);
@@ -2452,8 +2081,10 @@ fn carried_ack_age_survives_restart_and_alarms_without_eviction_until_release() 
     }
 }
 
+/// [format] Either missing native diagnostic clock preserves ACK and incidence custody.
+/// Dropping 2 MiB strings from old timestamp slots was specific to the removed reader.
 #[test]
-fn carried_ack_clock_scalars_bound_malformed_spans_across_load_and_save() {
+fn carried_ack_survives_missing_diagnostic_clock_across_load_and_save() {
     for field in [
         "accepted_rebuild_pending_since_unix_seconds",
         "accepted_rebuild_last_alarm_unix_seconds",
@@ -2479,11 +2110,12 @@ fn carried_ack_clock_scalars_bound_malformed_spans_across_load_and_save() {
             valid.accepted_rebuild_last_alarm_unix_seconds,
             Some(u64::MAX)
         );
-        let mut value = serde_json::to_value(&carried).unwrap();
-        value[field] = Value::String("x".repeat(2 * 1024 * 1024));
-        let bytes = serde_json::to_vec(&value).unwrap();
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &bytes);
-        let loaded = read_decoder_fixture(&path).unwrap();
+        if field == "accepted_rebuild_pending_since_unix_seconds" {
+            carried.accepted_rebuild_pending_since_unix_seconds = None;
+        } else {
+            carried.accepted_rebuild_last_alarm_unix_seconds = None;
+        }
+        let loaded = e2_pipeline_scan_fixture::replace_index_for_test(&carried, &path);
         assert_eq!(serde_json::to_value(&loaded).unwrap().get(field), None);
         assert_eq!(
             loaded.accepted_snapshot_fingerprints,
@@ -2493,7 +2125,6 @@ fn carried_ack_clock_scalars_bound_malformed_spans_across_load_and_save() {
             loaded.accepted_rebuild_incidence,
             carried.accepted_rebuild_incidence
         );
-        assert_eq!(fs::read(&path).unwrap(), bytes);
         carried = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
         carried.save(&path).unwrap();
         let reloaded = ScanIndex::load(&path).unwrap();
@@ -2538,7 +2169,6 @@ fn legacy_nested_positional_traversal_counts_keep_their_original_slots() {
     ];
     for full in [false, true] {
         let scratch = crate::test_scratch::ScratchDir::new("nested-counts-sequence");
-        let path = scratch.join("index.json");
         let defaults = serde_json::to_value(ScanTraversalCounts::default()).unwrap();
         let mut expected = defaults.clone();
         let slots = legacy
@@ -2564,8 +2194,7 @@ fn legacy_nested_positional_traversal_counts_keep_their_original_slots() {
             "observed_index_keys":[], "reconciliation_upper_bound":null,
             "reconciliation_after":null, "reconciliation_started":true, "counts":slots
         });
-        e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&root).unwrap());
-        let mut loaded = read_decoder_fixture(&path).expect("legacy nested sequence loads");
+        let mut loaded: ScanIndex = serde_json::from_value(root).unwrap();
         let counts = &loaded.traversal.as_ref().unwrap().counts;
         assert_eq!(serde_json::to_value(counts).unwrap(), expected);
         assert_eq!(counts.discovered_file_count, 7);
@@ -2730,9 +2359,7 @@ fn retired_codex_fields_decode_and_drop() {
             document[*field] = old;
             let bytes = serde_json::to_vec(&document).unwrap();
             let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-            let streaming =
-                lenient_decode::read(std::io::Cursor::new(&bytes), "load", "unattributed").unwrap();
-            for decoded in [native, streaming] {
+            for decoded in [native] {
                 assert!(decoded.decode_holds.is_empty());
                 assert_eq!(serde_json::to_value(decoded).unwrap(), current);
             }

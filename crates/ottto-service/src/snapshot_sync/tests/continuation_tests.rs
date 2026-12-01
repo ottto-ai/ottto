@@ -1667,19 +1667,18 @@ fn blocked_followup_debt_grants_no_new_request_but_queued_siblings_do() {
 
 #[test]
 fn decode_held_followup_and_candidate_are_not_runnable() {
-    let mut scan = empty_scan();
-    let home = crate::test_scratch::private_dir("pacing-decode-hold");
+    use crate::snapshots::e2_pipeline_scan_fixture::seed_file_fault;
+    let home = crate::test_scratch::ScratchDir::new("pacing-decode-hold");
     let path = home.join("index.json");
-    let mut value = serde_json::to_value(pacing_index(true)).unwrap();
-    value["bounded_sweep_had_unsettled_upload"] = serde_json::json!(true);
-    value["files"]["/synthetic/work.jsonl"]["size_bytes"] = serde_json::json!("invalid");
-    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-    let index = ScanIndex::load(&path).unwrap();
+    let mut seed = pacing_index(true);
+    seed.mark_bounded_sweep_unsettled();
+    let index = seed_file_fault(&seed, &path, "/synthetic/work.jsonl", |file| {
+        file["size_bytes"] = "invalid".into();
+    });
     assert!(index.decode_held_file_keys().next().is_some());
-    scan.state_census_complete = true;
-    scan.sidecar_census_complete = true;
+    let mut scan = empty_scan();
+    (scan.state_census_complete, scan.sidecar_census_complete) = (true, true);
     assert!(!index.runnable_walk_or_followup(&scan, &Default::default(), false, true, WALK_NOW));
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

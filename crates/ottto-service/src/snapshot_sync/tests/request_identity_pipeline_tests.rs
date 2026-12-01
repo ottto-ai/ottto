@@ -567,9 +567,9 @@ fn preparation_error_preserves_normalization_counts_on_scan_worker() {
     }});
     let authority = value["claude_usage_authority_quarantine"][root].clone();
     value["claude_usage_authority_quarantine"] = serde_json::json!({});
-    let index = crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+    let index = crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(value).unwrap(),
         &index_path,
-        &serde_json::to_vec(&value).unwrap(),
     );
     let progress_path = snapshot_upload_progress_path(&index_path);
     let mut progress = SnapshotUploadProgress::load_for_index(

@@ -4558,43 +4558,22 @@ mod continuation_tests {
     }
 }
 
-/// Fixed low-cardinality storage observations on the existing diagnostics envelope.
-pub(crate) fn scan_index_storage(source: &'static str, unavailable: [[u64; 6]; 3]) {
-    static UNAVAILABLE: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
-    let add = |counter: &AtomicU64, n: u64| {
-        counter
-            .try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(n)))
-            .unwrap_or_else(|v| v)
-            .saturating_add(n)
-    };
-    for (map, counts) in unavailable.into_iter().enumerate() {
-        for (cause, n) in counts.into_iter().enumerate() {
-            let count = add(&UNAVAILABLE[map][cause], n);
-            if n != 0 {
-                traversal_point(
-                    "scan_index_storage",
-                    source,
-                    &serde_json::json!({"index_shard_unavailable": {"map": (["account_pending", "usage_pending", "request_census"][map]), "cause": ([crate::snapshots::scan_index_persistence::UnavailableCause::Missing, crate::snapshots::scan_index_persistence::UnavailableCause::Generation, crate::snapshots::scan_index_persistence::UnavailableCause::Digest, crate::snapshots::scan_index_persistence::UnavailableCause::Decode, crate::snapshots::scan_index_persistence::UnavailableCause::Descriptor, crate::snapshots::scan_index_persistence::UnavailableCause::Unsafe][cause].label()), "count": count}}),
-                );
-            }
-        }
-    }
-}
-
 /// One content-free alarm on entry to a shard-unavailable source episode.
-pub(crate) fn scan_index_shard_alarm(source: &'static str, unavailable: usize, transitions: u64) {
+pub(crate) fn scan_index_shard_alarm(source: &'static str, transitions: u64) {
     traversal_point(
         "scan_index_storage",
         source,
         &serde_json::json!({
             "index_shard_unavailable_alarm": 1,
-            "unavailable_maps": unavailable,
+            "unavailable_maps": 0,
             "blocked_sources": 1,
             "transitions": transitions,
         }),
     );
 }
-pub(crate) fn scan_index_manifest_refused(source: &'static str) {
+/// Per-refused-load counter, independent of the repair blocker's episode alarm.
+/// Only fixed causes and numeric counts; never include the originating error.
+pub(crate) fn scan_index_repair_required(source: &str) {
     static TOTAL: AtomicU64 = AtomicU64::new(0);
     let count = TOTAL
         .try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)))
@@ -4604,29 +4583,8 @@ pub(crate) fn scan_index_manifest_refused(source: &'static str) {
         "scan_index_storage",
         source,
         &serde_json::json!({
-            "scanindex_manifest_unavailable_refused": count,
-        }),
-    );
-}
-
-/// Per-refused-load counter, independent of the repair blocker's episode alarm.
-/// Only fixed causes and numeric counts; never include the originating error.
-pub(crate) fn scan_index_repair_required(
-    source: &str,
-    cause: crate::snapshots::scan_index_health::RepairCause,
-) {
-    static TOTALS: [AtomicU64; crate::snapshots::scan_index_health::RepairCause::COUNT] =
-        [const { AtomicU64::new(0) }; crate::snapshots::scan_index_health::RepairCause::COUNT];
-    let count = TOTALS[cause as usize]
-        .try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)))
-        .unwrap_or_else(|v| v)
-        .saturating_add(1);
-    traversal_point(
-        "scan_index_storage",
-        source,
-        &serde_json::json!({
             "scan_index_repair_required": {
-                "cause": cause.label(), "delta": 1, "count": count,
+                "cause": "state_v2", "delta": 1, "count": count,
             },
         }),
     );

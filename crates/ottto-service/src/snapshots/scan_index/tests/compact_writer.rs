@@ -4,7 +4,6 @@
 // Synthetic fixtures only.
 use crate::snapshots::lenient_decode_tests::raw_slot;
 use crate::snapshots::*;
-use std::io::Cursor;
 
 /// The shape of a live Claude index: per-file entries, fingerprints and
 /// activity.
@@ -42,7 +41,7 @@ fn assert_same_state(actual: &ScanIndex, expected: &ScanIndex, label: &str) {
 }
 
 #[test]
-fn pretty_and_compact_files_decode_identically_through_every_reader() {
+fn pretty_and_compact_serde_keep_the_same_state() {
     // A saved seed carries every save-owned marker, so a public load of
     // either layout settles nothing and re-encodes to the same bytes.
     let scratch = crate::test_scratch::ScratchDir::new("compact-index-readers");
@@ -53,27 +52,10 @@ fn pretty_and_compact_files_decode_identically_through_every_reader() {
     for (layout, bytes) in [("pretty", &pretty), ("compact", &compact)] {
         let path = scratch.as_ref().join(format!("{layout}.json"));
         fs::write(&path, bytes).unwrap();
-        let decoded = [
-            // Plain readers: released serde loaders and the census token reader.
-            ("serde", serde_json::from_slice::<ScanIndex>(bytes).unwrap()),
-            (
-                "census_stream",
-                claude_request_census::decode_index(Cursor::new(bytes)).unwrap(),
-            ),
-            // Streaming lenient reader: ScanIndex::load and a direct legacy decode probe.
-            ("load", ScanIndex::load(&path).unwrap()),
-            (
-                "legacy_decode",
-                lenient_decode::read_file(File::open(&path).unwrap(), "cas", "unattributed")
-                    .unwrap(),
-            ),
-        ];
-        for (reader, decoded) in decoded {
-            let label = format!("{layout}/{reader}");
-            assert_same_state(&decoded, &index, &label);
-            assert!(decoded.decode_holds.is_empty(), "{label}");
-            assert_eq!(serde_json::to_vec(&decoded).unwrap(), compact, "{label}");
-        }
+        let decoded: ScanIndex = serde_json::from_slice(bytes).unwrap();
+        assert_same_state(&decoded, &index, layout);
+        assert!(decoded.decode_holds.is_empty(), "{layout}");
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), compact, "{layout}");
         assert_eq!(&fs::read(&path).unwrap(), bytes);
         let mut unbound = ScanIndex::load(&path).unwrap();
         assert_eq!(
@@ -88,35 +70,20 @@ fn pretty_and_compact_files_decode_identically_through_every_reader() {
 }
 
 #[test]
-fn held_slots_cross_both_layouts_and_save_counts_the_written_bytes() {
-    let scratch = crate::test_scratch::ScratchDir::new("compact-index-held");
-    let path = scratch.as_ref().join("index.json");
+fn held_slots_preserve_raw_lexemes_across_native_save() {
     let seed = synthetic_index(16);
-    let mut value = serde_json::to_value(&seed).unwrap();
-    value["files"]["held-opaque"] = serde_json::json!({"unknown": "x".repeat(64 * 1024)});
-    for (layout, bytes) in [
-        ("pretty", serde_json::to_vec_pretty(&value).unwrap()),
-        ("compact", serde_json::to_vec(&value).unwrap()),
+    let bad = serde_json::json!({"unknown": "x".repeat(64 * 1024)});
+    for (layout, original) in [
+        ("pretty", serde_json::to_string_pretty(&bad).unwrap()),
+        ("compact", serde_json::to_string(&bad).unwrap()),
     ] {
-        let original = raw_slot(&bytes, "files", "held-opaque");
-        fs::write(&path, &bytes).unwrap();
-        let streamed =
-            lenient_decode::read_file(File::open(&path).unwrap(), "cas", "unattributed").unwrap();
-        let loaded = ScanIndex::load(&path).unwrap();
-        for (reader, decoded) in [("legacy_decode", &streamed), ("load", &loaded)] {
-            let label = format!("{layout}/{reader}");
-            assert!(decoded.decode_holds_file("held-opaque"), "{label}");
-            assert!(
-                decoded.decode_holds.same_as(&loaded.decode_holds),
-                "{label}"
-            );
-            assert_eq!(
-                decoded.decode_holds.held_bytes(),
-                loaded.decode_holds.held_bytes(),
-                "{label}"
-            );
-            assert_same_state(decoded, &seed, &label);
-        }
+        let mut loaded = seed.clone();
+        e2_pipeline_scan_fixture::attach_raw_for_test(
+            &mut loaded,
+            "files",
+            "held-opaque",
+            &original,
+        );
         let native = crate::test_scratch::ScratchDir::canonical("held-layout-native");
         let (session, mut routed) = state_v2::money_test_support::ColdSession::publish(
             scan_index_persistence::Source::Claude,
@@ -125,6 +92,14 @@ fn held_slots_cross_both_layouts_and_save_counts_the_written_bytes() {
         );
         let restarted = session.save_reload(&mut routed);
         assert!(restarted.decode_holds.same_as(&loaded.decode_holds));
+        assert!(restarted.decode_holds_file("held-opaque"), "{layout}");
+        assert_eq!(
+            restarted.decode_holds.held_bytes(),
+            loaded.decode_holds.held_bytes(),
+            "{layout}"
+        );
+        loaded.generation = routed.generation;
+        assert_same_state(&restarted, &loaded, layout);
         let saved = serde_json::to_vec(&restarted).unwrap();
         assert_eq!(raw_slot(&saved, "files", "held-opaque"), original);
         assert_eq!(restarted.files.len(), loaded.files.len());

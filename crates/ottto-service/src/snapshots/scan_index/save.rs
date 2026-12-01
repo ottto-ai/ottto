@@ -26,8 +26,6 @@ impl ScanIndex {
         let _save_window = state_v2::state_v2_growth_retention_active(self)
             .then(|| state_v2::telemetry::Window::begin("save"))
             .flatten();
-        self.require_persistence_available()?;
-        lenient_decode::retain_persistence_claims(self);
         if !claim_only {
             self.prune_claude_money_births(sampled_scan::now_seconds());
         }
@@ -100,10 +98,6 @@ impl ScanIndex {
         window_start: &str,
         window_end: &str,
     ) -> Result<SnapshotSourceManifest> {
-        if !self.persistence_available() {
-            crate::local_resource_diagnostics::scan_index_manifest_refused(source.api_slug());
-            return Err(anyhow::anyhow!("scan_index_map_unavailable"));
-        }
         let window_start_at = OffsetDateTime::parse(window_start, &Rfc3339)
             .context("parse snapshot manifest window start")?;
         let window_end_at = OffsetDateTime::parse(window_end, &Rfc3339)
@@ -278,16 +272,6 @@ impl ScanIndex {
             own.growth_claim_context = state.growth_claim_context.clone();
         } else {
             self.v2 = None;
-        }
-        self.persistence_root = committed.persistence_root.clone();
-        self.persistence_controls = committed.persistence_controls.clone();
-        self.persistence_unavailable = std::array::from_fn(|i| {
-            self.persistence_unavailable[i].or(committed.persistence_unavailable[i])
-        });
-        if !self.persistence_available() {
-            if let Some((_, root)) = &mut self.persistence_root {
-                *root = root.unavailable();
-            }
         }
     }
 }
