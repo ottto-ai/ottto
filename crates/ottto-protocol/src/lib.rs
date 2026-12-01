@@ -5171,52 +5171,231 @@ mod tests {
         );
     }
 
+    /// Each command and client kind parses from its request wire form in a base-protocol envelope.
     #[test]
-    fn setup_answer_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_setup_answer",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "companion_app",
-            "command": "setup_answer",
-            "source": "pi",
-            "answer_type": "skip_source"
-        }))
-        .expect("setup answer request");
-
-        assert_eq!(request.request_id, "req_setup_answer");
-        assert_eq!(request.client_kind, Some(LocalClientKind::CompanionApp));
-        assert_eq!(
-            request.command,
-            LocalControlCommand::SetupAnswer {
-                source: SourceKind::Pi,
-                answer_type: "skip_source".to_string(),
-                api_base_url: None,
-            }
-        );
-    }
-
-    #[test]
-    fn setup_action_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_setup_action",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "companion_app",
-            "command": "setup_action",
-            "source": "codex",
-            "action_type": "install_source"
-        }))
-        .expect("setup action request");
-
-        assert_eq!(request.request_id, "req_setup_action");
-        assert_eq!(request.client_kind, Some(LocalClientKind::CompanionApp));
-        assert_eq!(
-            request.command,
-            LocalControlCommand::SetupAction {
-                source: SourceKind::Codex,
-                action_type: "install_source".to_string(),
-                api_base_url: None,
-            }
-        );
+    fn commands_parse_from_request_wire() {
+        let rows = [
+            (
+                LocalClientKind::CompanionApp,
+                serde_json::json!({
+                    "client_kind": "companion_app",
+                    "command": "setup_answer",
+                    "source": "pi",
+                    "answer_type": "skip_source"
+                }),
+                LocalControlCommand::SetupAnswer {
+                    source: SourceKind::Pi,
+                    answer_type: "skip_source".to_string(),
+                    api_base_url: None,
+                },
+            ),
+            (
+                LocalClientKind::CompanionApp,
+                serde_json::json!({
+                    "client_kind": "companion_app",
+                    "command": "setup_action",
+                    "source": "codex",
+                    "action_type": "install_source"
+                }),
+                LocalControlCommand::SetupAction {
+                    source: SourceKind::Codex,
+                    action_type: "install_source".to_string(),
+                    api_base_url: None,
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "agent_context",
+                    "query": {
+                        "days": 14,
+                        "range": "last_7_days",
+                        "timezone": "America/New_York",
+                        "source": "codex",
+                        "machine_id": "otm_test",
+                        "source_plan_profile_id": "018fe251-b6f3-7cc8-9f82-01a76449d111",
+                        "max_tokens": 4000,
+                        "all_machines": false
+                    }
+                }),
+                LocalControlCommand::AgentContext {
+                    query: AgentContextQuery {
+                        days: Some(14),
+                        range: Some("last_7_days".to_string()),
+                        start_date: None,
+                        end_date: None,
+                        timezone: Some("America/New_York".to_string()),
+                        source: Some("codex".to_string()),
+                        machine_id: Some("otm_test".to_string()),
+                        source_plan_profile_id: Some(
+                            "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string(),
+                        ),
+                        max_tokens: Some(4000),
+                        all_machines: false,
+                    },
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "agent_costs",
+                    "query": {
+                        "days": 14,
+                        "range": "last_7_days",
+                        "timezone": "America/New_York",
+                        "source": "codex",
+                        "machine_id": "otm_test",
+                        "source_plan_profile_id": "018fe251-b6f3-7cc8-9f82-01a76449d111",
+                        "bucket": "day",
+                        "mode": "full",
+                        "all_machines": false
+                    }
+                }),
+                LocalControlCommand::AgentCosts {
+                    query: AgentCostsQuery {
+                        days: Some(14),
+                        range: Some("last_7_days".to_string()),
+                        start_date: None,
+                        end_date: None,
+                        timezone: Some("America/New_York".to_string()),
+                        source: Some("codex".to_string()),
+                        machine_id: Some("otm_test".to_string()),
+                        source_plan_profile_id: Some(
+                            "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string(),
+                        ),
+                        bucket: Some("day".to_string()),
+                        mode: Some("full".to_string()),
+                        all_machines: false,
+                        dimensions: None,
+                        daily: false,
+                    },
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "agent_sessions",
+                    "query": {
+                        "limit": 25,
+                        "range": "today",
+                        "source": "claude_code",
+                        "model": "claude-opus-4-8",
+                        "machine_id": "otm_test",
+                        "sort_by": "cost",
+                        "sort_dir": "desc",
+                        "search": "expensive",
+                        "all_machines": false
+                    }
+                }),
+                LocalControlCommand::AgentSessions {
+                    query: AgentSessionsQuery {
+                        limit: Some(25),
+                        range: Some("today".to_string()),
+                        source: Some("claude_code".to_string()),
+                        model: Some("claude-opus-4-8".to_string()),
+                        machine_id: Some("otm_test".to_string()),
+                        sort_by: Some("cost".to_string()),
+                        sort_dir: Some("desc".to_string()),
+                        search: Some("expensive".to_string()),
+                        all_machines: false,
+                        ..AgentSessionsQuery::default()
+                    },
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "agent_recommendations"
+                }),
+                LocalControlCommand::AgentRecommendations {
+                    query: AgentRecommendationsQuery::default(),
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "agent_provider_impact",
+                    "query": {
+                        "date_from": "2026-06-01",
+                        "date_to": "2026-06-08",
+                        "provider": "openai",
+                        "app": "codex",
+                        "kind": "quota",
+                        "confidence": "high",
+                        "impact_priority": "critical",
+                        "status": "verified",
+                        "q": "subscription",
+                        "limit": 25
+                    }
+                }),
+                LocalControlCommand::AgentProviderImpact {
+                    query: AgentProviderImpactQuery {
+                        date_from: Some("2026-06-01".to_string()),
+                        date_to: Some("2026-06-08".to_string()),
+                        provider: Some("openai".to_string()),
+                        app: Some("codex".to_string()),
+                        kind: Some("quota".to_string()),
+                        confidence: Some("high".to_string()),
+                        impact_priority: Some("critical".to_string()),
+                        status: Some("verified".to_string()),
+                        q: Some("subscription".to_string()),
+                        limit: Some(25),
+                    },
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "auth_complete_pending",
+                    "claim_code": "claim_123"
+                }),
+                LocalControlCommand::AuthCompletePending {
+                    claim_code: "claim_123".to_string(),
+                },
+            ),
+            (
+                LocalClientKind::CompanionApp,
+                serde_json::json!({
+                    "client_kind": "companion_app",
+                    "command": "auth_switch_account",
+                    "claim_code": "claim_123"
+                }),
+                LocalControlCommand::AuthSwitchAccount {
+                    claim_code: "claim_123".to_string(),
+                },
+            ),
+            (
+                LocalClientKind::Cli,
+                serde_json::json!({
+                    "client_kind": "cli",
+                    "command": "verify",
+                    "source": "codex"
+                }),
+                LocalControlCommand::Verify {
+                    source: SourceKind::Codex,
+                    repair: false,
+                },
+            ),
+        ];
+        for (client_kind, fields, command) in rows {
+            let mut wire = serde_json::json!({
+                "request_id": "req_wire",
+                "protocol_version": PROTOCOL_VERSION,
+            });
+            let object = wire.as_object_mut().expect("envelope object");
+            object.extend(fields.as_object().expect("command fields").clone());
+            let request: LocalControlRequest =
+                serde_json::from_value(wire).unwrap_or_else(|error| panic!("{fields}: {error}"));
+            assert_eq!(request.request_id, "req_wire");
+            assert_eq!(request.client_kind, Some(client_kind));
+            assert_eq!(request.command, command);
+        }
     }
 
     /// [format] The Companion's Pause/Resume command: exact wire JSON.
@@ -6604,231 +6783,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_agent_context",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "agent_context",
-            "query": {
-                "days": 14,
-                "range": "last_7_days",
-                "timezone": "America/New_York",
-                "source": "codex",
-                "machine_id": "otm_test",
-                "source_plan_profile_id": "018fe251-b6f3-7cc8-9f82-01a76449d111",
-                "max_tokens": 4000,
-                "all_machines": false
-            }
-        }))
-        .expect("agent context request");
-
-        assert_eq!(request.request_id, "req_agent_context");
-        assert_eq!(request.client_kind, Some(LocalClientKind::Cli));
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AgentContext {
-                query: AgentContextQuery {
-                    days: Some(14),
-                    range: Some("last_7_days".to_string()),
-                    start_date: None,
-                    end_date: None,
-                    timezone: Some("America/New_York".to_string()),
-                    source: Some("codex".to_string()),
-                    machine_id: Some("otm_test".to_string()),
-                    source_plan_profile_id: Some(
-                        "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string()
-                    ),
-                    max_tokens: Some(4000),
-                    all_machines: false,
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn agent_costs_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_agent_costs",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "agent_costs",
-            "query": {
-                "days": 14,
-                "range": "last_7_days",
-                "timezone": "America/New_York",
-                "source": "codex",
-                "machine_id": "otm_test",
-                "source_plan_profile_id": "018fe251-b6f3-7cc8-9f82-01a76449d111",
-                "bucket": "day",
-                "mode": "full",
-                "all_machines": false
-            }
-        }))
-        .expect("agent costs request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AgentCosts {
-                query: AgentCostsQuery {
-                    days: Some(14),
-                    range: Some("last_7_days".to_string()),
-                    start_date: None,
-                    end_date: None,
-                    timezone: Some("America/New_York".to_string()),
-                    source: Some("codex".to_string()),
-                    machine_id: Some("otm_test".to_string()),
-                    source_plan_profile_id: Some(
-                        "018fe251-b6f3-7cc8-9f82-01a76449d111".to_string()
-                    ),
-                    bucket: Some("day".to_string()),
-                    mode: Some("full".to_string()),
-                    all_machines: false,
-                    dimensions: None,
-                    daily: false,
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn agent_sessions_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_agent_sessions",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "agent_sessions",
-            "query": {
-                "limit": 25,
-                "range": "today",
-                "source": "claude_code",
-                "model": "claude-opus-4-8",
-                "machine_id": "otm_test",
-                "sort_by": "cost",
-                "sort_dir": "desc",
-                "search": "expensive",
-                "all_machines": false
-            }
-        }))
-        .expect("agent sessions request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AgentSessions {
-                query: AgentSessionsQuery {
-                    limit: Some(25),
-                    range: Some("today".to_string()),
-                    source: Some("claude_code".to_string()),
-                    model: Some("claude-opus-4-8".to_string()),
-                    machine_id: Some("otm_test".to_string()),
-                    sort_by: Some("cost".to_string()),
-                    sort_dir: Some("desc".to_string()),
-                    search: Some("expensive".to_string()),
-                    all_machines: false,
-                    ..AgentSessionsQuery::default()
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn agent_recommendations_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_agent_recommendations",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "agent_recommendations"
-        }))
-        .expect("agent recommendations request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AgentRecommendations {
-                query: AgentRecommendationsQuery::default()
-            }
-        );
-    }
-
-    #[test]
-    fn agent_provider_impact_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_agent_provider_impact",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "agent_provider_impact",
-            "query": {
-                "date_from": "2026-06-01",
-                "date_to": "2026-06-08",
-                "provider": "openai",
-                "app": "codex",
-                "kind": "quota",
-                "confidence": "high",
-                "impact_priority": "critical",
-                "status": "verified",
-                "q": "subscription",
-                "limit": 25
-            }
-        }))
-        .expect("agent provider impact request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AgentProviderImpact {
-                query: AgentProviderImpactQuery {
-                    date_from: Some("2026-06-01".to_string()),
-                    date_to: Some("2026-06-08".to_string()),
-                    provider: Some("openai".to_string()),
-                    app: Some("codex".to_string()),
-                    kind: Some("quota".to_string()),
-                    confidence: Some("high".to_string()),
-                    impact_priority: Some("critical".to_string()),
-                    status: Some("verified".to_string()),
-                    q: Some("subscription".to_string()),
-                    limit: Some(25),
-                }
-            }
-        );
-    }
-
-    #[test]
-    fn auth_complete_pending_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_auth_complete_pending",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "auth_complete_pending",
-            "claim_code": "claim_123"
-        }))
-        .expect("auth complete pending request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AuthCompletePending {
-                claim_code: "claim_123".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn auth_switch_account_command_round_trips() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_auth_switch_account",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "companion_app",
-            "command": "auth_switch_account",
-            "claim_code": "claim_123"
-        }))
-        .expect("auth switch account request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::AuthSwitchAccount {
-                claim_code: "claim_123".to_string()
-            }
-        );
-    }
-
-    #[test]
     fn auth_reset_defaults_to_cloud_first() {
         let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
             "request_id": "req_auth_reset",
@@ -6892,26 +6846,6 @@ mod tests {
             LocalControlCommand::AuthReset {
                 local_only: true,
                 forget_installation: true,
-            }
-        );
-    }
-
-    #[test]
-    fn verify_command_defaults_repair_to_false() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_verify_legacy",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "cli",
-            "command": "verify",
-            "source": "codex"
-        }))
-        .expect("legacy verify request");
-
-        assert_eq!(
-            request.command,
-            LocalControlCommand::Verify {
-                source: SourceKind::Codex,
-                repair: false,
             }
         );
     }
