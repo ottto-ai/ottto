@@ -641,18 +641,24 @@ pub(super) fn begin_run_health(
 
 /// Start this slot's run: `None` when it already started. The start is saved
 /// before any reading, with the day's whole full-read budget marked spent;
-/// the run's end saves what it really spent. A run that dies first leaves
-/// the day's later runs no full reads, never a second budget. `last_run_day`
+/// a run that reaches its end saves the budget it granted. A run that dies
+/// first leaves the day's later runs no full reads, never a second budget. `last_run_day`
 /// is still written, so a build with the once-a-day gate runs no more that
 /// day.
 pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRecord>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
-    let mut record = read_json::<RunRecord>(&path)
-        .ok()
-        .flatten()
-        .filter(|record| record.schema == STATE_SCHEMA)
-        .unwrap_or_default();
+    let mut record = match read_json::<RunRecord>(&path) {
+        Ok(None) => RunRecord::default(),
+        Ok(Some(record)) if record.schema == STATE_SCHEMA => record,
+        // A record that does not read may hold today's spend: count the
+        // day's budget as spent rather than grant a second one.
+        _ => RunRecord {
+            repair_day: today,
+            repair_used: REPAIR_BYTES_PER_DAY,
+            ..RunRecord::default()
+        },
+    };
     let slot = run_slot(now.unix_timestamp());
     if record
         .last_run_started

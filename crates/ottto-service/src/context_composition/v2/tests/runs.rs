@@ -627,12 +627,6 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
         (later.last_run_day, later.repair_day, later.repair_used),
         (Some(day), day, 123)
     );
-    // That run died before saving what it spent: the day's last slot gets no
-    // full reads, never a second budget.
-    let last = begin_run(&env.state, now + time::Duration::hours(16))
-        .unwrap()
-        .unwrap();
-    assert_eq!(last.repair_used, REPAIR_BYTES_PER_DAY);
     let loaded = begin_run(&env.state, now + time::Duration::days(1))
         .unwrap()
         .unwrap();
@@ -647,6 +641,65 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
         assert!(saved.get(key).is_none());
     }
     env.cleanup();
+}
+
+/// The previous release's gate (one run per UTC day) over the saved run
+/// record: whether it would start another run on `today`.
+fn previous_release_runs(dir: &Path, today: Day) -> bool {
+    let record: super::super::checkpoint::RunRecord =
+        super::super::checkpoint::read_json(&dir.join("run.json"))
+            .unwrap()
+            .unwrap_or_default();
+    !(record.schema == STATE_SCHEMA && record.last_run_day.is_some_and(|day| day >= today))
+}
+
+/// [regress] A run killed before it saved its spend leaves the day's later
+/// runs no full reads, never a second budget; the next day has the whole
+/// budget. The previous release reads what this build saved and runs no
+/// more that day.
+#[test]
+fn killed_run_leaves_no_second_budget_and_the_previous_release_waits() {
+    let dir = scratch("composition-killed-run");
+    let midnight = base_now();
+    let day = day_of(midnight.date());
+    let at = |hours: i64| midnight + time::Duration::hours(hours);
+    let path = dir.join("run.json");
+    let first = begin_run(&dir, at(0)).unwrap().unwrap();
+    assert_eq!(first.repair_used, 0);
+    // Killed before its end: saved are the start and the whole budget.
+    let saved: super::super::checkpoint::RunRecord =
+        super::super::checkpoint::read_json(&path).unwrap().unwrap();
+    assert_eq!(
+        (
+            saved.last_run_started,
+            saved.last_run_day,
+            saved.repair_used
+        ),
+        (
+            Some(at(0).unix_timestamp()),
+            Some(day),
+            REPAIR_BYTES_PER_DAY
+        )
+    );
+    assert!(!previous_release_runs(&dir, day));
+    // The next slot runs with no full-read budget left.
+    let mut next = begin_run(&dir, at(8)).unwrap().unwrap();
+    assert_eq!(next.repair_used, REPAIR_BYTES_PER_DAY);
+    // A run that ends saves its real spend; the next slot gets the rest.
+    next.repair_used = 100;
+    super::super::checkpoint::write_json(&path, &next).unwrap();
+    assert_eq!(begin_run(&dir, at(16)).unwrap().unwrap().repair_used, 100);
+    // The next day has the whole budget.
+    assert_eq!(begin_run(&dir, at(24)).unwrap().unwrap().repair_used, 0);
+    assert!(!previous_release_runs(&dir, day + 1));
+    assert!(previous_release_runs(&dir, day + 2));
+    // A record that does not read counts the day's budget as spent.
+    fs::write(&path, b"not json").unwrap();
+    assert_eq!(
+        begin_run(&dir, at(32)).unwrap().unwrap().repair_used,
+        REPAIR_BYTES_PER_DAY
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// [behaviour] The run gate allows one run per 8-hour UTC slot: three a day,
