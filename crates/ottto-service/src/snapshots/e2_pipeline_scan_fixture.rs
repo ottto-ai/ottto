@@ -1219,7 +1219,7 @@ pub(crate) fn owe_claimed_growth(
         .canonicalize()
         .unwrap()
         .join(format!("claude_code-growth-{paced}-scan-index.json"));
-    let published = publish_state_v2_for_test(&seed, &store, br#"{"generation":0}"#);
+    let published = publish_state_v2_for_test(&seed, &store);
     assert_eq!(
         sampled_audit::growth_full_paced(&published, &local_index_key(path), now),
         paced

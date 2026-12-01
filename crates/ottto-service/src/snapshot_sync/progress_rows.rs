@@ -668,8 +668,10 @@ impl SnapshotUploadProgress {
         witness: SnapshotQuarantineWitness,
     ) -> Result<Self> {
         let index_path = fixture_index_path(path)?;
-        let index =
-            crate::snapshots::e2_pipeline_scan_fixture::open_route_for_test(&index_path, Some(&witness))?;
+        let index = crate::snapshots::e2_pipeline_scan_fixture::open_route_for_test(
+            &index_path,
+            Some(&witness),
+        )?;
         Self::load_for_index(&index, &index_path, path, namespace, witness)
     }
 

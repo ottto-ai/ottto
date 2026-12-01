@@ -4665,13 +4665,7 @@ fn retained_growth_identity_failure_cannot_suppress_another_sessions_request() {
             let parent = scratch.join("snapshots/destinations").join("a".repeat(64));
             fs::create_dir_all(&parent).unwrap();
             let index_path = parent.join("claude_code-identity-scan-index.json");
-            let progress = br#"{"generation":0}"#;
-            crate::snapshot_sync::with_state_v2_progress_lock(&index_path, |p| {
-                ottto_core::write_owner_only_file_atomic(p, progress).map_err(Into::into)
-            })
-            .unwrap();
-            let mut index =
-                crate::snapshots::publish_state_v2_for_test(&index, &index_path, progress);
+            let mut index = crate::snapshots::publish_state_v2_for_test(&index, &index_path);
             assert!(crate::snapshots::sampled_audit::growth_active(&index));
             assert!(index.v2().growth_retention.contains_key(&key));
             let debt = index.v2().growth_retention.clone();
