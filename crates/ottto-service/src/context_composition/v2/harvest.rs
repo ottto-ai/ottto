@@ -6,10 +6,11 @@
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
 //! size when granted, and the rest wait for a later day (counted). A run
-//! that starts with the day's whole budget reads one file larger than it
-//! whole (the longest unread first, the agents taking turns by day), and
-//! nothing more is read in full that day. A run stops at `RUN_WALL_CAP`; each
-//! scope commits on its own, so a cut run never counts anything twice.
+//! that starts with the day's whole budget admits one file larger than it
+//! for a full read (the one read longest ago first, the agents taking turns
+//! by day), and admits no other full read after it that day. A run stops at
+//! `RUN_WALL_CAP`, and a read it cuts continues forward later; each scope
+//! commits on its own, so a cut run never counts anything twice.
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
@@ -547,6 +548,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
         repair_budget: REPAIR_BYTES_PER_DAY,
         large_turn: large_turn(today, record.repair_used),
+        large_set_aside: None,
     };
     for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
         // The day's agent read first without taking its turn: the other may.
@@ -910,6 +912,9 @@ pub(super) struct Run<'a> {
     /// this run (`large_turn`, then the other agent if the day's agent read
     /// first and took none); none once one is granted.
     pub(super) large_turn: Option<Source>,
+    /// While a file larger than the budget is admitted: the balance its
+    /// grant set aside, given back only if that read is canceled.
+    pub(super) large_set_aside: Option<u64>,
     pub(super) start_verdicts: crate::snapshots::start_verdict_store::Verdicts,
 }
 
@@ -1996,10 +2001,10 @@ fn finish(stats: &mut SourceStats, started: Instant, cpu_started: Option<u64>) {
 }
 
 /// Grant a full read from the budget: read it now or wait. A file larger
-/// than the whole day's budget is read whole when its agent has the run's
-/// turn (`Run::large_turn`), even after smaller grants, and ends the day's
-/// full reads. A day's first run always starts with the whole budget, so
-/// such a file waits but is never skipped.
+/// than the whole day's budget is admitted when its agent has the run's turn
+/// (`Run::large_turn`), even after smaller grants, and no other full read is
+/// admitted after it that day. A day's first run starts with the whole budget
+/// (unless its run record did not read), so such a file is never skipped.
 pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, source: Source, size: u64) -> Mode {
     if size <= run.repair_left {
         run.repair_left -= size;
@@ -2007,12 +2012,26 @@ pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, source: Source, size
     }
     if size > run.repair_budget && run.large_turn == Some(source) {
         run.large_turn = None;
+        run.large_set_aside = Some(run.repair_left);
         run.repair_left = 0;
         return Mode::Full;
     }
     stats.repair_waiting += 1;
     stats.repair_waiting_bytes += size;
     Mode::Forward
+}
+
+/// Give back a full read granted `size` bytes that is canceled before it
+/// reads. A file larger than the budget gives back its agent's turn and the
+/// balance it set aside; once one is admitted, the run gives no other full
+/// read back, so the day stays spent.
+pub(super) fn cancel_grant(run: &mut Run, source: Source, size: u64) {
+    if size > run.repair_budget {
+        run.repair_left += run.large_set_aside.take().unwrap_or(0);
+        run.large_turn = Some(source);
+    } else if run.large_set_aside.is_none() {
+        run.repair_left += size;
+    }
 }
 
 /// Wait only before an opening is first classified. A missing verdict may
@@ -2450,11 +2469,8 @@ fn read_file(
         }
         checkpoint.compact();
         if mode == Mode::Full {
-            // A file larger than the budget gives back its turn, not bytes.
-            match reserved.take() {
-                Some(size) if size > run.repair_budget => run.large_turn = Some(source),
-                Some(size) => run.repair_left += size,
-                None => {}
+            if let Some(size) = reserved.take() {
+                cancel_grant(run, source, size);
             }
         }
         mode = Mode::RestartAtEnd;

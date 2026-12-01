@@ -1,10 +1,10 @@
 //! Full reads: a file rewritten in place waits for the repair budget, one
-//! larger than the whole budget is read whole by a run that starts with the
+//! larger than the whole budget is admitted by a run that starts with the
 //! whole budget, and a full read an earlier build's install left waiting
 //! starts at its file's current end instead (none of those bytes is counted).
 
 use super::super::checkpoint::{file_identity, stamp, write_packed};
-use super::super::harvest::{grant, index_path, large_turn, Mode};
+use super::super::harvest::{cancel_grant, grant, index_path, large_turn, Mode};
 use super::*;
 
 /// Rewrite `path` in place with `records` (a new inode), modified `ago`
@@ -304,8 +304,9 @@ fn full_reads_stop_at_their_granted_end() {
 
 /// [regress] The sources share one run's budget, so the source read first can
 /// take part of it. A larger-than-budget file is still read whole when its
-/// agent has the run's turn; the agents take turns by UTC day; a run that
-/// starts with part of the day's budget spent leaves it waiting.
+/// agent has the run's turn; the agents take turns by UTC day; once it is
+/// admitted the day stays spent; a run that starts with part of the day's
+/// budget spent leaves it waiting.
 #[test]
 fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
     fn run(resolver: &mut FolderResolver, repair_left: u64) -> Run<'_> {
@@ -318,6 +319,7 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
             repair_left,
             repair_budget: 100,
             large_turn: (repair_left == 100).then_some(Source::Claude),
+            large_set_aside: None,
         }
     }
     let today = day_of(base_now().date());
@@ -326,38 +328,40 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
     assert_eq!(large_turn(today, 1), None);
     let mut resolver = FolderResolver::default();
     let mut stats = SourceStats::default();
+    let mut grants = |run: &mut Run<'_>, sizes: &[(Source, u64)]| -> Vec<Mode> {
+        sizes
+            .iter()
+            .map(|&(source, size)| grant(run, &mut stats, source, size))
+            .collect()
+    };
+    let (claude, codex) = (Source::Claude, Source::Codex);
+    let (full, wait) = (Mode::Full, Mode::Forward);
     let mut day_start = run(&mut resolver, 100);
+    // Not Codex's turn; Claude's larger file is read after Codex took 40;
+    // then nothing more in full that day.
+    let modes = [
+        (codex, 40),
+        (codex, 150),
+        (claude, 150),
+        (claude, 200),
+        (claude, 1),
+    ];
     assert_eq!(
-        grant(&mut day_start, &mut stats, Source::Codex, 40),
-        Mode::Full
+        grants(&mut day_start, &modes),
+        [full, wait, full, wait, wait]
     );
-    // Not this agent's turn: it waits.
-    assert_eq!(
-        grant(&mut day_start, &mut stats, Source::Codex, 150),
-        Mode::Forward
-    );
-    assert_eq!(
-        grant(&mut day_start, &mut stats, Source::Claude, 150),
-        Mode::Full
-    );
-    // One larger file a run, and nothing more in full that day.
-    assert_eq!(
-        grant(&mut day_start, &mut stats, Source::Claude, 200),
-        Mode::Forward
-    );
-    assert_eq!(
-        grant(&mut day_start, &mut stats, Source::Claude, 1),
-        Mode::Forward
-    );
+    // A canceled smaller read gives nothing back while a larger one is
+    // admitted; a canceled larger read gives back its turn and the 60 left.
+    cancel_grant(&mut day_start, codex, 40);
+    assert_eq!(day_start.repair_left, 0);
+    cancel_grant(&mut day_start, claude, 150);
+    assert_eq!(day_start.repair_left, 60);
+    assert_eq!(grants(&mut day_start, &[(claude, 200)]), [full]);
     assert_eq!(day_start.repair_left, 0);
     let mut later = run(&mut resolver, 60);
     assert_eq!(
-        grant(&mut later, &mut stats, Source::Claude, 150),
-        Mode::Forward
-    );
-    assert_eq!(
-        grant(&mut later, &mut stats, Source::Claude, 60),
-        Mode::Full
+        grants(&mut later, &[(claude, 150), (claude, 60)]),
+        [wait, full]
     );
     assert_eq!(stats.repair_waiting, 4);
 }

@@ -813,6 +813,7 @@ impl Env {
             repair_left,
             repair_budget,
             large_turn: (repair_left == repair_budget && repair_budget > 0).then_some(source),
+            large_set_aside: None,
         };
         let target = capture.map(|capture| UploadTarget {
             uploader: capture,
@@ -1135,6 +1136,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             repair_left: 0,
             repair_budget: REPAIR_BYTES_PER_DAY,
             large_turn: None,
+            large_set_aside: None,
             start_verdicts: Default::default(),
         };
         let stats = run_source(&mut run, source, std::slice::from_ref(&env.root), None);
@@ -1882,6 +1884,7 @@ fn scope_key_is_stable_across_worktrees() {
             repair_left: REPAIR_BYTES_PER_DAY,
             repair_budget: REPAIR_BYTES_PER_DAY,
             large_turn: Some(Source::Claude),
+            large_set_aside: None,
         };
         run_source(
             &mut run,
@@ -2354,6 +2357,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
             repair_left: REPAIR_BYTES_PER_DAY,
             repair_budget: REPAIR_BYTES_PER_DAY,
             large_turn: Some(Source::Claude),
+            large_set_aside: None,
         };
         run_source(&mut run, Source::Claude, std::slice::from_ref(&root), None)
     };
