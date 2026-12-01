@@ -7,20 +7,16 @@ use crate::agent_status::billing_identity_hash;
 use crate::agent_status::bounded_claude_collection_timestamp;
 use crate::agent_status::claude_credit_pools;
 use crate::agent_status::claude_oauth_usage_serve_gate_seconds;
-use crate::agent_status::claude_slot_owner_rule;
 use crate::agent_status::claude_strong_oauth_identity_hashes;
-use crate::agent_status::claude_worker_diagnostic_message;
 use crate::agent_status::home_dir;
 use crate::agent_status::normalize_plan_type;
 use crate::agent_status::plan_observation_from_snapshot_account;
 use crate::agent_status::projected_claude_anchor_health;
 use crate::agent_status::read_claude_cli_oauth_account;
 use crate::agent_status::read_persisted_claude_slot_collection_state;
-use crate::agent_status::read_registered_claude_slot_locally;
 use crate::agent_status::rfc3339_from_unix_seconds;
 use crate::agent_status::supported_capability;
 use crate::agent_status::unsupported_account;
-use crate::agent_status::upkeep_state_diagnostic;
 use crate::agent_status::AgentAccountStatus;
 use crate::agent_status::AgentCreditBalance;
 use crate::agent_status::AgentDiagnosticSeverity;
@@ -44,14 +40,12 @@ use crate::agent_status::ClaudeConfigSlotCollectionStateV1;
 use crate::agent_status::ClaudeConfigSlotCollectionStatusV1;
 use crate::agent_status::ClaudeConfigSlotDescriptorV1;
 use crate::agent_status::ClaudeConfigSlotDiagnosticCodeV1;
-use crate::agent_status::ClaudeConfigSlotDiagnosticV1;
 use crate::agent_status::ClaudeConfigSlotQuotaSnapshotStateV1;
 use crate::agent_status::ClaudeConfigSlotQuotaSnapshotV1;
 use crate::agent_status::ClaudeConfigSlotUpkeepResultV1;
 use crate::agent_status::ClaudeOAuthUsage;
 use crate::agent_status::ClaudeQuotaAccessState;
 use crate::agent_status::ClaudeSlotAccountBinding;
-use crate::agent_status::ClaudeSlotOwnerRule;
 use crate::agent_status::ClaudeSlotProbeFailure;
 use crate::agent_status::ClaudeStrongBinding;
 use crate::agent_status::ClaudeTokenOwner;
@@ -60,7 +54,6 @@ use crate::agent_status::OffsetDateTime;
 use crate::agent_status::ResolvedClaudeSlot;
 use crate::agent_status::Rfc3339;
 use crate::agent_status::SourceKind;
-use crate::agent_status::TimeDuration;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_CACHE_MAX_AGE_SECONDS;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_RATE_LIMITED_CODE;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_RATE_LIMITED_SAVED_RESETS_MESSAGE;
@@ -152,9 +145,6 @@ pub(in crate::agent_status) fn safe_claude_slot_check_diagnostics(
                     "The local quota circuit is open after repeated failures."
                 }
             }
-            code if claude_worker_diagnostic_message(code).is_some() => {
-                claude_worker_diagnostic_message(code).expect("matched closed local worker code")
-            }
             _ => continue,
         };
         let clock = bounded_claude_collection_timestamp(
@@ -162,9 +152,6 @@ pub(in crate::agent_status) fn safe_claude_slot_check_diagnostics(
             OffsetDateTime::now_utc(),
         )
         .and(diagnostic.observed_at.clone());
-        if claude_worker_diagnostic_message(&diagnostic.code).is_some() && clock.is_none() {
-            continue;
-        }
         let mut safe =
             AgentStatusDiagnostic::source(&diagnostic.code, diagnostic.severity.clone(), message)
                 .with_observed_at(clock)
@@ -396,11 +383,8 @@ pub(in crate::agent_status) fn projected_claude_quota_access_state(
             })
         }
         ClaudeConfigSlotCollectionStateV1::RefreshDue
-        | ClaudeConfigSlotCollectionStateV1::StaleAccessToken => Some(
-            claude_blocked_refresh_worker_escalation(status, OffsetDateTime::now_utc())
-                .unwrap_or(ClaudeQuotaAccessState::TemporarilyUnavailable),
-        ),
-        ClaudeConfigSlotCollectionStateV1::ProviderUnavailable
+        | ClaudeConfigSlotCollectionStateV1::StaleAccessToken
+        | ClaudeConfigSlotCollectionStateV1::ProviderUnavailable
         | ClaudeConfigSlotCollectionStateV1::CollectionInProgress
         | ClaudeConfigSlotCollectionStateV1::ConcurrentMutation
         | ClaudeConfigSlotCollectionStateV1::ProbeFailed
@@ -430,110 +414,6 @@ pub(in crate::agent_status) fn projected_claude_quota_access_state(
         | ClaudeConfigSlotCollectionStateV1::DuplicateAccount
         | ClaudeConfigSlotCollectionStateV1::CapacityExceeded => None,
     }
-}
-
-/// Worker outcomes that mean the latest refresh pass for a blocked saved
-/// anchor did not take, as opposed to a pending, paused or successful pass.
-/// `backoff` is included because it only follows a failed attempt for the same
-/// credential expiry; omitting it would make the projection flap between runs.
-pub(in crate::agent_status) const CLAUDE_BLOCKED_REFRESH_FAILURE_WORKER_CODES: &[&str] = &[
-    "claude_slot_worker_expiry_unchanged",
-    "claude_slot_worker_nonzero_exit",
-    "claude_slot_worker_timed_out",
-    "claude_slot_worker_spawn_failed",
-    "claude_slot_worker_credential_unreadable",
-    "claude_slot_worker_probe_failed",
-    "claude_slot_worker_backoff",
-    "claude_slot_worker_reconciliation_refused",
-    "claude_slot_worker_identity_unknown",
-    "claude_slot_worker_identity_credential_unavailable",
-    "claude_slot_worker_identity_mismatch",
-];
-
-/// How long a blocked saved anchor's access may stay expired, with an exact
-/// failed worker receipt, before it stops being presented as temporary.
-pub(in crate::agent_status) const CLAUDE_BLOCKED_REFRESH_ESCALATION_SECONDS: i64 = 24 * 60 * 60;
-
-/// Truthful access state for a saved anchor that collection skips because its
-/// saved access deadline has expired.
-///
-/// The fenced local worker receipt is the only current evidence about that
-/// anchor's real credential. A worker that read a signed-out or expired refresh
-/// grant reports `needs_login`: the saved connection needs sign-in again, not
-/// patience. A refresh that keeps failing for a day is an attention state that
-/// names its worker reason instead of an indefinitely "temporary" one. Any
-/// newer worker pass (refresh, reconciliation) replaces the receipt, so this
-/// never sticks after the credential recovers. Meters and quota clocks are
-/// untouched; this classifies saved-connection health only.
-pub(in crate::agent_status) fn claude_blocked_refresh_worker_escalation(
-    status: &ClaudeConfigSlotCollectionStatusV1,
-    now: OffsetDateTime,
-) -> Option<ClaudeQuotaAccessState> {
-    let receipt = latest_exact_claude_worker_receipt_code(status, now)?;
-    if receipt == "claude_slot_worker_needs_login" {
-        return Some(ClaudeQuotaAccessState::ReconnectRequired);
-    }
-    let expired_long_ago = bounded_claude_collection_timestamp(
-        status.access_expires_at.as_deref(),
-        now - TimeDuration::seconds(CLAUDE_BLOCKED_REFRESH_ESCALATION_SECONDS),
-    )
-    .is_some();
-    (expired_long_ago && CLAUDE_BLOCKED_REFRESH_FAILURE_WORKER_CODES.contains(&receipt.as_str()))
-        .then_some(ClaudeQuotaAccessState::AttentionRequired)
-}
-
-/// Code of the newest exact-binding local worker receipt on one saved slot,
-/// bounded by `now`. Forged, foreign-pair and future receipts are ignored.
-pub(in crate::agent_status) fn latest_exact_claude_worker_receipt_code(
-    status: &ClaudeConfigSlotCollectionStatusV1,
-    now: OffsetDateTime,
-) -> Option<String> {
-    let account = status.account_identifier_hash.as_deref()?;
-    let organization = status.organization_identifier_hash.as_deref()?;
-    safe_claude_slot_check_diagnostics(&status.quota_check_diagnostics, account, organization)
-        .into_iter()
-        .filter(|entry| claude_worker_diagnostic_message(&entry.code).is_some())
-        .filter_map(|entry| {
-            bounded_claude_collection_timestamp(entry.observed_at.as_deref(), now)
-                .map(|clock| (entry.code, clock))
-        })
-        .max_by_key(|(_, clock)| *clock)
-        .map(|(code, _)| code)
-}
-
-/// Saved state for a blocked slot whose newest exact worker pass read a
-/// credential that needs a new sign-in.
-///
-/// The worker's pre-claim `needs_login` describes the slot's actual
-/// credential, but its witness is keyed by that credential's expiry (for a
-/// signed-out credential, often the epoch), so the foreground's exact saved
-/// deadline match never adopts it and the slot stayed `refresh_due`. That
-/// hid both reconnect-required health and the companion's "Sign in again".
-/// The receipt is already fenced to this registration, pair and saved
-/// deadlines with its original clock, and any newer worker pass replaces it.
-/// Only the presented state changes: the saved upkeep result stays
-/// `refresh_due`, so collection keeps queuing the worker and a valid
-/// credential after sign-in reconciles through the existing worker path.
-pub(in crate::agent_status) fn apply_claude_worker_needs_login_state(
-    status: &mut ClaudeConfigSlotCollectionStatusV1,
-    now: OffsetDateTime,
-) {
-    if !matches!(
-        status.state,
-        ClaudeConfigSlotCollectionStateV1::RefreshDue
-            | ClaudeConfigSlotCollectionStateV1::StaleAccessToken
-    ) || latest_exact_claude_worker_receipt_code(status, now).as_deref()
-        != Some("claude_slot_worker_needs_login")
-    {
-        return;
-    }
-    let (state, code, message) =
-        upkeep_state_diagnostic(ClaudeConfigSlotUpkeepResultV1::NeedsLogin);
-    status.state = state;
-    status.diagnostics = vec![ClaudeConfigSlotDiagnosticV1 {
-        code,
-        message: message.to_string(),
-    }];
 }
 
 pub(in crate::agent_status) fn claude_slot_status_carries_meters(
@@ -1121,29 +1001,6 @@ pub(in crate::agent_status) fn claude_slot_approval_unavailable_status(
         );
     }
     status
-}
-
-/// Whether this registered slot's current Claude login is not provably the
-/// account it is approved for, under collection's owner rule with remembered
-/// verdicts only (never a provider call): another account, an unproven owner,
-/// or an account file that is missing, unreadable or without strong ids.
-/// Read-only; used by the upkeep worker's final spawn and publication fences
-/// so a refresh never runs for another or an unknown login. An unreadable
-/// approval also refuses.
-pub(crate) fn claude_slot_login_unapproved(descriptor: &ClaudeConfigSlotDescriptorV1) -> bool {
-    match FileClaudeConfigSlotSettingsStore::default().expected_slot_binding(&descriptor.slot_id) {
-        Ok(None) => false,
-        Ok(Some(expected)) => !matches!(
-            claude_slot_owner_rule(
-                &descriptor.slot_id,
-                &expected,
-                read_registered_claude_slot_locally(descriptor).as_ref(),
-                false,
-            ),
-            ClaudeSlotOwnerRule::Named | ClaudeSlotOwnerRule::Proven(_)
-        ),
-        Err(_) => true,
-    }
 }
 
 /// Plan type for local wording only, from `.claude.json` alone. Mirrors the
