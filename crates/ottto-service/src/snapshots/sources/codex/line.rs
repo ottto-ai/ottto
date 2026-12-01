@@ -230,6 +230,8 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) 
     let listening = accumulator.session_start.codex_tokens_listening();
     if listening {
         let fork = accumulator.codex_is_fork;
+        // Pairing reads the session id before this row's id fallback below;
+        // the usage decode reads it after, so the two decodes stay separate.
         let session = string_eq_at(value, &["type"], "token_usage_record")
             .then(|| accumulator.source_session_id.clone())
             .flatten();
@@ -290,6 +292,8 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
         accumulator.cache_requests.push(request);
         accumulator.cache_pending_idle = None;
     }
+    // Usage decodes after this fallback; the start's pairing read the id
+    // before it, so the two decodes stay separate.
     if accumulator.source_session_id.is_none() {
         accumulator.source_session_id = resolve_codex_identity_option(
             codex_identity_at(value, &["session_meta", "payload", "id"])
