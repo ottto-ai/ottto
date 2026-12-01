@@ -241,6 +241,12 @@ pub(in crate::agent_status) fn collect_registered_claude_slot_step(
     // resolution below. Never a `claude` spawn.
     let network_enabled = !claude_oauth_usage_network_disabled();
     let local = read_registered_claude_slot_locally(descriptor);
+    if let Some(local) = &local {
+        crate::claude_refresher::log_needs_login_transition(
+            &descriptor.slot_id,
+            &local.live_login(),
+        );
+    }
     // Another account signed in to this slot, or one that cannot be shown to
     // be the approved account: no upkeep, CLI, usage call, candidate or
     // refresh for it until the approved account is back. The one exception:

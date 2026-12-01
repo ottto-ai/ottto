@@ -2766,17 +2766,13 @@ fn count_backup_files(path: &Path) -> usize {
 fn handles_authenticated_status_request() {
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_test".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Status {
+        cli_request(
+            "req_test",
+            LocalControlCommand::Status {
                 refresh_agent_status: false,
                 retry_relay_authorization: false,
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -2795,19 +2791,15 @@ fn handles_authenticated_receipts_request_from_private_ring() {
     crate::upload_receipts::append_transport_error(&support_root, SourceKind::Codex, 3).unwrap();
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_receipts".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Receipts {
+        cli_request(
+            "req_receipts",
+            LocalControlCommand::Receipts {
                 limit: 10,
                 since: None,
                 source: Some(SourceKind::Codex),
                 before: None,
             },
-        },
+        ),
     );
     assert!(response.ok, "{response:?}");
     let payload = response.payload.unwrap();
@@ -2873,20 +2865,25 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
         );
     }
 
+    let lifecycle_request = |request_id: &str, command| LocalControlRequest {
+        request_id: request_id.to_string(),
+        protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
+        token: Some("token".to_string()),
+        client_kind: Some(LocalClientKind::CompanionApp),
+        client_install_owner: None,
+        command,
+    };
+
     // Saved state can hold an external slot; the daemon keeps serving it.
     FileClaudeConfigSlotSettingsStore::default()
         .register_path(1, "/tmp/claude-work/".to_string())
         .expect("register an external slot");
     let registered = handle_request(
         &test_daemon,
-        LocalControlRequest {
-            request_id: "req_accounts_registered".to_string(),
-            protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::CompanionApp),
-            client_install_owner: None,
-            command: LocalControlCommand::ClaudeAccountsStatus,
-        },
+        lifecycle_request(
+            "req_accounts_registered",
+            LocalControlCommand::ClaudeAccountsStatus,
+        ),
     );
     assert!(registered.ok, "{registered:?}");
     let register_payload = registered.payload.expect("register payload");
@@ -2914,17 +2911,13 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
 
     let consented = handle_request(
         &test_daemon,
-        LocalControlRequest {
-            request_id: "req_account_consent".to_string(),
-            protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::CompanionApp),
-            client_install_owner: None,
-            command: LocalControlCommand::ClaudeAccountSetUpkeepConsent {
+        lifecycle_request(
+            "req_account_consent",
+            LocalControlCommand::ClaudeAccountSetUpkeepConsent {
                 schema_version: 1,
                 consent: true,
             },
-        },
+        ),
     );
     assert!(consented.ok, "{consented:?}");
     let consent_payload = consented.payload.expect("consent payload");
@@ -2932,14 +2925,10 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
 
     let loaded = handle_request(
         &test_daemon,
-        LocalControlRequest {
-            request_id: "req_accounts_status".to_string(),
-            protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::CompanionApp),
-            client_install_owner: None,
-            command: LocalControlCommand::ClaudeAccountsStatus,
-        },
+        lifecycle_request(
+            "req_accounts_status",
+            LocalControlCommand::ClaudeAccountsStatus,
+        ),
     );
     assert!(loaded.ok, "{loaded:?}");
     assert_eq!(loaded.payload.expect("status payload"), consent_payload);
@@ -2950,17 +2939,13 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
         .to_string();
     let removed = handle_request(
         &test_daemon,
-        LocalControlRequest {
-            request_id: "req_account_remove".to_string(),
-            protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::CompanionApp),
-            client_install_owner: None,
-            command: LocalControlCommand::ClaudeAccountRemove {
+        lifecycle_request(
+            "req_account_remove",
+            LocalControlCommand::ClaudeAccountRemove {
                 schema_version: 1,
                 slot_id,
             },
-        },
+        ),
     );
     assert!(removed.ok, "{removed:?}");
     assert_eq!(
@@ -2970,14 +2955,6 @@ fn claude_accounts_require_auth_and_apply_operation_specific_mutations() {
     assert!(root.join("claude-config-slots.json").is_file());
 
     let operation_id = "claude_setup_abcdefabcdefabcdefabcdefabcdefab";
-    let lifecycle_request = |request_id: &str, command| LocalControlRequest {
-        request_id: request_id.to_string(),
-        protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
-        token: Some("token".to_string()),
-        client_kind: Some(LocalClientKind::CompanionApp),
-        client_install_owner: None,
-        command,
-    };
     let prepared = handle_request(
         &test_daemon,
         lifecycle_request(
@@ -3078,17 +3055,7 @@ fn forget_installation_fails_closed_when_prior_selector_cannot_be_removed() {
 
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_forget_prior_failure".to_string(),
-            protocol_version: ottto_protocol::INSTALLATION_RESET_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::AuthReset {
-                local_only: true,
-                forget_installation: true,
-            },
-        },
+        auth_reset_request("req_forget_prior_failure", true, true),
     );
 
     assert!(!response.ok, "selector removal failure must abort reset");
@@ -5158,17 +5125,7 @@ fn logout_fails_before_active_reset_when_recovery_journal_cannot_be_invalidated(
 
     let response = handle_request(
         &daemon,
-        LocalControlRequest {
-            request_id: "req_logout_pending_invalidation".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::AuthReset {
-                local_only: true,
-                forget_installation: false,
-            },
-        },
+        auth_reset_request("req_logout_pending_invalidation", true, false),
     );
 
     assert!(!response.ok);
@@ -5213,17 +5170,7 @@ fn local_only_logout_retains_prior_proof_and_rejection_becomes_reattach_required
 
     let reset = handle_request(
         &daemon,
-        LocalControlRequest {
-            request_id: "req_local_only_prior".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::AuthReset {
-                local_only: true,
-                forget_installation: false,
-            },
-        },
+        auth_reset_request("req_local_only_prior", true, false),
     );
     assert!(reset.ok, "{reset:?}");
     assert!(FileDeviceStore::default().load().unwrap().is_none());
@@ -5414,17 +5361,7 @@ fn forget_installation_clears_identity_and_credentials_and_keeps_collected_state
 
     let response = handle_request(
         &daemon().with_account(connected_account()),
-        LocalControlRequest {
-            request_id: "req_forget_installation".to_string(),
-            protocol_version: ottto_protocol::INSTALLATION_RESET_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::AuthReset {
-                local_only: true,
-                forget_installation: true,
-            },
-        },
+        auth_reset_request("req_forget_installation", true, true),
     );
     assert!(response.ok, "{response:?}");
     assert!(FileMachineStore::default().load().unwrap().is_none());
@@ -6313,17 +6250,7 @@ fn logout_backend_unavailable_preserves_local_state() {
 
     let response = handle_request(
         &daemon,
-        LocalControlRequest {
-            request_id: "req_logout_backend_unavailable".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::AuthReset {
-                local_only: false,
-                forget_installation: false,
-            },
-        },
+        auth_reset_request("req_logout_backend_unavailable", false, false),
     );
 
     assert!(!response.ok);
@@ -6353,6 +6280,30 @@ fn logout_backend_unavailable_preserves_local_state() {
         .connection_for_authorized_client()
         .expect("connection lookup")
         .is_some());
+}
+
+/// A base-protocol request from the CLI with the test control token.
+fn cli_request(request_id: &str, command: LocalControlCommand) -> LocalControlRequest {
+    LocalControlRequest {
+        request_id: request_id.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        token: Some("token".to_string()),
+        client_kind: Some(LocalClientKind::Cli),
+        client_install_owner: None,
+        command,
+    }
+}
+
+/// A base-protocol request from the web UI, which sends no control token.
+fn web_ui_request(request_id: &str, command: LocalControlCommand) -> LocalControlRequest {
+    LocalControlRequest {
+        request_id: request_id.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        token: None,
+        client_kind: Some(LocalClientKind::WebUi),
+        client_install_owner: None,
+        command,
+    }
 }
 
 fn auth_reset_request(
@@ -7416,17 +7367,7 @@ fn cloud_forget_installation_releases_device_before_forgetting() {
         &daemon()
             .with_account(connected_account())
             .with_connection(Some(connection)),
-        LocalControlRequest {
-            request_id: "req_cloud_forget_installation".to_string(),
-            protocol_version: ottto_protocol::INSTALLATION_RESET_CONTROL_PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::AuthReset {
-                local_only: false,
-                forget_installation: true,
-            },
-        },
+        auth_reset_request("req_cloud_forget_installation", false, true),
     );
     let request = server.join().expect("release backend");
 
@@ -7665,13 +7606,9 @@ fn telemetry_control_ignores_request_supplied_localhost_base() {
     let attacker_approving_backend = control_token_validation_server(200);
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_telemetry_attacker_base".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: None,
-            client_kind: Some(LocalClientKind::WebUi),
-            client_install_owner: None,
-            command: LocalControlCommand::TelemetryControl {
+        web_ui_request(
+            "req_telemetry_attacker_base",
+            LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::Status,
                 source: SourceKind::Codex,
                 control_token: test_control_token("status", "codex", 300),
@@ -7681,7 +7618,7 @@ fn telemetry_control_ignores_request_supplied_localhost_base() {
                 otlp_endpoint: None,
                 ingest_key: None,
             },
-        },
+        ),
     );
 
     // Validation hit the trusted (rejecting) backend, not the attacker's
@@ -8286,14 +8223,7 @@ fn companion_requirement_strings_parse_as_code_requirements() {
 fn uninstall_plan_is_typed_and_cloud_safe() {
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_uninstall_plan".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::UninstallPlan,
-        },
+        cli_request("req_uninstall_plan", LocalControlCommand::UninstallPlan),
     );
 
     assert!(response.ok, "{response:?}");
@@ -8312,14 +8242,10 @@ fn uninstall_plan_is_typed_and_cloud_safe() {
 fn uninstall_execute_requires_confirmation() {
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_uninstall_execute".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::UninstallExecute { confirm: false },
-        },
+        cli_request(
+            "req_uninstall_execute",
+            LocalControlCommand::UninstallExecute { confirm: false },
+        ),
     );
 
     assert!(!response.ok);
@@ -8368,18 +8294,14 @@ fn diagnostics_collect_is_local_only_without_upload() {
     let _tail_literals = crate::snapshots::seed_tail_literals_for_test(&support, canary);
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_diagnostics_local_only".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::DiagnosticsCollect {
+        cli_request(
+            "req_diagnostics_local_only",
+            LocalControlCommand::DiagnosticsCollect {
                 upload: false,
                 upload_approval: None,
                 api_base_url: None,
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -8435,18 +8357,14 @@ fn diagnostics_upload_requires_explicit_approval() {
     ] {
         let response = handle_request(
             &daemon(),
-            LocalControlRequest {
-                request_id: "req_diagnostics_refusal".into(),
-                protocol_version: PROTOCOL_VERSION,
-                token: Some("token".into()),
-                client_kind: Some(LocalClientKind::Cli),
-                client_install_owner: None,
-                command: LocalControlCommand::DiagnosticsCollect {
+            cli_request(
+                "req_diagnostics_refusal",
+                LocalControlCommand::DiagnosticsCollect {
                     upload: true,
                     upload_approval,
                     api_base_url: None,
                 },
-            },
+            ),
         );
         assert!(!response.ok);
         let error = response.error.expect("error");
@@ -8472,13 +8390,9 @@ fn diagnostics_upload_with_support_claim_posts_redacted_bundle() {
     let api_base_url = diagnostics_upload_server(captured.clone());
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_diagnostics_support_upload".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::DiagnosticsCollect {
+        cli_request(
+            "req_diagnostics_support_upload",
+            LocalControlCommand::DiagnosticsCollect {
                 upload: true,
                 upload_approval: Some(DiagnosticsUploadApproval {
                     approved: true,
@@ -8487,7 +8401,7 @@ fn diagnostics_upload_with_support_claim_posts_redacted_bundle() {
                 }),
                 api_base_url: Some(api_base_url),
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -8578,13 +8492,9 @@ fn diagnostics_bundle_holds_no_raw_identifier() {
     let api_base_url = diagnostics_upload_server(captured.clone());
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_diagnostics_ids".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::DiagnosticsCollect {
+        cli_request(
+            "req_diagnostics_ids",
+            LocalControlCommand::DiagnosticsCollect {
                 upload: true,
                 upload_approval: Some(DiagnosticsUploadApproval {
                     approved: true,
@@ -8593,7 +8503,7 @@ fn diagnostics_bundle_holds_no_raw_identifier() {
                 }),
                 api_base_url: Some(api_base_url),
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -8648,13 +8558,9 @@ fn diagnostics_bundle_holds_no_raw_identifier() {
 fn diagnostics_upload_no_backend_returns_retryable_backend_error() {
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_diagnostics_no_backend".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::DiagnosticsCollect {
+        cli_request(
+            "req_diagnostics_no_backend",
+            LocalControlCommand::DiagnosticsCollect {
                 upload: true,
                 upload_approval: Some(DiagnosticsUploadApproval {
                     approved: true,
@@ -8663,7 +8569,7 @@ fn diagnostics_upload_no_backend_returns_retryable_backend_error() {
                 }),
                 api_base_url: Some(unused_loopback_base_url()),
             },
-        },
+        ),
     );
 
     assert!(!response.ok);
@@ -8705,13 +8611,9 @@ fn telemetry_control_accepts_fresh_enable_request_without_leaking_key() {
     let _api_base_guard = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &api_base_url);
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_telemetry_enable".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: None,
-            client_kind: Some(LocalClientKind::WebUi),
-            client_install_owner: None,
-            command: LocalControlCommand::TelemetryControl {
+        web_ui_request(
+            "req_telemetry_enable",
+            LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::EnableTelemetry,
                 source: SourceKind::ClaudeCode,
                 control_token: test_control_token("enable_telemetry", "claude_code", 300),
@@ -8721,7 +8623,7 @@ fn telemetry_control_accepts_fresh_enable_request_without_leaking_key() {
                 otlp_endpoint: Some(api_base_url),
                 ingest_key: Some(SecretString::new("transit_secret_for_tests")),
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -9562,13 +9464,9 @@ fn telemetry_control_disable_removes_stored_key() {
     let _api_base_guard = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &api_base_url);
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_telemetry_disable".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: None,
-            client_kind: Some(LocalClientKind::WebUi),
-            client_install_owner: None,
-            command: LocalControlCommand::TelemetryControl {
+        web_ui_request(
+            "req_telemetry_disable",
+            LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::DisableTelemetry,
                 source: SourceKind::Codex,
                 control_token: test_control_token("disable_telemetry", "codex", 300),
@@ -9578,7 +9476,7 @@ fn telemetry_control_disable_removes_stored_key() {
                 otlp_endpoint: None,
                 ingest_key: None,
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -9862,13 +9760,9 @@ fn telemetry_control_disable_preserves_key_when_fence_needs_review() {
     let _api_base_guard = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &api_base_url);
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_telemetry_disable_manual_fence".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: None,
-            client_kind: Some(LocalClientKind::WebUi),
-            client_install_owner: None,
-            command: LocalControlCommand::TelemetryControl {
+        web_ui_request(
+            "req_telemetry_disable_manual_fence",
+            LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::DisableTelemetry,
                 source: SourceKind::Codex,
                 control_token: test_control_token("disable_telemetry", "codex", 300),
@@ -9878,7 +9772,7 @@ fn telemetry_control_disable_preserves_key_when_fence_needs_review() {
                 otlp_endpoint: None,
                 ingest_key: None,
             },
-        },
+        ),
     );
 
     assert!(!response.ok, "{response:?}");
@@ -9937,13 +9831,9 @@ fn uninstall_sweep_removes_indexed_telemetry_keys() {
 fn telemetry_control_rejects_stale_token() {
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_telemetry_stale".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: None,
-            client_kind: Some(LocalClientKind::WebUi),
-            client_install_owner: None,
-            command: LocalControlCommand::TelemetryControl {
+        web_ui_request(
+            "req_telemetry_stale",
+            LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::Status,
                 source: SourceKind::Codex,
                 control_token: test_control_token("status", "codex", -30),
@@ -9953,7 +9843,7 @@ fn telemetry_control_rejects_stale_token() {
                 otlp_endpoint: None,
                 ingest_key: None,
             },
-        },
+        ),
     );
 
     assert!(!response.ok);
@@ -9967,13 +9857,9 @@ fn telemetry_control_rejects_stale_token() {
 fn telemetry_control_rejects_mismatched_action_token() {
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_telemetry_mismatch".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: None,
-            client_kind: Some(LocalClientKind::WebUi),
-            client_install_owner: None,
-            command: LocalControlCommand::TelemetryControl {
+        web_ui_request(
+            "req_telemetry_mismatch",
+            LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::DisableTelemetry,
                 source: SourceKind::Codex,
                 control_token: test_control_token("enable_telemetry", "codex", 300),
@@ -9983,7 +9869,7 @@ fn telemetry_control_rejects_mismatched_action_token() {
                 otlp_endpoint: None,
                 ingest_key: None,
             },
-        },
+        ),
     );
 
     assert!(!response.ok);
@@ -11803,17 +11689,13 @@ fn relay_endpoint_mismatch_is_response_only_and_clears_with_settings_or_consent(
     for retry in [false, true] {
         let response = handle_request(
             &daemon,
-            LocalControlRequest {
-                request_id: "relay-health".into(),
-                protocol_version: PROTOCOL_VERSION,
-                token: Some("token".into()),
-                client_kind: Some(LocalClientKind::Cli),
-                client_install_owner: None,
-                command: LocalControlCommand::Status {
+            cli_request(
+                "relay-health",
+                LocalControlCommand::Status {
                     refresh_agent_status: false,
                     retry_relay_authorization: retry,
                 },
-            },
+            ),
         );
         assert!(response.ok, "{response:?}");
         let payload = response.payload.unwrap();
@@ -12775,17 +12657,13 @@ fn verify_repair_repairs_codex_config_before_account_check() {
 
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_verify_repair_codex".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Verify {
+        cli_request(
+            "req_verify_repair_codex",
+            LocalControlCommand::Verify {
                 source: SourceKind::Codex,
                 repair: true,
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -12897,17 +12775,13 @@ fn verify_json_exposes_canonical_health_failure() {
 
     let response = handle_request(
         &daemon().with_account(connected_account()),
-        LocalControlRequest {
-            request_id: "req_verify_canonical".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Verify {
+        cli_request(
+            "req_verify_canonical",
+            LocalControlCommand::Verify {
                 source: SourceKind::Codex,
                 repair: false,
             },
-        },
+        ),
     );
 
     assert!(response.ok, "{response:?}");
@@ -12963,17 +12837,13 @@ fn verify_patch_disabled_skips_repair_writes() {
 
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_verify_patch_disabled".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Verify {
+        cli_request(
+            "req_verify_patch_disabled",
+            LocalControlCommand::Verify {
                 source: SourceKind::Codex,
                 repair: true,
             },
-        },
+        ),
     );
 
     assert!(response.ok);
@@ -13063,17 +12933,13 @@ fn fix_non_dry_run_executes_claude_write_config_repair() {
 
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_fix_claude".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Repair {
+        cli_request(
+            "req_fix_claude",
+            LocalControlCommand::Repair {
                 source: SourceKind::ClaudeCode,
                 dry_run: false,
             },
-        },
+        ),
     );
 
     assert!(response.ok);
@@ -13096,17 +12962,13 @@ fn fix_non_dry_run_executes_claude_write_config_repair() {
         .expect("remove statusLine wrapper");
     let response = handle_request(
         &daemon(),
-        LocalControlRequest {
-            request_id: "req_fix_claude_missing_wrapper".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Repair {
+        cli_request(
+            "req_fix_claude_missing_wrapper",
+            LocalControlCommand::Repair {
                 source: SourceKind::ClaudeCode,
                 dry_run: false,
             },
-        },
+        ),
     );
     assert!(response.ok);
     let plan: RepairPlan =
@@ -13924,19 +13786,15 @@ fn setup_clears_cancelled_binding_before_requiring_fresh_claim() {
 
     let response = handle_request(
         &daemon,
-        LocalControlRequest {
-            request_id: "req_setup_cancelled".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            token: Some("token".to_string()),
-            client_kind: Some(LocalClientKind::Cli),
-            client_install_owner: None,
-            command: LocalControlCommand::Setup {
+        cli_request(
+            "req_setup_cancelled",
+            LocalControlCommand::Setup {
                 sources: vec![SourceKind::Codex],
                 claim_code: None,
                 setup_run_id: None,
                 api_base_url: None,
             },
-        },
+        ),
     );
 
     assert!(!response.ok);
