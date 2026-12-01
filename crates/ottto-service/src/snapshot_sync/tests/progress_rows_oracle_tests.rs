@@ -1205,6 +1205,64 @@ fn progress_rows_first_load_starts_empty_whatever_old_files_remain() {
     });
 }
 
+/// [format] The first rows a route commits are pinned byte for byte: the
+/// import marker over empty input at generation 0, the compact ledger of
+/// empty progress, P = 1 and no keyed cache or identity rows. These are the
+/// bytes a first load wrote when no progress file existed, so a previous
+/// release opens them unchanged.
+#[test]
+#[serial]
+fn progress_rows_first_rows_are_pinned_byte_for_byte() {
+    with_e2(|| {
+        let (c, _) = native_corpus_in(corpus("progress-rows-first-bytes"), SOURCE, &SESSIONS);
+        let session = published(SOURCE, &c);
+        let path = session.path();
+        let (_, progress) = load(SOURCE, &c, path).unwrap();
+        assert_eq!(progress.generation, 1);
+        let conn = store(path);
+        let marker: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM control WHERE name='progress_import'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            marker,
+            br#"{"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","generation":0}"#
+        );
+        let stored = rows(path);
+        assert_eq!(stored.generation, Some(1));
+        assert_eq!((stored.cache_state, stored.cache_head), (0, 0));
+        assert!(stored.ledger);
+        let identity: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM records WHERE kind LIKE 'progress.identity%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(identity, 0);
+        drop(conn);
+        let owner = SnapshotProgressLock::acquire(&progress_path(path))
+            .unwrap()
+            .for_v2(&progress_path(path));
+        let (ledger, generation) = crate::snapshots::read_progress_ledger(path, &owner).unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(
+            serde_json::to_string(&ledger.expect("the first rows hold a ledger")).unwrap(),
+            format!(
+                concat!(
+                    r#"{{"accepted_body_witnesses":{{}},"accepted_fingerprints":[],"#,
+                    r#""destination_namespace_hash":"{}","historical_replay_generation":null,"#,
+                    r#""quarantined_fingerprints":{{}},"schema_version":3}}"#
+                ),
+                namespace()
+            )
+        );
+    });
+}
+
 /// [format] For every source, progress rows a previous writer committed (P
 /// past its first rows' import marker, accepted fingerprints and body
 /// witnesses, keyed cache evidence, identity rows, refusals and quarantine)
