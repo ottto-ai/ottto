@@ -98,13 +98,18 @@ fn bound_load_replaces_old_root_once_and_holds_if_its_fence_is_lost() {
     assert_ne!(fence, old);
     drop(loaded);
     fs::write(&root, &old).unwrap();
-    // The first hold closes the live session, and SQLite folds that
-    // session's own committed log into the file on close; it writes nothing.
-    let error = ScanIndex::load(&root).unwrap_err();
-    assert!(format!("{error:#}").contains("state_v2_fence_lost"));
-    assert_eq!(fs::read(&root).unwrap(), old);
-    assert!(database.is_file());
-    // With no session open, a repeated hold leaves both files byte for byte.
+    // The first load's commits may still sit in the log, which the hold's
+    // session close would fold into the file. Fold them first from a separate
+    // connection, so the bytes below are the whole store before the hold.
+    {
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        let (busy, log, done): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((busy, log), (0, done), "the checkpoint completed");
+    }
     let before = fs::read(&database).unwrap();
     let error = ScanIndex::load(&root).unwrap_err();
     assert!(format!("{error:#}").contains("state_v2_fence_lost"));
