@@ -162,9 +162,6 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
     collected_at: &str,
     backfill_window_days: u64,
 ) -> TraversalProgress {
-    if source == SnapshotSource::ClaudeCode {
-        rearm_cause::retain(index);
-    }
     adopt_legacy_traversal_fingerprint(source, roots, index, backfill_window_days);
     let context_fingerprint =
         scan_traversal_context_fingerprint(source, roots, backfill_window_days);

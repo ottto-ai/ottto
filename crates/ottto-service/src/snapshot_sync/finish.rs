@@ -1238,14 +1238,13 @@ pub(super) fn finish_sync_source(
         validate_recovery_save()?;
         ensure_destination_authority()?;
     } else if scan_result.walk_idle {
-        // An idle pass took no census: the fenced one stays.
+        // An idle pass took no census: check authority without a fence row.
         ensure_authority()?;
     } else {
-        codex_scan_diagnostics::after_existing_census_fence(
+        codex_scan_diagnostics::observe_census_fence(
             source,
-            support_dir,
+            codex_scan_diagnostics::CensusFencePhase::Inner,
             ensure_authority,
-            || codex_scan_diagnostics::write_fenced_census(support_dir, &scan_result, &index),
         )?;
     }
     if scan_result.walk_idle && crate::snapshots::walk_idle::idle_finish(&index) {

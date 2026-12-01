@@ -1074,7 +1074,6 @@ fn decode_api_sidecar(
     let before_opened = api_file_generation(&opened);
     let pair_bytes =
         strict_cohort_bytes(support_dir, session_id).max(opened.len().saturating_add(1));
-    note_oversized_pair(pair_bytes);
     let allowance = MAX_EVIDENCE_FILE_BYTES.max(pair_bytes);
     // Preserve ordinary API read-through on concurrent appends within the
     // protected per-pair allowance.
@@ -1170,20 +1169,6 @@ impl ApiSidecarDecoder<'_> {
     }
 }
 
-/// Counts a root whose paired sidecars exceed the normal allowance.
-fn note_oversized_pair(pair_bytes: u64) {
-    if pair_bytes > MAX_EVIDENCE_FILE_BYTES {
-        crate::local_resource_diagnostics::traversal_point(
-            "claude_sidecar_read",
-            "claude_code",
-            &std::collections::BTreeMap::from([
-                ("oversized_root_alone", 1),
-                ("allowance_bytes", pair_bytes),
-            ]),
-        );
-    }
-}
-
 /// Metadata-only pre-I/O charge, including an EOF/growth sentinel per file.
 pub(crate) fn strict_cohort_bytes(support_dir: &Path, root: &str) -> u64 {
     [
@@ -1243,7 +1228,6 @@ pub fn load_claude_trace_ownership_evidence(
         // A concurrent writer must not extend the read past the opened
         // length; one extra byte is the growth sentinel.
         let limit = opened.len().saturating_add(1);
-        note_oversized_pair(strict_cohort_bytes(support_dir, &session_id).max(limit));
         #[cfg(test)]
         TRACE_BEFORE_READ.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
