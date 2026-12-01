@@ -332,6 +332,10 @@ impl LoadedRoot {
 /// All error text is low cardinality and contains no keys, paths or digests.
 /// Storage errors never authorize quarantine, a fresh index, Full or fallback.
 pub(crate) enum Opened {
+    #[cfg_attr(
+        test,
+        allow(dead_code, reason = "the #[path] contract test crate does not read it")
+    )]
     Missing(LoadedRoot),
     Legacy(File, LoadedRoot),
     Sharded(LogicalReader, LoadedRoot),
