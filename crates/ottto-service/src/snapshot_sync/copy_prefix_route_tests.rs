@@ -889,7 +889,9 @@ fn local_copy_refusal_deletion_and_progress_first_restart() {
                 // its durable file receipt. Neither refusal nor deletion erases it.
                 refuse_original(&page.scan.snapshots, &mut progress);
                 progress
-                    .save_fixture(&c.base.join("progress.json"))
+                    .save_fixture(&snapshot_upload_progress_path(
+                        &c.base.join("upload-scan-index.json"),
+                    ))
                     .unwrap();
                 assert_eq!(shared(&ledger), (if accepted_before { 2 } else { 0 }, 0));
                 let holds = LocalHoldSettlement::classify(
@@ -1085,7 +1087,9 @@ fn failed_same_page_holder_drops_provisional_groups_before_deletion() {
         .is_err());
         progress.hold_outage_bodies(&page.scan.snapshots, u64::MAX);
         progress
-            .save_fixture(&c.base.join("progress.json"))
+            .save_fixture(&snapshot_upload_progress_path(
+                &c.base.join("upload-scan-index.json"),
+            ))
             .unwrap();
         let mut selected = page.index.committable_subset_for_upload(
             &page.committed,
@@ -1270,7 +1274,7 @@ fn refused_holder_mark_survives_progress_only_crash() {
         let index_path = c.base.join("scan-index.json");
         ScanIndex::default().save_fixture(&index_path).unwrap();
         let mut ledger = Ledger::new();
-        let progress_path = c.base.join("progress.json");
+        let progress_path = snapshot_upload_progress_path(&c.base.join("upload-scan-index.json"));
         {
             let scanner = E2ScanFixture::capturing_identity();
             let mut page = c.raw(
@@ -1304,7 +1308,7 @@ fn refused_holder_mark_survives_progress_only_crash() {
             // No index save or settlement occurs after the progress publication.
         }
         let template = e2_progress();
-        let mut progress = SnapshotUploadProgress::load(
+        let mut progress = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &template.destination_namespace_hash,
             template.active_quarantine_witness.unwrap(),

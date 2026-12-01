@@ -241,9 +241,10 @@ fn drain_from(
         }
         assert!(page.scan.charge_deferred);
         if restart {
-            let progress_path = c.base.join("resident-progress.json");
+            let progress_path =
+                snapshot_upload_progress_path(&c.base.join("resident-scan-index.json"));
             progress.save_fixture(&progress_path).unwrap();
-            progress = SnapshotUploadProgress::load(
+            progress = SnapshotUploadProgress::load_fixture(
                 &progress_path,
                 &format!("{:064x}", 99),
                 snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -542,9 +543,9 @@ fn resident_wave_held_money_survives_refusal_not_stored_partial_and_ack_crash() 
                 Ok(response)
             });
             if refusal == "crash_after_ack" {
-                let path = c.base.join("ack-crash-progress.json");
+                let path = snapshot_upload_progress_path(&c.base.join("ack-crash-scan-index.json"));
                 progress.save_fixture(&path).unwrap();
-                progress = SnapshotUploadProgress::load(
+                progress = SnapshotUploadProgress::load_fixture(
                     &path,
                     &format!("{:064x}", 99),
                     snapshot_quarantine_witness(SnapshotSource::ClaudeCode),

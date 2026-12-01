@@ -2035,7 +2035,7 @@ fn apc_checkpoint_last_owed_empty_agent(prior: bool, census_complete: bool) {
     let scan = apc_m2_scan(census_complete);
     let scratch = crate::test_scratch::ScratchDir::new("apc-a2-checkpoint");
     let index_path = scratch.join("claude-scan-index.json");
-    let progress_path = scratch.join("claude-upload-progress.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let committed = crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(
         &apc_m2_index(1, 1, false, prior),
         &index_path,
@@ -2337,7 +2337,7 @@ fn locked_partial_checkpoint_requested_bytes_receipt() {
         for (variant, owed, advance, prior) in variants {
             let scratch = crate::test_scratch::ScratchDir::new("apc-checkpoint-bytes");
             let index_path = scratch.join("claude-scan-index.json");
-            let progress_path = scratch.join("claude-upload-progress.json");
+            let progress_path = snapshot_upload_progress_path(&index_path);
             let ((phase_peak, owed_after, agent_revision, expected_revision), stats) =
                 crate::retry_allocation_probe::measure(|| {
                     let committed = crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(

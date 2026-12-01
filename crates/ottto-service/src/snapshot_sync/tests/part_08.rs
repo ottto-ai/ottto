@@ -33,7 +33,7 @@ fn codex_union_capture_failure_holds_only_protected_group_and_preserves_cas() {
                 .replace("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", healthy);
             std::fs::write(root.join("sessions/c.jsonl"), text).unwrap();
             let index_path = root.join("index.json");
-            let progress_path = root.join("progress.json");
+            let progress_path = snapshot_upload_progress_path(&index_path);
             let mut committed = ScanIndex::default();
             committed
                 .save_fixture_for_source(&index_path, SnapshotSource::Codex)
@@ -100,7 +100,7 @@ fn codex_union_native_transport_partial_rejection_keeps_capture_and_quarantine_g
             .replace("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", healthy_owner);
         std::fs::write(root.join("sessions/c.jsonl"), text).unwrap();
         let index_path = root.join("index.json");
-        let progress_path = root.join("progress.json");
+        let progress_path = snapshot_upload_progress_path(&index_path);
         let mut baseline = ScanIndex::default();
         baseline
             .save_fixture_for_source(&index_path, SnapshotSource::Codex)
@@ -259,7 +259,7 @@ fn prepare_codex_union_fixture(root: &Path, index: &mut ScanIndex) -> SourceScan
 fn codex_union_native_transport_restart(priority: bool, lose_member_after_ack: bool) {
     let root = crate::snapshots::native_join_fixture_root(priority);
     let index_path = root.join("index.json");
-    let progress_path = root.join("progress.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let receipt_dir = root.canonicalize().unwrap().join("receipts");
     let mut baseline = ScanIndex::default();
     baseline.save_fixture(&index_path).unwrap();
@@ -460,7 +460,7 @@ fn codex_union_native_transport_restart(priority: bool, lose_member_after_ack: b
             .collect::<BTreeSet<_>>(),
         fingerprints
     );
-    let mut restarted_progress = SnapshotUploadProgress::load(
+    let mut restarted_progress = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &progress.destination_namespace_hash,
         test_quarantine_witness(),
@@ -595,7 +595,7 @@ impl SameSourceAckFixture {
             .unwrap();
         }
         let index_path = root.join("boundary-index.json");
-        let progress_path = root.join("boundary-progress.json");
+        let progress_path = snapshot_upload_progress_path(&index_path);
         let (mut baseline, mut working, mut progress) = Self::fresh_state(&root);
         baseline
             .save_fixture_for_source(&index_path, SnapshotSource::Codex)
@@ -748,6 +748,17 @@ impl SameSourceAckFixture {
         self.baseline = checkpoint;
         Ok(affected)
     }
+    /// The durable ledger as a restart reads it from its rows, encoded with
+    /// the ledger row's codec.
+    fn durable_ledger(&self) -> Vec<u8> {
+        let durable = SnapshotUploadProgress::load_fixture(
+            &self.progress_path,
+            &self.progress.destination_namespace_hash,
+            test_quarantine_witness(),
+        )
+        .unwrap();
+        serde_json::to_vec(&durable).unwrap()
+    }
     /// Reload as a restarted pass; returns the ordinary scan's counts.
     fn restart_preparation(&mut self) -> SourceScanResult {
         self.restart(false)
@@ -755,7 +766,7 @@ impl SameSourceAckFixture {
     fn restart(&mut self, keep_cache: bool) -> SourceScanResult {
         self.baseline = ScanIndex::load(&self.index_path).unwrap();
         self.working = self.baseline.clone();
-        self.progress = SnapshotUploadProgress::load(
+        self.progress = SnapshotUploadProgress::load_fixture(
             &self.progress_path,
             &self.progress.destination_namespace_hash,
             test_quarantine_witness(),
@@ -1004,7 +1015,7 @@ fn v2_progress_above_old_bound_uploads_receipts_and_recovers_exactly() {
             );
         }
         f.progress.save_fixture(&f.progress_path).unwrap();
-        let bytes = std::fs::read(&f.progress_path).unwrap();
+        let bytes = f.durable_ledger();
         assert!(
             phase == 0 || bytes.len() > OLD_PROGRESS_BOUND_FOR_TEST,
             "past the former bound"
@@ -1062,7 +1073,7 @@ fn v2_progress_above_old_bound_uploads_receipts_and_recovers_exactly() {
             .all(|key| f.progress.accepted_cache_states.contains_key(key)));
         assert_eq!(f.progress.accepted_cache_heads, heads, "nothing pruned");
         let settled_ledger = |f: &SameSourceAckFixture| {
-            let saved = std::fs::read(&f.progress_path).unwrap();
+            let saved = f.durable_ledger();
             assert!(phase == 0 || saved.len() > OLD_PROGRESS_BOUND_FOR_TEST);
         };
         settled_ledger(&f);
@@ -1144,7 +1155,7 @@ fn v2_progress_above_old_bound_uploads_receipts_and_recovers_exactly() {
         }
         // Quiet restart from the saved checkpoint: accepted bodies stay
         // suppressed until each file is current by its own receipt.
-        let saved = std::fs::read(&f.progress_path).unwrap();
+        let saved = f.durable_ledger();
         let adopted = |index: &ScanIndex| {
             crate::snapshots::e2_pipeline_scan_fixture::upload_context_unproven_files_for_test(
                 index,
@@ -1163,7 +1174,7 @@ fn v2_progress_above_old_bound_uploads_receipts_and_recovers_exactly() {
         // re-reads only that file into one definite body.
         grow(&c_path);
         let scan = f.restart(true);
-        assert_eq!(std::fs::read(&f.progress_path).unwrap(), saved);
+        assert_eq!(f.durable_ledger(), saved);
         assert_eq!(scan.scanned_file_count, 1, "only the grown source is read");
         assert_eq!(
             f.items.len(),
@@ -1228,8 +1239,8 @@ fn v2_progress_above_old_bound_uploads_receipts_and_recovers_exactly() {
 fn v2_identity_ledger_above_old_bound_recovers_cold_placement() {
     use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, Mode};
     let cold = money_oracle::placement_tests::placement_fixture();
-    let scratch = crate::test_scratch::ScratchDir::new("v2-placement-above-bound");
-    let path = scratch.join("progress.json");
+    let scratch = crate::test_scratch::ScratchDir::canonical("v2-placement-above-bound");
+    let path = snapshot_upload_progress_path(&scratch.join("index.json"));
     let mut progress = test_upload_progress();
     progress.accepted_identity_buckets =
         crate::snapshots::claude_request_identity::AcceptedBuckets::for_test();
@@ -1243,23 +1254,26 @@ fn v2_identity_ledger_above_old_bound_recovers_cold_placement() {
     for snapshot in cold.snapshots.values() {
         progress.record_stored_state(snapshot, None).unwrap();
     }
-    progress.save_fixture(&path).unwrap();
-    let after = std::fs::read(&path).unwrap();
+    let after = serde_json::to_vec(&progress).unwrap();
     assert!(
         after.len() > OLD_PROGRESS_BOUND_FOR_TEST,
         "past the former bound"
     );
+    progress.save_fixture(&path).unwrap();
     // The restart follows same-account re-logins A→B→C.
-    let mut restored = SnapshotUploadProgress::load(
+    let mut restored = SnapshotUploadProgress::load_fixture(
         &path,
         &relogin_namespace(&progress.destination_namespace_hash, 2),
         test_quarantine_witness(),
     )
     .unwrap();
-    assert!(std::fs::read(&path).unwrap() == after, "the saved ledger");
+    assert_eq!(restored.generation, progress.generation, "the saved ledger");
     restored
         .accepted_identity_buckets
         .bind_test_key(Some([0x42; 32]));
+    restored
+        .load_identity(cold.snapshots.keys().map(String::as_str))
+        .unwrap();
     let ledger = cold
         .snapshots
         .keys()
@@ -1381,7 +1395,7 @@ fn same_source_ack_manual_index_race_is_not_generation_only_rebased() {
         serde_json::to_value(newer).unwrap()
     );
     // The ACK is durable even though the stale scan cannot publish its A delta.
-    let durable = SnapshotUploadProgress::load(
+    let durable = SnapshotUploadProgress::load_fixture(
         &f.progress_path,
         &f.progress.destination_namespace_hash,
         test_quarantine_witness(),
@@ -1408,7 +1422,7 @@ fn same_source_ack_progress_manual_race_rejects_older_ledger() {
     assert_eq!(f.baseline.generation, before);
     assert_eq!(f.working.generation, before);
     assert_eq!(std::fs::read(&f.index_path).unwrap(), disk_index);
-    assert!(SnapshotUploadProgress::load(
+    assert!(SnapshotUploadProgress::load_fixture(
         &f.progress_path,
         &f.progress.destination_namespace_hash,
         test_quarantine_witness()
@@ -1515,7 +1529,7 @@ fn same_source_ack_account_destination_stop_invalidation_after_ack_keeps_ledger_
         assert_eq!(f.baseline.generation, generation);
         assert_eq!(f.working.generation, generation);
         assert_eq!(std::fs::read(&f.index_path).unwrap(), before);
-        let saved = SnapshotUploadProgress::load(
+        let saved = SnapshotUploadProgress::load_fixture(
             &f.progress_path,
             &f.progress.destination_namespace_hash,
             test_quarantine_witness(),
@@ -1732,8 +1746,8 @@ fn claude_mixed_503_lost_ack_restart_preserves_candidate() {
     let expected = serde_json::to_vec(&candidate).unwrap();
     let semantic = candidate.snapshot_fingerprint.clone();
     let body = snapshot_upload_body_witness(&candidate);
-    let path = root.join("progress.json");
     let index_path = root.join("index.json");
+    let path = snapshot_upload_progress_path(&index_path);
     index.save_fixture(&index_path).unwrap();
     let namespace = format!("{:064x}", 99);
     let mut progress = SnapshotUploadProgress::new(
@@ -1775,7 +1789,7 @@ fn claude_mixed_503_lost_ack_restart_preserves_candidate() {
     // Save/reload the existing checkpoint domains. Fresh proof reconstructs
     // the same body; a marker-only restarted binder cannot release it.
     progress.save_fixture(&path).unwrap();
-    let mut restored = SnapshotUploadProgress::load(
+    let mut restored = SnapshotUploadProgress::load_fixture(
         &path,
         &namespace,
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -1826,7 +1840,7 @@ fn claude_mixed_503_lost_ack_restart_preserves_candidate() {
     assert_eq!(accepted, 0);
     assert!(!restored.accepted_fingerprints.contains(&semantic));
     restored.save_fixture(&path).unwrap();
-    let mut after_loss = SnapshotUploadProgress::load(
+    let mut after_loss = SnapshotUploadProgress::load_fixture(
         &path,
         &namespace,
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),

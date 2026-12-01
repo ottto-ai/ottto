@@ -524,12 +524,19 @@ fn selection_page(
     (selected, index, scan)
 }
 
+/// The route's canonical upload-progress path: a partial checkpoint commits
+/// progress through the route's own owner.
+fn canonical_progress_path(index_path: &Path) -> PathBuf {
+    crate::snapshot_sync::with_state_v2_progress_lock(index_path, |path| Ok(path.to_owned()))
+        .unwrap()
+}
+
 #[test]
 fn partial_locked_save_and_restart_keep_exact_debt() {
     for rearmed in [false, true] {
         let (fixture, index, scan, previous) =
             selected_fixture_from(SelectionFixture::with_rearmed_b(rearmed));
-        let progress = fixture._scratch.join("partial-progress.json");
+        let progress = canonical_progress_path(&fixture.index_path);
         let selected = crate::snapshot_sync::checkpoint_unselected_for_test(
             &index,
             &previous,
@@ -658,7 +665,7 @@ fn selected_save_cas_loser_never_commits() {
     let mut winner = previous.clone();
     winner.save_fixture(&fixture.index_path).unwrap();
     let durable = fs::read(&fixture.index_path).unwrap();
-    let progress = fixture._scratch.join("cas-progress.json");
+    let progress = canonical_progress_path(&fixture.index_path);
     assert!(crate::snapshot_sync::checkpoint_unselected_for_test(
         &index,
         &previous,

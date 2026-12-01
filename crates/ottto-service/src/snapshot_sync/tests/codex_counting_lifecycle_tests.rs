@@ -38,7 +38,7 @@ fn counting_transition_capture_and_failed_upload_select_whole_entries() {
     .unwrap();
     let control_key = control_path.to_string_lossy().into_owned();
     let index_path = root.join("index.json");
-    let progress_path = root.join("progress.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let mut committed = ScanIndex::default();
     committed
         .save_fixture_for_source(&index_path, SnapshotSource::Codex)

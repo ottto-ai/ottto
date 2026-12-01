@@ -812,7 +812,7 @@ pub(crate) fn checkpoint_page_for_test(
     progress_path: &Path,
     accept: bool,
 ) -> Result<ScanIndex> {
-    let mut progress = SnapshotUploadProgress::load(
+    let mut progress = SnapshotUploadProgress::load_fixture(
         progress_path,
         &format!("{:064x}", 588),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),

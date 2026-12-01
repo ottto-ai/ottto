@@ -224,13 +224,13 @@ fn cache_pending_head_lifecycle_survives_finish_and_targets_only_accepted_head()
         .unwrap()
         .join(format!("ottto-pending-head-{}", unique_poison_scope()));
     std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
     progress.save_fixture(&path).unwrap();
     progress.finish_cycle_fixture(&path).unwrap();
     let namespace = progress.destination_namespace_hash.clone();
     let witness = progress.active_quarantine_witness.clone().unwrap();
-    progress = SnapshotUploadProgress::load(&path, &namespace, witness).unwrap();
+    progress = SnapshotUploadProgress::load_fixture(&path, &namespace, witness).unwrap();
     assert_eq!(
         progress.pending_cache_heads.len(),
         1,
@@ -409,7 +409,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let progress_path = root.join("progress.json");
+    let progress_path = snapshot_upload_progress_path(&root.join("index.json"));
     let index_path = root.join("index.json");
     progress.save_fixture(&progress_path).unwrap();
     // Ordinary body settlement followed by index commit may crash before
@@ -440,7 +440,8 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
     index.save_fixture(&index_path).unwrap();
     let namespace = progress.destination_namespace_hash.clone();
     let witness = progress.active_quarantine_witness.clone().unwrap();
-    progress = SnapshotUploadProgress::load(&progress_path, &namespace, witness.clone()).unwrap();
+    progress =
+        SnapshotUploadProgress::load_fixture(&progress_path, &namespace, witness.clone()).unwrap();
     assert!(progress.accepted_cache_heads.is_empty());
     assert_eq!(progress.pending_cache_heads.len(), 2);
     // Exact ordinary repeat acquires real ACK-owned head through bootstrap.
@@ -536,7 +537,7 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         BTreeSet::from([first.snapshot_fingerprint.clone()])
     );
     progress.finish_cycle_fixture(&progress_path).unwrap();
-    progress = SnapshotUploadProgress::load(&progress_path, &namespace, witness).unwrap();
+    progress = SnapshotUploadProgress::load_fixture(&progress_path, &namespace, witness).unwrap();
     assert_eq!(
         progress.reselect_pending_cache_heads(&mut index.clone(), true),
         0,
@@ -576,10 +577,8 @@ fn cache_pending_head_two_files_multi_siblings_survive_partial_cache_settlement(
         .pending_cache_heads
         .values()
         .all(|pending| pending.settled_entities.is_empty() && pending.reselected_heads.is_empty()));
-    let different_namespace_path = root.join("different_namespace_progress.json");
-    std::fs::copy(&progress_path, &different_namespace_path).unwrap();
-    let unrelated = SnapshotUploadProgress::load(
-        &different_namespace_path,
+    let unrelated = SnapshotUploadProgress::load_fixture(
+        &progress_path,
         &"0".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
     )
@@ -1530,7 +1529,7 @@ fn combined_revision_wire_uses_same_scan_index_and_ack_predecessor() {
     let mut reads = 0;
     let mut index = ScanIndex::default();
     let mut progress = test_upload_progress();
-    let progress_path = root.join("progress.json");
+    let progress_path = snapshot_upload_progress_path(&root.join("index.json"));
     let key = cache_session_key(id);
     let mut cases = Vec::new();
     let mut first_wire = serde_json::Value::Null;
@@ -1664,7 +1663,7 @@ fn combined_revision_wire_uses_same_scan_index_and_ack_predecessor() {
             "predecessor_head_etag":if step==0 {serde_json::Value::Null} else {json!("65".repeat(32))},
             "body_projection":projection,"accepted_head_etag":response.accepted_entities[0].head_etag}));
         progress.finish_cycle_fixture(&progress_path).unwrap();
-        progress = SnapshotUploadProgress::load(
+        progress = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &progress.destination_namespace_hash,
             progress.active_quarantine_witness.clone().unwrap(),
@@ -1747,11 +1746,11 @@ fn accepted_cache_state_past_old_caps_survives_progress_restart() {
         .insert(key.clone(), state.clone());
     let root = test_dir("cache-state-restart");
     std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     progress.save_fixture(&path).unwrap();
     let namespace = progress.destination_namespace_hash.clone();
     let witness = progress.active_quarantine_witness.clone().unwrap();
-    let restored = SnapshotUploadProgress::load(&path, &namespace, witness).unwrap();
+    let restored = SnapshotUploadProgress::load_fixture(&path, &namespace, witness).unwrap();
     assert_eq!(restored.accepted_cache_states.get(&key), Some(&state));
     let quarantined = std::fs::read_dir(&root)
         .unwrap()

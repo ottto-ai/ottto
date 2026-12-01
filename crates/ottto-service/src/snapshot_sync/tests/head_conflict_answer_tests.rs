@@ -168,7 +168,7 @@ fn selected_page(
     ) -> Result<SnapshotBatchResponse>,
     replacement: bool,
 ) -> (Result<ResumableUploadResult>, Vec<Value>) {
-    let root = crate::test_scratch::ScratchDir::new("head-conflict-cycle");
+    let root = crate::test_scratch::ScratchDir::canonical("head-conflict-cycle");
     let native_index = progress
         .rows
         .as_ref()
@@ -176,7 +176,7 @@ fn selected_page(
     let path = native_index
         .as_deref()
         .map(snapshot_upload_progress_path)
-        .unwrap_or_else(|| root.join("progress.json"));
+        .unwrap_or_else(|| snapshot_upload_progress_path(&root.join("index.json")));
     // A bound ledger keeps its actual native baseline. An isolated fixture
     // still starts from this view, then saves at the real page boundary.
     let mut durable = progress.clone();
@@ -232,7 +232,7 @@ fn selected_page(
                 &progress.destination_namespace_hash,
                 progress.active_quarantine_witness.clone().unwrap(),
             ),
-            None => SnapshotUploadProgress::load(
+            None => SnapshotUploadProgress::load_fixture(
                 &path,
                 &progress.destination_namespace_hash,
                 snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -305,12 +305,13 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
     );
 
     // The owed challenge survives a restart through the persisted ledger.
-    let root = crate::test_scratch::ScratchDir::new("head-conflict-restart");
-    let path = root.join("upload-progress.json");
-    // This is a copy into a new ledger, not a CAS update of cycle's file.
+    let root = crate::test_scratch::ScratchDir::canonical("head-conflict-restart");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
+    // This is a copy into a new ledger, not a CAS update of cycle's rows.
     progress.generation = 0;
+    progress.rows = None;
     progress.save_fixture(&path).unwrap();
-    let mut progress = SnapshotUploadProgress::load(
+    let mut progress = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -320,7 +321,6 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
         progress.head_conflict_challenges[&key].challenge,
         challenge(0xc)
     );
-    drop(root);
 
     // Next offer answers through the existing rescan handshake.
     let (result, answer_wire) = cycle(&mut progress, &item, 1_001, |item| {
@@ -410,15 +410,16 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
         .quarantined_fingerprints
         .contains_key(&item.snapshot_fingerprint));
 
-    let root = crate::test_scratch::ScratchDir::new("head-conflict-destination");
-    let path = root.join("progress.json");
+    let root = crate::test_scratch::ScratchDir::canonical("head-conflict-destination");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     let mut other = progress_with_stale_head(&item);
     let _ = cycle(&mut other, &item, 1_006, |item| {
         conflict(item, &challenge(0xc))
     });
     other.generation = 0;
+    other.rows = None;
     other.save_fixture(&path).unwrap();
-    let foreign = SnapshotUploadProgress::load(
+    let foreign = SnapshotUploadProgress::load_fixture(
         &path,
         &"b".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -1131,12 +1132,18 @@ fn released_0205_rewrite_preserves_money_ledgers_and_drops_only_recovery_metadat
         rewritten_value, known,
         "released codec preserves every known durable field"
     );
-    // Enter the real load boundary before executing another cycle: runtime
-    // quarantine witnesses are intentionally absent from every serde codec.
-    let root = crate::test_scratch::ScratchDir::new("head-conflict-downgrade");
-    let path = root.join("progress.json");
-    std::fs::write(&path, &rewritten).unwrap();
-    let mut upgraded = SnapshotUploadProgress::load(
+    // The released writer's ledger becomes the route's rows. Enter the real
+    // load boundary before executing another cycle: runtime quarantine
+    // witnesses are intentionally absent from every serde codec.
+    let root = crate::test_scratch::ScratchDir::canonical("head-conflict-downgrade");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
+    let mut released: SnapshotUploadProgress = serde_json::from_slice(&rewritten).unwrap();
+    released.active_quarantine_witness = Some(snapshot_quarantine_witness(SnapshotSource::Codex));
+    released
+        .accepted_identity_buckets
+        .bind_test_key(Some([0x42; 32]));
+    released.save_fixture(&path).unwrap();
+    let mut upgraded = SnapshotUploadProgress::load_fixture(
         &path,
         &progress.destination_namespace_hash,
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -1145,6 +1152,7 @@ fn released_0205_rewrite_preserves_money_ledgers_and_drops_only_recovery_metadat
     upgraded
         .accepted_identity_buckets
         .bind_test_key(Some([0x42; 32]));
+    upgraded.load_identity(["synthetic-compat"]).unwrap();
     assert!(
         upgraded.head_conflict_challenges.is_empty(),
         "pacing continuity is deliberately lost"
@@ -1321,10 +1329,11 @@ fn a_restart_mirrors_the_persisted_challenge_again() {
         },
     );
     assert!(!progress.accepted_cache_heads.contains_key(&baseless));
-    let root = crate::test_scratch::ScratchDir::new("head-conflict-mirror-restart");
-    let progress_path = root.join("upload-progress.json");
+    let root = crate::test_scratch::ScratchDir::canonical("head-conflict-mirror-restart");
     let index_path = root.join("scan-index.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     progress.generation = 0;
+    progress.rows = None;
     progress.save_fixture(&progress_path).unwrap();
     let mut index = ScanIndex::default();
     activate_source_upload_context(
@@ -1338,7 +1347,7 @@ fn a_restart_mirrors_the_persisted_challenge_again() {
     index.save_fixture(&index_path).unwrap();
 
     let namespace = crate::snapshot_sync::relogin_namespace(&"a".repeat(64), 2);
-    let mut restarted = SnapshotUploadProgress::load(
+    let mut restarted = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &namespace,
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -1514,11 +1523,12 @@ fn negotiated_answer_without_cache_state_marks_a_full_replacement() {
 
     // Checkpoint restore: the settled session owes nothing and a later
     // ordinary upload is never marked and records the same state once.
-    let root = crate::test_scratch::ScratchDir::new("cache-replacement-restore");
-    let path = root.join("progress.json");
+    let root = crate::test_scratch::ScratchDir::canonical("cache-replacement-restore");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     progress.generation = 0;
+    progress.rows = None;
     progress.save_fixture(&path).unwrap();
-    let mut restored = SnapshotUploadProgress::load(
+    let mut restored = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -1851,11 +1861,12 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
 
     // Quiet, and quiet after a restart: the re-projected body has the
     // settled witness, so nothing is posted.
-    let root = crate::test_scratch::ScratchDir::new("cache-state-echo-restart");
-    let path = root.join("upload-progress.json");
+    let root = crate::test_scratch::ScratchDir::canonical("cache-state-echo-restart");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     progress.generation = 0;
+    progress.rows = None;
     progress.save_fixture(&path).unwrap();
-    let mut restored = SnapshotUploadProgress::load(
+    let mut restored = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),

@@ -80,9 +80,9 @@ fn pending(index: &ScanIndex, path: &Path) -> bool {
 }
 fn restart(c: &Corpus, page: &mut Page, progress: &mut SnapshotUploadProgress) -> E2ScanFixture {
     page.index = c.reload(&mut page.index);
-    let path = c.base.join("late-progress.json");
+    let path = snapshot_upload_progress_path(&c.base.join("late-scan-index.json"));
     progress.save_fixture(&path).unwrap();
-    *progress = SnapshotUploadProgress::load(
+    *progress = SnapshotUploadProgress::load_fixture(
         &path,
         &format!("{:064x}", 99),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -228,6 +228,10 @@ fn late_member_native_pages_match_cold_money_and_placement() {
                 ));
                 let index_path =
                     crate::snapshots::e2_pipeline_scan_fixture::route_of(&page.index).unwrap();
+                // As the pass does, the refused page's ledger is durable
+                // before its partial checkpoint.
+                let progress_path = snapshot_upload_progress_path(&index_path);
+                refused.save_fixture(&progress_path).unwrap();
                 page.index = checkpoint_partial_snapshot_index(
                     &page.index,
                     &page.committed,
@@ -236,7 +240,7 @@ fn late_member_native_pages_match_cold_money_and_placement() {
                     Some(&page.scan),
                     &BTreeSet::new(),
                     &index_path,
-                    &c.base.join("refused-progress.json"),
+                    &progress_path,
                     || Ok(()),
                 )
                 .unwrap();

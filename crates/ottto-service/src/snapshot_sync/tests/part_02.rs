@@ -1717,7 +1717,7 @@ fn oversized_local_preflight_poison_cannot_pin_later_traversal_pages() {
     }
 
     let index_path = root.join("pi-scan-index-v3.json");
-    let progress_path = root.join("pi-upload-progress-v2.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let mut index = ScanIndex::default();
     let mut first = crate::snapshots::scan_source_roots_with_test_limit(
         SnapshotSource::Pi,
@@ -1845,7 +1845,18 @@ fn oversized_local_preflight_poison_cannot_pin_later_traversal_pages() {
     assert!(progress
         .quarantined_fingerprints
         .contains_key(&poison_fingerprint));
-    assert!(progress_path.is_file(), "quarantine must be durable first");
+    let durable = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &progress.destination_namespace_hash,
+        progress.active_quarantine_witness.clone().unwrap(),
+    )
+    .expect("reload upload progress rows");
+    assert!(
+        durable
+            .quarantined_fingerprints
+            .contains_key(&poison_fingerprint),
+        "quarantine must be durable first"
+    );
 
     // Mirror the completed caller boundary: the server-held sibling and
     // quarantined poison become durable together with the traversal cursor,
@@ -1854,9 +1865,7 @@ fn oversized_local_preflight_poison_cannot_pin_later_traversal_pages() {
     index
         .save_fixture(&index_path)
         .expect("save settled traversal page");
-    progress
-        .clear(&progress_path)
-        .expect("clear redundant upload progress");
+    clear_fixture_progress(&mut progress, &progress_path).expect("clear redundant upload progress");
 
     let mut resumed = ScanIndex::load(&index_path).expect("reload traversal cursor");
     let second = crate::snapshots::scan_source_roots_with_test_limit(
@@ -2278,7 +2287,7 @@ fn snapshot_upload_restart_resumes_after_durable_timeout_checkpoint() {
 
     assert!(is_snapshot_batch_split_failure(&first_error));
     assert_eq!(accepted, SNAPSHOT_BATCH_LIMIT as u64);
-    let mut resumed = SnapshotUploadProgress::load(
+    let mut resumed = SnapshotUploadProgress::load_fixture(
         &path,
         &progress.destination_namespace_hash,
         test_quarantine_witness(),
@@ -2368,7 +2377,7 @@ fn gateway_timeout_bisection_converges_from_entity_cursor_after_ambiguous_commit
     assert_eq!(remotely_held.len(), SNAPSHOT_BATCH_LIMIT);
     assert_eq!(progress.accepted_fingerprints.len(), SNAPSHOT_BATCH_LIMIT);
 
-    let mut resumed = SnapshotUploadProgress::load(
+    let mut resumed = SnapshotUploadProgress::load_fixture(
         &path,
         &progress.destination_namespace_hash,
         test_quarantine_witness(),
@@ -2403,7 +2412,7 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
     let poison_scope = &unique_poison_scope();
     let root = test_dir("snapshot-backfill-finalization-crash");
     let index_path = root.join("pi-scan-index-v3.json");
-    let progress_path = root.join("pi-upload-progress-v2.json");
+    let progress_path = snapshot_upload_progress_path(&index_path);
     let destination = format!("{:064x}", 77);
     let fingerprint = format!("{:064x}", 78);
 
@@ -2429,7 +2438,7 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
 
     // A restart before the marker save re-derives the same entity but the
     // accepted ledger makes the network portion a no-op.
-    let mut resumed = SnapshotUploadProgress::load(
+    let mut resumed = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &destination,
         snapshot_quarantine_witness(SnapshotSource::Pi),
@@ -2457,12 +2466,18 @@ fn backfill_finalization_is_idempotent_across_index_state_and_progress_crashes()
     let mut state = load_backfill_state(&root);
     mark_backfill_complete_for_destination(&mut state, SnapshotSource::Pi, &destination);
     save_backfill_state(&root, &state).expect("save replay completion marker");
-    resumed.clear(&progress_path).expect("clear final ledger");
+    clear_fixture_progress(&mut resumed, &progress_path).expect("clear final ledger");
     assert!(
         !pending_backfill_sources_for_destination(&load_backfill_state(&root), &destination)
             .contains(&SnapshotSource::Pi)
     );
-    assert!(!progress_path.exists());
+    let cleared = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &destination,
+        snapshot_quarantine_witness(SnapshotSource::Pi),
+    )
+    .expect("reload cleared ledger");
+    assert!(cleared.accepted_fingerprints.is_empty());
     ScanIndex::load(&index_path).expect("completed replay index remains durable");
     let _ = std::fs::remove_dir_all(root);
     crate::snapshots::state_v2::close_removed_routes_for_test();

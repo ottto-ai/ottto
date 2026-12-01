@@ -3410,7 +3410,7 @@ fn successor_cold_reopen(disposition: Option<&str>) {
             "successor-cold-reopen-{}",
             disposition.unwrap_or("before-ack")
         ));
-        let progress_path = disk.dir.join("upload-progress.json");
+        let progress_path = snapshot_upload_progress_path(&disk.dir.join("upload-scan-index.json"));
         let mut progress = e2_progress();
         let mut accepted = c.raw(
             &E2ScanFixture::default(),
@@ -3447,7 +3447,7 @@ fn successor_cold_reopen(disposition: Option<&str>) {
         // the committed heads, original index and durable upload progress.
         drop(successor);
         drop(warm);
-        let reloaded = SnapshotUploadProgress::load(
+        let reloaded = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &format!("{:064x}", 99),
             snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
