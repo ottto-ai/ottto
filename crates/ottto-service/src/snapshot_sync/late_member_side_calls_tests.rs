@@ -118,6 +118,11 @@ fn route(items: &[SnapshotItem], progress: &mut SnapshotUploadProgress, mode: Mo
     let mut result = RouteResult::emitted(mode, SnapshotSource::ClaudeCode, sent, items);
     result.normalized = json!([{"source":"claude_code",
         "snapshots":result.snapshots.values().collect::<Vec<_>>() }]);
+    // Hints are durable rows; the production on-demand load makes them
+    // resident, as an upload batch or a finish does for its sessions.
+    progress
+        .load_identity(result.snapshots.keys().map(String::as_str))
+        .unwrap();
     result.accepted_identity_buckets = Some(json!(result
         .snapshots
         .keys()

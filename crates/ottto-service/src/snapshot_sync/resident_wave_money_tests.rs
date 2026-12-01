@@ -21,7 +21,7 @@ struct Wave {
 
 fn final_view(
     mut routes: Vec<RouteResult>,
-    progress: &SnapshotUploadProgress,
+    progress: &mut SnapshotUploadProgress,
     prior: Option<&RouteResult>,
 ) -> RouteResult {
     let mut result = if routes.is_empty() {
@@ -78,6 +78,11 @@ fn final_view(
             )
         })
         .collect();
+    // Hints are durable rows; the production on-demand load makes them
+    // resident, as an upload batch or a finish does for its sessions.
+    progress
+        .load_identity(result.snapshots.keys().map(String::as_str))
+        .unwrap();
     result.accepted_identity_buckets = Some(json!(result
         .snapshots
         .keys()
@@ -243,6 +248,14 @@ fn drain_from(
         if restart {
             let progress_path =
                 snapshot_upload_progress_path(&c.base.join("resident-scan-index.json"));
+            let resident = serde_json::to_value(&progress.accepted_identity_buckets).unwrap();
+            let sessions = resident
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(!sessions.is_empty(), "the wave ACKed identity hints");
             progress.save_fixture(&progress_path).unwrap();
             progress = SnapshotUploadProgress::load_fixture(
                 &progress_path,
@@ -253,6 +266,15 @@ fn drain_from(
             progress
                 .accepted_identity_buckets
                 .bind_test_key(Some([0x42; 32]));
+            // The production on-demand load restores exactly the hints the
+            // wave held in RAM before the restart, from their durable rows.
+            progress
+                .load_identity(sessions.iter().map(String::as_str))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&progress.accepted_identity_buckets).unwrap(),
+                resident
+            );
             scanner = E2ScanFixture::capturing_identity();
             scanner.on_committed_route(
                 &crate::snapshots::e2_pipeline_scan_fixture::route_of(&index).unwrap(),
@@ -261,7 +283,7 @@ fn drain_from(
     }
     assert!(complete, "eventual drain for finite stable work");
     assert!(!routes.is_empty() || prior.is_some());
-    let route = final_view(routes, &progress, prior);
+    let route = final_view(routes, &mut progress, prior);
     let receipts = index
         .files
         .iter()
