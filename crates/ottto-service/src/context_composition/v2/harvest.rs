@@ -387,7 +387,7 @@ pub(super) fn start_watchdog(cap: std::time::Duration) {
 }
 
 /// The OS releases this exclusive lease even if the parent or worker dies.
-/// It covers hourly mapping and the saved-day check as well as the scan.
+/// It covers hourly mapping and the saved-slot check as well as the scan.
 pub(super) fn lock_state(dir: &Path) -> std::io::Result<Option<File>> {
     super::checkpoint::create_dir_durable(dir)?;
     let lock = fs::OpenOptions::new()
@@ -511,7 +511,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let destination = destination_identity(&device, &machine_id, &api_base_url);
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
-    let mut health = begin_run_health(support_dir, &dir, today, slot, &destination, &enabled, now);
+    let mut health = begin_run_health(support_dir, &dir, &destination, &enabled, now);
     map_worktrees(&dir, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
     if current_device != device {
@@ -618,18 +618,17 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     Ok(())
 }
 
-/// Seed enabled attempts, excluding the destination's known organization opt-outs.
+/// Seed enabled attempts in the run's source order, excluding the
+/// destination's known organization opt-outs.
 pub(super) fn begin_run_health(
     support_dir: &Path,
     dir: &Path,
-    today: Day,
-    slot: i64,
     destination: &str,
     enabled: &[SnapshotSource],
     now: OffsetDateTime,
 ) -> HealthLog {
     let mut entries = Vec::new();
-    for (source, _) in source_order(slot) {
+    for (source, _) in source_order(run_slot(now.unix_timestamp())) {
         if enabled.contains(&source)
             && read_marker(&org_disabled_marker_path(support_dir, source)).as_deref()
                 != Some(destination)
@@ -637,12 +636,15 @@ pub(super) fn begin_run_health(
             entries.push(HealthEntry::started(agent_source_label(source), now));
         }
     }
-    HealthLog::begin_attempts(dir, today, destination, entries)
+    HealthLog::begin_attempts(dir, day_of(now.date()), destination, entries)
 }
 
 /// Start this slot's run: `None` when it already started. The start is saved
-/// before any reading. `last_run_day` is still written, so a build with the
-/// once-a-day gate runs no more that day.
+/// before any reading, with the day's whole full-read budget marked spent;
+/// the run's end saves what it really spent. A run that dies first leaves
+/// the day's later runs no full reads, never a second budget. `last_run_day`
+/// is still written, so a build with the once-a-day gate runs no more that
+/// day.
 pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRecord>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
@@ -665,7 +667,11 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
         record.repair_day = today;
         record.repair_used = 0;
     }
-    write_json(&path, &record)
+    let reserved = RunRecord {
+        repair_used: REPAIR_BYTES_PER_DAY,
+        ..record.clone()
+    };
+    write_json(&path, &reserved)
         .map_err(|error| anyhow!("save composition run day failed: {error}"))?;
     Ok(Some(record))
 }
@@ -1426,7 +1432,7 @@ fn run_source_inner(
                         if pending == Some(true) {
                             stats.verdict_deferred += 1;
                             // A previously unseen workspace can disappear
-                            // before tomorrow. Cache its scope while it still
+                            // before the next run. Cache its scope while it still
                             // exists, without creating a file pin/checkpoint.
                             match head_cwds(&file.path, run.deadline) {
                                 Ok((cwds, bytes)) => {
@@ -1540,7 +1546,7 @@ fn run_source_inner(
         };
         if write_packed(&install_file, &record).is_err() {
             // Nothing is read without it; the first run starts again on a
-            // later day.
+            // later run.
             stats.scan_errors += 1;
             finish(&mut stats, started, cpu_started);
             return stats;

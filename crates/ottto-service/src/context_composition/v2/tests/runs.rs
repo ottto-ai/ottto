@@ -1,4 +1,4 @@
-//! Daily run health and upload metrics.
+//! The run gate, the run record, run health and upload metrics.
 
 use super::super::checkpoint::Backlog;
 use super::super::health::{self, HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
@@ -148,7 +148,7 @@ impl HealthPoster for Poster {
 /// a later run the same day posts its own counts once.
 #[test]
 fn health_posts_once_per_agent_per_run() {
-    let dir = scratch("composition-a2-health-once");
+    let dir = scratch("composition-health-once");
     let day = day_of(base_now().date());
     let completed = base_now();
     let mut log = HealthLog::begin(&dir, day, "device|machine|api");
@@ -185,19 +185,56 @@ fn health_posts_once_per_agent_per_run() {
     assert!(health::take_pending(&dir, day).is_none());
     assert!(health::take_pending(&dir, day + 1).is_none());
 
-    // A later run the same day reports its own counts, once.
+    // Each later run the same day seeds its agents in its slot's order.
+    let orders: Vec<Vec<String>> = [8, 16]
+        .map(|hours| {
+            harvest::begin_run_health(
+                &dir,
+                &dir,
+                "device|machine|api",
+                &[
+                    crate::snapshots::SnapshotSource::ClaudeCode,
+                    crate::snapshots::SnapshotSource::Codex,
+                ],
+                completed + time::Duration::hours(hours),
+            );
+            let record = health::take_pending(&dir, day).unwrap();
+            record.entries.into_iter().map(|e| e.agent_source).collect()
+        })
+        .to_vec();
+    assert_eq!(orders[0].len(), 2);
+    assert_ne!(orders[0], orders[1]);
+
+    // A later run the same day sends its own counts, once.
+    let later = SourceStats {
+        files_checked: 7,
+        ..Default::default()
+    };
     let mut log = HealthLog::begin(&dir, day, "device|machine|api");
     log.set(HealthEntry::finished(
-        "codex",
-        &SourceStats::default(),
+        "claude-code",
+        &later,
         0,
-        completed,
+        completed + time::Duration::hours(8),
     ));
     let record = health::take_pending(&dir, day).unwrap();
-    assert_eq!(record.entries.len(), 1);
+    let mut poster = Poster::default();
+    let counts = health::send(
+        &record,
+        "device|machine|api",
+        "machine-test",
+        WorkerCounts::default(),
+        &mut poster,
+    );
+    assert_eq!(counts, PostCounts { sent: 1, failed: 0 });
+    assert_eq!(poster.calls.len(), 1);
+    assert_eq!(poster.calls[0].1["files_checked"], 7);
     assert!(health::take_pending(&dir, day).is_none());
-    // An unsent record older than yesterday is dropped, not sent late.
-    assert!(health::take_pending(&dir, day + 3).is_none());
+    // An unsent record is sent the next day, but not later.
+    let mut log = HealthLog::begin(&dir, day, "device|machine|api");
+    log.set(HealthEntry::finished("codex", &later, 0, completed));
+    assert!(health::take_pending(&dir, day + 2).is_none());
+    assert!(health::take_pending(&dir, day + 1).is_some());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -290,7 +327,7 @@ fn run_health_client_sends_one_request_for_a_refusal() {
 
 #[test]
 fn health_for_another_destination_is_dropped_unsent() {
-    let dir = scratch("composition-a2-health-destination");
+    let dir = scratch("composition-health-destination");
     let day = day_of(base_now().date());
     let mut log = HealthLog::begin(&dir, day, "old-device|machine|api");
     log.set(HealthEntry::finished(
@@ -432,8 +469,6 @@ fn health_pre_scan_worker_fixture() {
     let _health = harvest::begin_run_health(
         &dir,
         &dir,
-        day_of(now.date()),
-        harvest::run_slot(now.unix_timestamp()),
         "device|machine|api",
         &[
             crate::snapshots::SnapshotSource::ClaudeCode,
@@ -477,7 +512,7 @@ fn health_parent_reports_workers_stopped_before_run_source_and_keeps_opt_out() {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
-            "context_composition::v2::tests::a2::health_pre_scan_worker_fixture",
+            "context_composition::v2::tests::runs::health_pre_scan_worker_fixture",
             "--ignored",
             "--nocapture",
         ])
@@ -527,8 +562,6 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
     let mut health = harvest::begin_run_health(
         &dir,
         &dir,
-        day,
-        harvest::run_slot(now.unix_timestamp()),
         "device|machine|api",
         &[crate::snapshots::SnapshotSource::Codex],
         now,
@@ -538,6 +571,9 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// [format] State an earlier build wrote (checkpoint, pin and run record
+/// with retired audit keys) loads; its run record gates the next slot and
+/// keeps the day's spent full-read budget.
 #[test]
 fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     let env = Env::new("composition-old-audit-state");
@@ -591,6 +627,12 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
         (later.last_run_day, later.repair_day, later.repair_used),
         (Some(day), day, 123)
     );
+    // That run died before saving what it spent: the day's last slot gets no
+    // full reads, never a second budget.
+    let last = begin_run(&env.state, now + time::Duration::hours(16))
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.repair_used, REPAIR_BYTES_PER_DAY);
     let loaded = begin_run(&env.state, now + time::Duration::days(1))
         .unwrap()
         .unwrap();

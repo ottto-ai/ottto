@@ -228,8 +228,9 @@ pub(super) struct Backlog {
 }
 
 impl Backlog {
-    /// Record `bytes` waiting at the end of the run on `day`; a second run
-    /// on the same day replaces that day's figure.
+    /// Record `bytes` waiting at the end of the run on `day`. The streak
+    /// moves once a day, on the day's first run, against the previous day's
+    /// last figure; a later run the same day replaces only the bytes.
     pub(super) fn record(&mut self, day: Day, bytes: u64) -> u32 {
         if day != self.day {
             let grew = bytes > 0 && bytes > self.bytes;
