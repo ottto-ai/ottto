@@ -1456,6 +1456,26 @@ impl AgentStatusSnapshot {
             })
     }
 
+    /// Whether this is a Claude row for a login whose quota cannot be read
+    /// now (not full or partial access) that names the login by hash without
+    /// both raw provider ids. The backend cannot prove such a pair of hashes,
+    /// so the row is kept for local status but not uploaded; the login's next
+    /// verified read supplies the ids. Rows with readable quota are never
+    /// matched.
+    pub fn is_unproved_claude_degraded_identity(&self) -> bool {
+        self.source == SourceKind::ClaudeCode
+            && self.account.as_ref().is_some_and(|account| {
+                account.claude_quota_access_state.is_some_and(|state| {
+                    !matches!(
+                        state,
+                        ClaudeQuotaAccessState::Full | ClaudeQuotaAccessState::Partial
+                    )
+                }) && (account.account_identifier_hash.is_some()
+                    || account.organization_identifier_hash.is_some())
+                    && (account.account_id.is_none() || account.organization_id.is_none())
+            })
+    }
+
     pub fn redacted_for_backend(mut self) -> Self {
         if self.is_codex_failed_usage_read() {
             // A failed Codex usage read is uploaded as a failure only. The
@@ -2375,28 +2395,6 @@ impl AgentStatusDiagnostic {
             organization_identifier_hash: None,
             account_label: None,
             scope: None,
-        }
-    }
-
-    /// Diagnostic attributed to a specific account/subscription. Reserved for
-    /// future per-account diagnostics — today every daemon diagnostic is
-    /// provider-wide (see `source`).
-    pub fn for_account(
-        code: impl Into<String>,
-        severity: AgentDiagnosticSeverity,
-        message: impl Into<String>,
-        account_label: impl Into<String>,
-    ) -> Self {
-        Self {
-            code: code.into(),
-            severity,
-            message: message.into(),
-            observed_at: None,
-            retry_after: None,
-            account_identifier_hash: None,
-            organization_identifier_hash: None,
-            account_label: Some(account_label.into()),
-            scope: Some(AgentDiagnosticScope::Account),
         }
     }
 
@@ -3459,6 +3457,15 @@ pub struct ClaudeConfigSlotAccountProfileV1 {
     pub plan_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_product: Option<String>,
+    /// Raw provider account and organization ids from the same verified read
+    /// that produced the hashes above, kept only as a pair whose hashes equal
+    /// them. Identifiers, not credentials: rows built from this profile send
+    /// them beside the hashes, and they are never logged. Older daemons
+    /// ignore these additive fields; the next verified read fills them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5905,6 +5912,8 @@ mod tests {
             organization_label: None,
             plan_type: None,
             subscription_product: None,
+            account_id: None,
+            organization_id: None,
         };
         let local = ClaudeConfigSlotCollectionStatusV1 {
             account_profile: Some(profile.clone()),
@@ -5915,7 +5924,34 @@ mod tests {
         assert!(wire["account_profile"].get("plan_type").is_none());
         let decoded: ClaudeConfigSlotCollectionStatusV1 =
             serde_json::from_value(wire).expect("profile round trip");
-        assert_eq!(decoded.account_profile, Some(profile));
+        assert_eq!(decoded.account_profile, Some(profile.clone()));
+
+        // Raw ids are additive: an older reader ignores them, and a profile
+        // an older daemon rewrote (without them) still reads, with no ids.
+        #[derive(Serialize, Deserialize)]
+        struct OlderProfile {
+            account_identifier_hash: String,
+            organization_identifier_hash: String,
+            captured_at: Rfc3339Timestamp,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            email: Option<String>,
+        }
+        let with_ids = ClaudeConfigSlotAccountProfileV1 {
+            account_id: Some("raw-account".to_string()),
+            organization_id: Some("raw-organization".to_string()),
+            ..profile.clone()
+        };
+        let older: OlderProfile =
+            serde_json::from_value(serde_json::to_value(&with_ids).expect("new profile"))
+                .expect("older reader ignores raw ids");
+        let rewritten: ClaudeConfigSlotAccountProfileV1 =
+            serde_json::from_value(serde_json::to_value(older).expect("older rewrite"))
+                .expect("rewritten profile reads");
+        assert_eq!(rewritten, profile, "a rollback rewrite drops only the ids");
+        let reread: ClaudeConfigSlotAccountProfileV1 =
+            serde_json::from_value(serde_json::to_value(&with_ids).expect("new profile"))
+                .expect("raw ids round trip");
+        assert_eq!(reread, with_ids);
 
         let value = serde_json::to_value(ClaudeConfigSlotCollectionStatusV1 {
             state: ClaudeConfigSlotCollectionStateV1::IdentityMismatch,

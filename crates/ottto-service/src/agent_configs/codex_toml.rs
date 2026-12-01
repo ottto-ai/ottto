@@ -1,20 +1,20 @@
 use std::ops::Range;
+#[cfg(test)]
 use std::path::Path;
 
-use toml_edit::{DocumentMut, ImDocument, Item, Key, TableLike};
+#[cfg(test)]
+use toml_edit::DocumentMut;
+use toml_edit::{ImDocument, Item, Key, TableLike};
 
-use super::fence::{
-    remove_fence_with_validator, upsert_fence_with_validator, AgentConfigResult, FenceWriteResult,
-};
+#[cfg(test)]
+use super::fence::{upsert_fence_with_validator, AgentConfigResult, FenceWriteResult};
 
+#[cfg(test)]
 pub fn upsert_fence(path: &Path, body: &str) -> AgentConfigResult<FenceWriteResult> {
     upsert_fence_with_validator(path, body, validate_toml)
 }
 
-pub fn remove_fence(path: &Path) -> AgentConfigResult<FenceWriteResult> {
-    remove_fence_with_validator(path, validate_toml)
-}
-
+#[cfg(test)]
 fn validate_toml(body: &str) -> Result<(), String> {
     body.parse::<DocumentMut>()
         .map(|_| ())
@@ -242,31 +242,6 @@ mod tests {
         write(&path, original);
 
         let error = upsert_fence(&path, "[otel]\nenvironment = \"prod\"").expect_err("reject");
-
-        assert!(matches!(error, AgentConfigError::ValidationFailed { .. }));
-        assert_eq!(read(&path), original);
-    }
-
-    #[test]
-    fn remove_validates_remaining_toml() {
-        let path = test_path("remove");
-        write(
-            &path,
-            "# ottto:start\n[otel]\nenvironment = \"prod\"\n# ottto:end\n[profile]\nname = \"work\"\n",
-        );
-
-        remove_fence(&path).expect("remove");
-
-        assert_eq!(read(&path), "[profile]\nname = \"work\"\n");
-    }
-
-    #[test]
-    fn remove_rolls_back_when_remaining_toml_is_invalid() {
-        let path = test_path("remove-invalid");
-        let original = "# ottto:start\n[otel]\nenvironment = \"prod\"\n# ottto:end\n[profile\n";
-        write(&path, original);
-
-        let error = remove_fence(&path).expect_err("reject invalid remaining toml");
 
         assert!(matches!(error, AgentConfigError::ValidationFailed { .. }));
         assert_eq!(read(&path), original);

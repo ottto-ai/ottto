@@ -346,6 +346,7 @@ use claude::slot_status::apply_claude_quota_access_state;
 use claude::slot_status::apply_claude_slot_approval_notice;
 use claude::slot_status::apply_claude_worker_needs_login_state;
 use claude::slot_status::claude_config_slot_for_descriptor;
+use claude::slot_status::claude_default_home_profile_read;
 use claude::slot_status::claude_oauth_plan_type_for_label;
 #[cfg(test)]
 use claude::slot_status::claude_plan_label;

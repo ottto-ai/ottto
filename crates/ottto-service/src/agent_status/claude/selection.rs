@@ -13,6 +13,7 @@ use crate::agent_status::canonical_registered_anchors;
 use crate::agent_status::capacity_exceeded_status;
 use crate::agent_status::claude_config_slot_for_descriptor;
 use crate::agent_status::claude_cross_binding_meter_collisions;
+use crate::agent_status::claude_default_home_profile_read;
 use crate::agent_status::claude_oauth_end_slot_run;
 use crate::agent_status::claude_oauth_usage_caller_auth_hold;
 use crate::agent_status::claude_oauth_usage_config_fingerprint;
@@ -192,7 +193,8 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
     }
     remember_claude_slot_account_profile(
         &mut default_state,
-        default_snapshot.account.as_ref(),
+        claude_default_home_profile_read(default_snapshot.account.as_ref(), default_owner.as_ref())
+            .as_ref(),
         &captured_at,
     );
     match default_owner

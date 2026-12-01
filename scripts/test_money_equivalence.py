@@ -1317,6 +1317,7 @@ STATUS_FIXTURE_NAMES = (
     "claude_status_s26_background_off",
     "claude_status_s26_saved_only",
     "claude_status_s26_consented_pass",
+    "claude_status_s22_degraded_raw_ids",
 )
 
 
