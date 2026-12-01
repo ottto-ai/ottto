@@ -123,9 +123,8 @@ pub(crate) fn with_cycle_contract_for_test<T>(
 }
 
 /// Contract 5 is always on for Claude Code: every Claude sync cycle captures
-/// markers and builds identity evidence. The activity hint's
-/// `session_request_identity_contract` is still decoded for compatibility
-/// but never read. Codex and Pi cycles never capture, so their sampled scope
+/// markers and builds identity evidence; no activity-hint field gates it.
+/// Codex and Pi cycles never capture, so their sampled scope
 /// and durable bindings keep their bytes. Outside a cycle the flag only
 /// gates the Claude marker parser and is always on.
 pub(crate) const fn captures(source: SnapshotSource) -> bool {

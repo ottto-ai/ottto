@@ -260,7 +260,6 @@ use self::upload::cache_head_probe;
 use self::upload::cache_head_probe_held;
 use self::upload::cache_head_selection_witness;
 pub(crate) use self::upload::cache_session_key;
-use self::upload::capture_deferred_cache_head_identities;
 use self::upload::effective_snapshot_upload_body_witness;
 use self::upload::identity_cache_wire_reserve;
 use self::upload::prepare_snapshot_cache_for_upload;
@@ -309,7 +308,6 @@ use self::continuation::ContinuationInputs;
 use self::continuation::ContinuationRefusal;
 #[cfg(test)]
 use self::prepare::collect_preparation_with_rotation;
-pub(crate) use self::prepare::copy_unproven_upload_context;
 use self::prepare::cycle_replay_generation;
 pub(crate) use self::prepare::cycle_sampled_scope;
 use self::prepare::cycle_upload_context;

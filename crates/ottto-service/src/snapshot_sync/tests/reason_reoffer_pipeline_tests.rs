@@ -196,7 +196,6 @@ impl ReofferServer {
                     if cache.load(Ordering::Relaxed) {
                         hint["session_cache_observations_contract"] =
                             "session_cache_observations:v1".into();
-                        hint["snapshot_head_cas_required"] = false.into();
                     }
                     if capture {
                         hint["session_request_identity_contract"] =
@@ -2533,7 +2532,7 @@ fn held_probe_stale_refusal_earns_receipt_in_refusal_pass() {
         full.cache_observations.is_some(),
         "the real finalizer carried cache fields"
     );
-    prepare_snapshot_cache_for_upload(&mut full, &test_upload_progress(), true, false);
+    prepare_snapshot_cache_for_upload(&mut full, &test_upload_progress(), true);
     let probe = cache_head_probe(&full);
     assert_ne!(
         body_set(&full),
@@ -2740,7 +2739,7 @@ fn seed_legacy_probe_file(pipeline: &mut ReofferPipeline, now: u64) -> (CycleRes
     assert_eq!(finalized.len(), 1);
     let mut full = finalized[0].clone();
     assert!(full.cache_observations.is_some());
-    prepare_snapshot_cache_for_upload(&mut full, &test_upload_progress(), true, false);
+    prepare_snapshot_cache_for_upload(&mut full, &test_upload_progress(), true);
     let probe = cache_head_probe(&full);
     assert_ne!(body_set(&full), body_set(&probe));
     // finish_cycle transfers terminal custody to the index. Restore it as

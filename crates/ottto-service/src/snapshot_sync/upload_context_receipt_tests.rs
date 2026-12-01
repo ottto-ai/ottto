@@ -21,8 +21,6 @@ pub(crate) fn exact_acks(
             let response = crate::snapshot_client::SnapshotBatchResponse {
                 conflict_rescans: Default::default(),
                 accepted: batch.len() as u64,
-                sessions_reconciled: batch.len() as u64,
-                session_ids: Vec::new(),
                 disabled: false,
                 disabled_reason: None,
                 entity_ack_contract: Some(crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT.into()),
@@ -349,14 +347,11 @@ impl Uploader {
         policy: SnapshotUploadPolicy,
         namespace: Option<&str>,
         cache: bool,
-        copy: bool,
     ) {
         let claude = source == SnapshotSource::ClaudeCode;
         let base = cycle_upload_context(policy, namespace, cache);
-        let context =
-            copy_unproven_upload_context(resumed_prefix_upload_context(base.clone(), claude), copy);
+        let context = resumed_prefix_upload_context(base.clone(), claude);
         activate_source_upload_context(source, context, index, &mut self.progress);
-        index.copy_unproven_enabled = copy;
         index.set_copy_prefix_base_upload_context(claude.then_some(base));
     }
 
@@ -471,8 +466,6 @@ impl Uploader {
                 let response = crate::snapshot_client::SnapshotBatchResponse {
                     conflict_rescans: Default::default(),
                     accepted: if refuse { 0 } else { batch.len() as u64 },
-                    sessions_reconciled: batch.len() as u64,
-                    session_ids: Vec::new(),
                     disabled: false,
                     disabled_reason: None,
                     entity_ack_contract: Some(

@@ -1163,7 +1163,7 @@ pub(in crate::snapshots) fn semantic_model_usage(row: &SnapshotModelUsage) -> Va
     // Claude sidecar fingerprint changes `source_file_fingerprint`, and thus
     // `revision_v2_hash`, when exact evidence appears; changing epoch-1 content
     // semantics would reject older clients that already use this wire field.
-    let mut value = json!({
+    json!({
         "model": &row.model,
         "input_tokens": row.input_tokens,
         "output_tokens": row.output_tokens,
@@ -1187,11 +1187,7 @@ pub(in crate::snapshots) fn semantic_model_usage(row: &SnapshotModelUsage) -> Va
         "output_cost_usd": &row.output_cost_usd,
         "cache_read_cost_usd": &row.cache_read_cost_usd,
         "cache_creation_cost_usd": &row.cache_creation_cost_usd,
-    });
-    if row.copy_unproven {
-        value["copy_unproven"] = json!(true);
-    }
-    value
+    })
 }
 
 pub(in crate::snapshots) fn semantic_usage_buckets(item: &SnapshotItem) -> Vec<Value> {

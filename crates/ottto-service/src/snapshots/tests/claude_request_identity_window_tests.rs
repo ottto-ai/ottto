@@ -1782,12 +1782,10 @@ fn sticky_accepted_share_retag_and_missing_sibling_are_refused_after_restart() {
     assert_eq!(counts["retained_buckets"], 1);
 }
 
-/// A copy-prefix row marked `copy_unproven` and its unmarked own twin share a
-/// bucket and every other key field. The accepted-share ledger freezes each
-/// under the daemon's partitioned RowKey: no false refusal, no silent re-tag, and the unmarked
-/// row keeps its key when no marked row is sent.
+/// [money] Two rows with distinct keys in one bucket freeze separately: no false
+/// refusal, no silent re-tag, and the remaining row keeps its key alone.
 #[test]
-fn copy_unproven_twin_rows_freeze_separately() {
+fn twin_rows_with_distinct_keys_freeze_separately() {
     let (mut item, _) = sticky_session(1);
     item.usage_accounting_contract = Some("claude_request_owned_usage:v1".into());
     item.removed_request_count = Some(0);
@@ -1798,7 +1796,7 @@ fn copy_unproven_twin_rows_freeze_separately() {
     item.collected_at = "2026-09-02T00:00:00Z".into();
     let own = item.usage_buckets[0].model_usage[0].clone();
     let mut copy = own.clone();
-    copy.copy_unproven = true;
+    copy.model = format!("{}-second", own.model);
     item.usage_buckets[0].model_usage = vec![copy.clone(), own.clone()];
     item.model_usage = vec![copy.clone(), own.clone()];
     let start = item.usage_buckets[0].bucket_start.clone();
@@ -1824,34 +1822,36 @@ fn copy_unproven_twin_rows_freeze_separately() {
     let mut first = item.clone();
     sticky_apply(&mut first, &proof(&[(&copy, 1), (&own, 2)]), &state).unwrap();
     state.record(&serde_json::to_value(&first).unwrap());
-    identity::take_identity_counts();
-    let mut again = item.clone();
-    sticky_apply(&mut again, &proof(&[(&copy, 1), (&own, 2)]), &state).unwrap();
-    let unchanged = take_counts();
-    assert_eq!(
-        count(&unchanged, "accepted_share_changed"),
-        0,
-        "no false refusal"
-    );
-    assert_eq!(again.request_identity_refusals, 0);
-    // The marked row's authority changes: its own frozen share refuses it.
-    let mut moved = item.clone();
-    sticky_apply(&mut moved, &proof(&[(&copy, 3), (&own, 2)]), &state).unwrap();
-    assert_eq!(
-        count(&take_counts(), "accepted_share_changed"),
-        1,
-        "never a silent re-tag"
-    );
-    assert_eq!(moved.request_identity_refusals, 1);
-    // No marked row: the own row finds its unchanged key.
-    let mut own_only = item.clone();
-    own_only.usage_buckets[0].model_usage = vec![own.clone()];
-    own_only.model_usage = vec![own.clone()];
-    sticky_apply(&mut own_only, &proof(&[(&own, 2)]), &state).unwrap();
-    let vanished = take_counts();
-    assert_eq!(count(&vanished, "accepted_share_changed"), 0);
-    assert_eq!(count(&vanished, "accepted_row_vanished"), 1);
-    assert_eq!(own_only.request_identity_refusals, 0);
+    // [format] A body saved with the retired row marker reads as ordinary rows.
+    let mut marked = serde_json::to_value(&first).unwrap();
+    for path in ["/model_usage", "/usage_buckets/0/model_usage"] {
+        for row in marked.pointer_mut(path).unwrap().as_array_mut().unwrap() {
+            row["copy_unproven"] = json!(true);
+        }
+    }
+    let mut old = identity::AcceptedBuckets::for_test();
+    old.record(&marked);
+    for state in [&state, &old] {
+        identity::take_identity_counts();
+        let mut again = item.clone();
+        sticky_apply(&mut again, &proof(&[(&copy, 1), (&own, 2)]), state).unwrap();
+        let unchanged = take_counts();
+        assert_eq!(count(&unchanged, "accepted_share_changed"), 0);
+        assert_eq!(count(&unchanged, "accepted_row_vanished"), 0);
+        assert_eq!(again.request_identity_refusals, 0);
+        let mut moved = item.clone();
+        sticky_apply(&mut moved, &proof(&[(&copy, 3), (&own, 2)]), state).unwrap();
+        assert_eq!(count(&take_counts(), "accepted_share_changed"), 1);
+        assert_eq!(moved.request_identity_refusals, 1);
+        let mut own_only = item.clone();
+        own_only.usage_buckets[0].model_usage = vec![own.clone()];
+        own_only.model_usage = vec![own.clone()];
+        sticky_apply(&mut own_only, &proof(&[(&own, 2)]), state).unwrap();
+        let vanished = take_counts();
+        assert_eq!(count(&vanished, "accepted_share_changed"), 0);
+        assert_eq!(count(&vanished, "accepted_row_vanished"), 1);
+        assert_eq!(own_only.request_identity_refusals, 0);
+    }
 }
 
 #[test]

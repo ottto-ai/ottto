@@ -394,7 +394,6 @@ pub(crate) fn release_emitted_fold(item: &mut SnapshotItem) {
     let FileFold {
         entity,
         own_requests: _,
-        copy_unproven_wire: _,
         money_birth: _,
         physical,
         role: _,
@@ -681,24 +680,10 @@ impl Default for ClaudeEntityBody {
         }
     }
 }
-pub(super) const COPY_UNPROVEN_KEY: &str = "__ottto_copy_unproven";
-fn mark_copy_key(key: &mut ClaudeLiveKey) {
-    key.2.insert(COPY_UNPROVEN_KEY.into(), "true".into());
-}
 impl ClaudeEntityBody {
     fn fail_certificate(&mut self, reason: CertificateFailure) {
         self.certificate_ok = false;
         self.certificate_failure.get_or_insert(reason);
-    }
-
-    fn mark_copy_unproven(&mut self) {
-        self.grains = std::mem::take(&mut self.grains)
-            .into_iter()
-            .map(|((mut key, origin, account), grain)| {
-                mark_copy_key(&mut key);
-                ((key, origin, account), grain)
-            })
-            .collect();
     }
 
     #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
@@ -974,7 +959,6 @@ crate::heap_layout_bound::no_heap!(true; PrefixTally);
 pub(crate) struct FileFold {
     pub(crate) entity: ClaudeEntityBody,
     own_requests: u64,
-    copy_unproven_wire: bool,
     /// Copy rule with the EFFECTIVE cutoff (inherited across proven moves).
     money_birth: ClaudeFileBirth,
     /// The opened file's own physical birth; the only birth ever recorded.
@@ -1033,7 +1017,7 @@ pub(crate) struct FileFold {
     /// fold release takes them.
     own_tools: Option<Box<(Option<Vec<super::super::SnapshotToolUsage>>, bool)>>,
 }
-crate::heap_layout_bound::split_fields!(FileFold; inline: [own_requests, copy_unproven_wire, money_birth, role, copied, native_copied, twin_pending, disclosed, e2_nanos, responses, root_fallbacks, side, prefix]; heap: [entity, physical, location, first_own, base_selector, bucket_fallback, model_fallbacks, skipped, copy, idless_copy, idless_inherited, first_idless, proof, prefix_inherited, ambiguous, telemetry, accounts, fork_parent, own_tools]);
+crate::heap_layout_bound::split_fields!(FileFold; inline: [own_requests, money_birth, role, copied, native_copied, twin_pending, disclosed, e2_nanos, responses, root_fallbacks, side, prefix]; heap: [entity, physical, location, first_own, base_selector, bucket_fallback, model_fallbacks, skipped, copy, idless_copy, idless_inherited, first_idless, proof, prefix_inherited, ambiguous, telemetry, accounts, fork_parent, own_tools]);
 
 impl FileFold {
     pub(in crate::snapshots) fn new(
@@ -1109,7 +1093,6 @@ impl FileFold {
         let mut fold = Self {
             entity: Default::default(),
             own_requests: 0,
-            copy_unproven_wire: context.is_some_and(|c| c.index.copy_unproven_enabled),
             money_birth: money_birth.with_minimum(cutoff),
             physical,
             role,
@@ -1437,10 +1420,7 @@ impl FileFold {
             self.finish_identity_start();
             return;
         }
-        if let Some(mut copy) = self.copy.take() {
-            if self.copy_unproven_wire {
-                copy.mark_copy_unproven();
-            }
+        if let Some(copy) = self.copy.take() {
             self.entity.absorb_grains(&copy);
         }
         self.restore_idless();
@@ -1496,17 +1476,6 @@ impl FileFold {
         &self,
         occurrence: &ClaudeTranscriptUsageOccurrence,
     ) -> Option<ClaudeLiveKey> {
-        let mut key = self.occurrence_key_unmarked(occurrence)?;
-        if self.copy_unproven_wire && self.unproven_copy(occurrence) {
-            mark_copy_key(&mut key);
-        }
-        Some(key)
-    }
-
-    fn occurrence_key_unmarked(
-        &self,
-        occurrence: &ClaudeTranscriptUsageOccurrence,
-    ) -> Option<ClaudeLiveKey> {
         let model = occurrence
             .model
             .as_deref()
@@ -1557,12 +1526,7 @@ impl FileFold {
         let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage);
         let requests = occurrence.usage.request_count;
         let (Some(key), Some(removed), Some(removed_requests)) = (
-            self.occurrence_key_unmarked(occurrence).map(|mut key| {
-                if self.copy_unproven_wire {
-                    mark_copy_key(&mut key);
-                }
-                key
-            }),
+            self.occurrence_key(occurrence),
             self.entity.removed.checked_sub(&tokens),
             self.entity.removed_requests.checked_sub(requests),
         ) else {
@@ -1597,10 +1561,7 @@ impl FileFold {
         }
     }
 
-    fn restore_idless_body(&mut self, mut idless: ClaudeEntityBody, position: Option<u64>) {
-        if self.copy_unproven_wire {
-            idless.mark_copy_unproven();
-        }
+    fn restore_idless_body(&mut self, idless: ClaudeEntityBody, position: Option<u64>) {
         let (tokens, requests) = idless.totals();
         let responses = idless.contributions();
         match (
@@ -2081,7 +2042,7 @@ pub(crate) fn finish_page_planned(
         diag("copy_prefix_unproven_cost_micros", fold.prefix.cost_micros);
         diag("copy_removal_metadata_lost", fold.prefix.metadata_lost);
         session.decided.add(&Counts::prefix(&fold.prefix));
-        session.decided.0[17] += fold.own_requests;
+        session.decided.0[16] += fold.own_requests;
         diag(
             "copy_prefix_removed_priced_requests",
             fold.prefix.removed_priced_requests,
@@ -2263,12 +2224,6 @@ pub(crate) fn finish_page_planned(
                 }
             }
             item.request_contributions = contributions.into_boxed_slice();
-            if let Some(marked) = item.copy_unproven_counts {
-                let mut counts = Counts::default();
-                counts.0[14] = marked.rows;
-                record_counts(counts);
-                diag("copy_prefix_unproven_rows", marked.rows);
-            }
         }
         if !emitted {
             let reason = if held.contains(item.source_session_id.as_str()) {
@@ -2341,8 +2296,8 @@ pub(crate) fn finish_page_planned(
             .collect::<BTreeSet<_>>();
         if !corrected_families.is_empty() {
             let mut counts = Counts::default();
-            counts.0[18] = corrected_families.len() as u64;
-            diag("copy_prefix_families_corrected", counts.0[18]);
+            counts.0[17] = corrected_families.len() as u64;
+            diag("copy_prefix_families_corrected", counts.0[17]);
             record_counts(counts);
         }
     }
@@ -2417,7 +2372,7 @@ pub(crate) fn visit_entity_identity_rows(
 // Existing native_collection_page carrier, nonzero only. These are shared
 // process fold deltas since its previous Claude page line.
 use std::sync::atomic::{AtomicU64, Ordering};
-const COUNT_NAMES: [&str; 25] = [
+const COUNT_NAMES: [&str; 24] = [
     "fold_us",
     "responses",
     "copy_skipped",
@@ -2432,7 +2387,6 @@ const COUNT_NAMES: [&str; 25] = [
     "copy_removal_reused",
     "copy_removal_stored",
     "copy_removal_metadata_lost",
-    "copy_prefix_unproven_rows",
     "copy_prefix_removed_priced_requests",
     "copy_prefix_removed_cost_micros",
     "copy_prefix_own_requests",
@@ -2483,7 +2437,7 @@ fn record_counts(counts: Counts) {
     }
 }
 pub(in crate::snapshots) fn record_carrier_repairs(count: usize) {
-    record_counts(Counts::one(24, count as u64));
+    record_counts(Counts::one(23, count as u64));
 }
 pub(crate) fn take_counts() -> Counts {
     Counts(COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
@@ -2519,8 +2473,8 @@ impl Counts {
             tally.reused,
         ]);
         all[13] = tally.metadata_lost;
-        all[15] = tally.removed_priced_requests;
-        all[16] = tally.removed_cost_micros;
+        all[14] = tally.removed_priced_requests;
+        all[15] = tally.removed_cost_micros;
         Self(all)
     }
     fn removal_store(added: u64) -> Self {

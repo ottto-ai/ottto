@@ -1369,7 +1369,7 @@ fn normal_source_requests_keep_patch_only_head_contract_and_ack_validation() {
             progress
                 .accepted_cache_heads
                 .insert(cache_session_key(&item.source_session_id), stale_head());
-            prepare_snapshot_cache_for_upload(&mut item, &progress, patched, false);
+            prepare_snapshot_cache_for_upload(&mut item, &progress, patched);
             assert_eq!(snapshot_upload_batch_class(&item), u8::from(patched));
             let mut request = request(vec![item.clone()]);
             request.source = source.api_slug().into();

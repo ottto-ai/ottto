@@ -29,7 +29,6 @@ fn mode(value: bool) -> Mode {
         policy: all(value),
         key: 0,
         cache: value,
-        copy: value,
     }
 }
 fn flipped(mut mode: Mode, flip: &Flip) -> Mode {
@@ -67,8 +66,8 @@ impl Fixture {
             ..mode(false)
         });
     }
-    /// The service prepare's activation under `mode`: copy-unproven is a
-    /// Claude capability, the key namespace exists only with attribution on.
+    /// Activate the service's delivery context. The key namespace exists only
+    /// with attribution on.
     fn flip_to(&mut self, mode: Mode) {
         let namespace = mode
             .policy
@@ -80,7 +79,6 @@ impl Fixture {
             mode.policy,
             namespace.as_deref(),
             mode.cache,
-            mode.copy && self.source == SnapshotSource::ClaudeCode,
         );
     }
     /// A walk under `policy`, as the service runs it: the scan first, then the
@@ -210,10 +208,9 @@ fn settled(source: SnapshotSource, mode: Mode) -> Fixture {
     assert!(!f.debt());
     f
 }
-/// [behaviour] T2: every bit, every source, unchanged file: zero bytes read
-/// and nothing POSTed, also after a restart. A settings or key change is owed
-/// delivery, paid on the next ordinary read; a copy-mode change of an
-/// unaffected file is already proven by its mode-free receipt.
+/// [behaviour] An unchanged file reads zero bytes and sends nothing under
+/// every flip, including after a restart. Delivery debt is paid on the next
+/// ordinary read.
 #[test]
 fn flip_reads_and_sends_nothing_on_unchanged_files() {
     // Reopens a store it just published; see `test_isolation`.
@@ -230,7 +227,7 @@ fn flip_reads_and_sends_nothing_on_unchanged_files() {
                 let context = f.index.active_upload_context_fingerprint.clone();
                 f.flip_to(after);
                 let changed = f.index.active_upload_context_fingerprint != context;
-                if changed && bit.0 != "copy" {
+                if changed {
                     assert!(f.debt(), "{label}: the flip owes delivery");
                 }
                 assert!(f.reads_nothing(), "{label}");
@@ -243,21 +240,15 @@ fn flip_reads_and_sends_nothing_on_unchanged_files() {
     }
 }
 
-/// [money] T6: a copy-mode flip reads nothing, and neither does the operator's
-/// copy-prefix mark alone: the scoped re-read is owed through the body-witness
-/// revision the request re-owes (the copy-prefix route tests), not through
-/// the delivery context.
+/// [money] The operator's copy-prefix mark alone selects no read. The scoped
+/// request re-owes the body-witness revision.
 #[test]
-fn copy_prefix_reread_mode_flip_reads_nothing() {
+fn copy_prefix_reread_mark_alone_reads_nothing() {
     // Reopens a store it just published; see `test_isolation`.
     if !crate::test_isolation::run_here() {
         return;
     }
     let mut f = settled(SnapshotSource::ClaudeCode, mode(false));
-    f.flip_to(Mode {
-        copy: true,
-        ..mode(false)
-    });
     assert!(f.reads_nothing(), "an unaffected file");
     let key = f.key();
     let marks = f
@@ -267,7 +258,7 @@ fn copy_prefix_reread_mode_flip_reads_nothing() {
     f.index
         .claude_money_birth_store
         .set_money_marks(&key, marks | claude_copy_prefix_reread::REOWED);
-    assert!(f.reads_nothing(), "a mode mark alone selects no read");
+    assert!(f.reads_nothing(), "the mark alone selects no read");
 }
 
 /// [money] One entity shared by two files. Its proof follows the body
