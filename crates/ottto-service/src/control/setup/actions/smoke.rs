@@ -24,6 +24,7 @@ use crate::control::Read;
 use crate::control::SetupRunVerificationResponse;
 use crate::control::SourceConfigState;
 use crate::control::SourceKind;
+use crate::control::SourceRouteVerificationResult;
 use crate::control::SourceVerificationResult;
 use crate::control::SourceVerificationStatus;
 use crate::control::Stdio;
@@ -105,7 +106,42 @@ pub(in crate::control) fn run_verification_smoke_prompt(
     Ok(run_claude_smoke_prompt())
 }
 
+/// User text for a Claude live check that can only fail until the default
+/// login signs in again. Never carries CLI output.
+pub(crate) const CLAUDE_SIGN_IN_AGAIN_MESSAGE: &str =
+    "This Claude login needs you to sign in again. Ottto itself is still connected.";
+
+/// User text for a Claude live check that found no login on this Mac.
+pub(crate) const CLAUDE_NOT_SIGNED_IN_MESSAGE: &str =
+    "Claude Code isn't signed in on this Mac. Sign in to Claude Code, then check again. Ottto itself is still connected.";
+
+/// User text for a Claude live check that failed for any other reason. The
+/// redacted CLI output stays in the result's diagnostic, never in this text.
+pub(crate) const CLAUDE_SMOKE_FAILED_MESSAGE: &str =
+    "The Claude Code test run failed before Ottto could check it.";
+
 pub(in crate::control) fn run_claude_smoke_prompt() -> SmokeResult {
+    // A default login the daemon already knows is unusable (signed out by
+    // Claude Code, no refresh token, or past its absolute deadline) can only
+    // fail the prompt: say so without starting Claude Code or calling the
+    // provider. A configured API key, Bedrock or Vertex route still runs.
+    let login = crate::agent_status::read_claude_live_login_for_slot(
+        &ottto_core::ClaudeConfigDirSlot::Default,
+    );
+    if let Some(state) = default_login_needs_sign_in(login.state)
+        .filter(|_| !crate::agent_status::claude_default_print_mode_uses_alternative_auth(false))
+    {
+        return SmokeResult {
+            command_found: true,
+            succeeded: false,
+            exit_status: None,
+            duration_ms: 0,
+            message: CLAUDE_SIGN_IN_AGAIN_MESSAGE.to_string(),
+            diagnostic: Some(format!("login_state:{state}")),
+            error_code: Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE.to_string()),
+            local_session_observed: None,
+        };
+    }
     if let Err(refusal) =
         crate::claude_spawn_gate::check_short_claude_run(&ottto_core::ClaudeConfigDirSlot::Default)
     {
@@ -139,6 +175,18 @@ pub(in crate::control) fn run_claude_smoke_prompt() -> SmokeResult {
     );
     classify_source_smoke_failure(&SourceKind::ClaudeCode, &mut result);
     result
+}
+
+/// The default login states that make a live check pointless, by log name.
+fn default_login_needs_sign_in(
+    state: crate::agent_status::ClaudeLocalLoginState,
+) -> Option<&'static str> {
+    use crate::agent_status::ClaudeLocalLoginState as State;
+    match state {
+        State::SignedOutByCli => Some("signed_out_by_cli"),
+        State::NeedsLogin => Some("needs_login"),
+        State::NotSignedIn | State::Unreadable | State::AccessValid | State::RefreshPending => None,
+    }
 }
 
 /// One provider-call log line per smoke prompt that started: at least one
@@ -344,10 +392,8 @@ pub(in crate::control) fn run_bounded_command(
                     } else if usage_limited {
                         usage_limited_smoke_message(display_name)
                     } else if program == "claude" {
-                        match diagnostic.as_deref() {
-                            Some(diagnostic) => format!("The Claude Code test run failed before Ottto could check it: {diagnostic}"),
-                            None => "The Claude Code test run failed before Ottto could check it.".to_string(),
-                        }
+                        // The redacted CLI output stays in `diagnostic`.
+                        CLAUDE_SMOKE_FAILED_MESSAGE.to_string()
                     } else if let Some(diagnostic) = diagnostic.as_deref() {
                         format!(
                             "{display_name} smoke session failed before verification could complete: {diagnostic}"
@@ -716,8 +762,16 @@ pub(in crate::control) fn command_diagnostic_requires_claude_reauth(
         || normalized.contains("oauth token expired")
         || (normalized.contains("token is expired")
             && (normalized.contains("sign in again") || normalized.contains("/login")))
-        || (normalized.contains("failed to authenticate")
-            && normalized.contains("could not be refreshed"))
+        // Claude Code's own "Failed to authenticate…" error (it leads its
+        // output), in any wording, including "this login reached its time
+        // limit and cannot be renewed"; elsewhere in the output only with a
+        // login context, so another tool's auth error is not a sign-in.
+        || normalized.trim_start().starts_with("failed to authenticate")
+        || ((normalized.contains("failed to authenticate")
+            || normalized.contains("cannot be renewed"))
+            && ["oauth", "login", "sign in", "api error: 401", "authentication_error"]
+                .iter()
+                .any(|context| normalized.contains(context)))
 }
 
 pub(in crate::control) fn classify_source_smoke_failure(
@@ -734,11 +788,13 @@ pub(in crate::control) fn classify_source_smoke_failure(
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        result.message = if diagnostic.contains("not logged in") || diagnostic.contains("not signed in") {
-            "Claude Code is not signed in. Open Claude Code, sign in, then retry Verify. Ottto itself is still connected."
-        } else {
-            "Claude Code sign-in expired. Open Claude Code, sign in again, then retry Verify. Ottto itself is still connected."
-        }.to_string();
+        result.message =
+            if diagnostic.contains("not logged in") || diagnostic.contains("not signed in") {
+                CLAUDE_NOT_SIGNED_IN_MESSAGE
+            } else {
+                CLAUDE_SIGN_IN_AGAIN_MESSAGE
+            }
+            .to_string();
     }
 }
 
@@ -774,7 +830,13 @@ pub(in crate::control) fn smoke_failure_verification_result_with_config(
     let refresh_pending = smoke.error_code.as_deref() == Some(CLAUDE_LOGIN_REFRESH_PENDING_CODE);
     let provider_reauth_required =
         smoke.error_code.as_deref() == Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
-    verification_result_with_config(
+    let ottto_signed_in =
+        smoke.error_code.as_deref() == Some(crate::agent_status::CLAUDE_OTTTO_SIGNED_IN);
+    // Only a run that used the stored login is that login's outcome.
+    let claude_default_login = source == SourceKind::ClaudeCode
+        && !ottto_signed_in
+        && !crate::agent_status::claude_default_print_mode_uses_alternative_auth(true);
+    let mut result = verification_result_with_config(
         source,
         config,
         if usage_limited
@@ -797,7 +859,57 @@ pub(in crate::control) fn smoke_failure_verification_result_with_config(
             .as_deref()
             .unwrap_or("smoke_command_failed"),
         &smoke.message,
-    )
+    );
+    if claude_default_login {
+        // The Claude smoke runs (or is held back) on the default login only:
+        // name that login so the app can show the outcome on its row.
+        let account = crate::provider_calls::claude_slot_account_hash(
+            &ottto_core::ClaudeConfigDirSlot::Default,
+        );
+        result.route_results = vec![claude_default_login_route_result(&result, smoke, account)];
+    }
+    result
+}
+
+/// The default login's share of a Claude smoke result. It repeats the
+/// source result's status and plain message; the redacted CLI output, when
+/// there is any, goes only in `diagnostic`.
+pub(in crate::control) fn claude_default_login_route_result(
+    result: &SourceVerificationResult,
+    smoke: &SmokeResult,
+    account_identifier_hash: Option<String>,
+) -> SourceRouteVerificationResult {
+    SourceRouteVerificationResult {
+        provider: Some("anthropic".to_string()),
+        model: None,
+        model_provider: None,
+        billing_provider: None,
+        billing_channel: None,
+        auth_mode: None,
+        gateway_provider: None,
+        subscription_product: None,
+        source_category: None,
+        account_identifier_hash,
+        organization_identifier_hash: None,
+        credential_fingerprint_hash: None,
+        billing_identity_evidence: None,
+        billing_identity_confidence: Default::default(),
+        status: result.status.clone(),
+        verified: false,
+        records_seen: 0,
+        last_record_id: None,
+        last_received_at: None,
+        smoke_after: result.smoke_after.clone(),
+        command_found: smoke.command_found,
+        command_succeeded: smoke.succeeded,
+        exit_status: smoke.exit_status,
+        duration_ms: smoke.duration_ms.try_into().unwrap_or(u64::MAX),
+        diagnostic: smoke.diagnostic.clone(),
+        error_code: Some(result.message.code.clone()),
+        local_session_observed: smoke.local_session_observed,
+        message: result.message.clone(),
+        check: None,
+    }
 }
 
 /// Whether the source's CLI binary is genuinely present on this machine, using

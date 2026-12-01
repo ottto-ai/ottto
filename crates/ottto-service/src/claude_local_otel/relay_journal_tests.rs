@@ -192,7 +192,7 @@ fn startup_drain_replays_every_prev_file_then_the_journal() {
 /// [behaviour] Each drain renames the journal to a new `prev` file, so a drain
 /// within the minute neither copies the journal nor grows an earlier `prev`
 /// file. A `prev` file is removed only once its own rows reached their
-/// per-session files a minute ago, and holds its stems' unlinks until then.
+/// per-session files a minute ago.
 #[test]
 fn each_drain_keeps_its_own_prev_file_for_a_minute() {
     let dir = ScratchDir::new("relay-journal-rotate");
@@ -216,7 +216,6 @@ fn each_drain_keeps_its_own_prev_file_for_a_minute() {
     assert!(!prev(1).exists());
     assert_eq!(fs::read(prev(2)).unwrap(), tagged(&rows[1..2]));
     assert_eq!(fs::read(prev(3)).unwrap(), tagged(&rows[2..]));
-    assert!(relay_journal::waits_for(&dir, &telemetry_stem("s-r")));
     assert_eq!(
         fs::read(evidence_path(&dir, "s-r")).unwrap(),
         rows.iter().map(line).collect::<Vec<_>>().concat()
@@ -329,12 +328,10 @@ fn torn_journal_lines_are_skipped_without_blocking_the_rest() {
 }
 
 /// [behaviour] One per-session file refuses: its rows wait in the journal,
-/// alone and in order, and count as kept; the other files drain once; once
-/// the drained row's `prev` file is removed, only that stem's unlink is held;
-/// once the file accepts,
-/// its rows move once.
+/// alone and in order, and count as kept. Other rows drain once. Once the
+/// refusing file accepts, its rows drain once too.
 #[test]
-fn a_refusing_file_keeps_only_its_rows_and_holds_only_its_stem() {
+fn a_refusing_file_keeps_only_its_rows_until_it_accepts() {
     let dir = ScratchDir::new("relay-journal-refuse");
     let mut handles = handles();
     relay_journal::keep_rows_waiting_for_test(true);
@@ -357,29 +354,16 @@ fn a_refusing_file_keeps_only_its_rows_and_holds_only_its_stem() {
     let kept_bytes = (line(&bad[0]).len() + line(&bad[1]).len()) as u64;
     assert_eq!(relay_journal::kept_totals(&handles), (2, kept_bytes));
 
-    let pair = |root: &str| TelemetryPair {
-        request_ids: BTreeSet::new(),
-        first_observed: 0,
-        last_write: 0,
-        bytes: 0,
-        generations: [
-            telemetry_member(&evidence_path(&dir, root)).ok().flatten(),
-            None,
-        ],
-    };
-    let held = pair("s-bad");
-    let stem = telemetry_stem("s-bad");
-    assert!(!unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &held).unwrap());
+    let good_file = evidence_path(&dir, "s-good");
+    let good_bytes = line(&good[0]);
+    assert_eq!(fs::read(&good_file).unwrap(), good_bytes);
     // A `prev` file still holds the drained row until a drain a minute later
     // removes it; that drain moves the refused rows to a new `prev` file.
-    let freed = pair("s-good");
-    let stem = telemetry_stem("s-good");
-    assert!(!unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &freed).unwrap());
     for (_, drained) in relay_journal::tracked_prev_for_test(&mut handles, &dir) {
         *drained = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
     }
     relay_journal::drain_locked(&mut handles, &dir).unwrap();
-    assert!(unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &freed).unwrap());
+    assert_eq!(fs::read(&good_file).unwrap(), good_bytes);
 
     fs::remove_dir(&blocked).unwrap();
     relay_journal::drain_locked(&mut handles, &dir).unwrap();
@@ -388,9 +372,10 @@ fn a_refusing_file_keeps_only_its_rows_and_holds_only_its_stem() {
         fs::read(&blocked).unwrap(),
         [line(&bad[0]), line(&bad[1])].concat()
     );
-    assert!(
-        !evidence_path(&dir, "s-good").exists(),
-        "drained rows are not copied again"
+    assert_eq!(
+        fs::read(&good_file).unwrap(),
+        good_bytes,
+        "the drained row stays byte-identical"
     );
     assert!(journal_bytes(&dir).is_empty());
     assert_eq!(relay_journal::kept_totals(&handles), (0, 0));
@@ -551,12 +536,11 @@ fn a_refused_backlog_past_the_alert_size_raises_a_local_alarm() {
     assert_eq!(journal_bytes(&dir), backlog);
 }
 
-/// [regress] A `prev` file holds its stems' unlinks while it exists. Once its
-/// rows reached their files a minute ago, a drain with an empty journal removes it,
-/// so a restart after retention removed a pair never recreates the pair.
+/// [regress] An idle drain expires a `prev` file once its rows have been in
+/// their files for a minute. A restart then has no expired rows to replay.
 #[test]
-fn an_idle_prev_is_removed_so_a_restart_never_recreates_a_removed_pair() {
-    let dir = ScratchDir::new("relay-journal-prev-retention");
+fn an_idle_prev_expires_and_its_rows_are_not_replayed_after_restart() {
+    let dir = ScratchDir::new("relay-journal-prev-expiry");
     let mut handles = handles();
     relay_journal::keep_rows_waiting_for_test(true);
     let row = api("s-old", "r1");
@@ -567,17 +551,8 @@ fn an_idle_prev_is_removed_so_a_restart_never_recreates_a_removed_pair() {
         relay_journal::prev_path(&dir, 1),
         evidence_path(&dir, "s-old"),
     );
-    let stem = telemetry_stem("s-old");
-    let pair = || TelemetryPair {
-        request_ids: BTreeSet::new(),
-        first_observed: 0,
-        last_write: 0,
-        bytes: 0,
-        generations: [telemetry_member(&file).ok().flatten(), None],
-    };
     assert!(journal_bytes(&dir).is_empty());
-    assert!(relay_journal::waits_for(&dir, &stem));
-    assert!(!unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &pair()).unwrap());
+    assert_eq!(fs::read(&file).unwrap(), line(&row));
     // Within the minute, a drain with an empty journal keeps `prev`.
     relay_journal::drain_locked(&mut handles, &dir).unwrap();
     assert!(prev.exists());
@@ -589,8 +564,7 @@ fn an_idle_prev_is_removed_so_a_restart_never_recreates_a_removed_pair() {
     assert!(!prev.exists());
     // Already gone is fine.
     relay_journal::drain_locked(&mut handles, &dir).unwrap();
-    assert!(!relay_journal::waits_for(&dir, &stem));
-    assert!(unlink_telemetry_pair_locked(&mut handles, &dir, &stem, &pair()).unwrap());
+    fs::remove_file(&file).unwrap();
     assert!(!file.exists());
     // A restart: the first drain of a new process has nothing to replay.
     relay_journal::drain_locked(&mut self::handles(), &dir).unwrap();

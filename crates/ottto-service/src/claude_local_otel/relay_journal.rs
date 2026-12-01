@@ -12,10 +12,10 @@
 //! so rows keep an on-disk copy until those writes have long been written back
 //! (no fsync of those writes, and no copy of the journal; a new `prev` file is
 //! synced while an earlier one is still kept, as the old copy was). That later
-//! drain removes it, also with an empty journal, so a `prev` file never
-//! outlives retention and frequent drains never grow one. The first drain in a
-//! process replays every `prev` file, oldest first (the single `prev` an
-//! earlier release kept comes first), then the journal. A replay or a crash
+//! drain removes it, also with an empty journal. Frequent drains never grow
+//! a `prev` file. The first drain in a process replays every `prev` file,
+//! oldest first (the single `prev` an earlier release kept comes first), then
+//! the journal. A replay or a crash
 //! mid-drain can copy rows twice; the per-session decoders drop identical
 //! rows. A torn line (a crash mid-append, so never acknowledged) is never
 //! copied. Rows a per-session file refuses wait in the journal until it
@@ -277,8 +277,7 @@ pub(super) fn drain_locked(handles: &mut AppendHandles, support_dir: &Path) -> R
     // than a minute ago: the new one is synced, as the copy into `prev` was.
     let sync_new;
     if let Some(prev) = &mut state.prev {
-        // These rows reached their per-session files at least a minute ago; a
-        // later replay must not recreate files retention removed.
+        // These rows reached their per-session files at least a minute ago.
         while let Some((path, _)) = prev
             .front()
             .filter(|(_, drained)| drained.elapsed() >= PREV_MIN_AGE)
@@ -422,24 +421,6 @@ pub(super) fn kept_totals(handles: &AppendHandles) -> (u64, u64) {
         .values()
         .flat_map(|state| state.kept.values());
     kept.fold((0, 0), |(rows, bytes), &(r, b)| (rows + r, bytes + b))
-}
-
-/// Whether a row for `stem` is still in the journal or in a `prev` file,
-/// which a restart replays until a drain removes it. An unreadable file or
-/// directory counts as waiting.
-pub(super) fn waits_for(support_dir: &Path, stem: &str) -> bool {
-    let targets = telemetry_member_paths(support_dir, stem);
-    let Ok(prev) = prev_files(support_dir) else {
-        return true;
-    };
-    let mut paths =
-        std::iter::once(journal_path(support_dir)).chain(prev.into_iter().map(|(_, path)| path));
-    paths.any(|path| match read_present(&path) {
-        Ok(bytes) => lines(&bytes, support_dir)
-            .flatten()
-            .any(|line| targets.contains(&line.target)),
-        Err(_) => true,
-    })
 }
 
 /// Complete journal rows waiting for a drain (not `prev`, which normally

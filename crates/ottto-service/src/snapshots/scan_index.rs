@@ -159,17 +159,12 @@ pub struct ScanIndex {
     /// evidence above. Never a v1 field; stored rows are purged by the next save.
     #[serde(skip)]
     pub(super) retired_family_requests: serde::de::IgnoredAny,
-    /// One request-census record per Claude transcript index key,
-    /// bound to the candidate fingerprint and census window of the parse that
-    /// produced it. Local-only and content-free (8-byte SHA-256 prefixes of
-    /// provider request ids); never proof, usage or upload input, and no
-    /// decision reads it. Decoded per entry: a malformed record is dropped,
-    /// never the index.
+    /// Local hashed request evidence bound to the parsed revision and window.
+    /// Holder and copy decisions use these records. Malformed entries drop individually.
     #[serde(default)]
     pub(super) claude_request_census: ClaudeRequestCensus,
-    /// Count-only shadow memory between complete terminals.
-    #[serde(default)]
-    pub(super) claude_request_census_shadow: ClaudeRequestCensusShadowState,
+    #[serde(rename = "claude_request_census_shadow", default, skip_serializing)]
+    pub(super) retired_claude_request_census_shadow: serde::de::IgnoredAny,
     /// Families whose current transcript revision could not reconstruct a
     /// previously proven session-exclusive usage witness. Unlike backend
     /// poison quarantine, these revisions are not settled and never enter the
@@ -656,7 +651,7 @@ impl Default for ScanIndex {
             retired_claude_usage_family_pending: serde::de::IgnoredAny,
             retired_family_requests: serde::de::IgnoredAny,
             claude_request_census: ClaudeRequestCensus::default(),
-            claude_request_census_shadow: ClaudeRequestCensusShadowState::default(),
+            retired_claude_request_census_shadow: serde::de::IgnoredAny,
             claude_usage_authority_quarantine: BTreeMap::new(),
             retired_claude_retired_family_tombstones: serde::de::IgnoredAny,
             retired_claude_retired_family_tombstones_initialized: serde::de::IgnoredAny,

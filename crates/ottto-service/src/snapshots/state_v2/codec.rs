@@ -472,10 +472,6 @@ mod tests {
             br#"{"schema_version":2,"files":{},"claude_request_census":{"~lost":{}}}"#
         )
         .is_err());
-        assert!(strict_json::<ScanIndex>(
-            br#"{"schema_version":2,"files":{},"claude_request_census_shadow":{"future":true}}"#
-        )
-        .is_err());
     }
     /// [format] Strict v2 decode still admits the retired upload-context
     /// direction and drops it.
@@ -755,6 +751,25 @@ mod alias_tests {
         ] {
             assert_eq!(inventory(raw), Ok(()));
         }
+    }
+
+    /// [format] The original inventory drains retired census values while
+    /// guarding unknown fields in adjacent live records.
+    #[test]
+    fn inventory_drops_retired_census_shadow_and_checks_live_records() {
+        let mut original = serde_json::json!({
+            "files": {},
+            "claude_request_census_shadow": {"future": true},
+            "claude_request_census": {
+                "synthetic": {"v": 1, "fp": "a".repeat(64), "w": 7, "s": "empty"}
+            },
+        });
+        assert_eq!(inventory(original.to_string().as_bytes()), Ok(()));
+        original["claude_request_census"]["synthetic"]["future"] = true.into();
+        assert_eq!(
+            inventory(original.to_string().as_bytes()),
+            Err(Pause::Unknown)
+        );
     }
 
     /// [format] An older index holding the six retired Codex state-only

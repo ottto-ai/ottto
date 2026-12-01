@@ -108,7 +108,7 @@ macro_rules! scan_index_fields {
             retired_claude_retired_family_tombstones => Census (retired none) ["tombstone.claude_retired_family_tombstones" => 1] side,
             retired_claude_duplicate_request_owners => Census (retired none) ["v1_field.duplicate_owners" => 1] side,
             retired_claude_owned_start_census => Census (retired none) ["proof.owned_start" => 1] side,
-            claude_request_census_shadow => Census (scalar check_field) ["v1_field.census_shadow" => 1] side,
+            retired_claude_request_census_shadow => Census (hook none) ["v1_field.census_shadow" => 1] side,
             retired_claude_duplicate_request_witness_overflowed => Census (retired none) ["setting.claude_duplicate_request_witness_overflowed" => 1] side,
             retired_claude_retired_family_tombstones_initialized => Census (retired none) ["setting.claude_retired_family_tombstones_initialized" => 1] side,
             retired_claude_retired_family_tombstones_uncertain => Census (retired none) ["setting.claude_retired_family_tombstones_uncertain" => 1] side,
@@ -333,6 +333,7 @@ pub(super) fn inventory_field<'de, A: serde::de::MapAccess<'de>>(
             | "claude_duplicate_request_owners"
             | "claude_duplicate_request_witness_overflowed"
             | "claude_owned_start_census"
+            | "claude_request_census_shadow"
             | "claude_duplicate_fence_rearm_attempt"
             | "claude_duplicate_fence_next_full_rearm_unix_seconds"
             | "claude_full_rearm_progress"
