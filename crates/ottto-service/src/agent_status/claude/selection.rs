@@ -27,7 +27,6 @@ use crate::agent_status::claude_snapshot_candidate_disposition;
 use crate::agent_status::claude_snapshot_has_account_windows;
 use crate::agent_status::claude_stale_cross_binding_meter_collisions;
 use crate::agent_status::claude_strong_oauth_identity_hashes;
-use crate::agent_status::claude_worker_diagnostic_message;
 use crate::agent_status::collect_claude_status;
 use crate::agent_status::collect_registered_claude_slot_step;
 use crate::agent_status::current_unix_seconds;
@@ -49,7 +48,6 @@ use crate::agent_status::remembered_claude_plan_observation;
 use crate::agent_status::retain_verified_claude_binding;
 use crate::agent_status::retain_verified_claude_slot_binding;
 use crate::agent_status::rfc3339_from_unix_seconds;
-use crate::agent_status::safe_claude_slot_check_diagnostics;
 use crate::agent_status::select_claude_snapshot_candidates;
 use crate::agent_status::AgentDiagnosticSeverity;
 use crate::agent_status::AgentLoginState;
@@ -233,7 +231,6 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
         }
     }
 
-    let mut blocked_worker_receipt_descriptors = BTreeMap::new();
     let mut custom_descriptors = descriptors
         .into_iter()
         .filter(|descriptor| descriptor.slot_id != "default")
@@ -274,14 +271,8 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
         match step {
             ClaudeSlotCollectionStep::PreGateRefused(status)
             | ClaudeSlotCollectionStep::Stopped(status)
-            | ClaudeSlotCollectionStep::UsageFailed(status) => {
-                slot_states.insert(descriptor.slot_id, status);
-            }
-            ClaudeSlotCollectionStep::UpkeepBlocked { status, paused } => {
-                if status.state == ClaudeConfigSlotCollectionStateV1::RefreshDue && !paused {
-                    blocked_worker_receipt_descriptors
-                        .insert(descriptor.slot_id.clone(), descriptor.clone());
-                }
+            | ClaudeSlotCollectionStep::UsageFailed(status)
+            | ClaudeSlotCollectionStep::UpkeepBlocked(status) => {
                 slot_states.insert(descriptor.slot_id, status);
             }
             ClaudeSlotCollectionStep::Collected {
@@ -443,7 +434,6 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
                 snapshots.push(claude_uploaded_candidate_snapshot(
                     candidate,
                     &anchor_health_by_binding,
-                    &canonical_anchors,
                     &slot_states,
                     &registered_owned,
                 ));
@@ -505,18 +495,13 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
     // Without the registered set this pass saw only the default login: keep
     // the last persisted slot states rather than overwrite them with it.
     if settings.is_ok() {
-        let _ = persist_claude_slot_collection_states(
-            &slot_states,
-            &unresolved_accounts,
-            &blocked_worker_receipt_descriptors,
-        );
+        let _ = persist_claude_slot_collection_states(&slot_states, &unresolved_accounts);
     } else if settings_failure_outlasted {
         // Past the bound the saved registered-slot states are stale: a fresh
         // one becomes a transient read failure (no repair asked).
         let _ = persist_claude_slot_collection_states(
             &claude_stale_saved_slot_states(&previous_states.slots),
             &unresolved_accounts,
-            &BTreeMap::new(),
         );
     }
 
@@ -1006,13 +991,11 @@ pub(in crate::agent_status) fn apply_claude_anchor_continuity(
     account.claude_anchor_health = health;
 }
 
-/// Final presentation of one uploaded Claude candidate: the canonical saved
-/// anchor's durability and health for the same exact pair, plus that anchor's
-/// closed local worker receipt when another slot supplies the meters.
+/// Final presentation of one uploaded Claude candidate with the canonical
+/// anchor's durability and health for the same exact pair.
 pub(in crate::agent_status) fn claude_uploaded_candidate_snapshot(
     mut candidate: ClaudeSnapshotCandidate,
     anchor_health_by_binding: &BTreeMap<ClaudeStrongBinding, Option<ClaudeAccountAnchorHealthV1>>,
-    canonical_anchors: &BTreeMap<ClaudeStrongBinding, String>,
     slot_states: &BTreeMap<String, ClaudeConfigSlotCollectionStatusV1>,
     registered_owned: &BTreeSet<ClaudeStrongBinding>,
 ) -> AgentStatusSnapshot {
@@ -1030,13 +1013,6 @@ pub(in crate::agent_status) fn claude_uploaded_candidate_snapshot(
         .map(|health| (ClaudeAccountAnchorDurabilityV1::Anchored, *health))
         .unwrap_or((ClaudeAccountAnchorDurabilityV1::DefaultOnly, None));
     apply_claude_anchor_continuity(&mut candidate.snapshot, durability, health);
-    append_canonical_anchor_worker_receipts(
-        &mut candidate.snapshot,
-        &candidate.slot_id,
-        &candidate.binding,
-        canonical_anchors,
-        slot_states,
-    );
     candidate.snapshot
 }
 
@@ -1162,63 +1138,6 @@ pub(in crate::agent_status) fn strip_slot_owned_plan_observations(
                 .iter()
                 .any(|owned| owned != candidate && matches(observation, owned))
     });
-}
-
-/// Carry the canonical registered anchor's closed local worker receipt onto
-/// the snapshot that uploads that same exact account/workspace pair.
-///
-/// When the default slot supplies a binding's meters, its anchor has no meters
-/// and is neither uploaded nor turned into a degraded snapshot, so the anchor's
-/// `claude_slot_worker_*` receipt was only ever persisted locally. That hid the
-/// outcome exactly where the anchor is blocked and the default is not (for
-/// example the CLI's current account). Only exact-binding, closed worker codes
-/// with their original local completion clocks travel; provider-check codes,
-/// collection-state codes and every other anchor diagnostic stay with the
-/// anchor. This is presentation of an existing local fact, not a quota check.
-pub(in crate::agent_status) fn append_canonical_anchor_worker_receipts(
-    snapshot: &mut AgentStatusSnapshot,
-    candidate_slot_id: &str,
-    binding: &ClaudeStrongBinding,
-    canonical_anchors: &BTreeMap<ClaudeStrongBinding, String>,
-    slot_states: &BTreeMap<String, ClaudeConfigSlotCollectionStatusV1>,
-) {
-    let Some(anchor_slot_id) = canonical_anchors.get(binding) else {
-        return;
-    };
-    if anchor_slot_id == candidate_slot_id {
-        return;
-    }
-    let Some(anchor) = slot_states.get(anchor_slot_id) else {
-        return;
-    };
-    let snapshot_matches = snapshot.account.as_ref().is_some_and(|account| {
-        account.account_identifier_hash.as_deref() == Some(binding.account_identifier_hash.as_str())
-            && account.organization_identifier_hash.as_deref()
-                == Some(binding.organization_identifier_hash.as_str())
-    });
-    if !snapshot_matches
-        || anchor.account_identifier_hash.as_deref()
-            != Some(binding.account_identifier_hash.as_str())
-        || anchor.organization_identifier_hash.as_deref()
-            != Some(binding.organization_identifier_hash.as_str())
-    {
-        return;
-    }
-    for receipt in safe_claude_slot_check_diagnostics(
-        &anchor.quota_check_diagnostics,
-        &binding.account_identifier_hash,
-        &binding.organization_identifier_hash,
-    ) {
-        if claude_worker_diagnostic_message(&receipt.code).is_none()
-            || snapshot
-                .diagnostics
-                .iter()
-                .any(|existing| claude_worker_diagnostic_message(&existing.code).is_some())
-        {
-            continue;
-        }
-        snapshot.diagnostics.push(receipt);
-    }
 }
 
 #[cfg(test)]

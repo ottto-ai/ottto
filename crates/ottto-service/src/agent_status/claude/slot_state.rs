@@ -2,13 +2,11 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
-use crate::agent_status::apply_claude_worker_needs_login_state;
 use crate::agent_status::canonical_registered_anchors;
 use crate::agent_status::claude_has_account_windows;
 use crate::agent_status::claude_retained_snapshot_relabelled;
 use crate::agent_status::claude_snapshot_account_session_not_offered;
 use crate::agent_status::claude_snapshot_account_weekly_not_offered;
-use crate::agent_status::claude_worker_diagnostic_message;
 use crate::agent_status::default_support_dir;
 use crate::agent_status::fresh_quota_windows;
 use crate::agent_status::fs;
@@ -17,7 +15,6 @@ use crate::agent_status::local_claude_quota_snapshot_is_fresh_for_account;
 use crate::agent_status::local_claude_quota_snapshot_within_retention;
 use crate::agent_status::open_private_lock_file;
 use crate::agent_status::projected_claude_quota_access_state;
-use crate::agent_status::safe_claude_slot_check_diagnostics;
 use crate::agent_status::stale_local_claude_quota_snapshot;
 use crate::agent_status::write_owner_only_file_atomic_if_changed;
 use crate::agent_status::AgentQuotaWindowFreshness;
@@ -34,7 +31,6 @@ use crate::agent_status::ClaudeAccountAnchorSetupBlockerV1;
 use crate::agent_status::ClaudeAccountsStatusV1;
 use crate::agent_status::ClaudeConfigSlotCollectionStateV1;
 use crate::agent_status::ClaudeConfigSlotCollectionStatusV1;
-use crate::agent_status::ClaudeConfigSlotDescriptorV1;
 use crate::agent_status::ClaudeDesktopPairs;
 use crate::agent_status::ClaudeQuotaAccessState;
 use crate::agent_status::ClaudeSlotCollectionStateGuard;
@@ -56,93 +52,21 @@ use crate::agent_status::CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX;
 use crate::agent_status::CLAUDE_SLOT_COLLECTION_STATE_LOCK;
 use crate::agent_status::CLAUDE_UNRESOLVED_ACCOUNT_EVIDENCE_MAX_AGE_SECONDS;
 
+const RETIRED_WORKER_DIAGNOSTIC_PREFIX: &str = "claude_slot_worker_";
+
 pub(in crate::agent_status) fn claude_slot_collection_state_path() -> PathBuf {
     default_support_dir().join(CLAUDE_CONFIG_SLOT_COLLECTION_STATE_FILE)
-}
-
-#[cfg(test)]
-pub(crate) fn publish_blocked_claude_slot_for_test(
-    descriptor: &ClaudeConfigSlotDescriptorV1,
-    candidate: &ClaudeConfigSlotCollectionStatusV1,
-) -> std::io::Result<Option<ClaudeConfigSlotCollectionStatusV1>> {
-    persist_claude_slot_collection_states(
-        &BTreeMap::from([(descriptor.slot_id.clone(), candidate.clone())]),
-        &[],
-        &BTreeMap::from([(descriptor.slot_id.clone(), descriptor.clone())]),
-    )?;
-    Ok(read_persisted_claude_slot_collection_state()
-        .slots
-        .remove(&descriptor.slot_id))
 }
 
 pub(in crate::agent_status) fn persist_claude_slot_collection_states(
     slots: &BTreeMap<String, ClaudeConfigSlotCollectionStatusV1>,
     unresolved_accounts: &[ClaudeUnresolvedAccountDescriptorV1],
-    blocked_descriptors: &BTreeMap<String, ClaudeConfigSlotDescriptorV1>,
-) -> std::io::Result<()> {
-    if blocked_descriptors.is_empty() {
-        return persist_claude_slot_collection_states_with_registry(
-            slots,
-            unresolved_accounts,
-            blocked_descriptors,
-            None,
-        );
-    }
-    // Same lock order as worker publication: registration before collection.
-    // Do not fall back to an unfenced retention write if registration is unavailable.
-    FileClaudeConfigSlotSettingsStore::default()
-        .with_locked_status(|registry| {
-            persist_claude_slot_collection_states_with_registry(
-                slots,
-                unresolved_accounts,
-                blocked_descriptors,
-                Some(registry),
-            )
-        })
-        .map_err(|_| {
-            std::io::Error::other("Claude registration unavailable for blocked receipt retention")
-        })?
-}
-
-pub(in crate::agent_status) fn persist_claude_slot_collection_states_with_registry(
-    slots: &BTreeMap<String, ClaudeConfigSlotCollectionStatusV1>,
-    unresolved_accounts: &[ClaudeUnresolvedAccountDescriptorV1],
-    blocked_descriptors: &BTreeMap<String, ClaudeConfigSlotDescriptorV1>,
-    registry: Option<&ottto_protocol::ClaudeAccountsStatusV1>,
 ) -> std::io::Result<()> {
     let _guard = claude_slot_collection_state_guard()?;
     let mut persisted = read_persisted_claude_slot_collection_state();
     for (slot_id, candidate) in slots {
         let previous = persisted.slots.get(slot_id).cloned();
-        let mut candidate = candidate.clone();
-        if let (Some(queued), Some(registry), Some(previous)) = (
-            blocked_descriptors.get(slot_id),
-            registry,
-            previous.as_ref(),
-        ) {
-            if crate::claude_upkeep::registered_slot_publication_allowed(
-                registry,
-                queued,
-                &default_support_dir(),
-            ) {
-                if let Some(current) = registry
-                    .managed_slots
-                    .iter()
-                    .chain(&registry.external_slots)
-                    .find(|slot| slot.slot_id == *slot_id)
-                {
-                    let mut current = current.clone();
-                    current.collection = previous.clone();
-                    retain_claude_worker_receipt_for_blocked_candidate(
-                        queued,
-                        &current,
-                        &mut candidate,
-                        OffsetDateTime::now_utc(),
-                    );
-                }
-            }
-        }
-        merge_claude_slot_collection_state(&mut persisted.slots, slot_id, &candidate);
+        merge_claude_slot_collection_state(&mut persisted.slots, slot_id, candidate);
         if persisted.slots.get(slot_id) != previous.as_ref() {
             record_claude_anchor_transitions(
                 &mut persisted.anchor_transitions,
@@ -162,10 +86,8 @@ pub(in crate::agent_status) fn persist_claude_slot_collection_states_with_regist
     // trusting the scheduled collector's stale view. Restrict the proof to
     // slots that are still registered so an orphaned best-effort state file
     // entry cannot suppress a real unresolved account after slot removal.
-    let current_slot_ids = registry
-        .cloned()
-        .map(Ok)
-        .unwrap_or_else(|| FileClaudeConfigSlotSettingsStore::default().load())
+    let current_slot_ids = FileClaudeConfigSlotSettingsStore::default()
+        .load()
         .map(|status| {
             std::iter::once(status.default_slot.slot_id)
                 .chain(status.managed_slots.into_iter().map(|slot| slot.slot_id))
@@ -217,24 +139,10 @@ pub(crate) fn persist_one_claude_slot_collection_state(
     slot_id: &str,
     status: &ClaudeConfigSlotCollectionStatusV1,
 ) -> std::io::Result<()> {
-    persist_one_claude_slot_collection_state_with(slot_id, |_| Some(status.clone())).map(|_| ())
-}
-
-/// Keep ordinary collection and conditional metadata reconciliation on one
-/// locked merge/transition/write owner. A refused update never creates a slot.
-pub(in crate::agent_status) fn persist_one_claude_slot_collection_state_with(
-    slot_id: &str,
-    update: impl FnOnce(
-        Option<&ClaudeConfigSlotCollectionStatusV1>,
-    ) -> Option<ClaudeConfigSlotCollectionStatusV1>,
-) -> std::io::Result<bool> {
     let _guard = claude_slot_collection_state_guard()?;
     let mut persisted = read_persisted_claude_slot_collection_state();
     let previous = persisted.slots.get(slot_id).cloned();
-    let Some(status) = update(previous.as_ref()) else {
-        return Ok(false);
-    };
-    merge_claude_slot_collection_state(&mut persisted.slots, slot_id, &status);
+    merge_claude_slot_collection_state(&mut persisted.slots, slot_id, status);
     if persisted.slots.get(slot_id) != previous.as_ref() {
         record_claude_anchor_transitions(
             &mut persisted.anchor_transitions,
@@ -277,13 +185,12 @@ pub(in crate::agent_status) fn persist_one_claude_slot_collection_state_with(
             });
         }
     }
-    let changed = persisted.slots.get(slot_id) != previous.as_ref();
-    write_persisted_claude_slot_collection_state(&persisted).map(|_| changed)
+    write_persisted_claude_slot_collection_state(&persisted)
 }
 
 pub(in crate::agent_status) fn read_persisted_claude_slot_collection_state(
 ) -> PersistedClaudeSlotCollectionStateV1 {
-    fs::read(claude_slot_collection_state_path())
+    let mut state = fs::read(claude_slot_collection_state_path())
         .ok()
         .and_then(|body| serde_json::from_slice::<PersistedClaudeSlotCollectionStateV1>(&body).ok())
         .filter(|state| state.schema_version == CLAUDE_CONFIG_SLOT_COLLECTION_STATE_SCHEMA_VERSION)
@@ -292,7 +199,15 @@ pub(in crate::agent_status) fn read_persisted_claude_slot_collection_state(
             slots: BTreeMap::new(),
             unresolved_accounts: Vec::new(),
             anchor_transitions: Vec::new(),
-        })
+        });
+    for slot in state.slots.values_mut() {
+        slot.quota_check_diagnostics.retain(|diagnostic| {
+            !diagnostic
+                .code
+                .starts_with(RETIRED_WORKER_DIAGNOSTIC_PREFIX)
+        });
+    }
+    state
 }
 
 pub(in crate::agent_status) fn record_claude_anchor_transitions(
@@ -388,75 +303,7 @@ pub(in crate::agent_status) fn merge_claude_slot_collection_state(
     slot_id: &str,
     candidate: &ClaudeConfigSlotCollectionStatusV1,
 ) {
-    let now = OffsetDateTime::now_utc();
-    let mut candidate = candidate.clone();
-    apply_claude_worker_needs_login_state(&mut candidate, now);
-    merge_claude_slot_collection_state_at(slots, slot_id, &candidate, now);
-}
-
-pub(in crate::agent_status) fn retain_claude_worker_receipt_for_blocked_candidate(
-    queued: &ClaudeConfigSlotDescriptorV1,
-    current: &ClaudeConfigSlotDescriptorV1,
-    candidate: &mut ClaudeConfigSlotCollectionStatusV1,
-    now: OffsetDateTime,
-) {
-    if candidate.state != ClaudeConfigSlotCollectionStateV1::RefreshDue
-        || bounded_claude_collection_timestamp(candidate.observed_at.as_deref(), now).is_none()
-    {
-        return;
-    }
-    let Some(fence) = crate::claude_upkeep::preclaim_descriptor(queued) else {
-        return;
-    };
-    let candidate_descriptor = ClaudeConfigSlotDescriptorV1 {
-        collection: candidate.clone(),
-        ..current.clone()
-    };
-    if crate::claude_upkeep::preclaim_descriptor(current).as_ref() != Some(&fence)
-        || crate::claude_upkeep::preclaim_descriptor(&candidate_descriptor).as_ref() != Some(&fence)
-    {
-        return;
-    }
-    let account = fence
-        .collection
-        .account_identifier_hash
-        .as_deref()
-        .expect("strong fence");
-    let organization = fence
-        .collection
-        .organization_identifier_hash
-        .as_deref()
-        .expect("strong fence");
-    let latest = |status: &ClaudeConfigSlotCollectionStatusV1| {
-        safe_claude_slot_check_diagnostics(&status.quota_check_diagnostics, account, organization)
-            .into_iter()
-            .filter(|entry| claude_worker_diagnostic_message(&entry.code).is_some())
-            .filter_map(|entry| {
-                bounded_claude_collection_timestamp(entry.observed_at.as_deref(), now)
-                    .map(|clock| (entry, clock))
-            })
-            .max_by_key(|(_, clock)| *clock)
-    };
-    let Some((receipt, clock)) = latest(&current.collection) else {
-        return;
-    };
-    // A saved enum can remain Fresh after its deadline expires. Only a
-    // collection observation newer than this actual local receipt supersedes
-    // it; the blocked candidate/map already proves the expired-access branch.
-    if bounded_claude_collection_timestamp(current.collection.observed_at.as_deref(), clock)
-        .is_none()
-    {
-        return;
-    }
-    if latest(candidate).is_some_and(|(_, candidate_clock)| candidate_clock >= clock) {
-        return;
-    }
-    // Only an actually blocked, same immutable registration/deadline candidate
-    // can inherit this lock-time receipt. Real provider/fresh writes replace it.
-    candidate
-        .quota_check_diagnostics
-        .retain(|entry| claude_worker_diagnostic_message(&entry.code).is_none());
-    candidate.quota_check_diagnostics.push(receipt);
+    merge_claude_slot_collection_state_at(slots, slot_id, candidate, OffsetDateTime::now_utc());
 }
 
 pub(in crate::agent_status) fn bounded_claude_collection_timestamp(

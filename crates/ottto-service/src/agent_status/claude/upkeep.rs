@@ -256,11 +256,6 @@ pub(in crate::agent_status) fn paused_claude_refresh_status(
         .as_ref()
         .map(stale_local_claude_quota_snapshot);
     status.diagnostics = vec![ClaudeConfigSlotDiagnosticV1 { code, message }];
-    // Old background-worker receipts describe a refresher that no longer
-    // runs; they must not escalate or explain this state.
-    status
-        .quota_check_diagnostics
-        .retain(|diagnostic| !diagnostic.code.starts_with("claude_slot_worker_"));
     apply_claude_upkeep_observation(&mut status, upkeep);
     status
 }
@@ -484,16 +479,6 @@ pub(in crate::agent_status) fn upkeep_state_diagnostic(
             ClaudeConfigSlotCollectionStateV1::CredentialUnavailable,
             ClaudeConfigSlotDiagnosticCodeV1::CredentialUnavailable,
             "Claude Code isn't signed in for this account on this Mac.",
-        ),
-        ClaudeConfigSlotUpkeepResultV1::Backoff => (
-            ClaudeConfigSlotCollectionStateV1::StaleAccessToken,
-            ClaudeConfigSlotDiagnosticCodeV1::StaleAccessToken,
-            "This expired Claude slot is waiting for its durable upkeep retry deadline; no duplicate command was started.",
-        ),
-        ClaudeConfigSlotUpkeepResultV1::RefreshDue => (
-            ClaudeConfigSlotCollectionStateV1::RefreshDue,
-            ClaudeConfigSlotDiagnosticCodeV1::RefreshDue,
-            "This expired Claude slot is queued for background upkeep; no vendor-command attempt has been claimed yet.",
         ),
         ClaudeConfigSlotUpkeepResultV1::InProgress => (
             ClaudeConfigSlotCollectionStateV1::RefreshDue,
