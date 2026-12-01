@@ -677,7 +677,8 @@ root with the verified native fence and reports `old_state_ignored` once if an
 old root, shard directory or baseline was present. It leaves those siblings for
 their existing cleanup owners. Collection waits for publication and adoption.
 If a final database lacks its valid fence, the route holds. An authenticated
-store must open and hydrate before collection can proceed.
+store must open and hydrate before collection can proceed. Unbound paths load as
+missing, even when a detached index file exists.
 
 Between cycles, a published route with an open store and a committed save in
 this process truncates its v1 baseline to zero bytes once the baseline mtime is
