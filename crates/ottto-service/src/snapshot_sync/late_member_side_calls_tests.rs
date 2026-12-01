@@ -50,6 +50,16 @@ fn corpus() -> (Corpus, PathBuf) {
     (c, root)
 }
 fn enrich(c: &Corpus, page: &mut Page, progress: &mut SnapshotUploadProgress) {
+    // As finish does, the page's sessions load their durable hints first.
+    let sessions = page
+        .scan
+        .snapshots
+        .iter()
+        .map(|item| item.source_session_id.clone())
+        .collect::<Vec<_>>();
+    progress
+        .load_identity(sessions.iter().map(String::as_str))
+        .unwrap();
     page.enrich_with(c, Some(&mut progress.accepted_identity_buckets));
     // The same hand-off source finish calls, not a copy of it.
     page.scan.queue_side_call_hints(

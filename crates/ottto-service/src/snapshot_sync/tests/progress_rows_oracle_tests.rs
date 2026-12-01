@@ -487,7 +487,7 @@ fn assert_money_maps(progress: &SnapshotUploadProgress) {
 fn published_with_rows(
     source: SnapshotSource,
     c: &Corpus,
-) -> (StateV2ColdSession, SnapshotUploadProgress) {
+) -> (StateV2ColdSession, SnapshotUploadProgress, Vec<String>) {
     let session = published(source, c);
     let index_path = session.path().to_owned();
     let path = progress_path(&index_path);
@@ -532,7 +532,7 @@ fn published_with_rows(
         "keyed evidence"
     );
     assert_money_maps(&progress);
-    (session, progress)
+    (session, progress, sessions)
 }
 
 fn published(source: SnapshotSource, c: &Corpus) -> StateV2ColdSession {
@@ -1283,16 +1283,13 @@ fn progress_rows_of_an_earlier_pass_load_unchanged_and_restart_quietly() {
                 source,
                 &SESSIONS,
             );
-            let (session, written) = published_with_rows(source, &c);
+            let (session, written, sessions) = published_with_rows(source, &c);
             let path = session.path();
             let marker = rows(path).import.expect("the first rows' marker");
             let (index, mut loaded) = load(source, path).unwrap();
-            let names = serde_json::to_value(&written.accepted_identity_buckets)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
+            let names = sessions
+                .into_iter()
+                .filter(|id| written.accepted_identity_buckets.get(id).is_some())
                 .collect::<Vec<_>>();
             if source == SnapshotSource::ClaudeCode {
                 assert!(names.len() > 2, "the pass's own sessions hold hints too");

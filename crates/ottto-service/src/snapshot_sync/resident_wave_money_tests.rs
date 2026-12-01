@@ -251,12 +251,12 @@ fn drain_from(
         if restart {
             let progress_path =
                 snapshot_upload_progress_path(&c.base.join("resident-scan-index.json"));
-            let resident = serde_json::to_value(&progress.accepted_identity_buckets).unwrap();
-            let sessions = resident
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
+            let resident = progress.accepted_identity_buckets.clone();
+            let sessions = routes
+                .iter()
+                .chain(prior)
+                .flat_map(|route| route.snapshots.keys().cloned())
+                .filter(|id| resident.get(id).is_some())
                 .collect::<Vec<_>>();
             assert!(!sessions.is_empty(), "the wave ACKed identity hints");
             progress.save_fixture(&progress_path).unwrap();
@@ -274,10 +274,13 @@ fn drain_from(
             progress
                 .load_identity(sessions.iter().map(String::as_str))
                 .unwrap();
-            assert_eq!(
-                serde_json::to_value(&progress.accepted_identity_buckets).unwrap(),
-                resident
-            );
+            for id in &sessions {
+                assert_eq!(
+                    serde_json::to_value(progress.accepted_identity_buckets.get(id)).unwrap(),
+                    serde_json::to_value(resident.get(id)).unwrap(),
+                    "{id}"
+                );
+            }
             scanner = E2ScanFixture::capturing_identity();
             scanner.on_committed_route(
                 &crate::snapshots::e2_pipeline_scan_fixture::route_of(&index).unwrap(),
