@@ -1412,6 +1412,59 @@ fn no_cap_money_survives_v1_v2_restore() {
     assert_eq!(v1.claude_request_census, index.claude_request_census);
 }
 
+/// [money] A census record past the native row cap fails the save closed and
+/// visibly: the save refuses with the row admission error, the row-cap alarm
+/// names the census kind, and the committed census reloads whole, unchanged.
+#[test]
+fn census_row_past_the_row_cap_refuses_the_save_and_keeps_the_committed_census() {
+    use crate::snapshots::claude_request_census::{
+        ClaudeRequestCensusRecord as Record, ClaudeRequestCensusShape as Shape,
+    };
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let fp = "a".repeat(64);
+    let (_scratch, mut db) = Scratch::live_store();
+    let mut committed = fixture();
+    committed.claude_request_census.insert(
+        "/synthetic/kept.jsonl".into(),
+        Record::synthetic_for_test(&fp, 7, Shape::Exact, vec![1, 2, 3]),
+    );
+    commit_populate(&mut db, &committed);
+    let (prev, mut cx) = hydrate(&mut db, Scratch::binding()).unwrap();
+    let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
+    let generation = db.read_control::<u64>("generation").unwrap();
+    let digests = baseline(&prev, &mut cx).unwrap();
+    let mut next = prev.clone();
+    // Eight bytes per hash, base64 in the row: about 72 MB of JSON.
+    next.claude_request_census.insert(
+        "/synthetic/over.jsonl".into(),
+        Record::synthetic_for_test(&fp, 7, Shape::Exact, (0..VALUE_BYTES / 10).collect()),
+    );
+    let (result, records) = crate::local_resource_diagnostics::capture(|| {
+        super::save_graph(&mut db, &identity, digests, &mut next, &mut cx)
+    });
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("state_v2_value_admission"),
+        "{error:#}"
+    );
+    let latest = |r: &serde_json::Value| r["counts"]["latest"].clone();
+    assert!(records
+        .iter()
+        .any(|r| latest(r)["row_cap_max"]["kind"] == "file.census"));
+    assert!(records
+        .iter()
+        .any(|r| latest(r)["row_cap_alarm"].is_number()));
+    assert_eq!(db.read_control::<u64>("generation").unwrap(), generation);
+    let (restored, _) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(restored.claude_request_census, prev.claude_request_census);
+    assert!(restored
+        .claude_request_census
+        .get("/synthetic/over.jsonl")
+        .is_none());
+}
+
 /// [format] Transcript records as an older release wrote them (every
 /// field and shape, retired and over-budget included) decode through the v1
 /// index map, write back byte-identical, and hydrate from v2 rows to the
