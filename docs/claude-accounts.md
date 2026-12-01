@@ -406,6 +406,17 @@ refresh lock (any age); it is left to finish. If the registered-slot settings
 cannot be read, the saved slot states are kept for at most 6 passes or 1 hour,
 then marked stale.
 
+The Verify smoke runs on the default login only. When that login can only fail
+(Claude Code blanked it, it has no refresh token, or its
+`refreshTokenExpiresAt` has passed), Verify starts no run and makes no provider
+call: it returns `claude_oauth_reauth_required`, the same code a run gets when
+Claude Code answers with any "Failed to authenticate" wording (including "this
+login reached its time limit and cannot be renewed"). Every Verify result for
+the default login carries one `route_results` entry with that login's
+`account_identifier_hash`, so the app can show it on that login's row. The
+result's text is plain; Claude Code's own output, redacted, stays in that
+entry's `diagnostic`.
+
 `refreshTokenExpiresAt` (about 28 days after a browser sign-in) is an absolute
 login horizon. Three days and one day before it, the slot (and the default
 login) report `relogin_approaching`; once elapsed it reports `needs_login` and

@@ -1058,16 +1058,19 @@ pub(crate) mod test_support {
         /// from now.
         pub(crate) fn default_login_expires_in(&self, expires_in: TimeDuration) {
             let now = OffsetDateTime::now_utc();
-            let item = serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "fixture-access",
-                    "refreshToken": "fixture-refresh",
-                    "expiresAt": (now + expires_in).unix_timestamp() * 1_000,
-                    "refreshTokenExpiresAt": (now + TimeDuration::days(25)).unix_timestamp() * 1_000,
-                    "scopes": ["user:inference"],
-                    "subscriptionType": "max"
-                }
-            });
+            self.write_default_login(serde_json::json!({
+                "accessToken": "fixture-access",
+                "refreshToken": "fixture-refresh",
+                "expiresAt": (now + expires_in).unix_timestamp() * 1_000,
+                "refreshTokenExpiresAt": (now + TimeDuration::days(25)).unix_timestamp() * 1_000,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max"
+            }));
+        }
+
+        /// The default login stored with exactly this `claudeAiOauth` object.
+        pub(crate) fn write_default_login(&self, oauth: serde_json::Value) {
+            let item = serde_json::json!({ "claudeAiOauth": oauth });
             std::fs::write(&self.item, item.to_string()).expect("write item");
             // The native credentials file, which non-macOS platforms read.
             let native = self.root.join("home").join(".claude");
