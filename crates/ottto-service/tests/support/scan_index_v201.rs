@@ -15,10 +15,7 @@ fn historical_decisions_remain_guarded_in_the_integrated_production_decoder() {
     let mut retired = 0;
     for snippet in frozen["snippets"].as_array().unwrap() {
         let text = snippet["text"].as_str().unwrap();
-        if text.contains("fn quarantines(")
-            || text.contains("quarantine_invalid_scan_index")
-            || text.contains("let quarantine_path = unique_checkpoint_sibling")
-        {
+        if retired_load_decision(text) {
             retired += 1;
             continue;
         }
@@ -101,6 +98,13 @@ fn bound_load_replaces_old_root_once_and_holds_if_its_fence_is_lost() {
     assert_ne!(fence, old);
     drop(loaded);
     fs::write(&root, &old).unwrap();
+    // The first hold closes the live session, and SQLite folds that
+    // session's own committed log into the file on close; it writes nothing.
+    let error = ScanIndex::load(&root).unwrap_err();
+    assert!(format!("{error:#}").contains("state_v2_fence_lost"));
+    assert_eq!(fs::read(&root).unwrap(), old);
+    assert!(database.is_file());
+    // With no session open, a repeated hold leaves both files byte for byte.
     let before = fs::read(&database).unwrap();
     let error = ScanIndex::load(&root).unwrap_err();
     assert!(format!("{error:#}").contains("state_v2_fence_lost"));
@@ -116,9 +120,16 @@ fn pinned_0202_also_refuses_schema3_without_inline_maps_before_defaults_can_esca
     .unwrap();
     assert_eq!(frozen["commit"], "79488a7297817edfe1eb5cfc34b779408d511726");
     let source = include_str!("../../src/snapshots/lenient_decode.rs");
+    let mut retired = 0;
     for snippet in frozen["snippets"].as_array().unwrap() {
-        assert_integrated_decision(source, snippet["text"].as_str().unwrap());
+        let text = snippet["text"].as_str().unwrap();
+        if retired_load_decision(text) {
+            retired += 1;
+            continue;
+        }
+        assert_integrated_decision(source, text);
     }
+    assert_eq!(retired, 1, "the pinned file has one retired load decision");
     let s = Scratch::new();
     s.install();
     let root: Value = serde_json::from_slice(&fs::read(s.root()).unwrap()).unwrap();
@@ -138,6 +149,13 @@ fn pinned_0202_also_refuses_schema3_without_inline_maps_before_defaults_can_esca
         .file_name()
         .to_string_lossy()
         .contains("corrupt")));
+}
+
+/// A historical whole-index quarantine decision: the store no longer has one.
+fn retired_load_decision(text: &str) -> bool {
+    text.contains("fn quarantines(")
+        || text.contains("quarantine_invalid_scan_index")
+        || text.contains("let quarantine_path = unique_checkpoint_sibling")
 }
 
 // Frozen historical source stays immutable. Integration changes the structural
