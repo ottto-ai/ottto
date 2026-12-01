@@ -312,7 +312,13 @@ fn request_unix_socket_until_retrying(
             ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
         )
     };
-    let left = || time_left(deadline, "");
+    let left = || -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DeadlinePassed("").into());
+        }
+        Ok(left)
+    };
     let mut stage = LocalRequestStage::Write;
     let mut exchange = || -> Result<LocalControlResponse> {
         // The only read timeout, set before the daemon can answer: a backstop, since each read
@@ -370,15 +376,6 @@ fn request_unix_socket_until_retrying(
 
     let result = exchange();
     result.map_err(|error| LocalRequestError::Transport(stage, error))
-}
-
-#[cfg(unix)]
-fn time_left(deadline: Instant, suffix: &'static str) -> Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(DeadlinePassed(suffix).into());
-    }
-    Ok(left)
 }
 
 /// Longest a deadline-bound request keeps retrying a connect that the socket file's listener
@@ -444,7 +441,13 @@ fn connect_until(
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
-    let left = || time_left(deadline, " before connecting");
+    let left = || -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DeadlinePassed(" before connecting").into());
+        }
+        Ok(left)
+    };
     let bytes = path.as_os_str().as_bytes();
     anyhow::ensure!(!bytes.is_empty(), "the socket path is empty");
     left()?;
@@ -564,7 +567,10 @@ fn poll_until(
     waiting: &'static str,
 ) -> Result<libc::c_short> {
     loop {
-        let left = time_left(deadline, waiting)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DeadlinePassed(waiting).into());
+        }
         let wait =
             libc::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX);
         let mut poll = libc::pollfd {
