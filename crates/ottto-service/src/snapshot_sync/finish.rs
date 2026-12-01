@@ -586,7 +586,6 @@ pub(super) fn settle_upload_corrections_after_selection(
             "local snapshot proof corrections deferred to the history gate for {}: members={deferred}",
             scan.source.api_slug()
         );
-        crate::local_resource_diagnostics::claude_history_proof_correction_deferred(deferred);
     }
     transport_fully_settled && !blocking
 }
