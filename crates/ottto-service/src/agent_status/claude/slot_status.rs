@@ -3,6 +3,7 @@
 //! Keeps the existing provider-specific decisions and state boundaries.
 
 use crate::agent_status::base_snapshot;
+use crate::agent_status::billing_identity_hash;
 use crate::agent_status::bounded_claude_collection_timestamp;
 use crate::agent_status::claude_credit_pools;
 use crate::agent_status::claude_oauth_usage_serve_gate_seconds;
@@ -581,6 +582,53 @@ pub(in crate::agent_status) fn exact_claude_slot_account_profile(
     .then_some(profile)
 }
 
+/// The raw provider account and organization ids, as a pair, only when both
+/// hash to exactly this binding. Anything else (one id missing, an id of
+/// another login or organization) yields none: a raw id is sent only beside
+/// the hash it proves.
+pub(in crate::agent_status) fn verified_claude_raw_identity(
+    account_id: Option<&str>,
+    organization_id: Option<&str>,
+    account_hash: &str,
+    organization_hash: &str,
+) -> Option<(String, String)> {
+    let account_id = account_id?;
+    let organization_id = organization_id?;
+    (billing_identity_hash("anthropic", "account", account_id).as_deref() == Some(account_hash)
+        && billing_identity_hash("anthropic", "organization", organization_id).as_deref()
+            == Some(organization_hash))
+    .then(|| (account_id.to_string(), organization_id.to_string()))
+}
+
+/// The exact profile's raw id pair, re-proved against the profile's hashes.
+pub(in crate::agent_status) fn exact_claude_slot_raw_identity(
+    status: &ClaudeConfigSlotCollectionStatusV1,
+) -> Option<(String, String)> {
+    let profile = exact_claude_slot_account_profile(status)?;
+    verified_claude_raw_identity(
+        profile.account_id.as_deref(),
+        profile.organization_id.as_deref(),
+        &profile.account_identifier_hash,
+        &profile.organization_identifier_hash,
+    )
+}
+
+/// The default home's read for its remembered profile. On a split login the
+/// identity came from the registered slot proved to own the token, not from
+/// this home's own read, so its raw ids are not stored here; that slot keeps
+/// its own from its own verified read.
+pub(in crate::agent_status) fn claude_default_home_profile_read(
+    account: Option<&AgentAccountStatus>,
+    owner: Option<&ClaudeTokenOwner>,
+) -> Option<AgentAccountStatus> {
+    let mut account = account?.clone();
+    if owner.is_some_and(ClaudeTokenOwner::split_login) {
+        account.account_id = None;
+        account.organization_id = None;
+    }
+    Some(account)
+}
+
 pub(in crate::agent_status) fn remember_claude_slot_account_profile(
     status: &mut ClaudeConfigSlotCollectionStatusV1,
     account: Option<&AgentAccountStatus>,
@@ -601,13 +649,21 @@ pub(in crate::agent_status) fn remember_claude_slot_account_profile(
     else {
         return;
     };
+    let raw_identity = verified_claude_raw_identity(
+        account.account_id.as_deref(),
+        account.organization_id.as_deref(),
+        &binding.account_identifier_hash,
+        &binding.organization_identifier_hash,
+    );
     if account.email.is_none()
         && account.organization_label.is_none()
         && account.plan_type.is_none()
         && account.subscription_product.is_none()
+        && raw_identity.is_none()
     {
         return;
     }
+    let (account_id, organization_id) = raw_identity.unzip();
     status.account_profile = Some(ClaudeConfigSlotAccountProfileV1 {
         account_identifier_hash: binding.account_identifier_hash,
         organization_identifier_hash: binding.organization_identifier_hash,
@@ -616,6 +672,8 @@ pub(in crate::agent_status) fn remember_claude_slot_account_profile(
         organization_label: account.organization_label.clone(),
         plan_type: account.plan_type.clone(),
         subscription_product: account.subscription_product.clone(),
+        account_id,
+        organization_id,
     });
 }
 
@@ -637,6 +695,12 @@ pub(in crate::agent_status) fn inherit_claude_slot_account_profile(
     let Some(previous) = previous else {
         return;
     };
+    // Both profiles are exact for this binding, so a proved raw id pair is
+    // the same pair; carrying it is not a label and keeps the label clock.
+    if current.account_id.is_none() || current.organization_id.is_none() {
+        current.account_id = previous.account_id.clone();
+        current.organization_id = previous.organization_id.clone();
+    }
     // Plan and product describe one tier. A newly reported different tier
     // wins; never complete it with a label from the previous tier.
     let tier_compatible = (current.plan_type.is_none() && current.subscription_product.is_none())
@@ -1258,6 +1322,13 @@ pub(in crate::agent_status) fn degraded_claude_slot_snapshot(
         account.organization_label = profile.organization_label.clone();
         account.plan_type = profile.plan_type.clone();
         account.subscription_product = profile.subscription_product.clone();
+    }
+    // The raw ids travel only from this exact login's own verified read. A
+    // row without them is kept locally but withheld from upload.
+    if let Some((account_id, organization_id)) = exact_claude_slot_raw_identity(status) {
+        let account = snapshot.account.as_mut().expect("degraded account exists");
+        account.account_id = Some(account_id);
+        account.organization_id = Some(organization_id);
     }
     if let Some(local) = status.quota_snapshot.as_ref().filter(|local| {
         local_claude_quota_snapshot_within_retention(local, OffsetDateTime::now_utc())

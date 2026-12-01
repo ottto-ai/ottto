@@ -704,7 +704,7 @@ fn part_rows(
             continue;
         }
         if !part_of(slot.kind, slot.part) {
-            // kinds_version 1 classification has no parts.
+            // A kinds_version 1 kind or part, stored by an older build.
             dropped.non_v2 += 1;
             continue;
         }
