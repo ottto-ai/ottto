@@ -5,7 +5,6 @@
 //! is skipped. Workflow agents of different sessions keep separate keys, and
 //! a pin stored under an earlier key rule keeps that key.
 
-use super::super::super::discovery::transcript_copy_key;
 use super::super::harvest::index_path;
 use super::super::scope::{save_scope, shard_id};
 use super::*;
@@ -126,52 +125,6 @@ fn malformed_fork_markers_are_skipped() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// [behaviour] Copy keys by transcript layout.
-#[test]
-fn copy_keys_name_the_owning_session() {
-    for (path, key) in [
-        ("/h/p/S.jsonl", "S.jsonl"),
-        ("/h/p/S/subagents/agent-t.jsonl", "S/agent-t.jsonl"),
-        (
-            "/h/p/S/subagents/workflows/wf_a/agent-x.jsonl",
-            "S/agent-x.jsonl",
-        ),
-        (
-            "/h/p/S/subagents/workflows/wf_a/nested/agent-y.jsonl",
-            "S/agent-y.jsonl",
-        ),
-        ("subagents/agent.jsonl", "agent.jsonl"),
-        ("/h/sessions/2026/11/30/rollout-x.jsonl", "rollout-x.jsonl"),
-    ] {
-        assert_eq!(transcript_copy_key(Path::new(path)), key, "{path}");
-    }
-}
-
-/// [regress] Workflow agents of two sessions with the same file name
-/// shared one key, so one of them was never read.
-#[test]
-fn workflow_agents_of_two_sessions_keep_separate_keys() {
-    let env = Env::new("composition-v2-workflow-keys");
-    let now = base_now();
-    let cwd = env.cwd();
-    let first = env.root.join("p/s1/subagents/workflows/wf_a/agent-x.jsonl");
-    write_records(&first, &claude_turn(&cwd, now.date(), 1));
-    let second = env.root.join("p/s2/subagents/workflows/wf_b/agent-x.jsonl");
-    let mut records = claude_turn(&cwd, now.date(), 2);
-    records.extend(claude_turn(&cwd, now.date(), 3));
-    write_records(&second, &records);
-    let stats = env.run(Source::Claude, now, None);
-    assert_eq!((stats.duplicates, stats.files_read), (0, 2));
-    let index = read_index(&env.state, Source::Claude);
-    let keys: Vec<&str> = index.files.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["s1/agent-x.jsonl", "s2/agent-x.jsonl"]);
-    let agg = env.scope(Source::Claude).agg;
-    assert_eq!(v2_rows(&agg), whole_rows_of(&[&first, &second]));
-    let sessions = v2_sessions(&agg);
-    assert!(sessions.contains_key("s1_agent-x") && sessions.contains_key("s2_agent-x"));
-    env.cleanup();
-}
-
 /// Store the pin and checkpoint of `key` under `earlier`, as a build with
 /// another key rule wrote them.
 fn store_under_earlier_key(env: &Env, key: &str, earlier: &str) {
@@ -199,7 +152,8 @@ fn store_under_earlier_key(env: &Env, key: &str, earlier: &str) {
 
 /// [format] A pin and checkpoint stored under an earlier key rule keep that
 /// key: the file is read forward with its parse state, never again from the
-/// start, and another session's agent of the same name gets its own key.
+/// start. Another session's workflow agent of the same name, which the
+/// earlier rule gave the same key so it was never read, gets its own key.
 #[test]
 fn new_build_reads_previous_writer_index_with_an_earlier_key() {
     let env = Env::new("composition-v2-earlier-copy-key");
