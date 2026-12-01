@@ -1152,15 +1152,8 @@ fn resumed_prefix_sidecar_receipt() {
     });
 }
 
-fn codex_rows(turn: &str, tokens: u64) -> String {
-    let usage = json!({"input_tokens":tokens,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":tokens+2});
-    [
-        json!({"type":"event_msg","timestamp":"2026-10-27T07:00:01Z","payload":{"type":"task_started","turn_id":turn}}),
-        json!({"type":"token_usage_record","timestamp":"2026-10-27T07:00:02Z","payload":{"thread_id":ROOT,"turn_id":turn,"response_id":turn,"usage":usage,"thread_token_usage":usage}}),
-        json!({"type":"event_msg","timestamp":"2026-10-27T07:00:03Z","payload":{"type":"token_count","info":{"model":"gpt-5.2","last_token_usage":usage,"total_token_usage":usage}}}),
-        json!({"type":"event_msg","timestamp":"2026-10-27T07:00:04Z","payload":{"type":"task_complete","turn_id":turn}}),
-    ].iter().map(|v| v.to_string()+"\n").collect()
-}
+// Codex rollout builders and the GPT-6.2 long-context fixture.
+include!("tests/codex_long_context_money.rs");
 
 fn other_page(
     c: &Corpus,

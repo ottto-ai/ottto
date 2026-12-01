@@ -271,7 +271,6 @@ fn far_apart_compaction_pair_clears_residency_once_across_checkpoint() {
         copied_before: None,
         fallback_day: day_of(fallback_date()),
         stats: &mut stats,
-        kinds: KindsVersion::V2,
         names: Names::Raw,
     };
     let slot = Slot::plain(Kind::YourPrompts, Part::ByYou);

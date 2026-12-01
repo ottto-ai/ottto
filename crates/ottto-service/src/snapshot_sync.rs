@@ -56,6 +56,7 @@ pub(crate) use self::retry::quarantine_retry_after;
 use self::retry::rfc3339_after_minutes;
 pub(crate) use self::retry::safe_error;
 use self::retry::upload_failure_diagnostic;
+pub(crate) use self::status::backend_agent_status_rows;
 #[cfg(test)]
 use self::status::collector_status_request;
 #[cfg(test)]

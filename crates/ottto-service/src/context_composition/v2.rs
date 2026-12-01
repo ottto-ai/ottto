@@ -1,9 +1,8 @@
 //! The new-lines composition reader (kinds_version 2).
 //!
-//! This reader replaced the historical kinds_version 1 full-transcript
-//! harvest. Per-file checkpoints remember offsets and parse state (open tool
-//! calls, residency and copied-history mode); normal later runs read added
-//! lines, with repair and audit reads subject to their existing budgets.
+//! Per-file checkpoints remember offsets and parse state (open tool calls,
+//! residency and copied-history mode); normal later runs read added lines,
+//! with repair and audit reads subject to their existing budgets.
 //! Daily rows and part, tool, file and session totals live in per-scope local
 //! state, and uploads send only the days that changed.
 //!
