@@ -6,8 +6,7 @@
 //! Daily rows and part, tool, file and session totals live in per-scope local
 //! state, and uploads send only the days that changed.
 //!
-//! - `reader`: bounded line reader (length at open, complete lines only,
-//!   16 MiB line guard).
+//! - `reader`: whole-line reader (length at open, complete lines only).
 //! - `decode`: typed borrowed views of transcript lines and the text
 //!   measurement over them, with no whole-line `Value` trees.
 //! - `claude`, `codex`: the per-line handlers, resumable at any line.
