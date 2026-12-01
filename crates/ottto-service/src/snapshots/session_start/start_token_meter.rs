@@ -29,11 +29,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 #[cfg(test)]
-use table_format::O200K_PATTERN;
-use table_format::{
-    hash, stored_matches, tag, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC, O200K_PATTERN_LINEAR,
-    RANK_MASK, SLOT_BYTES,
-};
+use table_format::{le_u32, O200K_PATTERN};
+use table_format::{Table, O200K_PATTERN_LINEAR};
 
 /// The longest pre-tokenizer piece the meter merges: 8 MiB (the resource
 /// budget's largest input), whose scratch is about 224 MiB.
@@ -44,111 +41,7 @@ pub(crate) const METHOD: &str = "o200k_base_v1";
 
 static TABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/o200k_table.bin"));
 
-/// The static table, validated once per meter build.
-#[derive(Clone, Copy)]
-struct Table {
-    slots: &'static [u8],
-    offsets: &'static [u8],
-    arena: &'static [u8],
-    mask: usize,
-}
-
-fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
-impl Table {
-    /// The header, the sizes and every slot are checked, so lookups after
-    /// this never index out of bounds. A mismatch is `None`, never a panic.
-    fn open(table: &'static [u8]) -> Option<Self> {
-        if table.get(..4)? != MAGIC || le_u32(table, 4)? != FORMAT || le_u32(table, 8)? != HASH {
-            return None;
-        }
-        let ranks = le_u32(table, 12)? as usize;
-        let slot_count = le_u32(table, 16)? as usize;
-        let arena_len = le_u32(table, 20)? as usize;
-        if !slot_count.is_power_of_two() || slot_count <= ranks {
-            return None;
-        }
-        if ranks > RANK_MASK as usize {
-            return None;
-        }
-        let slots_end = HEADER_BYTES.checked_add(slot_count.checked_mul(SLOT_BYTES)?)?;
-        let offsets_end = slots_end.checked_add(ranks.checked_add(1)?.checked_mul(4)?)?;
-        if offsets_end.checked_add(arena_len)? != table.len() {
-            return None;
-        }
-        let this = Self {
-            slots: &table[HEADER_BYTES..slots_end],
-            offsets: &table[slots_end..offsets_end],
-            arena: &table[offsets_end..],
-            mask: slot_count - 1,
-        };
-        // Offsets rise strictly (no empty token) and end at the arena's end.
-        let mut last = le_u32(this.offsets, 0)?;
-        if last != 0 {
-            return None;
-        }
-        for rank in 1..=ranks {
-            let offset = le_u32(this.offsets, rank * 4)?;
-            if offset <= last {
-                return None;
-            }
-            last = offset;
-        }
-        if last as usize != arena_len {
-            return None;
-        }
-        // As many occupied slots as ranks, all in range, so free slots remain
-        // and a probe always ends. (That every rank is present once is the
-        // build's round trip and pinned digest, not checked here.)
-        let mut occupied = 0usize;
-        for at in 0..slot_count {
-            let word = le_u32(this.slots, at * SLOT_BYTES)?;
-            if word == EMPTY {
-                continue;
-            }
-            if (word & RANK_MASK) as usize >= ranks {
-                return None;
-            }
-            occupied += 1;
-        }
-        if occupied != ranks {
-            return None;
-        }
-        Some(this)
-    }
-
-    /// The arena offset and stored (transformed) bytes of one rank (bounds
-    /// checked at `open`).
-    fn stored_token(&self, rank: u32) -> Option<(usize, &'static [u8])> {
-        let at = rank as usize * 4;
-        let start = le_u32(self.offsets, at)? as usize;
-        let end = le_u32(self.offsets, at + 4)? as usize;
-        Some((start, self.arena.get(start..end)?))
-    }
-
-    /// The rank of exactly these bytes, if they are one token.
-    fn rank(&self, bytes: &[u8]) -> Option<u32> {
-        let h = hash(bytes);
-        let want = tag(h);
-        let mut at = (h as usize) & self.mask;
-        loop {
-            let word = le_u32(self.slots, at * SLOT_BYTES)?;
-            if word == EMPTY {
-                return None;
-            }
-            if word & !RANK_MASK == want {
-                let rank = word & RANK_MASK;
-                let (start, stored) = self.stored_token(rank)?;
-                if stored_matches(stored, start, bytes) {
-                    return Some(rank);
-                }
-            }
-            at = (at + 1) & self.mask;
-        }
-    }
-
+impl Table<'_> {
     /// Tokens of one pre-tokenized piece: byte-pair merges by lowest rank,
     /// leftmost first (tiktoken's merge order), with a heap so long pieces
     /// stay O(n log n). Every single byte is a token in o200k.
@@ -217,7 +110,7 @@ impl Table {
 
 /// One built meter. Not `Clone`: there is never a second copy.
 pub(crate) struct Meter {
-    table: Table,
+    table: Table<'static>,
     pattern: regex::Regex,
 }
 
@@ -342,24 +235,19 @@ pub(crate) fn take_high_water() -> usize {
 }
 
 /// One step's lend of the page owner's slot to this thread.
-pub(crate) struct Lend {
-    previous: Option<Option<MeterSlot>>,
-}
+pub(crate) struct Lend(());
 
 impl Lend {
     pub(crate) fn open(slot: MeterSlot) -> Self {
-        let previous = LENT.with(|lent| lent.borrow_mut().replace(slot));
+        let previous = LENT.replace(Some(slot));
         debug_assert!(previous.is_none(), "start-token lends do not nest");
-        Self {
-            previous: Some(previous),
-        }
+        Self(())
     }
 
     /// Ends the lend and hands the slot back for the next step of the page.
-    pub(crate) fn close(mut self) -> MeterSlot {
-        let previous = self.previous.take().flatten();
-        LENT.with(|lent| std::mem::replace(&mut *lent.borrow_mut(), previous))
-            .unwrap_or_default()
+    pub(crate) fn close(self) -> MeterSlot {
+        std::mem::forget(self);
+        LENT.take().unwrap_or_default()
     }
 }
 
@@ -367,10 +255,7 @@ impl Drop for Lend {
     /// A lend that was not closed (the page completed, failed or unwound)
     /// drops its meter here.
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            let lent = LENT.with(|lent| std::mem::replace(&mut *lent.borrow_mut(), previous));
-            drop(lent);
-        }
+        drop(LENT.take());
     }
 }
 
