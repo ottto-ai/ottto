@@ -5,8 +5,8 @@
 //! session after it, until the next compaction. A reader that sees lines in
 //! order keeps the tokens of lines entered since the last compaction
 //! ("open"), adds them once per counted request, and clears them at a
-//! compaction. That equals the whole-file multiplier of the kinds_version 1
-//! reader and can stop and resume at any line.
+//! compaction. That equals counting, for each line, the requests after it
+//! and before the next compaction, and it can stop and resume at any line.
 
 use super::{KEEP_DAYS, MAX_ALL_FILES, MAX_ALL_TOOLS, MAX_FILES_PER_DAY, PERIOD_DAYS};
 use crate::composition_kinds::{Kind, Part};
