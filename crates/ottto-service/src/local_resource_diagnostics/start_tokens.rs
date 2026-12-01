@@ -198,3 +198,26 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The longest piece alone emits a `start_token_meter` record, and the
+    /// flush resets it.
+    #[test]
+    fn the_longest_piece_alone_is_flushed_once() {
+        let ((), records) = crate::local_resource_diagnostics::capture(|| {
+            super::start_token_meter_longest_piece(42);
+            super::flush();
+            super::flush();
+        });
+        let meter: Vec<_> = records
+            .iter()
+            .filter(|record| record["stage"] == "start_token_meter")
+            .collect();
+        assert_eq!(meter.len(), 1, "{records:?}");
+        assert_eq!(
+            meter[0]["counts"],
+            serde_json::json!({ "longest_piece_bytes": 42 })
+        );
+    }
+}

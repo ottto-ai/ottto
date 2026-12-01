@@ -124,8 +124,10 @@ impl Meter {
         Some(Self { table, pattern })
     }
 
-    /// `encode_ordinary(text).len()`, linear in the text; `None` only when
-    /// the count overflows.
+    /// `encode_ordinary(text).len()`, linear in the text. `None` when a
+    /// piece (after the lookahead is restored) is over [`MAX_PIECE_BYTES`],
+    /// checked before any merge scratch is reserved for it (the pattern still
+    /// scans it), or when the count overflows.
     fn count(&mut self, text: &str) -> Option<u64> {
         let mut total: u64 = 0;
         let mut at = 0;
@@ -134,7 +136,8 @@ impl Meter {
             let piece = lookahead_piece(text, found.start(), found.end());
             longest = longest.max(piece.len());
             // A piece's merge scratch is about 28 bytes per byte: a piece over
-            // the bound is not counted (`meter_unavailable`), never allocated.
+            // the bound is not counted (`meter_unavailable`) and gets no merge
+            // scratch.
             if piece.len() > MAX_PIECE_BYTES {
                 crate::local_resource_diagnostics::start_token_meter_longest_piece(longest);
                 crate::local_resource_diagnostics::start_token_meter_event(

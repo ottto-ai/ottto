@@ -245,30 +245,40 @@ fn counting_without_a_lend_is_unavailable() {
     assert!(!lent_for_test());
 }
 
-/// A piece over the 1 MiB merge bound is not counted, and nothing large is
-/// allocated for it; a piece at the bound counts, and text of many short
-/// pieces is unaffected. Each count reports its longest piece.
+/// A piece over the 1 MiB merge bound is not counted, and gets no merge
+/// scratch; a piece at the bound counts, the bound applies after the
+/// lookahead is restored, and text of many short pieces is unaffected. Each
+/// count reports its longest piece, a counted one included.
 #[test]
 fn a_piece_over_the_merge_bound_is_not_counted() {
     use crate::local_resource_diagnostics::{
         start_token_meter_counts_for_test, start_token_meter_longest_piece_for_test,
     };
     assert_eq!(MAX_PIECE_BYTES, 1024 * 1024);
-    let mut meter = Meter::build().expect("the meter builds");
     let before = start_token_meter_counts_for_test();
-    assert_eq!(meter.count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
+    with_test_lend(|| {
+        assert!(count(&"word ".repeat(MAX_PIECE_BYTES / 4)).is_some());
+        assert_eq!(start_token_meter_longest_piece_for_test(), 5);
+        assert!(count(&"q".repeat(MAX_PIECE_BYTES)).is_some());
+        assert_eq!(
+            start_token_meter_longest_piece_for_test(),
+            MAX_PIECE_BYTES as u64,
+            "a counted piece reports its length"
+        );
+        // The raw whitespace match is 1 MiB + 1 byte; the lookahead gives its
+        // last space to the letter, so the piece is exactly at the bound.
+        assert!(count(&(" ".repeat(MAX_PIECE_BYTES + 1) + "a")).is_some());
+        let counted = start_token_meter_counts_for_test();
+        assert_eq!(counted[5] - before[5], 0, "no count failed");
+        assert_eq!(counted[10] - before[10], 0, "no piece over the bound");
+        assert_eq!(count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
+    });
     let after = start_token_meter_counts_for_test();
+    assert_eq!(after[5] - before[5], 1, "the refused count failed");
     assert_eq!(after[10] - before[10], 1, "one piece over the bound");
     assert_eq!(
         start_token_meter_longest_piece_for_test(),
         (MAX_PIECE_BYTES + 1) as u64
-    );
-    assert!(meter.count(&"q".repeat(MAX_PIECE_BYTES)).is_some());
-    assert!(meter.count(&"word ".repeat(MAX_PIECE_BYTES / 4)).is_some());
-    assert_eq!(
-        start_token_meter_counts_for_test()[10] - after[10],
-        0,
-        "pieces at or under the bound count"
     );
 }
 
