@@ -1448,4 +1448,86 @@ mod money_equivalence_tests {
             );
         }
     }
+
+    /// [money] A degraded login row sends its raw ids only from its own verified read;
+    /// without them the row stays local and is not uploaded. Readable rows always upload.
+    #[test]
+    fn degraded_raw_ids() {
+        let hash = |kind: &str, raw: &str| billing_identity_hash("anthropic", kind, raw).unwrap();
+        let (account, organization) = (
+            hash("account", "synthetic-account"),
+            hash("organization", "synthetic-organization"),
+        );
+        let read = |account_id: &str, organization_id: &str| AgentAccountStatus {
+            login_state: AgentLoginState::SignedIn,
+            plan_type: Some("max".to_string()),
+            account_id: Some(account_id.to_string()),
+            organization_id: Some(organization_id.to_string()),
+            account_identifier_hash: Some(account.clone()),
+            organization_identifier_hash: Some(organization.clone()),
+            ..unsupported_account("anthropic")
+        };
+        let remembered = |read: &AgentAccountStatus| {
+            let mut state = status(&account, &organization, "needs_login");
+            remember_claude_slot_account_profile(&mut state, Some(read), CAPTURED);
+            state
+        };
+        let verified = remembered(&read("synthetic-account", "synthetic-organization"));
+        let other_login = remembered(&read("synthetic-other-account", "synthetic-organization"));
+        let mut tampered = verified.clone();
+        tampered.account_profile.as_mut().unwrap().organization_id =
+            Some("synthetic-other-organization".to_string());
+        let never_read = status(&account, &organization, "needs_login");
+        let mut readable = candidate("default", &account, &organization, 4, 12).snapshot;
+        let readable_account = readable.account.as_mut().unwrap();
+        readable_account.account_id = None;
+        readable_account.organization_id = None;
+        readable_account.claude_quota_access_state = Some(ClaudeQuotaAccessState::Full);
+        let view = |snapshots: &[AgentStatusSnapshot]| -> Value {
+            snapshots
+                .iter()
+                .map(|snapshot| {
+                    let account = snapshot.account.as_ref().unwrap();
+                    json!([
+                        account.account_id,
+                        account.organization_id,
+                        account.account_identifier_hash,
+                        account.organization_identifier_hash,
+                        account.plan_type,
+                        snapshot.quota_windows.len()
+                    ])
+                })
+                .collect()
+        };
+        let row = |state: &ClaudeConfigSlotCollectionStatusV1| {
+            let degraded = degraded_claude_slot_snapshot(
+                state,
+                ClaudeAccountAnchorDurabilityV1::Anchored,
+                None,
+                CAPTURED,
+                EXPIRES,
+            )
+            .unwrap();
+            let backend =
+                crate::snapshot_sync::backend_agent_status_rows(std::slice::from_ref(&degraded));
+            json!({"local":view(&[degraded]),"backend":view(&backend)})
+        };
+        let readable_backend =
+            crate::snapshot_sync::backend_agent_status_rows(std::slice::from_ref(&readable));
+        emit(
+            "claude_status_s22_degraded_raw_ids",
+            json!({"states":[&verified,&other_login,&tampered,&never_read],"readable":&readable}),
+            json!({"verified":row(&verified),"other_login":row(&other_login),
+                "tampered":row(&tampered),"never_read":row(&never_read),
+                "readable":{"local":view(&[readable]),"backend":view(&readable_backend)}}),
+            json!({
+                "verified":{"local":[["synthetic-account","synthetic-organization",account,organization,"max",0]],
+                    "backend":[["synthetic-account","synthetic-organization",account,organization,"max",0]]},
+                "other_login":{"local":[[null,null,account,organization,"max",0]],"backend":[]},
+                "tampered":{"local":[[null,null,account,organization,"max",0]],"backend":[]},
+                "never_read":{"local":[[null,null,account,organization,null,0]],"backend":[]},
+                "readable":{"local":[[null,null,account,organization,"max",3]],
+                    "backend":[[null,null,account,organization,"max",3]]}}),
+        );
+    }
 }
