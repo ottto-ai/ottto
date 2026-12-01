@@ -1,6 +1,5 @@
-// Durable Claude request-census records and the shadow predicate.
-// Records are produced, persisted and measured; no decision reads
-// them. All fixtures are synthetic and content-free.
+// Durable Claude request-census records and their test-only coverage verdicts.
+// All fixtures are synthetic and content-free.
 use super::*;
 use crate::snapshots::claude_request_census::{
     claude_census_member_status, claude_request_hash, ClaudeCensusMemberStatus,
@@ -928,10 +927,6 @@ fn census_records_follow_the_working_index_through_committable_subset() {
     assert_eq!(census.get(&key), Some(&new_record));
     assert_eq!(census.get(&new_key), Some(&unseen_record));
     assert_eq!(census.hash_total_for_test(), 3);
-    assert_eq!(
-        committed.claude_request_census_shadow_for_test(),
-        current.claude_request_census_shadow_for_test()
-    );
 }
 
 /// A transcript of zero-usage responses only (API errors) yields no item, yet
@@ -1024,15 +1019,13 @@ fn census_unindexed_lossy_member_leaves_its_family_unknown() {
         claude_census_member_status(&index, &root_key, FIRST_WINDOW, true),
         ClaudeCensusMemberStatus::FamilyUnknown
     );
-    let counts = crate::snapshots::claude_request_census::settle_claude_request_census_terminal(
-        &mut index,
-        &BTreeSet::from([member_key.clone()]),
-        FIRST_WINDOW,
+    assert!(!index.files.contains_key(&member_key));
+    let census = index.claude_request_census_for_test();
+    assert_eq!(census.len_for_test(), 2);
+    assert_eq!(
+        census.get(&member_key).unwrap().shape_for_test(),
+        ClaudeRequestCensusShape::Lossy
     );
-    assert!(counts.would_open);
-    assert_eq!(counts.family_keys, 1);
-    assert_eq!(counts.family_unknown_roots, 1);
-    assert_eq!(counts.records, 2);
 }
 
 fn census_index_json(records: serde_json::Value) -> serde_json::Value {
@@ -1213,38 +1206,24 @@ fn census_decoder_drops_bad_entries_and_never_quarantines_the_index() {
     );
     assert_eq!(census.hash_total_for_test(), 3);
 
-    // The shadow memory is tolerant too.
-    let mut value = census_index_json(serde_json::json!({}));
-    value["claude_request_census_shadow"] = serde_json::json!({"o": true, "f": 3, "d": "x"});
-    let loaded = census_load(
-        &scratch,
-        "shadow-state",
-        &serde_json::to_string(&value).expect("json"),
-    );
-    assert_eq!(
-        loaded
-            .claude_request_census_shadow_for_test()
-            .would_open_for_test(),
-        Some(true)
-    );
-    assert_eq!(
-        loaded
-            .claude_request_census_shadow_for_test()
-            .derivation_drift_for_test(),
-        0
-    );
-    value["claude_request_census_shadow"] = serde_json::json!(["bad"]);
-    let loaded = census_load(
-        &scratch,
-        "shadow-state-wrong-type",
-        &serde_json::to_string(&value).expect("json"),
-    );
-    assert_eq!(
-        loaded
-            .claude_request_census_shadow_for_test()
-            .would_open_for_test(),
-        None
-    );
+    for shadow in [
+        serde_json::json!({"o": true, "f": 3, "d": "x"}),
+        serde_json::json!(["bad"]),
+    ] {
+        let mut value = census_index_json(serde_json::json!({
+            "good": census_record_json('a', "exact", &[1])
+        }));
+        value["claude_request_census_shadow"] = shadow;
+        let loaded = census_load(&scratch, "retired-evidence", &value.to_string());
+        assert_eq!(
+            loaded.claude_request_census_for_test().keys_for_test(),
+            vec!["good"]
+        );
+        assert!(serde_json::to_value(&loaded)
+            .unwrap()
+            .get("claude_request_census_shadow")
+            .is_none());
+    }
 
     // An old decoder ignores fields it does not know: a later field never
     // quarantines this one either.
@@ -1296,10 +1275,14 @@ fn census_numeric_overflow_is_isolated_from_load_and_cas() {
         let loaded = census_load(&scratch, name, &json);
         let mut actual = serde_json::to_value(&loaded).unwrap();
         let mut expected = expected.clone();
-        for key in ["claude_request_census", "claude_request_census_shadow"] {
-            actual.as_object_mut().unwrap().remove(key);
-            expected.as_object_mut().unwrap().remove(key);
-        }
+        actual
+            .as_object_mut()
+            .unwrap()
+            .remove("claude_request_census");
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("claude_request_census");
         assert_eq!(actual, expected, "all other fields: {name}");
         if name == "record" {
             assert_eq!(
@@ -1548,52 +1531,62 @@ fn census_sequence_index_preserves_serde_compatibility_and_isolates_evidence() {
         .expect("positional CAS remains supported");
 }
 
-/// The valid shadow state must survive load, CAS and reload byte-for-value,
-/// independently of whether its previous predicate was open or closed.
+/// [format] Released v1 indexes keep their full per-file request evidence
+/// through decode and native save while dropping the retired JSON slot.
 #[test]
-fn census_valid_shadow_state_round_trips_exactly() {
-    let scratch = crate::test_scratch::ScratchDir::new("census-shadow-roundtrip");
-    for open in [false, true] {
-        for escaped in [false, true] {
-            let expected = serde_json::json!({"o": open, "f": u64::MAX, "d": u64::MAX});
-            let mut value = census_index_json(serde_json::json!({
-                "good": census_record_json('a', "exact", &[1, 2])
-            }));
-            value["claude_request_census_shadow"] = expected.clone();
-            let mut json = serde_json::to_string(&value).unwrap();
-            if escaped {
-                let field = "claude_request_census_shadow"
-                    .chars()
-                    .map(|ch| format!("\\u{:04x}", ch as u32))
-                    .collect::<String>();
-                json = json.replace("claude_request_census_shadow", &field);
-            }
-            let name = format!("shadow-{open}-{escaped}");
-            let mut loaded = census_load(&scratch, &name, &json);
+fn released_census_records_survive_decode_and_save() {
+    use serde_json::value::RawValue;
+    let fixture: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(include_str!("../fixtures/claude_released_copy_prefix.json")).unwrap();
+    let scratch = crate::test_scratch::ScratchDir::canonical("released-census");
+    for (name, record_count, hash_count) in [
+        ("identity.held.index", 2, 4),
+        ("identity.prior.index", 1, 1),
+    ] {
+        let original = fixture[name].get();
+        let original_index: serde_json::Value = serde_json::from_str(original).unwrap();
+        let field = "claude_request_census_shadow";
+        assert_eq!(original_index[field], serde_json::json!({"o": true}));
+        let expected = &original_index["claude_request_census"];
+        let assert_projection = |index: &ScanIndex| {
+            let projected = serde_json::to_value(index).unwrap();
+            assert!(projected.get(field).is_none(), "{name}");
+            assert_eq!(&projected["claude_request_census"], expected, "{name}");
+            let census = index.claude_request_census_for_test();
+            assert_eq!(census.len_for_test(), record_count, "{name}");
+            assert_eq!(census.hash_total_for_test(), hash_count, "{name}");
+        };
+        for (spelling, bytes) in [
+            ("literal", original.to_owned()),
+            (
+                "escaped",
+                original.replace(field, r"claude_request_census_\u0073hadow"),
+            ),
+        ] {
+            let path = scratch.join(format!("{name}-{spelling}.json"));
+            std::fs::write(&path, bytes).unwrap();
+            let ordinary =
+                crate::snapshots::scan_index_integration::read_scan_index_representation_read_only(
+                    &path,
+                    "load",
+                    "claude_code",
+                )
+                .unwrap();
+            assert_projection(&ordinary);
+            let native = scratch.join(format!("{name}-{spelling}-native.json"));
+            let mut seeded = e2_pipeline_scan_fixture::seed_index_for_test(&ordinary, &native);
+            assert_projection(&seeded);
+            let reloaded = e2_pipeline_scan_fixture::save_reload_for_test(&mut seeded, &native);
+            assert_projection(&reloaded);
             assert_eq!(
-                serde_json::to_value(&loaded).unwrap()["claude_request_census_shadow"],
-                expected
-            );
-            assert_eq!(
-                loaded
-                    .claude_request_census_for_test()
-                    .hash_total_for_test(),
-                2
-            );
-            let path = scratch.join(format!("{name}.json"));
-            loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-            loaded
-                .save_fixture(&path)
-                .expect("CAS preserves shadow state");
-            let reloaded = ScanIndex::load(&path).unwrap();
-            assert_eq!(
-                serde_json::to_value(&reloaded).unwrap()["claude_request_census_shadow"],
-                expected
+                reloaded.claude_request_census_for_test(),
+                ordinary.claude_request_census_for_test()
             );
         }
     }
 }
 
+/// [format] Duplicate optional fields invalidate only the ambiguous evidence.
 #[test]
 fn census_duplicate_optional_fields_invalidate_only_the_ambiguous_evidence() {
     let scratch = crate::test_scratch::ScratchDir::new("census-duplicate-root");
@@ -1603,28 +1596,24 @@ fn census_duplicate_optional_fields_invalidate_only_the_ambiguous_evidence() {
         }));
         value["claude_request_census_shadow"] = serde_json::json!({"o": true, "f": 3, "d": 4});
         let base = serde_json::to_string(&value).unwrap();
-        let json = format!("{},\"{field}\":1e400}}", base.strip_suffix('}').unwrap());
+        let duplicate = field.replacen("census", r"c\u0065nsus", 1);
+        let json = format!(
+            "{},\"{duplicate}\":1e400}}",
+            base.strip_suffix('}').unwrap()
+        );
         let mut loaded = census_load(&scratch, field, &json);
         if field == "claude_request_census" {
             assert!(loaded.claude_request_census_for_test().is_empty());
-            assert_eq!(
-                loaded
-                    .claude_request_census_shadow_for_test()
-                    .would_open_for_test(),
-                Some(true)
-            );
         } else {
             assert_eq!(
                 loaded.claude_request_census_for_test().keys_for_test(),
                 vec!["good"]
             );
-            assert_eq!(
-                loaded
-                    .claude_request_census_shadow_for_test()
-                    .would_open_for_test(),
-                None
-            );
         }
+        assert!(serde_json::to_value(&loaded)
+            .unwrap()
+            .get("claude_request_census_shadow")
+            .is_none());
         loaded = e2_pipeline_scan_fixture::seed_index_for_test(
             &loaded,
             &scratch.join(format!("{field}.json")),

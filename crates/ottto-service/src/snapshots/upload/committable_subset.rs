@@ -301,7 +301,7 @@ impl ScanIndex {
             retired_claude_usage_family_pending: serde::de::IgnoredAny,
             retired_family_requests: serde::de::IgnoredAny,
             claude_request_census: self.claude_request_census.clone(),
-            claude_request_census_shadow: self.claude_request_census_shadow.clone(),
+            retired_claude_request_census_shadow: serde::de::IgnoredAny,
             claude_usage_authority_quarantine: self.claude_usage_authority_quarantine.clone(),
             retired_claude_retired_family_tombstones: serde::de::IgnoredAny,
             retired_claude_retired_family_tombstones_initialized: serde::de::IgnoredAny,

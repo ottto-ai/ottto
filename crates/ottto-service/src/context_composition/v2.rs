@@ -34,7 +34,6 @@ pub(crate) use recent::recent_scopes;
 mod scope;
 mod upload;
 
-pub(crate) use checkpoint::sync_dir;
 pub use harvest::run_context_composition_worker;
 pub(super) use harvest::spawn_v2_sync;
 

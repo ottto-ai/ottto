@@ -1109,8 +1109,7 @@ fn every_persisted_field_fixture() -> ScanIndex {
             "claude_request_census" => {
                 serde_json::json!({"/synthetic/0.jsonl":{"v":claude_request_census::CLAUDE_REQUEST_CENSUS_DERIVATION,"fp":"a".repeat(64),"w":7,"s":"exact","b":"AAAAAAAAAAE="}})
             }
-            "claude_request_census_shadow" => serde_json::json!({"o":true}),
-            "reread_guard" => serde_json::json!({"closed":true}),
+            "claude_request_census_shadow" | "reread_guard" => serde_json::json!({"closed":true}),
             "claude_desktop_store_inventory" => serde_json::json!("a".repeat(64)),
             "claude_retired_family_tombstones" => {
                 serde_json::json!({"a".repeat(64): 1})
@@ -1249,6 +1248,7 @@ fn every_persisted_field_serializes_and_crosses_the_lenient_boundary() {
                             | "claude_duplicate_request_owners"
                             | "claude_duplicate_request_witness_overflowed"
                             | "claude_owned_start_census"
+                            | "claude_request_census_shadow"
                             | "claude_duplicate_fence_rearm_attempt"
                             | "claude_duplicate_fence_next_full_rearm_unix_seconds"
                             | "claude_full_rearm_progress"

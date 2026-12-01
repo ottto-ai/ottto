@@ -429,10 +429,6 @@ mod tests {
             br#"{"schema_version":2,"files":{},"claude_request_census":{"~lost":{}}}"#
         )
         .is_err());
-        assert!(strict_json::<ScanIndex>(
-            br#"{"schema_version":2,"files":{},"claude_request_census_shadow":{"future":true}}"#
-        )
-        .is_err());
     }
     /// [format] Strict v2 decode still admits the retired upload-context
     /// direction and drops it.
