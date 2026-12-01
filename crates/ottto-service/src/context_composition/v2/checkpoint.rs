@@ -456,8 +456,7 @@ impl Checkpoint {
         cold.files = by_day.into_iter().collect();
         let dropped = self.contribution.keep_session_only();
         let folded = self.parse.fold_open_by_kind();
-        let closed = self.parse.close_calls() > 0;
-        !was_cold || dropped || folded || closed
+        !was_cold || dropped || folded
     }
 
     /// Every stored kind and part id is known to this build: the parse
@@ -583,8 +582,8 @@ impl ParseState {
         }
     }
 
-    /// Open a call. It stays open until its result arrives, its turn ends,
-    /// the history is compacted or the file goes cold.
+    /// Open a call. It stays open until its result arrives, its turn ends or
+    /// the history is compacted.
     pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) {
         let seq = self.call_seq;
         self.call_seq += 1;

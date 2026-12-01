@@ -2127,7 +2127,8 @@ fn process_scope(
 
         let read_keys: Vec<String> = read_files.iter().map(|(key, _)| key.clone()).collect();
         scope.files.extend(read_files);
-        // Files unchanged for `COLD_AFTER_SECS` and not read now go cold.
+        // Files unchanged for `COLD_AFTER_SECS` and not read now go cold. A
+        // file waiting for its full read keeps the share that read replaces.
         let cold_before = run.now.unix_timestamp() - COLD_AFTER_SECS;
         let read_now: BTreeSet<&str> = read_keys.iter().map(String::as_str).collect();
         let mut compacted = 0;
@@ -2153,6 +2154,7 @@ fn process_scope(
             checkpoint.prune(window.floor);
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
+                && !pin.waiting
                 && checkpoint.compact()
             {
                 compacted += 1;

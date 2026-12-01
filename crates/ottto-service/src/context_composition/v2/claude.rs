@@ -113,16 +113,18 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let parent = view.parent_uuid.str();
     let subtype = view.subtype.str();
     let timestamp = view.timestamp.str().or_else(|| view.ts.str());
-    if state.compactions.observe(
+    let compacted = state.compactions.observe(
         line_type,
         subtype.as_deref(),
         view.is_compact_summary.truthy(),
         uuid.as_deref(),
         parent.as_deref(),
         timestamp.as_deref(),
-    ) || line_type == "summary"
-    {
+    );
+    if compacted || line_type == "summary" {
         state.open.clear();
+    }
+    if compacted {
         out.stats.unanswered_calls += state.close_calls();
     }
 
