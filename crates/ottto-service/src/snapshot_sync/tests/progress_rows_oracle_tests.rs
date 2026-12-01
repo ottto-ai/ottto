@@ -52,11 +52,7 @@ fn db_source(source: SnapshotSource) -> Source {
 }
 
 /// The production pass load: the route's index, then its upload progress.
-fn load(
-    source: SnapshotSource,
-    c: &Corpus,
-    index_path: &Path,
-) -> Result<(ScanIndex, SnapshotUploadProgress)> {
+fn load(source: SnapshotSource, index_path: &Path) -> Result<(ScanIndex, SnapshotUploadProgress)> {
     let (index, _, mut progress) = load_source_checkpoints(
         index_path,
         &progress_path(index_path),
@@ -549,7 +545,7 @@ fn settled(
 ) -> (StateV2ColdSession, SnapshotUploadProgress) {
     let session = published(source, c);
     let path = session.path();
-    let (index, mut progress) = load(source, c, path).unwrap();
+    let (index, mut progress) = load(source, path).unwrap();
     let mut page = native_page(source, c, index, 100, true);
     let (status, _) = send_to(source, &page, &mut progress, path, receiver);
     assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
@@ -582,7 +578,7 @@ fn progress_rows_route_equals_cold_full_across_restart_and_append() {
             assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
             assert_eq!(cold.snapshots.len(), 3, "nonempty cold control");
 
-            let (index, mut progress) = load(source, &c, path).unwrap();
+            let (index, mut progress) = load(source, path).unwrap();
             let mut page = native_page(source, &c, index, 100, true);
             let mut receiver = Receiver::default();
             let (status, first) = send_to(source, &page, &mut progress, path, &mut receiver);
@@ -592,7 +588,7 @@ fn progress_rows_route_equals_cold_full_across_restart_and_append() {
             let ram = durable(&progress);
             drop((page, progress));
 
-            let (index, restored) = load(source, &c, path).unwrap();
+            let (index, restored) = load(source, path).unwrap();
             assert_eq!(
                 durable(&restored),
                 ram,
@@ -620,7 +616,7 @@ fn progress_rows_route_equals_cold_full_across_restart_and_append() {
             settle(&mut page, &mut progress, path);
             let ram = durable(&progress);
             drop(page);
-            let (index, restored) = load(source, &c, path).unwrap();
+            let (index, restored) = load(source, path).unwrap();
             assert_eq!(durable(&restored), ram);
             assert_identity_rows(source, &restored, &receiver, "append restart");
             assert_quiet(source, &c, index);
@@ -674,7 +670,7 @@ fn progress_rows_restart_between_pages_equals_in_ram_pages() {
                     source,
                     &native_page(source, &c, ScanIndex::default(), 100, false),
                 );
-                let (index, mut progress) = load(source, &c, path).unwrap();
+                let (index, mut progress) = load(source, path).unwrap();
                 let first = native_page(source, &c, index, 2, true);
                 assert!(!first.scan.census_complete, "a retained traversal");
                 let mut receiver = Receiver::default();
@@ -698,7 +694,7 @@ fn progress_rows_restart_between_pages_equals_in_ram_pages() {
                 .unwrap();
                 if restart {
                     drop((first, progress));
-                    (owed, progress) = load(source, &c, path).unwrap();
+                    (owed, progress) = load(source, path).unwrap();
                 }
                 v2::release_collection_page_limit_for_test(&owed);
                 let mut second = native_page(source, &c, owed, 100, true);
@@ -728,7 +724,7 @@ fn progress_rows_restart_between_pages_equals_in_ram_pages() {
                 settle(&mut second, &mut progress, path);
                 let ram = durable(&progress);
                 drop(second);
-                let (index, restored) = load(source, &c, path).unwrap();
+                let (index, restored) = load(source, path).unwrap();
                 assert_eq!(durable(&restored), ram);
                 assert_identity_rows(source, &restored, &receiver, "both pages");
                 assert_quiet(source, &c, index);
@@ -797,7 +793,7 @@ fn progress_rows_commit_error_keeps_ram_and_retry_writes_every_row() {
                     source,
                     &native_page(source, &c, ScanIndex::default(), 100, false),
                 );
-                let (index, mut progress) = load(source, &c, path).unwrap();
+                let (index, mut progress) = load(source, path).unwrap();
                 seed_keyed(&mut progress, 1);
                 seed_keyed(&mut progress, 2);
                 progress.save(&progress_path(path)).unwrap();
@@ -829,7 +825,7 @@ fn progress_rows_commit_error_keeps_ram_and_retry_writes_every_row() {
                     assert_ne!(row_digests(path).1, before.1, "the retry wrote the rows");
                 } else {
                     drop((page, progress));
-                    let (index, mut restored) = load(source, &c, path).unwrap();
+                    let (index, mut restored) = load(source, path).unwrap();
                     assert_eq!(
                         durable(&restored),
                         committed,
@@ -852,7 +848,7 @@ fn progress_rows_commit_error_keeps_ram_and_retry_writes_every_row() {
                 }
                 let ram = durable(&progress);
                 drop(page);
-                let (index, restored) = load(source, &c, path).unwrap();
+                let (index, restored) = load(source, path).unwrap();
                 assert_eq!(durable(&restored), ram, "the retry wrote every row");
                 assert_identity_rows(source, &restored, &receiver, "NotPublished retry");
                 assert_quiet(source, &c, index);
@@ -884,7 +880,7 @@ fn progress_rows_published_or_ambiguous_commit_reloads_and_reoffers_exactly() {
                 SOURCE,
                 &native_page(SOURCE, &c, ScanIndex::default(), 100, false),
             );
-            let (index, mut progress) = load(SOURCE, &c, path).unwrap();
+            let (index, mut progress) = load(SOURCE, path).unwrap();
             let page = native_page(SOURCE, &c, index, 100, true);
             let before = rows(path).generation.unwrap_or(0);
             if published_arm {
@@ -900,7 +896,7 @@ fn progress_rows_published_or_ambiguous_commit_reloads_and_reoffers_exactly() {
             let credit = receiver.credit.clone();
             drop((page, progress));
 
-            let (index, mut progress) = load(SOURCE, &c, path).unwrap();
+            let (index, mut progress) = load(SOURCE, path).unwrap();
             assert_graph_behind_ledger(&index, &progress);
             if published_arm {
                 assert_identity_rows(SOURCE, &progress, &receiver, "Published reload");
@@ -944,7 +940,7 @@ fn progress_rows_published_or_ambiguous_commit_reloads_and_reoffers_exactly() {
             settle(&mut page, &mut progress, path);
             let ram = durable(&progress);
             drop(page);
-            let (index, restored) = load(SOURCE, &c, path).unwrap();
+            let (index, restored) = load(SOURCE, path).unwrap();
             assert_eq!(durable(&restored), ram);
             assert_identity_rows(SOURCE, &restored, &receiver, "settled");
             assert_quiet(SOURCE, &c, index);
@@ -968,7 +964,7 @@ fn progress_rows_crash_after_commit_never_lets_the_graph_outrun_the_ledger() {
             SOURCE,
             &native_page(SOURCE, &c, ScanIndex::default(), 100, false),
         );
-        let (index, mut progress) = load(SOURCE, &c, path).unwrap();
+        let (index, mut progress) = load(SOURCE, path).unwrap();
         let page = native_page(SOURCE, &c, index, 100, true);
         let mut receiver = Receiver::default();
         let (status, first) = send_to(SOURCE, &page, &mut progress, path, &mut receiver);
@@ -978,7 +974,7 @@ fn progress_rows_crash_after_commit_never_lets_the_graph_outrun_the_ledger() {
         // The crash: neither the graph save nor the pass end runs.
         drop((page, progress));
 
-        let (index, mut progress) = load(SOURCE, &c, path).unwrap();
+        let (index, mut progress) = load(SOURCE, path).unwrap();
         assert_graph_behind_ledger(&index, &progress);
         assert!(
             !progress.accepted_fingerprints.is_empty(),
@@ -996,7 +992,7 @@ fn progress_rows_crash_after_commit_never_lets_the_graph_outrun_the_ledger() {
         assert_graph_behind_ledger(&page.index, &progress);
         let ram = durable(&progress);
         drop(page);
-        let (index, restored) = load(SOURCE, &c, path).unwrap();
+        let (index, restored) = load(SOURCE, path).unwrap();
         assert_eq!(durable(&restored), ram);
         assert_quiet(SOURCE, &c, index);
         assert_rows_custody(path, &restored);
@@ -1022,7 +1018,7 @@ fn progress_rows_own_graph_saves_never_reload_the_next_page() {
                 SOURCE,
                 &native_page(SOURCE, &c, ScanIndex::default(), 100, false),
             );
-            let (index, mut progress) = load(SOURCE, &c, path).unwrap();
+            let (index, mut progress) = load(SOURCE, path).unwrap();
             let mut first = native_page(SOURCE, &c, index, 2, true);
             let mut receiver = Receiver::default();
             v2::take_progress_pages_for_test();
@@ -1077,7 +1073,7 @@ fn progress_rows_own_graph_saves_never_reload_the_next_page() {
             settle(&mut second, &mut progress, path);
             let ram = durable(&progress);
             drop(second);
-            let (index, restored) = load(SOURCE, &c, path).unwrap();
+            let (index, restored) = load(SOURCE, path).unwrap();
             assert_eq!(durable(&restored), ram);
             assert_quiet(SOURCE, &c, index);
             assert_rows_custody(path, &restored);
@@ -1173,7 +1169,7 @@ fn progress_rows_first_load_starts_empty_whatever_old_files_remain() {
                     old.push((file, bytes.to_vec()));
                 }
             }
-            let (_, progress) = load(SOURCE, &c, path).unwrap();
+            let (_, progress) = load(SOURCE, path).unwrap();
             assert!(
                 !progress.records_server_attested_upload()
                     && progress.pending_cache_heads.is_empty(),
@@ -1215,7 +1211,7 @@ fn progress_rows_first_rows_are_pinned_byte_for_byte() {
         let (c, _) = native_corpus_in(corpus("progress-rows-first-bytes"), SOURCE, &SESSIONS);
         let session = published(SOURCE, &c);
         let path = session.path();
-        let (_, progress) = load(SOURCE, &c, path).unwrap();
+        let (_, progress) = load(SOURCE, path).unwrap();
         assert_eq!(progress.generation, 1);
         let conn = store(path);
         let marker: Vec<u8> = conn
@@ -1281,7 +1277,7 @@ fn progress_rows_of_an_earlier_pass_load_unchanged_and_restart_quietly() {
             let (session, written) = published_with_rows(source, &c);
             let path = session.path();
             let marker = rows(path).import.expect("the first rows' marker");
-            let (index, mut loaded) = load(source, &c, path).unwrap();
+            let (index, mut loaded) = load(source, path).unwrap();
             loaded
                 .load_identity(["progress-rows-switch", "progress-rows-side-call"])
                 .unwrap();
@@ -1351,7 +1347,7 @@ fn progress_rows_reoffer_once_what_only_an_old_json_ledger_held() {
             let ledger = serde_json::to_vec(&old).unwrap();
             write_owned(&progress_path(path), &ledger);
 
-            let (index, mut progress) = load(source, &c, path).unwrap();
+            let (index, mut progress) = load(source, path).unwrap();
             assert!(
                 !progress.records_server_attested_upload(),
                 "{source:?}: the first rows start empty"
@@ -1377,7 +1373,7 @@ fn progress_rows_reoffer_once_what_only_an_old_json_ledger_held() {
             );
             settle(&mut page, &mut progress, path);
             drop(page);
-            let (index, restored) = load(source, &c, path).unwrap();
+            let (index, restored) = load(source, path).unwrap();
             assert_eq!(restored.accepted_fingerprints, old.accepted_fingerprints);
             assert_quiet(source, &c, index);
             assert_eq!(receiver.duplicates, bodies.len(), "{source:?}: only once");
@@ -1418,7 +1414,7 @@ fn progress_rows_first_rows_commit_error_holds_and_the_next_load_commits() {
                     }
                 });
                 assert!(
-                    load(source, &c, path).is_err(),
+                    load(source, path).is_err(),
                     "{source:?}: a failed first-rows COMMIT holds this pass"
                 );
                 let after = rows(path);
@@ -1434,7 +1430,7 @@ fn progress_rows_first_rows_commit_error_holds_and_the_next_load_commits() {
                         "nothing committed: {after:?}"
                     );
                 }
-                let (_, loaded) = load(source, &c, path).unwrap();
+                let (_, loaded) = load(source, path).unwrap();
                 assert!(!loaded.records_server_attested_upload());
                 assert_eq!(loaded.generation, 1, "{source:?}: P 0 -> 1 once");
                 assert_rows_custody(path, &loaded);
@@ -1467,7 +1463,7 @@ fn progress_rows_first_load_adopts_a_competing_writers_first_rows() {
         v2::before_progress_import_for_test(move |index| {
             v2::import_progress_rows_for_test(index, &input);
         });
-        let (_, loaded) = load(SOURCE, &c, path).unwrap();
+        let (_, loaded) = load(SOURCE, path).unwrap();
         assert_eq!(
             without_generation(durable(&loaded)),
             without_generation(durable(&competitor)),
@@ -1562,7 +1558,7 @@ fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
             let mut receiver = Receiver::default();
             let (session, healthy) = settled(SOURCE, &c, &mut receiver);
             let path = session.path();
-            let (index, _) = load(SOURCE, &c, path).unwrap();
+            let (index, _) = load(SOURCE, path).unwrap();
             v2::edit_progress_rows_for_test(path, &index, |states, heads, _| {
                 (if state { states } else { heads }).insert(key.clone(), value);
             });
@@ -1573,7 +1569,7 @@ fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
                 "a real accepted session's keyed evidence"
             );
             v2::take_progress_set_aside_for_test();
-            let (index, mut progress) = load(SOURCE, &c, path).unwrap();
+            let (index, mut progress) = load(SOURCE, path).unwrap();
             assert_eq!(
                 v2::take_progress_set_aside_for_test(),
                 Some(1),
@@ -1625,7 +1621,7 @@ fn progress_rows_damaged_cache_row_is_set_aside_and_the_next_upload_is_full() {
             settle(&mut page, &mut progress, path);
             let ram = durable(&progress);
             drop(page);
-            let (index, restored) = load(SOURCE, &c, path).unwrap();
+            let (index, restored) = load(SOURCE, path).unwrap();
             assert_eq!(durable(&restored), ram);
             assert_quiet(SOURCE, &c, index);
         }
@@ -1646,7 +1642,7 @@ fn progress_rows_invalid_ledger_holds_with_zero_uploads() {
             );
             let (session, _) = settled(SOURCE, &c, &mut Receiver::default());
             let path = session.path();
-            let (index, _) = load(SOURCE, &c, path).unwrap();
+            let (index, _) = load(SOURCE, path).unwrap();
             if lost_chunk {
                 v2::drop_progress_ledger_chunk_for_test(path);
             } else {
@@ -1657,7 +1653,7 @@ fn progress_rows_invalid_ledger_holds_with_zero_uploads() {
             drop(index);
             let before = row_digests(path);
             assert!(
-                load(SOURCE, &c, path).is_err(),
+                load(SOURCE, path).is_err(),
                 "an invalid ledger holds the source"
             );
             assert_eq!(row_digests(path), before, "the hold rewrites nothing");
@@ -1676,7 +1672,7 @@ fn progress_rows_codex_continuation_loads_the_route_rows() {
         let (c, _) = native_corpus_in(corpus("progress-rows-continuation"), source, &SESSIONS);
         let (session, settled_progress) = settled(source, &c, &mut Receiver::default());
         let path = session.path();
-        let (mut index, mut progress) = load(source, &c, path).unwrap();
+        let (mut index, mut progress) = load(source, path).unwrap();
         assert_eq!(durable(&progress), durable(&settled_progress), "the rows");
         // The ordinary prepare's claim and saves, as the minting cycle ran them.
         let mut backfill = crate::backfill::BackfillState::default();
@@ -1761,7 +1757,7 @@ fn progress_rows_retired_reoffer_token_hydrates_as_done_beside_its_sibling() {
         let (c, _) = native_corpus_in(corpus("progress-rows-retired-reoffer"), SOURCE, &SESSIONS);
         let (session, _) = settled(SOURCE, &c, &mut Receiver::default());
         let path = session.path();
-        let (index, settled_progress) = load(SOURCE, &c, path).unwrap();
+        let (index, settled_progress) = load(SOURCE, path).unwrap();
         let before = durable(&settled_progress);
         drop(settled_progress);
         v2::edit_progress_rows_for_test(path, &index, |_, _, ledger| {
@@ -1776,7 +1772,7 @@ fn progress_rows_retired_reoffer_token_hydrates_as_done_beside_its_sibling() {
         });
         drop(index);
 
-        let (_, mut progress) = load(SOURCE, &c, path).unwrap();
+        let (_, mut progress) = load(SOURCE, path).unwrap();
         let other = crate::upload_receipts::RejectedUsageReason::Other;
         let record = &progress.permanent_rejections[&retired];
         assert_eq!(
@@ -1876,7 +1872,7 @@ fn progress_rows_retired_reoffer_token_hydrates_as_done_beside_its_sibling() {
             refusals[&sibling]["reoffer"]["reason"],
             "original_pair_candidate_unproved"
         );
-        let (_, reloaded) = load(SOURCE, &c, path).unwrap();
+        let (_, reloaded) = load(SOURCE, path).unwrap();
         assert_eq!(
             reloaded.permanent_rejections[&retired].reoffer,
             Some(RefusalReoffer::Classified)
