@@ -7,10 +7,12 @@
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
 //! size when granted, and the rest wait for a later day (counted). A run
 //! that starts with the day's whole budget admits one file larger than it
-//! for a full read (the one read longest ago first, the agents taking turns
-//! by day), and admits no other full read after it that day. A run stops at
-//! `RUN_WALL_CAP`, and a read it cuts continues forward later; each scope
-//! commits on its own, so a cut run never counts anything twice.
+//! for a full read (oldest saved modification time first, the agents taking
+//! turns by day); while that admission stands, no other full read is
+//! admitted that day. A run stops at `RUN_WALL_CAP`; a read it cuts after a
+//! committed checkpoint can continue forward from there if the file's prefix
+//! is unchanged; each scope commits on its own, so a cut run never counts
+//! anything twice.
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
@@ -477,8 +479,9 @@ pub(super) fn run_slot(unix: i64) -> i64 {
     unix.div_euclid(RUN_SLOT_SECS)
 }
 
-/// The order the sources read in during `slot`. It alternates by slot, so a
-/// run cut by the wall cap never starves the same source run after run.
+/// The order the sources read in during `slot`. It alternates by slot, so
+/// runs in consecutive slots that the wall cap cuts do not always cut the
+/// same source.
 pub(super) fn source_order(slot: i64) -> [(SnapshotSource, Source); 2] {
     let claude = (SnapshotSource::ClaudeCode, Source::Claude);
     let codex = (SnapshotSource::Codex, Source::Codex);
@@ -1773,8 +1776,8 @@ fn run_source_inner(
     }
 
     // Full reads waiting for budget: one larger than the whole day's budget
-    // first, the one read longest ago first (its last read's time stays put
-    // while it waits); then the rest, newest first.
+    // first, oldest saved modification time first (saved with its last
+    // committed read, unchanged while it waits); then the rest, newest first.
     let mut waiting: Vec<&mut Work> = work
         .iter_mut()
         .filter(|item| index.files.get(&item.key).is_some_and(|pin| pin.waiting))
@@ -2002,9 +2005,9 @@ fn finish(stats: &mut SourceStats, started: Instant, cpu_started: Option<u64>) {
 
 /// Grant a full read from the budget: read it now or wait. A file larger
 /// than the whole day's budget is admitted when its agent has the run's turn
-/// (`Run::large_turn`), even after smaller grants, and no other full read is
-/// admitted after it that day. A day's first run starts with the whole budget
-/// (unless its run record did not read), so such a file is never skipped.
+/// (`Run::large_turn`), even after smaller grants; while that admission
+/// stands no other positive-size full read is admitted that day, and
+/// canceling it (`cancel_grant`) reopens the turn.
 pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, source: Source, size: u64) -> Mode {
     if size <= run.repair_left {
         run.repair_left -= size;

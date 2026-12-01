@@ -303,8 +303,8 @@ fn full_reads_stop_at_their_granted_end() {
 }
 
 /// [regress] The sources share one run's budget, so the source read first can
-/// take part of it. A larger-than-budget file is still read whole when its
-/// agent has the run's turn; the agents take turns by UTC day; once it is
+/// take part of it. A larger-than-budget file is still admitted when its
+/// agent has the run's turn; the agents take turns by UTC day; while it is
 /// admitted the day stays spent; a run that starts with part of the day's
 /// budget spent leaves it waiting.
 #[test]
@@ -367,10 +367,10 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
 }
 
 /// [regress] A rewritten file larger than the day's budget restarted at its
-/// end, so its new history was never read. Now the one read longest ago is
-/// read whole, first, by a run that starts with the whole budget, whatever
-/// its size or rewrite time; it keeps its share while it waits, even past the
-/// idle cutoff; smaller files fit around it.
+/// end, so its new history was never read. Now the one with the oldest saved
+/// modification time is read whole, first, by a run that starts with the
+/// whole budget, whatever its size or rewrite time; it keeps its share while
+/// it waits, even past the idle cutoff; smaller files fit around it.
 #[test]
 fn larger_than_budget_full_reads_wait_then_read_whole() {
     let env = Env::new("composition-v2-oversized-full-reads");
@@ -389,8 +389,8 @@ fn larger_than_budget_full_reads_wait_then_read_whole() {
             .flat_map(|n| claude_turn(&cwd, now.date(), n))
             .collect()
     };
-    // big_old is rewritten later and smaller than big_new, yet waits longer:
-    // its last read is older.
+    // big_old is rewritten later and smaller than big_new, yet goes first:
+    // the modification time saved with its last read is older.
     rewrite_aged(&paths[0], &turns(4, 2), Duration::from_secs(1800));
     rewrite_aged(&paths[1], &turns(6, 3), Duration::from_secs(3600));
     rewrite_aged(&paths[2], &turns(9, 1), Duration::ZERO);
@@ -418,7 +418,7 @@ fn larger_than_budget_full_reads_wait_then_read_whole() {
     };
     // No budget left: all three wait.
     assert_eq!(read(&run(13, 0)), (0, 0, 3));
-    // Untouched budget: the larger file read longest ago is read whole, alone.
+    // Untouched budget: the larger file with the oldest saved time is read.
     assert_eq!(read(&run(14, total)), (sizes[0], 1, 2));
     assert!(!waiting("big_old.jsonl") && waiting("big_new.jsonl") && waiting("small.jsonl"));
     // Touched budget: the larger file waits, the small one fits.
