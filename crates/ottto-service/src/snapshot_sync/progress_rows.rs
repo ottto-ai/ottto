@@ -778,6 +778,9 @@ impl SnapshotUploadProgress {
     }
 
     pub(super) fn finish_cycle(&mut self, path: &Path) -> Result<()> {
+        if self.rows.is_none() {
+            return Err(crate::snapshots::state_v2::Hold::ReloadRequired.into());
+        }
         // Unadopted ACKs survive until a successful index save transfers them.
         // A later conflict on the refused bytes is the stronger settlement
         // fact, even while the retained refusal gates its next daily offer.
