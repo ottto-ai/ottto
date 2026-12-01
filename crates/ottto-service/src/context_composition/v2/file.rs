@@ -8,8 +8,7 @@ use super::reader::{LineEvent, LineReader};
 use super::upload::safe_file_name;
 use super::{claude, codex};
 use crate::composition_kinds::{
-    self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, KindsVersion, LineCtx,
-    Request1,
+    self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
 };
 use std::fs::File;
 use std::path::Path;
@@ -61,8 +60,7 @@ pub(super) enum Names<'a> {
         workspace: &'a Path,
         repository_hash: Option<&'a str>,
     },
-    /// Paths as written (the kinds_version 1 parity tests compare with the
-    /// kinds_version 1 reader, which keeps them so).
+    /// Paths as written, for the fixture tests.
     #[cfg(test)]
     Raw,
 }
@@ -90,9 +88,6 @@ pub(super) struct LineSink<'a> {
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
     pub(super) stats: &'a mut LineStats,
-    /// The methodology lines are classified with: kinds_version 2, except
-    /// in the tests that compare with the kinds_version 1 reader.
-    pub(super) kinds: KindsVersion,
     pub(super) names: Names<'a>,
 }
 
@@ -105,21 +100,18 @@ impl LineSink<'_> {
         file_has_rendered: bool,
         author: Author,
     ) -> LineCtx<'p> {
-        match self.kinds {
-            KindsVersion::V1 => LineCtx::v1(),
-            KindsVersion::V2 => LineCtx::v2(
-                if state.request1_closed {
-                    Request1::No
-                } else if state.start_measured {
-                    Request1::StartMeasured
-                } else {
-                    Request1::StartNotMeasured
-                },
-                cwd,
-                file_has_rendered,
-                author,
-            ),
-        }
+        LineCtx::v2(
+            if state.request1_closed {
+                Request1::No
+            } else if state.start_measured {
+                Request1::StartMeasured
+            } else {
+                Request1::StartNotMeasured
+            },
+            cwd,
+            file_has_rendered,
+            author,
+        )
     }
 
     /// One tool call's result, split into the call's shares (`cells`, from
@@ -197,7 +189,7 @@ impl LineSink<'_> {
             return;
         }
         debug_assert!(
-            self.kinds == KindsVersion::V1 || Kind::V2.contains(&slot.kind),
+            Kind::V2.contains(&slot.kind),
             "a kinds_version 2 line counted under {:?}",
             slot.kind
         );

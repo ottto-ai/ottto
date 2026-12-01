@@ -7,13 +7,12 @@
 //! module only answers "what is this content".
 //!
 //! This is the interface between the two, kept stable so each side can change
-//! on its own. Every function answers for both methodologies; the reader
-//! picks one per line through `LineCtx::kinds_version` (`LineCtx::v1` or
-//! `LineCtx::v2`). kinds_version 1 output is exactly today's: the ten v1
-//! categories and no parts. kinds_version 2 classifies into the seven kinds
-//! and their parts (`v2`). A call classified under kinds_version 2 carries
-//! parts, so `codex_cell` splits it the kinds_version 2 way; `GitRootCache`
-//! looks up repository folders only when built with `GitRootCache::v2`.
+//! on its own. Content classifies into the seven kinds_version 2 kinds and
+//! their parts (`v2`). The kinds_version 1 kinds and `Part::Unsplit` remain
+//! because stored state written by older builds still names them;
+//! `codex_cell` gives an `Unsplit` call's whole output to its class.
+//! `GitRootCache` looks up repository folders only when built with
+//! `GitRootCache::v2`.
 //!
 //! `shell` holds the lexical shell-command parser shared with the
 //! session-start facts, so there is one parser for both.
@@ -33,7 +32,7 @@ use std::path::Path;
 /// the row order inside a day, so the v1 variants keep their original order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Kind {
-    // kinds_version 1 (emitted today).
+    // kinds_version 1: stored state written by older builds still names them.
     HarnessAttachments,
     ShellOutput,
     CodeReads,
@@ -45,7 +44,7 @@ pub(crate) enum Kind {
     AgentResults,
     /// Shared by both versions (`other_tools`).
     OtherTools,
-    // kinds_version 2 (not emitted yet).
+    // kinds_version 2.
     FilesRead,
     CommandOutput,
     ComputerUse,
@@ -55,8 +54,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    /// The kinds_version 1 categories in wire order, used by the test-only
-    /// kinds_version 1 oracle and the kinds tests.
+    /// The kinds_version 1 kinds in wire order, for the wire-order test.
     #[cfg(test)]
     pub(crate) const ALL: [Kind; 10] = [
         Kind::HarnessAttachments,
@@ -102,19 +100,10 @@ impl Kind {
             Kind::YourPrompts => "your_prompts",
         }
     }
-
-    /// Position in `ALL` (the v1 per-session slot). Only kinds_version 1
-    /// kinds have a slot; a kinds_version 2 kind is a bug (debug builds
-    /// panic, release builds use slot 0). Test-only, like `ALL`.
-    #[cfg(test)]
-    pub(crate) fn index(self) -> usize {
-        let index = Kind::ALL.iter().position(|c| *c == self);
-        debug_assert!(index.is_some(), "{self:?} has no kinds_version 1 slot");
-        index.unwrap_or(0)
-    }
 }
 
-/// Part of a kind. kinds_version 1 has no parts (`Unsplit`).
+/// Part of a kind. A kinds_version 1 kind has no parts (`Unsplit`); stored
+/// state written by older builds may still hold one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Part {
     /// kinds_version 1: the kind is not split into parts.
@@ -260,13 +249,6 @@ pub(crate) enum Request1 {
     StartNotMeasured,
 }
 
-/// The classification methodology a reader uploads (`kinds_version`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KindsVersion {
-    V1,
-    V2,
-}
-
 /// What the reader knows about the line being classified.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LineCtx<'a> {
@@ -280,23 +262,9 @@ pub(crate) struct LineCtx<'a> {
     /// or program drives (Claude `isSidechain` or an SDK entry point; Codex
     /// `exec`/subagent sources or an agent-created thread).
     pub(crate) author: Author,
-    /// kinds_version 1 reads none of the fields above.
-    pub(crate) kinds_version: KindsVersion,
 }
 
 impl<'a> LineCtx<'a> {
-    /// The context the kinds_version 1 reader supplies: it tracks no
-    /// request-1 phase, folder, rendered text or author.
-    pub(crate) fn v1() -> Self {
-        Self {
-            request_1: Request1::No,
-            cwd: None,
-            file_has_rendered: false,
-            author: Author::You,
-            kinds_version: KindsVersion::V1,
-        }
-    }
-
     /// A kinds_version 2 context.
     pub(crate) fn v2(
         request_1: Request1,
@@ -309,19 +277,14 @@ impl<'a> LineCtx<'a> {
             cwd,
             file_has_rendered,
             author,
-            kinds_version: KindsVersion::V2,
         }
-    }
-
-    fn is_v1(&self) -> bool {
-        self.kinds_version == KindsVersion::V1
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkipReason {
-    /// kinds_version 1 does not count this content (typed prompts, Claude
-    /// user text, events it has no category for).
+    /// Content no kind counts (a record with no text, a role or event that
+    /// is not context).
     NotMeasured,
     /// The session-start facts measure request 1.
     RequestOne,
@@ -337,15 +300,6 @@ pub(crate) enum SkipReason {
 pub(crate) enum Verdict {
     Skip(SkipReason),
     Count { kind: Kind, part: Part },
-}
-
-impl Verdict {
-    const fn v1(kind: Kind) -> Self {
-        Verdict::Count {
-            kind,
-            part: Part::Unsplit,
-        }
-    }
 }
 
 /// `mcp__<server>__<tool>` -> (server, tool), split at the first `__` after
@@ -383,10 +337,9 @@ pub(crate) struct CallClass {
     pub(crate) kind: Kind,
     pub(crate) part: Part,
     pub(crate) tool: ToolKey,
-    /// The file the call read: as written in the transcript (kinds_version 1),
-    /// or joined to the folder the read ran in (kinds_version 2).
+    /// The file the call read, joined to the folder the read ran in.
     pub(crate) file: Option<Box<str>>,
-    /// kinds_version 2: every share when the result shows more than one thing
+    /// Every share when the result shows more than one thing
     /// (a shell command with several parts, a read of several files) or its
     /// one share names an add-on tool. Empty when `kind`, `part` and `file`
     /// are the whole result.
@@ -407,25 +360,7 @@ pub(crate) struct CallShare {
 }
 
 impl CallClass {
-    fn v1(kind: Kind, tool: ToolKey, file: Option<Box<str>>) -> Self {
-        Self {
-            kind,
-            part: Part::Unsplit,
-            tool,
-            file,
-            shares: Box::default(),
-        }
-    }
-
-    /// A result whose call is not in the transcript (or has no name), for the
-    /// kinds_version 1 reader. kinds_version 2 readers classify it with
-    /// `claude_tool(ctx, "", &Value::Null)` or `codex_call(ctx, None, "")`.
-    pub(crate) fn unmatched() -> Self {
-        Self::v1(Kind::OtherTools, ToolKey::new(""), None)
-    }
-
-    /// A kinds_version 2 class from its shares; equal (kind, part, file,
-    /// tool) shares merge.
+    /// A class from its shares; equal (kind, part, file, tool) shares merge.
     fn from_shares(tool: ToolKey, shares: Vec<CallShare>) -> Self {
         let mut merged: Vec<CallShare> = Vec::with_capacity(shares.len());
         for share in shares {
@@ -490,7 +425,6 @@ impl CallClass {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ClaudeAttachment<'a> {
     pub(crate) att_type: &'a str,
-    pub(crate) filename: Option<&'a str>,
     /// The attachment's sub-type: `files[].type` of an instructions
     /// attachment (`AutoMem`, `Project`, ...; the reader classifies each
     /// `files[]` entry on its own), or `commandMode` of a `queued_command`
@@ -501,13 +435,7 @@ pub(crate) struct ClaudeAttachment<'a> {
 }
 
 pub(crate) fn claude_attachment(ctx: &LineCtx, att: &ClaudeAttachment) -> Verdict {
-    if !ctx.is_v1() {
-        return v2::claude_attachment(ctx, att);
-    }
-    match att.filename {
-        Some(filename) if is_memory_path(filename) => Verdict::v1(Kind::MemoryNotes),
-        _ => Verdict::v1(Kind::HarnessAttachments),
-    }
+    v2::claude_attachment(ctx, att)
 }
 
 /// Whether kinds_version 2 knows a Claude attachment type; unknown types
@@ -519,36 +447,30 @@ pub(crate) fn claude_attachment_known(att_type: &str) -> bool {
 
 /// A `tool_use` block: `name` is "" when the block has none.
 pub(crate) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass {
-    if !ctx.is_v1() {
-        return v2::claude_tool(ctx, name, input);
-    }
-    let file = input.get("file_path").and_then(Value::as_str);
-    CallClass::v1(
-        cc_tool_category(name, file.unwrap_or("")),
-        ToolKey::new(name),
-        file.map(Into::into),
-    )
+    v2::claude_tool(ctx, name, input)
 }
 
 /// A user record's own text (not a tool result): the whole record, so its
 /// flags (`isMeta`, `isCompactSummary`, `isSidechain`, `entrypoint`) count.
 pub(crate) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
-    if !ctx.is_v1() {
-        return v2::claude_user_text(ctx, line);
-    }
-    Verdict::Skip(SkipReason::NotMeasured)
+    v2::claude_user_text(ctx, line)
 }
 
-/// Image blocks: in a tool result (`call`) or directly in a message.
+/// Image blocks: in a tool result (`call`) or directly in a message. An
+/// `Unsplit` call (restored from state an older build stored) keeps the
+/// kinds_version 1 kind.
 pub(crate) fn image(ctx: &LineCtx, call: Option<&CallClass>) -> Verdict {
     debug_assert!(
-        ctx.is_v1() || call.map_or(true, |call| call.part != Part::Unsplit),
-        "a kinds_version 2 line got a kinds_version 1 call class"
+        call.map_or(true, |call| call.part != Part::Unsplit),
+        "a line got a kinds_version 1 call class"
     );
-    if !ctx.is_v1() && call.map_or(true, |call| call.part != Part::Unsplit) {
+    if call.map_or(true, |call| call.part != Part::Unsplit) {
         return v2::image(ctx, call);
     }
-    Verdict::v1(Kind::BrowserAndImages)
+    Verdict::Count {
+        kind: Kind::BrowserAndImages,
+        part: Part::Unsplit,
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -558,31 +480,15 @@ pub(crate) fn image(ctx: &LineCtx, call: Option<&CallClass>) -> Verdict {
 /// A function, custom-tool or local-shell call. `input` is the call's own
 /// input text: `input` for a custom-tool call, `arguments` for a function
 /// call, the action's command for a local-shell call ("" when it has none).
-/// kinds_version 2 readers pass `namespace/name` when the call has a
-/// `namespace` (`mcp__cua_repl/js`, `collaboration/spawn_agent`).
+/// Readers pass `namespace/name` when the call has a `namespace`
+/// (`mcp__cua_repl/js`, `collaboration/spawn_agent`).
 pub(crate) fn codex_call(ctx: &LineCtx, name: Option<&str>, input: &str) -> CallClass {
-    if !ctx.is_v1() {
-        return v2::codex_call(ctx, name, input);
-    }
-    match name {
-        Some(name) => CallClass::v1(codex_tool_category(name), ToolKey::new(name), None),
-        None => CallClass::unmatched(),
-    }
+    v2::codex_call(ctx, name, input)
 }
 
 /// An add-on (MCP) call and its result, from its `invocation`.
 pub(crate) fn codex_mcp(ctx: &LineCtx, invocation: Option<&Value>) -> CallClass {
-    if !ctx.is_v1() {
-        return v2::codex_mcp(ctx, invocation);
-    }
-    let field = |key| {
-        invocation
-            .and_then(|invocation| invocation.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    };
-    let tool = ToolKey::new(&format!("{}/{}", field("server"), field("tool")));
-    CallClass::v1(codex_mcp_category(invocation), tool, None)
+    v2::codex_mcp(ctx, invocation)
 }
 
 /// An inner item Codex writes between a call and its output
@@ -641,10 +547,9 @@ pub(crate) struct CellShare {
 /// Split a call output's tokens: across the inner items the call wrote (a
 /// Codex cell, in proportion to each item's output length), else across the
 /// call's own shares (any agent's call). The shares sum to `output_tokens`;
-/// shares that round to nothing are dropped, keeping at least one.
-/// kinds_version 1 gives the call's whole output to the call's class, inner
-/// items or not; this function has no line context, so a kinds_version 2
-/// reader must never hand it a kinds_version 1 class (`CallClass::unmatched`).
+/// shares that round to nothing are dropped, keeping at least one. An
+/// `Unsplit` class (restored from state an older build stored) takes the
+/// call's whole output, inner items or not.
 pub(crate) fn codex_cell(
     call: &CallClass,
     items: &[InnerItem],
@@ -743,13 +648,7 @@ pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
 
 /// An event's payload type, or `compacted` for a rollout checkpoint.
 pub(crate) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {
-    if !ctx.is_v1() {
-        return v2::codex_event(ctx, event_type);
-    }
-    match event_type {
-        "web_search_end" => Verdict::v1(Kind::WebFetchSearch),
-        _ => Verdict::Skip(SkipReason::NotMeasured),
-    }
+    v2::codex_event(ctx, event_type)
 }
 
 /// Codex's label for one content block of a message.
@@ -761,45 +660,16 @@ pub(crate) enum ContentLabel<'a> {
     Present(Option<&'a str>),
 }
 
-/// Codex labels each user-role content block with a `content_item_kinds`
-/// entry. Only `user.*` blocks are typed by the person; every other kind
-/// (`agents_md.instructions`, `environments.environment_context`, ...) is
-/// harness-injected and enters context like a developer message. Rollouts
-/// without labels fall back to the injected-block text prefixes.
-const CODEX_INJECTED_USER_PREFIXES: [&str; 3] = [
-    "# AGENTS.md instructions",
-    "<environment_context>",
-    "<user_instructions>",
-];
-
 /// Text another agent sent this Codex thread (an inbound `agent_message`):
-/// a prompt written by an agent. kinds_version 2 only.
+/// a prompt written by an agent.
 pub(crate) fn codex_agent_message(ctx: &LineCtx) -> Verdict {
     v2::codex_agent_message(ctx)
 }
 
-/// A `message` record: a developer message as a whole (`label` is `Absent`
-/// and `text` unused), or one text block of a user message. kinds_version 2
-/// readers pass every text block of both roles with its label.
+/// One text block of a `message` record, with its role and label; readers
+/// pass every text block of both roles.
 pub(crate) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text: &str) -> Verdict {
-    if !ctx.is_v1() {
-        return v2::codex_message(ctx, role, label, text);
-    }
-    let injected = match role {
-        "developer" => true,
-        "user" => match label {
-            ContentLabel::Present(kind) => kind.is_some_and(|kind| !kind.starts_with("user.")),
-            ContentLabel::Absent => CODEX_INJECTED_USER_PREFIXES
-                .iter()
-                .any(|prefix| text.trim_start().starts_with(prefix)),
-        },
-        _ => false,
-    };
-    if injected {
-        Verdict::v1(Kind::HarnessAttachments)
-    } else {
-        Verdict::Skip(SkipReason::NotMeasured)
-    }
+    v2::codex_message(ctx, role, label, text)
 }
 
 // -------------------------------------------------------------------------
@@ -810,7 +680,7 @@ pub(crate) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text
 const MAX_CACHED_FOLDERS: usize = 4096;
 
 /// Folder-to-repository lookups shared across one workspace's files. The
-/// default (kinds_version 1) looks nothing up and only strips the workspace
+/// default looks nothing up and only strips the workspace
 /// prefix; `GitRootCache::v2` also finds each folder's checkout root (the
 /// nearest folder holding `.git`, one `stat` per folder walked) and that
 /// checkout's repository hash (once per root, from the files under `.git`,
@@ -1025,8 +895,7 @@ pub(crate) fn repo_relative(
 }
 
 // -------------------------------------------------------------------------
-// kinds_version 1 classifiers (unchanged; kinds_version 1 output must not
-// move).
+// Memory paths.
 // -------------------------------------------------------------------------
 
 /// Auto-memory recall channel: basename `MEMORY.md`, or `AutoMem/`, or
@@ -1043,108 +912,6 @@ pub(crate) fn is_memory_path(path: &str) -> bool {
         || path.contains("AutoMem\\")
         || path.contains("/memory/")
         || path.contains("\\memory\\")
-}
-
-/// A file-read tool result -> category based on the read path.
-pub(crate) fn classify_by_read_path(path: &str) -> Kind {
-    if is_memory_path(path) {
-        return Kind::MemoryNotes;
-    }
-    let low = path.to_ascii_lowercase();
-    if low.ends_with(".md") || low.ends_with(".markdown") {
-        Kind::DocReadsMd
-    } else if low.ends_with(".html") || low.ends_with(".htm") {
-        Kind::DocReadsHtml
-    } else {
-        Kind::CodeReads
-    }
-}
-
-pub(crate) fn cc_tool_category(name: &str, file_path: &str) -> Kind {
-    if name == "Bash" {
-        return Kind::ShellOutput;
-    }
-    if name == "Read" || name == "NotebookRead" {
-        return classify_by_read_path(file_path);
-    }
-    if name == "Task" || name == "Agent" {
-        return Kind::AgentResults;
-    }
-    if name == "WebFetch" || name == "WebSearch" {
-        return Kind::WebFetchSearch;
-    }
-    let low = name.to_ascii_lowercase();
-    if low.contains("browser")
-        || low.contains("chrome")
-        || low.contains("computer")
-        || low.starts_with("preview_")
-        || low.contains("screenshot")
-    {
-        return Kind::BrowserAndImages;
-    }
-    Kind::OtherTools
-}
-
-pub(crate) fn codex_tool_category(name: &str) -> Kind {
-    let low = name.to_ascii_lowercase();
-    let shell_names = [
-        "exec",
-        "shell",
-        "local_shell",
-        "bash",
-        "shell_command",
-        "container.exec",
-        "run_command",
-        "wait",
-        "write_stdin",
-        "read_stdout",
-        "kill",
-        "kill_command",
-    ];
-    if shell_names.contains(&low.as_str()) || low.contains("exec") || low.contains("shell") {
-        return Kind::ShellOutput;
-    }
-    if low.contains("web") || low.contains("search") || low.contains("fetch") {
-        return Kind::WebFetchSearch;
-    }
-    if low.contains("browser") || low.contains("computer") || low.contains("screenshot") {
-        return Kind::BrowserAndImages;
-    }
-    if low.contains("agent") || low == "spawn_agent" {
-        return Kind::AgentResults;
-    }
-    if low == "read_file" || low == "view" || low == "read" {
-        return Kind::CodeReads;
-    }
-    Kind::OtherTools
-}
-
-pub(crate) fn codex_mcp_category(invocation: Option<&Value>) -> Kind {
-    let Some(obj) = invocation.and_then(Value::as_object) else {
-        return Kind::OtherTools;
-    };
-    let server = obj.get("server").and_then(Value::as_str).unwrap_or("");
-    let tool = obj.get("tool").and_then(Value::as_str).unwrap_or("");
-    let ident = format!("{server} {tool}").to_ascii_lowercase();
-    let any = |keys: &[&str]| keys.iter().any(|k| ident.contains(k));
-    if any(&[
-        "chrome",
-        "browser",
-        "playwright",
-        "screenshot",
-        "dom_snapshot",
-        "domsnapshot",
-    ]) {
-        Kind::BrowserAndImages
-    } else if any(&["web", "search", "fetch"]) {
-        Kind::WebFetchSearch
-    } else if any(&["repl", "exec", "shell", "node", "python", "js"]) {
-        Kind::ShellOutput
-    } else if ident.contains("agent") {
-        Kind::AgentResults
-    } else {
-        Kind::OtherTools
-    }
 }
 
 #[cfg(test)]

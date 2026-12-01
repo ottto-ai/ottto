@@ -12,7 +12,6 @@ use super::cache_full_replacement_negotiated;
 use super::cache_head_file_groups;
 use super::cache_head_probe;
 use super::capture_codex_recovery_evidence;
-use super::capture_deferred_cache_head_identities;
 
 use super::claude_replay_suppressed;
 use super::clear_shed_streak;
@@ -354,19 +353,17 @@ pub(super) fn classify_account_release_for_test(
         SnapshotUploadProgress::new(format!("{:064x}", 99), snapshot_quarantine_witness(source));
     let groups = cache_head_file_groups(index);
     for item in &scan.snapshots {
-        progress
-            .record_pending_cache_head_identity(
-                item.source_file_fingerprint.as_ref(),
-                &item.snapshot_fingerprint,
-                &cache_session_key(&item.source_session_id),
-                &groups,
-                true,
-            )
-            .unwrap();
+        assert!(progress.record_pending_cache_head_identity(
+            item.source_file_fingerprint.as_ref(),
+            &item.snapshot_fingerprint,
+            &cache_session_key(&item.source_session_id),
+            &groups,
+            true,
+        ));
     }
     assert!(
         !progress.pending_cache_heads.is_empty(),
-        "required head bindings recorded"
+        "cache head bindings recorded"
     );
     (holds, progress)
 }
@@ -1303,14 +1300,6 @@ pub(super) fn finish_sync_source(
         claude_cutoff_corrections,
     } = fold_local_evidence(&env, &mut index, &mut scan_result, &mut upload_progress)?;
     backfill_succeeded &= scan_result.census_complete;
-    let deferred_cache_head_identities = capture_deferred_cache_head_identities(
-        source,
-        &scan_result.snapshots,
-        &upload_progress,
-        cache_observations_enabled,
-        activity_hint.snapshot_head_cas_required,
-        &claude_authority_disposition,
-    );
     exclude_held_effective_body_witness_revision(
         &mut index,
         &scan_result.snapshots,
@@ -1332,7 +1321,6 @@ pub(super) fn finish_sync_source(
                     snapshot,
                     &upload_progress,
                     cache_observations_enabled,
-                    activity_hint.snapshot_head_cas_required,
                     &claude_authority_disposition,
                 )
             },
@@ -1360,7 +1348,6 @@ pub(super) fn finish_sync_source(
                 snapshot,
                 &upload_progress,
                 cache_observations_enabled,
-                activity_hint.snapshot_head_cas_required,
                 &claude_authority_disposition,
             )
         },
@@ -1491,8 +1478,7 @@ pub(super) fn finish_sync_source(
                 .contains_key(&cache_session_key(&snapshot.source_session_id))
     };
     let cache_head_groups = if cache_observations_enabled
-        && (activity_hint.snapshot_head_cas_required
-            || !upload_progress.pending_cache_heads.is_empty()
+        && (!upload_progress.pending_cache_heads.is_empty()
             || scan_result
                 .snapshots
                 .iter()
@@ -1503,35 +1489,15 @@ pub(super) fn finish_sync_source(
         BTreeMap::new()
     };
     let mut pending_cache_heads_changed = false;
-    for identity in &deferred_cache_head_identities {
-        pending_cache_heads_changed |= upload_progress.record_pending_cache_head_identity(
-            identity.source_file_fingerprint.as_ref(),
-            &identity.snapshot_fingerprint,
-            &identity.session_key,
-            &cache_head_groups,
-            true,
-        )?;
-    }
-
     for snapshot in &mut scan_result.snapshots {
         if cache_observations_enabled && snapshot.cache_observations.is_some() {
             // Every headless patch is owed until its exact patched ACK with a
-            // head is saved. Only a required head fails on a missing binding.
+            // head is saved. A patch with no file binding records nothing.
             let owed = headless(&upload_progress, snapshot);
-            let required = activity_hint.snapshot_head_cas_required;
             pending_cache_heads_changed |=
-                match upload_progress.record_pending_cache_head(snapshot, &cache_head_groups, owed)
-                {
-                    Err(_) if !required => false,
-                    recorded => recorded?,
-                };
+                upload_progress.record_pending_cache_head(snapshot, &cache_head_groups, owed);
         }
-        prepare_snapshot_cache_for_upload(
-            snapshot,
-            &upload_progress,
-            cache_observations_enabled,
-            activity_hint.snapshot_head_cas_required,
-        );
+        prepare_snapshot_cache_for_upload(snapshot, &upload_progress, cache_observations_enabled);
     }
     if pending_cache_heads_changed {
         // Durable before ordinary delivery can acquire a head or fail. The
@@ -1618,7 +1584,8 @@ pub(super) fn finish_sync_source(
     let mut inplace_retry = InplaceRetryBudget::default();
     // One page upload, probe or main: preflight at the identity item cap
     // (counted request positions never refuse a body), authority around a
-    // fresh relay token, Codex joins, then the exact ACK.
+    // fresh relay token, Codex joins, then the exact ACK (validated by the
+    // client before it returns).
     let upload_checked = |request: &SnapshotBatchRequest<&SnapshotItem>,
                           enforce_head_cas: bool|
      -> Result<crate::snapshot_client::SnapshotBatchResponse> {
@@ -1630,15 +1597,13 @@ pub(super) fn finish_sync_source(
                 let token = client.issue_relay_token(device, device_secret, source)?;
                 ensure_authority()?;
                 validate_joined(&request.snapshots)?;
-                let response = client.upload_batch_with_item_cap(
+                client.upload_batch_with_item_cap(
                     &token,
                     request,
                     enforce_head_cas,
                     identity_item_cap,
                     trimmed_items,
-                )?;
-                response.validate_entity_ack_with_head_cas(request, enforce_head_cas)?;
-                Ok(response)
+                )
             },
         )
     };

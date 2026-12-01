@@ -220,7 +220,6 @@ fn late_member_native_pages_match_cold_money_and_placement() {
                         })
                         .collect();
                     response.accepted = 0;
-                    response.sessions_reconciled = 0;
                     Ok(response)
                 });
                 assert!(matches!(

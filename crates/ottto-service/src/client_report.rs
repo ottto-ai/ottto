@@ -214,8 +214,9 @@ pub fn lease() -> ClientReportLease {
     ClientReportLease { report, exclusive }
 }
 
-/// Read the current counters without claiming or clearing them. Diagnostics and
-/// tests only — an upload must go through [`lease`].
+/// Read the current counters without claiming or clearing them. An upload
+/// must go through [`lease`].
+#[cfg(test)]
 pub fn observe() -> ClientReport {
     ClientReport {
         schema_version: CLIENT_REPORT_SCHEMA_VERSION,

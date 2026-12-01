@@ -3,10 +3,10 @@
 //!
 //! A line is decoded into a struct of borrowed raw fields, so only the parts
 //! a handler measures are decoded further and no whole-line `Value` tree is
-//! built. The measurement reproduces the kinds_version 1 helpers in
-//! `measure` exactly (character counts of the same joined text); shapes the
-//! fast path does not handle (duplicate keys, unusual blocks) fall back to
-//! those helpers over a `Value` of just that part.
+//! built. The measurement reproduces the helpers in `measure` exactly
+//! (character counts of the same joined text); shapes the fast path does not
+//! handle (duplicate keys, unusual blocks) fall back to those helpers over a
+//! `Value` of just that part.
 
 use super::super::measure::python_json_dumps;
 use serde::{Deserialize, Deserializer};
@@ -88,7 +88,7 @@ impl<'a> Raw<'a> {
         serde_json::from_str(self.text()?).ok()
     }
 
-    /// Truthiness as the kinds_version 1 reader defines it.
+    /// Truthiness as `measure::is_truthy_json` defines it.
     pub(super) fn truthy(self) -> bool {
         match self.first_byte() {
             None | Some(b'n') => false,

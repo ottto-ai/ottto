@@ -319,7 +319,6 @@ impl ScanIndex {
             claude_copy_removals: self.claude_copy_removals.clone(),
             deleted_holders: self.deleted_holders.clone(),
             upload_context_proof: self.upload_context_proof.clone(),
-            copy_unproven_enabled: self.copy_unproven_enabled,
             copy_prefix_base_upload_context: self.copy_prefix_base_upload_context.clone(),
             copy_prefix_last_accepted_nonce: self.copy_prefix_last_accepted_nonce.clone(),
             retired_claude_folder_login_ledger: serde::de::IgnoredAny,

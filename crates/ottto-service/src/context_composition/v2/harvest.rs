@@ -56,7 +56,7 @@ use super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, MIN_UPTIME, PARSER_VERSION,
     REPAIR_BYTES_PER_DAY, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
 };
-use crate::composition_kinds::{GitRootCache, KindsVersion};
+use crate::composition_kinds::GitRootCache;
 use crate::local_resource_diagnostics::StageWindow;
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
@@ -2470,7 +2470,6 @@ fn read_file(
         copied_before: Some(checkpoint.created - COPIED_SLACK_SECS),
         fallback_day: window.today,
         stats: &mut stats.lines,
-        kinds: KindsVersion::V2,
         names: Names::Resolve {
             cache: names,
             workspace: Path::new(&scope.info.workspace_path),

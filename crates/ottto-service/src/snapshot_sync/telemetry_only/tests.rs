@@ -51,7 +51,7 @@ fn pending_telemetry_notice_owes_a_walk() {
         "source":"claude_code", "server_time":"2026-11-18T00:00:00Z", "record_count_15m":0,
         "record_count_24h":0, "local_usage_reconciliation_enabled":true,
         "backfill_window_days":30, "recommended_scan_after":"2099-01-01T00:00:00Z",
-        "snapshot_head_cas_enabled":true, "snapshot_head_cas_required":false,
+        "snapshot_head_cas_enabled":true,
         "claude_otel_only_sessions_contract":CONTRACT,
         "claude_otel_only_pairing_floor":"2026-08-02T06:00:00Z"
     }))

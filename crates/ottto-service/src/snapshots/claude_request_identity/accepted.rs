@@ -253,12 +253,7 @@ fn wire_row_key(row: &Value) -> Option<RowKey> {
     };
     Some(RowKey {
         model: text("model")?,
-        // The daemon's RowKey partition (`row_key_with_selector_hash`): a
-        // marked copy and its unmarked own twin are different rows.
-        selector_hash: super::super::copy_unproven_selector_hash(
-            row["copy_unproven"] == json!(true),
-            super::super::selector_hash(&context),
-        ),
+        selector_hash: super::super::selector_hash(&context),
         reasoning_effort: text("reasoning_effort"),
         auth_mode: text("auth_mode"),
         billing_channel: text("billing_channel"),
