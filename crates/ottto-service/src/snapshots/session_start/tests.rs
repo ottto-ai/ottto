@@ -448,6 +448,25 @@ fn later_observations_of_a_file_wait_for_their_request() {
     );
 }
 
+/// [behaviour] Only a positive, reconciled first-turn total proves a breakdown.
+#[test]
+fn opening_request_breakdown_requires_an_exact_first_turn() {
+    for (context_tokens, parts_reconcile, first_turn, expected) in [
+        (10, true, Some(10), true),
+        (10, true, Some(11), false),
+        (0, true, Some(0), false),
+        (10, true, None, false),
+        (10, false, Some(10), false),
+    ] {
+        let request = OpeningRequest {
+            context_tokens,
+            parts_reconcile,
+            ..OpeningRequest::default()
+        };
+        assert_eq!(request.has_first_turn_breakdown(first_turn), expected);
+    }
+}
+
 #[test]
 fn single_iteration_context_omits_unreconciled_first_request_parts() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-iteration");

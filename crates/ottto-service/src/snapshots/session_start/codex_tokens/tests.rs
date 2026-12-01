@@ -31,7 +31,6 @@ fn passing() -> (Provisional, SealInputs) {
         request0: Some((1_000, 600)),
         first_turn: Some(1_000),
         chars: Some([400, 120, 80, 40, 160, 20, 60]),
-        meter_failed: false,
         legacy_breakdown: Some(Breakdown {
             uncached_input: 400,
             cache_read: 600,
@@ -81,10 +80,8 @@ fn precedence_keeps_the_lowest_reason() {
         open.seal(&inputs).outcome,
         Outcome::Reason(Reason::OriginatorGated)
     );
-    let mut failed = SealInputs {
-        meter_failed: true,
-        ..inputs
-    };
+    open.meter_failed = true;
+    let mut failed = inputs;
     assert_eq!(
         open.seal(&failed).outcome,
         Outcome::Reason(Reason::MeterUnavailable)

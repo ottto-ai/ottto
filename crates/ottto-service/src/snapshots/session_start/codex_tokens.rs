@@ -598,8 +598,6 @@ pub(in crate::snapshots) struct SealInputs {
     /// The 7 chars twins, System as the legacy projection gives it (`None`
     /// when the Codex chars are not measurable).
     pub(in crate::snapshots) chars: Option<[u64; TOKEN_PARTS]>,
-    /// The meter failed at least once on this start.
-    pub(in crate::snapshots) meter_failed: bool,
     /// The breakdown today's rule sends for this prefix (a v1 prior keeps it).
     pub(in crate::snapshots) legacy_breakdown: Option<Breakdown>,
 }
@@ -667,7 +665,7 @@ impl Provisional {
             chars[SYSTEM] = system.units;
         }
         let system_chars = chars.map_or(0, |chars| chars[SYSTEM]);
-        if inputs.meter_failed || self.meter_failed {
+        if self.meter_failed {
             reason = worst(reason, Reason::MeterUnavailable);
         }
         if !proven {

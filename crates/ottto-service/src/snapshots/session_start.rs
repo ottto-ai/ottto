@@ -473,6 +473,12 @@ struct OpeningRequest {
     output_tokens: u64,
 }
 
+impl OpeningRequest {
+    fn has_first_turn_breakdown(&self, first_turn: Option<u64>) -> bool {
+        self.parts_reconcile && self.context_tokens > 0 && Some(self.context_tokens) == first_turn
+    }
+}
+
 /// One Claude `api-request-blob`, measured on arrival so request 1 never
 /// holds message text.
 #[derive(Debug, Clone, Default)]
@@ -903,7 +909,6 @@ impl SessionStartState {
             request0: Some((10, 3)),
             first_turn: Some(10),
             chars: Some([4; 7]),
-            meter_failed: false,
             legacy_breakdown: None,
         };
         let tokens = match kind {
@@ -1668,9 +1673,7 @@ impl SessionStartState {
             .map(|part| parts[part as usize])
         });
         let legacy_breakdown = self.requests[0]
-            .filter(|r| {
-                r.parts_reconcile && r.context_tokens > 0 && Some(r.context_tokens) == first_turn
-            })
+            .filter(|r| r.has_first_turn_breakdown(first_turn))
             .map(|r| codex_tokens::Breakdown {
                 uncached_input: r.uncached_input_tokens,
                 cache_read: r.cache_read_tokens,
@@ -1687,7 +1690,6 @@ impl SessionStartState {
             request0: self.requests[0].map(|r| (r.context_tokens, r.cache_read_tokens)),
             first_turn,
             chars,
-            meter_failed: false,
             legacy_breakdown,
         });
         if let codex_tokens::Prior::Sealed(stored, stored_outcome) = open.prior {
@@ -2057,11 +2059,7 @@ impl SessionStartState {
                 start.first_request_cache_write_5m_tokens = first.cache_write_5m;
                 start.first_request_cache_write_1h_tokens = first.cache_write_1h;
             }
-        } else if let Some(first) = requests[0].filter(|r| {
-            r.parts_reconcile
-                && r.context_tokens > 0
-                && Some(r.context_tokens) == first_turn_context_tokens
-        }) {
+        } else if let Some(first) = requests[0].filter(|r| r.has_first_turn_breakdown(first_turn_context_tokens)) {
             start.first_request_uncached_input_tokens = Some(first.uncached_input_tokens);
             start.first_request_cache_read_tokens = Some(first.cache_read_tokens);
             start.first_request_cache_write_5m_tokens = first.cache_write_5m_tokens;
