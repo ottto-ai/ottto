@@ -198,6 +198,9 @@ pub(crate) fn maybe_refresh(
     live: &ClaudeLiveLogin,
     enabled: bool,
 ) -> RefreshDecision {
+    if let Some(line) = needs_login_transition(slot_id, live) {
+        eprintln!("{line}");
+    }
     maybe_refresh_with(
         slot_id,
         slot,
@@ -211,6 +214,60 @@ pub(crate) fn maybe_refresh(
         &credential_modified_marker,
         &SettingsConsentGate,
     )
+}
+
+/// The last needs-login reason seen per login, in memory only (`None`: the
+/// login was usable). A login past its sign-in deadline makes every later
+/// pass return `NotNeeded` without a line, so without this the log never
+/// shows when a login stopped refreshing.
+static NEEDS_LOGIN: OnceLock<Mutex<BTreeMap<String, Option<&'static str>>>> = OnceLock::new();
+
+/// Why a login needs signing in again, from the live read alone:
+/// `Some(None)` usable, `None` unknown (unreadable or absent), which keeps
+/// the last state so a locked keychain never logs a transition.
+fn needs_login_reason(live: &ClaudeLiveLogin) -> Option<Option<&'static str>> {
+    match live.state {
+        ClaudeLocalLoginState::SignedOutByCli => Some(Some("signed_out_by_cli")),
+        ClaudeLocalLoginState::NeedsLogin
+            if !live
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.has_refresh_token) =>
+        {
+            Some(Some("no_refresh_token"))
+        }
+        ClaudeLocalLoginState::NeedsLogin => Some(Some("deadline_passed")),
+        ClaudeLocalLoginState::AccessValid | ClaudeLocalLoginState::RefreshPending => Some(None),
+        ClaudeLocalLoginState::Unreadable | ClaudeLocalLoginState::NotSignedIn => None,
+    }
+}
+
+/// One log line when a login moves into needs-login (or is first seen
+/// there after a daemon start) and one when it is usable again; nothing on
+/// the passes in between. Names the login by the first 8 hex digits of SHA-256 of its
+/// slot id.
+fn needs_login_transition(slot_id: &str, live: &ClaudeLiveLogin) -> Option<String> {
+    let reason = needs_login_reason(live)?;
+    let previous = NEEDS_LOGIN
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(slot_id.to_string(), reason)
+        .flatten();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(slot_id.as_bytes());
+    let target = crate::hex::LowerHex(&digest[..4]);
+    match (previous, reason) {
+        (None, Some(reason)) => Some(format!(
+            "claude_login needs_login=entered target={target} reason={reason}"
+        )),
+        (Some(previous), None) => Some(format!(
+            "claude_login needs_login=left target={target} was={previous}"
+        )),
+        (Some(previous), Some(reason)) if previous != reason => Some(format!(
+            "claude_login needs_login=entered target={target} reason={reason} was={previous}"
+        )),
+        _ => None,
+    }
 }
 
 /// Prepares and starts the refresher process. Tests substitute a fake CLI
@@ -527,6 +584,11 @@ pub(crate) fn prune_slot(slot_id: &str) {
     let _guard = state_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(seen) = NEEDS_LOGIN.get() {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(slot_id);
+    }
     let mut state = load_state(&support_dir);
     if state.failed.remove(slot_id).is_some() {
         let _ = write_state(&support_dir, &state);
@@ -634,6 +696,60 @@ mod tests {
                 has_profile_scope: false,
             }),
         }
+    }
+
+    #[test]
+    fn needs_login_logs_once_on_entry_and_once_on_exit() {
+        let slot_id = "needs-login-transition-test";
+        let mut expired = live(ClaudeLocalLoginState::NeedsLogin, at(-60));
+        let usable = live(ClaudeLocalLoginState::AccessValid, at(3600));
+        let target = "f8a49108";
+        assert_eq!(
+            crate::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(slot_id.as_bytes())[..4]),
+            target
+        );
+        // A usable login logs nothing.
+        assert_eq!(needs_login_transition(slot_id, &usable), None);
+        assert_eq!(
+            needs_login_transition(slot_id, &expired).as_deref(),
+            Some(&*format!(
+                "claude_login needs_login=entered target={target} reason=deadline_passed"
+            ))
+        );
+        // Repeated passes, and unreadable reads in between, log nothing.
+        for _ in 0..3 {
+            assert_eq!(needs_login_transition(slot_id, &expired), None);
+            assert_eq!(
+                needs_login_transition(slot_id, &ClaudeLiveLogin::unreadable()),
+                None
+            );
+        }
+        // A different reason is a new line.
+        expired
+            .metadata
+            .as_mut()
+            .expect("metadata")
+            .has_refresh_token = false;
+        assert_eq!(
+            needs_login_transition(slot_id, &expired).as_deref(),
+            Some(&*format!(
+                "claude_login needs_login=entered target={target} reason=no_refresh_token was=deadline_passed"
+            ))
+        );
+        assert_eq!(
+            needs_login_transition(slot_id, &usable).as_deref(),
+            Some(&*format!(
+                "claude_login needs_login=left target={target} was=no_refresh_token"
+            ))
+        );
+        assert_eq!(needs_login_transition(slot_id, &usable), None);
+        let signed_out = live(ClaudeLocalLoginState::SignedOutByCli, at(-60));
+        assert_eq!(
+            needs_login_transition(slot_id, &signed_out).as_deref(),
+            Some(&*format!(
+                "claude_login needs_login=entered target={target} reason=signed_out_by_cli"
+            ))
+        );
     }
 
     #[test]
