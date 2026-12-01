@@ -705,6 +705,10 @@ fn killed_run_leaves_no_second_budget_and_the_previous_release_waits() {
         begin_run(&dir, at(40)).unwrap().unwrap().repair_used,
         REPAIR_BYTES_PER_DAY
     );
+    // That run's start rewrote a valid record: the next day has the whole
+    // budget again.
+    assert!(!previous_release_runs(&dir, day + 1));
+    assert_eq!(begin_run(&dir, at(48)).unwrap().unwrap().repair_used, 0);
     fs::remove_dir_all(dir).unwrap();
 }
 
