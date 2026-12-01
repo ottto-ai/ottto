@@ -123,7 +123,7 @@ pub(crate) struct LocalRosterRows {
 #[derive(Debug, Clone, Default)]
 pub(super) struct McpRoster {
     rows: LocalRosterRows,
-    hashes: NameHashes,
+    hashes: Vec<u64>,
     staged: Option<StagedShape>,
     names_saturated: bool,
     world_tools: bool,
@@ -164,18 +164,12 @@ struct StagedName {
     chars: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct NameHashes {
-    hashes: Vec<u64>,
-}
-
 crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, metrics);
 crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored);
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
 crate::heap_layout_bound::fields!(LocalRosterRows; rows);
-crate::heap_layout_bound::fields!(NameHashes; hashes);
 crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, late_count, instructions_chars });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
@@ -313,12 +307,12 @@ impl McpRoster {
             return;
         }
         let hash = name_hash(name);
-        let Err(position) = self.hashes.hashes.binary_search(&hash) else {
+        let Err(position) = self.hashes.binary_search(&hash) else {
             return;
         };
         // Once membership overflows, further counts would be undercounts.
         let staged_names = self.staged.as_ref().map_or(0, |staged| staged.names.len());
-        if self.hashes.hashes.len() + staged_names >= MAX_HASHES {
+        if self.hashes.len() + staged_names >= MAX_HASHES {
             self.saturate();
             return;
         }
@@ -332,7 +326,7 @@ impl McpRoster {
         } else {
             add_to(&mut metrics.late_count, 1);
         }
-        self.hashes.hashes.insert(position, hash);
+        self.hashes.insert(position, hash);
     }
 
     pub(super) fn begin_shape(&mut self) {
@@ -361,7 +355,7 @@ impl McpRoster {
         staged.rows[row].chars += chars;
         let hash = name_hash(name);
         if let Err(index) = staged.names.binary_search_by_key(&hash, |entry| entry.hash) {
-            if self.hashes.hashes.len() + staged.names.len() >= MAX_HASHES {
+            if self.hashes.len() + staged.names.len() >= MAX_HASHES {
                 staged.names_saturated = true;
             } else {
                 staged.names.insert(
@@ -412,7 +406,7 @@ impl McpRoster {
             });
         }
         for entry in staged.names {
-            match self.hashes.hashes.binary_search(&entry.hash) {
+            match self.hashes.binary_search(&entry.hash) {
                 Ok(_) => {
                     if let Some(i) = admitted[entry.row] {
                         let metrics = &mut self.rows.rows[i].metrics;
@@ -424,9 +418,7 @@ impl McpRoster {
                         }
                     }
                 }
-                Err(i) if self.hashes.hashes.len() < MAX_HASHES => {
-                    self.hashes.hashes.insert(i, entry.hash)
-                }
+                Err(i) if self.hashes.len() < MAX_HASHES => self.hashes.insert(i, entry.hash),
                 Err(_) => self.saturate(),
             }
         }
@@ -727,8 +719,8 @@ impl Durable for StagedName {
 impl Durable for McpRoster {
     fn put(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
         self.rows.rows.put(e)?;
-        self.hashes.hashes.len().put(e)?;
-        for hash in &self.hashes.hashes {
+        self.hashes.len().put(e)?;
+        for hash in &self.hashes {
             e.raw(&hash.to_le_bytes())?;
         }
         self.staged.put(e)?;
@@ -775,7 +767,7 @@ impl Durable for McpRoster {
         }
         let mut roster = Self {
             rows: LocalRosterRows { rows },
-            hashes: NameHashes { hashes },
+            hashes,
             staged,
             names_saturated: bool::take(d)?,
             world_tools: bool::take(d)?,
@@ -932,12 +924,12 @@ mod tests {
         let roster = restart(&roster);
         assert!(roster.staged.is_none() && roster.names_saturated);
         assert_eq!(roster.rows.rows[0].metrics.full_count, Some(1));
-        assert_eq!(roster.hashes.hashes, [name_hash("mcp__docs__lookup")]);
+        assert_eq!(roster.hashes, [name_hash("mcp__docs__lookup")]);
         let mut abandoned = staged(0);
         abandoned.finish_shape(false);
         let abandoned = restart(&abandoned);
         assert!(abandoned.staged.is_none() && abandoned.rows.is_empty());
-        assert!(abandoned.hashes.hashes.is_empty());
+        assert!(abandoned.hashes.is_empty());
     }
 
     /// [format] The worst page the decoder admits: 256 rows of 128 four-byte
@@ -988,9 +980,7 @@ mod tests {
         // (2 + 512 + 10 + 10)) + (2 + 4,096 x (8 + 2 + 10)) + 10 + 1; flags 2.
         assert_eq!(size(&roster), (365_589, true));
         let sealed = McpRoster {
-            hashes: NameHashes {
-                hashes: (0..MAX_HASHES as u64).collect(),
-            },
+            hashes: (0..MAX_HASHES as u64).collect(),
             staged: None,
             ..roster.clone()
         };
