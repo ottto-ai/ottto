@@ -908,12 +908,15 @@ pub(super) const CHECKPOINT_ACK_HANDOFF: &str = "partial checkpoint: stage ACK r
 
 pub(super) const CHECKPOINT_VALIDATE_DESTINATION: &str = "partial checkpoint: validate destination";
 
+pub(super) const CHECKPOINT_READ_PROGRESS: &str = "partial checkpoint: read progress rows";
+
 pub(super) const CHECKPOINT_INDEX_SAVE: &str = "partial checkpoint: save scan index";
 
 /// Every partial-checkpoint failure label `safe_error` may print, so a failed
 /// checkpoint names its step instead of the bare "sync failed".
-pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 6] = [
+pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 7] = [
     CHECKPOINT_PROGRESS_LOCK,
+    CHECKPOINT_READ_PROGRESS,
     "snapshot progress changed before partial checkpoint",
     "conflicting snapshot bodies before partial checkpoint",
     CHECKPOINT_ACK_HANDOFF,
@@ -946,7 +949,9 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
     } else {
         progress_owner
     };
-    let durable = progress.durable_rows(index_path, &progress_owner)?;
+    let durable = progress
+        .durable_rows(index_path, &progress_owner)
+        .context(CHECKPOINT_READ_PROGRESS)?;
     // Refuse only a real concurrent writer, as `save()` does. The accepted
     // and quarantined sets and the upload-context stamp read `durable`.
     if !progress.same_writer(durable.stamp()) {

@@ -1350,6 +1350,10 @@ fn progress_rows_reoffer_once_what_only_an_old_json_ledger_held() {
             assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
             money_oracle::assert_equivalent(&cold, &first);
             assert_eq!(
+                first.batches, cold.batches,
+                "{source:?}: the exact request bytes are re-offered"
+            );
+            assert_eq!(
                 receiver.duplicates,
                 bodies.len(),
                 "{source:?}: each credited body is re-offered once"
