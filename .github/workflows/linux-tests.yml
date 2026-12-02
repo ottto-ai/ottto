@@ -173,10 +173,11 @@ jobs:
         if: matrix.shard == 1
         run: cargo test --manifest-path crates/Cargo.toml --workspace --locked
 
-      # ELF also packs adjacent Rust literals. Run once on the lighter shard;
-      # the macOS release gate still checks the actual shipped binaries.
+      # ELF also packs adjacent Rust literals. Run once, on shard 1: its lib
+      # share finishes first, so the release build does not extend the slowest
+      # shard. The macOS release gate still checks the actual shipped binaries.
       - name: Release binary path scan
-        if: matrix.shard == 2 && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        if: matrix.shard == 1 && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         shell: bash
         run: |
           set -euo pipefail
