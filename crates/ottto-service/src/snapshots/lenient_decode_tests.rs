@@ -1013,11 +1013,9 @@ fn retired_desktop_census_witness_decodes_and_drops() {
         let mut older = current.clone();
         older[field] = value;
         let bytes = serde_json::to_vec(&older).unwrap();
-        let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        for decoded in [native] {
-            assert!(decoded.decode_holds.is_empty(), "{field}");
-            assert_eq!(serde_json::to_value(&decoded).unwrap(), current, "{field}");
-        }
+        let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+        assert!(decoded.decode_holds.is_empty(), "{field}");
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), current, "{field}");
     }
 }
 
@@ -1064,11 +1062,9 @@ fn retired_codex_state_only_fields_decode_and_drop() {
     older["scan_residue_witness"]["codex_state_only_blocked_session_ids"] =
         serde_json::json!(["session"]);
     let bytes = serde_json::to_vec(&older).unwrap();
-    let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-    for decoded in [native] {
-        assert!(decoded.decode_holds.is_empty());
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), current);
-    }
+    let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+    assert!(decoded.decode_holds.is_empty());
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), current);
 }
 
 /// [format] historical named and positional writers preserve appended v1 fields.
@@ -1131,16 +1127,14 @@ fn main_and_pre_merge_e2_indexes_keep_appended_fields() {
         }
         for form in forms {
             let bytes = serde_json::to_vec(&form).unwrap();
-            let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-            for decoded in [native] {
-                assert!(decoded.decode_holds.is_empty());
-                assert_sibling(&decoded);
-                assert_eq!(
-                    serde_json::to_value(&decoded).unwrap(),
-                    legacy,
-                    "legacy writer earlier_e2={earlier_e2}"
-                );
-            }
+            let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+            assert!(decoded.decode_holds.is_empty());
+            assert_sibling(&decoded);
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                legacy,
+                "legacy writer earlier_e2={earlier_e2}"
+            );
         }
     }
 }
@@ -1185,10 +1179,8 @@ fn desktop_inventory_keeps_existing_positional_index_slots() {
     full.push(current["upload_context_proof"].clone());
     for (slots, expected) in [(shorter, &legacy), (full, &current)] {
         let bytes = serde_json::to_vec(&Value::Array(slots)).unwrap();
-        let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        for decoded in [native] {
-            assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
-        }
+        let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
     }
 }
 
@@ -1213,11 +1205,9 @@ fn growth_retention_keeps_existing_positional_index_slots() {
     unknown["growth_retention"] = serde_json::json!({"v2-only": {"owed": true}});
     for form in [positional, unknown] {
         let bytes = serde_json::to_vec(&form).unwrap();
-        let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        for decoded in [native] {
-            assert!(decoded.v2.is_none());
-            assert_eq!(serde_json::to_value(decoded).unwrap(), current);
-        }
+        let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+        assert!(decoded.v2.is_none());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), current);
     }
 }
 
@@ -1254,10 +1244,8 @@ fn copy_removals_keep_existing_positional_index_slots() {
             slots.iter().map(|name| expected[*name].clone()).collect(),
         ))
         .unwrap();
-        let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        for decoded in [native] {
-            assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
-        }
+        let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
     }
 }
 
@@ -2357,11 +2345,9 @@ fn retired_codex_fields_decode_and_drop() {
             let mut document = current.clone();
             document[*field] = old;
             let bytes = serde_json::to_vec(&document).unwrap();
-            let native: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-            for decoded in [native] {
-                assert!(decoded.decode_holds.is_empty());
-                assert_eq!(serde_json::to_value(decoded).unwrap(), current);
-            }
+            let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+            assert!(decoded.decode_holds.is_empty());
+            assert_eq!(serde_json::to_value(decoded).unwrap(), current);
         }
     }
 }

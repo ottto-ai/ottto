@@ -1401,6 +1401,11 @@ fn no_cap_money_survives_v1_v2_restore() {
     }
     let (_scratch, mut db) = Scratch::store();
     commit_populate(&mut db, &index);
+    // The large record's stored row spans several value parts: the load
+    // reassembles chunks, not just one inline value.
+    let (_base_scratch, mut base) = Scratch::store();
+    commit_populate(&mut base, &fixture());
+    assert!(sqlite::part_count_for_test(&db) >= sqlite::part_count_for_test(&base) + 2);
     index.generation = 1;
     let (restored, _) = hydrate(&mut db, Scratch::binding()).unwrap();
     assert_eq!(restored.claude_request_census, index.claude_request_census);
@@ -1432,6 +1437,7 @@ fn census_row_past_the_row_cap_refuses_the_save_and_keeps_the_committed_census()
     );
     commit_populate(&mut db, &committed);
     let (prev, mut cx) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(prev.claude_request_census, committed.claude_request_census);
     let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
     let generation = db.read_control::<u64>("generation").unwrap();
     let digests = baseline(&prev, &mut cx).unwrap();
