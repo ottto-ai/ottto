@@ -134,13 +134,15 @@ file-system hint / periodic listing → select file → read new bytes from save
   counted Full path; only a returning original object can continue from its saved suffix.
   A restart during its first read re-decodes the prefix, counted as decoder work, before reaching
   EOF. It does not restore a compressed decoder or introduce a stepped compressed reader.
-- **Codex skill-list footprint.** The line-delivery observer uses the scan page's lent
-  o200k meter for the rendered skill rows and charges the resulting counts to the
-  existing in-memory feed. Each skill can send an optional o200k count alongside its
-  legacy UTF-16 size. The footprint request can also carry the total renderer line
-  cost, the budget and its source, and the number of omitted skills. The renderer budget
-  rounds UTF-8 bytes including the newline up per line (or counts Unicode characters
-  in the character fallback). The footprint harvest itself needs no tokenizer.
+- **Codex skill-list footprint.** The line-delivery observer counts the rendered
+  world-state host skills under the scan page's existing o200k lend and charges the
+  counts to the bounded in-memory feed. With the receiver's current opt-in, each
+  skill can send its standalone line count alongside its legacy UTF-16 size.
+  The request-level total covers every skill row and any omission marker, including
+  rows withheld by the names policy. The approximate renderer cost covers those same
+  lines, rounding UTF-8 bytes including the newline up per line. The budget comes
+  from the current Codex home config or is inferred by reversing the logged usable
+  window's default 95 percent fraction. The footprint harvest itself needs no tokenizer.
 - **Codex ownership.** One secure header opener supplies ordinary membership proof for either
   encoding. A failure holds its file and decisions depending on it; an unknown header remains
   a wildcard over every potentially colliding owner. Boundary validation covers surviving

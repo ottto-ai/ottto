@@ -1,7 +1,8 @@
 use super::*;
 use crate::context_file_counts::FileCounts;
 use crate::context_footprint::{
-    ContextFootprintCategoryInput, ContextFootprintItemInput, ContextFootprintMcpToolInput,
+    CodexSkillBudgetSource, CodexSkillListInput, ContextFootprintCategoryInput,
+    ContextFootprintItemInput, ContextFootprintMcpToolInput,
 };
 use crate::instruction_inventory::{
     ClaudeInstructionMode, InstructionInventory, InstructionInventoryEntry,
@@ -88,6 +89,7 @@ fn rules(policy: SnapshotUploadPolicy, names_withheld: bool) -> FootprintRules {
     FootprintRules {
         policy,
         names_withheld,
+        codex_skill_list: false,
     }
 }
 
@@ -324,6 +326,65 @@ fn names_withheld_needs_the_exact_capability() {
     assert!(names_withheld_accepted(Some(
         &decode_activity_hint(raw).unwrap()
     )));
+}
+
+/// [behaviour] Only an exact, current server hint enables the additive
+/// fields. Names-off still permits the anonymous total.
+#[test]
+fn codex_skill_list_contract_gates_fields_and_preserves_anonymous_total() {
+    use crate::context_footprint::request_content_hash_for_request;
+    let support = crate::test_scratch::ScratchDir::new("skill-list-policy");
+    let mut legacy = codex_request();
+    let mut measured = legacy.clone();
+    measured.skills[0].o200k_tokens = Some(6);
+    measured.codex_skill_list = Some(CodexSkillListInput {
+        approx_tokens: 8,
+        budget_tokens: 100,
+        budget_source: CodexSkillBudgetSource::ContextWindow,
+        omitted_skills: 0,
+        o200k_tokens: Some(6),
+    });
+
+    for (version, accepted) in [(None, false), (Some("v2"), false), (Some("v1"), true)] {
+        let mut raw = raw_hint(true);
+        raw["source"] = json!("codex");
+        if let Some(version) = version {
+            raw["codex_skill_list_contract"] = json!(version);
+        }
+        let hint = decode_activity_hint(raw).unwrap();
+        let rules = FootprintRules::for_pass(&support, "destination", Some(&hint));
+        let mut body = measured.clone();
+        filter_footprint(&mut body, rules);
+        let actual = serde_json::to_value(&body).unwrap();
+        assert_eq!(actual.get("codex_skill_list").is_some(), accepted);
+        assert_eq!(actual["skills"][0].get("o200k_tokens").is_some(), accepted);
+        filter_footprint(&mut legacy, rules);
+        assert_eq!(
+            request_content_hash_for_request(&body).unwrap()
+                == request_content_hash_for_request(&legacy).unwrap(),
+            !accepted
+        );
+        let mut anonymized = measured.clone();
+        filter_footprint(
+            &mut anonymized,
+            FootprintRules {
+                policy: SnapshotUploadPolicy::MOST_PRIVATE,
+                ..rules
+            },
+        );
+        assert!(anonymized.skills.is_empty());
+        assert_eq!(
+            anonymized
+                .codex_skill_list
+                .and_then(|list| list.o200k_tokens),
+            accepted.then_some(6)
+        );
+    }
+
+    let mut body = measured;
+    let rules = FootprintRules::for_pass(&support, "destination", None);
+    filter_footprint(&mut body, rules);
+    assert_eq!(body, legacy);
 }
 
 #[test]

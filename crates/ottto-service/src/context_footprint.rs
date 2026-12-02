@@ -100,16 +100,18 @@ pub(crate) struct ContextFootprintMcpToolInput {
 pub(crate) enum CodexSkillBudgetSource {
     ContextWindow,
     Config,
-    DefaultChars,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub(crate) struct CodexSkillListInput {
-    // Both quantities are measured in Unicode characters for DefaultChars.
+    /// Approximate Codex cost of skill rows and any omission marker.
     pub(crate) approx_tokens: u64,
     pub(crate) budget_tokens: u64,
     pub(crate) budget_source: CodexSkillBudgetSource,
+    /// Lower bound from explicit omission markers.
     pub(crate) omitted_skills: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) o200k_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -2977,6 +2979,7 @@ mod tests {
             FootprintRules {
                 policy: Default::default(),
                 names_withheld: false,
+                codex_skill_list: false,
             },
         )
         .unwrap_err();
@@ -3000,6 +3003,7 @@ mod tests {
             FootprintRules {
                 policy: Default::default(),
                 names_withheld: false,
+                codex_skill_list: false,
             },
             Some(1),
         )

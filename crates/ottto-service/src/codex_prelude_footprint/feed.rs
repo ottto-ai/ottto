@@ -21,7 +21,7 @@ pub(super) type Start = (
     PathBuf,
     bool,
     SystemTime,
-    Vec<Option<u64>>,
+    SkillTokenCounts,
 );
 type Scopes = Vec<(String, String)>;
 #[derive(Default)]
@@ -57,7 +57,7 @@ struct Entry {
 }
 enum State {
     Pending(Box<Observation>),
-    Done(Box<CodexPrelude>, bool, Vec<Option<u64>>),
+    Done(Box<CodexPrelude>, bool, SkillTokenCounts),
     Unseen,
 }
 struct Observation {
@@ -66,6 +66,7 @@ struct Observation {
     next: u64,
     terminal: bool,
     capped: bool,
+    skill_tokens: SkillTokenCounts,
 }
 impl Entry {
     fn heap_bytes(&self) -> usize {
@@ -73,7 +74,8 @@ impl Entry {
         let bound = match &self.state {
             State::Pending(o) => c
                 .add(size_of::<Observation>() + align_of::<Observation>())
-                .and_then(|_| o.parser.heap_bound(&mut c)),
+                .and_then(|_| o.parser.heap_bound(&mut c))
+                .and_then(|_| o.skill_tokens.heap_bound(&mut c)),
             State::Done(p, _, tokens) => {
                 p.heap_bound(&mut c).and_then(|_| tokens.heap_bound(&mut c))
             }
@@ -302,6 +304,7 @@ impl LineObserver for Observer {
                 next: file.start,
                 terminal: false,
                 capped: false,
+                skill_tokens: SkillTokenCounts::default(),
             },
             (DeliveryMode::Tail, Some(State::Pending(o))) if file.start == o.next => *o,
             (DeliveryMode::Tail, Some(State::Pending(_))) => {
@@ -339,8 +342,17 @@ impl LineObserver for Observer {
         let (step, capped) = o
             .parser
             .observe_bounded(line.value.unwrap_or(&Value::Null), SKILLS_BYTES);
-        o.capped |= capped || o.parser.prelude().agents_md_capped;
+        let prelude = o.parser.prelude();
+        o.capped |= capped || prelude.agents_md_capped;
         o.terminal = step == PreludeStep::Done || o.rows == MAX_PRELUDE_LINES;
+        // Only line delivery is guaranteed to run inside the scan's lend.
+        if o.terminal
+            && !o.capped
+            && is_fresh(prelude, file)
+            && let Some(body) = prelude.skills_body.as_deref()
+        {
+            o.skill_tokens = measure_skill_lines(body, crate::start_token_meter::count);
+        }
     }
     fn end(&mut self, file: &FileView, end: &DeliveryEnd) {
         let Some((home, o)) = self.active.take() else {
@@ -352,17 +364,8 @@ impl LineObserver for Observer {
             if o.capped {
                 (p.agents_md, p.skills_body) = (None, None);
             }
-            let fresh = p.is_owned_fresh_start()
-                && file.mtime.and_then(|m| m.elapsed().ok()) <= Some(STALE);
-            // This callback runs in the scan's existing lend. Count before
-            // locking the feed so harvest never waits on the tokenizer.
-            let skill_line_tokens = p
-                .skills_body
-                .as_deref()
-                .filter(|_| fresh)
-                .map(measure_skill_lines)
-                .unwrap_or_default();
-            (State::Done(Box::new(p), o.capped, skill_line_tokens), fresh)
+            let fresh = is_fresh(&p, file);
+            (State::Done(Box::new(p), o.capped, o.skill_tokens), fresh)
         } else if *end == DeliveryEnd::Complete {
             (State::Pending(Box::new(o)), false)
         } else {
@@ -379,6 +382,10 @@ impl LineObserver for Observer {
         }
     }
 }
+fn is_fresh(prelude: &CodexPrelude, file: &FileView) -> bool {
+    prelude.is_owned_fresh_start() && file.mtime.and_then(|m| m.elapsed().ok()) <= Some(STALE)
+}
+
 #[cfg(test)]
 #[path = "feed_tests.rs"]
 mod tests;

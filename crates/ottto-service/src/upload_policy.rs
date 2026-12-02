@@ -53,6 +53,7 @@ const PROVIDER_AGENT_ROLES: [&str; 3] = ["default", "explorer", "worker"];
 /// `names_withheld_contract` from a server that accepts the withheld totals. Its
 /// request schemas refuse unknown fields, so nothing else may send them.
 const NAMES_WITHHELD_CONTRACT: &str = "v1";
+const CODEX_SKILL_LIST_CONTRACT: &str = "v1";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotUploadPolicy {
@@ -167,6 +168,7 @@ fn names_withheld_accepted(hint: Option<&ActivityHintResponse>) -> bool {
 pub(crate) struct FootprintRules {
     pub(crate) policy: SnapshotUploadPolicy,
     pub(crate) names_withheld: bool,
+    pub(crate) codex_skill_list: bool,
 }
 
 impl FootprintRules {
@@ -178,6 +180,8 @@ impl FootprintRules {
         Self {
             policy: remembered_policy(support_dir, destination, hint),
             names_withheld: names_withheld_accepted(hint),
+            codex_skill_list: hint.and_then(|hint| hint.codex_skill_list_contract.as_deref())
+                == Some(CODEX_SKILL_LIST_CONTRACT),
         }
     }
 }
@@ -431,6 +435,12 @@ fn merge_mcp_rows(rows: &mut Vec<SnapshotActivityCount>, is_mcp: impl Fn(&str) -
 /// names, so it is recomputed over what is sent. Builders already gate workspace
 /// labels and instruction paths.
 pub(crate) fn filter_footprint(request: &mut ContextFootprintIngestRequest, rules: FootprintRules) {
+    if !rules.codex_skill_list {
+        request.codex_skill_list = None;
+        for skill in &mut request.skills {
+            skill.o200k_tokens = None;
+        }
+    }
     if rules.policy.names() {
         return;
     }

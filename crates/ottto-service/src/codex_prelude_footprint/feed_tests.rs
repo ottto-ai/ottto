@@ -34,7 +34,10 @@ fn done(cwd: String, text: usize) -> State {
             ..CodexPrelude::default()
         }),
         false,
-        vec![Some(10), None],
+        SkillTokenCounts {
+            rows: vec![Some(10), None],
+            list: None,
+        },
     )
 }
 
@@ -57,13 +60,14 @@ fn payload_alloc(e: &Entry) -> usize {
                 size_of::<CodexPrelude>()
                     + align_of::<CodexPrelude>()
                     + prelude_alloc(p)
-                    + tokens.capacity() * size_of::<Option<u64>>()
+                    + tokens.rows.capacity() * size_of::<Option<u64>>()
             }
             State::Pending(o) => {
                 size_of::<Observation>()
                     + align_of::<Observation>()
                     + prelude_alloc(&o.parser.prelude)
                     + o.parser.session_id.as_ref().map_or(0, String::capacity)
+                    + o.skill_tokens.rows.capacity() * size_of::<Option<u64>>()
             }
         }
 }
@@ -129,6 +133,7 @@ fn large_small_mix_has_independent_charges_and_byte_pressure_below_count_caps() 
                 next: 42,
                 terminal: false,
                 capped: false,
+                skill_tokens: SkillTokenCounts::default(),
             })),
         };
         f.put(view, dir.to_path_buf(), state);

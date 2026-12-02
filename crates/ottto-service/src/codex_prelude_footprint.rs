@@ -349,6 +349,8 @@ impl CodexPreludeParser {
                         });
                     }
                     if self.keep_skills_body {
+                        // World-state host skills are rendered against the
+                        // model window. Thread-context skill text is separate.
                         prelude.skills_body = state
                             .get("host_skills")
                             .and_then(|skills| skills.get("body"))
@@ -989,14 +991,24 @@ fn skill_root_kind(path: &str, context: &SkillRootContext<'_>) -> &'static str {
 }
 
 enum SkillListLine<'a> {
-    Root { id: &'a str, path: &'a str },
-    Skill { name: &'a str, line: &'a str },
-    Omitted { count: u64, line: &'a str },
+    Root {
+        id: &'a str,
+        path: &'a str,
+    },
+    Skill {
+        upload_name: Option<String>,
+        line: &'a str,
+    },
+    Omitted {
+        count: u64,
+        line: &'a str,
+    },
 }
 
 /// Walk the rendered list in order. The scan and harvest use this same grammar.
 fn skill_list_lines(body: &str) -> impl Iterator<Item = SkillListLine<'_>> {
     let mut in_skills = false;
+    let mut upload_items = 0;
     body.lines().filter_map(move |line| {
         if line.starts_with("### ") {
             in_skills = line.starts_with("### Available skills");
@@ -1023,53 +1035,75 @@ fn skill_list_lines(body: &str) -> impl Iterator<Item = SkillListLine<'_>> {
             }
         }
         let (name, _) = entry.split_once(": ")?;
-        Some(SkillListLine::Skill { name, line })
+        let upload_name = (upload_items < MAX_SKILL_ITEMS)
+            .then(|| safe_text(name, 256))
+            .flatten();
+        upload_items += usize::from(upload_name.is_some());
+        Some(SkillListLine::Skill { upload_name, line })
     })
 }
 
-/// Only the scan page has a meter. Carry counts for the rows that harvest can
-/// send, in the same order, without retaining anything from the meter.
-fn measure_skill_lines(body: &str) -> Vec<Option<u64>> {
-    skill_list_lines(body)
-        .filter_map(|entry| match entry {
-            SkillListLine::Skill { name, line } => safe_text(name, 256).map(|_| line),
-            _ => None,
-        })
-        .take(MAX_SKILL_ITEMS)
-        .map(crate::start_token_meter::count)
-        .collect()
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SkillTokenCounts {
+    rows: Vec<Option<u64>>,
+    list: Option<u64>,
 }
 
-fn skill_list_budget(window: Option<u64>, config: Option<&DocumentMut>) -> CodexSkillListInput {
+crate::heap_layout_bound::fields!(SkillTokenCounts; rows, list);
+
+/// Measure every rendered skill row and omission marker under the scan lend.
+/// Standalone row counts exclude newlines. For rows ending in ")",
+/// adding the separator preserves the o200k count for the joined listing.
+fn measure_skill_lines(body: &str, mut count: impl FnMut(&str) -> Option<u64>) -> SkillTokenCounts {
+    let mut counts = SkillTokenCounts::default();
+    let mut total = Some(0);
+    let mut has_rows = false;
+    for entry in skill_list_lines(body) {
+        let (line, upload_item) = match entry {
+            SkillListLine::Root { .. } => continue,
+            SkillListLine::Skill { upload_name, line } => (line, upload_name.is_some()),
+            SkillListLine::Omitted { line, .. } => (line, false),
+        };
+        has_rows = true;
+        let tokens = count(line);
+        if upload_item {
+            counts.rows.push(tokens);
+        }
+        total = total.zip(tokens).map(|(sum, tokens)| sum + tokens);
+    }
+    counts.list = if has_rows { total } else { None };
+    counts
+}
+
+fn skill_list_budget(logged_window: u64, config: Option<&DocumentMut>) -> CodexSkillListInput {
     let configured = config
         .and_then(|config| config.get("skills")?.get("max_context_tokens"))
         .and_then(Item::as_integer)
         .filter(|&value| value > 0);
     let (budget_tokens, budget_source) = if let Some(tokens) = configured {
         (tokens.min(10_000) as u64, CodexSkillBudgetSource::Config)
-    } else if let Some(window) = window.filter(|&window| window > 0) {
+    } else {
+        // Codex 0.172 logs the usable window. Its rollout omits the resolved
+        // size and effective percentage, so reverse the default 95% usable fraction.
+        let resolved_window = logged_window.saturating_mul(100) / 95;
         (
-            (window.saturating_mul(2) / 100).max(1),
+            (resolved_window.saturating_mul(2) / 100).max(1),
             CodexSkillBudgetSource::ContextWindow,
         )
-    } else {
-        (8_000, CodexSkillBudgetSource::DefaultChars)
     };
     CodexSkillListInput {
         approx_tokens: 0,
         budget_tokens,
         budget_source,
         omitted_skills: 0,
+        o200k_tokens: None,
     }
 }
 
-fn skill_line_cost(line: &str, source: CodexSkillBudgetSource) -> u64 {
+fn skill_line_cost(line: &str) -> u64 {
     // Codex 0.172 metadata_line_cost charges a newline per line and rounds
-    // each line separately. With no window or override it counts scalars.
-    match source {
-        CodexSkillBudgetSource::DefaultChars => line.chars().count() as u64 + 1,
-        _ => (line.len() as u64 + 1).div_ceil(4),
-    }
+    // each line separately.
+    (line.len() as u64 + 1).div_ceil(4)
 }
 
 fn skill_items(
@@ -1080,24 +1114,21 @@ fn skill_items(
     let mut roots: BTreeMap<&str, &'static str> = BTreeMap::new();
     let mut items = Vec::new();
     for entry in skill_list_lines(body) {
-        let (name, line) = match entry {
+        let (upload_name, line) = match entry {
             SkillListLine::Root { id, path } => {
                 roots.insert(id, skill_root_kind(path, context));
                 continue;
             }
             SkillListLine::Omitted { count, line } => {
                 budget.omitted_skills = budget.omitted_skills.saturating_add(count);
-                budget.approx_tokens += skill_line_cost(line, budget.budget_source);
+                budget.approx_tokens += skill_line_cost(line);
                 continue;
             }
-            SkillListLine::Skill { name, line } => (name, line),
+            SkillListLine::Skill { upload_name, line } => (upload_name, line),
         };
         // The renderer paid for every listed row, even if we withhold its name.
-        budget.approx_tokens += skill_line_cost(line, budget.budget_source);
-        if items.len() >= MAX_SKILL_ITEMS {
-            continue;
-        }
-        let Some(name) = safe_text(name, 256) else {
+        budget.approx_tokens += skill_line_cost(line);
+        let Some(name) = upload_name else {
             continue;
         };
         let source = line
@@ -1128,7 +1159,7 @@ fn skill_items(
 
 pub(crate) struct RequestInputs<'a> {
     pub(crate) prelude: &'a CodexPrelude,
-    pub(crate) skill_line_tokens: &'a [Option<u64>],
+    pub(crate) skill_tokens: Option<&'a SkillTokenCounts>,
     pub(crate) workspace: &'a Path,
     pub(crate) identity: RepositoryIdentity,
     pub(crate) machine_id: &'a str,
@@ -1180,15 +1211,16 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
     let (mut skills, codex_skill_list) = prelude.skills_body.as_deref().map_or_else(
         || (Vec::new(), None),
         |body| {
-            let (items, budget) = skill_items(
+            let (items, mut budget) = skill_items(
                 body,
                 &SkillRootContext {
                     project_root: root.as_deref(),
                     codex_home: inputs.codex_home,
                     home: inputs.home,
                 },
-                skill_list_budget(prelude.context_window, config.as_ref()),
+                skill_list_budget(window, config.as_ref()),
             );
+            budget.o200k_tokens = inputs.skill_tokens.and_then(|counts| counts.list);
             (items, Some(budget))
         },
     );
@@ -1235,8 +1267,10 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
     let config_hash = sha256_hex(&[COUNTER_SOURCE, content.as_str()]);
     // The exact measurements participate in upload deduplication while the
     // existing configuration identity still describes the same listing.
-    for (item, &tokens) in skills.iter_mut().zip(inputs.skill_line_tokens) {
-        item.o200k_tokens = tokens;
+    if let Some(counts) = inputs.skill_tokens {
+        for (item, &tokens) in skills.iter_mut().zip(&counts.rows) {
+            item.o200k_tokens = tokens;
+        }
     }
     let workspace_text = inputs.workspace.to_string_lossy();
     let identity = inputs.identity;
@@ -1361,13 +1395,13 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let deadline = Instant::now() + CYCLE_BUDGET;
     let candidates = select_candidates(feed, &roots, support_dir, &identity, deadline);
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (prelude, workspace, codex_home, skill_line_tokens) in candidates {
+    for (prelude, workspace, codex_home, skill_tokens) in candidates {
         if Instant::now() >= deadline {
             break;
         }
         let mut request = build_request(RequestInputs {
             prelude: &prelude,
-            skill_line_tokens: &skill_line_tokens,
+            skill_tokens: Some(&skill_tokens),
             workspace: &workspace,
             identity: resolve_repository_identity(&workspace, labels_enabled),
             machine_id: &machine_id,
@@ -1408,7 +1442,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     Ok(())
 }
 
-type Candidate = (CodexPrelude, PathBuf, PathBuf, Vec<Option<u64>>);
+type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts);
 
 fn select_candidates(
     feed: &CodexPreludeFeed,
@@ -1429,7 +1463,7 @@ fn select_candidates(
     let mut seen_cwds = BTreeSet::new();
     let mut seen_scopes = BTreeSet::new();
     let mut chosen = Vec::new();
-    for (_, prelude, codex_home, capped, mtime, skill_line_tokens) in starts {
+    for (_, prelude, codex_home, capped, mtime, skill_tokens) in starts {
         if Instant::now() >= deadline || chosen.len() >= MAX_WORKSPACES_PER_CYCLE {
             break;
         }
@@ -1460,7 +1494,7 @@ fn select_candidates(
             .and_then(|entry| entry.started_at)
             .is_some_and(|sent| started <= sent);
         if !sent && !capped {
-            chosen.push((prelude, workspace, codex_home, skill_line_tokens));
+            chosen.push((prelude, workspace, codex_home, skill_tokens));
         }
     }
     feed.remember_scopes(scopes);
