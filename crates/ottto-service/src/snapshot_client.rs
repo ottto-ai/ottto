@@ -3062,8 +3062,8 @@ impl SnapshotApiClient {
         relay_token_upload_response(sent, "context composition")
     }
 
-    /// The daily composition run health: one request, never retried. A
-    /// refusal is counted by the caller and the next day's run sends again.
+    /// One agent's composition run health: one request, never retried. A refusal
+    /// is counted by the caller; the next run sends its own counts.
     pub fn post_context_composition_run_health(
         &self,
         relay_token: &str,

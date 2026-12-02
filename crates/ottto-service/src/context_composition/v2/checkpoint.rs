@@ -376,9 +376,6 @@ pub(super) struct Checkpoint {
     /// records dated well before it are copied history.
     pub(super) created: i64,
     pub(super) offset: u64,
-    /// Stopped inside a line over the line guard.
-    #[serde(default)]
-    pub(super) skipping: bool,
     pub(super) head: Fingerprint,
     pub(super) tail: Fingerprint,
     pub(super) size: u64,

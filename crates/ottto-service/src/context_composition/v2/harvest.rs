@@ -2135,19 +2135,9 @@ fn process_scope(
         }
     };
     let generation = scope.generation.max(highest_generation(&path)) + 1;
-    let legacy = std::mem::take(&mut scope.files);
     let mut groups: BTreeMap<u16, Vec<Work>> = BTreeMap::new();
     for item in items.drain(..) {
         groups.entry(shard_id(&item.key)).or_default().push(item);
-    }
-    // Migration reads state only, never transcript history. The switch has
-    // not shipped, but preserve existing local checkpoints when upgrading.
-    let mut legacy_groups: BTreeMap<u16, BTreeMap<String, Checkpoint>> = BTreeMap::new();
-    for (key, checkpoint) in legacy {
-        scope.file_sessions.extend(checkpoint_members(&checkpoint));
-        let id = shard_id(&key);
-        groups.entry(id).or_default();
-        legacy_groups.entry(id).or_default().insert(key, checkpoint);
     }
     // The shards read now are checked before anything is read. An untouched
     // shard keeps its reference; it is checked when it is first loaded.
@@ -2168,18 +2158,11 @@ fn process_scope(
             stats.cut = true;
             break;
         }
-        let legacy = legacy_groups.remove(&id);
-        let migrating = legacy.is_some();
-        scope.files = legacy.unwrap_or_default();
+        scope.files.clear();
         if scope.load_shard(&path, id).is_err() {
             stats.bad_state += 1;
             quarantine_scope(run, source, scope_id, &path, index, today, stats);
             return None;
-        }
-        if items.is_empty() && !migrating {
-            // Nothing to read or move: the shard keeps its reference.
-            scope.files.clear();
-            continue;
         }
         let held = scope.accounted_bytes();
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
@@ -2568,7 +2551,6 @@ fn read_file(
                     ino: 0,
                     created,
                     offset,
-                    skipping: false,
                     head: Default::default(),
                     tail: Default::default(),
                     size: 0,
@@ -2613,7 +2595,6 @@ fn read_file(
         reader_file,
         checkpoint.offset,
         end_at,
-        checkpoint.skipping,
         source,
         &mut state,
         &mut out,
@@ -2659,7 +2640,6 @@ fn read_file(
     stats.cut |= end.cut;
     state.open.retain(|(day, _, _)| *day >= window.floor);
     checkpoint.offset = end.offset;
-    checkpoint.skipping = end.skipping;
     checkpoint.head = head;
     checkpoint.tail = tail;
     checkpoint.size = size;

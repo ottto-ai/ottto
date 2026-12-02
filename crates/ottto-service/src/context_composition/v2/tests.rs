@@ -4,7 +4,7 @@
 //! boundary, partial last lines, a checkpoint round trip between pieces)
 //! gives the same totals as one read, and one read of each fixture gives
 //! its frozen value. Runs: forward-only first run, restart, crash, rewrite,
-//! archive moves, line guard, stable scope key, worktrees gone before their
+//! archive moves, long lines, stable scope key, worktrees gone before their
 //! first read, copied history, failed reads, changed-days upload, the
 //! server's field rules and bad state.
 
@@ -99,7 +99,6 @@ impl Reading {
         let len = fs::metadata(path).unwrap().len();
         let mut state = new_parse_state(source, path, 0).0;
         let mut offset = 0u64;
-        let mut skipping = false;
         let base = Aggregate::default();
         let copied_before = self.copied_before.get(&file_id).copied();
         let mut cache = GitRootCache::v2();
@@ -131,7 +130,6 @@ impl Reading {
                 file,
                 offset,
                 end.max(offset),
-                skipping,
                 source,
                 &mut state,
                 &mut out,
@@ -140,7 +138,6 @@ impl Reading {
             .unwrap();
             out.sink.session_start(&state.session, state.min_ts);
             offset = read.offset;
-            skipping = read.skipping;
         }
         assert_eq!(offset, len, "every complete line is consumed");
     }
@@ -380,17 +377,16 @@ fn line_reader_reads_whole_lines_to_length_at_open() {
         }
         out
     };
-    let mut reader = LineReader::open(File::open(&path).unwrap(), 0, len, false).unwrap();
+    let mut reader = LineReader::open(File::open(&path).unwrap(), 0, len).unwrap();
     assert_eq!(collect(&mut reader), ["a", long.as_str(), "b"]);
     // The partial last line stays unread.
     assert_eq!(reader.position(), len - "partial".len() as u64);
 
     // A long line cut by the length at open remains unread for the next read.
-    let mut reader = LineReader::open(File::open(&path).unwrap(), 0, 20, false).unwrap();
+    let mut reader = LineReader::open(File::open(&path).unwrap(), 0, 20).unwrap();
     assert_eq!(collect(&mut reader), ["a"]);
-    assert!(!reader.skipping());
     let resume = reader.position();
-    let mut reader = LineReader::open(File::open(&path).unwrap(), resume, len, false).unwrap();
+    let mut reader = LineReader::open(File::open(&path).unwrap(), resume, len).unwrap();
     assert_eq!(collect(&mut reader), [long.as_str(), "b"]);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1655,6 +1651,31 @@ fn damage_scope_state(manifest: &Path, damage: &str) {
             assert!(rename_one_kind(&mut value));
             super::checkpoint::write_packed(&totals, &value).unwrap();
             stored["totals"]["sha"] = json!(sha_of(&totals));
+            fs::write(manifest, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+        "inline_manifest" => {
+            // [format] The unsharded layout builds before the first public
+            // release wrote: checkpoints, totals and members inline in the
+            // manifest, no shard or totals files.
+            let mut files = serde_json::Map::new();
+            for (id, reference) in stored["shards"].as_object().unwrap() {
+                let shard = manifest.with_extension(format!(
+                    "s{:03}.{}.zst",
+                    id.parse::<u16>().unwrap(),
+                    reference["generation"]
+                ));
+                let value: Value = super::checkpoint::read_json(&shard).unwrap().unwrap();
+                files.extend(value["files"].as_object().unwrap().clone());
+                fs::remove_file(shard).unwrap();
+            }
+            let value: Value = super::checkpoint::read_json(&totals).unwrap().unwrap();
+            fs::remove_file(&totals).unwrap();
+            let fields = stored.as_object_mut().unwrap();
+            fields.remove("shards");
+            fields.remove("totals");
+            fields.insert("files".to_string(), Value::Object(files));
+            fields.insert("aggregate".to_string(), value["aggregate"].clone());
+            fields.insert("file_sessions".to_string(), value["file_sessions"].clone());
             fs::write(manifest, serde_json::to_vec(&stored).unwrap()).unwrap();
         }
         other => panic!("unknown damage {other}"),
@@ -3735,6 +3756,7 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
         "missing_totals",
         "malformed_totals",
         "unknown_totals_id",
+        "inline_manifest",
         "missing_shard",
         "truncated_shard",
     ] {
@@ -3847,6 +3869,7 @@ fn bad_unchanged_scope_on_due_upload_is_quarantined_and_counted() {
         "missing_totals",
         "malformed_totals",
         "unknown_totals_id",
+        "inline_manifest",
     ] {
         let env = Env::new(&format!("composition-upload-reset-{damage}"));
         let now = base_now();
