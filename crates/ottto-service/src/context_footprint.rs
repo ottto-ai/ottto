@@ -3183,45 +3183,17 @@ mod tests {
             git_stdout_capped(&repo, &["cat-file", "-p", "missing"], 1024),
             Err(GitOutputError::Exit(128))
         );
-        // A descendant still holding stdout cannot hold the caller past the
-        // timeout, and the timed-out git itself is killed and reaped (it never
-        // exits on its own while its alias child sleeps).
-        let pids = repo.join("slow.pids");
-        let alias = format!(
-            "alias.slow=!echo $$ $PPID > '{}'; exec sleep 30",
-            pids.display()
-        );
+        // The timed-out git is killed and reaped; its sleeping alias child cannot hold the caller.
+        let alias = "alias.slow=!echo $$ $PPID >slow.pids; exec sleep 30";
         let started = Instant::now();
-        assert_eq!(
-            git_stdout_capped(&repo, &["-c", alias.as_str(), "slow"], 1024),
-            Err(GitOutputError::TimedOut)
-        );
-        // Load headroom only: a caller that waited for the descendant takes 30 s.
-        assert!(started.elapsed() < Duration::from_secs(15));
-        let alive = |pid: &str| {
-            Command::new("kill")
-                .args(["-0", pid])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        };
-        let written = (0..250)
-            .find_map(|_| {
-                let text = fs::read_to_string(&pids).unwrap_or_default();
-                if text.ends_with('\n') {
-                    return Some(text);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                None
-            })
-            .expect("the alias wrote its pids");
-        let (descendant, git) = written.trim().split_once(' ').unwrap();
-        let git_alive = alive(git);
-        if alive(descendant) {
-            let _ = Command::new("kill").arg(descendant).status();
-        }
-        assert!(!git_alive, "the timed-out git was killed and reaped");
+        let slow = git_stdout_capped(&repo, &["-c", alias, "slow"], 1024);
+        assert_eq!(slow, Err(GitOutputError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(15)); // a waiting caller takes 30 s
+        let pids = fs::read_to_string(repo.join("slow.pids")).unwrap();
+        let (descendant, git) = pids.trim().split_once(' ').unwrap();
+        let probe = Command::new("kill").args(["-0", git]).output();
+        let _ = Command::new("kill").arg(descendant).output();
+        assert!(!probe.unwrap().status.success(), "git {git} reaped");
         // Non-ASCII output keeps the 4,096-character (not byte) result.
         fs::write(repo.join("wide"), "\u{e9}".repeat(5000)).unwrap();
         let output = Command::new("git")
