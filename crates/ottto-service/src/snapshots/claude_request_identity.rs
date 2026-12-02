@@ -51,12 +51,9 @@ pub(crate) use self::apply::{
     apply, apply_grouped, apply_timed, apply_with_accepted_for_test,
     apply_with_reserved_bytes_for_test, CURRENT_KNOWN, CURRENT_UNKNOWN,
 };
+pub(crate) use self::scan::{apply_scan_page, owner_root, RequestSink};
 #[cfg(test)]
-pub(crate) use self::scan::{apply_scan, collect_request_owned_activity, ScanOutcome};
-pub(crate) use self::scan::{
-    apply_scan_page, capture_request_owned_originals, owner_root, publish_request_owned_activity,
-    stage_request_owned_activity, RequestOwnedOriginals, RequestSink,
-};
+pub(crate) use self::scan::{apply_scan_page as apply_scan, ScanOutcome};
 pub(in crate::snapshots) use self::scan::{inventory_digest, Request};
 
 mod accepted;
@@ -577,7 +574,6 @@ pub(crate) struct Grouping {
     /// An admitted request was excluded, or its transcript membership
     /// disagrees with its occurrence: such a grouping is never tagged.
     unowned_request: bool,
-    desktop_recent: crate::desktop_recent::RecentActivity,
     /// Local display only: the item's newest own transcript requests.
     latest: LatestRequests,
 }
@@ -676,11 +672,6 @@ impl Grouping {
         self.keys_over_cap = true;
     }
 
-    #[cfg(test)]
-    pub(super) fn desktop_recent(&self) -> &crate::desktop_recent::RecentActivity {
-        &self.desktop_recent
-    }
-
     pub(crate) fn new(max_groups: usize) -> Self {
         Self {
             groups: BTreeMap::new(),
@@ -700,7 +691,6 @@ impl Grouping {
             telemetry_only_requests: 0,
             excluded_requests: Some(0),
             unowned_request: false,
-            desktop_recent: crate::desktop_recent::RecentActivity::default(),
             latest: LatestRequests::default(),
         }
     }
@@ -2062,10 +2052,6 @@ pub(crate) struct ScanEvidence<'a> {
     /// checked once here (its fingerprint included); `classify` reuses the
     /// verdict, and a passing row's login is its `account_identifier_hash`.
     invalid_logins: BTreeSet<(&'a str, &'a str)>,
-    /// Pre-enrichment native evidence already saved by this scan. Request
-    /// telemetry may veto its original org for billing without changing the
-    /// unambiguous native account used by local Desktop activity.
-    native_originals: Option<&'a BTreeMap<String, super::SessionAccountEvidence>>,
     accepted_buckets: Option<&'a AcceptedBuckets>,
     wire_budget: WireBudget<'a>,
 }
@@ -2205,14 +2191,6 @@ impl<'a> ScanEvidence<'a> {
 
     pub(crate) fn with_wire_budget(mut self, budget: WireBudget<'a>) -> Self {
         self.wire_budget = budget;
-        self
-    }
-
-    pub(crate) fn with_native_originals(
-        mut self,
-        originals: &'a BTreeMap<String, super::SessionAccountEvidence>,
-    ) -> Self {
-        self.native_originals = Some(originals);
         self
     }
 

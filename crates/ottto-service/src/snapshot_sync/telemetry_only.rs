@@ -1096,8 +1096,6 @@ pub(super) struct ClaudeEvidencePage<'p> {
         &'p crate::snapshots::claude_request_money::e2::ContributionLocations<'p>,
     pub(super) telemetry_window: Option<(telemetry_only::Window, &'p mut telemetry_only::Ledger)>,
     pub(super) originals: &'p BTreeMap<String, crate::snapshots::SessionAccountEvidence>,
-    pub(super) request_owned_originals:
-        &'p crate::snapshots::claude_request_identity::RequestOwnedOriginals,
     pub(super) stats: ClaudeLocalEvidenceStats,
     /// Roots already counted: a scope root two chunks read counts once.
     pub(super) counted_roots: BTreeSet<String>,
@@ -1134,10 +1132,6 @@ pub(super) fn apply_claude_local_evidence_to_scan_with_ledger_and_budget(
                 .map(|original| (item.source_session_id.clone(), original))
         })
         .collect();
-    let request_owned_originals =
-        crate::snapshots::claude_request_identity::capture_request_owned_originals(
-            &scan_result.snapshots,
-        );
     let indexed_files = index.files.clone();
     let contribution_locations = if scan_result
         .snapshots
@@ -1160,7 +1154,6 @@ pub(super) fn apply_claude_local_evidence_to_scan_with_ledger_and_budget(
         contribution_locations: &contribution_locations,
         telemetry_window,
         originals: &originals,
-        request_owned_originals: &request_owned_originals,
         stats: ClaudeLocalEvidenceStats {
             requested_session_count: claude_evidence_session_ids(&scan_result.snapshots).len(),
             ..Default::default()
@@ -1367,7 +1360,7 @@ pub(super) fn apply_claude_local_evidence_chunk(
         .collect::<BTreeSet<_>>();
     let mut synthetic_healthy = BTreeSet::new();
     let builds_evidence = crate::snapshots::claude_request_identity::builds_evidence();
-    let (originals, request_owned_originals) = (page.originals, page.request_owned_originals);
+    let originals = page.originals;
     let stats = &mut page.stats;
     let session_ids = claude_evidence_session_ids(&scan_result.snapshots)
         .into_iter()
@@ -1678,7 +1671,6 @@ pub(super) fn apply_claude_local_evidence_chunk(
         };
         evidence
             .with_trace_discarded_roots(trace_discarded_roots)
-            .with_native_originals(originals)
             .with_accepted_buckets(accepted_identity_buckets)
             .with_wire_budget(wire_budget)
     });
@@ -1704,14 +1696,6 @@ pub(super) fn apply_claude_local_evidence_chunk(
             evidence,
         );
     }
-
-    let request_owned_activity = identity_evidence.as_ref().map(|evidence| {
-        crate::snapshots::claude_request_identity::stage_request_owned_activity(
-            &scan_result.snapshots,
-            evidence,
-            request_owned_originals,
-        )
-    });
     drop(window);
     let window = step("evidence_finish_page");
     // `e2` bodies are final before any identity owner runs: contract 5, transcript ownership and
@@ -1773,12 +1757,6 @@ pub(super) fn apply_claude_local_evidence_chunk(
         disposition.copy_invalidated = request_identity.copy_invalidated;
         if !request_identity.held.is_empty() {
             disposition.hold_request_owned(request_identity.held);
-        }
-        if let Some(activity) = request_owned_activity {
-            crate::snapshots::claude_request_identity::publish_request_owned_activity(
-                &scan_result.snapshots,
-                activity,
-            );
         }
     }
     drop(window);

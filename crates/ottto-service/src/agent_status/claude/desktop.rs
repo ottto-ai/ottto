@@ -538,7 +538,6 @@ pub(in crate::agent_status) fn claude_desktop_builder_plan_observation(
         .and_then(|seconds| u64::try_from(seconds).ok())
         .and_then(rfc3339_from_unix_seconds);
     Some(AgentStatusPlanObservation {
-        desktop_recent_at: None,
         observed_at: activity_observed_at,
         evidence_method: Some("claude_desktop_session_bucket".to_string()),
         source_session_id: builder.latest_session_id,
@@ -699,7 +698,6 @@ pub(in crate::agent_status) fn claude_desktop_pair_observation(
     Some(ClaudeDesktopPairObservation {
         binding,
         observation: AgentStatusPlanObservation {
-            desktop_recent_at: None,
             observed_at: u64::try_from(activity)
                 .ok()
                 .and_then(rfc3339_from_unix_seconds),
