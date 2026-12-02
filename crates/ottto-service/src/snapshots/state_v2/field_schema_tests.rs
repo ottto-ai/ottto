@@ -23,11 +23,13 @@ type Given = fn(&mut Synth) -> Result<Json, DeError>;
 type Row = (String, String, u64, Box<RawValue>);
 
 const HISTORY: &str = "tests/fixtures/state_v2/serialized-fields.json";
-/// Frozen releases: each one's rows and the catalogue layout it wrote.
-const RELEASES: [(&str, u32); 3] = [
-    ("tests/fixtures/state_v2/release-0.1.216.json", 5),
-    ("tests/fixtures/state_v2/release-0.1.218.json", 5),
-    (RELEASE_0_1_258, 8),
+/// Frozen releases: each one's rows, the catalogue layout it wrote, and the
+/// retired rows and kinds the next save drops (an exact empty counting root
+/// stays).
+const RELEASES: [(&str, u32, usize, usize); 3] = [
+    ("tests/fixtures/state_v2/release-0.1.216.json", 5, 97, 40),
+    ("tests/fixtures/state_v2/release-0.1.218.json", 5, 46, 17),
+    (RELEASE_0_1_258, 8, 5, 2),
 ];
 /// The last release with legacy settlement reconciliation: its sample with
 /// accepted ledger 2 and a null retired sweep cursor, as it wrote them.
@@ -666,14 +668,7 @@ fn unwritten(kind: &str) -> bool {
     ) {
         return false; // Empty compatibility roots, never historical values.
     }
-    catalogue::retired(kind)
-        || kind.starts_with("raw_hold.")
-        || matches!(
-            kind,
-            "setting.upload_context_fingerprint"
-                | "v1_field.claude_desktop_census_witness"
-                | "v1_field.claude_folder_login_ledger"
-        )
+    catalogue::retired(kind) || kind.starts_with("raw_hold.")
 }
 
 /// Fields whose readers take only their own encoding: the fixture's values.
@@ -829,20 +824,131 @@ fn retired_path_loads(index: &ScanIndex, kind: &str, path: &str) {
     }
 }
 
-/// [regress] Each frozen release's rows, every stored kind with nonempty
-/// values, load through the current reader. Hydrate reads a retired row's
-/// header only: the row adds no state, and a value no codec can read still
-/// loads. The next save removes exactly those rows, keeps every live kind and
-/// the empty roots older readers require, and loses no state.
+/// Hydrate's transaction: records each key whose value is read, with the
+/// stored length, and refuses writes.
+struct ValueReads<'a> {
+    inner: &'a mut dyn Transaction,
+    reads: BTreeMap<RowKey, u64>,
+}
+impl Transaction for ValueReads<'_> {
+    fn get(&mut self, key: &RowKey) -> Result<Option<Header>> {
+        self.inner.get(key)
+    }
+    fn read_value(&mut self, h: &Header, out: &mut dyn std::io::Write) -> Result<()> {
+        self.reads.insert(h.key.clone(), h.len);
+        self.inner.read_value(h, out)
+    }
+    fn put(&mut self, _: RowInput<'_>) -> Result<Header> {
+        anyhow::bail!("hydrate writes no row")
+    }
+    fn delete(&mut self, _: &RowKey) -> Result<bool> {
+        anyhow::bail!("hydrate deletes no row")
+    }
+    fn request_set_candidates(
+        &mut self,
+        commitment: &[u8; 32],
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Header>> {
+        self.inner.request_set_candidates(commitment, after, limit)
+    }
+    fn adjust_refs(&mut self, _: &RowKey, _: i64) -> Result<u64> {
+        anyhow::bail!("hydrate adjusts no reference")
+    }
+    fn scan_prefix(
+        &mut self,
+        prefix: RowPrefix,
+        after: Option<&RowKey>,
+        limit: usize,
+    ) -> Result<Vec<Header>> {
+        self.inner.scan_prefix(prefix, after, limit)
+    }
+    fn scan_kind(
+        &mut self,
+        kind: &RecordKind,
+        after: Option<&RowKey>,
+        limit: usize,
+    ) -> Result<Vec<Header>> {
+        self.inner.scan_kind(kind, after, limit)
+    }
+    fn scan_record_key(
+        &mut self,
+        kind: &RecordKind,
+        key_bytes: &[u8],
+        after_position: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Header>> {
+        self.inner
+            .scan_record_key(kind, key_bytes, after_position, limit)
+    }
+    fn isolated(
+        &mut self,
+        _: &mut dyn FnMut(&mut dyn Transaction) -> Result<()>,
+    ) -> Result<Result<()>> {
+        anyhow::bail!("hydrate isolates no body")
+    }
+    fn mark_erasure(&mut self, _: bool) -> Result<()> {
+        anyhow::bail!("hydrate erases nothing")
+    }
+    fn commit(self, _: u64, _: u64) -> DurableCommitOutcome {
+        DurableCommitOutcome::NotPublished
+    }
+}
+
+/// Hydrates `db` and requires that no value of an `unread` key was read.
+/// Any read attempt counts, whatever became of its result, so a decode whose
+/// error or value is discarded still fails here. The one allowed read is the
+/// counting-root classifier (`kinds_misc::empty_counting_root`): it compares
+/// an exact root's stored bytes with the empty encoding when their lengths
+/// match. That is a byte comparison, not a decode, but a read guard cannot
+/// tell the two apart, so only that root key at that length is allowed.
+fn hydrate_unread(
+    db: &mut sqlite::Sqlite,
+    unread: &BTreeSet<RowKey>,
+) -> Result<(ScanIndex, KindCx)> {
+    let mut tx = db.begin(TxnMode::Read)?;
+    let mut guard = ValueReads {
+        inner: &mut tx,
+        reads: BTreeMap::new(),
+    };
+    // Checked before the result: a failed hydrate must not hide a read.
+    let hydrated = hydrate_txn(&mut guard, Scratch::binding());
+    let classifier = |key: &RowKey, len: u64| match key {
+        RowKey::Record {
+            kind,
+            key_bytes,
+            position: 0,
+        } if key_bytes.is_empty() => matches!(
+            (kind.name(), len),
+            ("v1_field.codex_counting_tombstones", 1)
+                | ("v1_field.codex_counting_evicted_legacy", 2)
+        ),
+        _ => false,
+    };
+    let read: Vec<&RowKey> = guard
+        .reads
+        .iter()
+        .filter(|(key, len)| unread.contains(*key) && !classifier(key, **len))
+        .map(|(key, _)| key)
+        .collect();
+    assert!(read.is_empty(), "hydrate read retired values: {read:?}");
+    hydrated
+}
+
+/// [format] Each frozen release's rows, every stored kind with nonempty
+/// values, load through the current reader without any retired row's value
+/// being read. The rows add no state. The next save removes exactly those
+/// rows, keeps every live kind and the empty roots older readers require, and
+/// loses no state, the v2-only state included.
 #[test]
 fn previous_release_rows_load_through_the_current_reader() {
     deep_stack(|| {
-        for (path, layout) in RELEASES {
-            previous_release_check(path, layout);
+        for (path, layout, rows, kinds) in RELEASES {
+            previous_release_check(path, layout, rows, kinds);
         }
     });
 }
-fn previous_release_check(path: &str, layout: u32) {
+fn previous_release_check(path: &str, layout: u32, dropped_rows: usize, dropped_kinds: usize) {
     let release: Release = serde_json::from_str(&read_fixture(path)).unwrap();
     let kinds: BTreeSet<&str> = release.rows.iter().map(|row| row.0.as_str()).collect();
     for (kind, _) in catalogue::OWNED {
@@ -852,15 +958,6 @@ fn previous_release_check(path: &str, layout: u32) {
             "{path}: {kind}: no released row"
         );
     }
-    let (_scratch, mut db) = load(&release).unwrap();
-    let (mut restored, mut cx) = hydrate(&mut db, Scratch::binding())
-        .unwrap_or_else(|e| panic!("{path}: release refused: {e:#}"));
-    // State apart from the backend-owned generation.
-    let state = |index: &ScanIndex| {
-        let mut index = index.clone();
-        index.generation = 0;
-        serde_json::to_vec(&index).unwrap()
-    };
     let key = |row: &Row| mapper::key(&row.0, &row.1, row.2).unwrap();
     let empty_root = |row: &Row| {
         row.1.is_empty()
@@ -871,17 +968,37 @@ fn previous_release_check(path: &str, layout: u32) {
                     | ("v1_field.codex_counting_evicted_legacy", "[]")
             )
     };
-    let dropped: BTreeSet<RowKey> = release
+    let retired: Vec<&Row> = release
         .rows
         .iter()
         .filter(|row| catalogue::retired(&row.0) && !empty_root(row))
-        .map(key)
         .collect();
-    assert!(!dropped.is_empty(), "{path}: no retired row");
+    let dropped: BTreeSet<RowKey> = retired.iter().map(|row| key(row)).collect();
+    // Pinned per release, so a kind the catalogue stops classifying fails.
+    let retired_kinds: BTreeSet<&str> = retired.iter().map(|row| row.0.as_str()).collect();
+    assert_eq!(
+        (dropped.len(), retired_kinds.len()),
+        (dropped_rows, dropped_kinds),
+        "{path}"
+    );
+    let (_scratch, mut db) = load(&release).unwrap();
+    let generation: u64 = db.read_control("generation").unwrap().unwrap();
+    let (mut restored, mut cx) = hydrate_unread(&mut db, &dropped)
+        .unwrap_or_else(|e| panic!("{path}: release refused: {e:#}"));
+    assert_eq!(restored.generation, generation, "{path}");
     assert_eq!(cx.retired, dropped, "{path}");
-    // Without its retired rows the release hydrates to the same state. With
-    // them back as bytes no codec can read it still does: hydrate never
-    // decodes a retired row.
+    let cursor = "v1_field.legacy_settlement_reconcile_after_fingerprint";
+    let stored_cursor = |rows: &[Row]| {
+        let row = rows.iter().find(|row| row.0 == cursor).unwrap();
+        row.3.get().to_owned()
+    };
+    let released_cursor = stored_cursor(&release.rows);
+    assert_eq!(
+        serde_json::to_string(&restored.legacy_settlement_reconcile_after_fingerprint).unwrap(),
+        released_cursor,
+        "{path}"
+    );
+    // Without its retired rows the release hydrates to the same state.
     let (_stripped_scratch, mut stripped) = load(&Release {
         meta: release.meta.clone(),
         rows: release
@@ -892,34 +1009,9 @@ fn previous_release_check(path: &str, layout: u32) {
             .collect(),
     })
     .unwrap();
-    for undecodable in [false, true] {
-        if undecodable {
-            let mut tx = stripped.begin(TxnMode::Write).unwrap();
-            for retired in &dropped {
-                tx.put(RowInput {
-                    key: retired,
-                    fixed: &Fixed::None,
-                    value_version: 1,
-                    value: b"\xff not a stored value",
-                })
-                .unwrap();
-            }
-            assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
-        }
-        let (index, cx) = hydrate(&mut stripped, Scratch::binding())
-            .unwrap_or_else(|e| panic!("{path}: undecodable {undecodable}: {e:#}"));
-        assert_eq!(state(&index), state(&restored), "{path}: {undecodable}");
-        assert!(index.decode_holds.same_as(&restored.decode_holds));
-        let named = if undecodable {
-            dropped.clone()
-        } else {
-            BTreeSet::new()
-        };
-        assert_eq!(cx.retired, named, "{path}: {undecodable}");
-    }
+    assert_persisted(&mut stripped, &restored);
     // The next save drops exactly those rows and keeps every live kind.
     let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
-    let generation: u64 = db.read_control("generation").unwrap().unwrap();
     let previous = restored.clone();
     super::save_graph(&mut db, &identity, &previous, &mut restored, &mut cx).unwrap();
     let saved = dump(&mut db).unwrap();
@@ -946,20 +1038,50 @@ fn previous_release_check(path: &str, layout: u32) {
             "{path}: {kind} lost"
         );
     }
-    assert_eq!(
-        db.read_control::<u64>("generation").unwrap(),
-        Some(generation + 1)
-    );
+    assert_eq!(stored_cursor(&saved.rows), released_cursor, "{path}");
     assert_eq!(
         db.read_control::<u32>("catalogue_layout").unwrap(),
         Some(catalogue::LAYOUT)
     );
-    let (reopened, _) = hydrate(&mut db, Scratch::binding()).unwrap();
-    assert_eq!(
-        state(&reopened),
-        state(&previous),
-        "{path}: a save lost state"
-    );
+    let mut expected = previous;
+    expected.generation = generation + 1;
+    assert_persisted(&mut db, &expected);
+}
+
+/// [format] A row of every retired kind, the retired raw holds with their
+/// hold metadata included, hydrates without its value being read and is
+/// named for removal. The frozen releases hold no row of five of these kinds.
+#[test]
+fn every_retired_kind_hydrates_without_a_value_read() {
+    let (_scratch, mut db) = Scratch::store();
+    commit_populate(&mut db, &with_co_owned_witness(fixture()));
+    let mut seeded = seed_retired_rows(&mut db, true);
+    let metadata = mapper::key("v1_field.repair_provenance", "", 0).unwrap();
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    let h = tx.get(&metadata).unwrap().unwrap();
+    let mut value: Json = mapper::read(&mut tx, &h, None).unwrap();
+    for field in [
+        "claude_usage_family_pending",
+        "claude_account_family_pending",
+        "claude_account_family_witnesses",
+    ] {
+        let hold = mapper::key(&format!("raw_hold.{field}"), CHUNKED, 0).unwrap();
+        mapper::put(&mut tx, &hold, &json!({"invalid": "held"})).unwrap();
+        value["entries"][field] = json!({CHUNKED: {"owner": null, "charge": 64}});
+        seeded.insert(hold);
+    }
+    mapper::put(&mut tx, &metadata, &value).unwrap();
+    assert_eq!(tx.commit(2, 3), DurableCommitOutcome::Committed(3));
+    let kinds: BTreeSet<&str> = seeded
+        .iter()
+        .filter_map(|key| match key {
+            RowKey::Record { kind, .. } => Some(kind.name()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds.len(), 45, "every retired kind is seeded");
+    let (_, cx) = hydrate_unread(&mut db, &seeded).unwrap();
+    assert_eq!(cx.retired, seeded);
 }
 
 /// [regress] Rows the last release with legacy reconciliation wrote hydrate
