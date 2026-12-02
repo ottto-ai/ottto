@@ -31,6 +31,8 @@ use std::time::Instant;
 #[cfg(test)]
 use table_format::{le_u32, O200K_PATTERN};
 use table_format::{Table, O200K_PATTERN_LINEAR};
+// The table's fixed 64-bit FNV-1a, shared by every stored hash.
+pub(crate) use table_format::{fnv1a_extend, hash as fnv1a, FNV1A_BASIS};
 
 /// The longest pre-tokenizer piece the meter merges: 8 MiB (the resource
 /// budget's largest input), whose scratch is about 224 MiB.

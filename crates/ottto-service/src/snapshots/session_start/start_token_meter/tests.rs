@@ -383,3 +383,31 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
         );
     }
 }
+
+#[test]
+fn the_shared_fnv1a_keeps_every_stored_hash_byte_identical() {
+    // Values from the loops this fold replaced, including the published
+    // FNV-1a vectors for "", "a" and "foobar".
+    let pinned: [(&[u8], u64); 7] = [
+        (b"", 0xcbf2_9ce4_8422_2325),
+        (b"\0", 0xaf63_bd4c_8601_b7df),
+        (b"a", 0xaf63_dc4c_8601_ec8c),
+        ("é".as_bytes(), 0x0ac2_1707_b718_1e01),
+        (b"\xff\x00\x80", 0xf920_891b_e415_651e),
+        (b"foobar", 0x8594_4171_f739_67e8),
+        (b"019a-session", 0x9558_5134_05c3_35a9),
+    ];
+    for (bytes, want) in pinned {
+        assert_eq!(fnv1a(bytes), want, "{bytes:?}");
+        assert_eq!(fnv1a_extend(FNV1A_BASIS, bytes.iter().copied()), want);
+    }
+    assert_eq!(
+        crate::snapshots::session_start::codex_turn_hash("019a-session"),
+        0x9558_5134_05c3_35a9
+    );
+    // Continuing from a state equals hashing the joined bytes.
+    let ab = fnv1a(b"ab");
+    assert_eq!(ab, 0x089c_4407_b545_986a);
+    assert_eq!(fnv1a_extend(ab, *b"cd"), 0xfc17_9f83_ee07_24dd);
+    assert_eq!(fnv1a(b"abcd"), 0xfc17_9f83_ee07_24dd);
+}
