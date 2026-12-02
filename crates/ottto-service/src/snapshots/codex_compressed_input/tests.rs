@@ -1476,6 +1476,7 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
     // Each restart store outlives the next phase, as a daemon's retained store
     // does; dropping a fixture erases its store and closes live sessions.
     let mut restart_store = None;
+    let mut first_money = None;
     for phase in ["first", "changed"] {
         let mut candidates = VecDeque::from([f.candidate()]);
         if phase == "changed" {
@@ -1516,6 +1517,27 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         let previous = scan.index.clone();
         let (working, result) = finish_selector(scan, &checkpoint.0);
         assert!(!result.census_complete);
+        // After the first restart the scan runs on a live store, so it may stage
+        // a metadata-only Codex job head the unbound first phase cannot. That
+        // head emits no upload entity or fact, and the new archive's money
+        // fields equal the first archive's (same rows, other session id).
+        assert!(!serde_json::to_string(&result.snapshots)
+            .unwrap()
+            .contains("job_template"));
+        let money: Vec<Vec<Value>> = result
+            .snapshots
+            .iter()
+            .map(|item| {
+                let item = serde_json::to_value(item).unwrap();
+                sampled_scan::transition_fixture::money_oracle::FIELDS
+                    .iter()
+                    .map(|field| item[*field].clone())
+                    .collect()
+            })
+            .collect();
+        assert!(!money.is_empty(), "{phase}: no emitted archive");
+        let expected = first_money.get_or_insert_with(|| money.clone());
+        assert_eq!(money, *expected, "{phase}: job head changed money");
         // Per item, not source-wide: the still-pending plain census member
         // earns no upload-context receipt before the census completes.
         let plain_key = local_index_key(&plain);
