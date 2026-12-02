@@ -4415,9 +4415,10 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
     env.cleanup();
 }
 
+/// [format] Shard, checkpoint and scope ids keep the FNV-1a 64 values they
+/// were stored with.
 #[test]
 fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
-    // The FNV-1a 64 outputs persisted ids were written with.
     for (bytes, want) in [
         (&b""[..], 0xcbf2_9ce4_8422_2325),
         (&b"\0"[..], 0xaf63_bd4c_8601_b7df),

@@ -384,10 +384,10 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
     }
 }
 
+/// [format] The shared FNV-1a keeps every stored hash value: the loops it
+/// replaced, including the published vectors for "", "a" and "foobar".
 #[test]
 fn the_shared_fnv1a_keeps_every_stored_hash_byte_identical() {
-    // Values from the loops this fold replaced, including the published
-    // FNV-1a vectors for "", "a" and "foobar".
     let pinned: [(&[u8], u64); 7] = [
         (b"", 0xcbf2_9ce4_8422_2325),
         (b"\0", 0xaf63_bd4c_8601_b7df),
