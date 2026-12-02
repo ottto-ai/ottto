@@ -18,6 +18,7 @@ const WORKSPACE: &str = "SENTINEL-WORKSPACE";
 
 fn item(kind: &str) -> ContextFootprintItemInput {
     ContextFootprintItemInput {
+        o200k_tokens: None,
         kind: kind.to_string(),
         name: NAME.to_string(),
         tokens: 7,
@@ -78,6 +79,7 @@ fn request(agent_source: &str, counter_source: &str) -> ContextFootprintIngestRe
                 }],
             },
         }),
+        codex_skill_list: None,
         names_withheld: None,
     }
 }

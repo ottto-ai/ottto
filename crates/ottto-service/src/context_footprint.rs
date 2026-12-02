@@ -73,6 +73,8 @@ pub(crate) struct ContextFootprintItemInput {
     pub(crate) name: String,
     pub(crate) tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) o200k_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<String>,
@@ -91,6 +93,23 @@ pub(crate) struct ContextFootprintMcpToolInput {
     pub(crate) name: String,
     pub(crate) server: String,
     pub(crate) tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CodexSkillBudgetSource {
+    ContextWindow,
+    Config,
+    DefaultChars,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub(crate) struct CodexSkillListInput {
+    // Both quantities are measured in Unicode characters for DefaultChars.
+    pub(crate) approx_tokens: u64,
+    pub(crate) budget_tokens: u64,
+    pub(crate) budget_source: CodexSkillBudgetSource,
+    pub(crate) omitted_skills: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -130,6 +149,8 @@ pub(crate) struct ContextFootprintIngestRequest {
     /// Claude Code only; see `instruction_inventory`. Absent means unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) instruction_inventory: Option<InstructionInventory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_skill_list: Option<CodexSkillListInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) names_withheld: Option<NamesWithheld>,
 }
@@ -612,6 +633,7 @@ fn build_request_for_workspace(
         custom_agents: parsed.custom_agents,
         mcp_tools: parsed.mcp_tools,
         instruction_inventory,
+        codex_skill_list: None,
         names_withheld: None,
     })
 }
@@ -1147,6 +1169,7 @@ fn parse_memory_file_row(cells: &[String]) -> Option<ContextFootprintItemInput> 
     let name = name_from_path_or_text(raw_path)?;
     let tokens = parse_token_count(&cells[2])?;
     Some(ContextFootprintItemInput {
+        o200k_tokens: None,
         kind: "memory_file".to_string(),
         name,
         tokens,
@@ -1204,6 +1227,7 @@ fn parse_named_item_row(cells: &[String], kind: &str) -> Option<ContextFootprint
     let source = safe_text(&cells[1], 128);
     let tokens = parse_token_count(&cells[2])?;
     Some(ContextFootprintItemInput {
+        o200k_tokens: None,
         kind: kind.to_string(),
         name,
         tokens,
@@ -1737,6 +1761,10 @@ pub(crate) fn request_content_hash_for_request(
     // (Codex footprints included) and a new block alone forces one upload.
     if let Some(inventory) = &request.instruction_inventory {
         canonical["instruction_inventory"] = serde_json::to_value(inventory)
+            .map_err(|error| anyhow!("hash encode failed: {error}"))?;
+    }
+    if let Some(skill_list) = &request.codex_skill_list {
+        canonical["codex_skill_list"] = serde_json::to_value(skill_list)
             .map_err(|error| anyhow!("hash encode failed: {error}"))?;
     }
     if let Some(withheld) = &request.names_withheld {
@@ -3017,6 +3045,7 @@ mod tests {
             custom_agents: Vec::new(),
             mcp_tools: Vec::new(),
             instruction_inventory: None,
+            codex_skill_list: None,
             names_withheld: None,
         }
     }

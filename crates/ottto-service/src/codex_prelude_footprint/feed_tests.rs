@@ -34,6 +34,7 @@ fn done(cwd: String, text: usize) -> State {
             ..CodexPrelude::default()
         }),
         false,
+        vec![Some(10), None],
     )
 }
 
@@ -52,8 +53,11 @@ fn payload_alloc(e: &Entry) -> usize {
         + match &e.state {
             State::Unseen => 0,
             // Box accounting includes one alignment unit of allocator slack.
-            State::Done(p, _) => {
-                size_of::<CodexPrelude>() + align_of::<CodexPrelude>() + prelude_alloc(p)
+            State::Done(p, _, tokens) => {
+                size_of::<CodexPrelude>()
+                    + align_of::<CodexPrelude>()
+                    + prelude_alloc(p)
+                    + tokens.capacity() * size_of::<Option<u64>>()
             }
             State::Pending(o) => {
                 size_of::<Observation>()
@@ -142,13 +146,13 @@ fn large_small_mix_has_independent_charges_and_byte_pressure_below_count_caps() 
     assert!(f
         .files
         .iter()
-        .any(|(_, e)| matches!(e.state, State::Done(_, _))));
+        .any(|(_, e)| matches!(e.state, State::Done(..))));
     let survivors = f.files.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     for object in survivors {
         let view = files.iter().find(|v| v.object == object).unwrap();
         f.put(view, dir.to_path_buf(), done("/updated".into(), 1));
         let e = &f.files[*f.positions.get(&object).unwrap()].1;
-        assert!(matches!(&e.state, State::Done(p, _) if p.cwd.as_deref() == Some("/updated")));
+        assert!(matches!(&e.state, State::Done(p, ..) if p.cwd.as_deref() == Some("/updated")));
         assert_allocations(&f);
     }
 }
@@ -185,7 +189,9 @@ fn unseen_and_small_done_pressure_leave_survivors_updateable() {
             let view = files.iter().find(|v| v.object == object).unwrap();
             f.put(view, PathBuf::from("short"), done("/survivor".into(), 0));
             let e = &f.files[*f.positions.get(&object).unwrap()].1;
-            assert!(matches!(&e.state, State::Done(p, _) if p.cwd.as_deref() == Some("/survivor")));
+            assert!(
+                matches!(&e.state, State::Done(p, ..) if p.cwd.as_deref() == Some("/survivor"))
+            );
             assert_allocations(&f);
         }
     }

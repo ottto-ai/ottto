@@ -15,7 +15,14 @@ const AGENTS_BYTES: usize = 128 * 1024;
 const SKILLS_BYTES: usize = 96 * 1024;
 const OBSERVER_BYTES: usize =
     crate::snapshots::line_delivery::checked_observer_heap_bytes(256 * 1024);
-pub(super) type Start = (FileObject, CodexPrelude, PathBuf, bool, SystemTime);
+pub(super) type Start = (
+    FileObject,
+    CodexPrelude,
+    PathBuf,
+    bool,
+    SystemTime,
+    Vec<Option<u64>>,
+);
 type Scopes = Vec<(String, String)>;
 #[derive(Default)]
 pub(crate) struct CodexPreludeFeed(
@@ -50,7 +57,7 @@ struct Entry {
 }
 enum State {
     Pending(Box<Observation>),
-    Done(Box<CodexPrelude>, bool),
+    Done(Box<CodexPrelude>, bool, Vec<Option<u64>>),
     Unseen,
 }
 struct Observation {
@@ -67,7 +74,9 @@ impl Entry {
             State::Pending(o) => c
                 .add(size_of::<Observation>() + align_of::<Observation>())
                 .and_then(|_| o.parser.heap_bound(&mut c)),
-            State::Done(p, _) => p.heap_bound(&mut c),
+            State::Done(p, _, tokens) => {
+                p.heap_bound(&mut c).and_then(|_| tokens.heap_bound(&mut c))
+            }
             State::Unseen => Some(()),
         };
         self.home
@@ -190,7 +199,14 @@ impl CodexPreludeFeed {
                 f.files
                     .iter()
                     .filter_map(|(i, e)| match &e.state {
-                        State::Done(p, c) => Some((*i, (**p).clone(), e.home.clone(), *c, e.mtime)),
+                        State::Done(p, capped, tokens) => Some((
+                            *i,
+                            (**p).clone(),
+                            e.home.clone(),
+                            *capped,
+                            e.mtime,
+                            tokens.clone(),
+                        )),
                         _ => None,
                     })
                     .collect(),
@@ -330,25 +346,37 @@ impl LineObserver for Observer {
         let Some((home, o)) = self.active.take() else {
             return;
         };
-        let mut f = self.feed.lock();
-        let state = if o.terminal {
-            f.text_capped += u64::from(o.capped);
+        let capped = o.terminal && o.capped;
+        let (state, notify) = if o.terminal {
             let mut p = o.parser.finish();
             if o.capped {
                 (p.agents_md, p.skills_body) = (None, None);
             }
-            if p.is_owned_fresh_start() && file.mtime.and_then(|m| m.elapsed().ok()) <= Some(STALE)
-            {
-                self.feed.2.deliver(FootprintInputs::CODEX);
-            }
-            State::Done(Box::new(p), o.capped)
+            let fresh = p.is_owned_fresh_start()
+                && file.mtime.and_then(|m| m.elapsed().ok()) <= Some(STALE);
+            // This callback runs in the scan's existing lend. Count before
+            // locking the feed so harvest never waits on the tokenizer.
+            let skill_line_tokens = p
+                .skills_body
+                .as_deref()
+                .filter(|_| fresh)
+                .map(measure_skill_lines)
+                .unwrap_or_default();
+            (State::Done(Box::new(p), o.capped, skill_line_tokens), fresh)
         } else if *end == DeliveryEnd::Complete {
-            State::Pending(Box::new(o))
+            (State::Pending(Box::new(o)), false)
         } else {
-            f.gaps += 1;
-            State::Unseen
+            (State::Unseen, false)
         };
-        f.put(file, home, state);
+        {
+            let mut f = self.feed.lock();
+            f.text_capped += u64::from(capped);
+            f.gaps += u64::from(matches!(&state, State::Unseen));
+            f.put(file, home, state);
+        }
+        if notify {
+            self.feed.2.deliver(FootprintInputs::CODEX);
+        }
     }
 }
 #[cfg(test)]

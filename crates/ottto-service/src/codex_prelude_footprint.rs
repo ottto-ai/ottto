@@ -16,8 +16,8 @@
 //! blank line, the total capped at `project_doc_max_bytes` (32 KiB by default)
 //! with the tail silently dropped ([`agents_md_cut`]).
 //!
-//! Sizes are UTF-16 character counts; the backend owns the conversion to
-//! tokens (see [`COUNTER_SOURCE`]).
+//! Legacy sizes are UTF-16 character counts. Skill rows can also carry exact
+//! o200k line counts, and the request can report the renderer's skill budget.
 //!
 //! Rollouts come from every registered Codex home (`~/.codex` and accepted
 //! Ottto slot homes, `sessions` and `archived_sessions`); each session is
@@ -33,8 +33,8 @@
 use crate::context_file_counts::{load_or_create_salt, measure_bytes, FileCounts, MAX_FILE_BYTES};
 use crate::context_footprint::{
     request_content_hash_for_request, resolve_repository_identity, safe_text, sha256_hex,
-    workspace_label, ContextFootprintCategoryInput, ContextFootprintIngestRequest,
-    ContextFootprintItemInput, RepositoryIdentity,
+    workspace_label, CodexSkillBudgetSource, CodexSkillListInput, ContextFootprintCategoryInput,
+    ContextFootprintIngestRequest, ContextFootprintItemInput, RepositoryIdentity,
 };
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
@@ -754,23 +754,17 @@ pub(crate) fn agents_md_chain(directory: &Path, root: Option<&Path>) -> Vec<Chai
     chain
 }
 
-/// `project_doc_max_bytes` from the home's `config.toml`, else 32 KiB.
-pub(crate) fn project_doc_max_bytes(codex_home: &Path, trust: CodexHomeTrust) -> u64 {
-    read_codex_config_file_secure(codex_home, trust)
-        .ok()
-        .flatten()
-        .and_then(|body| String::from_utf8(body).ok())
-        .and_then(|raw| configured_project_doc_max_bytes(&raw))
-        .unwrap_or(DEFAULT_PROJECT_DOC_MAX_BYTES)
+fn read_codex_home_config(codex_home: &Path, trust: CodexHomeTrust) -> Option<DocumentMut> {
+    let bytes = read_codex_config_file_secure(codex_home, trust).ok()??;
+    std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
-pub(crate) fn configured_project_doc_max_bytes(raw: &str) -> Option<u64> {
-    let document = raw.parse::<DocumentMut>().ok()?;
-    let value = document
-        .get("project_doc_max_bytes")
-        .and_then(Item::as_value)?
-        .as_integer()?;
-    u64::try_from(value).ok()
+fn project_doc_max_bytes(config: Option<&DocumentMut>) -> u64 {
+    config
+        .and_then(|config| config.get("project_doc_max_bytes"))
+        .and_then(Item::as_integer)
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(DEFAULT_PROJECT_DOC_MAX_BYTES)
 }
 
 /// Whether Codex cut the project part of a loaded AGENTS.md text at its
@@ -945,6 +939,7 @@ fn sized_item(
             ..FileCounts::default()
         });
     ContextFootprintItemInput {
+        o200k_tokens: None,
         kind: "memory_file".to_string(),
         name: name.to_string(),
         tokens: char_count(&String::from_utf8_lossy(bytes)),
@@ -993,44 +988,121 @@ fn skill_root_kind(path: &str, context: &SkillRootContext<'_>) -> &'static str {
     }
 }
 
-/// One `skill` item per listed skill (`- name: description (file: rN/...)`),
-/// sized by its listing line: the part every session pays for.
-pub(crate) fn skill_items(
-    body: &str,
-    context: &SkillRootContext<'_>,
-) -> Vec<ContextFootprintItemInput> {
-    let mut roots: BTreeMap<&str, &'static str> = BTreeMap::new();
+enum SkillListLine<'a> {
+    Root { id: &'a str, path: &'a str },
+    Skill { name: &'a str, line: &'a str },
+    Omitted { count: u64, line: &'a str },
+}
+
+/// Walk the rendered list in order. The scan and harvest use this same grammar.
+fn skill_list_lines(body: &str) -> impl Iterator<Item = SkillListLine<'_>> {
     let mut in_skills = false;
-    let mut items = Vec::new();
-    for line in body.lines() {
+    body.lines().filter_map(move |line| {
         if line.starts_with("### ") {
             in_skills = line.starts_with("### Available skills");
-            continue;
+            return None;
         }
-        let Some(entry) = line.strip_prefix("- ") else {
-            continue;
-        };
+        let entry = line.strip_prefix("- ")?;
         if !in_skills {
-            // "- `r0` = `/path/to/skills`"
-            if let Some((id, path)) = entry.split_once(" = ") {
-                let id = id.trim().trim_matches('`');
-                let path = path.trim().trim_matches('`');
-                roots.insert(id, skill_root_kind(path, context));
+            let (id, path) = entry.split_once(" = ")?;
+            return Some(SkillListLine::Root {
+                id: id.trim().trim_matches('`'),
+                path: path.trim().trim_matches('`'),
+            });
+        }
+        if let Some((count, suffix)) = entry.split_once(" additional ") {
+            if matches!(
+                suffix,
+                "skill omitted from this bounded skills list."
+                    | "skills omitted from this bounded skills list."
+            ) {
+                return Some(SkillListLine::Omitted {
+                    count: count.parse().ok()?,
+                    line,
+                });
             }
-            continue;
         }
-        if items.len() >= MAX_SKILL_ITEMS {
-            break;
-        }
-        let Some(name) = entry.split_once(": ").map(|(name, _)| name) else {
-            continue;
+        let (name, _) = entry.split_once(": ")?;
+        Some(SkillListLine::Skill { name, line })
+    })
+}
+
+/// Only the scan page has a meter. Carry counts for the rows that harvest can
+/// send, in the same order, without retaining anything from the meter.
+fn measure_skill_lines(body: &str) -> Vec<Option<u64>> {
+    skill_list_lines(body)
+        .filter_map(|entry| match entry {
+            SkillListLine::Skill { name, line } => safe_text(name, 256).map(|_| line),
+            _ => None,
+        })
+        .take(MAX_SKILL_ITEMS)
+        .map(crate::start_token_meter::count)
+        .collect()
+}
+
+fn skill_list_budget(window: Option<u64>, config: Option<&DocumentMut>) -> CodexSkillListInput {
+    let configured = config
+        .and_then(|config| config.get("skills")?.get("max_context_tokens"))
+        .and_then(Item::as_integer)
+        .filter(|&value| value > 0);
+    let (budget_tokens, budget_source) = if let Some(tokens) = configured {
+        (tokens.min(10_000) as u64, CodexSkillBudgetSource::Config)
+    } else if let Some(window) = window.filter(|&window| window > 0) {
+        (
+            (window.saturating_mul(2) / 100).max(1),
+            CodexSkillBudgetSource::ContextWindow,
+        )
+    } else {
+        (8_000, CodexSkillBudgetSource::DefaultChars)
+    };
+    CodexSkillListInput {
+        approx_tokens: 0,
+        budget_tokens,
+        budget_source,
+        omitted_skills: 0,
+    }
+}
+
+fn skill_line_cost(line: &str, source: CodexSkillBudgetSource) -> u64 {
+    // Codex 0.172 metadata_line_cost charges a newline per line and rounds
+    // each line separately. With no window or override it counts scalars.
+    match source {
+        CodexSkillBudgetSource::DefaultChars => line.chars().count() as u64 + 1,
+        _ => (line.len() as u64 + 1).div_ceil(4),
+    }
+}
+
+fn skill_items(
+    body: &str,
+    context: &SkillRootContext<'_>,
+    mut budget: CodexSkillListInput,
+) -> (Vec<ContextFootprintItemInput>, CodexSkillListInput) {
+    let mut roots: BTreeMap<&str, &'static str> = BTreeMap::new();
+    let mut items = Vec::new();
+    for entry in skill_list_lines(body) {
+        let (name, line) = match entry {
+            SkillListLine::Root { id, path } => {
+                roots.insert(id, skill_root_kind(path, context));
+                continue;
+            }
+            SkillListLine::Omitted { count, line } => {
+                budget.omitted_skills = budget.omitted_skills.saturating_add(count);
+                budget.approx_tokens += skill_line_cost(line, budget.budget_source);
+                continue;
+            }
+            SkillListLine::Skill { name, line } => (name, line),
         };
+        // The renderer paid for every listed row, even if we withhold its name.
+        budget.approx_tokens += skill_line_cost(line, budget.budget_source);
+        if items.len() >= MAX_SKILL_ITEMS {
+            continue;
+        }
         let Some(name) = safe_text(name, 256) else {
             continue;
         };
-        let source = entry
+        let source = line
             .rfind("(file: ")
-            .map(|at| &entry[at + "(file: ".len()..])
+            .map(|at| &line[at + "(file: ".len()..])
             .and_then(|rest| rest.split('/').next())
             .and_then(|id| roots.get(id.trim_matches('`')).copied())
             .unwrap_or("Other");
@@ -1038,6 +1110,7 @@ pub(crate) fn skill_items(
             kind: "skill".to_string(),
             name,
             tokens: char_count(line),
+            o200k_tokens: None,
             pct: None,
             source: Some(source.to_string()),
             relative_path: None,
@@ -1046,7 +1119,7 @@ pub(crate) fn skill_items(
             local_path: None,
         });
     }
-    items
+    (items, budget)
 }
 
 // -------------------------------------------------------------------------
@@ -1055,6 +1128,7 @@ pub(crate) fn skill_items(
 
 pub(crate) struct RequestInputs<'a> {
     pub(crate) prelude: &'a CodexPrelude,
+    pub(crate) skill_line_tokens: &'a [Option<u64>],
     pub(crate) workspace: &'a Path,
     pub(crate) identity: RepositoryIdentity,
     pub(crate) machine_id: &'a str,
@@ -1079,38 +1153,45 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         metadata.is_file().then_some((*name, metadata.len()))
     });
 
+    let trust = if inputs.codex_home == inputs.home.join(".codex") {
+        CodexHomeTrust::ProviderDefault
+    } else {
+        CodexHomeTrust::Managed
+    };
+    let config = if prelude.agents_md.is_some() || prelude.skills_body.is_some() {
+        read_codex_home_config(inputs.codex_home, trust)
+    } else {
+        None
+    };
+
     let memory_files = match prelude.agents_md.as_ref() {
         Some(agents) => {
             let chain = agents_md_chain(&directory, root.as_deref());
-            let trust = if inputs.codex_home == inputs.home.join(".codex") {
-                CodexHomeTrust::ProviderDefault
-            } else {
-                CodexHomeTrust::Managed
-            };
             instruction_items(&InstructionInputs {
                 text: &agents.text,
                 chain: &chain,
                 user_file,
-                limit: project_doc_max_bytes(inputs.codex_home, trust),
+                limit: project_doc_max_bytes(config.as_ref()),
                 salt: inputs.salt,
             })
         }
         None => Vec::new(),
     };
-    let skills = prelude
-        .skills_body
-        .as_deref()
-        .map(|body| {
-            skill_items(
+    let (mut skills, codex_skill_list) = prelude.skills_body.as_deref().map_or_else(
+        || (Vec::new(), None),
+        |body| {
+            let (items, budget) = skill_items(
                 body,
                 &SkillRootContext {
                     project_root: root.as_deref(),
                     codex_home: inputs.codex_home,
                     home: inputs.home,
                 },
-            )
-        })
-        .unwrap_or_default();
+                skill_list_budget(prelude.context_window, config.as_ref()),
+            );
+            (items, Some(budget))
+        },
+    );
 
     let category = |name: &str, chars: u64| ContextFootprintCategoryInput {
         name: name.to_string(),
@@ -1152,6 +1233,11 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
     }))
     .ok()?;
     let config_hash = sha256_hex(&[COUNTER_SOURCE, content.as_str()]);
+    // The exact measurements participate in upload deduplication while the
+    // existing configuration identity still describes the same listing.
+    for (item, &tokens) in skills.iter_mut().zip(inputs.skill_line_tokens) {
+        item.o200k_tokens = tokens;
+    }
     let workspace_text = inputs.workspace.to_string_lossy();
     let identity = inputs.identity;
     Some(ContextFootprintIngestRequest {
@@ -1183,6 +1269,7 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         custom_agents: Vec::new(),
         mcp_tools: Vec::new(),
         instruction_inventory: None,
+        codex_skill_list,
         names_withheld: None,
     })
 }
@@ -1274,12 +1361,13 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let deadline = Instant::now() + CYCLE_BUDGET;
     let candidates = select_candidates(feed, &roots, support_dir, &identity, deadline);
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (prelude, workspace, codex_home) in candidates {
+    for (prelude, workspace, codex_home, skill_line_tokens) in candidates {
         if Instant::now() >= deadline {
             break;
         }
         let mut request = build_request(RequestInputs {
             prelude: &prelude,
+            skill_line_tokens: &skill_line_tokens,
             workspace: &workspace,
             identity: resolve_repository_identity(&workspace, labels_enabled),
             machine_id: &machine_id,
@@ -1320,15 +1408,17 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     Ok(())
 }
 
+type Candidate = (CodexPrelude, PathBuf, PathBuf, Vec<Option<u64>>);
+
 fn select_candidates(
     feed: &CodexPreludeFeed,
     roots: &[PathBuf],
     support_dir: &Path,
     identity: &str,
     deadline: Instant,
-) -> Vec<(CodexPrelude, PathBuf, PathBuf)> {
+) -> Vec<Candidate> {
     let (mut starts, mut scopes) = feed.snapshot(SystemTime::now());
-    starts.retain(|(_, p, home, _, _)| {
+    starts.retain(|(_, p, home, _, _, _)| {
         p.is_owned_fresh_start() && roots.iter().any(|r| r.parent() == Some(home.as_path()))
     });
     let rank = |s: &feed::Start| {
@@ -1339,7 +1429,7 @@ fn select_candidates(
     let mut seen_cwds = BTreeSet::new();
     let mut seen_scopes = BTreeSet::new();
     let mut chosen = Vec::new();
-    for (_, prelude, codex_home, capped, mtime) in starts {
+    for (_, prelude, codex_home, capped, mtime, skill_line_tokens) in starts {
         if Instant::now() >= deadline || chosen.len() >= MAX_WORKSPACES_PER_CYCLE {
             break;
         }
@@ -1370,7 +1460,7 @@ fn select_candidates(
             .and_then(|entry| entry.started_at)
             .is_some_and(|sent| started <= sent);
         if !sent && !capped {
-            chosen.push((prelude, workspace, codex_home));
+            chosen.push((prelude, workspace, codex_home, skill_line_tokens));
         }
     }
     feed.remember_scopes(scopes);

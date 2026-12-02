@@ -306,22 +306,15 @@ fn chain_walks_root_to_directory_override_first() {
 
 #[test]
 fn project_doc_limit_reads_top_level_key_only() {
+    assert_eq!(project_doc_max_bytes(None), DEFAULT_PROJECT_DOC_MAX_BYTES);
+    let config = "model = \"x\"\nproject_doc_max_bytes = 65_536 # bigger\n[profiles.a]\nproject_doc_max_bytes = 1\n"
+        .parse()
+        .unwrap();
+    assert_eq!(project_doc_max_bytes(Some(&config)), 65_536);
+    let profile_only = "[profiles.a]\nproject_doc_max_bytes = 1\n".parse().unwrap();
     assert_eq!(
-        project_doc_max_bytes(
-            Path::new("/nonexistent-codex-home"),
-            CodexHomeTrust::ProviderDefault
-        ),
+        project_doc_max_bytes(Some(&profile_only)),
         DEFAULT_PROJECT_DOC_MAX_BYTES
-    );
-    assert_eq!(
-        configured_project_doc_max_bytes(
-            "model = \"x\"\nproject_doc_max_bytes = 65_536 # bigger\n[profiles.a]\nproject_doc_max_bytes = 1\n"
-        ),
-        Some(65_536)
-    );
-    assert_eq!(
-        configured_project_doc_max_bytes("[profiles.a]\nproject_doc_max_bytes = 1\n"),
-        None
     );
 }
 
@@ -332,7 +325,11 @@ fn skills_listing_becomes_sized_skill_items() {
         codex_home: Path::new("/home/u/.codex"),
         home: Path::new("/home/u"),
     };
-    let out = skill_items(SKILLS_BODY, &context);
+    let (out, _) = skill_items(
+        SKILLS_BODY,
+        &context,
+        skill_list_budget(Some(200_000), None),
+    );
     let summary: Vec<(&str, &str)> = out
         .iter()
         .map(|item| (item.name.as_str(), item.source.as_deref().unwrap()))
@@ -350,6 +347,156 @@ fn skills_listing_becomes_sized_skill_items() {
     assert!(out
         .iter()
         .all(|item| item.kind == "skill" && item.relative_path.is_none()));
+}
+
+/// [behaviour] The renderer rounds each row separately and uses scalar counts
+/// in its character fallback. The omission line consumes budget but is no item.
+#[test]
+fn skill_list_matches_renderer_budget_units_and_omissions() {
+    const ROWS: &str = "### Available skills\n- a: é🙂\n- b: z";
+    const MARKER: &str = "- 1 additional skill omitted from this bounded skills list.";
+    let body = format!("{ROWS}\n{MARKER}");
+    let context = SkillRootContext {
+        project_root: None,
+        codex_home: Path::new("/home/u/.codex"),
+        home: Path::new("/home/u"),
+    };
+    for (window, config, limit, source, list_cost, marker_cost) in [
+        (
+            Some(258_449),
+            None,
+            5_168,
+            CodexSkillBudgetSource::ContextWindow,
+            5,
+            15,
+        ),
+        (
+            Some(1),
+            None,
+            1,
+            CodexSkillBudgetSource::ContextWindow,
+            5,
+            15,
+        ),
+        (Some(1), Some(17), 17, CodexSkillBudgetSource::Config, 5, 15),
+        (
+            None,
+            Some(20_000),
+            10_000,
+            CodexSkillBudgetSource::Config,
+            5,
+            15,
+        ),
+        (
+            Some(0),
+            Some(0),
+            8_000,
+            CodexSkillBudgetSource::DefaultChars,
+            15,
+            60,
+        ),
+        (
+            None,
+            None,
+            8_000,
+            CodexSkillBudgetSource::DefaultChars,
+            15,
+            60,
+        ),
+    ] {
+        let config = config.map(|value| {
+            format!("[skills]\nmax_context_tokens = {value}")
+                .parse::<DocumentMut>()
+                .unwrap()
+        });
+        let budget = skill_list_budget(window, config.as_ref());
+        let (items, plain) = skill_items(ROWS, &context, budget);
+        assert_eq!(plain.omitted_skills, 0);
+        assert_eq!(plain.approx_tokens, list_cost);
+        assert_eq!(items.len(), 2);
+        let (items, marked) = skill_items(&body, &context, budget);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            marked,
+            CodexSkillListInput {
+                approx_tokens: list_cost + marker_cost,
+                budget_tokens: limit,
+                budget_source: source,
+                omitted_skills: 1,
+            }
+        );
+    }
+}
+
+/// [behaviour] Completed feed observations carry the o200k line counts into
+/// the wire body while missing meter results omit the optional field.
+#[test]
+fn skill_line_o200k_counts_survive_feed_and_wire() {
+    let workspace = ScratchDir::new("codex-skill-line-wire");
+    let codex_home = workspace.join(".codex");
+    fs::create_dir(&codex_home).unwrap();
+    let roots = [codex_home.join("sessions")];
+    let feed = Arc::new(CodexPreludeFeed::default());
+    let lines = [
+        "- alpha: Lists files. (file: r0/alpha/SKILL.md)",
+        "- beta: 日本語で書く 🙂 (file: r0/beta/SKILL.md)",
+        "- gamma: (file: r0/gamma/SKILL.md)",
+    ];
+    let body = format!(
+        "### Available skills\n{}\n- 3 additional skills omitted from this bounded skills list.",
+        lines.join("\n")
+    );
+    let rows = [
+        meta(json!({"cwd":workspace.to_string_lossy(),"timestamp":"2026-10-18T08:00:00Z"})),
+        json!({"type":"world_state","payload":{"state":{"host_skills":{"body":body}}}}),
+        usage(7),
+    ];
+    let view = fixture_view(&workspace.join("fixture"), DeliveryMode::Full, 0);
+    crate::start_token_meter::with_test_lend(|| {
+        deliver(&feed, &roots, view, &rows, DeliveryEnd::Complete);
+    });
+    let (_, prelude, selected_home, _, _, exact) =
+        feed.snapshot(SystemTime::now()).0.pop().unwrap();
+    assert_eq!(selected_home, codex_home);
+    let build = |skill_line_tokens: &[Option<u64>]| {
+        build_request(RequestInputs {
+            prelude: &prelude,
+            skill_line_tokens,
+            workspace: &workspace,
+            identity: resolve_repository_identity(&workspace, false),
+            machine_id: "otm_test",
+            labels_enabled: false,
+            codex_home: &selected_home,
+            home: &workspace,
+            salt: None,
+        })
+        .unwrap()
+    };
+    let measured = build(&exact);
+    let wire = serde_json::to_value(&measured).unwrap();
+    let unmeasured = build(&[]);
+    let unmeasured_wire = serde_json::to_value(&unmeasured).unwrap();
+    assert_eq!(measured.config_hash, unmeasured.config_hash);
+    assert_ne!(
+        request_content_hash_for_request(&measured).unwrap(),
+        request_content_hash_for_request(&unmeasured).unwrap()
+    );
+    let reference = tiktoken_rs::o200k_base().unwrap();
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(wire["skills"][i]["tokens"], line.encode_utf16().count());
+        assert_eq!(
+            wire["skills"][i]["o200k_tokens"],
+            reference.encode_ordinary(line).len()
+        );
+        assert!(unmeasured_wire["skills"][i].get("o200k_tokens").is_none());
+    }
+    assert_eq!(
+        wire["codex_skill_list"],
+        json!({"approx_tokens": 52, "budget_tokens": 5168, "budget_source": "context_window",
+            "omitted_skills": 3})
+    );
+    assert!(!wire.to_string().contains("日本語で書く"));
+    assert!(!wire.to_string().contains("SKILL.md"));
 }
 
 #[test]
@@ -377,6 +524,7 @@ fn request_carries_sizes_and_no_text() {
     };
     let request = build_request(RequestInputs {
         prelude: &prelude,
+        skill_line_tokens: &[],
         workspace: &workspace,
         identity: RepositoryIdentity {
             repository_hash: Some("a".repeat(64)),
@@ -449,6 +597,7 @@ fn request_labels_need_a_fetched_hint_that_allows_them() {
         serde_json::to_value(
             build_request(RequestInputs {
                 prelude: &prelude,
+                skill_line_tokens: &[],
                 workspace: &workspace,
                 identity: resolve_repository_identity(&workspace, labels_enabled),
                 machine_id: "otm_test",
@@ -699,6 +848,7 @@ fn observed(rows: &[Value]) -> CodexPrelude {
 fn request_json(prelude: &CodexPrelude, home: &Path, workspace: &Path) -> Option<Vec<u8>> {
     build_request(RequestInputs {
         prelude,
+        skill_line_tokens: &[],
         workspace,
         identity: RepositoryIdentity {
             repository_hash: None,
@@ -862,7 +1012,7 @@ fn root_snapshot_registration_filter_and_ties_precede_winner_selection() {
     let all = feed.snapshot(SystemTime::now()).0;
     let expected = all
         .iter()
-        .filter(|(_, _, h, _, _)| h != &process)
+        .filter(|(_, _, h, _, _, _)| h != &process)
         .min_by_key(|r| r.0)
         .unwrap()
         .2
@@ -1505,6 +1655,7 @@ fn measured_deferred_block_has_one_owner_and_a_stable_footprint_digest() {
         let build = |prelude| {
             let mut request = build_request(RequestInputs {
                 prelude,
+                skill_line_tokens: &[],
                 workspace: &workspace,
                 identity: resolve_repository_identity(&workspace, policy.workspace()),
                 machine_id: "test",
