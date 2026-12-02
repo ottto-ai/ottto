@@ -3184,13 +3184,44 @@ mod tests {
             Err(GitOutputError::Exit(128))
         );
         // A descendant still holding stdout cannot hold the caller past the
-        // timeout; the reader thread finishes once the pipe closes.
+        // timeout, and the timed-out git itself is killed and reaped (it never
+        // exits on its own while its alias child sleeps).
+        let pids = repo.join("slow.pids");
+        let alias = format!(
+            "alias.slow=!echo $$ $PPID > '{}'; exec sleep 30",
+            pids.display()
+        );
         let started = Instant::now();
         assert_eq!(
-            git_stdout_capped(&repo, &["-c", "alias.slow=!sleep 4", "slow"], 1024),
+            git_stdout_capped(&repo, &["-c", alias.as_str(), "slow"], 1024),
             Err(GitOutputError::TimedOut)
         );
-        assert!(started.elapsed() < GIT_COMMAND_TIMEOUT + Duration::from_secs(1));
+        // Load headroom only: a caller that waited for the descendant takes 30 s.
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let alive = |pid: &str| {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let written = (0..250)
+            .find_map(|_| {
+                let text = fs::read_to_string(&pids).unwrap_or_default();
+                if text.ends_with('\n') {
+                    return Some(text);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            })
+            .expect("the alias wrote its pids");
+        let (descendant, git) = written.trim().split_once(' ').unwrap();
+        let git_alive = alive(git);
+        if alive(descendant) {
+            let _ = Command::new("kill").arg(descendant).status();
+        }
+        assert!(!git_alive, "the timed-out git was killed and reaped");
         // Non-ASCII output keeps the 4,096-character (not byte) result.
         fs::write(repo.join("wide"), "\u{e9}".repeat(5000)).unwrap();
         let output = Command::new("git")
