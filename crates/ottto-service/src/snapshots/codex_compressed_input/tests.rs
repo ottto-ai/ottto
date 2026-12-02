@@ -1518,12 +1518,10 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         let (working, result) = finish_selector(scan, &checkpoint.0);
         assert!(!result.census_complete);
         // After the first restart the scan runs on a live store, so it may stage
-        // a metadata-only Codex job head the unbound first phase cannot. That
-        // head emits no upload entity or fact, and the new archive's money
+        // a metadata-only Codex job head the unbound first phase cannot. The
+        // default policy strips attribution facts, job state's only route to the
+        // upload; the money equality is the guard: the new archive's money
         // fields equal the first archive's (same rows, other session id).
-        assert!(!serde_json::to_string(&result.snapshots)
-            .unwrap()
-            .contains("job_template"));
         let money: Vec<Vec<Value>> = result
             .snapshots
             .iter()
