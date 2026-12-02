@@ -1473,6 +1473,9 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         ..ScanIndex::default()
     };
     index.activate_file_upload_context(SnapshotSource::Codex, "first".into());
+    // Each restart store outlives the next phase, as a daemon's retained store
+    // does; dropping a fixture erases its store and closes live sessions.
+    let mut restart_store = None;
     for phase in ["first", "changed"] {
         let mut candidates = VecDeque::from([f.candidate()]);
         if phase == "changed" {
@@ -1529,6 +1532,8 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
             .clone()
             .save_fixture_for_source(&checkpoint.0, SnapshotSource::Codex)
             .unwrap();
+        // Cold reopen, as a new process does.
+        state_v2::cold_close_for_test(&checkpoint.0).unwrap();
         index = ScanIndex::load(&checkpoint.0).unwrap();
         assert!(serde_json::to_value(&accepted)
             .unwrap()
@@ -1565,6 +1570,7 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
                 "changed"
             );
         }
+        drop(restart_store.replace(checkpoint));
     }
 }
 
