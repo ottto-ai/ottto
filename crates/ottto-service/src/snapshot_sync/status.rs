@@ -806,8 +806,6 @@ pub(super) fn collector_status_request(
             Some(CensusBlockCause::DisappearedFiles)
         } else if census.state_loader_failed {
             Some(CensusBlockCause::StateLoader)
-        } else if census.transport_reservation_refused {
-            Some(CensusBlockCause::TransportReservation)
         } else if census.reconciliation_incomplete
             && status.counts.ownership_incomplete_file_count
                 > status.counts.terminal_ownership_incomplete_file_count

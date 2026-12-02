@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION: u16 = 29;
+/// Maximum accepted budget for a command's `timeout_ms` field.
+pub const CLOUD_CONNECT_MAX_TIMEOUT_MS: u64 = 90_000;
 pub const CLOUD_CONNECT_ATTEMPT_SCHEMA: &str = "cloud_connect_agent.v4";
 pub const CLOUD_CONNECT_REGION: &str = "us-east-1";
 pub const CLOUD_CONNECT_WEB_URL: &str = "https://app.ottto.net/connections";

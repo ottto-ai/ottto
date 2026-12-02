@@ -649,8 +649,8 @@ fn forcing_a_checkin_onto_a_receipt_carrying_a_new_error_never_reaches_the_wire(
 
 /// [off=main] Absent/null/unknown admission preserves the complete legacy
 /// payload for all three sources, including failures=1 and no retry deadline.
-/// [behaviour] The real hint boundary and shared builder emit all six
-/// causes plus advancing work, with fixed priority and truthful retries.
+/// [behaviour] The real hint boundary and shared builder report the first
+/// failed gate or advancing work, with truthful retries.
 #[test]
 #[serial(source_manifests)]
 fn census_status_contract_reports_first_gate_and_real_retry() {
@@ -663,39 +663,17 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
         // One row per cause; each earlier row also fails later gates.
         for (
             cause,
-            (
-                unreadable,
-                disappeared,
-                state,
-                transport,
-                reconciliation,
-                ownership,
-                pending,
-                retryable,
-            ),
+            (unreadable, disappeared, state, reconciliation, ownership, pending, retryable),
         ) in [
-            (
-                Some("unreadable_events"),
-                (2, 3, true, true, true, 1, true, true),
-            ),
-            (
-                Some("disappeared_files"),
-                (0, 3, true, true, true, 1, true, true),
-            ),
-            (
-                Some("state_loader"),
-                (0, 0, true, true, true, 1, true, true),
-            ),
-            (
-                Some("transport_reservation"),
-                (0, 0, false, true, true, 1, true, true),
-            ),
+            (Some("unreadable_events"), (2, 3, true, true, 1, true, true)),
+            (Some("disappeared_files"), (0, 3, true, true, 1, true, true)),
+            (Some("state_loader"), (0, 0, true, true, 1, true, true)),
             (
                 Some("ownership_incomplete"),
-                (0, 0, false, false, true, 1, true, true),
+                (0, 0, false, true, 1, true, true),
             ),
-            (Some("other"), (0, 0, false, false, true, 0, true, true)),
-            (None, (0, 0, false, false, false, 1, true, false)),
+            (Some("other"), (0, 0, false, true, 0, true, true)),
+            (None, (0, 0, false, false, 1, true, false)),
         ] {
             let mut counts = SyncCounts::for_policy(183);
             counts.skipped_file_count_due_to_limit = 7;
@@ -706,7 +684,6 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
             counts.census_status = crate::snapshots::CensusStatus {
                 pending_work: pending,
                 retryable_problem: retryable,
-                transport_reservation_refused: transport,
                 state_loader_failed: state,
                 reconciliation_incomplete: reconciliation,
                 retry_attempt: 4,
@@ -740,6 +717,15 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
             assert_eq!(receipt["last_census_complete"], false);
         }
     }
+}
+
+/// [format] Historical status payloads retain their reservation cause on replay.
+#[test]
+fn census_status_legacy_transport_reservation_round_trips() {
+    let wire = r#""transport_reservation""#;
+    let cause: CensusBlockCause = serde_json::from_str(wire).unwrap();
+    assert_eq!(cause, CensusBlockCause::TransportReservation);
+    assert_eq!(serde_json::to_string(&cause).unwrap(), wire);
 }
 
 mod census_ownership_tests {

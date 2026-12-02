@@ -24,19 +24,6 @@ impl OwnedSourceScan {
         }) {
             return;
         }
-        // Reject budget debt before opening/constructing any body parser.
-        // Requeue the original census membership; absence/completion stays owed.
-        if self.index.context_only_read(&candidate)
-            && !self.context_read_budget.admit(
-                self.source,
-                &mut self.index,
-                &candidate,
-                &self.snapshots,
-            )
-        {
-            self.context_read_budget.defer(candidate);
-            return;
-        }
         if let Some(context) = self
             .sampling
             .as_ref()
@@ -1209,10 +1196,6 @@ impl OwnedSourceScan {
             let extent = opened_file.metadata().map_or(0, |metadata| metadata.len());
             let continued = tail_source::committed_sealed_offset(self.source, &self.index, &key);
             let expected = extent.saturating_sub(continued.unwrap_or(0));
-            if self.index.context_only_read(candidate) {
-                self.context_read_budget
-                    .charge_cursor_ordinary(&mut self.codex_page);
-            }
             match context.cache.cursor_plan_paced(
                 &mut self.codex_page,
                 sampled_scan::codex_cursor::Limits::current(),

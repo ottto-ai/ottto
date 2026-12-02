@@ -12,8 +12,8 @@
 //! were already sealed under the same method id.
 
 use crate::table_format::{
-    arena_key, hash, slot, stored_matches, tag, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC,
-    O200K_PATTERN, O200K_PATTERN_LINEAR, RANK_MASK, SLOT_BYTES,
+    arena_key, hash, slot, Table, EMPTY, FORMAT, HASH, HEADER_BYTES, MAGIC, O200K_PATTERN,
+    O200K_PATTERN_LINEAR, RANK_MASK, SLOT_BYTES,
 };
 use sha2::Digest as _;
 use std::path::Path;
@@ -94,25 +94,12 @@ pub(crate) fn generate(out_dir: &Path) {
     }
     table.extend_from_slice(&arena);
     // Round trip: every token is found again at its own rank.
-    let word = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
-    let offsets_at = HEADER_BYTES + slots * SLOT_BYTES;
+    let reader = Table::open(&table).expect("generated o200k table is valid");
     for (rank, bytes) in &tokens {
-        let h = hash(bytes);
-        let mut at = (h as usize) & (slots - 1);
-        loop {
-            let found = word(HEADER_BYTES + at * SLOT_BYTES);
-            assert_ne!(found, EMPTY, "rank {rank} lost from the table");
-            let found_rank = found & RANK_MASK;
-            if found & !RANK_MASK == tag(h) {
-                let start = word(offsets_at + found_rank as usize * 4) as usize;
-                let end = word(offsets_at + found_rank as usize * 4 + 4) as usize;
-                if stored_matches(&arena[start..end], start, bytes) {
-                    assert_eq!(found_rank, *rank, "token bytes map to one rank");
-                    break;
-                }
-            }
-            at = (at + 1) & (slots - 1);
-        }
+        let Some(found_rank) = reader.rank(bytes) else {
+            panic!("rank {rank} lost from the table");
+        };
+        assert_eq!(found_rank, *rank, "token bytes map to one rank");
     }
     let digest = sha2::Sha256::digest(&table)
         .iter()

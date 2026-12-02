@@ -303,7 +303,6 @@ fn the_shipped_selections_reuse_stored_state() {
     assert!(!late_evidence(CandidateParseReason::TranscriptChanged));
     for reason in [
         CandidateParseReason::NewFile,
-        CandidateParseReason::UploadContext,
         CandidateParseReason::BodyWitnessAdoption,
     ] {
         assert!(!reuses_stored(Some(reason), false), "{reason:?}");
@@ -312,10 +311,6 @@ fn the_shipped_selections_reuse_stored_state() {
     // `TranscriptChanged`: the grown file is an append and continues.
     assert!(reuses_stored(
         Some(CandidateParseReason::ActivityOrQuarantineRetry),
-        true
-    ));
-    assert!(!reuses_stored(
-        Some(CandidateParseReason::UploadContext),
         true
     ));
     assert!(!reuses_stored(Some(CandidateParseReason::NewFile), true));

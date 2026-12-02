@@ -16,7 +16,7 @@ use ottto_protocol::{
     AgentProviderImpactQuery, AgentRecommendationsQuery, AgentSessionsQuery, CliError,
     CliErrorCode, CliErrorResponse, DiagnosticsUploadApproval, LocalControlCommand,
     LocalControlRequest, LocalControlResponse, RedactedValue, SourceKind,
-    LOCAL_CONTROL_PROTOCOL_VERSION,
+    CLOUD_CONNECT_MAX_TIMEOUT_MS, LOCAL_CONTROL_PROTOCOL_VERSION,
 };
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -2360,7 +2360,7 @@ fn local_command(command: Command) -> LocalControlCommand {
             },
             CloudCommand::Cancel(args) => LocalControlCommand::CloudConnectCancel {
                 attempt_id: args.attempt,
-                timeout_ms: 90_000,
+                timeout_ms: CLOUD_CONNECT_MAX_TIMEOUT_MS,
             },
         },
         Command::Sessions(args) => LocalControlCommand::AgentSessions {

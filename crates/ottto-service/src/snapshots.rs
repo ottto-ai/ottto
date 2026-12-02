@@ -373,8 +373,7 @@ pub(crate) use wire::{
     declares_usage_decrease_hold_ack, CLAUDE_ACCOUNT_WITHHELD_INCOMPLETE_REQUEST_EVIDENCE,
     CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS, CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS,
     MAX_SEMANTIC_ENVELOPE_BYTES, MAX_SESSION_ARTIFACT_VALUE_CHARS, MAX_SNAPSHOT_BATCH_WIRE_BYTES,
-    MAX_SNAPSHOT_ITEM_CLEAR_WIRE_BYTES, MAX_SNAPSHOT_ITEM_WIRE_BYTES,
-    MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
+    MAX_SNAPSHOT_ITEM_WIRE_BYTES, MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
     SNAPSHOT_REVISION_V2_CONTRACT_VERSION, SNAPSHOT_SEMANTIC_CONTRACT_VERSION,
 };
 use wire::{
@@ -519,7 +518,6 @@ pub struct SnapshotSourceManifest {
 pub(crate) struct CensusStatus {
     pub pending_work: bool,
     pub retryable_problem: bool,
-    pub transport_reservation_refused: bool,
     pub state_loader_failed: bool,
     pub reconciliation_incomplete: bool,
     pub retry_attempt: u8,
@@ -2003,7 +2001,7 @@ impl crate::heap_layout_bound::HeapLayoutBound for fn(&Value, &mut SnapshotAccum
 crate::heap_layout_bound::unit_enum!(true;
     CandidateDecision: Skip | Migrate | Parse | ReconcileLegacy;
     CandidateParseReason: TerminalDisposition | NewFile | AuthorityQuarantine
-        | BodyWitnessAdoption | UploadContext | ActivityOrQuarantineRetry | TranscriptChanged
+        | BodyWitnessAdoption | ActivityOrQuarantineRetry | TranscriptChanged
         | CodexCapture | UnknownOutcome | LegacyActivity | LegacyIdentity | Rearmed
         | SourceChanged | ForcedFamily;
     ClaudeCompactionKind: LegacySummary | CurrentBoundary;

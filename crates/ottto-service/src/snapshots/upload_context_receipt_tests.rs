@@ -196,7 +196,6 @@ impl Fixture {
         RearmCounts {
             files,
             bytes,
-            local_bytes: self.index.context_read_counts.local_bytes,
             ..RearmCounts::default()
         }
     }
@@ -592,7 +591,6 @@ fn claude_held_family_backoff_reads_zero_bytes_over_three_relists() {
 #[test]
 fn upload_context_receipt_survives_restart() {
     let mut f = Fixture::new(SnapshotSource::Codex);
-    let size = fs::metadata(&f.path).unwrap().len();
     let counts = f.adopt();
     assert_eq!(counts.files, 1);
     assert_eq!(
@@ -606,7 +604,6 @@ fn upload_context_receipt_survives_restart() {
             .sum::<u64>(),
         "wire item bytes, not native file length"
     );
-    assert!(counts.local_bytes <= size);
     let saved_path = f._scratch.join("restart-index.json");
     f.index.save_fixture(&saved_path).unwrap();
     f.index = ScanIndex::load(&saved_path).unwrap();
@@ -1173,9 +1170,18 @@ fn real_uploader_context_change_resends_identical_body_only_on_a_later_read() {
     }
 }
 
-fn uploader_group(f: &mut Fixture, count: usize) -> Vec<SnapshotItem> {
+fn uploader_group(
+    f: &mut Fixture,
+    count: usize,
+    policy: SnapshotUploadPolicy,
+) -> Vec<SnapshotItem> {
     let (mut scan, _) = f.walk(false);
-    let template = scan.snapshots[0].clone();
+    let mut template = scan.snapshots[0].clone();
+    if !policy.workspace() {
+        let label = "Synthetic visible workspace";
+        template.workspace_display_label = Some(label.into());
+        assert_eq!(json!(template)["workspace_display_label"], label);
+    }
     scan.snapshots = (0..count)
         .map(|n| {
             let mut item = template.clone();
@@ -1183,6 +1189,7 @@ fn uploader_group(f: &mut Fixture, count: usize) -> Vec<SnapshotItem> {
             item
         })
         .collect();
+    apply_upload_policy(f.source, &mut scan.snapshots, policy);
     finalize_scan_after_policy(f.source, &mut scan, &mut f.index);
     scan.snapshots
 }
@@ -1190,7 +1197,7 @@ fn uploader_group(f: &mut Fixture, count: usize) -> Vec<SnapshotItem> {
 fn real_uploader_restart_mid_context_catchup_never_resends_reacked_entities() {
     let mut f = Fixture::new(SnapshotSource::ClaudeCode);
     let empty = f.index.clone();
-    let items = uploader_group(&mut f, 51);
+    let items = uploader_group(&mut f, 51, SnapshotUploadPolicy::default());
     f.uploader.activate(f.source, "d".repeat(64), &mut f.index);
     assert_eq!(
         f.uploader
@@ -1242,7 +1249,7 @@ fn real_uploader_restart_mid_context_catchup_never_resends_reacked_entities() {
 fn real_uploader_same_context_transport_retry_has_zero_context_resends() {
     let mut f = Fixture::new(SnapshotSource::ClaudeCode);
     let previous = f.index.clone();
-    let items = uploader_group(&mut f, 51);
+    let items = uploader_group(&mut f, 51, SnapshotUploadPolicy::default());
     f.uploader.activate(f.source, "d".repeat(64), &mut f.index);
     f.uploader.fail_after = Some(1);
     assert!(f
@@ -1809,7 +1816,7 @@ fn real_uploader_context_catchup_spends_only_budget_left_after_new_usage() {
     for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
         let mut f = Fixture::new(source);
         let empty = f.index.clone();
-        let old = uploader_group(&mut f, 3);
+        let old = uploader_group(&mut f, 3, SnapshotUploadPolicy::default());
         f.uploader.activate(source, "d".repeat(64), &mut f.index);
         f.uploader.send(source, &mut f.index, &empty, &old).unwrap();
         let previous = f.index.clone();
@@ -1888,11 +1895,19 @@ fn real_uploader_context_catchup_spends_only_budget_left_after_new_usage() {
 /// unchanged body exactly once, so the money totals are unchanged.
 #[test]
 fn split_context_ack_set_receipts_after_every_body_and_keeps_money_totals() {
-    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+    let policies = [
+        SnapshotUploadPolicy::default(),
+        SnapshotUploadPolicy::MOST_PRIVATE,
+    ];
+    for (source, policy) in [SnapshotSource::ClaudeCode, SnapshotSource::Codex]
+        .into_iter()
+        .flat_map(|source| policies.map(|policy| (source, policy)))
+    {
         let mut f = Fixture::new(source);
+        f.uploader
+            .activate_like_prepare(source, &mut f.index, policy, None, false);
         let empty = f.index.clone();
-        let items = uploader_group(&mut f, 2);
-        f.uploader.activate(source, "d".repeat(64), &mut f.index);
+        let items = uploader_group(&mut f, 2, policy);
         assert_eq!(
             f.uploader
                 .send(source, &mut f.index, &empty, &items)
@@ -1902,7 +1917,12 @@ fn split_context_ack_set_receipts_after_every_body_and_keeps_money_totals() {
         );
         let key = f.key();
         let previous = f.index.clone();
-        f.index.activate_file_upload_context(source, "e".repeat(64));
+        let old_receipt = f.entry().upload_context_receipt.clone().unwrap();
+        // Keep sharing policy fixed and change only a delivery capability.
+        f.uploader
+            .activate_like_prepare(source, &mut f.index, policy, None, true);
+        let context = f.index.active_upload_context_fingerprint.clone().unwrap();
+        assert!(f.index.file_upload_context_requires_adoption(&key));
         // Room for exactly one body, including separators and the array reserve.
         let one_body = items
             .iter()
@@ -1911,7 +1931,7 @@ fn split_context_ack_set_receipts_after_every_body_and_keeps_money_totals() {
             .unwrap();
         let mut sent = Vec::new();
         for pass in 0..2u64 {
-            f.uploader.activate(source, "e".repeat(64), &mut f.index);
+            f.uploader.activate(source, context.clone(), &mut f.index);
             if pass == 0 {
                 f.uploader.set_byte_allowance(one_body);
             }
@@ -1927,16 +1947,16 @@ fn split_context_ack_set_receipts_after_every_body_and_keeps_money_totals() {
                 .collect::<Vec<_>>();
             assert_eq!(posted.len(), 1, "pass {pass} sends only an unACKed body");
             assert_eq!(files, pass, "the receipt waits for every exact ACK");
-            assert_eq!(
-                f.index.files[&key]
-                    .upload_context_receipt
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.context_fingerprint == "e".repeat(64)),
-                pass == 1
-            );
+            let debt = f.index.file_upload_context_requires_adoption(&key);
+            let receipt = f.entry().upload_context_receipt.as_ref().unwrap();
+            assert_eq!(debt, pass == 0);
+            assert_eq!(receipt == &old_receipt, pass == 0);
+            if !policy.workspace() {
+                assert_eq!(posted[0].get("workspace_display_label"), None);
+            }
             sent.extend(posted);
-            // A crash between batches keeps only the durable ACK ledger.
-            f.uploader.restart(source, &"e".repeat(64));
+            // A crash between ordinary offers keeps only the durable ACK ledger.
+            f.uploader.restart(source, &context);
         }
         let mut expected = items
             .iter()
@@ -2059,7 +2079,6 @@ fn real_scan_context_change_reads_none_of_forty_unproven_files() {
     f.drop_entity_stamps();
     f.cache = Arc::default(); // cold: nothing retained could hide a read
     f.assert_no_read_or_post();
-    assert_eq!(f.index.context_read_counts.files, 0);
     assert_eq!(receipted(&f.index, &"e".repeat(64)), 0);
     assert_eq!(
         receipted(&f.index, &"d".repeat(64)),
@@ -2174,7 +2193,6 @@ fn cursor_resume_reads_no_context_only_census_members() {
             members.iter().all(|path| !per_file.contains_key(path)),
             "no member is read for its context"
         );
-        assert_eq!(f.index.context_read_counts.files, 0);
         assert_eq!(receipted(&f.index, &"e".repeat(64)), 0);
     });
 }
@@ -2244,7 +2262,6 @@ fn real_scan_context_change_reads_only_the_grown_file() {
             BTreeMap::from([(changed.clone(), 1)]),
             "only the grown file reads, once"
         );
-        assert_eq!(f.index.context_read_counts.local_bytes, 0);
         f.uploader.activate(source, "e".repeat(64), &mut f.index);
         let (files, _) = f
             .uploader
@@ -2311,6 +2328,8 @@ fn real_scan_joined_codex_context_change_reads_no_alias() {
     }
 }
 
+/// [behaviour] A changed Codex pair reads and earns ACKs while an unchanged
+/// pair on the same page stays a semantic no-op with its old receipt.
 #[test]
 fn real_scan_ordinary_codex_group_precedes_context_group_under_read_cap() {
     let (root, _) = codex_file_join::tests::counting_v2_fixture();
@@ -2345,14 +2364,6 @@ fn real_scan_ordinary_codex_group_precedes_context_group_under_read_cap() {
     let mut changed = fs::read_to_string(&path).unwrap();
     changed.push(' '); // physical growth forces the joined unit's ordinary read
     fs::write(&path, changed).unwrap();
-    let limit = ["c", "d"]
-        .iter()
-        .map(|name| {
-            fs::metadata(f.root.join(format!("{name}.jsonl")))
-                .unwrap()
-                .len()
-        })
-        .sum();
     f.index
         .activate_file_upload_context(f.source, "e".repeat(64));
     f.drop_entity_stamps();
@@ -2360,34 +2371,27 @@ fn real_scan_ordinary_codex_group_precedes_context_group_under_read_cap() {
     f.index.traversal = None;
     f.cache = Arc::default();
     let previous = f.index.clone();
-    // Select both groups on an ordinary page; the byte cap still fits only
-    // the changed unit. Fewer slots would exercise freshness/fill admission.
-    let ((scan, _), order) =
-        upload::context_read::with_read_limit(limit, || f.walk_with_file_limit(true, 4, false));
-    assert!(
-        order
-            .first()
-            .is_some_and(|path| path.ends_with("c.jsonl") || path.ends_with("d.jsonl")),
-        "changed group reads; the lexically earlier context-only group does not"
-    );
-    assert_eq!(order.len(), 2, "only the changed group's bodies are read");
-    assert_eq!(
-        order.iter().cloned().collect::<BTreeSet<_>>(),
-        [f.root.join("c.jsonl"), f.root.join("d.jsonl")]
-            .into_iter()
-            .collect()
-    );
-    // Both selected groups count as scanned; the context group is a
-    // body-free unchanged decision, not an additional transcript read.
+    let (((scan, _), reads), group_bytes) = terminal_contract_retry::group_body_bytes(|| {
+        terminal_contract_retry::source_acquisitions(|| f.walk_with_file_limit(true, 4, false))
+    });
+    assert_eq!(reads.len(), 1, "one parser for the changed pair: {reads:?}");
+    assert!(reads
+        .keys()
+        .all(|path| [f.root.join("c.jsonl"), f.root.join("d.jsonl")].contains(path)));
+    assert!(group_bytes > 0, "the changed group consumes body bytes");
     assert_eq!(scan.scanned_file_count, 4);
     assert_eq!(scan.semantic_noop_count, 2);
     assert_eq!(f.send_ordering_page(&previous, &scan).0, 2);
     f.cache = Arc::default();
-    // The context-only group never reads for its context.
+    // The unchanged group with delivery debt never reads for its context.
     f.assert_no_read_or_post();
     for name in ["a", "b"] {
         let key = local_index_key(&f.root.join(format!("{name}.jsonl")));
         assert!(f.index.file_upload_context_requires_adoption(&key));
+        assert_eq!(
+            f.index.files[&key].upload_context_receipt,
+            previous.files[&key].upload_context_receipt
+        );
     }
 }
 
@@ -2750,10 +2754,6 @@ fn real_scan_settled_alias_cannot_evict_an_ordinary_singleton_beside_ordinary_gr
                 }
             }
         }
-        assert_eq!(
-            f.index.context_read_counts.local_bytes, 0,
-            "this page has ordinary work and settled metadata, no context catch-up"
-        );
         let first = f.uploader.posts.len();
         f.send_ordering_page(&previous, &scan);
         let posted = f.uploader.posts[first..]
