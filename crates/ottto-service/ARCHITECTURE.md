@@ -117,7 +117,8 @@ file-system hint / periodic listing → select file → read new bytes from save
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
   (about 28 bytes per piece byte, reserved up front) is freed when the count returns. A piece
   is merged only up to 1 MiB (about 28 MiB of scratch); a longer piece fails the count closed
-  (`meter_unavailable`) before anything is reserved for it. A build or pattern failure
+  (`meter_unavailable`) before anything is reserved for it; scratch the allocator refuses
+  fails it the same way (never an abort). A build or pattern failure
   is token-only (`meter_unavailable`). There is no separate archive queue, reservation, pacing or inventory
   population/read-volume limit. A fresh-data page first fills up to half its slots with fresh
   plain rollouts in queue order, so a hinted archive backlog cannot hold recent sessions back;

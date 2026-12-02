@@ -248,7 +248,8 @@ fn counting_without_a_lend_is_unavailable() {
 /// A piece over the 1 MiB merge bound is not counted, and gets no merge
 /// scratch; a piece at the bound counts, the bound applies after the
 /// lookahead is restored, and text of many short pieces is unaffected. Each
-/// count reports its longest piece, a counted one included.
+/// count reports its longest piece, a counted one included. The refusal has
+/// its own counter: `count_failed` stays for overflow alone.
 #[test]
 fn a_piece_over_the_merge_bound_is_not_counted() {
     use crate::local_resource_diagnostics::{
@@ -274,8 +275,13 @@ fn a_piece_over_the_merge_bound_is_not_counted() {
         assert_eq!(count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
     });
     let after = start_token_meter_counts_for_test();
-    assert_eq!(after[5] - before[5], 1, "the refused count failed");
+    assert_eq!(
+        after[5] - before[5],
+        0,
+        "over the bound is not count_failed"
+    );
     assert_eq!(after[10] - before[10], 1, "one piece over the bound");
+    assert_eq!(after[11] - before[11], 0, "no scratch was refused");
     assert_eq!(
         start_token_meter_longest_piece_for_test(),
         (MAX_PIECE_BYTES + 1) as u64
@@ -396,7 +402,7 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
     let mut meter = Meter::build().expect("the meter builds");
     for (name, text, ceiling) in inputs {
         let started = thread_cpu();
-        let counted = meter.count(&text);
+        let counted = meter.count(&text).ok();
         let took = thread_cpu() - started;
         eprintln!(
             "start_token_meter {name}: {} bytes, {:?} tokens, {:?} cpu",
@@ -451,4 +457,13 @@ fn the_shared_fnv1a_keeps_every_stored_hash_byte_identical() {
     assert_eq!(ab, 0x089c_4407_b545_986a);
     assert_eq!(fnv1a_extend(ab, *b"cd"), 0xfc17_9f83_ee07_24dd);
     assert_eq!(fnv1a(b"abcd"), 0xfc17_9f83_ee07_24dd);
+}
+
+/// Scratch the allocator refuses is a `None` (the count fails closed as
+/// `alloc_failed`), never an abort.
+#[test]
+fn refused_scratch_is_none_not_an_abort() {
+    assert!(super::try_vec::<u64>(usize::MAX).is_none());
+    let reserved = super::try_vec::<u32>(8).expect("a small reserve succeeds");
+    assert!(reserved.is_empty() && reserved.capacity() >= 8);
 }

@@ -64,9 +64,10 @@ pub(crate) fn codex_start_sealed(outcome: usize) {
 
 // Start-token meter since the last flush: builds, build microseconds, drops,
 // held milliseconds, build failures, count failures, panics, out of scope,
-// lent at a boundary, alive at a boundary, pieces over the merge bound.
-process_static!(fn with_meter: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11]);
-const METER_KEYS: [&str; 13] = [
+// lent at a boundary, alive at a boundary, pieces over the merge bound,
+// merge scratch the allocator refused.
+process_static!(fn with_meter: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12]);
+const METER_KEYS: [&str; 14] = [
     "builds",
     "build_us",
     "drops",
@@ -78,6 +79,7 @@ const METER_KEYS: [&str; 13] = [
     "lent_at_boundary",
     "alive_at_boundary",
     "piece_over_bound",
+    "alloc_failed",
     "alive_high_water",
     "longest_piece_bytes",
 ];
@@ -124,13 +126,14 @@ pub(crate) fn start_token_meter_event(event: crate::start_token_meter::MeterEven
             MeterEvent::LentAtBoundary => 8,
             MeterEvent::AliveAtBoundary => 9,
             MeterEvent::PieceOverBound => 10,
+            MeterEvent::AllocFailed => 11,
         },
         1,
     );
 }
 
 #[cfg(test)]
-pub(crate) fn start_token_meter_counts_for_test() -> [u64; 11] {
+pub(crate) fn start_token_meter_counts_for_test() -> [u64; 12] {
     with_meter(|counts| std::array::from_fn(|i| counts[i].load(Relaxed)))
 }
 
@@ -169,10 +172,10 @@ pub(super) fn flush() {
     let meter = with_meter(take_counts);
     let high_water = crate::start_token_meter::take_high_water() as u64;
     let longest_piece = with_longest_piece(|longest| longest.swap(0, Relaxed));
-    let mut counts = [0; 13];
-    counts[..11].copy_from_slice(&meter);
-    counts[11] = high_water;
-    counts[12] = longest_piece;
+    let mut counts = [0; 14];
+    counts[..12].copy_from_slice(&meter);
+    counts[12] = high_water;
+    counts[13] = longest_piece;
     emit("start_token_meter", METER_KEYS, counts, false);
 }
 
