@@ -179,6 +179,30 @@ fn future_ledger_is_visible_and_a_compatible_store_clears() {
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
+/// A store that vanishes after a newer-app refusal never clears it into
+/// collection: the latched route holds as an unavailable store, not "newer app".
+#[test]
+fn missing_store_after_a_newer_app_refusal_keeps_the_source_blocked() {
+    let scratch = crate::test_scratch::private_dir("index-health-vanished");
+    let root = scratch.join("index.json");
+    let source = SnapshotSource::Codex;
+    publish_store_for_test(&root, source, 17, StoreVersion::NewerSchema);
+    assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
+    assert!(health::current(source).is_some());
+    let shard = health::shard_transitions(source);
+    for suffix in ["", ".v2.sqlite", ".v2.sqlite-wal", ".v2.sqlite-shm"] {
+        let artifact = scratch.join(format!("index.json{suffix}"));
+        if artifact.exists() {
+            std::fs::remove_file(artifact).unwrap();
+        }
+    }
+    let error = ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap_err();
+    assert!(!health::is_version_refusal(&error));
+    assert!(health::current(source).is_none());
+    assert_eq!(health::shard_transitions(source), shard + 1);
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
 #[test]
 fn set_and_clear_between_status_reads_emit_two_distinct_transition_events() {
     let scratch = crate::test_scratch::private_dir("index-health-coalesced");
