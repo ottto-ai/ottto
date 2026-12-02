@@ -594,7 +594,8 @@ pub(in crate::snapshots) struct ClaudeResponseObservation {
     pub(in crate::snapshots) rule_epoch: u8,
 }
 
-/// The historical Desktop flag still occupies one byte on Response pages.
+/// Retired Desktop request flag: its byte stays on Response pages, decoded
+/// (0 or 1) and dropped, and written as false.
 #[derive(Debug, Clone)]
 struct RetiredDesktopRequest;
 

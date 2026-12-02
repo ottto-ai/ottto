@@ -9,7 +9,6 @@ const W0_DIR: &str = "../../fixtures/session-identity";
 /// The login `complete_api_row` reports by default.
 const OWNER_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const D64: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-const LOGIN_A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 
 fn w0_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
