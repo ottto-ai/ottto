@@ -374,17 +374,22 @@ fn incomplete_census_group_cannot_escape_as_a_partially_hydrated_graph() {
     }
 }
 
-/// [money] A native census row that does not decode (a number past every
-/// integer type, as a hostile writer would store it) refuses the whole graph:
-/// it is never skipped and counted as absent. The same row re-put unchanged
-/// still hydrates, so the refusal is the value's.
+/// [money] A census row the record decoder refuses never counts. A stored
+/// row that is valid JSON but not a census record (a fractional count)
+/// refuses the whole load, never skipped as absent. A number past every
+/// integer type (1e400) cannot even be committed: the save's path check
+/// refuses it, and the committed census reloads whole. The same row re-put
+/// unchanged still hydrates, so each refusal is the value's.
 #[test]
 fn undecodable_native_census_row_refuses_the_load() {
-    let (_scratch, mut db) = Scratch::store();
+    if !crate::test_isolation::run_here() {
+        return;
+    }
     let index = fixture();
     assert!(index.claude_request_census.records().next().is_some());
-    commit_populate(&mut db, &index);
-    for (generation, hostile) in [(1, false), (2, true)] {
+    for fault in ["", "\"r\":1.5,", "\"r\":1e400,"] {
+        let (_scratch, mut db) = Scratch::live_store();
+        commit_populate(&mut db, &index);
         let mut tx = db.begin(TxnMode::Write).unwrap();
         let rows = tx
             .scan_kind(&RecordKind::parse("file.census").unwrap(), None, 2)
@@ -399,32 +404,30 @@ fn undecodable_native_census_row_refuses_the_load() {
         }
         assert_eq!(members.len(), 1, "one census member row");
         let (header, json) = members.pop().unwrap();
-        let value = if hostile {
-            let json = String::from_utf8(json).unwrap();
-            json.replacen('{', "{\"r\":1e400,", 1).into_bytes()
-        } else {
-            json
-        };
+        let json = String::from_utf8(json).unwrap();
+        let value = json.replacen('{', &format!("{{{fault}"), 1);
         tx.put(RowInput {
             key: &header.key,
             fixed: &header.fixed,
             value_version: header.value_version,
-            value: &value,
+            value: value.as_bytes(),
         })
         .unwrap();
-        assert_eq!(
-            tx.commit(generation, generation + 1),
-            DurableCommitOutcome::Committed(generation + 1)
-        );
+        let committed = tx.commit(1, 2);
         let loaded = hydrate(&mut db, Scratch::binding());
-        if hostile {
-            assert!(
-                loaded.is_err(),
-                "an undecodable census row refuses the load"
-            );
+        if fault.contains("1e400") {
+            assert_eq!(committed, DurableCommitOutcome::NotPublished, "{fault}");
+        } else {
+            assert_eq!(committed, DurableCommitOutcome::Committed(2), "{fault}");
+        }
+        if fault.contains("1.5") {
+            assert!(loaded.is_err(), "{fault}: the load refuses");
         } else {
             let (restored, _) = loaded.unwrap();
-            assert_eq!(restored.claude_request_census, index.claude_request_census);
+            assert_eq!(
+                restored.claude_request_census, index.claude_request_census,
+                "{fault}"
+            );
         }
     }
 }
