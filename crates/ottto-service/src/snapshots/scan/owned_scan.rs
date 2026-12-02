@@ -428,7 +428,6 @@ pub(crate) struct OwnedSourceScan {
     pub(in crate::snapshots) semantic_noop_count: usize,
     /// This page's resident charge, history-upgrade budget and gate diagnostics.
     pub(in crate::snapshots) history_upgrade: HistoryPage,
-    pub(in crate::snapshots) context_read_budget: upload::context_read::Budget,
     pub(in crate::snapshots) residue_index_keys: BTreeSet<String>,
     pub(in crate::snapshots) newer_build_held: BTreeSet<String>,
     pub(in crate::snapshots) settled_residue_index_keys: BTreeSet<String>,
@@ -611,14 +610,13 @@ impl OwnedSourceScan {
     /// Performs no selection, inventory read or traversal update.
     pub(crate) fn new_continuation(
         roots: &[PathBuf],
-        mut owned_index: ScanIndex,
+        owned_index: ScanIndex,
         collected_at: &str,
         requested_backfill_window_days: u64,
         file_limit: usize,
         ordinary_equivalent: Option<std::time::Duration>,
         mut evidence: Option<CodexContinuationEvidence>,
     ) -> Self {
-        owned_index.context_read_counts = Default::default();
         let codex_title_metadata = evidence
             .as_mut()
             .map(|e| std::mem::take(&mut e.codex))
@@ -660,7 +658,6 @@ impl OwnedSourceScan {
             scanned_session_count: 0,
             semantic_noop_count: 0,
             history_upgrade: HistoryPage::with_twin_groups(Default::default(), BTreeSet::new()),
-            context_read_budget: upload::context_read::Budget::new(SnapshotSource::Codex),
             residue_index_keys: Default::default(),
             newer_build_held: Default::default(),
             settled_residue_index_keys: Default::default(),
@@ -762,7 +759,6 @@ impl OwnedSourceScan {
                 .withheld_memo
                 .retain_held(&index.claude_account_deferred_holds);
         }
-        index.context_read_counts = Default::default();
         index.activate_quarantine_witness(source);
         let backfill_window_days = effective_backfill_window_days(requested_backfill_window_days);
         let codex_title_metadata = if source == SnapshotSource::Codex {
@@ -1464,9 +1460,6 @@ impl OwnedSourceScan {
             &claude_twin_schedule,
         );
 
-        // Only pure context debt moves behind ordinary work. Preserve relative
-        // order of all authority, recovery, new and changed family members.
-        identified_candidates.sort_by_cached_key(|candidate| index.context_only_read(candidate));
         let codex_join_inventory =
             (source == SnapshotSource::Codex && !identified_candidates.is_empty()).then(|| {
                 let traversal = index
@@ -1524,7 +1517,6 @@ impl OwnedSourceScan {
                 claude_queued_family_deferred_paths,
             )
             .with_forced_pending(forced_pending_entries),
-            context_read_budget: upload::context_read::Budget::new(source),
             residue_index_keys,
             newer_build_held: BTreeSet::new(),
             settled_residue_index_keys,

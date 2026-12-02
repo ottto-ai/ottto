@@ -967,16 +967,12 @@ pub(super) fn prepare_sync_source_inner(
     continuation::observe(source, &upload_context, upload_policy);
     activate_source_upload_context(source, upload_context, &mut index, &mut upload_progress);
     index.set_copy_prefix_base_upload_context(claude.then_some(base_upload_context));
-    index.note_upload_context_inputs(
-        source,
-        crate::snapshots::UploadContextInputs::new(
-            &policy_bytes,
-            checkpoint_namespace.as_deref(),
-            cache_observations_enabled,
-            claude,
-        ),
-        upload_policy,
-    );
+    index.note_upload_context_inputs(crate::snapshots::UploadContextInputs::new(
+        &policy_bytes,
+        checkpoint_namespace.as_deref(),
+        cache_observations_enabled,
+        claude,
+    ));
     // Read before this cycle's replay claims a generation in the upload
     // ledger: only a generation an earlier cycle left there is evidence.
     let prior_claude_history = (source == SnapshotSource::ClaudeCode).then(|| {
