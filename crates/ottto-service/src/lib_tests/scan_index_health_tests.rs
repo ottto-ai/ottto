@@ -1,3 +1,4 @@
+use crate::snapshots::e2_pipeline_scan_fixture::{publish_store_for_test, StoreVersion};
 use crate::snapshots::{scan_index_health as health, ScanIndex, SnapshotSource};
 
 #[test]
@@ -11,8 +12,8 @@ fn future_root_marks_only_that_source_not_collecting_and_good_load_clears() {
         let root = scratch.join("index.json");
         let transcript = scratch.join("synthetic.jsonl");
         std::fs::write(&transcript, b"synthetic transcript\n").unwrap();
-        let future = br#"{"schema_version":65535,"generation":17,"files":{}}"#;
-        std::fs::write(&root, future).unwrap();
+        publish_store_for_test(&root, source, 17, StoreVersion::NewerSchema);
+        let future = std::fs::read(&root).unwrap();
         let daemon = daemon().with_account(account("fixture_user", "fixture@example.invalid"));
         {
             let mut state = daemon.state().unwrap();
@@ -106,8 +107,7 @@ fn future_root_marks_only_that_source_not_collecting_and_good_load_clears() {
         assert_eq!(std::fs::read(&root).unwrap(), future);
         // Replace the synthetic future root with a valid root; the very first
         // successful load clears before any later transcript read/scan success.
-        let mut valid = ScanIndex::default();
-        std::fs::write(&root, serde_json::to_vec(&valid).unwrap()).unwrap();
+        publish_store_for_test(&root, source, 1, StoreVersion::Current);
         ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
         assert!(health::current(source).is_none());
         assert_eq!(health::transitions(source), before + 2);
@@ -154,36 +154,27 @@ fn future_root_marks_only_that_source_not_collecting_and_good_load_clears() {
         // No transcript was opened by either failed acquisition attempt.
         assert_eq!(file_reads, 0);
         assert_eq!(bytes_read, 0);
-        valid.generation = 20;
-        std::fs::write(&root, serde_json::to_vec(&valid).unwrap()).unwrap();
+        publish_store_for_test(&root, source, 20, StoreVersion::Current);
         ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
         assert_eq!(health::transitions(source), before + 2);
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }
 
+/// A damaged store is a shard refusal, not "newer app"; that case is
+/// `damaged_native_scan_index_projects_a_source_blocker`.
 #[test]
-fn future_ledger_is_visible_but_io_and_strict_shape_errors_do_not_claim_newer_app() {
+fn future_ledger_is_visible_and_a_compatible_store_clears() {
     let scratch = crate::test_scratch::private_dir("index-ledger-health");
     let root = scratch.join("index.json");
     let source = SnapshotSource::Codex;
-    std::fs::write(&root, br#"{"schema_version":2,"generation":7,"files":{},"accepted_snapshot_fingerprint_ledger_version":255}"#).unwrap();
+    publish_store_for_test(&root, source, 7, StoreVersion::NewerLedger);
+    let future = std::fs::read(&root).unwrap();
     assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
     assert!(health::current(source).is_some());
-    assert_eq!(std::fs::read(&root).unwrap(), br#"{"schema_version":2,"generation":7,"files":{},"accepted_snapshot_fingerprint_ledger_version":255}"#);
-    let changed = health::transitions(source);
-    std::fs::remove_file(&root).unwrap();
-    // Missing/default is not the compatible root required to clear a refusal.
+    assert_eq!(std::fs::read(&root).unwrap(), future);
+    publish_store_for_test(&root, source, 1, StoreVersion::Current);
     ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
-    assert!(health::current(source).is_some());
-    std::fs::write(&root, b"{}").unwrap();
-    assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
-    assert_eq!(health::transitions(source), changed);
-    std::fs::write(&root, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-    ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
-    assert!(health::current(source).is_none());
-    std::fs::write(&root, b"{}").unwrap();
-    assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
     assert!(health::current(source).is_none());
     std::fs::remove_dir_all(scratch).unwrap();
 }
@@ -201,13 +192,9 @@ fn set_and_clear_between_status_reads_emit_two_distinct_transition_events() {
         .canonical_health
         .unwrap()
         .projection_revision;
-    std::fs::write(
-        &root,
-        br#"{"schema_version":65535,"generation":17,"files":{}}"#,
-    )
-    .unwrap();
+    publish_store_for_test(&root, source, 17, StoreVersion::NewerSchema);
     assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
-    std::fs::write(&root, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
+    publish_store_for_test(&root, source, 1, StoreVersion::Current);
     ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
     let status = daemon.status(TOKEN).unwrap();
     let events = status
@@ -230,11 +217,7 @@ fn set_and_clear_between_status_reads_emit_two_distinct_transition_events() {
 fn refusal_is_visible_before_the_first_legacy_source_row_exists() {
     let scratch = crate::test_scratch::private_dir("index-health-unseeded");
     let root = scratch.join("index.json");
-    std::fs::write(
-        &root,
-        br#"{"schema_version":65535,"generation":17,"files":{}}"#,
-    )
-    .unwrap();
+    publish_store_for_test(&root, SnapshotSource::Pi, 17, StoreVersion::NewerSchema);
     let daemon = daemon().with_account(account("fixture_user", "fixture@example.invalid"));
     assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, SnapshotSource::Pi).is_err());
     let status = daemon.status(TOKEN).unwrap();

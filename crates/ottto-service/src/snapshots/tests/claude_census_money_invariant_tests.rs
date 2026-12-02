@@ -36,16 +36,19 @@ fn money_census_round_trip(census: &ClaudeRequestCensus) -> ClaudeRequestCensus 
         .clone()
 }
 
-/// Seed the typed projection through the native store.
+/// Round-trip the typed projection through the native store. The store goes
+/// with this scope, so the caller gets the loaded graph with no route.
 fn money_load_edited(index: &ScanIndex, edit: impl FnOnce(&mut serde_json::Value)) -> ScanIndex {
     let mut json = serde_json::to_value(index).expect("index json");
     edit(&mut json);
     let scratch = crate::test_scratch::ScratchDir::new("money-census-edited");
     let path = scratch.join("index.json");
-    e2_pipeline_scan_fixture::replace_index_for_test(
+    let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(
         &serde_json::from_value(json).expect("typed fixture index"),
         &path,
-    )
+    );
+    e2_pipeline_scan_fixture::detach_route_for_test(&mut loaded);
+    loaded
 }
 
 fn money_decode_one(record: serde_json::Value) -> Option<ClaudeRequestCensusRecord> {

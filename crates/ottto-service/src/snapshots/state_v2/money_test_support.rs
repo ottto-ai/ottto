@@ -264,7 +264,8 @@ pub(crate) fn publish_fixture_at_generation(
     })
 }
 
-/// Publish synthetic rows before exercising load, including expected refusals.
+/// Publish synthetic rows at exactly `generation` (the import commits from the
+/// one before it) without loading them, so expected refusals stay observable.
 pub(in super::super) fn write_index_fixture(
     index: &ScanIndex,
     path: &Path,
@@ -278,9 +279,10 @@ pub(in super::super) fn write_index_fixture(
         binding: binding.clone(),
         fence_generation: generation,
     };
+    let prior = generation.saturating_sub(1);
     let mut db = sqlite::Sqlite::create_import(&fence::sibling(path, ".v2.sqlite.import")).unwrap();
     db.control("identity", &identity).unwrap();
-    db.control("generation", &index.generation).unwrap();
+    db.control("generation", &prior).unwrap();
     let mut cx = KindCx::default();
     cx.binding = Some(binding);
     let mut tx = db.begin(TxnMode::Write).unwrap();
@@ -296,8 +298,8 @@ pub(in super::super) fn write_index_fixture(
         .unwrap();
     }
     assert_eq!(
-        tx.commit(index.generation, identity.fence_generation),
-        DurableCommitOutcome::Committed(identity.fence_generation)
+        tx.commit(prior, generation),
+        DurableCommitOutcome::Committed(generation)
     );
     db.finish_import().unwrap();
     ottto_core::write_owner_only_file_atomic(

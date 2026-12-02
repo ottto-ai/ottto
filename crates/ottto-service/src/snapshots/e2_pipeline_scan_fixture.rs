@@ -220,7 +220,41 @@ pub(crate) fn load_source_for_test(
 
 /// Replace fixture custody while preserving its graph generation (fresh fixtures start at one).
 pub(crate) fn replace_index_for_test(index: &ScanIndex, path: &Path) -> ScanIndex {
-    seed_index_at_generation(index, path, Some(index.generation.max(1)))
+    seed_index_at_generation(index, path, index.generation.max(1))
+}
+
+/// The persisted version a synthetic store carries.
+pub(crate) enum StoreVersion {
+    Current,
+    /// A schema only a newer app can read.
+    NewerSchema,
+    /// An accepted-ledger version only a newer app can read.
+    NewerLedger,
+}
+
+/// Publish an empty `source` store at `path` and `generation` without loading
+/// it, so the load under test sees its version first.
+pub(crate) fn publish_store_for_test(
+    path: &Path,
+    source: SnapshotSource,
+    generation: u64,
+    version: StoreVersion,
+) {
+    let mut index = ScanIndex::default();
+    match version {
+        StoreVersion::Current => {}
+        StoreVersion::NewerSchema => index.schema_version = u16::MAX,
+        StoreVersion::NewerLedger => index.accepted_snapshot_fingerprint_ledger_version = u8::MAX,
+    }
+    bind_source_for_test(path, source);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    state_v2::erase_published(path);
+    state_v2::money_test_support::write_index_fixture(
+        &index,
+        path,
+        &Default::default(),
+        generation,
+    );
 }
 
 /// Put an exact raw slot into synthetic native custody for hydration.
@@ -245,19 +279,16 @@ pub(crate) fn seed_file_fault(
 
 /// Install fixture state through the native mapper.
 pub(crate) fn seed_index_for_test(index: &ScanIndex, path: &Path) -> ScanIndex {
-    seed_index_at_generation(index, path, None)
+    seed_index_at_generation(index, path, index.generation + 1)
 }
 
-fn seed_index_at_generation(index: &ScanIndex, path: &Path, generation: Option<u64>) -> ScanIndex {
+fn seed_index_at_generation(index: &ScanIndex, path: &Path, generation: u64) -> ScanIndex {
     bind_input_for_test(index, path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let retained = state_v2::money_test_support::FixtureProgress::capture(path);
     state_v2::erase_published(path);
     let loaded = state_v2::money_test_support::publish_fixture_at_generation(
-        index,
-        path,
-        &retained,
-        generation.unwrap_or(index.generation + 1),
+        index, path, &retained, generation,
     );
     assert!(
         state_v2::money_test_support::FixtureProgress::capture(path) == retained,

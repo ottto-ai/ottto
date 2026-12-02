@@ -38,6 +38,8 @@ pub(crate) use runtime::{
     close_removed_routes_for_test, cold_close_for_test, release_collection_page_limit_for_test,
 };
 pub(super) mod telemetry;
+#[cfg(test)]
+pub(super) use runtime::erase_published;
 #[cfg(any(test, target_os = "macos"))]
 pub(super) use runtime::invalidate_tree;
 pub(crate) use runtime::BaselineRelease;
@@ -46,8 +48,6 @@ pub(super) use runtime::{
     collection_page_limit, guard_external, idle, load_locked, published, recovery_save_guard,
     runtime_path, save_locked,
 };
-#[cfg(test)]
-pub(super) use runtime::erase_published;
 mod catalogue;
 mod codec;
 
