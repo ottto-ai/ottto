@@ -81,25 +81,131 @@ pub(crate) fn slot(rank: u32, h: u64) -> u32 {
     tag(h) | rank
 }
 
+/// An in-place reader for a validated rank table.
+#[derive(Clone, Copy)]
+pub(crate) struct Table<'a> {
+    slots: &'a [u8],
+    offsets: &'a [u8],
+    arena: &'a [u8],
+    mask: usize,
+}
+
+pub(crate) fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+impl<'a> Table<'a> {
+    /// The header, the sizes and every slot are checked, so lookups after
+    /// this never index out of bounds. A mismatch is `None`, never a panic.
+    pub(crate) fn open(table: &'a [u8]) -> Option<Self> {
+        if table.get(..4)? != MAGIC || le_u32(table, 4)? != FORMAT || le_u32(table, 8)? != HASH {
+            return None;
+        }
+        let ranks = le_u32(table, 12)? as usize;
+        let slot_count = le_u32(table, 16)? as usize;
+        let arena_len = le_u32(table, 20)? as usize;
+        if !slot_count.is_power_of_two() || slot_count <= ranks {
+            return None;
+        }
+        if ranks > RANK_MASK as usize {
+            return None;
+        }
+        let slots_end = HEADER_BYTES.checked_add(slot_count.checked_mul(SLOT_BYTES)?)?;
+        let offsets_end = slots_end.checked_add(ranks.checked_add(1)?.checked_mul(4)?)?;
+        if offsets_end.checked_add(arena_len)? != table.len() {
+            return None;
+        }
+        let this = Self {
+            slots: &table[HEADER_BYTES..slots_end],
+            offsets: &table[slots_end..offsets_end],
+            arena: &table[offsets_end..],
+            mask: slot_count - 1,
+        };
+        // Offsets rise strictly (no empty token) and end at the arena's end.
+        let mut last = le_u32(this.offsets, 0)?;
+        if last != 0 {
+            return None;
+        }
+        for rank in 1..=ranks {
+            let offset = le_u32(this.offsets, rank * 4)?;
+            if offset <= last {
+                return None;
+            }
+            last = offset;
+        }
+        if last as usize != arena_len {
+            return None;
+        }
+        // As many occupied slots as ranks, all in range, so free slots remain
+        // and a probe always ends. (That every rank is present once is the
+        // build's round trip and pinned digest, not checked here.)
+        let mut occupied = 0usize;
+        for at in 0..slot_count {
+            let word = le_u32(this.slots, at * SLOT_BYTES)?;
+            if word == EMPTY {
+                continue;
+            }
+            if (word & RANK_MASK) as usize >= ranks {
+                return None;
+            }
+            occupied += 1;
+        }
+        if occupied != ranks {
+            return None;
+        }
+        Some(this)
+    }
+
+    /// The arena offset and stored (transformed) bytes of one rank (bounds
+    /// checked at `open`).
+    pub(crate) fn stored_token(&self, rank: u32) -> Option<(usize, &'a [u8])> {
+        let at = rank as usize * 4;
+        let start = le_u32(self.offsets, at)? as usize;
+        let end = le_u32(self.offsets, at + 4)? as usize;
+        Some((start, self.arena.get(start..end)?))
+    }
+
+    /// The rank of exactly these bytes, if they are one token.
+    pub(crate) fn rank(&self, bytes: &[u8]) -> Option<u32> {
+        let h = hash(bytes);
+        let want = tag(h);
+        let mut at = (h as usize) & self.mask;
+        loop {
+            let word = le_u32(self.slots, at * SLOT_BYTES)?;
+            if word == EMPTY {
+                return None;
+            }
+            if word & !RANK_MASK == want {
+                let rank = word & RANK_MASK;
+                let (start, stored) = self.stored_token(rank)?;
+                if stored_matches(stored, start, bytes) {
+                    return Some(rank);
+                }
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+}
+
+macro_rules! o200k_pattern {
+    ($lookahead:literal) => {
+        concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+            r"\p{N}{1,3}|",
+            r" ?[^\s\p{L}\p{N}]+[\r\n/]*|",
+            r"\s*[\r\n]+|",
+            $lookahead,
+            r"\s+",
+        )
+    };
+}
+
 /// The o200k_base pre-tokenizer pattern (tiktoken `o200k_base`), unchanged.
 /// The meter runs [`O200K_PATTERN_LINEAR`] instead; see there. `build.rs`
 /// and the tests check the two against each other and tiktoken-rs.
 #[allow(dead_code, reason = "read by build.rs and the tests only")]
-pub(crate) const O200K_PATTERN: &str = concat!(
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"\p{N}{1,3}",
-    "|",
-    r" ?[^\s\p{L}\p{N}]+[\r\n/]*",
-    "|",
-    r"\s*[\r\n]+",
-    "|",
-    r"\s+(?!\S)",
-    "|",
-    r"\s+",
-);
+pub(crate) const O200K_PATTERN: &str = o200k_pattern!(r"\s+(?!\S)|");
 
 /// [`O200K_PATTERN`] without its one lookahead alternative, `\s+(?!\S)`, so
 /// a linear engine runs it (a backtracking engine fails on a whitespace run
@@ -107,16 +213,4 @@ pub(crate) const O200K_PATTERN: &str = concat!(
 /// exactly: a whitespace-only match that does not end in a line break and
 /// is followed by more text gives back its last character when it has two
 /// or more (the lookahead form keeps every character but the last).
-pub(crate) const O200K_PATTERN_LINEAR: &str = concat!(
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"\p{N}{1,3}",
-    "|",
-    r" ?[^\s\p{L}\p{N}]+[\r\n/]*",
-    "|",
-    r"\s*[\r\n]+",
-    "|",
-    r"\s+",
-);
+pub(crate) const O200K_PATTERN_LINEAR: &str = o200k_pattern!("");

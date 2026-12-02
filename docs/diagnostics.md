@@ -254,8 +254,8 @@ pass:
 - `codex_start_sealed`: starts sealed, by outcome (`group`, or the
   `start_tokens_unavailable` reason);
 - `codex_start_rederived`: Full reads of a start this build sealed before:
-  `same`, `differs` (same opening, another outcome), `meter_reused` (the
-  stored group re-sent after a meter failure), `new_generation` (a different
+  `same`, `differs` (same opening, another outcome), `meter_failed_same_proof`
+  (a meter failure on the same opening), `new_generation` (a different
   opening);
 - `codex_start_restored_v1_full_rederived`: Full reads of a start an earlier
   build began, `kept` or `removed` (its first-request breakdown);
