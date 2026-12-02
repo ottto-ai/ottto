@@ -223,6 +223,22 @@ pub(crate) fn replace_index_for_test(index: &ScanIndex, path: &Path) -> ScanInde
     seed_index_at_generation(index, path, index.generation.max(1))
 }
 
+/// Publish `index` as `replace_index_for_test` does, without loading it, so
+/// the caller's one load is the only one its counters and containment lines
+/// see (an old saved file was written, then loaded once).
+pub(crate) fn write_index_for_test(index: &ScanIndex, path: &Path) {
+    bind_input_for_test(index, path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    state_v2::erase_published(path);
+    state_v2::money_test_support::write_index_fixture(
+        index,
+        path,
+        &Default::default(),
+        index.generation.max(1),
+    );
+    E2ScanFixture::register_route_for_test(path);
+}
+
 /// The persisted version a synthetic store carries.
 pub(crate) enum StoreVersion {
     Current,

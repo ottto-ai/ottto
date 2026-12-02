@@ -1580,6 +1580,15 @@ mod growth_tests {
             .unwrap();
         fs::remove_dir_all(root).unwrap();
         restored.v2_mut().persistence_v2 = index.v2().persistence_v2.clone();
+        let growth_held = index
+            .decode_holds
+            .v2_entries()
+            .any(|(field, ..)| field == "growth_retention");
+        if index.v2.is_none() && !growth_held {
+            // A v1-only index restarted through the removed whole-file reader,
+            // which kept its generation; the row import commits one past it.
+            restored.generation = index.generation;
+        }
         restored
     }
 

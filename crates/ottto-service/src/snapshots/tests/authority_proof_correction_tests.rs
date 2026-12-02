@@ -282,7 +282,8 @@ fn apc_load_value(scratch: &Path, name: &str, value: &Value) -> (ScanIndex, bool
             );
         }
     }
-    let loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
+    e2_pipeline_scan_fixture::write_index_for_test(&seed, &path);
+    let loaded = ScanIndex::load(&path).expect("load or quarantine");
     let quarantined = !path.exists()
         && fs::read_dir(scratch)
             .unwrap()

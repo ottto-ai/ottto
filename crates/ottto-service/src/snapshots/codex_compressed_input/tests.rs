@@ -1523,7 +1523,12 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         let accepted = crate::snapshot_sync::archive_upload_checkpoint(
             working, &result, &previous, "accept",
         );
-        let checkpoint = fixture(&serde_json::to_vec(&accepted).unwrap(), ".json");
+        let checkpoint = fixture(b"", ".json");
+        fs::remove_file(&checkpoint.0).unwrap();
+        accepted
+            .clone()
+            .save_fixture_for_source(&checkpoint.0, SnapshotSource::Codex)
+            .unwrap();
         index = ScanIndex::load(&checkpoint.0).unwrap();
         assert!(serde_json::to_value(&accepted)
             .unwrap()

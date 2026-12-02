@@ -124,8 +124,9 @@ fn lenient_opaque_holds_refuse_new_cas_then_round_trip_original_slot() {
         let original_slot = raw_slot(&bytes, field, &key);
         let mut seed = working.clone();
         e2_pipeline_scan_fixture::attach_raw_for_test(&mut seed, field, &key, &original_slot);
+        e2_pipeline_scan_fixture::write_index_for_test(&seed, &path);
         let lines_before = scan_index_containment_lines_for_test().len();
-        let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
+        let mut loaded = ScanIndex::load(&path).unwrap();
         let fence = fs::read(&path).unwrap();
         let result = working.save(&path);
         assert!(
