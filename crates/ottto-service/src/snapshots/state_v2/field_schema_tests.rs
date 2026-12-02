@@ -825,17 +825,17 @@ fn retired_path_loads(index: &ScanIndex, kind: &str, path: &str) {
 }
 
 /// Hydrate's transaction: records each key whose value is read, with the
-/// stored length, and refuses writes.
+/// stored length and the number of reads, and refuses writes.
 struct ValueReads<'a> {
     inner: &'a mut dyn Transaction,
-    reads: BTreeMap<RowKey, u64>,
+    reads: BTreeMap<RowKey, (u64, u32)>,
 }
 impl Transaction for ValueReads<'_> {
     fn get(&mut self, key: &RowKey) -> Result<Option<Header>> {
         self.inner.get(key)
     }
     fn read_value(&mut self, h: &Header, out: &mut dyn std::io::Write) -> Result<()> {
-        self.reads.insert(h.key.clone(), h.len);
+        self.reads.entry(h.key.clone()).or_insert((h.len, 0)).1 += 1;
         self.inner.read_value(h, out)
     }
     fn put(&mut self, _: RowInput<'_>) -> Result<Header> {
@@ -901,7 +901,9 @@ impl Transaction for ValueReads<'_> {
 /// counting-root classifier (`kinds_misc::empty_counting_root`): it compares
 /// an exact root's stored bytes with the empty encoding when their lengths
 /// match. That is a byte comparison, not a decode, but a read guard cannot
-/// tell the two apart, so only that root key at that length is allowed.
+/// tell the two apart, so only that root key at that length is allowed, and
+/// only the two classifier reads (retired walk and misc load). A third read of
+/// a retired root is a decode.
 fn hydrate_unread(
     db: &mut sqlite::Sqlite,
     unread: &BTreeSet<RowKey>,
@@ -913,12 +915,12 @@ fn hydrate_unread(
     };
     // Checked before the result: a failed hydrate must not hide a read.
     let hydrated = hydrate_txn(&mut guard, Scratch::binding());
-    let classifier = |key: &RowKey, len: u64| match key {
+    let classifier = |key: &RowKey, (len, count): (u64, u32)| match key {
         RowKey::Record {
             kind,
             key_bytes,
             position: 0,
-        } if key_bytes.is_empty() => matches!(
+        } if key_bytes.is_empty() && count <= 2 => matches!(
             (kind.name(), len),
             ("v1_field.codex_counting_tombstones", 1)
                 | ("v1_field.codex_counting_evicted_legacy", 2)
@@ -928,7 +930,7 @@ fn hydrate_unread(
     let read: Vec<&RowKey> = guard
         .reads
         .iter()
-        .filter(|(key, len)| unread.contains(*key) && !classifier(key, **len))
+        .filter(|(key, read)| unread.contains(*key) && !classifier(key, **read))
         .map(|(key, _)| key)
         .collect();
     assert!(read.is_empty(), "hydrate read retired values: {read:?}");
