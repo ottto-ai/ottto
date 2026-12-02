@@ -383,6 +383,19 @@ fn load_with_bytes<S: TailSource>(
         if after_head {
             counters::bump(source, "tail_reconstruct_after_head", cause);
         }
+        if cause == super::codex::INCOMPATIBLE_SIDECAR_BINDING {
+            // One line per refusal, a short hash of the file's key and its
+            // size, so a reading can tell one file refused again from new
+            // files. Never the key or path.
+            crate::local_resource_diagnostics::traversal_point(
+                "tail_sidecar_binding_reconstruct",
+                source.api_slug(),
+                &serde_json::json!({
+                    "file_hash8": crate::snapshot_sync::SessionHash::of(key).to_string(),
+                    "bytes": bytes,
+                }),
+            );
+        }
     }
     counters::bump(source, "tail_db_loads", outcome);
     (load, 0)
