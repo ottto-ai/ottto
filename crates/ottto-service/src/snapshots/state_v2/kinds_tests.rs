@@ -1444,7 +1444,9 @@ fn census_row_past_the_row_cap_refuses_the_save_and_keeps_the_committed_census()
     let (result, records) = crate::local_resource_diagnostics::capture(|| {
         super::save_graph(&mut db, &identity, digests, &mut next, &mut cx)
     });
-    let error = result.unwrap_err();
+    let Err(error) = result else {
+        panic!("the over-cap save committed");
+    };
     assert!(
         format!("{error:#}").contains("state_v2_value_admission"),
         "{error:#}"

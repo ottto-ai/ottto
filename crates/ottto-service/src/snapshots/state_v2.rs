@@ -47,7 +47,7 @@ pub(super) use runtime::{
     runtime_path, save_locked,
 };
 #[cfg(test)]
-pub(super) use runtime::{erase_published, guard_local};
+pub(super) use runtime::erase_published;
 mod catalogue;
 mod codec;
 

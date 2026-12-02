@@ -753,7 +753,6 @@ fn si_unknown_contract_persists_through_save_and_restart() {
         restarted.claude_request_identity_contract,
         loaded.claude_request_identity_contract
     );
-    let generation = loaded.generation;
 }
 
 fn every_persisted_field_fixture() -> ScanIndex {

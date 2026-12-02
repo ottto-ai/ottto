@@ -923,17 +923,6 @@ pub(in super::super) fn guard_external(
     guard_current(path, runtime, graph_generation, true)
 }
 
-/// A local guard that ignores a save-pressure hold. Lock, reload, fence and
-/// generation checks still apply.
-#[cfg(test)]
-pub(in super::super) fn guard_local(
-    path: &Path,
-    runtime: Option<&Arc<Runtime>>,
-    graph_generation: u64,
-) -> Result<()> {
-    guard_current(path, runtime, graph_generation, false)
-}
-
 /// Only the local checkpoint-retry path may ignore a save-pressure hold.
 /// Generation, owner, reload and capability fencing still apply.
 pub(in super::super) fn recovery_save_guard(

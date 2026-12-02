@@ -432,8 +432,6 @@ pub use scan_index::{
 
 #[cfg(test)]
 pub(crate) use upload::finalize::snapshot_item_wire_size;
-#[cfg(test)]
-use upload::finalize::snapshot_semantic_activity_at;
 use upload::finalize::PendingIndexFinalization;
 pub use upload::finalize::{
     finalize_scan_after_policy, finalize_scan_after_policy_with_body_witness,
