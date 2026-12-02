@@ -52,6 +52,14 @@ pub(super) fn populate(
     sqlite::Sqlite::open(path, &identity).unwrap()
 }
 
+/// The store's own decode of one census row once its shared request set is
+/// resolved (`mapper::read` after the projection): strict keys, canonical form.
+pub(crate) fn decode_census_row(
+    json: &[u8],
+) -> Option<super::super::claude_request_census::ClaudeRequestCensusRecord> {
+    super::codec::decode(json, VALUE_BYTES).ok()
+}
+
 pub(crate) fn roundtrip(index: &ScanIndex, path: &Path) -> ScanIndex {
     ColdStore::roundtrip(index, path).2
 }
@@ -287,7 +295,10 @@ pub(in super::super) fn write_index_fixture(
     cx.binding = Some(binding);
     let mut tx = db.begin(TxnMode::Write).unwrap();
     kinds::initialize_job_template_since(&mut tx).unwrap();
-    kinds::populate(index, &mut tx, &mut cx).unwrap();
+    // `populate` stages the index's own generation; the CAS reads it back.
+    let mut staged = index.clone();
+    staged.generation = prior;
+    kinds::populate(&staged, &mut tx, &mut cx).unwrap();
     for (header, bytes) in &retained.0 {
         tx.put(RowInput {
             key: &header.key,

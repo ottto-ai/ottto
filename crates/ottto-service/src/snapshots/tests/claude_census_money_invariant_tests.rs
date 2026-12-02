@@ -55,6 +55,11 @@ fn money_decode_one(record: serde_json::Value) -> Option<ClaudeRequestCensusReco
     serde_json::from_value(record).ok()
 }
 
+/// The native store's decode of the same record, as one stored row.
+fn money_decode_stored(record: &serde_json::Value) -> Option<ClaudeRequestCensusRecord> {
+    state_v2::money_test_support::decode_census_row(&serde_json::to_vec(record).unwrap())
+}
+
 fn hashes_base64(hashes: &[u64]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(
@@ -284,10 +289,14 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     };
     let good = money_decode_one(base()).expect("control decodes");
     assert_eq!(good.request_hashes_for_test(), &[1, 2]);
+    assert_eq!(money_decode_stored(&base()), Some(good.clone()));
     // The legacy hex spelling still decodes to the same record.
     let mut legacy = base();
     legacy.as_object_mut().unwrap().remove("b");
     legacy["h"] = serde_json::json!(format!("{:016x}{:016x}", 1, 2));
+    // A stored row is written from the record, so it is canonical: the
+    // store's decoder refuses an older spelling or field (the load fails).
+    assert_eq!(money_decode_stored(&legacy), None);
     assert_eq!(money_decode_one(legacy), Some(good.clone()));
     // Retired ledger fields are unknown fields now: skipped.
     for (field, value) in [
@@ -300,6 +309,7 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     ] {
         let mut record = base();
         record[field] = value;
+        assert_eq!(money_decode_stored(&record), None, "{field}");
         assert_eq!(money_decode_one(record), Some(good.clone()), "{field}");
     }
     use base64::Engine as _;
@@ -327,6 +337,7 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     // h and b together are one field twice.
     with("h-and-b", "h", serde_json::json!(format!("{:016x}", 1)));
     for (name, record) in cases {
+        assert_eq!(money_decode_stored(&record), None, "{name}");
         assert_eq!(money_decode_one(record), None, "{name}");
     }
     // Overflowing numbers are written raw, as a hostile file would.
@@ -337,11 +348,16 @@ fn money_census_decoder_refuses_hostile_record_fields() {
             serde_json::from_str::<ClaudeRequestCensusRecord>(&record).is_err(),
             "{field}: 1e400 is malformed"
         );
+        assert!(
+            state_v2::money_test_support::decode_census_row(record.as_bytes()).is_none(),
+            "{field}: the store refuses 1e400"
+        );
     }
     // A partial birth group is malformed.
     let mut partial_birth = base();
     partial_birth["bi"] = serde_json::json!(1);
     partial_birth["bd"] = serde_json::json!(1);
+    assert_eq!(money_decode_stored(&partial_birth), None);
     assert_eq!(money_decode_one(partial_birth), None);
 }
 

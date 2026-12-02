@@ -374,6 +374,61 @@ fn incomplete_census_group_cannot_escape_as_a_partially_hydrated_graph() {
     }
 }
 
+/// [money] A native census row that does not decode (a number past every
+/// integer type, as a hostile writer would store it) refuses the whole graph:
+/// it is never skipped and counted as absent. The same row re-put unchanged
+/// still hydrates, so the refusal is the value's.
+#[test]
+fn undecodable_native_census_row_refuses_the_load() {
+    let (_scratch, mut db) = Scratch::store();
+    let index = fixture();
+    assert!(index.claude_request_census.records().next().is_some());
+    commit_populate(&mut db, &index);
+    for (generation, hostile) in [(1, false), (2, true)] {
+        let mut tx = db.begin(TxnMode::Write).unwrap();
+        let rows = tx
+            .scan_kind(&RecordKind::parse("file.census").unwrap(), None, 2)
+            .unwrap();
+        let mut members = Vec::new();
+        for header in rows {
+            let stored = mapper::bytes(&mut tx, &header).unwrap();
+            let json = codec::expand(&stored, VALUE_BYTES).unwrap();
+            if json.windows(5).any(|w| w == b"\"fp\":") {
+                members.push((header, json));
+            }
+        }
+        assert_eq!(members.len(), 1, "one census member row");
+        let (header, json) = members.pop().unwrap();
+        let value = if hostile {
+            let json = String::from_utf8(json).unwrap();
+            json.replacen('{', "{\"r\":1e400,", 1).into_bytes()
+        } else {
+            json
+        };
+        tx.put(RowInput {
+            key: &header.key,
+            fixed: &header.fixed,
+            value_version: header.value_version,
+            value: &value,
+        })
+        .unwrap();
+        assert_eq!(
+            tx.commit(generation, generation + 1),
+            DurableCommitOutcome::Committed(generation + 1)
+        );
+        let loaded = hydrate(&mut db, Scratch::binding());
+        if hostile {
+            assert!(
+                loaded.is_err(),
+                "an undecodable census row refuses the load"
+            );
+        } else {
+            let (restored, _) = loaded.unwrap();
+            assert_eq!(restored.claude_request_census, index.claude_request_census);
+        }
+    }
+}
+
 /// [format] Preserve released census rows and rollback compatibility across
 /// a graph save that empties the old writer's populated shadow scalar.
 /// Writer capability 7 deliberately guards the rollback floor. A later
