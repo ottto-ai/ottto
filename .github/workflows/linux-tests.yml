@@ -181,6 +181,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Shard 1 saves main's cache: keep release deps out of main's saved
+          # cache, also when the build or the scan fails. Free disk for the log.
+          trap 'df -h .; rm -rf target/release' EXIT
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD -- crates/ .cargo/ Cargo.toml Cargo.lock rust-toolchain.toml \
               .github/workflows/linux-tests.yml scripts/macos_app_binary.sh scripts/macos_privacy_gate.py)
