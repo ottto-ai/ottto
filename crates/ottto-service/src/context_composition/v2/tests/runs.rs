@@ -572,8 +572,8 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
 }
 
 /// [format] State an earlier build wrote (checkpoint, pin and run record
-/// with retired audit keys) loads; its run record gates the next slot and
-/// keeps the day's spent full-read budget.
+/// with retired audit and line-guard keys) loads; its run record gates the
+/// next slot and keeps the day's spent full-read budget.
 #[test]
 fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     let env = Env::new("composition-old-audit-state");
@@ -585,6 +585,7 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     let expected = serde_json::to_value(checkpoint).unwrap();
     let mut old = expected.clone();
     old["origin"] = json!(0);
+    old["skipping"] = json!(false);
     old["parse"]["request1_start_measured"] = json!(true);
     old["parse"]["request1_verdict_mixed"] = json!(false);
     let loaded: Checkpoint = serde_json::from_value(old).unwrap();
