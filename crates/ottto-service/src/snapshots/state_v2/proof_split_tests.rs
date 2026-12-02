@@ -13,7 +13,10 @@ fn upload_context_proof_stamps_split_and_migrate() {
     deep_stack(|| {
         // Only releases before the per-entity stamp rows hold inline stamps.
         let split = catalogue::introduced("proof.upload_context").unwrap();
-        for (path, layout) in RELEASES.into_iter().filter(|(_, layout)| *layout < split) {
+        for (path, layout, ..) in RELEASES
+            .into_iter()
+            .filter(|(_, layout, ..)| *layout < split)
+        {
             proof_split_check(path, layout);
         }
     });
