@@ -830,7 +830,10 @@ fn retired_path_loads(index: &ScanIndex, kind: &str, path: &str) {
 }
 
 /// [regress] Each frozen release's rows, every stored kind with nonempty
-/// values, load through the current reader.
+/// values, load through the current reader. Hydrate reads a retired row's
+/// header only: the row adds no state, and a value no codec can read still
+/// loads. The next save removes exactly those rows, keeps every live kind and
+/// the empty roots older readers require, and loses no state.
 #[test]
 fn previous_release_rows_load_through_the_current_reader() {
     deep_stack(|| {
@@ -850,9 +853,113 @@ fn previous_release_check(path: &str, layout: u32) {
         );
     }
     let (_scratch, mut db) = load(&release).unwrap();
-    if let Err(e) = hydrate(&mut db, Scratch::binding()) {
-        panic!("{path}: release refused: {e:#}");
+    let (mut restored, mut cx) = hydrate(&mut db, Scratch::binding())
+        .unwrap_or_else(|e| panic!("{path}: release refused: {e:#}"));
+    // State apart from the backend-owned generation.
+    let state = |index: &ScanIndex| {
+        let mut index = index.clone();
+        index.generation = 0;
+        serde_json::to_vec(&index).unwrap()
+    };
+    let key = |row: &Row| mapper::key(&row.0, &row.1, row.2).unwrap();
+    let empty_root = |row: &Row| {
+        row.1.is_empty()
+            && row.2 == 0
+            && matches!(
+                (row.0.as_str(), row.3.get()),
+                ("v1_field.codex_counting_tombstones", "0")
+                    | ("v1_field.codex_counting_evicted_legacy", "[]")
+            )
+    };
+    let dropped: BTreeSet<RowKey> = release
+        .rows
+        .iter()
+        .filter(|row| catalogue::retired(&row.0) && !empty_root(row))
+        .map(key)
+        .collect();
+    assert!(!dropped.is_empty(), "{path}: no retired row");
+    assert_eq!(cx.retired, dropped, "{path}");
+    // Without its retired rows the release hydrates to the same state. With
+    // them back as bytes no codec can read it still does: hydrate never
+    // decodes a retired row.
+    let (_stripped_scratch, mut stripped) = load(&Release {
+        meta: release.meta.clone(),
+        rows: release
+            .rows
+            .iter()
+            .filter(|row| !dropped.contains(&key(row)))
+            .cloned()
+            .collect(),
+    })
+    .unwrap();
+    for undecodable in [false, true] {
+        if undecodable {
+            let mut tx = stripped.begin(TxnMode::Write).unwrap();
+            for retired in &dropped {
+                tx.put(RowInput {
+                    key: retired,
+                    fixed: &Fixed::None,
+                    value_version: 1,
+                    value: b"\xff not a stored value",
+                })
+                .unwrap();
+            }
+            assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
+        }
+        let (index, cx) = hydrate(&mut stripped, Scratch::binding())
+            .unwrap_or_else(|e| panic!("{path}: undecodable {undecodable}: {e:#}"));
+        assert_eq!(state(&index), state(&restored), "{path}: {undecodable}");
+        assert!(index.decode_holds.same_as(&restored.decode_holds));
+        let named = if undecodable {
+            dropped.clone()
+        } else {
+            BTreeSet::new()
+        };
+        assert_eq!(cx.retired, named, "{path}: {undecodable}");
     }
+    // The next save drops exactly those rows and keeps every live kind.
+    let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
+    let generation: u64 = db.read_control("generation").unwrap().unwrap();
+    let previous = restored.clone();
+    super::save_graph(&mut db, &identity, &previous, &mut restored, &mut cx).unwrap();
+    let saved = dump(&mut db).unwrap();
+    let mut kept: Vec<_> = saved
+        .rows
+        .iter()
+        .filter(|row| catalogue::retired(&row.0) || row.0 == "v1_field.census_shadow")
+        .map(|row| (row.0.as_str(), row.1.as_str(), row.2, row.3.get()))
+        .collect();
+    kept.sort();
+    assert_eq!(
+        kept,
+        [
+            ("v1_field.census_shadow", "", 0, "{}"),
+            ("v1_field.codex_counting_evicted_legacy", "", 0, "[]"),
+            ("v1_field.codex_counting_tombstones", "", 0, "0"),
+        ],
+        "{path}"
+    );
+    let after: BTreeSet<&str> = saved.rows.iter().map(|row| row.0.as_str()).collect();
+    for kind in &kinds {
+        assert!(
+            catalogue::retired(kind) || after.contains(kind),
+            "{path}: {kind} lost"
+        );
+    }
+    assert_eq!(
+        db.read_control::<u64>("generation").unwrap(),
+        Some(generation + 1)
+    );
+    assert_eq!(
+        db.read_control::<u32>("catalogue_layout").unwrap(),
+        Some(catalogue::LAYOUT)
+    );
+    let (reopened, _) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(
+        state(&reopened),
+        state(&previous),
+        "{path}: a save lost state"
+    );
 }
 
 /// [regress] Rows the last release with legacy reconciliation wrote hydrate
