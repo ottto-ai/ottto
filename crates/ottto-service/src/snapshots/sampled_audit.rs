@@ -1585,8 +1585,9 @@ mod growth_tests {
             .v2_entries()
             .any(|(field, ..)| field == "growth_retention");
         if index.v2.is_none() && !growth_held {
-            // A v1-only index restarted through the removed whole-file reader,
-            // which kept its generation; the row import commits one past it.
+            // Pinned: the fixture import commits G to G+1, but a saved index
+            // reloads at its own committed generation; these tests assert the
+            // growth and file fields, not the generation.
             restored.generation = index.generation;
         }
         restored
