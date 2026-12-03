@@ -1,0 +1,105 @@
+{
+  "complete": {
+    "schema_version": 1,
+    "coverage": "complete",
+    "subagent_builtin": true,
+    "cells": [
+      {
+        "bucket_start": "2026-11-30T09:00:00Z",
+        "model": "claude-synthetic-1",
+        "lifetime": "1h",
+        "gap_bin": "5_60m",
+        "outcome": "rebuilt",
+        "switched": false,
+        "prior_size_band": "100_200k",
+        "requests": 1,
+        "prefix_tokens": 1000,
+        "cache_read_tokens": 0,
+        "write_5m_tokens": 0,
+        "write_1h_tokens": 0,
+        "reusable_tokens": 1000
+      },
+      {
+        "bucket_start": "2026-11-30T09:00:00Z",
+        "model": "claude-synthetic-1",
+        "lifetime": "1h",
+        "gap_bin": "5_60m",
+        "outcome": "rebuilt",
+        "switched": false,
+        "prior_size_band": "lt_100k",
+        "requests": 2,
+        "prefix_tokens": 151000,
+        "cache_read_tokens": 0,
+        "write_5m_tokens": 0,
+        "write_1h_tokens": 0,
+        "reusable_tokens": 61000
+      },
+      {
+        "bucket_start": "2026-11-30T09:00:00Z",
+        "model": "claude-synthetic-1",
+        "lifetime": "1h",
+        "gap_bin": "first",
+        "outcome": "rebuilt",
+        "switched": false,
+        "requests": 1,
+        "prefix_tokens": 1010,
+        "cache_read_tokens": 0,
+        "write_5m_tokens": 0,
+        "write_1h_tokens": 1000,
+        "reusable_tokens": 0
+      },
+      {
+        "bucket_start": "2026-11-30T09:00:00Z",
+        "model": "claude-synthetic-1",
+        "context_bucket": "long",
+        "lifetime": "1h",
+        "gap_bin": "5_60m",
+        "outcome": "rebuilt",
+        "switched": false,
+        "prior_size_band": "lt_100k",
+        "requests": 1,
+        "prefix_tokens": 60000,
+        "cache_read_tokens": 10000,
+        "write_5m_tokens": 0,
+        "write_1h_tokens": 0,
+        "reusable_tokens": 10000
+      },
+      {
+        "bucket_start": "2026-11-30T09:00:00Z",
+        "model": "claude-synthetic-1",
+        "context_bucket": "short",
+        "lifetime": "1h",
+        "gap_bin": "5_60m",
+        "outcome": "rebuilt",
+        "switched": false,
+        "prior_size_band": "lt_100k",
+        "requests": 1,
+        "prefix_tokens": 60000,
+        "cache_read_tokens": 10000,
+        "write_5m_tokens": 0,
+        "write_1h_tokens": 0,
+        "reusable_tokens": 60000
+      },
+      {
+        "bucket_start": "2026-11-30T11:00:00Z",
+        "model": "claude-synthetic-1",
+        "lifetime": "5m",
+        "gap_bin": "gt_60m",
+        "outcome": "warm",
+        "switched": true,
+        "prior_size_band": "lt_100k",
+        "requests": 1,
+        "prefix_tokens": 200500,
+        "cache_read_tokens": 200000,
+        "write_5m_tokens": 100,
+        "write_1h_tokens": 0,
+        "reusable_tokens": 200000
+      }
+    ]
+  },
+  "partial": {
+    "schema_version": 1,
+    "coverage": "partial",
+    "cells": []
+  }
+}
