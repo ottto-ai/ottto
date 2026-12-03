@@ -78,7 +78,8 @@ pub(in crate::snapshots) fn worst(current: Option<Reason>, new: Reason) -> Optio
 }
 
 /// The exact request-1 models the counts are proved for.
-pub(in crate::snapshots) const SUPPORTED_MODELS: [&str; 7] = [
+/// Stored facts refer to these by index, so append new models at the end.
+pub(in crate::snapshots) const SUPPORTED_MODELS: [&str; 8] = [
     "gpt-6.2-sol",
     "gpt-6.1-sol",
     "gpt-6-sol",
@@ -86,9 +87,14 @@ pub(in crate::snapshots) const SUPPORTED_MODELS: [&str; 7] = [
     "gpt-6-astra",
     "gpt-5.6-sol",
     "gpt-5.6-luna",
+    "gpt-6.2-astra",
 ];
 pub(in crate::snapshots) const SUPPORTED_ORIGINATOR: &str = "codex_exec";
 pub(in crate::snapshots) const SUPPORTED_PROVIDER: &str = "openai";
+
+pub(super) fn model_name<'a>(models: &[&'a str], index: u8) -> Option<&'a str> {
+    models.get(usize::from(index)).copied()
+}
 
 /// Whether `session_meta.base_instructions` may stand in for System when
 /// request 1 logs no copy: the cell-tested `codex_exec` releases
@@ -583,6 +589,10 @@ impl Provisional {
     /// Seals the start. Request 1 is proven only when both halves agree with
     /// `requests[0]` and the first-turn total and no fence fired.
     pub(in crate::snapshots) fn seal(&self, inputs: &SealInputs) -> Sealed {
+        self.seal_with_models(inputs, &SUPPORTED_MODELS)
+    }
+
+    fn seal_with_models(&self, inputs: &SealInputs, models: &[&str]) -> Sealed {
         let pairing = &self.pairing;
         let proven = match (
             pairing.ui,
@@ -618,7 +628,8 @@ impl Provisional {
         // A group needs a supported model named before input closed.
         if self
             .model
-            .is_none_or(|model| usize::from(model) >= SUPPORTED_MODELS.len())
+            .and_then(|index| model_name(models, index))
+            .is_none()
         {
             reason = worst(reason, Reason::ModelNotSupported);
         }

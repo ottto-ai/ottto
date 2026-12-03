@@ -343,6 +343,11 @@ no MCP servers. They keep its checkpoint and facts as stored and update only
 its upload-debt record, as for any held file. After upgrading again, a held
 file continues from its checkpoint and collects what was deferred.
 
+Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
+`gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
+and `gpt-6.2-astra` when the other gates pass. An older build treats an
+unfamiliar model index in an open start fact as unsupported.
+
 ## Codex sidecar facts
 
 The process-owned transcript cache retains complete Codex home facts in RAM,

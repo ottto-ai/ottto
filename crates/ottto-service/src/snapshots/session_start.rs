@@ -2408,9 +2408,9 @@ fn codex_tokens_row(
                 }
                 let model = str_at(payload, "model");
                 let same = match (model, open.model) {
-                    (Some(model), Some(index)) => SUPPORTED_MODELS
-                        .get(usize::from(index))
-                        .is_some_and(|supported| *supported == model),
+                    (Some(model), Some(index)) => {
+                        codex_tokens::model_name(&SUPPORTED_MODELS, index) == Some(model)
+                    }
                     _ => false,
                 };
                 if !same {
