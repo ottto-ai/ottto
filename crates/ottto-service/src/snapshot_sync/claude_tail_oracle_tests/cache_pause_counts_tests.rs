@@ -406,7 +406,11 @@ fn subagent_builtin_flag_comes_from_the_sidecar() {
             (1, Some(r#"{"agentType":"reviewer","isBuiltIn":false}"#)),
             (2, None),
         ] {
-            let path = c.agent(agent, &line(ROOT, &format!("agent-{agent}"), AT, 5));
+            // Only a sidechain record admits a subagent file's posture.
+            let mut record: serde_json::Value =
+                serde_json::from_str(&line(ROOT, &format!("agent-{agent}"), AT, 5)).unwrap();
+            record["isSidechain"] = json!(true);
+            let path = c.agent(agent, &format!("{record}\n"));
             if let Some(meta) = meta {
                 std::fs::write(path.with_extension("meta.json"), meta).unwrap();
             }
@@ -438,6 +442,12 @@ fn tail_append_across_pauses_matches_cold_full() {
         );
         let prior = commit(&session, page(&c, index, 100, true));
         let model = "claude-haiku-4-5";
+        // The subagent grows too, so the Tail page re-emits the whole family.
+        let agent = c.root.join(format!("{ROOT}/subagents/agent-000.jsonl"));
+        append(
+            &agent,
+            &line(ROOT, "agent-later", "2026-08-02T08:46:00Z", 3),
+        );
         append(
             &path,
             &(usage_line(
@@ -478,7 +488,7 @@ fn tail_append_across_pauses_matches_cold_full() {
             accounts(&cold).len() >= 2,
             "positive control: two placed accounts"
         );
-        let tail = hinted(&c, prior, 100, true, &[path]);
+        let tail = hinted(&c, prior, 100, true, &[path, agent]);
         assert_eq!(tail.modes.0, 0, "same cursor, no Full");
         assert!(tail.modes.1 > 0, "the append is read by Tail");
         money_oracle::assert_equivalent(&cold, &result(&tail, Mode::Restart));
