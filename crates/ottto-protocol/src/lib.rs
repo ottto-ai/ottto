@@ -1585,11 +1585,6 @@ pub struct AgentAccountStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatusPlanObservation {
-    /// Local-only recent Desktop request activity for this exact account + org.
-    /// Expires 15 minutes after event time, evaluated when serving the response.
-    /// Never uploaded or exported in diagnostics; does not imply current login.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop_recent_at: Option<Rfc3339Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<Rfc3339Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5002,7 +4997,6 @@ fn is_format_char(ch: char) -> bool {
 fn redact_plan_observation_for_backend(
     mut observation: AgentStatusPlanObservation,
 ) -> AgentStatusPlanObservation {
-    observation.desktop_recent_at = None;
     observation.evidence_method = safe_optional_text(observation.evidence_method.take());
     observation.source_session_id = safe_optional_text(observation.source_session_id.take());
     observation.provider = safe_optional_text(observation.provider.take());
@@ -5097,25 +5091,25 @@ mod tests {
         assert_eq!(CliErrorCode::Internal.exit_code(), 70);
     }
 
+    /// [behaviour] Older status payloads can still be read and projected.
     #[test]
-    fn desktop_recent_is_optional_and_redacted_for_backend() {
-        let mut snapshot: AgentStatusSnapshot = serde_json::from_str(include_str!(
+    fn legacy_desktop_recency_is_ignored_in_status() {
+        let mut old: serde_json::Value = serde_json::from_str(include_str!(
             "../../../fixtures/agent-status/display-carrier.json"
         ))
         .unwrap();
-        assert!(snapshot
-            .plan_observations
-            .iter()
-            .all(|r| r.desktop_recent_at.is_none()));
-        assert!(!serde_json::to_string(&snapshot)
-            .unwrap()
-            .contains("desktop_recent_at"));
-        snapshot.plan_observations[0].desktop_recent_at = Some("2026-10-25T10:00:00Z".into());
-        let local = serde_json::to_string(&snapshot).unwrap();
-        assert!(local.contains("desktop_recent_at"));
-        assert!(!serde_json::to_string(&snapshot.redacted_for_backend())
-            .unwrap()
-            .contains("desktop_recent_at"));
+        old["plan_observations"][0]["desktop_recent_at"] =
+            serde_json::json!("2026-10-25T10:00:00Z");
+
+        let decoded: AgentStatusSnapshot = serde_json::from_value(old).unwrap();
+        for payload in [
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(decoded.redacted_for_backend()).unwrap(),
+        ] {
+            let row = &payload["plan_observations"][0];
+            assert_eq!(row["plan_type"], "team");
+            assert!(row.get("desktop_recent_at").is_none());
+        }
     }
 
     #[test]
@@ -6992,7 +6986,6 @@ mod tests {
             context: None,
             capabilities: Vec::new(),
             plan_observations: vec![AgentStatusPlanObservation {
-                desktop_recent_at: None,
                 observed_at: Some("2026-05-07T00:00:00Z".to_string()),
                 evidence_method: Some("cli_text".to_string()),
                 source_session_id: Some("session-safe".to_string()),

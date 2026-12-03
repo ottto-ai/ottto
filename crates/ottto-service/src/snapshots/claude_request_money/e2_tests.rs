@@ -1807,26 +1807,10 @@ fn tag_owned_with_held(
     decide_page_copies(&mut items, index);
     let api = ClaudeLocalOtelLoadReport::default();
     let trace = ClaudeTraceOwnershipLoadReport::default();
-    let per_file_originals = claude_request_identity::capture_request_owned_originals(&items);
-    // Production's legacy map collapses twins; `e2` activity must not use it.
-    let originals = items
-        .iter()
-        .filter_map(|item| {
-            item.session_account_evidence
-                .clone()
-                .map(|original| (item.source_session_id.clone(), original))
-        })
-        .collect();
-    let evidence = claude_request_identity::ScanEvidence::new(&api, &trace, BTreeSet::new())
-        .with_native_originals(&originals);
+    let evidence = claude_request_identity::ScanEvidence::new(&api, &trace, BTreeSet::new());
     // Production's side pass lends root starts before reconcile (`side_calls_page`).
     claude_request_identity::inherit_root_accounts(&mut items, false);
     claude_request_identity::reconcile_request_accounts(&mut items, &evidence);
-    let activity = claude_request_identity::stage_request_owned_activity(
-        &items,
-        &evidence,
-        &per_file_originals,
-    );
     let withheld = finish_page(
         &mut items,
         index,
@@ -1839,7 +1823,6 @@ fn tag_owned_with_held(
         "identity doubt must never withhold money"
     );
     let outcome = claude_request_identity::apply_scan_page(&mut items, &evidence, BTreeMap::new());
-    claude_request_identity::publish_request_owned_activity(&items, activity);
     assert!(expected_held <= items.len());
     assert_eq!(outcome.sent, items.len() - expected_held);
     assert_eq!(outcome.held.len(), expected_held);
@@ -2852,7 +2835,7 @@ fn e2_identity_provisional_unknown_twin_does_not_poison_later_marked_twin() {
 }
 
 #[test]
-fn e2_identity_desktop_request_still_publishes_validated_recent_activity() {
+fn e2_identity_counts_a_single_desktop_request() {
     {
         let path = root_file("identity-desktop-activity");
         let index = ScanIndex::default();
@@ -2872,7 +2855,7 @@ fn e2_identity_desktop_request_still_publishes_validated_recent_activity() {
         let account = "d".repeat(64);
         item.session_account_evidence = Some(crate::snapshots::SessionAccountEvidence {
             provider: "anthropic",
-            account_identifier_hash: Some(account.clone()),
+            account_identifier_hash: Some(account),
             provider_workspace_hash: Some(org_hash(ORG_A)),
             identity_hash_scheme: "provider-sha256:v1",
             evidence_source: "claude_desktop_original:v1",
@@ -2881,16 +2864,12 @@ fn e2_identity_desktop_request_still_publishes_validated_recent_activity() {
         });
         let item = tag_owned(vec![item], &index).remove(0);
         assert_eq!(item.request_count, 1);
-        assert_eq!(
-            crate::desktop_recent::saved().at(&account, &org_hash(ORG_A)),
-            Some(event)
-        );
         cleanup(&[&path]);
     };
 }
 
 #[test]
-fn e2_identity_recent_desktop_activity_survives_discarded_twin_in_both_orders() {
+fn e2_identity_desktop_twins_conserve_usage_in_both_orders() {
     {
         for reverse in [false, true] {
             let cli = root_file("identity-activity-cli-twin");
@@ -2922,14 +2901,9 @@ fn e2_identity_recent_desktop_activity_survives_discarded_twin_in_both_orders() 
                 .unwrap();
             recent.collected_at = collected.clone();
             let account = if reverse { "17" } else { "18" }.repeat(32);
-            assert_eq!(
-                crate::desktop_recent::saved().at(&account, &org_hash(ORG_A)),
-                None,
-                "each ordering must publish its own activity, not reuse process-global state"
-            );
             recent.session_account_evidence = Some(crate::snapshots::SessionAccountEvidence {
                 provider: "anthropic",
-                account_identifier_hash: Some(account.clone()),
+                account_identifier_hash: Some(account),
                 provider_workspace_hash: Some(org_hash(ORG_A)),
                 identity_hash_scheme: "provider-sha256:v1",
                 evidence_source: "claude_desktop_original:v1",
@@ -2958,10 +2932,6 @@ fn e2_identity_recent_desktop_activity_survives_discarded_twin_in_both_orders() 
             let items = tag_owned(items, &index);
             assert_eq!(items.len(), 1);
             assert_eq!((items[0].request_count, items[0].input_tokens), (2, 30));
-            assert_eq!(
-                crate::desktop_recent::saved().at(&account, &org_hash(ORG_A)),
-                Some(event)
-            );
             cleanup(&[&cli, &desktop_path]);
         }
     };
@@ -3158,7 +3128,7 @@ fn e2_identity_branch_and_resume_prefix_markers_cannot_claim_own_requests() {
 }
 
 #[test]
-fn e2_identity_markerless_desktop_goes_per_request_and_keeps_recent_activity() {
+fn e2_identity_markerless_desktop_goes_per_request() {
     {
         let path = root_file("identity-markerless-desktop");
         let index = ScanIndex::default();
@@ -3170,10 +3140,6 @@ fn e2_identity_markerless_desktop_goes_per_request_and_keeps_recent_activity() {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         let account = "29".repeat(32);
-        assert_eq!(
-            crate::desktop_recent::saved().at(&account, &org_hash(ORG_A)),
-            None
-        );
         let mut desktop = line("markerless-desktop", &clock, 10);
         desktop["entrypoint"] = json!("claude-desktop");
         let mut item = parse(&path, Some(t0()), &index, &[desktop]);
@@ -3194,10 +3160,7 @@ fn e2_identity_markerless_desktop_goes_per_request_and_keeps_recent_activity() {
         let api = ClaudeLocalOtelLoadReport::default();
         let trace = ClaudeTraceOwnershipLoadReport::default();
         let evidence = claude_request_identity::ScanEvidence::new(&api, &trace, BTreeSet::new());
-        let originals = claude_request_identity::capture_request_owned_originals(&items);
         claude_request_identity::reconcile_request_accounts(&mut items, &evidence);
-        let activity =
-            claude_request_identity::stage_request_owned_activity(&items, &evidence, &originals);
         assert!(finish_page(
             &mut items,
             &index,
@@ -3216,11 +3179,6 @@ fn e2_identity_markerless_desktop_goes_per_request_and_keeps_recent_activity() {
         assert_eq!(
             items[0].provenance.collector,
             claude_request_identity::COLLECTOR
-        );
-        claude_request_identity::publish_request_owned_activity(&items, activity);
-        assert_eq!(
-            crate::desktop_recent::saved().at(&account, &org_hash(ORG_A)),
-            Some(event)
         );
         cleanup(&[&path]);
     };

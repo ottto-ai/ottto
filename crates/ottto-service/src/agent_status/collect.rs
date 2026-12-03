@@ -116,7 +116,6 @@ pub(super) fn plan_observation_from_snapshot_account(
         return None;
     }
     Some(AgentStatusPlanObservation {
-        desktop_recent_at: None,
         observed_at: Some(snapshot.captured_at.clone()),
         evidence_method: Some(collection_method_key(&snapshot.collection_method).to_string()),
         source_session_id: None,

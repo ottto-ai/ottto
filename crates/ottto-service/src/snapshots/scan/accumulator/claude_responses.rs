@@ -39,12 +39,7 @@ impl SnapshotAccumulator {
         let key = claude_response_key(value, self.claude_response_sequence);
         self.claude_response_record_count = self.claude_response_record_count.saturating_add(1);
         let selector = self.claude_responses.selectors.intern(selector);
-        // The request's own usage records carry entrypoint. Missing or mixed
-        // records fail closed; session-first origin is deliberately irrelevant.
-        let desktop_request =
-            value.get("entrypoint").and_then(Value::as_str) == Some("claude-desktop");
         if let Some(mut existing) = self.claude_responses.get_mut(&key) {
-            existing.desktop_request &= desktop_request;
             existing.push(
                 usage,
                 model,
@@ -60,7 +55,7 @@ impl SnapshotAccumulator {
         }
         let sequence = self.claude_response_sequence;
         self.claude_response_sequence = self.claude_response_sequence.saturating_add(1);
-        let mut response = ClaudeResponseObservation::new(
+        let response = ClaudeResponseObservation::new(
             sequence,
             usage,
             model,
@@ -73,7 +68,6 @@ impl SnapshotAccumulator {
             tool_uses,
             cache_slot,
         );
-        response.desktop_request = desktop_request;
         let inserted = self.claude_responses.insert(key, response);
         if !inserted {
             self.note_dropped_usage();
@@ -249,7 +243,6 @@ impl SnapshotAccumulator {
                         reasoning_effort: response.reasoning_effort.clone(),
                         timestamp: response.terminal_timestamp.clone(),
                         event_clock_complete: response.event_clock_complete,
-                        desktop_request: response.desktop_request,
                         effective_input_context,
                     },
                 );
