@@ -241,67 +241,6 @@ fn money_missing_shared_value_refuses_instead_of_losing_request_membership() {
     assert_eq!(assert_refs(&mut db), all);
 }
 
-/// [money] money 915 lost saturated and unknown copy classes pause before any baseline.
-#[test]
-fn money_915_lost_saturated_and_unknown_copy_classes_pause_before_any_baseline() {
-    let scratch = crate::test_scratch::ScratchDir::canonical("money-unmapped");
-    let path = scratch.join("claude_code-scan-index.json");
-    std::fs::write(&path, br#"{"schema_version":2,"files":{}}"#).unwrap();
-    assert!(
-        import::inventory_context(&path).is_ok(),
-        "valid original must reach inventory"
-    );
-    // There is no mapper for the census lost/saturated fields. Every proposed
-    // representation is refused by original inventory, while its v1 bytes stay available. The
-    // mapped copy removals pause only when malformed. Checked CCR2 passes.
-    for (field, value, expected, case) in [
-        (
-            "claude_request_census",
-            json!({"~lost":["synthetic-file"]}),
-            Err(import::Pause::UnknownClass),
-            "unmapped",
-        ),
-        (
-            "claude_request_census",
-            json!({"~saturated":true}),
-            Err(import::Pause::UnknownClass),
-            "unmapped",
-        ),
-        (
-            "claude_census_money_marks",
-            json!({"lost":["synthetic-file"],"saturated":true}),
-            Err(import::Pause::UnknownClass),
-            "unmapped",
-        ),
-        (
-            "claude_copy_removals",
-            json!({"synthetic-file":1}),
-            Err(import::Pause::UnknownClass),
-            "malformed mapped",
-        ),
-        (
-            "claude_copy_removals",
-            json!(money_test_support::CCR2_DEFINITE),
-            Ok(()),
-            "checked mapped",
-        ),
-    ] {
-        let mut raw = json!({"schema_version":2,"files":{}});
-        raw[field] = value;
-        let bytes = serde_json::to_vec(&raw).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(
-            import::inventory_context(&path).map(|_| ()),
-            expected,
-            "{case} {field}"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        for suffix in [".v1-readonly", ".v2.sqlite.import", ".v2.sqlite"] {
-            assert!(!fence::sibling(&path, suffix).exists());
-        }
-    }
-}
-
 /// [money] money unknown registered marks refuse even with zero length payload.
 #[test]
 fn money_unknown_registered_marks_refuse_even_with_zero_length_payload() {

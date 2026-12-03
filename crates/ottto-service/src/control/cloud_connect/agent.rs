@@ -17,7 +17,7 @@ use crate::control::backend_http::{
 use crate::{LocalApiError, LocalDaemon};
 use ottto_protocol::{
     cloud_account_id, cloud_stack_name_from_id, cloud_uuid, CloudConnectFailure as Failure,
-    LocalControlCommand as Command, CLOUD_CONNECT_ATTEMPT_SCHEMA,
+    LocalControlCommand as Command, CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -134,7 +134,7 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
 }
 
 fn deadline(ms: u64) -> Instant {
-    Instant::now() + Duration::from_millis(ms.min(90_000))
+    Instant::now() + Duration::from_millis(ms.min(CLOUD_CONNECT_MAX_TIMEOUT_MS))
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, Failure> {

@@ -1,67 +1,36 @@
-//! Loading a persisted `ScanIndex`: the attributed and probed v1/v2 loads,
-//! the missing-root and quarantine paths, and the shared decoder tail.
+//! Load the bound native store or inspect an unbound index file.
 
 use crate::snapshots::*;
 
 impl ScanIndex {
     /// `load_for_snapshot_source_with_origin` without the origin.
     #[cfg(test)]
-    pub(crate) fn load_for_snapshot_source(
-        path: &Path,
-        source: SnapshotSource,
-        support_dir: &Path,
-    ) -> Result<Self> {
-        Ok(Self::load_for_snapshot_source_with_origin(path, source, support_dir)?.0)
+    pub(crate) fn load_for_snapshot_source(path: &Path, source: SnapshotSource) -> Result<Self> {
+        Ok(Self::load_for_snapshot_source_with_origin(path, source)?.0)
     }
 
-    /// Source-aware daemon load, before replay preparation can save/advance
-    /// the generation. Prepare scopes the rebuild stop using this destination's
-    /// history and the durable exclusion marker. A quarantine
-    /// rebuild returns the same empty generation-0 index as an absent file.
-    /// It also returns what the load found: a missing or
-    /// quarantined file is a fresh index whatever it holds.
+    /// Load before replay preparation can advance the generation.
     pub(crate) fn load_for_snapshot_source_with_origin(
         path: &Path,
         source: SnapshotSource,
-        support_dir: &Path,
     ) -> Result<(Self, ScanIndexLoadOrigin)> {
-        Self::load_source_with_probe(path, source, support_dir, None)
+        Self::load_source_with_probe(path, source, None)
     }
     pub(crate) fn load_for_snapshot_source_with_custody(
         path: &Path,
         source: SnapshotSource,
-        support_dir: &Path,
         custody: bool,
     ) -> Result<(Self, ScanIndexLoadOrigin)> {
-        Self::load_source_with_probe(path, source, support_dir, Some(custody))
+        Self::load_source_with_probe(path, source, Some(custody))
     }
     fn load_source_with_probe(
         path: &Path,
         source: SnapshotSource,
-        support_dir: &Path,
         custody: Option<bool>,
     ) -> Result<(Self, ScanIndexLoadOrigin)> {
-        let loaded = Self::load_inner_with_probe(
-            path,
-            Some(source),
-            Some(support_dir),
-            SystemTime::now(),
-            custody,
-        );
+        let loaded = Self::load_inner_with_probe(path, Some(source), custody);
         scan_index_health::observe(source, &loaded);
-        let (mut index, origin) = match loaded {
-            Ok(loaded) => {
-                note_scan_index_rebuild_paused(source, false);
-                disarm_scan_index_rebuild_manual_override(source);
-                loaded
-            }
-            Err(error) => {
-                if error.downcast_ref::<ScanIndexRebuildLoop>().is_some() {
-                    note_scan_index_rebuild_paused(source, true);
-                }
-                return Err(error);
-            }
-        };
+        let (mut index, origin) = loaded?;
         let load_origin = ScanIndexLoadOrigin::from(&origin);
         index.settle_loaded_index(path);
         let first_load_in_process = index.note_first_index_load(path);
@@ -83,8 +52,7 @@ impl ScanIndex {
         path: &Path,
         source: Option<SnapshotSource>,
     ) -> Result<Self> {
-        let (mut index, _) =
-            Self::load_inner_with_probe(path, source, None, SystemTime::now(), None)?;
+        let (mut index, _) = Self::load_inner_with_probe(path, source, None)?;
         index.settle_loaded_index(path);
         index.note_first_index_load(path);
         Ok(index)
@@ -114,107 +82,51 @@ impl ScanIndex {
         path: &Path,
         source: Option<SnapshotSource>,
     ) -> Result<(Self, LoadOrigin)> {
-        Self::load_inner_at(path, source, SystemTime::now())
+        Self::load_inner_with_probe(path, source, None)
     }
 
-    #[cfg(test)]
-    pub(in crate::snapshots) fn load_inner_at(
-        path: &Path,
-        source: Option<SnapshotSource>,
-        now: SystemTime,
-    ) -> Result<(Self, LoadOrigin)> {
-        Self::load_inner_with_support(path, source, None, now)
-    }
-
-    /// Only a load that names its support directory can spend an armed user
-    /// Repair override and see the source-wide override stamp.
-    #[cfg(test)]
-    pub(in crate::snapshots) fn load_inner_with_support(
-        path: &Path,
-        source: Option<SnapshotSource>,
-        support_dir: Option<&Path>,
-        now: SystemTime,
-    ) -> Result<(Self, LoadOrigin)> {
-        Self::load_inner_with_probe(path, source, support_dir, now, None)
-    }
     fn load_inner_with_probe(
         path: &Path,
         source: Option<SnapshotSource>,
-        support_dir: Option<&Path>,
-        now: SystemTime,
         custody: Option<bool>,
     ) -> Result<(Self, LoadOrigin)> {
         let _lock = CheckpointLock::acquire_with_custody(path, false, custody)?;
-        let (v2_index, try_import) =
-            state_v2::load_locked(path, support_dir.is_some(), _lock.custody)?;
-        if let Some(mut index) = v2_index {
-            if !index.finish_decoded_load(source) {
-                return Err(anyhow::anyhow!(
-                    "scan_index_storage_generation_requires_repair"
-                ));
-            }
-            return Ok((index, LoadOrigin::Loaded));
+        if let Some((mut index, origin)) = state_v2::load_locked(path)? {
+            index.finish_decoded_load(source);
+            return Ok((index, origin));
         }
-        let (decoded, origin) = if !path.exists() {
-            let persistence_root =
-                scan_index_integration::check_missing(path, scan_index_source_label(source))?;
-            (
-                Ok(Self {
-                    persistence_root,
-                    ..Self::default()
-                }),
-                LoadOrigin::Missing,
-            )
+
+        let origin = if path.exists() {
+            LoadOrigin::Loaded
         } else {
-            let decoded =
-                read_scan_index_representation(path, "load", scan_index_source_label(source))
-                    .map_err(|error| match error.downcast::<lenient_decode::Error>() {
-                        Ok(error) => error,
-                        Err(error)
-                            if error.chain().any(|cause| {
-                                cause.to_string() == "scan_index_representation_refused"
-                            }) =>
-                        {
-                            lenient_decode::Error::Refused("schema_version")
-                        }
-                        Err(_) => {
-                            lenient_decode::Error::Refused("storage generation requires repair")
-                        }
-                    });
-            (decoded, LoadOrigin::Loaded)
+            LoadOrigin::Missing
         };
-        // An unsupported schema or ledger is refused, never rebuilt over.
-        let decoded = decoded.and_then(|index| {
-            lenient_decode::controls(&index, scan_index_source_label(source)).map(|()| index)
-        });
-        match decoded {
-            Ok(mut index) => {
-                index.finish_decoded_load(source);
-                if try_import {
-                    state_v2::after_v1_locked(path, &mut index)?;
-                }
-                index.clear_retired_file_size_debt();
-                Ok((index, origin))
+        let label = scan_index_source_label(source);
+        let mut index = match origin {
+            LoadOrigin::Loaded => {
+                let file = File::open(path).map_err(|_| {
+                    lenient_decode::Error::Refused("storage generation requires repair")
+                });
+                file.and_then(|file| lenient_decode::read_file(file, "load", label))
+                    .map_err(|error| match error {
+                        // Detached files have no authority to replace a damaged root.
+                        lenient_decode::Error::Syntax(_) | lenient_decode::Error::HoldBudget => {
+                            anyhow::Error::new(state_v2::Hold::ForeignBinding).context(error)
+                        }
+                        _ => anyhow::Error::new(error)
+                            .context(format!("parse scan index {}", path.display())),
+                    })?
             }
-            Err(error) if error.quarantines() => {
-                let cause = if matches!(error, lenient_decode::Error::HoldBudget) {
-                    "hold_budget"
-                } else {
-                    "decode"
-                };
-                quarantine_invalid_scan_index(path, cause, None, source, support_dir, now)
-                    .map(|index| (index, LoadOrigin::Quarantined))
-                    .map_err(|refusal| refusal.context(error))
-            }
-            Err(error) => {
-                Err(error).with_context(|| format!("parse scan index {}", path.display()))
-            }
-        }
+            LoadOrigin::Missing => Self::default(),
+        };
+        lenient_decode::controls(&index, label)
+            .with_context(|| format!("parse scan index {}", path.display()))?;
+        index.finish_decoded_load(source);
+        index.clear_retired_file_size_debt();
+        Ok((index, origin))
     }
 
-    // Shared by v1 and v2 after the raw-dependent decoder tail. A collision is
-    // handled by the caller: v1 may quarantine; published v2 custody must hold.
-    fn finish_decoded_load(&mut self, source: Option<SnapshotSource>) -> bool {
+    fn finish_decoded_load(&mut self, source: Option<SnapshotSource>) {
         let active_witness = source.map(snapshot_quarantine_witness);
         if self.persistence_available() {
             terminal_contract_retry::rearm(
@@ -222,6 +134,5 @@ impl ScanIndex {
                 active_witness.as_ref(),
             );
         }
-        true
     }
 }

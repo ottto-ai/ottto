@@ -102,31 +102,16 @@ pub(crate) struct ColdSession {
 impl ColdSession {
     /// (custody under `dir`, its cold graph).
     pub(crate) fn publish(source: Source, index: &ScanIndex, dir: &Path) -> (Self, ScanIndex) {
-        let progress = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 3,
-            "destination_namespace_hash": "a".repeat(64),
-        }))
-        .unwrap();
-        Self::publish_with_progress(source, index, dir, &progress)
-    }
-    /// `publish` of a route whose upload-progress JSON holds exactly
-    /// `progress` before publication.
-    pub(crate) fn publish_with_progress(
-        source: Source,
-        index: &ScanIndex,
-        dir: &Path,
-        progress: &[u8],
-    ) -> (Self, ScanIndex) {
         let path = dir
             .join("snapshots/destinations")
             .join("a".repeat(64))
             .join(synthetic_file(source, ".json"));
-        Self::publish_at(index, &path, progress)
+        Self::publish_at(index, &path)
     }
     /// Publish at a real destination's checkpoint name for lifecycle fixtures.
-    pub(crate) fn publish_at(index: &ScanIndex, path: &Path, progress: &[u8]) -> (Self, ScanIndex) {
+    pub(crate) fn publish_at(index: &ScanIndex, path: &Path) -> (Self, ScanIndex) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let cold = publish(index, path, progress);
+        let cold = publish(index, path);
         assert!(cold.v2().persistence_v2.is_some(), "a live session");
         (
             Self {
@@ -208,8 +193,8 @@ pub(super) const CCR2_DEFINITE: &str = "Q0NSMgACAAAAEhWSo6RMxEDjJVe1q0p5xwAAAAAA
 
 /// Install synthetic custody through the publication route.
 /// All subsequent loads, saves and receipt replay use the real route.
-pub(crate) fn publish(index: &ScanIndex, path: &Path, progress: &[u8]) -> ScanIndex {
-    publish_retaining_progress(index, path, progress, &FixtureProgress::default())
+pub(crate) fn publish(index: &ScanIndex, path: &Path) -> ScanIndex {
+    publish_retaining_progress(index, path, &FixtureProgress::default())
 }
 
 /// Exact native progress custody for an index-only fixture mutation, including
@@ -252,17 +237,15 @@ impl FixtureProgress {
 pub(crate) fn publish_retaining_progress(
     index: &ScanIndex,
     path: &Path,
-    progress: &[u8],
     retained: &FixtureProgress,
 ) -> ScanIndex {
-    publish_fixture_at_generation(index, path, progress, retained, index.generation + 1)
+    publish_fixture_at_generation(index, path, retained, index.generation + 1)
 }
 
 /// Fresh quarantine fixtures keep the production rebuild's generation zero.
 pub(crate) fn publish_fixture_at_generation(
     index: &ScanIndex,
     path: &Path,
-    progress: &[u8],
     retained: &FixtureProgress,
     generation: u64,
 ) -> ScanIndex {
@@ -299,20 +282,6 @@ pub(crate) fn publish_fixture_at_generation(
         &fence::sibling(path, ".v1-readonly"),
         &serde_json::to_vec(index).unwrap(),
     )
-    .unwrap();
-    crate::snapshot_sync::with_state_v2_progress_lock(path, |progress_path| {
-        match std::fs::read(progress_path) {
-            Ok(bytes) => assert_eq!(
-                bytes, progress,
-                "the published route keeps the actual original bytes"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ottto_core::write_owner_only_file_atomic(progress_path, progress)?
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    })
     .unwrap();
     fence::publish(path, &identity, &mut false).unwrap();
     // A rare CI failure here showed only `state_v2_db_unavailable`. The shared

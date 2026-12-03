@@ -2,7 +2,7 @@
 //!
 //! The kinds_version 2 incremental reader in `v2`: per-file checkpoints
 //! retain parse state, per-scope aggregates feed changed-day uploads, and
-//! daily runs retain their existing repair and audit budgets. `measure` and
+//! runs share a daily repair budget. `measure` and
 //! the shared MCP decoder in `codex` provide measurement helpers;
 //! `discovery` preserves transcript-copy identity and `harvest` owns the
 //! scheduler entry point and shared opt-out and destination helpers.

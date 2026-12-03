@@ -131,7 +131,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
     let len = fs::metadata(path).unwrap().len();
     let mut state = new_parse_state(source, path, 0).0;
     let mut offset = 0u64;
-    let mut skipping = false;
     let base = Aggregate::default();
     for end in [cut, len] {
         let bytes = serde_json::to_vec(&StoredParse::from_state(&state)).unwrap();
@@ -157,7 +156,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             File::open(path).unwrap(),
             offset,
             end.max(offset),
-            skipping,
             source,
             &mut state,
             &mut out,
@@ -166,7 +164,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
         .unwrap();
         out.sink.session_start(&state.session, state.min_ts);
         offset = read.offset;
-        skipping = read.skipping;
     }
     assert_eq!(offset, len, "every complete line is consumed");
     reading

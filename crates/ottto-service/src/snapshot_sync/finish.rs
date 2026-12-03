@@ -97,7 +97,6 @@ use super::SNAPSHOT_SYNC_INTERVAL;
 
 #[cfg(test)]
 use super::snapshot_quarantine_witness;
-use super::ErrorKind;
 use super::Mutex;
 use super::OnceLock;
 use super::PathBuf;
@@ -811,7 +810,7 @@ pub(crate) fn checkpoint_page_for_test(
     progress_path: &Path,
     accept: bool,
 ) -> Result<ScanIndex> {
-    let mut progress = SnapshotUploadProgress::load(
+    let mut progress = SnapshotUploadProgress::load_fixture(
         progress_path,
         &format!("{:064x}", 588),
         snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -907,15 +906,15 @@ pub(super) const CHECKPOINT_ACK_HANDOFF: &str = "partial checkpoint: stage ACK r
 
 pub(super) const CHECKPOINT_VALIDATE_DESTINATION: &str = "partial checkpoint: validate destination";
 
+pub(super) const CHECKPOINT_READ_PROGRESS: &str = "partial checkpoint: read progress rows";
+
 pub(super) const CHECKPOINT_INDEX_SAVE: &str = "partial checkpoint: save scan index";
 
 /// Every partial-checkpoint failure label `safe_error` may print, so a failed
 /// checkpoint names its step instead of the bare "sync failed".
-pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 9] = [
+pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 7] = [
     CHECKPOINT_PROGRESS_LOCK,
-    "read snapshot progress for partial checkpoint",
-    "parse snapshot progress for partial checkpoint",
-    "partial checkpoint lacks a source witness",
+    CHECKPOINT_READ_PROGRESS,
     "snapshot progress changed before partial checkpoint",
     "conflicting snapshot bodies before partial checkpoint",
     CHECKPOINT_ACK_HANDOFF,
@@ -948,26 +947,9 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
     } else {
         progress_owner
     };
-    let durable: SnapshotUploadProgress = if progress.rows.is_some() {
-        progress.durable_rows(index_path, &progress_owner)?
-    } else {
-        match std::fs::read(progress_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("parse snapshot progress for partial checkpoint")?,
-            Err(error) if error.kind() == ErrorKind::NotFound && progress.generation == 0 => {
-                SnapshotUploadProgress::new(
-                    progress.destination_namespace_hash.clone(),
-                    progress
-                        .active_quarantine_witness
-                        .clone()
-                        .ok_or_else(|| anyhow!("partial checkpoint lacks a source witness"))?,
-                )
-            }
-            Err(error) => {
-                return Err(error).context("read snapshot progress for partial checkpoint")
-            }
-        }
-    };
+    let durable = progress
+        .durable_rows(index_path, &progress_owner)
+        .context(CHECKPOINT_READ_PROGRESS)?;
     // Refuse only a real concurrent writer, as `save()` does. The accepted
     // and quarantined sets and the upload-context stamp read `durable`.
     if !progress.same_writer(durable.stamp()) {

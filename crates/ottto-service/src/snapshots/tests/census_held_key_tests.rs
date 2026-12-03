@@ -311,13 +311,9 @@ fn codex_observed_unindexed_file_is_read_once_after_restart() {
     let support = dir.join("support");
     fs::create_dir_all(&support).unwrap();
     let load = || {
-        ScanIndex::load_for_snapshot_source_with_origin(
-            &index_path,
-            SnapshotSource::Codex,
-            &support,
-        )
-        .unwrap()
-        .0
+        ScanIndex::load_for_snapshot_source_with_origin(&index_path, SnapshotSource::Codex)
+            .unwrap()
+            .0
     };
 
     let mut index = load();

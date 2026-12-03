@@ -15,7 +15,7 @@
 
 use super::aggregate::{stable_hash, Day, Slot, StoredContribution};
 use super::scope::ScopeInfo;
-use super::{MAX_OPEN_CALLS, STATE_SCHEMA};
+use super::STATE_SCHEMA;
 use crate::composition_kinds::{CallClass, CallShare, ToolKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -206,13 +206,15 @@ pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opt
 #[serde(default)]
 pub(super) struct RunRecord {
     pub(super) schema: u32,
-    /// The UTC day of the last run, saved when the run starts.
+    /// The UTC day of the last run, saved when the run starts. A build with
+    /// a once-a-day gate reads it.
     pub(super) last_run_day: Option<Day>,
+    /// When the last run started: its 8-hour slot gates the next run.
     pub(super) last_run_started: Option<i64>,
     /// Full-read bytes spent on `repair_day`.
     pub(super) repair_day: Day,
     pub(super) repair_used: u64,
-    /// Per agent: the full-read backlog at its last run and how many runs in
+    /// Per agent: the full-read backlog at its last run and how many days in
     /// a row it grew.
     pub(super) backlog: BTreeMap<String, Backlog>,
 }
@@ -226,8 +228,9 @@ pub(super) struct Backlog {
 }
 
 impl Backlog {
-    /// Record `bytes` waiting at the end of the run on `day`; a second run
-    /// on the same day replaces that day's figure.
+    /// Record `bytes` waiting at the end of the run on `day`. The streak
+    /// moves once a day, on the day's first run, against the previous day's
+    /// last figure; a later run the same day replaces only the bytes.
     pub(super) fn record(&mut self, day: Day, bytes: u64) -> u32 {
         if day != self.day {
             let grew = bytes > 0 && bytes > self.bytes;
@@ -373,9 +376,6 @@ pub(super) struct Checkpoint {
     /// records dated well before it are copied history.
     pub(super) created: i64,
     pub(super) offset: u64,
-    /// Stopped inside a line over the line guard.
-    #[serde(default)]
-    pub(super) skipping: bool,
     pub(super) head: Fingerprint,
     pub(super) tail: Fingerprint,
     pub(super) size: u64,
@@ -532,7 +532,7 @@ pub(super) enum SavedItem {
 pub(super) struct OpenCall {
     pub(super) class: CallClass,
     pub(super) items: Vec<SavedItem>,
-    /// Order of arrival, so the oldest open call is the one evicted.
+    /// Order of arrival (kept in the stored form).
     pub(super) seq: u64,
 }
 
@@ -584,21 +584,9 @@ impl ParseState {
         }
     }
 
-    /// Open a call; at `MAX_OPEN_CALLS` the oldest open call is dropped
-    /// first. Returns whether one was dropped.
-    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) -> bool {
-        let mut evicted = false;
-        if self.open_calls.len() >= MAX_OPEN_CALLS && !self.open_calls.contains_key(&id) {
-            let oldest = self
-                .open_calls
-                .iter()
-                .min_by_key(|(_, call)| call.seq)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                self.open_calls.remove(&oldest);
-                evicted = true;
-            }
-        }
+    /// Open a call. It stays open until its result arrives, its turn ends or
+    /// the history is compacted.
+    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) {
         let seq = self.call_seq;
         self.call_seq += 1;
         self.open_calls.insert(
@@ -609,7 +597,15 @@ impl ParseState {
                 seq,
             },
         );
-        evicted
+    }
+
+    /// Close every open call; returns how many had no result. A result that
+    /// comes later counts without its call's name.
+    pub(super) fn close_calls(&mut self) -> u64 {
+        let unanswered = self.open_calls.len() as u64;
+        self.open_calls.clear();
+        self.last_call = None;
+        unanswered
     }
 
     pub(super) fn note_ts(&mut self, ts: Option<i64>) {

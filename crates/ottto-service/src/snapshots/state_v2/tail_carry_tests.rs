@@ -43,7 +43,7 @@ fn pair(index: &mut ScanIndex) -> Result<()> {
 }
 fn seed(f: &Fixture) -> ScanIndex {
     f.published();
-    let mut index = load_with(&f.path, false).unwrap().unwrap();
+    let mut index = load_with(&f.path).unwrap().unwrap();
     let mut entry = progress_row();
     entry.last_snapshot_fingerprint = Some("e".repeat(64));
     entry.last_upload_body_witness = Some("f".repeat(64));
@@ -148,7 +148,7 @@ fn paired_carry_commit_outcomes_are_complete_old_or_complete_new() {
         assert!(index.files.contains_key(FILE));
         assert!(!index.files.contains_key(MOVED));
         drop(BaselineRelease::new(&f.path, &index));
-        let index = load_with(&f.path, false).unwrap().unwrap();
+        let index = load_with(&f.path).unwrap().unwrap();
         assert_pair(&index, published);
     }
 }

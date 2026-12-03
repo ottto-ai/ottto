@@ -656,1003 +656,6 @@ fn test_slot_descriptor(index: usize) -> ClaudeConfigSlotDescriptorV1 {
         )
 }
 
-fn valid_access_reconciliation_fixture() -> (
-    ClaudeConfigSlotDescriptorV1,
-    ottto_protocol::ClaudeConfigSlotUpkeepStatusV1,
-    ClaudeLocalIdentityProof,
-    OffsetDateTime,
-) {
-    let mut slot = test_slot_descriptor(0);
-    slot.collection = fresh_slot_status(
-        "2026-08-05T02:00:00Z",
-        "account-a",
-        "org-a",
-        true,
-        true,
-        true,
-    );
-    slot.collection.state = ClaudeConfigSlotCollectionStateV1::RefreshDue;
-    slot.collection.access_expires_at = Some("2026-08-05T02:00:00Z".to_string());
-    slot.collection.relogin_required_at = Some("2026-09-01T00:00:00Z".to_string());
-    slot.collection.last_full_quota_read_at = Some("2026-08-05T01:05:00Z".to_string());
-    slot.collection.quota_snapshot = Some(local_meter_fixture("account-a", "org-a"));
-    slot.collection.quota_check_diagnostics = vec![AgentStatusDiagnostic::source(
-        "claude_oauth_usage_auth_suppressed",
-        AgentDiagnosticSeverity::Warning,
-        "Fixture prior failure",
-    )
-    .with_observed_at(Some("2026-08-05T01:06:00Z".to_string()))];
-    let upkeep = ottto_protocol::ClaudeConfigSlotUpkeepStatusV1 {
-        result: ClaudeConfigSlotUpkeepResultV1::NotRequired,
-        due_access_expires_at: Some("2026-08-05T03:00:00Z".to_string()),
-        refresh_token_expires_at: slot.collection.relogin_required_at.clone(),
-        attempted_at: None,
-        next_allowed_attempt_at: None,
-        consecutive_failures: 0,
-    };
-    let mut collection = fresh_slot_status(
-        "2026-08-05T02:29:59Z",
-        "account-a",
-        "org-a",
-        false,
-        false,
-        false,
-    );
-    collection.access_expires_at = upkeep.due_access_expires_at.clone();
-    collection.relogin_required_at = upkeep.refresh_token_expires_at.clone();
-    let proof = ClaudeLocalIdentityProof {
-        account_identifier_hash: "account-a".to_string(),
-        organization_identifier_hash: "org-a".to_string(),
-        collection,
-    };
-    let now = OffsetDateTime::parse("2026-08-05T02:30:00Z", &Rfc3339).unwrap();
-    (slot, upkeep, proof, now)
-}
-
-#[test]
-fn claude_valid_access_reconciliation_advances_only_verified_deadlines_not_meters() {
-    for result in [
-        ClaudeConfigSlotUpkeepResultV1::NotRequired,
-        ClaudeConfigSlotUpkeepResultV1::ReloginApproaching,
-    ] {
-        let (slot, mut upkeep, proof, now) = valid_access_reconciliation_fixture();
-        upkeep.result = result;
-        let next = reconciled_valid_access_status(
-            &slot,
-            &slot,
-            &upkeep,
-            &proof,
-            "2026-08-05T02:30:00Z",
-            now,
-        )
-        .unwrap();
-        let mut expected = slot.collection.clone();
-        expected.observed_at = Some("2026-08-05T02:30:00Z".to_string());
-        expected.access_expires_at = proof.collection.access_expires_at.clone();
-        expected.relogin_required_at = proof.collection.relogin_required_at.clone();
-        expected.upkeep = Some(upkeep.clone());
-        assert_eq!(next, expected); // Includes all original meter/check clocks and unavailable state.
-        assert!(next.upkeep.as_ref().unwrap().attempted_at.is_none());
-        let updated = ClaudeConfigSlotDescriptorV1 {
-            collection: next,
-            ..slot
-        };
-        assert!(!valid_access_reconciliation_due(&updated, &upkeep, now));
-    }
-}
-
-#[test]
-fn claude_worker_receipt_preserves_saved_health_all_original_clocks_and_backoff() {
-    let (mut slot, upkeep, _, now) = valid_access_reconciliation_fixture();
-    slot.collection.upkeep = Some(ottto_protocol::ClaudeConfigSlotUpkeepStatusV1 {
-        result: ClaudeConfigSlotUpkeepResultV1::Backoff,
-        attempted_at: Some("2026-08-05T01:55:00Z".to_string()),
-        next_allowed_attempt_at: Some("2026-08-05T02:40:00Z".to_string()),
-        consecutive_failures: 2,
-        ..upkeep
-    });
-    let receipt = claude_worker_receipt_status(
-        &slot,
-        &slot,
-        ClaudeWorkerDiagnostic::IdentityFailed(ClaudeLocalIdentityFailure::IdentityUnknown),
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    let mut without_receipt = receipt.clone();
-    without_receipt.quota_check_diagnostics = slot.collection.quota_check_diagnostics.clone();
-    assert_eq!(without_receipt, slot.collection);
-    let local = receipt.quota_check_diagnostics.last().unwrap();
-    assert_eq!(local.observed_at.as_deref(), Some("2026-08-05T02:30:00Z"));
-    assert_eq!(
-        local.account_identifier_hash,
-        slot.collection.account_identifier_hash
-    );
-    assert_eq!(
-        local.organization_identifier_hash,
-        slot.collection.organization_identifier_hash
-    );
-    assert!(local.code.starts_with("claude_slot_worker_"));
-    assert!(!local.code.starts_with("claude_oauth_usage_"));
-}
-
-#[test]
-fn claude_worker_receipt_refuses_every_changed_descriptor_and_newer_observation() {
-    let (slot, _, _, now) = valid_access_reconciliation_fixture();
-    for mutation in 0..9 {
-        let mut current = slot.clone();
-        match mutation {
-            0 => current.config_dir = Some("/fixture/other-root".to_string()),
-            1 => current.slot_id = "other-slot".to_string(),
-            2 => current.service_name = "other-service".to_string(),
-            3 => current.ownership = ClaudeConfigSlotOwnership::Managed,
-            4 => current.collection.account_identifier_hash = Some("other-account".to_string()),
-            5 => current.collection.organization_identifier_hash = Some("other-org".to_string()),
-            6 => current.collection.access_expires_at = Some("2026-08-05T02:01:00Z".to_string()),
-            7 => current.collection.relogin_required_at = None,
-            _ => current.collection.observed_at = Some("2026-08-05T02:30:01Z".to_string()),
-        }
-        assert!(
-            claude_worker_receipt_status(
-                &slot,
-                &current,
-                ClaudeWorkerDiagnostic::ReconciliationRefused,
-                "2026-08-05T02:30:00Z",
-                now
-            )
-            .is_none(),
-            "mutation {mutation}"
-        );
-    }
-}
-
-#[test]
-fn claude_worker_receipt_refuses_missing_fence_future_and_older_result_clocks() {
-    let (mut slot, _, _, now) = valid_access_reconciliation_fixture();
-    for completed in ["invalid", "2026-08-05T02:30:01Z"] {
-        assert!(claude_worker_receipt_status(
-            &slot,
-            &slot,
-            ClaudeWorkerDiagnostic::Reconciled,
-            completed,
-            now
-        )
-        .is_none());
-    }
-    append_claude_worker_diagnostic(
-        &mut slot.collection,
-        ClaudeWorkerDiagnostic::Observed(ClaudeConfigSlotUpkeepResultV1::CredentialUnreadable),
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    assert!(claude_worker_receipt_status(
-        &slot,
-        &slot,
-        ClaudeWorkerDiagnostic::Reconciled,
-        "2026-08-05T02:29:59Z",
-        now
-    )
-    .is_none());
-    slot.collection.organization_identifier_hash = None;
-    assert!(claude_worker_receipt_status(
-        &slot,
-        &slot,
-        ClaudeWorkerDiagnostic::Reconciled,
-        "2026-08-05T02:30:00Z",
-        now
-    )
-    .is_none());
-}
-
-#[test]
-fn claude_worker_receipt_exact_binding_sanitizer_is_closed_and_never_provider_success() {
-    use ClaudeConfigSlotUpkeepResultV1 as R;
-    let (slot, _, _, now) = valid_access_reconciliation_fixture();
-    let mut outcomes = [
-        R::NotRequired,
-        R::RefreshDue,
-        R::Refreshed,
-        R::UpkeepNotConsented,
-        R::CollectionPaused,
-        R::UpkeepDisabled,
-        R::Backoff,
-        R::MissingBinary,
-        R::SpawnFailed,
-        R::TimedOut,
-        R::NonzeroExit,
-        R::CredentialUnreadable,
-        R::ExpiryUnchanged,
-        R::ProbeFailed,
-        R::ReloginApproaching,
-        R::NeedsLogin,
-        R::InProgress,
-    ]
-    .into_iter()
-    .map(ClaudeWorkerDiagnostic::Observed)
-    .collect::<Vec<_>>();
-    outcomes.extend([
-        ClaudeWorkerDiagnostic::ReconciliationRefused,
-        ClaudeWorkerDiagnostic::Reconciled,
-    ]);
-    outcomes.extend(
-        [
-            ClaudeLocalIdentityFailure::IdentityUnknown,
-            ClaudeLocalIdentityFailure::CredentialUnavailable,
-            ClaudeLocalIdentityFailure::IdentityMismatch,
-            ClaudeLocalIdentityFailure::ConcurrentMutation,
-        ]
-        .into_iter()
-        .map(ClaudeWorkerDiagnostic::IdentityFailed),
-    );
-    for outcome in outcomes {
-        let status =
-            claude_worker_receipt_status(&slot, &slot, outcome, "2026-08-05T02:30:00Z", now)
-                .unwrap();
-        let diagnostics = safe_claude_slot_check_diagnostics(
-            &status.quota_check_diagnostics,
-            "account-a",
-            "org-a",
-        );
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].code, outcome.code());
-        assert_eq!(
-            diagnostics[0].observed_at.as_deref(),
-            Some("2026-08-05T02:30:00Z")
-        );
-        assert!(diagnostics[0].code.starts_with("claude_slot_worker_"));
-        assert_ne!(diagnostics[0].code, "claude_oauth_usage_check_succeeded");
-        assert!(
-            safe_claude_slot_check_diagnostics(&diagnostics, "account-a", "foreign-org").is_empty()
-        );
-        let mut forged = diagnostics[0].clone();
-        forged.code = "claude_slot_worker_arbitrary_secret".to_string();
-        assert!(safe_claude_slot_check_diagnostics(&[forged], "account-a", "org-a").is_empty());
-    }
-}
-
-#[test]
-fn claude_worker_receipt_travels_on_winning_default_snapshot_for_same_exact_binding() {
-    let (slot, _, _, now) = valid_access_reconciliation_fixture();
-    let mut anchor = claude_worker_receipt_status(
-        &slot,
-        &slot,
-        ClaudeWorkerDiagnostic::ReconciliationRefused,
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    anchor.quota_check_diagnostics.push(
-        claude_quota_check_diagnostic("claude_oauth_usage_cache_reused", "anchor cache", 1)
-            .with_quota_binding(Some("account-a".to_string()), Some("org-a".to_string())),
-    );
-    let binding = ClaudeStrongBinding::new("account-a", "org-a").unwrap();
-    let canonical = BTreeMap::from([(binding.clone(), slot.slot_id.clone())]);
-    let slot_states = BTreeMap::from([(slot.slot_id.clone(), anchor.clone())]);
-    let worker_codes = |snapshot: &AgentStatusSnapshot| {
-        snapshot
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| claude_worker_diagnostic_message(&diagnostic.code).is_some())
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
-    let mut default =
-        claude_account_snapshot("a@example.com", "claude_max_20x", "account-a", "org-a");
-    let before = default.diagnostics.len();
-    append_canonical_anchor_worker_receipts(
-        &mut default,
-        "default",
-        &binding,
-        &canonical,
-        &slot_states,
-    );
-    let carried = worker_codes(&default);
-    assert_eq!(carried.len(), 1);
-    assert_eq!(carried[0].code, "claude_slot_worker_reconciliation_refused");
-    assert_eq!(
-        carried[0].observed_at.as_deref(),
-        Some("2026-08-05T02:30:00Z")
-    );
-    assert_eq!(
-        carried[0].account_identifier_hash.as_deref(),
-        Some("account-a")
-    );
-    assert_eq!(
-        carried[0].organization_identifier_hash.as_deref(),
-        Some("org-a")
-    );
-    // Only the closed worker receipt travels; the anchor's provider-check
-    // evidence is never re-presented as the default slot's own check.
-    assert_eq!(default.diagnostics.len(), before + 1);
-    assert!(!default
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.message == "anchor cache"));
-
-    // Idempotent: a second pass never duplicates the single receipt.
-    append_canonical_anchor_worker_receipts(
-        &mut default,
-        "default",
-        &binding,
-        &canonical,
-        &slot_states,
-    );
-    assert_eq!(worker_codes(&default).len(), 1);
-
-    // The anchor uploading itself, a foreign snapshot pair, a foreign
-    // anchor pair, and a missing anchor state carry nothing.
-    let mut itself =
-        claude_account_snapshot("a@example.com", "claude_max_20x", "account-a", "org-a");
-    append_canonical_anchor_worker_receipts(
-        &mut itself,
-        &slot.slot_id,
-        &binding,
-        &canonical,
-        &slot_states,
-    );
-    assert!(worker_codes(&itself).is_empty());
-    let mut foreign =
-        claude_account_snapshot("b@example.com", "claude_max_20x", "account-a", "org-b");
-    append_canonical_anchor_worker_receipts(
-        &mut foreign,
-        "default",
-        &binding,
-        &canonical,
-        &slot_states,
-    );
-    assert!(worker_codes(&foreign).is_empty());
-    let mut rebound_anchor = anchor.clone();
-    rebound_anchor.organization_identifier_hash = Some("org-b".to_string());
-    let rebound_states = BTreeMap::from([(slot.slot_id.clone(), rebound_anchor)]);
-    let mut rebound =
-        claude_account_snapshot("a@example.com", "claude_max_20x", "account-a", "org-a");
-    append_canonical_anchor_worker_receipts(
-        &mut rebound,
-        "default",
-        &binding,
-        &canonical,
-        &rebound_states,
-    );
-    assert!(worker_codes(&rebound).is_empty());
-    let mut missing =
-        claude_account_snapshot("a@example.com", "claude_max_20x", "account-a", "org-a");
-    append_canonical_anchor_worker_receipts(
-        &mut missing,
-        "default",
-        &binding,
-        &canonical,
-        &BTreeMap::new(),
-    );
-    assert!(worker_codes(&missing).is_empty());
-
-    // A forged worker-looking code on the anchor stays rejected.
-    let mut forged_anchor = anchor;
-    forged_anchor.quota_check_diagnostics = vec![AgentStatusDiagnostic::source(
-        "claude_slot_worker_arbitrary_secret",
-        AgentDiagnosticSeverity::Info,
-        "forged",
-    )
-    .with_observed_at(Some("2026-08-05T02:30:00Z".to_string()))
-    .with_quota_binding(Some("account-a".to_string()), Some("org-a".to_string()))];
-    let forged_states = BTreeMap::from([(slot.slot_id.clone(), forged_anchor)]);
-    let mut forged =
-        claude_account_snapshot("a@example.com", "claude_max_20x", "account-a", "org-a");
-    append_canonical_anchor_worker_receipts(
-        &mut forged,
-        "default",
-        &binding,
-        &canonical,
-        &forged_states,
-    );
-    assert!(forged
-        .diagnostics
-        .iter()
-        .all(|diagnostic| !diagnostic.code.starts_with("claude_slot_worker_")));
-}
-
-fn blocked_anchor_with_worker_receipt(
-    code: &str,
-    access_expires_at: OffsetDateTime,
-    receipt_at: OffsetDateTime,
-) -> ClaudeConfigSlotCollectionStatusV1 {
-    let (slot, _, _, _) = valid_access_reconciliation_fixture();
-    let mut status = slot.collection;
-    status.state = ClaudeConfigSlotCollectionStateV1::RefreshDue;
-    status.observed_at = Some(rfc3339_from_offset(receipt_at - TimeDuration::minutes(1)));
-    status.access_expires_at = Some(rfc3339_from_offset(access_expires_at));
-    status.quota_check_diagnostics = vec![AgentStatusDiagnostic::source(
-        code,
-        AgentDiagnosticSeverity::Info,
-        claude_worker_diagnostic_message(code).unwrap_or("forged"),
-    )
-    .with_observed_at(Some(rfc3339_from_offset(receipt_at)))
-    .with_quota_binding(Some("account-a".to_string()), Some("org-a".to_string()))];
-    status
-}
-
-fn rfc3339_from_offset(value: OffsetDateTime) -> String {
-    value.format(&Rfc3339).unwrap()
-}
-
-#[test]
-fn blocked_anchor_worker_receipt_escalates_saved_health_truthfully() {
-    let now = OffsetDateTime::now_utc();
-    let week_ago = now - TimeDuration::days(8);
-    let receipt_at = now - TimeDuration::minutes(5);
-    let project = |status: &ClaudeConfigSlotCollectionStatusV1| {
-        projected_claude_quota_access_state(status).unwrap()
-    };
-
-    // A worker that read a signed-out refresh grant: sign in again.
-    assert_eq!(
-        project(&blocked_anchor_with_worker_receipt(
-            "claude_slot_worker_needs_login",
-            week_ago,
-            receipt_at,
-        )),
-        ClaudeQuotaAccessState::ReconnectRequired
-    );
-    // A refresh that keeps failing for over a day names attention.
-    for code in CLAUDE_BLOCKED_REFRESH_FAILURE_WORKER_CODES {
-        assert_eq!(
-            project(&blocked_anchor_with_worker_receipt(
-                code, week_ago, receipt_at
-            )),
-            ClaudeQuotaAccessState::AttentionRequired,
-            "{code}"
-        );
-    }
-    // Within the first day, or after a non-failure pass, it stays temporary.
-    assert_eq!(
-        project(&blocked_anchor_with_worker_receipt(
-            "claude_slot_worker_expiry_unchanged",
-            now - TimeDuration::hours(2),
-            receipt_at,
-        )),
-        ClaudeQuotaAccessState::TemporarilyUnavailable
-    );
-    for code in [
-        "claude_slot_worker_refresh_due",
-        "claude_slot_worker_in_progress",
-        "claude_slot_worker_metadata_reconciled",
-        "claude_slot_worker_refreshed",
-    ] {
-        assert_eq!(
-            project(&blocked_anchor_with_worker_receipt(
-                code, week_ago, receipt_at
-            )),
-            ClaudeQuotaAccessState::TemporarilyUnavailable,
-            "{code}"
-        );
-    }
-    // Forged, foreign-pair and future receipts never escalate.
-    let forged = blocked_anchor_with_worker_receipt(
-        "claude_slot_worker_needs_login_forged",
-        week_ago,
-        receipt_at,
-    );
-    assert_eq!(
-        project(&forged),
-        ClaudeQuotaAccessState::TemporarilyUnavailable
-    );
-    let mut foreign =
-        blocked_anchor_with_worker_receipt("claude_slot_worker_needs_login", week_ago, receipt_at);
-    foreign.quota_check_diagnostics[0].organization_identifier_hash = Some("org-b".to_string());
-    assert_eq!(
-        project(&foreign),
-        ClaudeQuotaAccessState::TemporarilyUnavailable
-    );
-    let future = blocked_anchor_with_worker_receipt(
-        "claude_slot_worker_needs_login",
-        week_ago,
-        now + TimeDuration::hours(1),
-    );
-    assert_eq!(
-        project(&future),
-        ClaudeQuotaAccessState::TemporarilyUnavailable
-    );
-    // Collected states never consult the worker receipt.
-    let mut fresh =
-        blocked_anchor_with_worker_receipt("claude_slot_worker_needs_login", week_ago, receipt_at);
-    fresh.state = ClaudeConfigSlotCollectionStateV1::Fresh;
-    assert_eq!(project(&fresh), ClaudeQuotaAccessState::Full);
-    let mut provider =
-        blocked_anchor_with_worker_receipt("claude_slot_worker_needs_login", week_ago, receipt_at);
-    provider.state = ClaudeConfigSlotCollectionStateV1::ProviderUnavailable;
-    assert_eq!(
-        project(&provider),
-        ClaudeQuotaAccessState::TemporarilyUnavailable
-    );
-}
-
-/// The collection loop's real upload step: the CLI default supplies the
-/// pair's meters while its canonical saved anchor is blocked. The uploaded
-/// snapshot must carry the anchor's truthful health and its worker reason.
-#[test]
-fn uploaded_default_candidate_carries_blocked_anchor_health_and_reason() {
-    let now = OffsetDateTime::now_utc();
-    let binding = ClaudeStrongBinding::new("account-a", "org-a").unwrap();
-    let anchor_slot = "claude_slot_anchor".to_string();
-    let canonical = BTreeMap::from([(binding.clone(), anchor_slot.clone())]);
-    let upload = |anchor: ClaudeConfigSlotCollectionStatusV1| {
-        let slot_states = BTreeMap::from([(anchor_slot.clone(), anchor)]);
-        let health = canonical_anchor_health(&canonical, &slot_states);
-        let snapshot =
-            claude_account_snapshot("a@example.com", "claude_max_20x", "account-a", "org-a");
-        claude_uploaded_candidate_snapshot(
-            ClaudeSnapshotCandidate {
-                slot_id: "default".to_string(),
-                slot_class: ClaudeSnapshotSlotClass::Default,
-                binding: binding.clone(),
-                quality: ClaudeSnapshotQuality {
-                    tier: 4,
-                    provider_observed_at: String::new(),
-                },
-                snapshot,
-            },
-            &health,
-            &canonical,
-            &slot_states,
-            &BTreeSet::new(),
-        )
-    };
-    let account = |snapshot: &AgentStatusSnapshot| snapshot.account.clone().unwrap();
-
-    let signed_out = upload(blocked_anchor_with_worker_receipt(
-        "claude_slot_worker_needs_login",
-        now - TimeDuration::days(8),
-        now - TimeDuration::minutes(5),
-    ));
-    assert_eq!(
-        account(&signed_out).claude_anchor_durability,
-        Some(ClaudeAccountAnchorDurabilityV1::Anchored)
-    );
-    assert_eq!(
-        account(&signed_out).claude_anchor_health,
-        Some(ClaudeAccountAnchorHealthV1::ReconnectRequired)
-    );
-    assert!(signed_out
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == "claude_slot_worker_needs_login"));
-
-    let stuck = upload(blocked_anchor_with_worker_receipt(
-        "claude_slot_worker_expiry_unchanged",
-        now - TimeDuration::days(8),
-        now - TimeDuration::minutes(5),
-    ));
-    assert_eq!(
-        account(&stuck).claude_anchor_health,
-        Some(ClaudeAccountAnchorHealthV1::AttentionRequired)
-    );
-    assert!(stuck
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == "claude_slot_worker_expiry_unchanged"));
-
-    let recent = upload(blocked_anchor_with_worker_receipt(
-        "claude_slot_worker_refresh_due",
-        now - TimeDuration::hours(1),
-        now - TimeDuration::minutes(5),
-    ));
-    assert_eq!(
-        account(&recent).claude_anchor_health,
-        Some(ClaudeAccountAnchorHealthV1::TemporarilyUnavailable)
-    );
-}
-
-#[test]
-fn claude_worker_receipt_reconciliation_success_changes_only_existing_metadata_plus_local_receipt()
-{
-    let (slot, upkeep, proof, now) = valid_access_reconciliation_fixture();
-    let mut accepted =
-        reconciled_valid_access_status(&slot, &slot, &upkeep, &proof, "2026-08-05T02:30:00Z", now)
-            .unwrap();
-    let expected = accepted.clone();
-    append_claude_worker_diagnostic(
-        &mut accepted,
-        ClaudeWorkerDiagnostic::Reconciled,
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    let sanitized =
-        safe_claude_slot_check_diagnostics(&accepted.quota_check_diagnostics, "account-a", "org-a");
-    assert_eq!(sanitized[0].code, "claude_slot_worker_metadata_reconciled");
-    accepted.quota_check_diagnostics = expected.quota_check_diagnostics.clone();
-    assert_eq!(accepted, expected);
-    assert_eq!(
-        accepted.last_full_quota_read_at,
-        slot.collection.last_full_quota_read_at
-    );
-    assert_eq!(accepted.quota_snapshot, slot.collection.quota_snapshot);
-    assert_eq!(
-        accepted.state,
-        ClaudeConfigSlotCollectionStateV1::RefreshDue
-    );
-    assert!(accepted.upkeep.unwrap().attempted_at.is_none());
-}
-
-#[test]
-#[serial]
-fn claude_worker_receipt_survives_next_blocked_collection_roundtrip() {
-    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-receipt");
-    let root = scratch_dir.to_path_buf();
-    let _support_guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        root.as_os_str().to_os_string(),
-    );
-    let (slot, mut upkeep, _, now) = valid_access_reconciliation_fixture();
-    let receipt = claude_worker_receipt_status(
-        &slot,
-        &slot,
-        ClaudeWorkerDiagnostic::ReconciliationRefused,
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    persist_one_claude_slot_collection_state(&slot.slot_id, &receipt).unwrap();
-    upkeep.result = ClaudeConfigSlotUpkeepResultV1::RefreshDue;
-    upkeep.due_access_expires_at = slot.collection.access_expires_at.clone();
-    let blocked = blocked_claude_upkeep_status(&slot.slot_id, "2026-08-05T02:31:00Z", upkeep);
-    persist_one_claude_slot_collection_state(&slot.slot_id, &blocked).unwrap();
-    let persisted = read_persisted_claude_slot_collection_state();
-    let status = persisted.slots.get(&slot.slot_id).unwrap();
-    let safe =
-        safe_claude_slot_check_diagnostics(&status.quota_check_diagnostics, "account-a", "org-a");
-    assert_eq!(safe.len(), 1);
-    assert_eq!(safe[0].code, "claude_slot_worker_reconciliation_refused");
-    assert_eq!(safe[0].observed_at.as_deref(), Some("2026-08-05T02:30:00Z"));
-    assert_eq!(
-        status.last_full_quota_read_at,
-        slot.collection.last_full_quota_read_at
-    );
-    assert_eq!(status.access_expires_at, slot.collection.access_expires_at);
-    assert_eq!(status.state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-}
-
-#[test]
-fn claude_worker_receipt_superseded_diagnostic_cannot_block_valid_metadata_advancement() {
-    let (mut slot, upkeep, proof, now) = valid_access_reconciliation_fixture();
-    append_claude_worker_diagnostic(
-        &mut slot.collection,
-        ClaudeWorkerDiagnostic::Observed(ClaudeConfigSlotUpkeepResultV1::CredentialUnreadable),
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    let completed = "2026-08-05T02:29:59Z";
-    assert!(
-        claude_worker_receipt_status(
-            &slot,
-            &slot,
-            ClaudeWorkerDiagnostic::Reconciled,
-            completed,
-            now
-        )
-        .is_none(),
-        "diagnostic-only old result refused"
-    );
-    let expected =
-        reconciled_valid_access_status(&slot, &slot, &upkeep, &proof, completed, now).unwrap();
-    let accepted = reconciled_valid_access_status_with_worker_receipt(
-        &slot, &slot, &upkeep, &proof, completed, now,
-    )
-    .unwrap();
-    assert_eq!(
-        accepted, expected,
-        "original valid proof advances metadata; newer local receipt unchanged"
-    );
-    assert_eq!(
-        accepted.access_expires_at,
-        proof.collection.access_expires_at
-    );
-    assert_eq!(
-        accepted
-            .quota_check_diagnostics
-            .last()
-            .unwrap()
-            .observed_at
-            .as_deref(),
-        Some("2026-08-05T02:30:00Z")
-    );
-    assert_eq!(
-        accepted.state,
-        ClaudeConfigSlotCollectionStateV1::RefreshDue
-    );
-    assert_eq!(
-        accepted.last_full_quota_read_at,
-        slot.collection.last_full_quota_read_at
-    );
-}
-
-#[test]
-fn claude_worker_receipt_blocked_retention_requires_complete_fence_and_local_clock_precedence() {
-    let (mut slot, _, _, now) = valid_access_reconciliation_fixture();
-    let mut stale = slot.collection.clone();
-    stale.observed_at = Some("2026-08-05T02:29:00Z".to_string());
-    append_claude_worker_diagnostic(
-        &mut slot.collection,
-        ClaudeWorkerDiagnostic::ReconciliationRefused,
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    for mutation in 0..12 {
-        let mut current = slot.clone();
-        let mut candidate = stale.clone();
-        match mutation {
-            0 => current.config_dir = Some("/fixture/changed".to_string()),
-            1 => current.slot_id = "changed".to_string(),
-            2 => current.service_name = "changed".to_string(),
-            3 => current.ownership = ClaudeConfigSlotOwnership::Managed,
-            4 => current.collection.organization_identifier_hash = Some("foreign".to_string()),
-            5 => current.collection.access_expires_at = Some("2026-08-05T03:00:00Z".to_string()),
-            6 => current.collection.relogin_required_at = None,
-            7 => candidate.state = ClaudeConfigSlotCollectionStateV1::Fresh,
-            8 => candidate.state = ClaudeConfigSlotCollectionStateV1::ProviderUnavailable,
-            9 => candidate.account_identifier_hash = Some("foreign".to_string()),
-            10 => candidate.access_expires_at = Some("2026-08-05T03:00:00Z".to_string()),
-            _ => current.collection.observed_at = Some("2026-08-05T02:30:01Z".to_string()),
-        }
-        let original = candidate.clone();
-        retain_claude_worker_receipt_for_blocked_candidate(&slot, &current, &mut candidate, now);
-        assert_eq!(candidate, original, "negative fence {mutation}");
-    }
-    let mut same = stale.clone();
-    retain_claude_worker_receipt_for_blocked_candidate(&slot, &slot, &mut same, now);
-    assert_eq!(
-        same.quota_check_diagnostics.last().unwrap().code,
-        "claude_slot_worker_reconciliation_refused"
-    );
-    for state in [
-        ClaudeConfigSlotCollectionStateV1::Fresh,
-        ClaudeConfigSlotCollectionStateV1::ProviderUnavailable,
-    ] {
-        let mut current = slot.clone();
-        current.collection.state = state;
-        let mut candidate = stale.clone();
-        retain_claude_worker_receipt_for_blocked_candidate(&slot, &current, &mut candidate, now);
-        assert_eq!(
-            candidate.quota_check_diagnostics.last().unwrap().code,
-            "claude_slot_worker_reconciliation_refused",
-            "old saved enum is not new collection proof"
-        );
-    }
-    let mut newer_collection = slot.clone();
-    newer_collection.collection.observed_at = Some("2026-08-05T02:30:00Z".to_string());
-    newer_collection
-        .collection
-        .quota_check_diagnostics
-        .last_mut()
-        .unwrap()
-        .observed_at = Some("2026-08-05T02:29:59Z".to_string());
-    let mut candidate = stale.clone();
-    retain_claude_worker_receipt_for_blocked_candidate(
-        &slot,
-        &newer_collection,
-        &mut candidate,
-        now,
-    );
-    assert_eq!(
-        candidate, stale,
-        "older local receipt cannot cross genuinely newer collection"
-    );
-    let mut newer = stale.clone();
-    append_claude_worker_diagnostic(
-        &mut newer,
-        ClaudeWorkerDiagnostic::Observed(ClaudeConfigSlotUpkeepResultV1::CredentialUnreadable),
-        "2026-08-05T02:30:00Z",
-        now,
-    )
-    .unwrap();
-    let original = newer.clone();
-    retain_claude_worker_receipt_for_blocked_candidate(&slot, &slot, &mut newer, now);
-    assert_eq!(newer, original, "equal/newer actual local receipt wins");
-    append_claude_worker_diagnostic(
-        &mut newer,
-        ClaudeWorkerDiagnostic::Observed(ClaudeConfigSlotUpkeepResultV1::CredentialUnreadable),
-        "2026-08-05T02:30:01Z",
-        now + time::Duration::seconds(1),
-    )
-    .unwrap();
-    let original = newer.clone();
-    retain_claude_worker_receipt_for_blocked_candidate(
-        &slot,
-        &slot,
-        &mut newer,
-        now + time::Duration::seconds(1),
-    );
-    assert_eq!(newer, original, "genuinely newer local receipt wins");
-}
-
-#[test]
-#[serial]
-fn claude_worker_receipt_stale_clone_worker_batch_interleaving_is_fenced_at_lock_time() {
-    use ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION;
-    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-interleaving");
-    let root = scratch_dir.to_path_buf();
-    let _support_guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        root.as_os_str().to_os_string(),
-    );
-    let config = root.join("registered");
-    fs::create_dir(&config).unwrap();
-    let store = FileClaudeConfigSlotSettingsStore::default();
-    let registered = store
-        .register_path(
-            CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION,
-            config.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-    store
-        .set_upkeep_consent(CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION, true)
-        .unwrap();
-    let mut slot = registered.external_slots[0].clone();
-    let (fixture, mut upkeep, _, _) = valid_access_reconciliation_fixture();
-    slot.collection = fixture.collection;
-    slot.collection.state = ClaudeConfigSlotCollectionStateV1::Fresh;
-    upkeep.result = ClaudeConfigSlotUpkeepResultV1::RefreshDue;
-    upkeep.due_access_expires_at = slot.collection.access_expires_at.clone();
-    persist_one_claude_slot_collection_state(&slot.slot_id, &slot.collection).unwrap();
-    // First expiry: saved enum is still Fresh; the actual blocked branch
-    // makes RefreshDue before the t2 worker's diagnostic-only publication.
-    let stale = blocked_claude_upkeep_status(&slot.slot_id, "2026-08-05T02:29:00Z", upkeep);
-    assert_eq!(stale.state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-    record_registered_claude_worker_observation(
-        &slot,
-        ClaudeConfigSlotUpkeepResultV1::CredentialUnreadable,
-    );
-    let worker = read_persisted_claude_slot_collection_state().slots[&slot.slot_id].clone();
-    assert_eq!(worker.state, ClaudeConfigSlotCollectionStateV1::Fresh);
-    let receipt = worker.quota_check_diagnostics.last().unwrap().clone();
-    assert_eq!(receipt.code, "claude_slot_worker_credential_unreadable");
-    let candidates = BTreeMap::from([(slot.slot_id.clone(), stale.clone())]);
-    let descriptors = BTreeMap::from([(slot.slot_id.clone(), slot.clone())]);
-    // t3: real delayed batch owner sees lock-time receipt, not stale clone.
-    persist_claude_slot_collection_states(&candidates, &[], &descriptors).unwrap();
-    let merged = read_persisted_claude_slot_collection_state().slots[&slot.slot_id].clone();
-    assert_eq!(merged.quota_check_diagnostics.last(), Some(&receipt));
-    let mut expected = stale.clone();
-    expected.quota_check_diagnostics.push(receipt.clone());
-    assert_eq!(merged, expected);
-
-    // Suppression may commit after clone/publication but before batch lock.
-    fs::write(root.join("claude-browser-auth-state.json"), b"{corrupt").unwrap();
-    persist_claude_slot_collection_states(&candidates, &[], &descriptors).unwrap();
-    let suppressed = read_persisted_claude_slot_collection_state().slots[&slot.slot_id].clone();
-    assert_eq!(
-        suppressed.quota_check_diagnostics,
-        stale.quota_check_diagnostics
-    );
-    fs::remove_file(root.join("claude-browser-auth-state.json")).unwrap();
-    // No descriptor transport for a genuine/new provider collection.
-    let mut worker = worker;
-    worker.observed_at = stale.observed_at.clone();
-    persist_one_claude_slot_collection_state(&slot.slot_id, &worker).unwrap();
-    assert!(
-        read_persisted_claude_slot_collection_state().slots[&slot.slot_id]
-            .quota_check_diagnostics
-            .iter()
-            .any(|entry| claude_worker_diagnostic_message(&entry.code).is_some())
-    );
-    let mut fresh = stale.clone();
-    fresh.state = ClaudeConfigSlotCollectionStateV1::Fresh;
-    persist_claude_slot_collection_states(
-        &BTreeMap::from([(slot.slot_id.clone(), fresh)]),
-        &[],
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    assert!(
-        !read_persisted_claude_slot_collection_state().slots[&slot.slot_id]
-            .quota_check_diagnostics
-            .iter()
-            .any(|entry| claude_worker_diagnostic_message(&entry.code).is_some())
-    );
-    let before = read_persisted_claude_slot_collection_state().slots.clone();
-    fs::write(store.path(), b"{corrupt").unwrap();
-    assert!(
-        persist_claude_slot_collection_states(&candidates, &[], &descriptors).is_err(),
-        "unavailable registration is surfaced, never unsafe retention success"
-    );
-    assert_eq!(read_persisted_claude_slot_collection_state().slots, before);
-}
-
-#[test]
-#[serial]
-fn claude_worker_receipt_publication_respects_controls_rebind_and_removal() {
-    use ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION;
-    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-publication");
-    let root = scratch_dir.to_path_buf();
-    let _support_guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        root.as_os_str().to_os_string(),
-    );
-    let config = root.join("registered");
-    fs::create_dir(&config).unwrap();
-    let store = FileClaudeConfigSlotSettingsStore::default();
-    let registered = store
-        .register_path(
-            CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION,
-            config.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-    let mut slot = registered.external_slots[0].clone();
-    slot.collection = valid_access_reconciliation_fixture().0.collection;
-    persist_one_claude_slot_collection_state(&slot.slot_id, &slot.collection).unwrap();
-    // "Keep my Claude accounts signed in" defaults on; turn it off first.
-    store
-        .set_upkeep_consent(CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION, false)
-        .unwrap();
-    let publish = || {
-        record_registered_claude_worker_observation(
-            &slot,
-            ClaudeConfigSlotUpkeepResultV1::CredentialUnreadable,
-        )
-    };
-    let unchanged = || {
-        assert_eq!(
-            read_persisted_claude_slot_collection_state()
-                .slots
-                .get(&slot.slot_id),
-            Some(&slot.collection)
-        )
-    };
-    publish();
-    unchanged(); // Consent not granted.
-    store
-        .set_upkeep_consent(CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION, true)
-        .unwrap();
-    fs::write(
-        root.join(CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE),
-        b"disabled",
-    )
-    .unwrap();
-    publish();
-    unchanged();
-    fs::remove_file(root.join(CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE)).unwrap();
-    fs::write(
-        root.join(crate::claude_upkeep::UPKEEP_DISABLED_FILE),
-        b"disabled",
-    )
-    .unwrap();
-    publish();
-    unchanged();
-    fs::remove_file(root.join(crate::claude_upkeep::UPKEEP_DISABLED_FILE)).unwrap();
-    fs::write(root.join("claude-browser-auth-state.json"), b"{corrupt").unwrap();
-    publish();
-    unchanged();
-    fs::remove_file(root.join("claude-browser-auth-state.json")).unwrap();
-    publish();
-    let receipt = read_persisted_claude_slot_collection_state().slots[&slot.slot_id].clone();
-    assert_eq!(
-        receipt.quota_check_diagnostics.last().unwrap().code,
-        "claude_slot_worker_credential_unreadable"
-    );
-    let mut rebound = receipt.clone();
-    rebound.organization_identifier_hash = Some("other-org".to_string());
-    rebound.observed_at = Some(crate::current_rfc3339_timestamp());
-    rebound.quota_check_diagnostics.clear();
-    persist_one_claude_slot_collection_state(&slot.slot_id, &rebound).unwrap();
-    publish();
-    assert_eq!(
-        read_persisted_claude_slot_collection_state().slots[&slot.slot_id],
-        rebound
-    );
-    store
-        .remove(CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION, &slot.slot_id)
-        .unwrap();
-    let removed = read_persisted_claude_slot_collection_state();
-    publish();
-    assert_eq!(
-        serde_json::to_value(read_persisted_claude_slot_collection_state()).unwrap(),
-        serde_json::to_value(removed).unwrap()
-    );
-}
-
 /// An admitted fresh login whose first quota read is unavailable must still
 /// become the canonical anchor over a dead
 /// slot that only has older complete limits, in both the collector's
@@ -1879,170 +882,109 @@ fn snapshot_selection_follows_health_first_canonical_anchor() {
     assert_eq!(unanchored.winning_by_binding[&binding], 0);
 }
 
-/// Live Gmail anchor, 2026-10-02: the worker read a signed-out
-/// credential (expiry epoch) and published `needs_login`, but the saved
-/// slot stayed `refresh_due`, so the companion never offered "Sign in
-/// again". Exercise the real worker publication and the real blocked
-/// collection persistence that the scheduled loop uses.
 #[test]
 #[serial]
-fn claude_worker_needs_login_receipt_presents_saved_needs_login_through_real_paths() {
-    use ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION;
-    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-worker-needs-login");
-    let root = scratch_dir.to_path_buf();
-    let _support_guard = EnvVarGuard::set_os(
+fn persisted_claude_slot_state_drops_retired_worker_diagnostics() {
+    const BLOCKED: &str = "claude_slot_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEEDS_LOGIN: &str = "claude_slot_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    // Synthetic V1 bytes in the format written by 0.1.268.
+    const PREVIOUS: &[u8] = br#"{
+        "schema_version": 1,
+        "slots": {
+            "claude_slot_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+                "state": "refresh_due",
+                "account_identifier_hash": "account-a",
+                "organization_identifier_hash": "org-a",
+                "observed_at": "2026-08-05T00:58:00Z",
+                "access_expires_at": "2026-08-04T00:00:00Z",
+                "relogin_required_at": "2026-08-12T00:00:00Z",
+                "last_full_quota_read_at": "2026-08-03T00:00:00Z",
+                "has_account_windows": true, "has_scoped_limits": true, "has_credit_balances": false,
+                "upkeep": {"result": "refresh_due", "consecutive_failures": 0},
+                "quota_check_diagnostics": [
+                    {"code": "claude_slot_worker_needs_login", "severity": "info",
+                     "message": "Local upkeep result.", "observed_at": "2026-08-05T00:59:00Z",
+                     "account_identifier_hash": "account-a", "organization_identifier_hash": "org-a"},
+                    {"code": "claude_slot_worker_unknown_fixture", "severity": "info",
+                     "message": "Unknown local upkeep result."},
+                    {"code": "claude_oauth_usage_check_failed", "severity": "warning",
+                     "message": "The exact-account quota provider request failed.",
+                     "observed_at": "2026-08-04T00:00:00Z",
+                     "account_identifier_hash": "account-a", "organization_identifier_hash": "org-a"}
+                ],
+                "diagnostics": [
+                    {"code": "refresh_due", "message": "Waiting for Claude Code to refresh."}
+                ]
+            },
+            "claude_slot_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+                "state": "needs_login",
+                "account_identifier_hash": "account-b",
+                "organization_identifier_hash": "org-b",
+                "observed_at": "2026-08-05T01:00:00Z",
+                "has_account_windows": false, "has_scoped_limits": false, "has_credit_balances": false,
+                "upkeep": {"result": "needs_login", "consecutive_failures": 0},
+                "diagnostics": [{"code": "needs_login", "message": "Claude Code needs sign-in."}]
+            }
+        },
+        "unresolved_accounts": [{"unresolved_id": "unresolved", "evidence": ["desktop_session"]}],
+        "anchor_transitions": [{"kind": "anchor_remained_bound",
+            "slot_id": "claude_slot_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "observed_at": "2026-08-03T00:00:00Z"}]
+    }"#;
+
+    let scratch = crate::test_scratch::ScratchDir::new("claude-slot-state");
+    let _support = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        root.as_os_str().to_os_string(),
+        scratch.as_os_str().to_os_string(),
     );
-    let config = root.join("registered");
-    fs::create_dir(&config).unwrap();
-    let store = FileClaudeConfigSlotSettingsStore::default();
-    let registered = store
-        .register_path(
-            CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION,
-            config.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-    store
-        .set_upkeep_consent(CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION, true)
-        .unwrap();
-    let mut slot = registered.external_slots[0].clone();
-    slot.collection = valid_access_reconciliation_fixture().0.collection;
-    slot.collection.quota_check_diagnostics.clear();
-    let blocked_upkeep = ottto_protocol::ClaudeConfigSlotUpkeepStatusV1 {
-        result: ClaudeConfigSlotUpkeepResultV1::RefreshDue,
-        due_access_expires_at: slot.collection.access_expires_at.clone(),
-        refresh_token_expires_at: slot.collection.relogin_required_at.clone(),
-        attempted_at: None,
-        next_allowed_attempt_at: None,
-        consecutive_failures: 0,
-    };
-    slot.collection.upkeep = Some(blocked_upkeep.clone());
-    persist_one_claude_slot_collection_state(&slot.slot_id, &slot.collection).unwrap();
-    let saved = || read_persisted_claude_slot_collection_state().slots[&slot.slot_id].clone();
-    let anchor_health = || {
-        annotate_claude_accounts_status(store.load().unwrap())
-            .anchor_coverage
-            .accounts
+    let registry = FileClaudeConfigSlotSettingsStore::default();
+    for slot_id in [BLOCKED, NEEDS_LOGIN] {
+        let operation = slot_id.replacen("claude_slot_", "claude_setup_", 1);
+        let (slot_id, path) =
+            ottto_core::prepare_managed_claude_provisional_root(&operation).unwrap();
+        registry
+            .register_managed_path_with_slot_id(
+                ottto_protocol::CLAUDE_CONFIG_SLOT_SETTINGS_SCHEMA_VERSION,
+                slot_id,
+                path,
+            )
+            .unwrap();
+    }
+    let path = claude_slot_collection_state_path();
+    let mut expected: Value = serde_json::from_slice(PREVIOUS).unwrap();
+    let diagnostics = &mut expected["slots"][BLOCKED]["quota_check_diagnostics"];
+    *diagnostics = serde_json::json!([diagnostics[2]]);
+    let load = || serde_json::to_value(read_persisted_claude_slot_collection_state()).unwrap();
+
+    fs::write(&path, PREVIOUS).unwrap();
+    assert_eq!(load(), expected);
+    assert_eq!(fs::read(&path).unwrap(), PREVIOUS);
+
+    let status = annotate_claude_accounts_status(registry.load().unwrap());
+    for (slot_id, health) in [
+        (BLOCKED, ClaudeAccountAnchorHealthV1::TemporarilyUnavailable),
+        (NEEDS_LOGIN, ClaudeAccountAnchorHealthV1::ReconnectRequired),
+    ] {
+        let slot = status
+            .managed_slots
             .iter()
-            .find_map(|account| account.health)
-    };
-    assert_eq!(saved().state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-    assert_eq!(
-        anchor_health(),
-        Some(ClaudeAccountAnchorHealthV1::TemporarilyUnavailable)
-    );
-
-    assert!(!reconcile_registered_claude_valid_access(
-        &slot,
-        &blocked_upkeep
-    ));
-    // Real worker publication of the pre-claim outcome.
-    record_registered_claude_worker_observation(&slot, ClaudeConfigSlotUpkeepResultV1::NeedsLogin);
-    let published = saved();
-    assert_eq!(
-        published.state,
-        ClaudeConfigSlotCollectionStateV1::NeedsLogin
-    );
-    assert_eq!(
-        published.diagnostics[0].code,
-        ottto_protocol::ClaudeConfigSlotDiagnosticCodeV1::NeedsLogin
-    );
-    // The saved upkeep stays refresh-due: the foreground keeps queuing the
-    // worker instead of taking the sticky saved-NeedsLogin early return.
-    assert_eq!(
-        published.upkeep.as_ref().map(|upkeep| upkeep.result),
-        Some(ClaudeConfigSlotUpkeepResultV1::RefreshDue)
-    );
-    assert_eq!(
-        published.access_expires_at,
-        slot.collection.access_expires_at
-    );
-    assert_eq!(
-        published.last_full_quota_read_at,
-        slot.collection.last_full_quota_read_at
-    );
-    assert_eq!(
-        anchor_health(),
-        Some(ClaudeAccountAnchorHealthV1::ReconnectRequired)
-    );
-
-    // The next scheduled blocked collection rebuilds `refresh_due` from
-    // the saved deadline; persisting it keeps the sign-in requirement.
-    let mut descriptor = slot.clone();
-    descriptor.collection = published.clone();
-    let blocked = blocked_claude_upkeep_status(
-        &slot.slot_id,
-        &crate::current_rfc3339_timestamp(),
-        blocked_upkeep.clone(),
-    );
-    assert_eq!(blocked.state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-    persist_claude_slot_collection_states(
-        &BTreeMap::from([(slot.slot_id.clone(), blocked)]),
-        &[],
-        &BTreeMap::from([(slot.slot_id.clone(), descriptor)]),
-    )
-    .unwrap();
-    assert_eq!(saved().state, ClaudeConfigSlotCollectionStateV1::NeedsLogin);
-
-    // A newer worker pass with another outcome replaces the receipt, and
-    // the next blocked collection presents `refresh_due` again.
-    let mut current = slot.clone();
-    current.collection = saved();
-    record_registered_claude_worker_observation(&current, ClaudeConfigSlotUpkeepResultV1::Backoff);
-    let blocked = blocked_claude_upkeep_status(
-        &slot.slot_id,
-        &crate::current_rfc3339_timestamp(),
-        blocked_upkeep,
-    );
-    persist_one_claude_slot_collection_state(&slot.slot_id, &blocked).unwrap();
-    assert_eq!(saved().state, ClaudeConfigSlotCollectionStateV1::RefreshDue);
-}
-
-#[test]
-#[serial]
-fn claude_valid_access_reconciliation_uses_locked_current_state_and_cannot_recreate_removed_slot() {
-    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-valid-access-reconcile");
-    let root = scratch_dir.to_path_buf();
-    let _support_guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        root.as_os_str().to_os_string(),
-    );
-    let (slot, upkeep, proof, now) = valid_access_reconciliation_fixture();
-    persist_one_claude_slot_collection_state(&slot.slot_id, &slot.collection).unwrap();
-    let update = |previous: Option<&ClaudeConfigSlotCollectionStatusV1>| {
-        let mut current = slot.clone();
-        current.collection = previous?.clone();
-        reconciled_valid_access_status(
-            &slot,
-            &current,
-            &upkeep,
-            &proof,
-            "2026-08-05T02:30:00Z",
-            now,
-        )
-    };
-    assert!(persist_one_claude_slot_collection_state_with(&slot.slot_id, update).unwrap());
-    let stored = read_persisted_claude_slot_collection_state().slots[&slot.slot_id].clone();
-    assert_eq!(stored.access_expires_at, upkeep.due_access_expires_at);
-    assert_eq!(
-        stored.last_full_quota_read_at,
-        slot.collection.last_full_quota_read_at
-    );
-    assert_eq!(stored.quota_snapshot, slot.collection.quota_snapshot);
-    assert_eq!(
-        stored.quota_check_diagnostics,
-        slot.collection.quota_check_diagnostics
-    );
-    assert!(
-        !persist_one_claude_slot_collection_state_with(&slot.slot_id, update).unwrap(),
-        "newer expiry cannot be overwritten by queued old work"
-    );
-    prune_claude_slot_collection_state(&slot.slot_id).unwrap();
-    assert!(!persist_one_claude_slot_collection_state_with(&slot.slot_id, update).unwrap());
-    assert!(!read_persisted_claude_slot_collection_state()
-        .slots
-        .contains_key(&slot.slot_id));
+            .find(|slot| slot.slot_id == slot_id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&slot.collection).unwrap(),
+            expected["slots"][slot_id]
+        );
+        assert_eq!(
+            projected_claude_anchor_health(&slot.collection),
+            Some(health)
+        );
+    }
+    let loaded = read_persisted_claude_slot_collection_state();
+    persist_one_claude_slot_collection_state(NEEDS_LOGIN, &loaded.slots[NEEDS_LOGIN]).unwrap();
+    let rewritten = fs::read_to_string(&path).unwrap();
+    assert!(!rewritten.contains("claude_slot_worker_"));
+    assert_eq!(serde_json::from_str::<Value>(&rewritten).unwrap(), expected);
+    assert_eq!(load(), expected);
 }
 
 /// Synthetic Claude and Codex agent-status snapshots exactly as the
@@ -2650,7 +1592,7 @@ exit 1
         assert_eq!(slot.collection.state, expected);
     }
 
-    let worker_code = "claude_slot_worker_reconciliation_refused";
+    let collection_code = "claude_slot_collection_provider_unavailable";
     let backend_json = serde_json::to_string(
         &snapshots
             .into_iter()
@@ -2658,10 +1600,9 @@ exit 1
             .map(|(index, mut snapshot)| {
                 if index == 0 {
                     snapshot.diagnostics.push(AgentStatusDiagnostic::source(
-                        worker_code,
+                        collection_code,
                         AgentDiagnosticSeverity::Info,
-                        claude_worker_diagnostic_message(worker_code)
-                            .expect("closed local worker code"),
+                        "The quota provider is temporarily unavailable.",
                     ));
                 }
                 snapshot.redacted_for_backend()
@@ -2750,8 +1691,7 @@ exit 1
             Value::String(text) if text.contains("claude_slot_") => {
                 // Only a diagnostic code from a closed enum is public;
                 // the same prefix in any other field still fails privacy.
-                let safe = claude_worker_diagnostic_message(text).is_some()
-                    || text == "claude_slot_upkeep_attempt_started"
+                let safe = text == "claude_slot_upkeep_attempt_started"
                     || text
                         .strip_prefix("claude_slot_collection_")
                         .is_some_and(|suffix| {
@@ -2783,11 +1723,12 @@ exit 1
         &serde_json::from_str(&backend_json).expect("backend payload"),
         "",
     );
-    assert!(backend_json.contains(worker_code));
+    assert!(backend_json.contains(collection_code));
     for forbidden in [
         serde_json::json!({"diagnostics": [{"code": "claude_slot_worker_arbitrary_suffix"}]}),
-        serde_json::json!({"diagnostics": [{"message": worker_code}]}),
-        serde_json::json!({"code": worker_code}),
+        serde_json::json!({"diagnostics": [{"code": "claude_slot_worker_reconciliation_refused"}]}),
+        serde_json::json!({"diagnostics": [{"message": collection_code}]}),
+        serde_json::json!({"code": collection_code}),
     ] {
         assert!(std::panic::catch_unwind(|| assert_public_fields(&forbidden, "")).is_err());
     }
@@ -16095,11 +15036,6 @@ fn claude_slot_diagnostics_keep_terminal_upkeep_clock_separate_from_attempt() {
     );
     assert!(future.quota_check_diagnostics.is_empty());
     assert!(
-        upkeep_state_diagnostic(ClaudeConfigSlotUpkeepResultV1::RefreshDue)
-            .2
-            .contains("queued")
-    );
-    assert!(
         upkeep_state_diagnostic(ClaudeConfigSlotUpkeepResultV1::InProgress)
             .2
             .contains("in progress")
@@ -16832,7 +15768,7 @@ fn stale_bulk_persistence_cannot_resurrect_exactly_resolved_account() {
     )
     .expect("persist exact full proof");
 
-    persist_claude_slot_collection_states(&BTreeMap::new(), &[stale_unresolved], &BTreeMap::new())
+    persist_claude_slot_collection_states(&BTreeMap::new(), &[stale_unresolved])
         .expect("persist delayed stale scheduled state");
 
     assert!(
@@ -17334,10 +16270,6 @@ fn terminal_login_with_another_account_is_identity_mismatch_without_collection_u
         "the local message is not uploaded"
     );
     assert!(!wire.contains("fixture-secret"), "no token in uploads");
-    assert!(
-        crate::agent_status::claude_slot_login_unapproved(&slot),
-        "the upkeep worker's spawn and publication fences refuse this slot"
-    );
     let persisted = fixture.support_files_text();
     assert!(!persisted.contains("fixture-secret"), "no token persisted");
     assert!(
@@ -17353,7 +16285,6 @@ fn terminal_login_with_another_account_is_identity_mismatch_without_collection_u
         slot.collection.state,
         ClaudeConfigSlotCollectionStateV1::Fresh
     );
-    assert!(!crate::agent_status::claude_slot_login_unapproved(&slot));
     let approved = recovered
         .iter()
         .find(|snapshot| snapshot_binding(snapshot).as_ref() == Some(&team))
@@ -17549,10 +16480,6 @@ fn bound_slot_with_unreadable_account_file_fails_closed_without_refresh() {
             fixture.slot_spawns().is_empty(),
             "no auth status or refresh for an unknown login: {:?}",
             fixture.slot_spawns()
-        );
-        assert!(
-            crate::agent_status::claude_slot_login_unapproved(&slot),
-            "the upkeep worker fences refuse an unknown login"
         );
         assert!(snapshots
             .iter()

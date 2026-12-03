@@ -142,7 +142,9 @@ struct Shard {
 /// access day. Duplicate sessions are collapsed only when building top rows.
 pub(super) type FileSession = (u32, u64, Day);
 
-/// One scope's state on disk.
+/// One scope's state on disk. A manifest without totals (the unsharded
+/// layout of builds before the first public release) is bad state: set
+/// aside and resumed forward-only, never migrated.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct StoredScope {
     schema: u32,
@@ -151,15 +153,8 @@ pub(super) struct StoredScope {
     info: ScopeInfo,
     generation: u64,
     #[serde(default)]
-    files: BTreeMap<String, Checkpoint>,
-    #[serde(default)]
-    aggregate: StoredAggregate,
-    #[serde(default)]
     shards: BTreeMap<u16, ShardRef>,
-    #[serde(default)]
-    file_sessions: Vec<FileSession>,
-    #[serde(default)]
-    totals: Option<ShardRef>,
+    totals: ShardRef,
     #[serde(default)]
     history_reset_at: Option<Day>,
 }
@@ -347,24 +342,20 @@ fn load_manifest(
     {
         return Err(());
     }
-    let (agg, file_sessions) = if let Some(reference) = stored.totals {
-        let file = path.with_extension(format!("totals.{}.zst", reference.generation));
-        if file_sha(&file).map_err(|_| ())? != reference.sha {
-            return Err(());
-        }
-        let totals: StoredTotals = read_json(&file)?.ok_or(())?;
-        (totals.aggregate.into_aggregate(), totals.file_sessions)
-    } else {
-        (stored.aggregate.into_aggregate(), stored.file_sessions)
-    };
+    let reference = stored.totals;
+    let file = path.with_extension(format!("totals.{}.zst", reference.generation));
+    if file_sha(&file).map_err(|_| ())? != reference.sha {
+        return Err(());
+    }
+    let totals: StoredTotals = read_json(&file)?.ok_or(())?;
     Ok(Some(Scope {
         scope_id: stored.scope_id,
         info: stored.info,
         generation: stored.generation,
-        files: stored.files,
-        agg,
+        files: BTreeMap::new(),
+        agg: totals.aggregate.into_aggregate(),
         shards: stored.shards,
-        file_sessions,
+        file_sessions: totals.file_sessions,
         verified: BTreeSet::new(),
         history_reset_at: stored.history_reset_at,
     }))
@@ -383,9 +374,7 @@ pub(super) fn verify_commit(path: &Path, source: Source, scope: &Scope) -> bool 
     {
         return false;
     }
-    let Some(totals) = stored.totals else {
-        return false;
-    };
+    let totals = stored.totals;
     let file = path.with_extension(format!("totals.{}.zst", totals.generation));
     if totals.generation != scope.generation || file_sha(&file).ok() != Some(totals.sha) {
         return false;
@@ -437,8 +426,7 @@ fn shard_path(path: &Path, id: u16, generation: u64) -> PathBuf {
 }
 
 impl Scope {
-    /// Only the shard selected by changed bytes is read. Legacy unpublished
-    /// state is migrated on its first commit without reading transcripts.
+    /// Only the shard selected by changed bytes is read.
     pub(super) fn load_shard(&mut self, path: &Path, id: u16) -> Result<(), ()> {
         if let Some(reference) = self.shards.get(&id) {
             let file = shard_path(path, id, reference.generation);
@@ -510,7 +498,7 @@ impl Scope {
         damaged
     }
 
-    /// Recovery and test inspection only. The daily path never hydrates all
+    /// Recovery and test inspection only. A normal run never hydrates all
     /// checkpoints; it holds one changed shard at a time.
     pub(super) fn load_all_shards(&mut self, path: &Path) -> Result<(), ()> {
         let mut all = std::mem::take(&mut self.files);

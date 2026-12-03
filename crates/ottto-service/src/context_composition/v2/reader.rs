@@ -39,16 +39,11 @@ pub(super) struct LineReader {
 }
 
 impl LineReader {
-    pub(super) fn open(
-        file: File,
-        offset: u64,
-        end: u64,
-        _skipping: bool,
-    ) -> std::io::Result<Self> {
+    pub(super) fn open(file: File, offset: u64, end: u64) -> std::io::Result<Self> {
         Self::with_buffer(file, offset, end, READ_BUFFER_BYTES)
     }
 
-    /// Small head probes should not prefetch the daily reader's large buffer.
+    /// Small head probes should not prefetch the composition reader's large buffer.
     pub(super) fn with_buffer(
         mut file: File,
         offset: u64,
@@ -71,11 +66,6 @@ impl LineReader {
     /// The offset after the last consumed byte: the checkpoint offset.
     pub(super) fn position(&self) -> u64 {
         self.pos
-    }
-
-    /// Whether the reader stopped inside an over-long line.
-    pub(super) fn skipping(&self) -> bool {
-        false
     }
 
     /// Bytes held for the current line (for memory accounting).

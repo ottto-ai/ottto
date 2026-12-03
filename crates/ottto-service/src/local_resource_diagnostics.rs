@@ -3938,7 +3938,6 @@ mod tests {
             NewFile,
             AuthorityQuarantine,
             BodyWitnessAdoption,
-            UploadContext,
             ActivityOrQuarantineRetry,
             TranscriptChanged,
             CodexCapture,
@@ -4559,17 +4558,7 @@ mod continuation_tests {
 }
 
 /// Fixed low-cardinality storage observations on the existing diagnostics envelope.
-pub(crate) fn scan_index_storage(
-    source: &'static str,
-    orphans: u64,
-    reserved: u64,
-    unavailable: [[u64; 6]; 3],
-) {
-    #[cfg(test)]
-    SCAN_INDEX_STORAGE_OBSERVATIONS.with(|v| v.borrow_mut().push((orphans, unavailable, reserved)));
-
-    static TOTAL_ORPHANS: AtomicU64 = AtomicU64::new(0);
-    static ROOT_MISSING_RESERVED_ONLY: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn scan_index_storage(source: &'static str, unavailable: [[u64; 6]; 3]) {
     static UNAVAILABLE: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
     let add = |counter: &AtomicU64, n: u64| {
         counter
@@ -4577,15 +4566,6 @@ pub(crate) fn scan_index_storage(
             .unwrap_or_else(|v| v)
             .saturating_add(n)
     };
-    let reserved_total = add(&ROOT_MISSING_RESERVED_ONLY, reserved);
-    if reserved != 0 {
-        traversal_point(
-            "scan_index_storage",
-            source,
-            &BTreeMap::from([("root_missing_reserved_only", reserved_total)]),
-        );
-    }
-    let total = add(&TOTAL_ORPHANS, orphans);
     for (map, counts) in unavailable.into_iter().enumerate() {
         for (cause, n) in counts.into_iter().enumerate() {
             let count = add(&UNAVAILABLE[map][cause], n);
@@ -4598,26 +4578,7 @@ pub(crate) fn scan_index_storage(
             }
         }
     }
-    if orphans != 0 {
-        traversal_point(
-            "scan_index_storage",
-            source,
-            &BTreeMap::from([("scanindex_orphan_init_discarded", total)]),
-        );
-    }
 }
-
-#[cfg(test)]
-thread_local! {
-    static SCAN_INDEX_STORAGE_OBSERVATIONS: std::cell::RefCell<Vec<StorageReadObservation>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-#[cfg(test)]
-pub(crate) fn take_scan_index_storage_observations() -> Vec<StorageReadObservation> {
-    SCAN_INDEX_STORAGE_OBSERVATIONS.with(|v| std::mem::take(&mut *v.borrow_mut()))
-}
-
-#[cfg(test)]
-type StorageReadObservation = (u64, [[u64; 6]; 3], u64);
 
 /// One content-free alarm on entry to a shard-unavailable source episode.
 pub(crate) fn scan_index_shard_alarm(source: &'static str, unavailable: usize, transitions: u64) {

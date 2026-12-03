@@ -68,7 +68,7 @@ fn codex_revision_and_common_envelope_matrix() {
             let body = if revision == 1 { &one } else { &two };
             let f = Fixture::new();
             f.published();
-            let mut index = load_with(&f.path, false).unwrap().unwrap();
+            let mut index = load_with(&f.path).unwrap().unwrap();
             if new_common {
                 super::super::tail_route::stage_job(&f.path, FILE, JobUpdate::Set(job())).unwrap();
             }
@@ -84,7 +84,7 @@ fn codex_revision_and_common_envelope_matrix() {
             )
             .unwrap();
             save_with(&f.path, &mut index).unwrap();
-            let index = load_with(&f.path, false).unwrap().unwrap();
+            let index = load_with(&f.path).unwrap().unwrap();
 
             let head = load_head(&index, FILE, Codex::REDUCTION_REVISION)
                 .unwrap()
@@ -158,7 +158,7 @@ fn codex_revision_and_common_envelope_matrix() {
                 )
                 .unwrap();
                 save_with(&f.path, &mut index).unwrap();
-                let index = load_with(&f.path, false).unwrap().unwrap();
+                let index = load_with(&f.path).unwrap().unwrap();
                 let grown = load_head(&index, FILE, Codex::REDUCTION_REVISION)
                     .unwrap()
                     .unwrap();

@@ -57,9 +57,12 @@ impl OwnedSourceScan {
     /// The archive observer treats any identity sample as wholly unmeasured;
     /// this driver also captures the actual acquisition sample-read seam and
     /// bounded Codex header activity without inventing a header byte receipt.
+    /// The oracle writes no watcher hint, so an overflow `run` takes from the
+    /// process-wide queue came from another test's unscoped watcher.
     pub(crate) fn observe_oracle_io<T>(
         run: impl FnOnce() -> T,
     ) -> (T, sampled_scan::transition_fixture::IoBytes) {
+        let foreign_before = crate::snapshot_watcher::process_overflows_taken();
         let identity_before = START_IDENTITY_SAMPLE_FOR_TEST.with(std::cell::Cell::get);
         let activity_before = codex_zst_refusal_tests::activity();
         let headers_before =
@@ -68,6 +71,11 @@ impl OwnedSourceScan {
             crate::transcript_acquisition::capture_sample_reads(|| {
                 sampled_scan::transition_fixture::observe_consumed(run)
             });
+        assert_eq!(
+            crate::snapshot_watcher::process_overflows_taken(),
+            foreign_before,
+            "foreign watcher overflow during an oracle cycle"
+        );
         let identity_after = START_IDENTITY_SAMPLE_FOR_TEST.with(std::cell::Cell::get);
         let activity_after = codex_zst_refusal_tests::activity();
         let headers_after =

@@ -809,6 +809,213 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     unchanged(&sent, &item);
 }
 
+/// [behaviour] Wire packing preserves the first fitting body, exact ACK and shed counts.
+#[test]
+#[serial_test::serial(client_report)]
+fn item_cap_shedding_preserves_upload_and_refusal_boundaries() {
+    use crate::local_resource_diagnostics::{capture, source_finish, source_prepare};
+    use crate::snapshot_client::snapshot_ack_body_witness_version;
+    use crate::snapshot_sync::upload::{
+        item_specific_local_preflight_index, preflight_snapshot_request,
+    };
+    use crate::snapshots::{
+        clear_counted_request_positions, snapshot_fingerprint, McpServerRow, SnapshotSessionStart,
+        MAX_SNAPSHOT_ITEM_WIRE_BYTES, SNAPSHOT_ENTITY_ACK_CONTRACT,
+    };
+    use std::net::TcpListener;
+
+    let _guard = crate::snapshot_sync::status_test_scan_lock();
+    let cap = MAX_SNAPSHOT_ITEM_WIRE_BYTES;
+    let roster = vec![McpServerRow {
+        server: Some("server-a".into()),
+        ..Default::default()
+    }];
+    let fingerprint = |item: &SnapshotItem| snapshot_fingerprint(SnapshotSource::Codex, item);
+    let body = counted_cap_body(true, 4096);
+    let mut sibling = body.clone();
+    sibling.source_session_id = "00000000-0000-7000-8000-000000000002".into();
+    sibling.session_display_name = None;
+    sibling.context_request_count = Some(8);
+    sibling.session_start = Some(Box::new(SnapshotSessionStart {
+        start_mcp_servers: roster.clone(),
+        start_mcp_servers_method: Some("mcp_servers_v1"),
+        start_tokens_method: Some("o200k_base_v1"),
+        start_tokens_system: Some(100),
+        start_tokens_instructions: Some(30),
+        start_tokens_skills: Some(20),
+        start_tokens_mcp_names: Some(10),
+        start_tokens_hooks_env: Some(40),
+        start_tokens_prompt: Some(5),
+        start_tokens_other: Some(15),
+        ..Default::default()
+    }));
+    // Display leaves on the first item, the leaves removed, and the expected refusal index.
+    for (label, (has_roster, has_positions), (trim_roster, trim_positions), refusal) in [
+        ("original fit", (true, true), (false, false), None),
+        ("roster fit", (true, true), (true, false), None),
+        ("positions fit", (false, true), (false, true), None),
+        ("both needed", (true, true), (true, true), None),
+        ("still refused", (true, true), (true, true), Some(0)),
+        ("none eligible", (false, false), (false, false), Some(0)),
+        ("invalid sibling", (true, true), (true, false), Some(1)),
+    ] {
+        let mut item = body.clone();
+        let mut sibling = sibling.clone();
+        sibling.snapshot_fingerprint = if refusal == Some(1) {
+            "0".repeat(64)
+        } else {
+            fingerprint(&sibling)
+        };
+        item.context_request_count = has_positions.then_some(u64::MAX);
+        item.session_start = Some(Box::new(SnapshotSessionStart {
+            start_mcp_servers: if has_roster {
+                roster.clone()
+            } else {
+                Vec::new()
+            },
+            start_mcp_servers_method: has_roster.then_some("mcp_servers_v1"),
+            start_tokens_unavailable: Some("request1_unproven"),
+            ..Default::default()
+        }));
+        item.session_display_name = Some(String::new());
+        let mut expected = item.clone();
+        if trim_roster {
+            assert!(!expected.session_start.as_mut().unwrap().clear_mcp_servers());
+        }
+        if trim_positions {
+            assert!(clear_counted_request_positions(&mut expected));
+        }
+        let target = cap + usize::from(refusal == Some(0));
+        let bare = counted_wire_sizes(&counted_request(vec![&expected]))[0];
+        item.session_display_name = Some("x".repeat(target - bare));
+        item.snapshot_fingerprint = fingerprint(&item);
+        expected
+            .session_display_name
+            .clone_from(&item.session_display_name);
+        expected.snapshot_fingerprint = fingerprint(&expected);
+        let items = [item, sibling];
+        let final_request = counted_request(vec![&expected, &items[1]]);
+        assert_eq!(counted_wire_sizes(&final_request)[0], target, "{label}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let server = refusal.is_none().then(|| {
+            let receiver = listener.try_clone().unwrap();
+            let body = serde_json::to_vec(&final_request.wire_with_head_cas()).unwrap();
+            let entities = final_request.items().map(|item| json!({
+                "source_session_id": item.source_session_id,
+                "snapshot_fingerprint": item.snapshot_fingerprint,
+                "head_etag": "a".repeat(64),
+                "body_witness_version": snapshot_ack_body_witness_version(item).unwrap().unwrap(),
+                "body_witness_digest": snapshot_upload_body_witness(item),
+            })).collect::<Vec<_>>();
+            let ack = json!({"accepted": 2, "disabled": false,
+                "entity_ack_contract": SNAPSHOT_ENTITY_ACK_CONTRACT, "accepted_entities": entities});
+            std::thread::spawn(move || {
+                let (mut stream, _) = receiver.accept().unwrap();
+                let request = read_complete_http_request(&mut stream);
+                let (headers, posted) = request.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with("POST /api/v1/agent-session-snapshots/batches "));
+                let reason = headers.lines().filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("X-Ottto-Upload-Reason"));
+                assert_eq!(reason.map(|(_, value)| value.trim()), Some("unattributed=2"));
+                assert!(posted.as_bytes() == body.as_slice(), "{label}: exact posted bytes");
+                loopback_response(&mut stream, "200 OK", &ack.to_string());
+            })
+        });
+        let mut upload = |batch: &[&SnapshotItem]| {
+            let request = counted_request(batch.to_vec());
+            preflight_snapshot_request(&request, cap, |sent, count| {
+                assert!(
+                    refusal.is_none(),
+                    "{label}: refused batch reached the client"
+                );
+                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count)
+            })
+        };
+        let witnesses = final_request
+            .items()
+            .map(|item| {
+                (
+                    item.snapshot_fingerprint.clone(),
+                    snapshot_upload_body_witness(item),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (mut progress, mut accepted, mut saved) = (test_upload_progress(), 0, false);
+        let (result, rows) = capture(|| {
+            source_prepare("codex", || (), |_| false);
+            source_finish("codex", false, || {
+                attempt_snapshot_page(
+                    &items,
+                    &[0, 1],
+                    "codex",
+                    &mut progress,
+                    &mut accepted,
+                    &|item| item.snapshot_fingerprint.as_str(),
+                    &snapshot_upload_body_witness,
+                    &|item| Some(item.source_session_id.as_str()),
+                    &mut upload,
+                    &mut |state| {
+                        assert!(!std::mem::replace(&mut saved, true));
+                        assert_eq!(state.accepted_body_witnesses, witnesses, "{label}");
+                        Ok(())
+                    },
+                )
+            })
+        });
+        let counts = &rows
+            .iter()
+            .find(|row| row["stage"] == "source_finish")
+            .unwrap()["counts"]["pass"];
+        // The roster count is omitted at zero; the positions count is always present.
+        let observed = [
+            counts
+                .get("mcp_rows_trimmed_items")
+                .map_or(0, |count| count.as_u64().unwrap()),
+            counts["counted_positions_trimmed_items"].as_u64().unwrap(),
+        ];
+        let positions_sent = trim_positions && refusal.is_none();
+        assert_eq!(
+            observed,
+            [u64::from(trim_roster), u64::from(positions_sent)],
+            "{label}"
+        );
+        if let Some(index) = refusal {
+            let error = result.unwrap_err();
+            assert_eq!(
+                item_specific_local_preflight_index(&error),
+                Some(index),
+                "{label}"
+            );
+            let reason = if index == 0 {
+                format!("snapshot[0] wire body is {target} bytes; maximum is {cap}")
+            } else {
+                "snapshot[1] fingerprint does not match semantic components".into()
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<SnapshotBatchPreflightRejected>()
+                    .unwrap()
+                    .reason,
+                reason
+            );
+            assert!(!saved);
+            assert_eq!(accepted, 0);
+        } else {
+            result.unwrap();
+            server.unwrap().join().unwrap();
+            assert!(saved);
+            assert_eq!(accepted, 2);
+        }
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
 /// [regress] One Codex start, every item disposition. The footprint drops
 /// the measured deferred block from System from the prelude alone, and the
 /// item keeps the block in its own scalar, so the block counts once: labels

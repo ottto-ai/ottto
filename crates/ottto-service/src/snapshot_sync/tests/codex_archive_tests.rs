@@ -352,9 +352,12 @@ pub(crate) fn assert_archive_debt_preserves_replay_progress(
         .is_none());
     assert_eq!(index.files.len(), expected_files);
     let fp = "a".repeat(64);
-    let mut progress =
-        SnapshotUploadProgress::load(&progress_path, &destination, test_quarantine_witness())
-            .unwrap();
+    let mut progress = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &destination,
+        test_quarantine_witness(),
+    )
+    .unwrap();
     progress.quarantine([fp.as_str()]);
     assert_eq!(
         progress.quarantined_fingerprints[&fp].disposition,

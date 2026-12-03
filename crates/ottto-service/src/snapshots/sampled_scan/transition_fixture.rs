@@ -228,15 +228,8 @@ pub(crate) fn upgrade_from_legacy_store(
         "a carrying walk"
     );
     fixture::bind_source_for_test(path, SnapshotSource::ClaudeCode);
-    fixture::legacy_input_for_test(path, &serde_json::to_vec(&legacy).unwrap());
-    let imported = super::super::ScanIndex::load_for_snapshot_source(
-        path,
-        SnapshotSource::ClaudeCode,
-        &path.parent().unwrap().join("fixture-support"),
-    )
-    .expect("an older release's store loads");
-    fixture::E2ScanFixture::register_route_for_test(path);
-    fixture::cold_restart(imported)
+    let seeded = fixture::seed_json_for_test(path, &serde_json::to_vec(&legacy).unwrap());
+    fixture::cold_restart(seeded)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -108,7 +108,7 @@ fn capability_is_exact_and_absent_null_unknown_are_legacy() {
 }
 
 #[test]
-fn session_tools_merge_roundtrip_subtract_prune_and_old_state() {
+fn session_tools_merge_roundtrip_subtract_prune() {
     let day = day_of(base_now().date());
     let mut agg = Aggregate::default();
     let share = add(&mut agg, &Aggregate::default(), day - 1, "s", "Read", 90);
@@ -120,7 +120,7 @@ fn session_tools_merge_roundtrip_subtract_prune_and_old_state() {
         generations: true,
     })
     .unwrap();
-    let restored: StoredAggregate = serde_json::from_value(encoded.clone()).unwrap();
+    let restored: StoredAggregate = serde_json::from_value(encoded).unwrap();
     assert_eq!(restored.into_aggregate(), agg);
     assert_eq!(
         agg.sessions["s"]
@@ -149,32 +149,117 @@ fn session_tools_merge_roundtrip_subtract_prune_and_old_state() {
         today: day + 1,
     });
     assert!(agg.sessions.is_empty());
-    let mut old = encoded;
-    old.as_object_mut().unwrap().remove("session_tools");
-    let old: StoredAggregate = serde_json::from_value(old).unwrap();
-    let mut old = old.into_aggregate();
+}
+
+/// [format] Totals as the previous release stored them load with every
+/// session's tool rows, also past the limits that release kept (synthetic
+/// here: 257 sessions with rows, one with 129). A session stored without
+/// tool rows never starts looking complete.
+#[test]
+fn previous_writer_session_tools_load_whole() {
+    let day = day_of(base_now().date());
+    let kinds = |tokens: u64| json!([[day, [["command_output", tokens]]]]);
+    let mut sessions = vec![json!(["old", null, kinds(5)])];
+    let mut session_tools = Vec::new();
+    for n in 0..257 {
+        let id = format!("s{n}");
+        let tools = if n == 0 { 129 } else { 1 };
+        sessions.push(json!([id, null, kinds(tools)]));
+        let rows: Vec<Value> = (0..tools)
+            .map(|t| json!([day, format!("tool{t}"), "command_output", 1]))
+            .collect();
+        session_tools.push(json!([id, rows]));
+    }
+    let stored: StoredAggregate = serde_json::from_value(json!({
+        "sessions": sessions,
+        "session_tools": session_tools,
+    }))
+    .unwrap();
+    let mut agg = stored.into_aggregate();
+    agg.prune(Window::ending(day));
+    assert_eq!(agg.sessions["s0"].tools.as_ref().unwrap().len(), 129);
+    assert_eq!(
+        agg.sessions.values().filter(|t| t.tools.is_some()).count(),
+        257
+    );
     let mut delta = Aggregate::default();
-    add(&mut delta, &old, day, "s", "Read", 10);
-    old.merge(delta);
+    add(&mut delta, &agg, day, "old", "Read", 10);
+    agg.merge(delta);
     assert!(
-        old.sessions["s"].tools.is_none(),
+        agg.sessions["old"].tools.is_none(),
         "old session history must never look complete"
     );
 }
 
+/// [regress] Detail rows past fixed limits were dropped: a session's tool
+/// attribution at 129 tools or a long tool name, sessions past 256 or past
+/// 8,192 tool rows in the scope, and file and tool rows past 1,000 a day,
+/// 2,000 and 500 in all. Every row now stays
+/// through a merge, a prune and the stored form.
 #[test]
-fn attribution_bounds_omit_incomplete_sessions() {
+fn detail_rows_are_kept_past_the_old_limits() {
+    use super::super::aggregate::{FileKey, FileTotals};
     let day = day_of(base_now().date());
-    let mut agg = Aggregate::default();
     let base = Aggregate::default();
+    let mut delta = Aggregate::default();
     for n in 0..129 {
-        add(&mut agg, &base, day, "s", &format!("tool{n}"), 1);
+        add(&mut delta, &base, day, "s", &format!("tool{n}"), 1);
     }
-    assert!(agg.sessions["s"].tools.is_none());
-    for n in 0..300 {
-        add(&mut agg, &base, day, &format!("s{n}"), "Read", 1);
+    add(&mut delta, &base, day, "s", &"t".repeat(65), 1);
+    for n in 0..400 {
+        let session = format!("s{n}");
+        add(&mut delta, &base, day, &session, &format!("more{n}"), 1);
+        for t in 0..20 {
+            add(&mut delta, &base, day, &session, &format!("tool{t}"), 1);
+        }
     }
-    assert!(agg.sessions.values().filter(|t| t.tools.is_some()).count() <= 256);
+    for n in 0..2001_u64 {
+        let key = FileKey {
+            path: format!("f{n}.rs").into(),
+            kind: Kind::FilesRead,
+            part: crate::composition_kinds::Part::FileTool,
+        };
+        let totals = FileTotals {
+            events: 1,
+            tokens: n + 1,
+            last: None,
+        };
+        if n < 1001 {
+            delta.day_files.insert((day, key.clone()), totals);
+        }
+        delta.all_files.insert(key, totals);
+    }
+    let mut agg = Aggregate::default();
+    agg.merge(delta);
+    agg.prune(Window::ending(day));
+    let bytes = serde_json::to_vec(&AggregateRef {
+        agg: &agg,
+        generations: true,
+    })
+    .unwrap();
+    let restored: StoredAggregate = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored.into_aggregate(), agg);
+    assert_eq!(agg.sessions["s"].tools.as_ref().unwrap().len(), 130);
+    let rows = |agg: &Aggregate| -> usize {
+        agg.sessions
+            .values()
+            .filter_map(|t| t.tools.as_ref())
+            .map(BTreeMap::len)
+            .sum()
+    };
+    assert_eq!(rows(&agg), 8530);
+    assert_eq!(
+        agg.sessions.values().filter(|t| t.tools.is_some()).count(),
+        401
+    );
+    assert_eq!(
+        (
+            agg.day_files.len(),
+            agg.all_files.len(),
+            agg.all_tools.len()
+        ),
+        (1001, 2001, 530)
+    );
 }
 
 #[test]
@@ -346,30 +431,4 @@ fn capability_change_refreshes_acked_scope_without_transcript_changes() {
     assert!(capture.payloads[1].get("sessions_7d").is_some());
     assert!(capture.payloads[2].get("sessions_7d").is_none());
     fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn scope_attribution_budget_stays_bounded_across_merge_and_roundtrip() {
-    let day = day_of(base_now().date());
-    let base = Aggregate::default();
-    let mut agg = Aggregate::default();
-    for s in 0..65 {
-        for t in 0..128 {
-            add(&mut agg, &base, day, &format!("s{s}"), &format!("t{t}"), 1);
-        }
-    }
-    assert_eq!(agg.tracked_tool_rows, 8192);
-    assert!(agg.sessions["s64"].tools.is_none());
-    let bytes = serde_json::to_vec(&AggregateRef {
-        agg: &agg,
-        generations: true,
-    })
-    .unwrap();
-    let restored: StoredAggregate = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(restored.into_aggregate(), agg);
-    let mut delta = Aggregate::default();
-    add(&mut delta, &agg, day, "s0", "new", 1);
-    agg.merge(delta);
-    assert!(agg.tracked_tool_rows <= 8192);
-    assert!(agg.sessions["s0"].tools.is_none());
 }

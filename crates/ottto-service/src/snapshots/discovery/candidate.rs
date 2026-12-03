@@ -544,7 +544,6 @@ pub(crate) enum CandidateParseReason {
     NewFile,
     AuthorityQuarantine,
     BodyWitnessAdoption,
-    UploadContext,
     ActivityOrQuarantineRetry,
     TranscriptChanged,
     CodexCapture,
@@ -556,13 +555,12 @@ pub(crate) enum CandidateParseReason {
     ForcedFamily,
 }
 
-pub(crate) const CANDIDATE_PARSE_REASON_COUNT: usize = 14;
+pub(crate) const CANDIDATE_PARSE_REASON_COUNT: usize = 13;
 pub(crate) const CANDIDATE_PARSE_REASON_NAMES: [&str; CANDIDATE_PARSE_REASON_COUNT] = [
     "terminal_disposition",
     "new_file",
     "authority_quarantine",
     "body_witness_adoption",
-    "upload_context",
     "activity_or_quarantine_retry",
     "transcript_changed",
     "codex_capture",

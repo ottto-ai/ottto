@@ -120,12 +120,8 @@ fn prepare_fixture_save(index: &mut ScanIndex, path: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
-        let baseline = ScanIndex::load_for_snapshot_source_with_origin(
-            path,
-            binding.source.snapshot(),
-            &path.parent().unwrap().join("fixture-support"),
-        )?
-        .0;
+        let baseline =
+            ScanIndex::load_for_snapshot_source_with_origin(path, binding.source.snapshot())?.0;
         anyhow::ensure!(
             baseline.v2().persistence_v2.is_some(),
             "fixture_requires_native_custody"
@@ -135,6 +131,36 @@ fn prepare_fixture_save(index: &mut ScanIndex, path: &Path) -> Result<()> {
         E2ScanFixture::register_route_for_test(path);
     }
     Ok(())
+}
+
+/// The graph of the route at `path`, open on this process as the next pass
+/// loads it, for a progress fixture: an unbound synthetic name binds to the
+/// source `witness` names, and a route without a graph publishes an empty
+/// one. The load's CheckpointLock is released on return.
+pub(crate) fn open_route_for_test(
+    path: &Path,
+    witness: Option<&SnapshotQuarantineWitness>,
+) -> Result<ScanIndex> {
+    let probe = ScanIndex {
+        active_quarantine_witness: witness.cloned(),
+        ..ScanIndex::default()
+    };
+    bind_input_for_test(&probe, path);
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
+    let (index, origin) =
+        ScanIndex::load_for_snapshot_source_with_origin(path, binding.source.snapshot())?;
+    anyhow::ensure!(
+        index.v2().persistence_v2.is_some(),
+        "fixture_requires_native_custody"
+    );
+    // Only a route this call published belongs to the fixture; a caller's
+    // existing route keeps its owner.
+    if origin == ScanIndexLoadOrigin::Missing {
+        E2ScanFixture::register_route_for_test(path);
+    }
+    Ok(index)
 }
 
 /// Name the fixture's synthetic destination before a legacy admission assertion.
@@ -183,30 +209,13 @@ pub(crate) fn legacy_input_for_test(path: &Path, bytes: &[u8]) {
     ottto_core::write_owner_only_file_atomic(path, bytes).unwrap();
 }
 
-/// Model the next ordinary pass after quarantine/Repair published its G=0 store.
+/// Load a synthetic source through its ordinary bound route.
 pub(crate) fn load_source_for_test(
     path: &Path,
     source: SnapshotSource,
-    support: &Path,
 ) -> Result<(ScanIndex, ScanIndexLoadOrigin)> {
     bind_source_for_test(path, source);
-    match ScanIndex::load_for_snapshot_source_with_origin(path, source, support) {
-        Ok((index, origin)) if origin == ScanIndexLoadOrigin::Quarantined => {
-            // Legacy quarantine authorizes a fresh rebuilt graph. The fixture
-            // publishes it natively before the next collection pass.
-            assert_eq!(index.generation, 0);
-            let mut native = seed_index_at_generation(&index, path, Some(0));
-            carry_runtime(&index, &mut native);
-            Ok((native, origin))
-        }
-        Err(error)
-            if error.downcast_ref::<state_v2::Hold>() == Some(&state_v2::Hold::ReloadRequired)
-                && state_v2::published(path).unwrap_or(false) =>
-        {
-            ScanIndex::load_for_snapshot_source_with_origin(path, source, support)
-        }
-        result => result,
-    }
+    ScanIndex::load_for_snapshot_source_with_origin(path, source)
 }
 
 /// Replace synthetic persisted state through the native mapper. Decoder tests
@@ -227,33 +236,7 @@ pub(crate) fn mutate_index_for_test(path: &Path, mutate: impl FnOnce(&mut serde_
     seed_json_for_test(path, &serde_json::to_vec(&value).unwrap());
 }
 
-/// Decoder-only inspection does not adopt the mapper's input as live custody.
-pub(crate) fn read_legacy_for_test(path: &Path) -> ScanIndex {
-    read_scan_index_representation(path, "load", "unattributed").unwrap()
-}
-
-/// Inventory refusals preserve their original input and expose support action.
-pub(crate) fn assert_import_support_for_test(path: &Path) {
-    bind_input_for_test(&ScanIndex::default(), path);
-    let before = fs::read(path).unwrap();
-    let error = ScanIndex::load(path).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::DbUnavailable)
-    );
-    assert_support_error_for_test(&error);
-    assert_eq!(fs::read(path).unwrap(), before);
-}
-
-pub(crate) fn assert_support_error_for_test(error: &anyhow::Error) {
-    assert_eq!(
-        scan_index_health::state_v2_reason(error).unwrap().action(),
-        "contact_support"
-    );
-}
-
-/// Explicit native seed for decoder fixtures whose original bytes deliberately
-/// fail the production inventory gate. This never runs on a daemon load/save.
+/// Install fixture state through the native mapper.
 pub(crate) fn seed_index_for_test(index: &ScanIndex, path: &Path) -> ScanIndex {
     seed_index_at_generation(index, path, None)
 }
@@ -262,25 +245,10 @@ fn seed_index_at_generation(index: &ScanIndex, path: &Path, generation: Option<u
     bind_input_for_test(index, path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let retained = state_v2::money_test_support::FixtureProgress::capture(path);
-    let binding = scan_index_integration::scan_index_storage_binding(path).unwrap();
-    let progress = crate::snapshot_sync::with_state_v2_progress_lock(path, |progress_path| {
-        match fs::read(progress_path) {
-            Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(serde_json::to_vec(&serde_json::json!({
-                    "schema_version": 3,
-                    "destination_namespace_hash": binding.namespace_hash,
-                }))?)
-            }
-            Err(error) => Err(error.into()),
-        }
-    })
-    .unwrap();
     state_v2::erase_published(path);
     let loaded = state_v2::money_test_support::publish_fixture_at_generation(
         index,
         path,
-        &progress,
         &retained,
         generation.unwrap_or(index.generation + 1),
     );
@@ -439,7 +407,6 @@ fn carry_runtime(from: &ScanIndex, into: &mut ScanIndex) {
     into.copy_prefix_base_upload_context = from.copy_prefix_base_upload_context.clone();
     into.active_quarantine_witness = from.active_quarantine_witness.clone();
     into.active_upload_context_fingerprint = from.active_upload_context_fingerprint.clone();
-    into.context_read_counts = from.context_read_counts.clone();
     into.active_effective_upload_body_witness_revision =
         from.active_effective_upload_body_witness_revision;
     into.active_effective_upload_body_witness_revision_monotone =
@@ -953,9 +920,8 @@ impl E2ScanFixture {
     }
 
     /// Begins this owner's pass, as the daemon does before a scan.
-    /// `state_dir` holds the index and the single-writer lock.
-    pub(crate) fn begin_pass(&self, source: SnapshotSource, state_dir: &Path, index_path: &Path) {
-        begin_source_pass(&self.cache, state_dir, source, index_path);
+    pub(crate) fn begin_pass(&self, source: SnapshotSource) {
+        begin_source_pass(&self.cache, source);
     }
 
     /// `index`'s files lose their continuation.
@@ -1207,7 +1173,7 @@ pub(crate) fn owe_claimed_growth(
         .canonicalize()
         .unwrap()
         .join(format!("claude_code-growth-{paced}-scan-index.json"));
-    let published = publish_state_v2_for_test(&seed, &store, br#"{"generation":0}"#);
+    let published = publish_state_v2_for_test(&seed, &store);
     assert_eq!(
         sampled_audit::growth_full_paced(&published, &local_index_key(path), now),
         paced

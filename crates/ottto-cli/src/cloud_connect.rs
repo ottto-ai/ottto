@@ -13,6 +13,7 @@ use ottto_protocol::{
     cloud_uuid, expected_local_control_protocol_version, CliError, CliErrorCode,
     CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit,
     LocalControlCommand as Command, LocalControlRequest, RedactedValue,
+    CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -335,7 +336,7 @@ fn call(
 }
 
 /// The service's own cap on a cloud command's `timeout_ms`.
-const COMMAND_BUDGET: Duration = Duration::from_secs(90);
+const COMMAND_BUDGET: Duration = Duration::from_millis(CLOUD_CONNECT_MAX_TIMEOUT_MS);
 
 /// How long an exchange may outlast its command's budget: the service starts that budget only
 /// once it has read the request (after any wait for its state), and answers a timeout itself at
@@ -363,7 +364,7 @@ fn budgeted(
     }
     let budget = left.min(COMMAND_BUDGET);
     let mut request = invocation.request.clone();
-    request.command = command(budget.as_millis().try_into().unwrap_or(90_000));
+    request.command = command(budget.as_millis() as u64);
     request.protocol_version = expected_local_control_protocol_version(&request.command);
     let exchange = (budget + REPLY_GRACE)
         .max(crate::control_socket_timeout(&request.command))

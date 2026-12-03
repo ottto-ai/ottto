@@ -350,12 +350,17 @@ fn codex_fallback_keeps_namespace_tokens_and_late_evidence() {
         "- mcp__solo_tool_xyz",
         "- mcp__zeta",
     ];
-    codex_block(
-        &mut state,
-        &format!(
-            "<tools>\nDeferred namespaces available:\n{}\n</tools>",
-            rows.join("\n")
-        ),
+    state.observe_codex_line(
+        &json!({"type":"response_item","payload":{"type":"message","role":"developer",
+            "content":[
+                {"type":"input_text","text":rows[..2].join("\n")},
+                {"type":"input_text","text":"- mcp__ignored"},
+                {"type":"input_image","text":format!("- mcp__hub_apps__alpha\n{}", rows[2..].join("\n"))}
+            ],
+            "internal_chat_message_metadata_passthrough":{
+                "content_item_kinds":["tools.deferred_namespaces",7,"tools.deferred_namespaces"]}
+        }}),
+        None,
     );
     close_codex(&mut state);
     state = round_trip(&state);

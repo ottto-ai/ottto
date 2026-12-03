@@ -1,13 +1,17 @@
-//! The daily run: gate, discovery, budgets, reading, commit per scope and
-//! upload.
+//! The run: gate, discovery, budgets, reading, commit per scope and upload.
 //!
-//! The loop wakes hourly and runs once per UTC day, after the daemon has
-//! been up for `MIN_UPTIME`, at utility QoS. The day is saved when the run
-//! starts, so a crash never repeats a day. New bytes are read without a cap;
-//! full reads (files rewritten in place) share
-//! `REPAIR_BYTES_PER_DAY`, newest first, each up to its size when granted,
-//! and the rest wait for a later day (counted). A run stops at
-//! `RUN_WALL_CAP`; each scope commits on its own, so a cut run never counts
+//! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
+//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The run's
+//! start is saved before it reads, so a crash never repeats a slot. New bytes
+//! are read without a cap; full reads (files rewritten in place) share
+//! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
+//! size when granted, and the rest wait for a later day (counted). A run
+//! that starts with the day's whole budget admits one file larger than it
+//! for a full read (oldest saved modification time first, the agents taking
+//! turns by day); while that admission stands, no other full read is
+//! admitted that day. A run stops at `RUN_WALL_CAP`; a read it cuts after a
+//! committed checkpoint can continue forward from there if the file's prefix
+//! is unchanged; each scope commits on its own, so a cut run never counts
 //! anything twice.
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
@@ -56,7 +60,7 @@ use super::upload::{
 };
 use super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, MIN_UPTIME, PARSER_VERSION,
-    REPAIR_BYTES_PER_DAY, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
+    REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
 };
 use crate::composition_kinds::GitRootCache;
 use crate::local_resource_diagnostics::StageWindow;
@@ -130,7 +134,7 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     Ok(())
 }
 
-/// Send the last daily run's health once (see `health`). Credentials are
+/// Send the last run's health once (see `health`). Credentials are
 /// loaded only when a run left an unsent record.
 fn post_run_health(worker: WorkerCounts) -> PostCounts {
     let dir = state_dir(&ottto_core::default_support_dir());
@@ -155,7 +159,7 @@ fn post_run_health(worker: WorkerCounts) -> PostCounts {
     super::health::send(&record, &destination, &machine_id, worker, &mut poster)
 }
 
-/// Mark the daily record while holding the state lease, then release it
+/// Mark the run's record while holding the state lease, then release it
 /// before credentials, DNS or network work can block another worker.
 pub(super) fn take_run_health(dir: &Path, today: Day) -> Option<super::health::HealthRecord> {
     // SIGKILL is asynchronous: allow the OS to release the dead worker's
@@ -389,7 +393,7 @@ pub(super) fn start_watchdog(cap: std::time::Duration) {
 }
 
 /// The OS releases this exclusive lease even if the parent or worker dies.
-/// It covers hourly mapping and the saved-day check as well as the scan.
+/// It covers hourly mapping and the saved-slot check as well as the scan.
 pub(super) fn lock_state(dir: &Path) -> std::io::Result<Option<File>> {
     super::checkpoint::create_dir_durable(dir)?;
     let lock = fs::OpenOptions::new()
@@ -470,19 +474,32 @@ pub(crate) fn thread_cpu_micros() -> Option<u64> {
     None
 }
 
-/// The order the sources read in on `today`. It alternates by day, so a run
-/// cut by the wall cap never starves the same source day after day.
-pub(super) fn source_order(today: Day) -> [(SnapshotSource, Source); 2] {
+/// The run slot of a moment: 8-hour UTC slots counted from the epoch.
+pub(super) fn run_slot(unix: i64) -> i64 {
+    unix.div_euclid(RUN_SLOT_SECS)
+}
+
+/// The order the sources read in during `slot`. It alternates by slot, so
+/// runs in consecutive slots that the wall cap cuts do not always cut the
+/// same source.
+pub(super) fn source_order(slot: i64) -> [(SnapshotSource, Source); 2] {
     let claude = (SnapshotSource::ClaudeCode, Source::Claude);
     let codex = (SnapshotSource::Codex, Source::Codex);
-    if today.rem_euclid(2) == 0 {
+    if slot.rem_euclid(2) == 0 {
         [claude, codex]
     } else {
         [codex, claude]
     }
 }
 
-/// Run once if today's run has not started yet.
+/// Whose file larger than the whole budget a run may read: the day's agent
+/// (the agents take turns by UTC day), when the run starts with the day's
+/// whole budget.
+pub(super) fn large_turn(today: Day, repair_used: u64) -> Option<Source> {
+    (repair_used == 0).then(|| source_order(today.into())[0].1)
+}
+
+/// Run once if this slot's run has not started yet.
 fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) -> Result<()> {
     if local_harvest_disabled(support_dir) {
         return Ok(());
@@ -490,6 +507,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let now = OffsetDateTime::now_utc();
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
+    let slot = run_slot(now.unix_timestamp());
     let Some(mut record) = begin_run(&dir, now)? else {
         map_worktrees(&dir, today, worktrees);
         return Ok(());
@@ -507,7 +525,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let destination = destination_identity(&device, &machine_id, &api_base_url);
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
-    let mut health = begin_run_health(support_dir, &dir, today, &destination, &enabled, now);
+    let mut health = begin_run_health(support_dir, &dir, &destination, &enabled, now);
     map_worktrees(&dir, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
     if current_device != device {
@@ -531,8 +549,15 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         deadline: Instant::now() + RUN_WALL_CAP,
         resolver: &mut resolver,
         repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: large_turn(today, record.repair_used),
+        large_set_aside: None,
     };
-    for (snapshot_source, source) in source_order(today) {
+    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
+        // The day's agent read first without taking its turn: the other may.
+        if n == 1 && run.large_turn.is_some() {
+            run.large_turn = Some(source);
+        }
         if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
             continue;
         }
@@ -614,17 +639,17 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     Ok(())
 }
 
-/// Seed enabled attempts, excluding the destination's known organization opt-outs.
+/// Seed enabled attempts in the run's source order, excluding the
+/// destination's known organization opt-outs.
 pub(super) fn begin_run_health(
     support_dir: &Path,
     dir: &Path,
-    today: Day,
     destination: &str,
     enabled: &[SnapshotSource],
     now: OffsetDateTime,
 ) -> HealthLog {
     let mut entries = Vec::new();
-    for (source, _) in source_order(today) {
+    for (source, _) in source_order(run_slot(now.unix_timestamp())) {
         if enabled.contains(&source)
             && read_marker(&org_disabled_marker_path(support_dir, source)).as_deref()
                 != Some(destination)
@@ -632,20 +657,35 @@ pub(super) fn begin_run_health(
             entries.push(HealthEntry::started(agent_source_label(source), now));
         }
     }
-    HealthLog::begin_attempts(dir, today, destination, entries)
+    HealthLog::begin_attempts(dir, day_of(now.date()), destination, entries)
 }
 
-/// Start today's run: `None` when it already started. The day is saved
-/// before any reading.
+/// Start this slot's run: `None` when it already started. The start is saved
+/// before any reading, with the day's whole full-read budget marked spent;
+/// that stands until the run's end writes the budget it granted, so a run
+/// that dies first leaves the day's later runs no full reads. With no record
+/// the run starts fresh; a record that does not read or has another schema
+/// counts the day's budget as spent. `last_run_day` is still written, so a
+/// build with the once-a-day gate runs no more that day.
 pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRecord>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
-    let mut record = read_json::<RunRecord>(&path)
-        .ok()
-        .flatten()
-        .filter(|record| record.schema == STATE_SCHEMA)
-        .unwrap_or_default();
-    if record.last_run_day.is_some_and(|day| day >= today) {
+    let mut record = match read_json::<RunRecord>(&path) {
+        Ok(None) => RunRecord::default(),
+        Ok(Some(record)) if record.schema == STATE_SCHEMA => record,
+        // A record that does not read may hold today's spend: count the
+        // day's budget as spent rather than grant a second one.
+        _ => RunRecord {
+            repair_day: today,
+            repair_used: REPAIR_BYTES_PER_DAY,
+            ..RunRecord::default()
+        },
+    };
+    let slot = run_slot(now.unix_timestamp());
+    if record
+        .last_run_started
+        .is_some_and(|started| run_slot(started) >= slot)
+    {
         return Ok(None);
     }
     record.schema = STATE_SCHEMA;
@@ -655,7 +695,11 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
         record.repair_day = today;
         record.repair_used = 0;
     }
-    write_json(&path, &record)
+    let reserved = RunRecord {
+        repair_used: REPAIR_BYTES_PER_DAY,
+        ..record.clone()
+    };
+    write_json(&path, &reserved)
         .map_err(|error| anyhow!("save composition run day failed: {error}"))?;
     Ok(Some(record))
 }
@@ -684,7 +728,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} dropped_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} scan_errors={} repair_waiting={} repair_waiting_bytes={} repair_restarted={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -701,7 +745,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         lines.prefix_skipped,
         lines.classifier_skipped,
         lines.bad_lines,
-        lines.dropped_calls,
+        lines.unanswered_calls,
         lines.dropped_items,
         lines.unnamed_files,
         stats.name_lookups_skipped,
@@ -709,7 +753,6 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.scan_errors,
         stats.repair_waiting,
         stats.repair_waiting_bytes,
-        stats.repair_restarted,
         stats.cold_compacted,
         stats.cold_restarted,
         stats.bad_state,
@@ -866,6 +909,15 @@ pub(super) struct Run<'a> {
     pub(super) resolver: &'a mut dyn ScopeResolver,
     /// Full-read bytes left today (shared by the sources).
     pub(super) repair_left: u64,
+    /// The whole day's full-read budget.
+    pub(super) repair_budget: u64,
+    /// The agent that may still read a file larger than the whole budget
+    /// this run (`large_turn`, then the other agent if the day's agent read
+    /// first and took none); none once one is granted.
+    pub(super) large_turn: Option<Source>,
+    /// While a file larger than the budget is admitted: the balance its
+    /// grant set aside, given back only if that read is canceled.
+    pub(super) large_set_aside: Option<u64>,
     pub(super) start_verdicts: crate::snapshots::start_verdict_store::Verdicts,
 }
 
@@ -911,7 +963,6 @@ pub(super) struct SourceStats {
     pub(super) scan_errors: u64,
     pub(super) repair_waiting: u64,
     pub(super) repair_waiting_bytes: u64,
-    pub(super) repair_restarted: u64,
     /// Checkpoints made cold this run (see `Checkpoint::compact`).
     pub(super) cold_compacted: u64,
     /// Cold files rewritten: restarted at their end, not read again.
@@ -977,7 +1028,7 @@ impl Found {
 
 /// How a file is read this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     /// From its checkpoint (or its pin's start).
     Forward,
     /// From its start, replacing its earlier contribution.
@@ -1414,7 +1465,7 @@ fn run_source_inner(
                     let pending = opening_verdict_pending(run, source, file, &mut stats);
                     if pending != Some(false) {
                         // No pin or checkpoint is created. Preserve new-byte
-                        // eligibility for the next daily run; it reads
+                        // eligibility for the next run; it reads
                         // Forward from zero without a repair grant.
                         index.last_scan_started = Some(
                             index
@@ -1426,7 +1477,7 @@ fn run_source_inner(
                         if pending == Some(true) {
                             stats.verdict_deferred += 1;
                             // A previously unseen workspace can disappear
-                            // before tomorrow. Cache its scope while it still
+                            // before the next run. Cache its scope while it still
                             // exists, without creating a file pin/checkpoint.
                             match head_cwds(&file.path, run.deadline) {
                                 Ok((cwds, bytes)) => {
@@ -1540,7 +1591,7 @@ fn run_source_inner(
         };
         if write_packed(&install_file, &record).is_err() {
             // Nothing is read without it; the first run starts again on a
-            // later day.
+            // later run.
             stats.scan_errors += 1;
             finish(&mut stats, started, cpu_started);
             return stats;
@@ -1600,7 +1651,7 @@ fn run_source_inner(
                 pin.size = item.found.size;
                 pin.mtime = item.found.stamp;
             }
-            // Retried the next day.
+            // Retried the next run.
             Scoping::Failed => stats.scan_errors += 1,
         }
     }
@@ -1724,14 +1775,27 @@ fn run_source_inner(
         }
     }
 
-    // Full reads waiting for budget, newest first.
+    // Full reads waiting for budget: one larger than the whole day's budget
+    // first, oldest saved modification time first (saved with its last
+    // committed read, unchanged while it waits); then the rest, newest first.
     let mut waiting: Vec<&mut Work> = work
         .iter_mut()
         .filter(|item| index.files.get(&item.key).is_some_and(|pin| pin.waiting))
         .collect();
-    waiting.sort_by_key(|item| std::cmp::Reverse(item.found.stamp));
+    let budget = run.repair_budget;
+    let last_read = |item: &Work| index.files.get(&item.key).map(|pin| pin.mtime);
+    waiting.sort_by(|a, b| {
+        let larger = (a.found.size > budget, b.found.size > budget);
+        larger.1.cmp(&larger.0).then_with(|| {
+            if larger.0 {
+                last_read(a).cmp(&last_read(b))
+            } else {
+                b.found.stamp.cmp(&a.found.stamp)
+            }
+        })
+    });
     for item in waiting {
-        item.mode = grant(run, &mut stats, item.found.size);
+        item.mode = grant(run, &mut stats, source, item.found.size);
         if item.mode == Mode::Full {
             item.reserved = Some(item.found.size);
         }
@@ -1939,20 +2003,38 @@ fn finish(stats: &mut SourceStats, started: Instant, cpu_started: Option<u64>) {
     };
 }
 
-/// Grant a full read from the budget: read it now, wait, or (larger than a
-/// whole day's budget) restart it at its end.
-fn grant(run: &mut Run, stats: &mut SourceStats, size: u64) -> Mode {
-    if size > REPAIR_BYTES_PER_DAY {
-        stats.repair_restarted += 1;
-        return Mode::RestartAtEnd;
-    }
+/// Grant a full read from the budget: read it now or wait. A file larger
+/// than the whole day's budget is admitted when its agent has the run's turn
+/// (`Run::large_turn`), even after smaller grants; while that admission
+/// stands no other positive-size full read is admitted that day, and
+/// canceling it (`cancel_grant`) reopens the turn.
+pub(super) fn grant(run: &mut Run, stats: &mut SourceStats, source: Source, size: u64) -> Mode {
     if size <= run.repair_left {
         run.repair_left -= size;
+        return Mode::Full;
+    }
+    if size > run.repair_budget && run.large_turn == Some(source) {
+        run.large_turn = None;
+        run.large_set_aside = Some(run.repair_left);
+        run.repair_left = 0;
         return Mode::Full;
     }
     stats.repair_waiting += 1;
     stats.repair_waiting_bytes += size;
     Mode::Forward
+}
+
+/// Give back a full read granted `size` bytes that is canceled before it
+/// reads. A file larger than the budget gives back its agent's turn and the
+/// balance it set aside; once one is admitted, the run gives no other full
+/// read back, so the day stays spent.
+pub(super) fn cancel_grant(run: &mut Run, source: Source, size: u64) {
+    if size > run.repair_budget {
+        run.repair_left += run.large_set_aside.take().unwrap_or(0);
+        run.large_turn = Some(source);
+    } else if run.large_set_aside.is_none() {
+        run.repair_left += size;
+    }
 }
 
 /// Wait only before an opening is first classified. A missing verdict may
@@ -2053,19 +2135,9 @@ fn process_scope(
         }
     };
     let generation = scope.generation.max(highest_generation(&path)) + 1;
-    let legacy = std::mem::take(&mut scope.files);
     let mut groups: BTreeMap<u16, Vec<Work>> = BTreeMap::new();
     for item in items.drain(..) {
         groups.entry(shard_id(&item.key)).or_default().push(item);
-    }
-    // Migration reads state only, never transcript history. The switch has
-    // not shipped, but preserve existing local checkpoints when upgrading.
-    let mut legacy_groups: BTreeMap<u16, BTreeMap<String, Checkpoint>> = BTreeMap::new();
-    for (key, checkpoint) in legacy {
-        scope.file_sessions.extend(checkpoint_members(&checkpoint));
-        let id = shard_id(&key);
-        groups.entry(id).or_default();
-        legacy_groups.entry(id).or_default().insert(key, checkpoint);
     }
     // The shards read now are checked before anything is read. An untouched
     // shard keeps its reference; it is checked when it is first loaded.
@@ -2086,18 +2158,11 @@ fn process_scope(
             stats.cut = true;
             break;
         }
-        let legacy = legacy_groups.remove(&id);
-        let migrating = legacy.is_some();
-        scope.files = legacy.unwrap_or_default();
+        scope.files.clear();
         if scope.load_shard(&path, id).is_err() {
             stats.bad_state += 1;
             quarantine_scope(run, source, scope_id, &path, index, today, stats);
             return None;
-        }
-        if items.is_empty() && !migrating {
-            // Nothing to read or move: the shard keeps its reference.
-            scope.files.clear();
-            continue;
         }
         let held = scope.accounted_bytes();
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
@@ -2145,7 +2210,7 @@ fn process_scope(
                 Ok(None) => {}
                 Err(ReadFailed) => {
                     // Nothing of this read counted; the rest of the scope
-                    // commits. Retried the next day, then quarantined.
+                    // commits. Retried the next run, then quarantined.
                     stats.files_failed += 1;
                     if let Some(pin) = index.files.get_mut(&item.key) {
                         pin.failures = pin.failures.saturating_add(1);
@@ -2160,7 +2225,8 @@ fn process_scope(
 
         let read_keys: Vec<String> = read_files.iter().map(|(key, _)| key.clone()).collect();
         scope.files.extend(read_files);
-        // Files unchanged for `COLD_AFTER_SECS` and not read now go cold.
+        // Files unchanged for `COLD_AFTER_SECS` and not read now go cold. A
+        // file waiting for its full read keeps the share that read replaces.
         let cold_before = run.now.unix_timestamp() - COLD_AFTER_SECS;
         let read_now: BTreeSet<&str> = read_keys.iter().map(String::as_str).collect();
         let mut compacted = 0;
@@ -2186,6 +2252,7 @@ fn process_scope(
             checkpoint.prune(window.floor);
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
+                && !pin.waiting
                 && checkpoint.compact()
             {
                 compacted += 1;
@@ -2388,7 +2455,9 @@ fn read_file(
         }
         checkpoint.compact();
         if mode == Mode::Full {
-            run.repair_left += reserved.take().unwrap_or(0);
+            if let Some(size) = reserved.take() {
+                cancel_grant(run, source, size);
+            }
         }
         mode = Mode::RestartAtEnd;
     }
@@ -2407,7 +2476,7 @@ fn read_file(
                 // (counted in `bytes_repair`), and the read replaces the
                 // file's own share. Cold files and reset state never take
                 // this path.
-                mode = grant(run, stats, size);
+                mode = grant(run, stats, source, size);
                 if mode == Mode::Forward {
                     return Ok(Some(Outcome::Waiting));
                 }
@@ -2482,7 +2551,6 @@ fn read_file(
                     ino: 0,
                     created,
                     offset,
-                    skipping: false,
                     head: Default::default(),
                     tail: Default::default(),
                     size: 0,
@@ -2527,7 +2595,6 @@ fn read_file(
         reader_file,
         checkpoint.offset,
         end_at,
-        checkpoint.skipping,
         source,
         &mut state,
         &mut out,
@@ -2573,7 +2640,6 @@ fn read_file(
     stats.cut |= end.cut;
     state.open.retain(|(day, _, _)| *day >= window.floor);
     checkpoint.offset = end.offset;
-    checkpoint.skipping = end.skipping;
     checkpoint.head = head;
     checkpoint.tail = tail;
     checkpoint.size = size;

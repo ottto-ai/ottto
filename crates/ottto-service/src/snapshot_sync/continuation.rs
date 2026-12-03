@@ -1616,7 +1616,7 @@ pub(super) fn prepare_continuation_source(
         inputs.cache_observations_enabled,
     );
     let (mut index, _) =
-        ScanIndex::load_for_snapshot_source_with_origin(&inputs.index_path, source, support_dir)?;
+        ScanIndex::load_for_snapshot_source_with_origin(&inputs.index_path, source)?;
     index.require_persistence_available()?;
     let mut upload_progress = SnapshotUploadProgress::load_for_index(
         &index,

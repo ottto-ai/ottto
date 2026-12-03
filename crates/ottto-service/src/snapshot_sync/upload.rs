@@ -1316,10 +1316,7 @@ pub(crate) fn preflight_snapshot_request<R>(
             }
         },
     );
-    let mut trimmed = request.clone();
-    for (index, item) in &rosters {
-        trimmed.snapshots[*index] = item;
-    }
+    let trimmed = request_with_replacements(request, &rosters);
     if !rosters.is_empty() {
         crate::local_resource_diagnostics::pass_outcomes(|counts| {
             counts.mcp_rows_trimmed_items += rosters.len() as u64;
@@ -1329,7 +1326,21 @@ pub(crate) fn preflight_snapshot_request<R>(
             Err(refused) => refused,
         };
     }
-    preflight_counted_positions(&trimmed, item_cap, refused, send)
+
+    let omitted = shed_refused_items(
+        &trimmed,
+        item_cap,
+        crate::snapshots::has_counted_request_positions,
+        |item| {
+            crate::snapshots::clear_counted_request_positions(item);
+        },
+    );
+    if omitted.is_empty() {
+        return Err(refused.into());
+    }
+    let trimmed = request_with_replacements(&trimmed, &omitted);
+    preflight(&trimmed)?;
+    send(&trimmed, omitted.len())
 }
 
 /// Copies of the bodies `request` refuses at `item_cap` that carry a leaf
@@ -1350,34 +1361,15 @@ fn shed_refused_items(
         .collect()
 }
 
-/// The last shed: counted request positions from bodies still refused.
-fn preflight_counted_positions<R>(
-    request: &SnapshotBatchRequest<&SnapshotItem>,
-    item_cap: usize,
-    refused: SnapshotBatchPreflightRejected,
-    send: impl FnOnce(&SnapshotBatchRequest<&SnapshotItem>, usize) -> Result<R>,
-) -> Result<R> {
-    let preflight = |request: &SnapshotBatchRequest<&SnapshotItem>| {
-        crate::snapshots::validate_snapshot_batch_request_with_item_limit(request, item_cap)
-            .map_err(|reason| SnapshotBatchPreflightRejected { reason })
-    };
-    let omitted = shed_refused_items(
-        request,
-        item_cap,
-        crate::snapshots::has_counted_request_positions,
-        |item| {
-            crate::snapshots::clear_counted_request_positions(item);
-        },
-    );
-    if omitted.is_empty() {
-        return Err(refused.into());
-    }
+fn request_with_replacements<'a>(
+    request: &SnapshotBatchRequest<&'a SnapshotItem>,
+    replacements: &'a [(usize, SnapshotItem)],
+) -> SnapshotBatchRequest<&'a SnapshotItem> {
     let mut trimmed = request.clone();
-    for (index, item) in &omitted {
+    for (index, item) in replacements {
         trimmed.snapshots[*index] = item;
     }
-    preflight(&trimmed)?;
-    send(&trimmed, omitted.len())
+    trimmed
 }
 
 /// Cut one request-owned family (root first) into consecutive groups that

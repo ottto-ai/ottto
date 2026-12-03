@@ -137,9 +137,9 @@ fn combined_codex_ack_recovers_every_member_and_quiet_restarts_read_zero_bytes()
 
     let mut progress =
         SnapshotUploadProgress::new("a".repeat(64), snapshot_quarantine_witness(SOURCE));
-    let before = serde_json::to_vec(&progress).unwrap();
-    let progress_path = c.base.join("codex-progress.json");
-    ottto_core::write_owner_only_file_atomic(&progress_path, &before).unwrap();
+    // The route's empty ledger is durable before the first attempt.
+    let progress_path = snapshot_upload_progress_path(session.path());
+    progress.save_fixture(&progress_path).unwrap();
     // The same acquired body/proof remains in the attempt for an exact retry.
     let ((failed, failed_batches, _), retry_bytes) = fixture::observe_consumed(|| {
         upload_source_under(
@@ -167,7 +167,7 @@ fn combined_codex_ack_recovers_every_member_and_quiet_restarts_read_zero_bytes()
     );
     // Process loss after the ledger save, before the source save.
     progress.save_fixture(&progress_path).unwrap();
-    let recovered = SnapshotUploadProgress::load(
+    let recovered = SnapshotUploadProgress::load_fixture(
         &progress_path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SOURCE),

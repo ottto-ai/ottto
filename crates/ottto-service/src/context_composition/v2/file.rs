@@ -39,7 +39,10 @@ pub(super) struct LineStats {
     pub(super) prefix_skipped: u64,
     pub(super) bad_lines: u64,
     pub(super) classifier_skipped: u64,
-    pub(super) dropped_calls: u64,
+    /// Calls closed with no result: their turn ended or the history was
+    /// compacted.
+    pub(super) unanswered_calls: u64,
+    /// Codex items with no open call to belong to.
     pub(super) dropped_items: u64,
     /// File names left out of the totals: not display-safe (the tokens
     /// still count, under no file).
@@ -229,7 +232,6 @@ impl LineSink<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReadEnd {
     pub(super) offset: u64,
-    pub(super) skipping: bool,
     pub(super) bytes: u64,
     /// Stopped by the run's wall cap before the length at open.
     pub(super) cut: bool,
@@ -243,19 +245,16 @@ pub(super) struct ReadError {
 }
 
 /// Read complete lines from `offset` to `end` (the length at open).
-#[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
 pub(super) fn read_lines(
     file: File,
     offset: u64,
     end: u64,
-    skipping: bool,
     source: Source,
     state: &mut ParseState,
     out: &mut LineSink,
     deadline: Instant,
 ) -> Result<ReadEnd, ReadError> {
-    let mut reader =
-        LineReader::open(file, offset, end, skipping).map_err(|_| ReadError { bytes: 0 })?;
+    let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
     let mut cut = false;
     let mut count = 0u64;
     let mut buffer_bytes = 0usize;
@@ -284,7 +283,6 @@ pub(super) fn read_lines(
     }
     Ok(ReadEnd {
         offset: reader.position(),
-        skipping: reader.skipping(),
         bytes: reader.position() - offset,
         cut: cut && reader.position() < end,
         buffer_bytes,

@@ -628,10 +628,12 @@ fn shed_save_keeps_an_appended_turn_owed_once() {
         assert!(shed.modes.1 > 0, "the shed page reads the append");
         let route = route_of(&shed.committed).unwrap();
         let progress_path = snapshot_upload_progress_path(&route);
-        let durable = std::fs::read(&progress_path).map_or_else(
-            |_| e2_progress(),
-            |bytes| serde_json::from_slice(&bytes).unwrap(),
-        );
+        let durable = SnapshotUploadProgress::load_fixture(
+            &progress_path,
+            &e2_progress().destination_namespace_hash,
+            snapshot_quarantine_witness(SOURCE),
+        )
+        .unwrap();
         let mut saved = checkpoint_partial_snapshot_index(
             &shed.index,
             &shed.committed,
@@ -811,9 +813,9 @@ fn partial_ack_keeps_the_unaccepted_sibling_owed() {
         observed.accepted_identity_buckets = None;
         money_oracle::assert_equivalent(&cold, &observed);
         // Persist the progress through its real codec before retrying.
-        let progress_path = c.base.join("partial-progress.json");
+        let progress_path = snapshot_upload_progress_path(&c.base.join("partial-scan-index.json"));
         progress.save_fixture(&progress_path).unwrap();
-        let restored = SnapshotUploadProgress::load(
+        let restored = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &format!("{:064x}", 99),
             snapshot_quarantine_witness(SOURCE),
@@ -1239,11 +1241,11 @@ fn current_again_quarantines_retry_root_and_subagent_without_changing_money() {
             .quarantined_fingerprints
             .values()
             .all(|r| r.failed_reconstruction_count == 1 && r.retry_after_unix_seconds == 0));
-        let progress_path = c.base.join("retry-progress.json");
+        let progress_path = snapshot_upload_progress_path(&c.base.join("retry-scan-index.json"));
         progress.save_fixture(&progress_path).unwrap();
         // Crash before index save: progress is pending and the index is terminal.
         prior = ScanIndex::load(session.path()).unwrap();
-        progress = SnapshotUploadProgress::load(
+        progress = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &progress.destination_namespace_hash,
             snapshot_quarantine_witness(SOURCE),
@@ -1340,7 +1342,7 @@ fn current_again_quarantines_retry_root_and_subagent_without_changing_money() {
         money_oracle::assert_equivalent(&cold, &actual);
         progress.save_fixture(&progress_path).unwrap();
         // A second crash after the durable ACK cannot restore the old retry.
-        let mut restored = SnapshotUploadProgress::load(
+        let mut restored = SnapshotUploadProgress::load_fixture(
             &progress_path,
             &progress.destination_namespace_hash,
             snapshot_quarantine_witness(SOURCE),
@@ -1416,11 +1418,7 @@ fn owner_return_keeps_the_placement_oracle_and_quiet_restart() {
             .join("snapshots/destinations")
             .join(&namespace)
             .join("claude_code-scan-index-v3.json");
-        let progress =
-            serde_json::to_vec(&json!({"schema_version":3,"destination_namespace_hash":namespace}))
-                .unwrap();
-        let (session, index) =
-            StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path, &progress);
+        let (session, index) = StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path);
         let scanner = E2ScanFixture::capturing_identity();
         let mut seed = c.raw(&scanner, index, 100, true, &[]);
         seed.enrich(&c);
@@ -1577,11 +1575,7 @@ fn owner_return_keeps_deleted_original_copy_custody() {
             .join("snapshots/destinations")
             .join(&namespace)
             .join("claude_code-scan-index-v3.json");
-        let progress =
-            serde_json::to_vec(&json!({"schema_version":3,"destination_namespace_hash":namespace}))
-                .unwrap();
-        let (session, index) =
-            StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path, &progress);
+        let (session, index) = StateV2ColdSession::publish_at(&ScanIndex::default(), &index_path);
         let scanner = E2ScanFixture::default();
         let first = ready(&c, &scanner, index, 100, true);
         let prior = commit(&session, first);

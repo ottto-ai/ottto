@@ -469,51 +469,6 @@ fn passive_complete_can_leave_allocated_wal_and_allows_next_write() {
     assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
 }
 
-/// [format] f9 unknown top nested array tail and reserved money pause.
-#[test]
-fn unknown_top_nested_array_tail_and_reserved_money_pause() {
-    for (raw, expected) in [
-        (
-            r#"{"files":{},"future_custody":{"owed":true}}"#,
-            codec::Pause::Unknown,
-        ),
-        (
-            r#"{"files":{"/synthetic":{"size_bytes":1,"future_custody":true}}}"#,
-            codec::Pause::Unknown,
-        ),
-        (
-            r#"{"files":{"/synthetic":[1,2,null,"",null,null,0,null,null,null,null,null,false,null,false,false,null,null,null,null,null,null,7]}}"#,
-            codec::Pause::Unknown,
-        ),
-        (
-            r#"{"files":{},"claude_request_census":{"~lost":{"k":1}}}"#,
-            codec::Pause::Unknown,
-        ),
-        (
-            r#"{"files":{},"claude_copy_removals":{}}"#,
-            codec::Pause::Unknown,
-        ),
-    ] {
-        assert_eq!(
-            codec::inventory(std::io::Cursor::new(raw)),
-            Err(expected),
-            "{raw}"
-        );
-    }
-}
-
-/// [format] f9 unknown plus malformed is a conversion refusal without writes.
-#[test]
-fn unknown_plus_malformed_is_a_conversion_refusal_without_writes() {
-    let raw = br#"{"files":{},"future_custody": { definitely malformed"#;
-    assert_eq!(
-        codec::inventory(std::io::Cursor::new(raw)),
-        Err(codec::Pause::Unknown)
-    );
-    let tmp = Scratch::new();
-    assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 0);
-}
-
 /// [format] aborted journal off import is never finishable.
 #[test]
 fn aborted_journal_off_import_is_never_finishable() {

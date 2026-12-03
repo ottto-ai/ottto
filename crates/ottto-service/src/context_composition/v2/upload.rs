@@ -25,8 +25,8 @@ use super::checkpoint::{name_hash, read_json, write_json};
 use super::file::Source;
 use super::scope::{scope_file_stem, Scope};
 use super::{
-    COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_MAX_PARTS, UPLOAD_STALENESS_SECS,
-    UPLOAD_TOP_FILES, UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
+    COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
+    UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
 };
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
@@ -736,7 +736,6 @@ fn part_rows(
             .cmp(&a.tokens_entered_est)
             .then_with(|| (&a.kind, &a.part, &a.server).cmp(&(&b.kind, &b.part, &b.server)))
     });
-    rows.truncate(UPLOAD_MAX_PARTS);
     rows
 }
 

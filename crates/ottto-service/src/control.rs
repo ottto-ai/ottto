@@ -364,8 +364,6 @@ use managed_config::repair_source;
 #[cfg(test)]
 use managed_config::repair_source_config;
 use managed_config::request_snapshot_sync_after_device_registration;
-#[cfg(test)]
-use managed_config::scan_index_rebuild_override_repair;
 use managed_config::setup_source_paused;
 use managed_config::snapshot_device_credentials_include_source;
 use managed_config::source_config_state_for_daemon;

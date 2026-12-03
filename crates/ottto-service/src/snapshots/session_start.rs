@@ -19,7 +19,10 @@
 //! workspace-label consent; every other path travels as the tenant attribution
 //! HMAC and follows attribution consent. No text leaves the Mac.
 
-use crate::codex_prelude_footprint::{char_count as units, BlockKind, CodexPreludeParser};
+use crate::codex_prelude_footprint::{
+    base_instructions, char_count as units, classify_response_item, labeled_message, BlockKind,
+    CodexPreludeParser, ResponseItem,
+};
 use crate::composition_kinds::shell::{
     extension, normalize_path, shell_changes_directory, shell_path_tokens, MAX_SHELL_PATH_TOKENS,
 };
@@ -473,6 +476,12 @@ struct OpeningRequest {
     output_tokens: u64,
 }
 
+impl OpeningRequest {
+    fn has_first_turn_breakdown(&self, first_turn: Option<u64>) -> bool {
+        self.parts_reconcile && self.context_tokens > 0 && Some(self.context_tokens) == first_turn
+    }
+}
+
 /// One Claude `api-request-blob`, measured on arrival so request 1 never
 /// holds message text.
 #[derive(Debug, Clone, Default)]
@@ -893,7 +902,11 @@ impl SessionStartState {
             input_closed: true,
             pairing: codex_tokens::Pairing {
                 ui: Some((10, 3)),
-                native: Some((10, 3, [2; 32])),
+                native: Some(codex_tokens::NativeHalf {
+                    input: 10,
+                    cached: 3,
+                    response: [2; 32],
+                }),
                 turn: Some(1),
                 fenced: false,
             },
@@ -903,7 +916,6 @@ impl SessionStartState {
             request0: Some((10, 3)),
             first_turn: Some(10),
             chars: Some([4; 7]),
-            meter_failed: false,
             legacy_breakdown: None,
         };
         let tokens = match kind {
@@ -1655,22 +1667,11 @@ impl SessionStartState {
         if !(pairing.fenced || (pairing.ui.is_some() && pairing.native.is_some())) {
             return;
         }
-        let chars = self.codex_parts().map(|parts| {
-            [
-                Part::System,
-                Part::Instructions,
-                Part::Skills,
-                Part::McpNames,
-                Part::HooksEnv,
-                Part::Prompt,
-                Part::Other,
-            ]
-            .map(|part| parts[part as usize])
-        });
+        let chars = self
+            .codex_parts()
+            .map(|parts| CODEX_TOKEN_PARTS.map(|part| parts[part as usize]));
         let legacy_breakdown = self.requests[0]
-            .filter(|r| {
-                r.parts_reconcile && r.context_tokens > 0 && Some(r.context_tokens) == first_turn
-            })
+            .filter(|r| r.has_first_turn_breakdown(first_turn))
             .map(|r| codex_tokens::Breakdown {
                 uncached_input: r.uncached_input_tokens,
                 cache_read: r.cache_read_tokens,
@@ -1687,7 +1688,6 @@ impl SessionStartState {
             request0: self.requests[0].map(|r| (r.context_tokens, r.cache_read_tokens)),
             first_turn,
             chars,
-            meter_failed: false,
             legacy_breakdown,
         });
         if let codex_tokens::Prior::Sealed(stored, stored_outcome) = open.prior {
@@ -1785,7 +1785,11 @@ impl SessionStartState {
             CodexStartTokens::RestoredV1 => stored
                 .codex_opening_identity()
                 .map_or(codex_tokens::Prior::None, codex_tokens::Prior::V1),
-            tokens => tokens.prior(),
+            CodexStartTokens::Sealed(sealed) => {
+                codex_tokens::Prior::Sealed(sealed.proof, sealed.outcome)
+            }
+            CodexStartTokens::Open(open) => open.prior,
+            CodexStartTokens::Unknown | CodexStartTokens::Seeded(_) => codex_tokens::Prior::None,
         };
         if self.codex_tokens == CodexStartTokens::Unknown {
             self.codex_tokens = CodexStartTokens::Seeded(prior);
@@ -2057,11 +2061,9 @@ impl SessionStartState {
                 start.first_request_cache_write_5m_tokens = first.cache_write_5m;
                 start.first_request_cache_write_1h_tokens = first.cache_write_1h;
             }
-        } else if let Some(first) = requests[0].filter(|r| {
-            r.parts_reconcile
-                && r.context_tokens > 0
-                && Some(r.context_tokens) == first_turn_context_tokens
-        }) {
+        } else if let Some(first) =
+            requests[0].filter(|r| r.has_first_turn_breakdown(first_turn_context_tokens))
+        {
             start.first_request_uncached_input_tokens = Some(first.uncached_input_tokens);
             start.first_request_cache_read_tokens = Some(first.cache_read_tokens);
             start.first_request_cache_write_5m_tokens = first.cache_write_5m_tokens;
@@ -2231,12 +2233,7 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
         && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested);
     // The meter runs only past these gates; a fork sends `not_fresh_start`.
     open.counting = open.reason.is_none() && !fork;
-    let metadata = match meta.get("base_instructions") {
-        Some(Value::String(text)) => Some(text.as_str()),
-        Some(value) => value.get("text").and_then(Value::as_str),
-        None => None,
-    };
-    if let Some(text) = metadata {
+    if let Some(text) = base_instructions(meta) {
         let tokens = if open.counting {
             let tokens = crate::start_token_meter::count(text);
             if tokens.is_none() {
@@ -2256,9 +2253,19 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
     open
 }
 
-/// The token part of a labeled request-1 block (`None`: not a part).
+const CODEX_TOKEN_PARTS: [Part; codex_tokens::TOKEN_PARTS] = [
+    Part::System,
+    Part::Instructions,
+    Part::Skills,
+    Part::McpNames,
+    Part::HooksEnv,
+    Part::Prompt,
+    Part::Other,
+];
+
+/// The token slot of a labeled request-1 block.
 fn codex_token_part(kind: BlockKind) -> usize {
-    use codex_tokens::*;
+    use codex_tokens::{HOOKS_ENV, INSTRUCTIONS, MCP_NAMES, OTHER, PROMPT, SKILLS, SYSTEM};
     match kind {
         BlockKind::BaseInstructions => SYSTEM,
         BlockKind::AgentsMd => INSTRUCTIONS,
@@ -2324,17 +2331,10 @@ fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text
 
 /// Whether a developer/user message is plain labeled text block by block.
 fn codex_plain_input(payload: &Value) -> bool {
-    let (Some(blocks), Some(kinds)) = (
-        payload.get("content").and_then(Value::as_array),
-        payload
-            .get("internal_chat_message_metadata_passthrough")
-            .and_then(|meta| meta.get("content_item_kinds"))
-            .and_then(Value::as_array),
-    ) else {
+    let Some((blocks, kinds)) = labeled_message(payload) else {
         return false;
     };
-    blocks.len() == kinds.len()
-        && kinds.iter().all(Value::is_string)
+    kinds.iter().all(Value::is_string)
         && blocks.iter().all(|block| {
             str_at(block, "type") == Some("input_text")
                 && block.get("text").is_some_and(Value::is_string)
@@ -2422,12 +2422,7 @@ fn codex_tokens_row(
             if turn.is_some() {
                 open.pairing.turn = turn;
             }
-            let model = str_at(payload, "model").map(|model| {
-                SUPPORTED_MODELS
-                    .iter()
-                    .position(|supported| *supported == model)
-                    .map_or(u8::MAX, |index| index as u8)
-            });
+            let model = str_at(payload, "model").map(codex_model_index);
             match (model, open.model) {
                 (None, _) => open.reason = worst(open.reason, Reason::ModelNotSupported),
                 (Some(model), None) => {
@@ -2444,15 +2439,15 @@ fn codex_tokens_row(
                 _ => {}
             }
         }
-        Some("response_item") => match payload_type {
-            Some("message") if matches!(str_at(payload, "role"), Some("developer" | "user")) => {
+        Some("response_item") => match classify_response_item(payload) {
+            ResponseItem::InputMessage => {
                 if closed {
                     open.pairing.fenced = true;
                 } else if !codex_plain_input(payload) {
                     unsupported(open);
                 }
             }
-            Some("message") if str_at(payload, "role") != Some("assistant") => {
+            ResponseItem::UnknownRoleMessage => {
                 // A role this state does not know is not model output.
                 if closed {
                     open.pairing.fenced = true;
@@ -2460,19 +2455,14 @@ fn codex_tokens_row(
                     unsupported(open);
                 }
             }
-            Some(
-                "message" | "reasoning" | "function_call" | "custom_tool_call" | "local_shell_call"
-                | "web_search_call",
-            ) => {
+            ResponseItem::AssistantMessage | ResponseItem::ModelOutput => {
                 if started {
                     open.pairing.fenced = true;
                 }
                 open.input_closed = true;
             }
-            Some("additional_tools") if !closed => {}
-            Some(
-                "function_call_output" | "custom_tool_call_output" | "local_shell_call_output",
-            ) => {
+            ResponseItem::AdditionalTools if !closed => {}
+            ResponseItem::ToolOutput => {
                 if !closed {
                     unsupported(open);
                 } else if !started {
@@ -2516,10 +2506,15 @@ fn codex_tokens_row(
                         (Some(turn), None) => open.pairing.turn = Some(turn),
                         _ => {}
                     }
+                    let half = codex_tokens::NativeHalf {
+                        input,
+                        cached,
+                        response,
+                    };
                     match open.pairing.native {
-                        None => open.pairing.native = Some((input, cached, response)),
+                        None => open.pairing.native = Some(half),
                         // The same record again (a replay) is the same half.
-                        Some(seen) if seen == (input, cached, response) => {}
+                        Some(seen) if seen == half => {}
                         Some(_) => open.pairing.fenced = true,
                     }
                 }
@@ -2551,15 +2546,8 @@ impl ClaudeBlob {
 /// Where a labeled Codex prelude block counts; base instructions come from
 /// `session_meta` (the System part) instead.
 fn codex_part(kind: BlockKind) -> Option<Part> {
-    Some(match kind {
-        BlockKind::BaseInstructions => return None,
-        BlockKind::AgentsMd => Part::Instructions,
-        BlockKind::Skills => Part::Skills,
-        BlockKind::DeferredTools => Part::McpNames,
-        BlockKind::Hooks | BlockKind::Environment => Part::HooksEnv,
-        BlockKind::Prompt => Part::Prompt,
-        BlockKind::Other => Part::Other,
-    })
+    let slot = codex_token_part(kind);
+    (slot != codex_tokens::SYSTEM).then_some(CODEX_TOKEN_PARTS[slot])
 }
 
 fn split_claude_system_text(text: &str, blob: &mut ClaudeBlob) {

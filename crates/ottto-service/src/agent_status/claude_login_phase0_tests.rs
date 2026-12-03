@@ -999,16 +999,11 @@ impl Phase0Fixture {
     }
 }
 
-/// [regress] T6, the observed case: another app rewrites an approved
-/// slot's `.claude.json` to another account; the slot's stored token stays
-/// the approved login and decides. Lapsed with no verdict (as after a
-/// restart): owner unproven, last reading kept, no request; with "Keep my
-/// Claude accounts signed in" on, exactly one background refresh of the
-/// slot's own login starts, and a failed one leaves the slot as it was.
-/// Refreshed (valid): one profile call with the fresh token, then
-/// collection on the approved pair with no other login's label; the
-/// usage call gets that token. Reconnect's identity check and the upkeep
-/// fence agree. Lapsed again: its background refresh runs, binding kept.
+/// Another app rewrites the cached account while the stored token still
+/// belongs to the approved login. The unproven slot keeps its last reading
+/// and makes no usage request. Once refreshed, the approved token supplies
+/// the usage read and Reconnect's identity proof without the other login's
+/// label. When the token lapses again, its refresh keeps the same binding.
 #[test]
 #[serial]
 fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
@@ -1218,7 +1213,6 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
         ),
         approved.clone()
     );
-    assert!(!claude_slot_login_unapproved(&fixture.descriptor(0)));
 
     fixture.clear_logs();
     fixture.item_token(&slot, -TimeDuration::minutes(2), "token-slot-a");
@@ -1240,10 +1234,9 @@ fn slot_with_another_accounts_cached_login_collects_on_its_proven_token() {
     );
 }
 
-/// [behaviour] T6 twin: a real sign-in to another account in the slot (its
-/// token changes owner) stays `identity_mismatch`: one profile call for
-/// that token, no usage call, no refresher once it lapses; the upkeep
-/// fence refuses and Reconnect's identity check reads the other account.
+/// A stored token for another account leaves the slot in `identity_mismatch`
+/// after one profile call. The collector makes no usage call, and no
+/// refresher starts when the token lapses. Reconnect reads the other account.
 #[test]
 #[serial]
 fn slot_whose_token_changes_owner_stays_mismatched_without_requests() {
@@ -1277,7 +1270,6 @@ fn slot_whose_token_changes_owner_stays_mismatched_without_requests() {
         0,
         "no refresh for another login"
     );
-    assert!(claude_slot_login_unapproved(&fixture.descriptor(0)));
     let now = OffsetDateTime::now_utc().format(&Rfc3339).expect("time");
     let dir = fixture.slot_dirs[0].to_string_lossy();
     let proof = verify_claude_local_identity(&fixture.slot_ids[0], &dir, &now).expect("read");

@@ -338,49 +338,6 @@ pub(super) fn unpack(mut input: impl Read, out: &mut dyn Write) -> Result<()> {
     out.write_all(&expand(&raw, VALUE_BYTES)?)?;
     Ok(())
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pause {
-    Unknown,
-    Malformed,
-    Oversize,
-}
-pub(super) fn inventory(input: impl Read) -> std::result::Result<(), Pause> {
-    struct Root;
-    impl<'de> serde::de::Visitor<'de> for Root {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("v1 index")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<(), A::Error> {
-            let model = ScanIndex::default();
-            while let Some(field) = map.next_key::<String>()? {
-                if !catalogue::inventory_field(&field, &mut map, &model)? {
-                    return Err(serde::de::Error::custom("state_v2_ignored_field"));
-                }
-            }
-            Ok(())
-        }
-    }
-    use serde::Deserializer;
-    let mut de = serde_json::Deserializer::from_reader(input.take(VALUE_BYTES * 16 + 1));
-    (&mut de)
-        .deserialize_map(Root)
-        .and_then(|()| de.end())
-        .map_err(|e| {
-            let text = e.to_string();
-            if text.contains("ignored_field") {
-                Pause::Unknown
-            } else if text.contains("value_admission") {
-                Pause::Oversize
-            } else {
-                Pause::Malformed
-            }
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,8 +464,7 @@ mod tests {
     }
     /// [format] A file.progress row an older build stored with the retired
     /// `evidence_owed` bit loads without it and seeds the stored bytes, so the
-    /// next save rewrites the row; v1 import admits it too. An unknown sibling
-    /// still refuses.
+    /// next save rewrites the row. An unknown sibling still refuses.
     #[test]
     fn retired_evidence_owed_loads_and_reencodes_without_it() {
         type Row = crate::snapshots::Shared<crate::snapshots::ScanIndexEntry>;
@@ -523,9 +479,6 @@ mod tests {
             serde_json::to_vec(&current).unwrap()
         );
         assert_eq!(seed, old);
-        let root = serde_json::json!({"files": {"/synthetic/owed.jsonl": row}});
-        let raw = serde_json::to_vec(&root).unwrap();
-        assert_eq!(inventory(raw.as_slice()), Ok(()));
         row["future_unknown"] = 1.into();
         assert!(exact_json::<Row>(&serde_json::to_vec(&row).unwrap()).is_err());
     }
@@ -607,185 +560,5 @@ mod tests {
                 value
             );
         }
-    }
-}
-
-/// Validate an original record at a time, dropping it before the next member.
-/// This avoids constructing another history graph just to guard an import.
-pub(super) fn check_field<'de, A: serde::de::MapAccess<'de>, T: DeserializeOwned + Serialize>(
-    map: &mut A,
-    _: &T,
-) -> std::result::Result<(), A::Error> {
-    let raw: Box<serde_json::value::RawValue> = map.next_value()?;
-    if raw.get().len() as u64 > VALUE_BYTES {
-        return Err(serde::de::Error::custom("state_v2_value_admission"));
-    }
-    // RawValue already proved JSON syntax. A typed-reader failure now means
-    // this writer cannot represent the original class (including future slots).
-    strict_json::<T>(raw.get().as_bytes())
-        .map(|_| ())
-        .map_err(|_| serde::de::Error::custom("state_v2_ignored_field"))
-}
-pub(super) fn check_map<'de, A: serde::de::MapAccess<'de>, T: DeserializeOwned + Serialize>(
-    map: &mut A,
-    _: &std::collections::BTreeMap<String, T>,
-) -> std::result::Result<(), A::Error> {
-    struct Check<T>(std::marker::PhantomData<T>);
-    impl<'de, T: DeserializeOwned + Serialize> serde::de::Visitor<'de> for Check<T> {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("v1 record map")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<(), A::Error> {
-            while map.next_key::<String>()?.is_some() {
-                let raw: Box<serde_json::value::RawValue> = map.next_value()?;
-                if raw.get().len() as u64 > VALUE_BYTES {
-                    return Err(serde::de::Error::custom("state_v2_value_admission"));
-                }
-                strict_json::<T>(raw.get().as_bytes())
-                    .map_err(|_| serde::de::Error::custom("state_v2_ignored_field"))?;
-            }
-            Ok(())
-        }
-    }
-    impl<'de, T: DeserializeOwned + Serialize> serde::de::DeserializeSeed<'de> for Check<T> {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            de: D,
-        ) -> std::result::Result<(), D::Error> {
-            de.deserialize_map(self)
-        }
-    }
-    map.next_value_seed(Check::<T>(std::marker::PhantomData))
-}
-
-#[cfg(test)]
-mod alias_tests {
-    use super::*;
-    /// [format] inventory decodes and drops both retired family account
-    /// fields, whatever an earlier writer stored, and still refuses hidden keys.
-    #[test]
-    fn inventory_drops_retired_account_fields_but_refuses_hidden_keys() {
-        let pending = serde_json::json!({"v":"claude_account_request_set:v2","w":"A","members":{"m":1},
-            "member_requests":{"m":format!("AAAAAAAAAAE:{}","a".repeat(64))}});
-        for field in [
-            "claude_account_family_pending",
-            "claude_account_family_witnesses",
-        ] {
-            let raw =
-                serde_json::to_vec(&serde_json::json!({"files":{}, field:{"f":pending}})).unwrap();
-            assert_eq!(inventory(raw.as_slice()), Ok(()), "{field}");
-        }
-        assert!(
-            strict_json::<ScanIndex>(br#"{"files":{},"traversal":{"future_owed":true}}"#).is_err()
-        );
-    }
-
-    /// [format] v1 import inventory admits each leaf a shipped writer stored
-    /// and the ledger retired, and still refuses an unknown sibling beside it.
-    #[test]
-    fn inventory_admits_retired_leaves_and_refuses_unknown_siblings() {
-        let traversal =
-            serde_json::to_value(Some(crate::snapshots::tests::traversal_checkpoint())).unwrap();
-        let mut legacy_fork = traversal.clone();
-        legacy_fork["codex_parent_resolution_retry_required"] = true.into();
-        legacy_fork["counts"]["parent_unresolvable"] =
-            serde_json::json!({"counts": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]});
-        legacy_fork["counts"]["caps"] = serde_json::json!({
-            "boundary_overflow_events": 1,
-            "parent_signature_clear_events": 2,
-            "parent_ref_refusals": 3
-        });
-        let mut pace = traversal.clone();
-        pace["counts"]["listing_owed_pace_evicted"] = 2.into();
-        let mut hold = traversal.clone();
-        hold["counts"]["caps"] = serde_json::json!({"inventory_hold_keys_discarded": 3});
-        let mut residue = traversal;
-        residue["residue"] = serde_json::json!({
-            "index_keys": ["/tmp/rollout-a.jsonl"], "blocked_session_ids": ["session-a"]
-        });
-        let witness = serde_json::json!({
-            "census_window_end": "2026-01-01T00:00:00Z", "ownership_incomplete_file_count": 0,
-            "zero_snapshot_usage_evidence_count": 0, "dropped_usage_record_count": 0,
-            "codex_state_only_blocked_session_ids": ["session-a"]
-        });
-        let proof = serde_json::json!({"direction": {
-            "policy": [true, true, false, false, false], "context": "c".repeat(64),
-            "previous_context": null, "last_change_mask": 0
-        }});
-        for (field, value, parent) in [
-            ("upload_context_proof", proof, ""),
-            ("traversal", pace, "/counts"),
-            ("traversal", hold, "/counts/caps"),
-            ("traversal", residue, "/residue"),
-            ("scan_residue_witness", witness, ""),
-            ("traversal", legacy_fork, "/counts/caps"),
-        ] {
-            let mut root = serde_json::json!({"files": {}});
-            root[field] = value;
-            let raw = serde_json::to_vec(&root).unwrap();
-            assert_eq!(inventory(raw.as_slice()), Ok(()), "{field}{parent}");
-            root[field]
-                .pointer_mut(parent)
-                .and_then(serde_json::Value::as_object_mut)
-                .unwrap()
-                .insert("future_unknown".into(), 1.into());
-            let raw = serde_json::to_vec(&root).unwrap();
-            let refused = inventory(raw.as_slice());
-            assert_eq!(refused, Err(Pause::Unknown), "{field}{parent}");
-        }
-    }
-
-    /// [format] An older index holding a retired slot (the Desktop census
-    /// witness, the folder login ledger) still passes the import inventory:
-    /// the slot decodes and drops.
-    #[test]
-    fn inventory_accepts_the_retired_desktop_census_witness() {
-        for raw in [
-            br#"{"files":{},"claude_desktop_census_witness":{"completed_at_unix_seconds":1,"process_id":1,"inventory":"x"}}"#.as_slice(),
-            br#"{"files":{},"claude_folder_login_ledger":{"folder":{"fresh":true,"mixed":false,"login":"a","org":"o","matched":[7]}}}"#.as_slice(),
-        ] {
-            assert_eq!(inventory(raw), Ok(()));
-        }
-    }
-
-    /// [format] The original inventory drains retired census values while
-    /// guarding unknown fields in adjacent live records.
-    #[test]
-    fn inventory_drops_retired_census_shadow_and_checks_live_records() {
-        let mut original = serde_json::json!({
-            "files": {},
-            "claude_request_census_shadow": {"future": true},
-            "claude_request_census": {
-                "synthetic": {"v": 1, "fp": "a".repeat(64), "w": 7, "s": "empty"}
-            },
-        });
-        assert_eq!(inventory(original.to_string().as_bytes()), Ok(()));
-        original["claude_request_census"]["synthetic"]["future"] = true.into();
-        assert_eq!(
-            inventory(original.to_string().as_bytes()),
-            Err(Pause::Unknown)
-        );
-    }
-
-    /// [format] An older index holding the six retired Codex state-only
-    /// fields still passes the import inventory; each slot decodes and drops.
-    #[test]
-    fn inventory_accepts_the_retired_codex_state_only_fields() {
-        let root = serde_json::json!({
-            "files": {},
-            "codex_state_only_snapshot_fingerprints": {"session-a": "a".repeat(64)},
-            "codex_state_only_blocked_session_ids": ["session-a"],
-            "codex_state_only_blocked_by_file": {"/tmp/rollout-a.jsonl": ["session-a"]},
-            "codex_state_only_blocked_unattributed": ["session-b"],
-            "codex_state_only_blocked_legacy": ["session-c"],
-            "codex_state_only_blocked_attributed": true
-        });
-        let raw = serde_json::to_vec(&root).unwrap();
-        assert_eq!(inventory(raw.as_slice()), Ok(()));
     }
 }

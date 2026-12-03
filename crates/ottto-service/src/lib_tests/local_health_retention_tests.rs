@@ -182,11 +182,9 @@ fn missed_transition_batch_materializes_only_latest_polarities_before_one_status
                 br#"{"schema_version":65535,"generation":17,"files":{}}"#,
             )
             .unwrap();
-            assert!(
-                ScanIndex::load_for_snapshot_source_with_origin(&root, source, &scratch).is_err()
-            );
+            assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
             std::fs::write(&root, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-            ScanIndex::load_for_snapshot_source_with_origin(&root, source, &scratch).unwrap();
+            ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
         }
     }
     // Leave one pair blocked to check final posture in both directions.
@@ -195,10 +193,7 @@ fn missed_transition_batch_materializes_only_latest_polarities_before_one_status
         br#"{"schema_version":65535,"generation":17,"files":{}}"#,
     )
     .unwrap();
-    assert!(
-        ScanIndex::load_for_snapshot_source_with_origin(&root, SnapshotSource::Pi, &scratch)
-            .is_err()
-    );
+    assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, SnapshotSource::Pi).is_err());
     let status = daemon.status(TOKEN).unwrap();
     let events = status
         .local_health_events

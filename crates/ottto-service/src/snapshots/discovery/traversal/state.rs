@@ -427,20 +427,10 @@ impl ScanResidueWitness {
     }
 }
 
-/// Starts `source`'s pass: records it, and removes the retired record
-/// directory beside `index_path` when this process holds the state-directory
-/// lock.
+/// Record the start of a source's pass.
 #[cfg(unix)]
-pub(crate) fn begin_source_pass(
-    cache: &sampled_scan::SharedCache,
-    support_dir: &Path,
-    source: SnapshotSource,
-    index_path: &Path,
-) {
+pub(crate) fn begin_source_pass(cache: &sampled_scan::SharedCache, source: SnapshotSource) {
     cache.note_pass_begun(source);
-    if crate::locked_state_dir::held_for(support_dir).is_some() {
-        cache.remove_retired_records(source, index_path);
-    }
 }
 
 #[cfg(test)]

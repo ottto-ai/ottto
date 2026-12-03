@@ -448,6 +448,25 @@ fn later_observations_of_a_file_wait_for_their_request() {
     );
 }
 
+/// [behaviour] Only a positive, reconciled first-turn total proves a breakdown.
+#[test]
+fn opening_request_breakdown_requires_an_exact_first_turn() {
+    for (context_tokens, parts_reconcile, first_turn, expected) in [
+        (10, true, Some(10), true),
+        (10, true, Some(11), false),
+        (0, true, Some(0), false),
+        (10, true, None, false),
+        (10, false, Some(10), false),
+    ] {
+        let request = OpeningRequest {
+            context_tokens,
+            parts_reconcile,
+            ..OpeningRequest::default()
+        };
+        assert_eq!(request.has_first_turn_breakdown(first_turn), expected);
+    }
+}
+
 #[test]
 fn single_iteration_context_omits_unreconciled_first_request_parts() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-iteration");
@@ -698,6 +717,138 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
     let start = items[0].session_start.clone().expect("session_start");
     assert_eq!(start.start_parts_method, None);
     assert_eq!(start.opening_request_count, Some(2));
+}
+
+/// [behaviour] Footprint and token input rules use the same labels and row types.
+#[test]
+fn codex_prelude_classification_preserves_each_observers_rules() {
+    let message = |role: Option<&str>, first: &str, labels: Value| {
+        let content = if labels == json!([]) {
+            vec![]
+        } else {
+            vec![
+                json!({"type": first, "text": "abc"}),
+                json!({"type": "input_text", "text": "de"}),
+            ]
+        };
+        let mut payload = json!({"type": "message", "content": content,
+            "internal_chat_message_metadata_passthrough": {"content_item_kinds": labels}});
+        if let Some(role) = role {
+            payload["role"] = json!(role);
+        }
+        payload
+    };
+    let labels = || json!(["new.label", "hooks.additional_context"]);
+    let developer = message(Some("developer"), "input_text", labels());
+    let empty = message(Some("user"), "input_text", json!([]));
+    let misaligned = message(Some("user"), "input_text", json!(["new.label"]));
+    let mixed = message(Some("user"), "input_text", json!(["new.label", 7]));
+    let image = message(Some("user"), "input_image", labels());
+    let new_block = message(Some("user"), "new_block", labels());
+    let unknown_role = message(Some("unknown"), "input_text", labels());
+    let missing_role = message(None, "input_text", labels());
+    let assistant = message(Some("assistant"), "input_text", labels());
+    let response = |kind: &str| json!({"type": kind});
+    // Footprint: (closes, incomplete), (open harness, closed harness, hooks),
+    // callback count. Tokens: accepts open, (fences closed without/with a half).
+    for (payload, (closes, incomplete), (harness, late, hooks), callbacks, accepts, fences) in [
+        (developer, (false, false), (3, 3, 2), 2, true, [true; 2]),
+        (empty, (false, false), (0, 0, 0), 0, true, [true; 2]),
+        (misaligned, (false, true), (0, 0, 0), 0, false, [true; 2]),
+        (mixed, (false, true), (3, 3, 0), 0, false, [true; 2]),
+        (image, (false, true), (0, 3, 2), 1, false, [true; 2]),
+        (new_block, (false, false), (3, 3, 2), 2, false, [true; 2]),
+        (unknown_role, (true, false), (0, 0, 0), 0, false, [true; 2]),
+        (missing_role, (true, false), (0, 0, 0), 0, false, [true; 2]),
+        (assistant, (true, false), (0, 0, 0), 0, true, [false, true]),
+        (
+            response("reasoning"),
+            (true, false),
+            (0, 0, 0),
+            0,
+            true,
+            [false, true],
+        ),
+        (
+            response("additional_tools"),
+            (false, false),
+            (0, 0, 0),
+            0,
+            true,
+            [true; 2],
+        ),
+        (
+            response("function_call_output"),
+            (false, false),
+            (0, 0, 0),
+            0,
+            false,
+            [true, false],
+        ),
+        (
+            response("unknown"),
+            (false, false),
+            (0, 0, 0),
+            0,
+            false,
+            [true; 2],
+        ),
+        (json!({}), (false, false), (0, 0, 0), 0, false, [true; 2]),
+    ] {
+        let row = json!({"type": "response_item", "payload": payload});
+        let payload = &row["payload"];
+        for closed in [false, true] {
+            let mut parser = CodexPreludeParser::matching_only(MAX_CODEX_AGENTS_MD_BYTES);
+            if closed {
+                parser.observe(&json!({"type": "response_item", "payload": {"type": "reasoning"}}));
+            }
+            let mut seen = Vec::new();
+            parser.observe_with(&row, |kind, text| seen.push((kind, text.to_owned())));
+            let prelude = parser.finish();
+            assert_eq!(prelude.input_closed, closed || closes, "{row}");
+            assert_eq!(prelude.blocks_incomplete, !closed && incomplete, "{row}");
+            assert_eq!(
+                prelude.other_harness_chars,
+                if closed { late } else { harness },
+                "{row}"
+            );
+            assert_eq!(prelude.hook_chars, hooks, "{row}");
+            let all_blocks = [
+                (BlockKind::Other, "abc".to_owned()),
+                (BlockKind::Hooks, "de".to_owned()),
+            ];
+            let expected = &all_blocks[2 - if closed { 0 } else { callbacks }..];
+            assert_eq!(seen.as_slice(), expected, "{row}");
+            let (hook_bucket, other_bucket) = match (closed, callbacks) {
+                (false, 2) => (2, 3),
+                (false, 1) => (2, 0),
+                _ => (0, 0),
+            };
+            assert_eq!(
+                prelude.block_chars,
+                [0, 0, 0, 0, hook_bucket, 0, 0, other_bucket],
+                "{row}"
+            );
+
+            for (half, fence) in fences.into_iter().enumerate() {
+                let mut open = codex_tokens::Provisional {
+                    input_closed: closed,
+                    counting: true,
+                    ..Default::default()
+                };
+                if closed && half == 1 {
+                    open.pairing.ui = Some((10, 3));
+                }
+                codex_tokens_row(&mut open, Some("response_item"), payload, &row, None);
+                assert_eq!(open.input_closed, closed || (closes && accepts), "{row}");
+                assert_eq!(open.counting, closed || accepts, "{row}");
+                assert_eq!(open.pairing.fenced, closed && fence, "{row}");
+                let reason =
+                    (!closed && !accepts).then_some(codex_tokens::Reason::InputNotSupported);
+                assert_eq!(open.reason, reason, "{row}");
+            }
+        }
+    }
 }
 
 fn measured_codex_state(agents_md: &str, requests: usize) -> SessionStartState {

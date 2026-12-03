@@ -12,8 +12,6 @@ use crate::agent_status::apply_credential_metadata;
 use crate::agent_status::base_snapshot;
 use crate::agent_status::billing_identity_evidence_for;
 use crate::agent_status::blocked_claude_upkeep_status;
-#[cfg(test)]
-use crate::agent_status::bounded_claude_collection_timestamp;
 use crate::agent_status::bounded_claude_custom_descriptors;
 use crate::agent_status::claude_account_session_not_offered_capability;
 use crate::agent_status::claude_account_weekly_not_offered_capability;
@@ -40,8 +38,6 @@ use crate::agent_status::collect_claude_oauth_usage_with_credential;
 use crate::agent_status::collection_in_progress_status;
 use crate::agent_status::collection_paused_status;
 use crate::agent_status::current_unix_seconds;
-#[cfg(test)]
-use crate::agent_status::default_support_dir;
 use crate::agent_status::fresh_slot_status;
 use crate::agent_status::home_dir;
 use crate::agent_status::inherit_claude_slot_account_profile;
@@ -50,8 +46,6 @@ use crate::agent_status::normalize_plan_type;
 use crate::agent_status::parse_claude_auth_json;
 use crate::agent_status::paused_claude_refresh_status;
 use crate::agent_status::persist_one_claude_slot_collection_state;
-#[cfg(test)]
-use crate::agent_status::persist_one_claude_slot_collection_state_with;
 use crate::agent_status::prove_claude_token_owner;
 use crate::agent_status::provider_unavailable_status;
 use crate::agent_status::read_claude_cli_oauth_account;
@@ -69,14 +63,10 @@ use crate::agent_status::stable_claude_slot_credential;
 use crate::agent_status::stamp_claude_cli_account_identity;
 use crate::agent_status::supported_capability;
 use crate::agent_status::AgentAccountStatus;
-#[cfg(test)]
-use crate::agent_status::AgentDiagnosticSeverity;
 use crate::agent_status::AgentModelStatus;
 use crate::agent_status::AgentQuotaWindowFreshness;
 use crate::agent_status::AgentQuotaWindowScope;
 use crate::agent_status::AgentStatusCollectionMethod;
-#[cfg(test)]
-use crate::agent_status::AgentStatusDiagnostic;
 use crate::agent_status::AgentStatusSnapshot;
 use crate::agent_status::AgentStatusState;
 use crate::agent_status::BTreeSet;
@@ -87,8 +77,6 @@ use crate::agent_status::ClaudeConfigSlotCollectionStateV1;
 use crate::agent_status::ClaudeConfigSlotCollectionStatusV1;
 use crate::agent_status::ClaudeConfigSlotDescriptorV1;
 use crate::agent_status::ClaudeConfigSlotOwnership;
-#[cfg(test)]
-use crate::agent_status::ClaudeConfigSlotUpkeepResultV1;
 use crate::agent_status::ClaudeCredentialRead;
 use crate::agent_status::ClaudeLiveLogin;
 use crate::agent_status::ClaudeLocalLoginState;
@@ -103,8 +91,6 @@ use crate::agent_status::Digest;
 use crate::agent_status::FileClaudeConfigSlotSettingsStore;
 use crate::agent_status::OffsetDateTime;
 use crate::agent_status::ResolvedClaudeSlot;
-#[cfg(test)]
-use crate::agent_status::Rfc3339;
 use crate::agent_status::Sha256;
 use crate::agent_status::SourceKind;
 use crate::agent_status::Value;
@@ -199,10 +185,7 @@ pub(in crate::agent_status) enum ClaudeSlotCollectionStep {
     /// The pre-collection gate refused: no upkeep, read, usage call or refresh.
     PreGateRefused(ClaudeConfigSlotCollectionStatusV1),
     /// Upkeep held collection back, either blocked or paused on a Claude refresh.
-    UpkeepBlocked {
-        status: ClaudeConfigSlotCollectionStatusV1,
-        paused: bool,
-    },
+    UpkeepBlocked(ClaudeConfigSlotCollectionStatusV1),
     /// Resolution failed, or the post-resolution gate refused the login.
     Stopped(ClaudeConfigSlotCollectionStatusV1),
     /// The usage call ran and produced no snapshot.
@@ -327,8 +310,7 @@ pub(in crate::agent_status) fn collect_registered_claude_slot_step(
     if !upkeep.proceed_with_collection {
         claude_oauth_end_slot_run(slot_id);
         let result_observed_at = upkeep.result_observed_at.clone();
-        let paused = upkeep.paused_awaiting_claude_refresh;
-        let mut status = if paused {
+        let mut status = if upkeep.paused_awaiting_claude_refresh {
             paused_claude_refresh_status(slot_id, captured_at, upkeep.status)
         } else {
             blocked_claude_upkeep_status(slot_id, captured_at, upkeep.status)
@@ -336,7 +318,7 @@ pub(in crate::agent_status) fn collect_registered_claude_slot_step(
         retain_registered_claude_slot_binding(descriptor, owner.as_ref(), &mut status);
         append_claude_upkeep_result_receipt(&mut status, descriptor, result_observed_at);
         apply_claude_token_owner(&mut status, owner.as_ref());
-        return ClaudeSlotCollectionStep::UpkeepBlocked { status, paused };
+        return ClaudeSlotCollectionStep::UpkeepBlocked(status);
     }
     let resolved = match local {
         Some(local) => resolve_registered_claude_slot_from_local(local, owner.as_ref()),
@@ -460,7 +442,7 @@ pub(crate) fn collect_registered_claude_slot_status(
             let _ = persist_one_claude_slot_collection_state(slot_id, &status);
             status
         }
-        ClaudeSlotCollectionStep::UpkeepBlocked { status, .. }
+        ClaudeSlotCollectionStep::UpkeepBlocked(status)
         | ClaudeSlotCollectionStep::Stopped(status) => {
             let _ = persist_one_claude_slot_collection_state(slot_id, &status);
             status
@@ -570,355 +552,6 @@ pub(crate) fn verify_claude_local_identity(
         organization_identifier_hash: resolved.organization_identifier_hash,
         collection,
     })
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub(in crate::agent_status) enum ClaudeWorkerDiagnostic {
-    Observed(ClaudeConfigSlotUpkeepResultV1),
-    IdentityFailed(ClaudeLocalIdentityFailure),
-    ReconciliationRefused,
-    Reconciled,
-}
-
-#[cfg(test)]
-impl ClaudeWorkerDiagnostic {
-    pub(in crate::agent_status) fn code(self) -> &'static str {
-        use ClaudeConfigSlotUpkeepResultV1 as R;
-        match self {
-            Self::Observed(R::NotRequired) => "claude_slot_worker_not_required",
-            Self::Observed(R::RefreshDue) => "claude_slot_worker_refresh_due",
-            Self::Observed(R::Refreshed) => "claude_slot_worker_refreshed",
-            Self::Observed(R::UpkeepNotConsented) => "claude_slot_worker_upkeep_not_consented",
-            Self::Observed(R::CollectionPaused) => "claude_slot_worker_collection_paused",
-            Self::Observed(R::UpkeepDisabled) => "claude_slot_worker_upkeep_disabled",
-            Self::Observed(R::Backoff) => "claude_slot_worker_backoff",
-            Self::Observed(R::MissingBinary) => "claude_slot_worker_missing_binary",
-            Self::Observed(R::SpawnFailed) => "claude_slot_worker_spawn_failed",
-            Self::Observed(R::TimedOut) => "claude_slot_worker_timed_out",
-            Self::Observed(R::NonzeroExit) => "claude_slot_worker_nonzero_exit",
-            Self::Observed(R::CredentialUnreadable) => "claude_slot_worker_credential_unreadable",
-            Self::Observed(R::ExpiryUnchanged) => "claude_slot_worker_expiry_unchanged",
-            Self::Observed(R::ProbeFailed) => "claude_slot_worker_probe_failed",
-            Self::Observed(R::ReloginApproaching) => "claude_slot_worker_relogin_approaching",
-            Self::Observed(R::NeedsLogin) => "claude_slot_worker_needs_login",
-            Self::Observed(R::InProgress) => "claude_slot_worker_in_progress",
-            Self::IdentityFailed(ClaudeLocalIdentityFailure::IdentityUnknown) => {
-                "claude_slot_worker_identity_unknown"
-            }
-            Self::IdentityFailed(ClaudeLocalIdentityFailure::CredentialUnavailable) => {
-                "claude_slot_worker_identity_credential_unavailable"
-            }
-            Self::IdentityFailed(ClaudeLocalIdentityFailure::IdentityMismatch) => {
-                "claude_slot_worker_identity_mismatch"
-            }
-            Self::IdentityFailed(ClaudeLocalIdentityFailure::ConcurrentMutation) => {
-                "claude_slot_worker_identity_concurrent_mutation"
-            }
-            Self::ReconciliationRefused => "claude_slot_worker_reconciliation_refused",
-            Self::Reconciled => "claude_slot_worker_metadata_reconciled",
-        }
-    }
-}
-
-pub(in crate::agent_status) fn claude_worker_diagnostic_message(
-    code: &str,
-) -> Option<&'static str> {
-    Some(match code {
-        "claude_slot_worker_not_required" | "claude_slot_worker_relogin_approaching" => "The local worker observed valid access metadata; this does not establish saved-pair reconciliation or a quota check.",
-        "claude_slot_worker_refresh_due" | "claude_slot_worker_refreshed" | "claude_slot_worker_upkeep_not_consented" | "claude_slot_worker_collection_paused" | "claude_slot_worker_upkeep_disabled" | "claude_slot_worker_backoff" | "claude_slot_worker_missing_binary" | "claude_slot_worker_spawn_failed" | "claude_slot_worker_timed_out" | "claude_slot_worker_nonzero_exit" | "claude_slot_worker_credential_unreadable" | "claude_slot_worker_expiry_unchanged" | "claude_slot_worker_probe_failed" | "claude_slot_worker_needs_login" | "claude_slot_worker_in_progress" => "The local worker returned this upkeep outcome; no quota provider check, vendor-command attempt, or current limits observation is implied.",
-        "claude_slot_worker_identity_unknown" => "The local worker observed valid access metadata, but its exact-root identity was unknown; saved metadata was not reconciled.",
-        "claude_slot_worker_identity_credential_unavailable" => "The local worker observed valid access metadata, but the exact-root identity verifier found no usable credential; saved metadata was not reconciled.",
-        "claude_slot_worker_identity_mismatch" => "The local worker observed valid access metadata, but the exact-root identity verifier found conflicting identities; saved metadata was not reconciled.",
-        "claude_slot_worker_identity_concurrent_mutation" => "The local worker observed valid access metadata, but the exact-root identity changed during verification; saved metadata was not reconciled.",
-        "claude_slot_worker_reconciliation_refused" => "The local worker observed valid access metadata, but the same-fence proof or observation clocks did not permit saved metadata reconciliation.",
-        "claude_slot_worker_metadata_reconciled" => "The local worker reconciled verified same-root, same-pair access metadata; quota/check clocks and saved limits state were not refreshed.",
-        _ => return None,
-    })
-}
-
-#[cfg(test)]
-pub(in crate::agent_status) fn append_claude_worker_diagnostic(
-    status: &mut ClaudeConfigSlotCollectionStatusV1,
-    diagnostic: ClaudeWorkerDiagnostic,
-    completed_at: &str,
-    now: OffsetDateTime,
-) -> Option<()> {
-    let completed = bounded_claude_collection_timestamp(Some(completed_at), now)?;
-    if status.quota_check_diagnostics.iter().any(|entry| {
-        claude_worker_diagnostic_message(&entry.code).is_some()
-            && bounded_claude_collection_timestamp(entry.observed_at.as_deref(), now)
-                .is_some_and(|at| at > completed)
-    }) {
-        return None;
-    }
-    let account = status.account_identifier_hash.as_ref()?.clone();
-    let organization = status.organization_identifier_hash.as_ref()?.clone();
-    if account.is_empty() || organization.is_empty() {
-        return None;
-    }
-    let code = diagnostic.code();
-    status
-        .quota_check_diagnostics
-        .retain(|entry| claude_worker_diagnostic_message(&entry.code).is_none());
-    status.quota_check_diagnostics.push(
-        AgentStatusDiagnostic::source(
-            code,
-            AgentDiagnosticSeverity::Info,
-            claude_worker_diagnostic_message(code)?,
-        )
-        .with_observed_at(Some(completed_at.to_string()))
-        .with_quota_binding(Some(account), Some(organization)),
-    );
-    Some(())
-}
-
-#[cfg(test)]
-pub(in crate::agent_status) fn claude_worker_receipt_status(
-    queued: &ClaudeConfigSlotDescriptorV1,
-    current: &ClaudeConfigSlotDescriptorV1,
-    diagnostic: ClaudeWorkerDiagnostic,
-    completed_at: &str,
-    now: OffsetDateTime,
-) -> Option<ClaudeConfigSlotCollectionStatusV1> {
-    let fence = crate::claude_upkeep::preclaim_descriptor(queued)?;
-    if crate::claude_upkeep::preclaim_descriptor(current).as_ref() != Some(&fence) {
-        return None;
-    }
-    let completed = bounded_claude_collection_timestamp(Some(completed_at), now)?;
-    if current
-        .collection
-        .observed_at
-        .as_deref()
-        .is_some_and(|at| bounded_claude_collection_timestamp(Some(at), completed).is_none())
-    {
-        return None;
-    }
-    let mut status = current.collection.clone();
-    append_claude_worker_diagnostic(&mut status, diagnostic, completed_at, now)?;
-    Some(status)
-}
-
-#[cfg(test)]
-pub(crate) fn record_registered_claude_worker_observation(
-    descriptor: &ClaudeConfigSlotDescriptorV1,
-    result: ClaudeConfigSlotUpkeepResultV1,
-) {
-    record_registered_claude_worker_diagnostic(
-        descriptor,
-        ClaudeWorkerDiagnostic::Observed(result),
-    );
-}
-
-#[cfg(test)]
-pub(in crate::agent_status) fn record_registered_claude_worker_diagnostic(
-    descriptor: &ClaudeConfigSlotDescriptorV1,
-    diagnostic: ClaudeWorkerDiagnostic,
-) {
-    let completed_at = crate::current_rfc3339_timestamp();
-    // A refused/unavailable publication remains unknown. Never recreate a
-    // removed slot or override consent/suppression merely to expose a reason.
-    let _ = FileClaudeConfigSlotSettingsStore::default().with_locked_status(|registry| {
-        if !crate::claude_upkeep::registered_slot_publication_allowed(
-            registry,
-            descriptor,
-            &default_support_dir(),
-        ) {
-            return;
-        }
-        let Some(current) = registry
-            .managed_slots
-            .iter()
-            .chain(&registry.external_slots)
-            .find(|slot| slot.slot_id == descriptor.slot_id)
-        else {
-            return;
-        };
-        let _ = persist_one_claude_slot_collection_state_with(&descriptor.slot_id, |previous| {
-            let mut current = current.clone();
-            current.collection = previous?.clone();
-            claude_worker_receipt_status(
-                descriptor,
-                &current,
-                diagnostic,
-                &completed_at,
-                OffsetDateTime::now_utc(),
-            )
-        });
-    });
-}
-
-/// A worker can find already-valid access after a login/refresh while the
-/// foreground still gates on the old saved deadline. Reconcile only through
-/// the existing exact-root identity verifier and collection-state owner.
-#[cfg(test)]
-pub(crate) fn reconcile_registered_claude_valid_access(
-    descriptor: &ClaudeConfigSlotDescriptorV1,
-    upkeep: &ottto_protocol::ClaudeConfigSlotUpkeepStatusV1,
-) -> bool {
-    let now = OffsetDateTime::now_utc();
-    if !valid_access_reconciliation_due(descriptor, upkeep, now) {
-        record_registered_claude_worker_observation(descriptor, upkeep.result);
-        return false;
-    }
-    let Ok(registry) = FileClaudeConfigSlotSettingsStore::default().load() else {
-        return false;
-    };
-    if !crate::claude_upkeep::registered_slot_publication_allowed(
-        &registry,
-        descriptor,
-        &default_support_dir(),
-    ) {
-        return false;
-    }
-    let Some(config_dir) = descriptor.config_dir.as_deref() else {
-        return false;
-    };
-    let observed_at = crate::current_rfc3339_timestamp();
-    let proof = match verify_claude_local_identity(&descriptor.slot_id, config_dir, &observed_at) {
-        Ok(proof) => proof,
-        Err(reason) => {
-            record_registered_claude_worker_diagnostic(
-                descriptor,
-                ClaudeWorkerDiagnostic::IdentityFailed(reason),
-            );
-            return false;
-        }
-    };
-    let completed_at = crate::current_rfc3339_timestamp();
-    FileClaudeConfigSlotSettingsStore::default()
-        .with_locked_status(|registry| {
-            if !crate::claude_upkeep::registered_slot_publication_allowed(
-                registry,
-                descriptor,
-                &default_support_dir(),
-            ) {
-                return false;
-            }
-            let Some(current) = registry
-                .managed_slots
-                .iter()
-                .chain(&registry.external_slots)
-                .find(|slot| slot.slot_id == descriptor.slot_id)
-            else {
-                return false;
-            };
-            // Compare the collection fence under its existing transaction lock,
-            // not against an annotation that a concurrent collector can replace.
-            let mut metadata_reconciled = false;
-            persist_one_claude_slot_collection_state_with(&descriptor.slot_id, |previous| {
-                let mut current = current.clone();
-                current.collection = previous?.clone();
-                if let Some(status) = reconciled_valid_access_status_with_worker_receipt(
-                    descriptor,
-                    &current,
-                    upkeep,
-                    &proof,
-                    &completed_at,
-                    OffsetDateTime::now_utc(),
-                ) {
-                    metadata_reconciled = true;
-                    Some(status)
-                } else {
-                    claude_worker_receipt_status(
-                        descriptor,
-                        &current,
-                        ClaudeWorkerDiagnostic::ReconciliationRefused,
-                        &completed_at,
-                        OffsetDateTime::now_utc(),
-                    )
-                }
-            })
-            .map(|changed| changed && metadata_reconciled)
-            .unwrap_or(false)
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(test)]
-pub(in crate::agent_status) fn valid_access_reconciliation_due(
-    descriptor: &ClaudeConfigSlotDescriptorV1,
-    upkeep: &ottto_protocol::ClaudeConfigSlotUpkeepStatusV1,
-    now: OffsetDateTime,
-) -> bool {
-    matches!(
-        upkeep.result,
-        ClaudeConfigSlotUpkeepResultV1::NotRequired
-            | ClaudeConfigSlotUpkeepResultV1::ReloginApproaching
-    ) && upkeep.attempted_at.is_none()
-        && descriptor
-            .collection
-            .access_expires_at
-            .as_deref()
-            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
-            .is_some_and(|expiry| expiry <= now)
-        && upkeep
-            .due_access_expires_at
-            .as_deref()
-            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
-            .is_some_and(|expiry| expiry > now)
-}
-
-#[cfg(test)]
-pub(in crate::agent_status) fn reconciled_valid_access_status(
-    queued: &ClaudeConfigSlotDescriptorV1,
-    current: &ClaudeConfigSlotDescriptorV1,
-    upkeep: &ottto_protocol::ClaudeConfigSlotUpkeepStatusV1,
-    proof: &ClaudeLocalIdentityProof,
-    completed_at: &str,
-    now: OffsetDateTime,
-) -> Option<ClaudeConfigSlotCollectionStatusV1> {
-    let fence = crate::claude_upkeep::preclaim_descriptor(queued)?;
-    let completed = bounded_claude_collection_timestamp(Some(completed_at), now)?;
-    if crate::claude_upkeep::preclaim_descriptor(current).as_ref() != Some(&fence)
-        || !valid_access_reconciliation_due(queued, upkeep, now)
-        || bounded_claude_collection_timestamp(proof.collection.observed_at.as_deref(), completed)
-            .is_none()
-        || current
-            .collection
-            .observed_at
-            .as_deref()
-            .is_some_and(|at| bounded_claude_collection_timestamp(Some(at), completed).is_none())
-        || current.collection.account_identifier_hash.as_deref()
-            != Some(proof.account_identifier_hash.as_str())
-        || current.collection.organization_identifier_hash.as_deref()
-            != Some(proof.organization_identifier_hash.as_str())
-        || proof.collection.access_expires_at != upkeep.due_access_expires_at
-        || proof.collection.relogin_required_at != upkeep.refresh_token_expires_at
-    {
-        return None;
-    }
-    // This is a real local identity observation, not a quota read or an upkeep
-    // command. Preserve every meter/check clock and unavailable state until the
-    // ordinary collector obtains its own exact-pair outcome.
-    let mut status = current.collection.clone();
-    status.observed_at = Some(completed_at.to_string());
-    status.access_expires_at = proof.collection.access_expires_at.clone();
-    status.relogin_required_at = proof.collection.relogin_required_at.clone();
-    status.upkeep = Some(upkeep.clone());
-    Some(status)
-}
-
-#[cfg(test)]
-pub(in crate::agent_status) fn reconciled_valid_access_status_with_worker_receipt(
-    queued: &ClaudeConfigSlotDescriptorV1,
-    current: &ClaudeConfigSlotDescriptorV1,
-    upkeep: &ottto_protocol::ClaudeConfigSlotUpkeepStatusV1,
-    proof: &ClaudeLocalIdentityProof,
-    completed_at: &str,
-    now: OffsetDateTime,
-) -> Option<ClaudeConfigSlotCollectionStatusV1> {
-    let mut status =
-        reconciled_valid_access_status(queued, current, upkeep, proof, completed_at, now)?;
-    // A superseded diagnostic must never become a new access-recovery gate.
-    // Keep a newer local receipt while accepting the original metadata proof.
-    let _ = append_claude_worker_diagnostic(
-        &mut status,
-        ClaudeWorkerDiagnostic::Reconciled,
-        completed_at,
-        now,
-    );
-    Some(status)
 }
 
 /// One local observation of an exact slot: its `.claude.json` identity, the

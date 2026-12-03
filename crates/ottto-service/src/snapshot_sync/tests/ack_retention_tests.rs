@@ -8,8 +8,6 @@ struct AckFixture {
     namespace: String,
     item: SnapshotItem,
     identity: serde_json::Value,
-    /// The ledger is the route's native progress rows.
-    native: bool,
 }
 
 impl AckFixture {
@@ -19,10 +17,6 @@ impl AckFixture {
 
     /// The fixture with its ledger on the graph route's native progress.
     fn native(committed_ack: bool) -> Self {
-        Self::with_progress(committed_ack, true)
-    }
-
-    fn with_progress(committed_ack: bool, native: bool) -> Self {
         let scratch = crate::test_scratch::ScratchDir::canonical("upload-ack-retention");
         let sources = scratch.join("sources");
         std::fs::create_dir_all(&sources).unwrap();
@@ -31,7 +25,6 @@ impl AckFixture {
         let scan = Self::scan(&sources, &mut index);
         assert_eq!(scan.snapshots.len(), 1);
         let item = scan.snapshots[0].clone();
-        let progress_path = scratch.join("progress.json");
         let namespace = "c".repeat(64);
         let mut progress = SnapshotUploadProgress::new(
             namespace.clone(),
@@ -57,11 +50,7 @@ impl AckFixture {
             &namespace,
         );
         index.save_fixture(&index_path).unwrap();
-        let (progress_path, mut progress) = if native {
-            super::routed_progress(&index, &index_path, progress)
-        } else {
-            (progress_path, progress)
-        };
+        let (progress_path, mut progress) = super::routed_progress(&index, &index_path, progress);
         progress.save(&progress_path).unwrap();
         let identity = serde_json::to_value(&index).unwrap();
         Self {
@@ -72,7 +61,6 @@ impl AckFixture {
             namespace,
             item,
             identity,
-            native,
         }
     }
 
@@ -98,11 +86,8 @@ impl AckFixture {
     fn load(&self) -> (ScanIndex, SnapshotUploadProgress) {
         let index = ScanIndex::load(&self.index_path).unwrap();
         let witness = snapshot_quarantine_witness(SnapshotSource::ClaudeCode);
-        let mut progress = if self.native {
-            super::load_routed_progress(&index, &self.index_path, &self.namespace, witness)
-        } else {
-            SnapshotUploadProgress::load(&self.progress_path, &self.namespace, witness).unwrap()
-        };
+        let mut progress =
+            super::load_routed_progress(&index, &self.index_path, &self.namespace, witness);
         progress.configure_ack_capacity(&index);
         (index, progress)
     }
@@ -2029,15 +2014,6 @@ fn production_ack_retirement_cannot_apply_a_plain_set() {
     assert_eq!(minted_by, BTreeSet::from(["stage_selected_ack_retirement"]));
 }
 
-// Frozen legacy bytes for size/encoder fixtures; native ACKs use routed_progress.
-fn bound_progress(progress_path: &Path, namespace: &str) -> SnapshotUploadProgress {
-    let mut progress = SnapshotUploadProgress::new(
-        namespace.into(),
-        snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-    );
-    progress.save_legacy_fixture(progress_path).unwrap();
-    progress
-}
 /// [money] v2 db first crash retires only the committed exact handoff.
 #[test]
 fn v2_db_first_crash_retires_only_the_committed_exact_handoff() {
@@ -2254,18 +2230,9 @@ fn published_v2_partial_checkpoint_reuses_progress_owner_through_atomic_save() {
         std::fs::create_dir_all(&parent).unwrap();
         let index_path = parent.join("claude_code-partial-scan-index.json");
         let progress_path = snapshot_upload_progress_path(&index_path);
-        let mut progress = SnapshotUploadProgress::new(
-            f.namespace.clone(),
-            snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
-        );
-        progress.save_legacy_fixture(&progress_path).unwrap();
-        let committed = crate::snapshots::publish_state_v2_for_test(
-            &scanned,
-            &index_path,
-            &std::fs::read(&progress_path).unwrap(),
-        );
+        let committed = crate::snapshots::publish_state_v2_for_test(&scanned, &index_path);
         let mut working = committed.clone();
-        // The routed progress: the rows its first load imports.
+        // The routed progress: the rows its first load commits.
         let load = || {
             SnapshotUploadProgress::load_for_index(
                 &committed,
@@ -2276,7 +2243,7 @@ fn published_v2_partial_checkpoint_reuses_progress_owner_through_atomic_save() {
             )
             .unwrap()
         };
-        progress = load();
+        let mut progress = load();
         // Two exact sibling ACKs followed by a real uploader stop. No file
         // publication changes: the activation/staging guard stays intact.
         let upload = |items: &[SnapshotItem],
@@ -2386,79 +2353,4 @@ fn published_v2_partial_checkpoint_reuses_progress_owner_through_atomic_save() {
         assert!(progress.accepted_body_witnesses.is_empty());
         assert!(load().accepted_fingerprints.is_empty());
     }
-}
-
-/// Progress bytes (SHA-256) after each save in the test below, written as
-/// compact JSON.
-const ACK_SAVE_BYTES: [&str; 2] = [
-    "3cb0d1c2f50044d3f7c741074b0e157bc06fe1717de0c5e4e09ed42e14d67728",
-    "0ad339132c749dcc24faf3cdc23ba5804ab6503e27cbc37d953bbd15aab199fc",
-];
-/// The same two progress saves (SHA-256) as the earlier pretty-printed build
-/// wrote them, before the save kept one copy of the progress.
-const PRETTY_PROGRESS_BYTES: [&str; 2] = [
-    "07fdf151c88756a84cca98ad56e500c6474b1ea7be5b64d2ee7db34fa2a6e159",
-    "c6b59ea619ee3df020bfd475619a4bd4182b3a67c1a9bbba7eb6f8e92422e3c5",
-];
-/// [money] The frozen legacy ACK encoder writes stable progress bytes through its
-/// compare-and-swap decode path, and the compact progress holds the same
-/// ledger the pretty build wrote: printed pretty again, it is byte-identical.
-#[test]
-fn ack_bound_saves_keep_exact_progress_bytes() {
-    let scratch = crate::test_scratch::ScratchDir::new("v2-ack-save-bytes");
-    let path = scratch.join("progress");
-    let mut progress = bound_progress(&path, &"a".repeat(64));
-    let mut hashes = Vec::new();
-    let mut pretty = Vec::new();
-    let sha = |bytes: &[u8]| crate::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
-    for round in 0..2_u8 {
-        let key = format!("{round:064x}");
-        progress.record_body(&key, &"b".repeat(64));
-        let text = "quote \" slash \\ newline \n tab \t é ☃ \u{1}";
-        let state = serde_json::json!({"text": text, "n": [round, 1.5, -2], "z": null});
-        progress.accepted_cache_states.insert(key.clone(), state);
-        progress.accepted_cache_heads.insert(key, "c".repeat(64));
-        progress.save_legacy_fixture(&path).unwrap();
-        let saved = std::fs::read(&path).unwrap();
-        let ledger: SnapshotUploadProgress = serde_json::from_slice(&saved).unwrap();
-        pretty.push(sha(&serde_json::to_vec_pretty(&ledger).unwrap()));
-        hashes.push(sha(&saved));
-    }
-    assert_eq!(hashes, ACK_SAVE_BYTES);
-    assert_eq!(pretty, PRETTY_PROGRESS_BYTES);
-}
-
-/// Frozen legacy encoder: allocator peak of a ~5 MiB progress, per
-/// progress byte. Requested bytes with realloc overlap; not resident memory.
-#[test]
-fn ack_bound_save_allocation_peak_per_progress_byte() {
-    let scratch = crate::test_scratch::ScratchDir::new("v2-ack-save-peak");
-    let path = scratch.join("progress");
-    let mut progress = bound_progress(&path, &"a".repeat(64));
-    let text = "line\n\"quoted\" ".repeat(128);
-    for n in 0..2048 {
-        let state = serde_json::json!({ "text": &text });
-        progress
-            .accepted_cache_states
-            .insert(format!("{n:064x}"), state);
-        progress
-            .accepted_cache_heads
-            .insert(format!("{n:064x}"), "c".repeat(64));
-    }
-    progress.save_legacy_fixture(&path).unwrap();
-    let size = std::fs::metadata(&path).unwrap().len() as usize;
-    let (_, peak) =
-        crate::retry_allocation_probe::measure(|| progress.save_legacy_fixture(&path).unwrap());
-    let requested = peak.requested_peak as f64 / size as f64;
-    let overlap = peak.requested_peak_with_overlap as f64 / size as f64;
-    eprintln!(
-        "progress_save_allocation bytes={size} requested_peak={} with_overlap={} \
-         ratio={requested:.2}/{overlap:.2}",
-        peak.requested_peak, peak.requested_peak_with_overlap
-    );
-    // Linux CI on this fixture: 6.39/7.24 before one-copy saves, 3.39/4.24 after.
-    assert!(
-        requested < 3.6 && overlap < 4.5,
-        "{requested:.2}/{overlap:.2}"
-    );
 }

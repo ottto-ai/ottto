@@ -1,10 +1,7 @@
 //! The daemon's held state-directory lock, reachable from the library.
 //!
 //! `serve` and `serve-xpc` take the `StateDirLock` before anything else
-//! and hand it here, where it stays for the life of the process. Writers of
-//! daemon-owned caches that must never have a second writer (the
-//! durable-tail store) ask for it with [`held_for`]; a process that does not
-//! hold it (a CLI command, a test) gets `None` and writes nothing.
+//! and hand it here, where it stays for the life of the process.
 //!
 //! Dropping the state-directory lock unlocks it. The holder here is a process
 //! static, never dropped, so the lock is released at process exit (or crash)
@@ -53,19 +50,6 @@ static PROCESS: OnceLock<LockedStateDir> = OnceLock::new();
 /// first; a later call keeps the first holder.
 pub fn hold_for_process(locked: LockedStateDir) -> &'static LockedStateDir {
     PROCESS.get_or_init(|| locked)
-}
-
-/// The lock this process holds on the state directory containing `path`,
-/// if it is the daemon and `path` is inside the directory it locked.
-pub(crate) fn held_for(path: &Path) -> Option<&'static LockedStateDir> {
-    if let Some(locked) = PROCESS.get().filter(|locked| path.starts_with(&locked.dir)) {
-        return Some(locked);
-    }
-    #[cfg(test)]
-    if let Some(locked) = test_locks::held_for(path) {
-        return Some(locked);
-    }
-    None
 }
 
 /// An exclusive `flock` on an open file, unlocked (`LOCK_UN`) on drop before
@@ -377,24 +361,11 @@ pub(crate) mod small_file_mode {
 pub(crate) mod test_locks {
     use super::LockedStateDir;
     use std::path::Path;
-    use std::sync::Mutex;
-
-    static HELD: Mutex<Vec<&'static LockedStateDir>> = Mutex::new(Vec::new());
 
     pub(crate) fn hold(dir: &Path) -> &'static LockedStateDir {
-        let locked: &'static LockedStateDir = Box::leak(Box::new(
+        Box::leak(Box::new(
             LockedStateDir::acquire(dir).expect("scratch state dir lock"),
-        ));
-        HELD.lock().unwrap().push(locked);
-        locked
-    }
-
-    pub(super) fn held_for(path: &Path) -> Option<&'static LockedStateDir> {
-        HELD.lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .find(|locked| path.starts_with(&locked.dir))
+        ))
     }
 }
 

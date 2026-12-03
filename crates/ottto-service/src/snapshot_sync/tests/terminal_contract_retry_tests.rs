@@ -4,7 +4,7 @@ use crate::snapshots::terminal_contract_retry::with_contract;
 #[test]
 fn terminal_contract_v1_to_v2_one_paced_attempt_then_terminal_on_failure() {
     let scratch = crate::test_scratch::ScratchDir::new("terminal-contract-progress");
-    let path = scratch.join("progress.json");
+    let path = snapshot_upload_progress_path(&scratch.join("index.json"));
     let fingerprint = "a".repeat(64);
     let body = "b".repeat(64);
     let mut progress = test_upload_progress();
@@ -15,7 +15,7 @@ fn terminal_contract_v1_to_v2_one_paced_attempt_then_terminal_on_failure() {
     let stale_index = progress.quarantined_fingerprints.clone();
     let namespace = progress.destination_namespace_hash.clone();
     let mut same_version =
-        SnapshotUploadProgress::load(&path, &namespace, test_quarantine_witness()).unwrap();
+        SnapshotUploadProgress::load_fixture(&path, &namespace, test_quarantine_witness()).unwrap();
     assert!(!same_version.prepare_quarantine_retries(&stale_index));
     assert_eq!(same_version.quarantined_fingerprints, stale_index);
     with_contract(2, || {
@@ -23,7 +23,8 @@ fn terminal_contract_v1_to_v2_one_paced_attempt_then_terminal_on_failure() {
         let mut witness = test_quarantine_witness();
         witness.collector_version = "synthetic-v2".into();
         let before = current_unix_seconds();
-        let mut loaded = SnapshotUploadProgress::load(&path, &namespace, witness.clone()).unwrap();
+        let mut loaded =
+            SnapshotUploadProgress::load_fixture(&path, &namespace, witness.clone()).unwrap();
         let record = &loaded.quarantined_fingerprints[&fingerprint];
         assert_eq!(record.reconstruction_contract, 2);
         assert_eq!(
@@ -39,7 +40,7 @@ fn terminal_contract_v1_to_v2_one_paced_attempt_then_terminal_on_failure() {
         assert!(loaded.active_quarantine_retries.is_empty());
         loaded.save_fixture(&path).unwrap();
         let record = loaded.quarantined_fingerprints[&fingerprint].clone();
-        loaded = SnapshotUploadProgress::load(&path, &namespace, witness.clone()).unwrap();
+        loaded = SnapshotUploadProgress::load_fixture(&path, &namespace, witness.clone()).unwrap();
         assert!(!loaded.prepare_quarantine_retries(&stale_index));
         assert_eq!(loaded.quarantined_fingerprints[&fingerprint], record);
         loaded
@@ -68,7 +69,8 @@ fn terminal_contract_v1_to_v2_one_paced_attempt_then_terminal_on_failure() {
         assert_eq!(terminal.retry_after_unix_seconds, 0);
         loaded.save_fixture(&path).unwrap();
         for _ in 0..3 {
-            loaded = SnapshotUploadProgress::load(&path, &namespace, witness.clone()).unwrap();
+            loaded =
+                SnapshotUploadProgress::load_fixture(&path, &namespace, witness.clone()).unwrap();
             assert!(!loaded.prepare_quarantine_retries(&stale_index));
             assert!(loaded.active_quarantine_retries.is_empty());
         }
@@ -115,7 +117,7 @@ fn terminal_contract_current_and_future_versions_and_superseded_never_rearm() {
 #[test]
 fn terminal_contract_permanent_refusal_keeps_its_existing_gate() {
     let scratch = crate::test_scratch::ScratchDir::new("terminal-contract-permanent");
-    let path = scratch.join("progress.json");
+    let path = snapshot_upload_progress_path(&scratch.join("index.json"));
     let fingerprint = "a".repeat(64);
     let body = "b".repeat(64);
     let mut progress = test_upload_progress();
@@ -129,7 +131,8 @@ fn terminal_contract_permanent_refusal_keeps_its_existing_gate() {
             progress.active_quarantine_witness.as_ref(),
         );
         let mut loaded =
-            SnapshotUploadProgress::load(&path, &namespace, test_quarantine_witness()).unwrap();
+            SnapshotUploadProgress::load_fixture(&path, &namespace, test_quarantine_witness())
+                .unwrap();
         assert_eq!(
             loaded.quarantined_fingerprints[&fingerprint].disposition,
             SnapshotQuarantineDisposition::UnprovenTerminal
@@ -187,7 +190,7 @@ impl RetainedRetryFixture {
     fn new() -> Self {
         let scratch = crate::test_scratch::ScratchDir::new("terminal-contract-retained");
         let index_path = scratch.join("index.json");
-        let progress_path = scratch.join("progress.json");
+        let progress_path = snapshot_upload_progress_path(&index_path);
         let namespace = "c".repeat(64);
         let mut progress = SnapshotUploadProgress::new(
             namespace.clone(),
@@ -209,7 +212,6 @@ impl RetainedRetryFixture {
             "usage_accounting_authority_downgrade",
         );
         progress.historical_replay_generation = Some("retained-replay".into());
-        progress.save_fixture(&progress_path).unwrap();
         let progress_guard = serde_json::to_value(&progress).unwrap();
         let mut index = ScanIndex::default();
         for fingerprint in [held_fingerprint(), retained_ack(), retained_refusal()] {
@@ -235,6 +237,8 @@ impl RetainedRetryFixture {
             &index_path,
             &serde_json::to_vec(&index_guard).unwrap(),
         );
+        // The graph is published first; the ledger becomes its route's rows.
+        progress.save_fixture(&progress_path).unwrap();
         Self {
             scratch,
             index_path,
@@ -249,11 +253,10 @@ impl RetainedRetryFixture {
         let index = ScanIndex::load_for_snapshot_source_with_origin(
             &self.index_path,
             SnapshotSource::ClaudeCode,
-            self.scratch.as_ref(),
         )
         .unwrap()
         .0;
-        let progress = SnapshotUploadProgress::load(
+        let progress = SnapshotUploadProgress::load_fixture(
             &self.progress_path,
             &self.namespace,
             snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
@@ -300,7 +303,7 @@ impl RetainedRetryFixture {
                 "retained progress {field}"
             );
         }
-        assert!(self.index_path.exists() && self.progress_path.exists());
+        assert!(self.index_path.exists() && progress.rows.is_some());
         assert_eq!(
             std::fs::read_dir(self.scratch.as_ref())
                 .unwrap()
@@ -752,18 +755,16 @@ fn terminal_contract_stale_index_and_same_generation_cas_keep_maximum_claim() {
             index.quarantined_snapshot_fingerprints[&fixture.fingerprint].contract_retry_claims,
             Some(2)
         );
-        // Older records embedded in a current generation cannot lower either
-        // CAS, including an index copy from before this contract version.
+        // Older records embedded in a current generation cannot lower the
+        // index CAS, including an index copy from before this contract
+        // version. Upload progress keeps its rows' own records.
         for old_version in [2, 1] {
             let mut old = stale[&fixture.fingerprint].clone();
             old.reconstruction_contract = old_version;
             index
                 .quarantined_snapshot_fingerprints
-                .insert(fixture.fingerprint.clone(), old.clone());
-            index.save_fixture(&fixture.retained.index_path).unwrap();
-            progress
-                .quarantined_fingerprints
                 .insert(fixture.fingerprint.clone(), old);
+            index.save_fixture(&fixture.retained.index_path).unwrap();
             progress
                 .save_fixture(&fixture.retained.progress_path)
                 .unwrap();
@@ -799,32 +800,38 @@ fn terminal_contract_malformed_claims_exhaust_without_reset_or_opaque_hold() {
     ] {
         for repair in [false, true] {
             let fixture = RetainedRetryFixture::new();
-            for (path, field) in [
-                (&fixture.index_path, "quarantined_snapshot_fingerprints"),
-                (&fixture.progress_path, "quarantined_fingerprints"),
+            let path = &fixture.index_path;
+            for field in [
+                "quarantined_snapshot_fingerprints",
+                "quarantined_fingerprints",
             ] {
-                let mut wire: serde_json::Value = if field == "quarantined_snapshot_fingerprints" {
-                    serde_json::to_value(ScanIndex::load(path).unwrap()).unwrap()
-                } else {
-                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+                let damage = |wire: &mut serde_json::Value| {
+                    let record = &mut wire[field][held_fingerprint()];
+                    record["contract_retry_claims"] = bad.clone();
+                    record["disposition"] = serde_json::json!("retry_pending");
+                    record["failed_reconstruction_count"] =
+                        serde_json::json!(MAX_SNAPSHOT_RECONSTRUCTION_FAILURES - 1);
+                    record["retry_after_unix_seconds"] =
+                        serde_json::json!(quarantine_retry_after(&held_fingerprint()));
+                    if repair && field == "quarantined_snapshot_fingerprints" {
+                        record["failed_reconstruction_count"] = serde_json::Value::Null;
+                    }
                 };
-                let record = &mut wire[field][held_fingerprint()];
-                record["contract_retry_claims"] = bad.clone();
-                record["disposition"] = serde_json::json!("retry_pending");
-                record["failed_reconstruction_count"] =
-                    serde_json::json!(MAX_SNAPSHOT_RECONSTRUCTION_FAILURES - 1);
-                record["retry_after_unix_seconds"] =
-                    serde_json::json!(quarantine_retry_after(&held_fingerprint()));
-                if repair && field == "quarantined_snapshot_fingerprints" {
-                    record["failed_reconstruction_count"] = serde_json::Value::Null;
-                }
                 if field == "quarantined_snapshot_fingerprints" {
+                    let mut wire = serde_json::to_value(ScanIndex::load(path).unwrap()).unwrap();
+                    damage(&mut wire);
                     crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
                         path,
                         &serde_json::to_vec(&wire).unwrap(),
                     );
                 } else {
-                    std::fs::write(path, serde_json::to_vec(&wire).unwrap()).unwrap();
+                    // The ledger row decodes the record with the same codec.
+                    let index = ScanIndex::load(path).unwrap();
+                    crate::snapshots::state_v2::edit_progress_rows_for_test(
+                        path,
+                        &index,
+                        |_, _, ledger| damage(ledger),
+                    );
                 }
             }
             let (mut index, mut progress) = fixture.load();

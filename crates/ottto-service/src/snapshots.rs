@@ -151,11 +151,10 @@ pub(crate) mod claude_request_census;
 pub(crate) mod claude_request_identity;
 pub(crate) mod claude_request_money;
 pub(crate) mod claude_telemetry_retention;
+pub(crate) mod scan_index_health;
 mod scan_index_integration;
 pub(crate) mod scan_index_persistence;
 pub(crate) mod state_v2;
-use scan_index_integration::read_scan_index_representation;
-pub(crate) mod scan_index_health;
 #[cfg(test)]
 pub(crate) use tests::claude_request_account_mixed_fixture;
 #[cfg(test)]
@@ -374,8 +373,7 @@ pub(crate) use wire::{
     declares_usage_decrease_hold_ack, CLAUDE_ACCOUNT_WITHHELD_INCOMPLETE_REQUEST_EVIDENCE,
     CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS, CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS,
     MAX_SEMANTIC_ENVELOPE_BYTES, MAX_SESSION_ARTIFACT_VALUE_CHARS, MAX_SNAPSHOT_BATCH_WIRE_BYTES,
-    MAX_SNAPSHOT_ITEM_CLEAR_WIRE_BYTES, MAX_SNAPSHOT_ITEM_WIRE_BYTES,
-    MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
+    MAX_SNAPSHOT_ITEM_WIRE_BYTES, MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
     SNAPSHOT_REVISION_V2_CONTRACT_VERSION, SNAPSHOT_SEMANTIC_CONTRACT_VERSION,
 };
 use wire::{
@@ -522,7 +520,6 @@ pub struct SnapshotSourceManifest {
 pub(crate) struct CensusStatus {
     pub pending_work: bool,
     pub retryable_problem: bool,
-    pub transport_reservation_refused: bool,
     pub state_loader_failed: bool,
     pub reconciliation_incomplete: bool,
     pub retry_attempt: u8,
@@ -1492,14 +1489,6 @@ fn sync_checkpoint_parent(path: &Path) -> Result<()> {
         .with_context(|| format!("sync checkpoint directory {}", parent.display()))
 }
 
-fn unique_checkpoint_sibling(path: &Path, kind: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    path.with_extension(format!("{kind}.{}.{nanos}.json", std::process::id()))
-}
-
 use scan_index::serde_lenient::{
     deserialize_lenient_claude_history_cutoff, deserialize_lenient_move_hold,
     deserialize_lenient_true, MALFORMED_CLAUDE_HISTORY_CUTOFF,
@@ -2014,7 +2003,7 @@ impl crate::heap_layout_bound::HeapLayoutBound for fn(&Value, &mut SnapshotAccum
 crate::heap_layout_bound::unit_enum!(true;
     CandidateDecision: Skip | Migrate | Parse | ReconcileLegacy;
     CandidateParseReason: TerminalDisposition | NewFile | AuthorityQuarantine
-        | BodyWitnessAdoption | UploadContext | ActivityOrQuarantineRetry | TranscriptChanged
+        | BodyWitnessAdoption | ActivityOrQuarantineRetry | TranscriptChanged
         | CodexCapture | UnknownOutcome | LegacyActivity | LegacyIdentity | Rearmed
         | SourceChanged | ForcedFamily;
     ClaudeCompactionKind: LegacySummary | CurrentBoundary;
@@ -2401,13 +2390,8 @@ mod state_v2_maintenance_lock_tests {
         let parent = root.join("snapshots/destinations").join("a".repeat(64));
         fs::create_dir_all(&parent).unwrap();
         let path = parent.join("claude_code-test-scan-index.json");
-        let progress = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 3,
-            "destination_namespace_hash": "a".repeat(64),
-        }))
-        .unwrap();
         // Native published custody: a live route with an open session.
-        let index = state_v2::money_test_support::publish(&ScanIndex::default(), &path, &progress);
+        let index = state_v2::money_test_support::publish(&ScanIndex::default(), &path);
         assert!(state_v2::published(&path).unwrap());
         let normal = CheckpointLock::acquire(&path).unwrap();
         let (entered, acquired) = std::sync::mpsc::channel();

@@ -647,13 +647,12 @@ pub(super) fn prepare_sync_source(
     result
 }
 
-/// Preserve main's progress admission before any v1 containment. Published
-/// custody must instead authenticate the route before progress can be renamed.
+/// Check progress lock admission before the first publication. Existing
+/// custody authenticates the route before progress is opened.
 pub(super) fn load_source_checkpoints(
     index_path: &Path,
     progress_path: &Path,
     source: SnapshotSource,
-    support_dir: &Path,
     destination: &str,
     witness: SnapshotQuarantineWitness,
 ) -> Result<(
@@ -668,14 +667,14 @@ pub(super) fn load_source_checkpoints(
         crate::snapshots::state_v2_pass_start();
     }
     if !custody {
-        // A busy progress owner refuses the pass before any v1 containment.
+        // A busy progress owner refuses the pass before first publication.
         drop(SnapshotProgressLock::acquire(progress_path)?);
     }
     let (index, origin) =
-        ScanIndex::load_for_snapshot_source_with_custody(index_path, source, support_dir, custody)?;
+        ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
     crate::snapshots::state_v2_before_collection(&index)?;
     index.require_persistence_available()?;
-    // A first import may publish during this load: progress follows the index.
+    // A fresh store may publish during this load: progress follows the index.
     let progress = SnapshotUploadProgress::load_for_index(
         &index,
         index_path,
@@ -917,7 +916,6 @@ pub(super) fn prepare_sync_source_inner(
         &index_path,
         &upload_progress_path,
         source,
-        support_dir,
         &upload_destination_namespace,
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
     )?;
@@ -928,7 +926,7 @@ pub(super) fn prepare_sync_source_inner(
         &scan_started_at,
         load_origin == crate::snapshots::ScanIndexLoadOrigin::Missing,
     )?;
-    // Missing-index import stays at generation zero until the first collection save.
+    // A fresh index stays at generation zero until the first collection save.
     // A restart after the anchor save must admit against that same census end.
     if index.generation == 0 {
         if let Some(anchor) = first_census_end {
@@ -969,16 +967,12 @@ pub(super) fn prepare_sync_source_inner(
     continuation::observe(source, &upload_context, upload_policy);
     activate_source_upload_context(source, upload_context, &mut index, &mut upload_progress);
     index.set_copy_prefix_base_upload_context(claude.then_some(base_upload_context));
-    index.note_upload_context_inputs(
-        source,
-        crate::snapshots::UploadContextInputs::new(
-            &policy_bytes,
-            checkpoint_namespace.as_deref(),
-            cache_observations_enabled,
-            claude,
-        ),
-        upload_policy,
-    );
+    index.note_upload_context_inputs(crate::snapshots::UploadContextInputs::new(
+        &policy_bytes,
+        checkpoint_namespace.as_deref(),
+        cache_observations_enabled,
+        claude,
+    ));
     // Read before this cycle's replay claims a generation in the upload
     // ledger: only a generation an earlier cycle left there is evidence.
     let prior_claude_history = (source == SnapshotSource::ClaudeCode).then(|| {
@@ -1145,7 +1139,7 @@ pub(super) fn prepare_sync_source_inner(
         request_identity_capture,
     );
     #[cfg(unix)]
-    crate::snapshots::begin_source_pass(&daemon.transcript_cache, support_dir, source, &index_path);
+    crate::snapshots::begin_source_pass(&daemon.transcript_cache, source);
     // A hint or listing request is a change: this pass walks.
     if !watcher_hints.paths.is_empty() {
         crate::snapshots::walk_idle::clear(source, "hint");

@@ -277,8 +277,6 @@ use claude::oauth_usage::CLAUDE_OAUTH_USAGE_RATE_LIMITED_USAGE_MESSAGE;
 use claude::oauth_usage::CLAUDE_SAVED_RESET_VARIANT_UNRECOGNIZED_CODE;
 use claude::oauth_usage::CLAUDE_SAVED_RESET_VARIANT_UNRECOGNIZED_MESSAGE;
 #[cfg(test)]
-use claude::selection::append_canonical_anchor_worker_receipts;
-#[cfg(test)]
 use claude::selection::apply_claude_anchor_continuity;
 use claude::selection::bounded_claude_custom_descriptors;
 #[cfg(test)]
@@ -332,22 +330,15 @@ use claude::slot_state::merge_claude_slot_collection_state;
 use claude::slot_state::merge_claude_slot_collection_state_at;
 use claude::slot_state::persist_claude_slot_collection_states;
 pub(crate) use claude::slot_state::persist_one_claude_slot_collection_state;
-#[cfg(test)]
-use claude::slot_state::persist_one_claude_slot_collection_state_with;
 use claude::slot_state::projected_claude_anchor_health;
 pub(crate) use claude::slot_state::prune_claude_slot_collection_state;
-#[cfg(test)]
-pub(crate) use claude::slot_state::publish_blocked_claude_slot_for_test;
 use claude::slot_state::read_persisted_claude_slot_collection_state;
 #[cfg(test)]
 use claude::slot_state::record_claude_anchor_transitions;
 #[cfg(test)]
-use claude::slot_state::retain_claude_worker_receipt_for_blocked_candidate;
-#[cfg(test)]
 use claude::slot_state::write_persisted_claude_slot_collection_state;
 use claude::slot_status::apply_claude_quota_access_state;
 use claude::slot_status::apply_claude_slot_approval_notice;
-use claude::slot_status::apply_claude_worker_needs_login_state;
 use claude::slot_status::claude_config_slot_for_descriptor;
 use claude::slot_status::claude_default_home_profile_read;
 use claude::slot_status::claude_oauth_plan_type_for_label;
@@ -360,7 +351,6 @@ use claude::slot_status::claude_slot_approvals;
 #[cfg(test)]
 use claude::slot_status::claude_slot_binding_mismatch_message;
 use claude::slot_status::claude_slot_binding_mismatch_status;
-pub(crate) use claude::slot_status::claude_slot_login_unapproved;
 use claude::slot_status::claude_slot_owner_unproven_message;
 use claude::slot_status::claude_slot_post_resolution_gate;
 use claude::slot_status::claude_slot_pre_collection_gate;
@@ -391,50 +381,28 @@ use claude::slot_status::retain_verified_claude_binding;
 use claude::slot_status::retain_verified_claude_slot_binding;
 use claude::slot_status::safe_claude_slot_check_diagnostics;
 use claude::slot_status::stale_local_claude_quota_snapshot;
-#[cfg(test)]
-use claude::slot_status::CLAUDE_BLOCKED_REFRESH_FAILURE_WORKER_CODES;
 use claude::slot_status::CLAUDE_CACHE_REUSED_MESSAGE;
 pub(crate) use claude::slot_status::CLAUDE_REMEMBERED_PLAN_EVIDENCE_METHOD;
-#[cfg(test)]
-use claude::slots::append_claude_worker_diagnostic;
 use claude::slots::claude_account_from_local_metadata;
 pub(crate) use claude::slots::claude_auth_ceremony_witness;
 use claude::slots::claude_local_plan_facts_contradict;
 use claude::slots::claude_owner_call_allowed;
 use claude::slots::claude_slot_owned_usage_bindings;
-use claude::slots::claude_slot_owner_rule;
-use claude::slots::claude_worker_diagnostic_message;
-#[cfg(test)]
-use claude::slots::claude_worker_receipt_status;
 pub(crate) use claude::slots::collect_registered_claude_slot_status;
 use claude::slots::collect_registered_claude_slot_step;
 #[cfg(test)]
 use claude::slots::custom_claude_snapshot_from_usage;
 use claude::slots::ordered_claude_slot_descriptors;
 use claude::slots::read_claude_slot_locally;
+#[cfg(test)]
 use claude::slots::read_registered_claude_slot_locally;
-#[cfg(test)]
-pub(crate) use claude::slots::reconcile_registered_claude_valid_access;
-#[cfg(test)]
-use claude::slots::reconciled_valid_access_status;
-#[cfg(test)]
-use claude::slots::reconciled_valid_access_status_with_worker_receipt;
-#[cfg(test)]
-pub(crate) use claude::slots::record_registered_claude_worker_observation;
 #[cfg(test)]
 use claude::slots::resolve_registered_claude_slot;
 #[cfg(test)]
 use claude::slots::resolve_registered_claude_slot_from_local;
-#[cfg(test)]
-use claude::slots::valid_access_reconciliation_due;
 pub(crate) use claude::slots::verify_claude_local_identity;
-#[cfg(test)]
-pub(crate) use claude::slots::ClaudeLocalIdentityFailure;
 pub(crate) use claude::slots::ClaudeLocalIdentityProof;
 use claude::slots::ClaudeSlotCollectionStep;
-use claude::slots::ClaudeSlotOwnerRule;
-#[cfg(test)]
-use claude::slots::ClaudeWorkerDiagnostic;
 use claude::statusline::claude_account_identifier_hashes_from_observations;
 #[cfg(test)]
 use claude::statusline::claude_statusline_attribution_failure;
@@ -468,6 +436,7 @@ use claude::upkeep::provider_unavailable_status;
 use claude::upkeep::registered_claude_failure_status;
 #[cfg(test)]
 pub(crate) use claude::upkeep::registered_claude_race_status_for_test;
+#[cfg(test)]
 use claude::upkeep::upkeep_state_diagnostic;
 #[cfg(test)]
 use codex::app_server::call_codex_app_server_rate_limits;

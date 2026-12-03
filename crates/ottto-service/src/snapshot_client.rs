@@ -1588,13 +1588,12 @@ pub enum SnapshotStatusReportKind {
 /// receipt shape.
 pub const CENSUS_RESIDUE_STATUS_CONTRACT: &str = "census_residue_status:v1";
 
-/// Collector error code for a census that COMPLETED and whose every disclosed
-/// loss class is exactly the loss the daemon settled as non-progressing. Not a
-/// failure: the receipt carrying it also carries `last_success_at` and zero
-/// consecutive failures. Emitted only under `CENSUS_RESIDUE_STATUS_CONTRACT`.
+/// Collector error code for a complete census whose disclosed losses exactly match
+/// its settled non-progressing losses. The receipt carries `last_success_at` and
+/// zero consecutive failures. Emitted only under `CENSUS_RESIDUE_STATUS_CONTRACT`.
 pub const CENSUS_RESIDUE_ERROR_CODE: &str = "census_residue";
 
-/// Content-free first failed census gate, in the shared receipt builder's order.
+/// Content-free cause recorded in a census status payload.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CensusBlockCause {
@@ -1602,6 +1601,7 @@ pub enum CensusBlockCause {
     DisappearedFiles,
     CarryAdmission,
     StateLoader,
+    /// Retained for decoding and re-encoding historical status payloads.
     TransportReservation,
     OwnershipIncomplete,
     Other,
@@ -3062,8 +3062,8 @@ impl SnapshotApiClient {
         relay_token_upload_response(sent, "context composition")
     }
 
-    /// The daily composition run health: one request, never retried. A
-    /// refusal is counted by the caller and the next day's run sends again.
+    /// One agent's composition run health: one request, never retried. A refusal
+    /// is counted by the caller; the next run sends its own counts.
     pub fn post_context_composition_run_health(
         &self,
         relay_token: &str,

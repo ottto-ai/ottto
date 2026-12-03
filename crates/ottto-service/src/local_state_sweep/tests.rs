@@ -579,7 +579,7 @@ fn hardlinked_temp_is_kept() {
     assert!(orphan.exists() && other_name.exists());
 }
 
-/// Truncation preserves history and cooldown evidence for old quarantines.
+/// Truncation preserves old quarantine names as history evidence.
 #[test]
 fn old_quarantines_are_truncated_in_place_without_changing_evidence() {
     let f = fixture();
@@ -601,15 +601,8 @@ fn old_quarantines_are_truncated_in_place_without_changing_evidence() {
         now: stamped + QUARANTINE_MIN_AGE + Duration::from_secs(60),
         ..now()
     };
-    let evidence = || {
-        (
-            crate::snapshot_sync::claude_quarantine_history_for_test(&index_path),
-            crate::snapshots::scan_index_rebuilt_recently_for_test(&index_path, stamped).unwrap(),
-            crate::snapshots::scan_index_rebuilt_recently_for_test(&index_path, policy.now)
-                .unwrap(),
-        )
-    };
-    assert_eq!(evidence(), (true, true, false));
+    let has_history = || crate::snapshot_sync::claude_quarantine_history_for_test(&index_path);
+    assert!(has_history());
     let recent = apply(&f.support, &later());
     assert_eq!(recent.skipped.recent, 2);
     assert_eq!(recent.quarantine_truncated.files, 0);
@@ -636,7 +629,7 @@ fn old_quarantines_are_truncated_in_place_without_changing_evidence() {
         assert_eq!(metadata.ino(), ino);
         assert_eq!(metadata.len(), 0);
     }
-    assert_eq!(evidence(), (true, true, false));
+    assert!(has_history());
     assert_eq!(apply(&f.support, &policy).quarantine_truncated.files, 0);
 }
 

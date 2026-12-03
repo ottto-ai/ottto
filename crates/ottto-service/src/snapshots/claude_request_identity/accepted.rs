@@ -738,6 +738,14 @@ impl AcceptedBuckets {
     pub(crate) fn release(&mut self) {
         self.0.clear();
     }
+    /// Fixture: the rows these hints were read from are gone, so every
+    /// resident hint is unstored and the next save writes it.
+    #[cfg(test)]
+    pub(crate) fn forget_stored_for_test(&mut self) {
+        for state in self.0.values_mut() {
+            state.stored = None;
+        }
+    }
     /// may have frozen `session`'s bucket at `bucket_start`. Known hints
     /// answer exactly; incomplete hints (whole buckets evicted) or an
     /// unparsable start answer yes. Without hints for the session the answer

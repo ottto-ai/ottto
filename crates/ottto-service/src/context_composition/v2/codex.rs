@@ -18,7 +18,6 @@ use super::decode::{
     Joined, Raw, SessionMetaView,
 };
 use super::file::LineSink;
-use super::MAX_ITEMS_PER_CALL;
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
@@ -216,6 +215,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let compacted = line_type.as_deref() == Some("compacted");
     if compacted {
         state.open.clear();
+        out.stats.unanswered_calls += state.close_calls();
     }
     let payload_owned: Option<String>;
     let payload: Option<CodexPayload> = match view.payload.text() {
@@ -231,6 +231,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         // history. The response-item marker is itself a boundary.
         if line_type.as_deref() != Some("event_msg") {
             state.open.clear();
+            out.stats.unanswered_calls += state.close_calls();
         }
         return;
     }
@@ -274,6 +275,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         compaction(out, state, &ctx, &payload, day, ts_secs, copied);
         return;
     }
+    if matches!(payload_type, "task_complete" | "turn_aborted") {
+        // The turn is over: a call still open gets no result.
+        out.stats.unanswered_calls += state.close_calls();
+    }
     match payload_type {
         "function_call" | "custom_tool_call" | "local_shell_call" => {
             if let Some(call_id) = payload.call_id.str() {
@@ -283,9 +288,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let input = call_input(payload_type, &payload);
                 let class = kinds::codex_call(&ctx, name.as_deref(), &input);
                 let id: Box<str> = call_id.as_ref().into();
-                if state.open_call(id.clone(), class) {
-                    out.stats.dropped_calls += 1;
-                }
+                state.open_call(id.clone(), class);
                 state.last_call = Some(id);
             }
             // Copied turns were requests of the session that wrote them.
@@ -418,8 +421,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     .as_deref()
                     .and_then(|id| state.open_calls.get_mut(id))
                 {
-                    Some(call) if call.items.len() < MAX_ITEMS_PER_CALL => call.items.push(item),
-                    _ => out.stats.dropped_items += 1,
+                    Some(call) => call.items.push(item),
+                    None => out.stats.dropped_items += 1,
                 }
             }
         }

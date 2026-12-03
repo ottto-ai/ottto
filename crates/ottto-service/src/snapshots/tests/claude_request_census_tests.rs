@@ -1290,30 +1290,6 @@ fn census_numeric_overflow_is_isolated_from_load_and_cas() {
                 vec!["good"]
             );
         }
-        let bounded_path = scratch.join(format!("{name}-bounded.json"));
-        std::fs::write(&bounded_path, &json).unwrap();
-        for path in [bounded_path, scratch.join(format!("{name}.json"))] {
-            if field == "claude_request_census" {
-                // The live row must be representable by the import writer.
-                e2_pipeline_scan_fixture::assert_import_support_for_test(&path);
-            } else {
-                e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
-                let imported = ScanIndex::load_for_snapshot_source(
-                    &path,
-                    SnapshotSource::ClaudeCode,
-                    &scratch,
-                )
-                .unwrap();
-                assert_eq!(
-                    imported.claude_request_census_for_test(),
-                    loaded.claude_request_census_for_test()
-                );
-                assert!(serde_json::to_value(&imported)
-                    .unwrap()
-                    .get(field)
-                    .is_none());
-            }
-        }
     }
 }
 
@@ -1355,8 +1331,6 @@ fn census_past_the_old_raw_byte_limit_loads_whole() {
     );
     assert_eq!(census.get("big").unwrap().request_hashes_for_test(), &[1]);
     assert_eq!(census.hash_total_for_test(), 2);
-    // The hand-added padding field has no released census serializer slot.
-    e2_pipeline_scan_fixture::assert_import_support_for_test(&path);
 }
 
 /// A pre-census shape has no census fields: IgnoredAny consumes their tokens,
@@ -1558,9 +1532,10 @@ fn census_sequence_index_preserves_serde_compatibility_and_isolates_evidence() {
 }
 
 /// [format] Released v1 indexes keep their full per-file request evidence
-/// through load, import and native save while dropping the retired JSON slot.
+/// through decode and native save while dropping the retired JSON slot; a
+/// bound route holding one starts fresh instead of importing it.
 #[test]
-fn released_census_records_survive_import_and_save() {
+fn released_census_records_survive_decode_and_save() {
     use serde_json::value::RawValue;
     let fixture: BTreeMap<String, Box<RawValue>> =
         serde_json::from_str(include_str!("../fixtures/claude_released_copy_prefix.json")).unwrap();
@@ -1591,18 +1566,35 @@ fn released_census_records_survive_import_and_save() {
         ] {
             let path = scratch.join(format!("{name}-{spelling}.json"));
             std::fs::write(&path, bytes).unwrap();
-            let ordinary = e2_pipeline_scan_fixture::read_legacy_for_test(&path);
+            let ordinary =
+                crate::snapshots::scan_index_integration::read_scan_index_representation_read_only(
+                    &path,
+                    "load",
+                    "claude_code",
+                )
+                .unwrap();
             assert_projection(&ordinary);
+            // A bound route holding the old file publishes fresh and never
+            // reads it: a missing origin, no census and one old-state count.
             e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
-            let (mut imported, origin) = ScanIndex::load_for_snapshot_source_with_origin(
-                &path,
-                SnapshotSource::ClaudeCode,
-                &scratch,
-            )
-            .unwrap();
-            assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Loaded);
-            assert_projection(&imported);
-            let reloaded = e2_pipeline_scan_fixture::save_reload_for_test(&mut imported, &path);
+            let ((fresh, origin), events) = crate::local_resource_diagnostics::capture(|| {
+                ScanIndex::load_for_snapshot_source_with_origin(&path, SnapshotSource::ClaudeCode)
+                    .unwrap()
+            });
+            assert_eq!(origin, crate::snapshots::ScanIndexLoadOrigin::Missing);
+            assert_eq!(fresh.claude_request_census_for_test().len_for_test(), 0);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|row| row["stage"] == "claude_state_v2"
+                        && row["counts"]["latest"]["old_state_ignored"] == 1)
+                    .count(),
+                1
+            );
+            let native = scratch.join(format!("{name}-{spelling}-native.json"));
+            let mut seeded = e2_pipeline_scan_fixture::seed_index_for_test(&ordinary, &native);
+            assert_projection(&seeded);
+            let reloaded = e2_pipeline_scan_fixture::save_reload_for_test(&mut seeded, &native);
             assert_projection(&reloaded);
             assert_eq!(
                 reloaded.claude_request_census_for_test(),

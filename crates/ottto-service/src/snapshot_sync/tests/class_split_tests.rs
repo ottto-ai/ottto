@@ -445,10 +445,11 @@ fn observed_unanswered_challenge_survives_a_headless_ordinary_accept() {
     assert!(!mirrored(&progress, &key));
 
     let root = crate::test_scratch::ScratchDir::new("class-split-restart");
-    let path = root.join("upload-progress.json");
+    let path = snapshot_upload_progress_path(&root.join("index.json"));
     progress.generation = 0;
+    progress.rows = None;
     progress.save_fixture(&path).unwrap();
-    let restarted = SnapshotUploadProgress::load(
+    let restarted = SnapshotUploadProgress::load_fixture(
         &path,
         &"a".repeat(64),
         snapshot_quarantine_witness(SnapshotSource::Codex),
@@ -969,7 +970,7 @@ fn class_request_lost_after_a_checkpoint_resends_only_unsettled_bodies() {
 fn assert_lost_class_request_resends_only_unsettled(items: &[FamilyItem], first: u8, second: u8) {
     for (lost, save_fails) in [(second, false), (first, false), (second, true)] {
         let root = crate::test_scratch::ScratchDir::new("e2-class-lost");
-        let path = root.join("progress.json");
+        let path = snapshot_upload_progress_path(&root.join("index.json"));
         let mut progress = test_upload_progress();
         progress.save_fixture(&path).unwrap();
         // The server stores each new body once; a stored body is unchanged.
@@ -1027,7 +1028,7 @@ fn assert_lost_class_request_resends_only_unsettled(items: &[FamilyItem], first:
             vec![first, second]
         };
         assert_eq!(sent, expected_sent, "{case}: first class first");
-        let mut restarted = SnapshotUploadProgress::load(
+        let mut restarted = SnapshotUploadProgress::load_fixture(
             &path,
             &format!("{:064x}", 99),
             snapshot_quarantine_witness(SnapshotSource::Codex),

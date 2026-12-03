@@ -103,6 +103,16 @@ when it was read, only for the slot whose row is uploaded for that pair. That
 local plan is never used to attribute sessions to the account, so it does not
 change how often the account's usage is read.
 
+When several registered slots share an account and organization, canonical
+selection prefers a usable connection, then compares meter quality. The
+saved access deadline must be in the future, the refresh deadline still
+valid when known, and upkeep must have no sign-in requirement. A saved
+connection without an access deadline qualifies only after a fresh read. A
+temporary provider failure or pause can leave a working credential usable. An
+expired credential with a failed refresh cannot serve the account. Slots
+already marked as duplicates rank last. Only the canonical registered slot
+can supply the pair's registered meters or become its preferred anchor.
+
 Meter authority and anchor durability are separate. The best coherent meter
 bundle wins in this order: fresh complete, fresh partial, stale complete, stale
 partial; newer provider observation wins inside a tier. A registered anchor
@@ -166,13 +176,15 @@ capacity, participate in collection, or upload anything until local evidence
 proves both the account and organization.
 
 Strong identity admission is atomic. A new account-and-organization binding
-promotes that exact root to one registered durable connection. If the same
-binding already exists, Ottto reports **Already connected**, keeps the existing
-account row, and retains the provisional root in a bounded reusable quarantine;
-it never deletes or logs out provider credentials automatically. A successful
-identity admission remains saved even when quota reading is paused or the
-provider is temporarily unavailable. Limits appear once a usable exact-slot
-reading succeeds.
+promotes that exact root to one registered durable connection. If a usable
+registered connection already serves the binding, Ottto reports **Already
+connected**, keeps the existing account row, and retains the provisional root
+in a bounded reusable quarantine. If the binding has only unusable or duplicate
+connections, Ottto admits the new login and presents the old connections as
+removable duplicates. Ottto never deletes or logs out provider credentials
+automatically. A successful identity admission remains saved even when quota
+reading is paused or the provider is temporarily unavailable. Limits appear
+once a usable exact-slot reading succeeds.
 
 Retained provisional roots are not accounts and never appear as connection or
 usage rows. Authenticated v23 local status exposes only an identifier-free

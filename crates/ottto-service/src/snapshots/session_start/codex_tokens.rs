@@ -13,7 +13,7 @@
 //!
 //! Heap-free: every field is inline, so the state adds no charged heap.
 
-use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, Refuse};
+use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, HDigest, Refuse};
 
 /// The 7 token parts, in wire order.
 pub(in crate::snapshots) const TOKEN_PARTS: usize = 7;
@@ -150,6 +150,12 @@ pub(in crate::snapshots) struct SystemText {
     pub(in crate::snapshots) tokens: Option<u64>,
 }
 
+crate::durable_tail_codec::durable_struct!(SystemText {
+    H digest: [u8; 32],
+    N units: u64,
+    N tokens: Option<u64>,
+});
+
 /// The token-input evidence of an open start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::snapshots) struct Provisional {
@@ -195,19 +201,38 @@ pub(in crate::snapshots) enum Prior {
     Sealed(OpeningProof, Outcome),
 }
 
+/// The first strict native record and its response ID digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::snapshots) struct NativeHalf {
+    pub(in crate::snapshots) input: u64,
+    pub(in crate::snapshots) cached: u64,
+    pub(in crate::snapshots) response: [u8; 32],
+}
+
+crate::durable_tail_codec::durable_struct!(NativeHalf {
+    N input: u64,
+    N cached: u64,
+    H response: [u8; 32],
+});
+
 /// The two request-1 usage halves and what may still fence them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::snapshots) struct Pairing {
     /// The admitted `token_count` that filled `requests[0]`: (input, cached).
     pub(in crate::snapshots) ui: Option<(u64, u64)>,
-    /// The first strict native record: (input, cached) and its response id
-    /// digest.
-    pub(in crate::snapshots) native: Option<(u64, u64, [u8; 32])>,
+    pub(in crate::snapshots) native: Option<NativeHalf>,
     /// The hash of the turn the UI half was admitted in.
     pub(in crate::snapshots) turn: Option<u64>,
     /// A fence fired after input close: request 1 is unproven.
     pub(in crate::snapshots) fenced: bool,
 }
+
+crate::durable_tail_codec::durable_struct!(Pairing {
+    N ui: Option<(u64, u64)>,
+    N native: Option<NativeHalf>,
+    N turn: Option<u64>,
+    N fenced: bool,
+});
 
 /// A decided start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,31 +284,6 @@ const KIND_OPEN: u8 = 0;
 const KIND_GROUP: u8 = 1;
 const KIND_REASON: u8 = 2;
 
-fn put_system(e: &mut Enc<'_>, text: &Option<SystemText>) -> Result<(), Refuse> {
-    text.is_some().put(e)?;
-    if let Some(text) = text {
-        e.raw(&text.digest)?;
-        text.units.put(e)?;
-        text.tokens.put(e)?;
-    }
-    Ok(())
-}
-
-fn take_system(d: &mut Dec<'_>) -> Result<Option<SystemText>, Corrupt> {
-    if !bool::take(d)? {
-        return Ok(None);
-    }
-    Ok(Some(SystemText {
-        digest: d.raw(32)?.try_into().map_err(|_| Corrupt)?,
-        units: Durable::take(d)?,
-        tokens: Durable::take(d)?,
-    }))
-}
-
-fn put_parts(e: &mut Enc<'_>, parts: &[u64; TOKEN_PARTS]) -> Result<(), Refuse> {
-    parts.iter().try_for_each(|part| e.varint(*part))
-}
-
 fn take_parts(d: &mut Dec<'_>) -> Result<[u64; TOKEN_PARTS], Corrupt> {
     let mut parts = [0; TOKEN_PARTS];
     for part in &mut parts {
@@ -293,15 +293,15 @@ fn take_parts(d: &mut Dec<'_>) -> Result<[u64; TOKEN_PARTS], Corrupt> {
 }
 
 fn put_proof(e: &mut Enc<'_>, proof: &OpeningProof) -> Result<(), Refuse> {
-    e.raw(&proof.response)?;
+    proof.response.put_h(e, "OpeningProof.response")?;
     e.varint(proof.first_turn)?;
-    put_parts(e, &proof.chars)?;
+    proof.chars.put(e)?;
     proof.blocks.put(e)?;
     e.raw(&[proof.route])
 }
 
 fn take_proof(d: &mut Dec<'_>) -> Result<OpeningProof, Corrupt> {
-    let response = d.raw(32)?.try_into().map_err(|_| Corrupt)?;
+    let response = HDigest::take_h(d)?;
     let first_turn = d.varint()?;
     let chars = take_parts(d)?;
     let blocks = Durable::take(d)?;
@@ -322,7 +322,7 @@ fn put_outcome(e: &mut Enc<'_>, outcome: &Outcome) -> Result<(), Refuse> {
     match outcome {
         Outcome::Group(parts) => {
             e.raw(&[KIND_GROUP])?;
-            put_parts(e, parts)
+            parts.put(e)
         }
         Outcome::Reason(reason) => e.raw(&[KIND_REASON, *reason as u8]),
     }
@@ -339,17 +339,6 @@ fn take_outcome(kind: u8, d: &mut Dec<'_>) -> Result<Outcome, Corrupt> {
 }
 
 impl CodexStartTokens {
-    /// What a Full read keeps of this stored state for its re-derivation.
-    pub(in crate::snapshots) fn prior(&self) -> Prior {
-        match self {
-            // Its identity is the session's (`SessionStartState::codex_seed`).
-            Self::RestoredV1 => Prior::V1(0),
-            Self::Sealed(sealed) => Prior::Sealed(sealed.proof, sealed.outcome),
-            Self::Open(open) => open.prior,
-            Self::Unknown | Self::Seeded(_) => Prior::None,
-        }
-    }
-
     /// Whether this state is written in the fact's extension (version 2).
     pub(in crate::snapshots) fn stored(&self) -> bool {
         matches!(self, Self::Open(_) | Self::Sealed(_))
@@ -392,21 +381,12 @@ impl CodexStartTokens {
                     open.logged_copies,
                     u8::from(open.input_closed),
                 ])?;
-                put_parts(e, &open.parts)?;
+                open.parts.put(e)?;
                 open.blocks.put(e)?;
-                put_system(e, &open.metadata)?;
-                put_system(e, &open.logged)?;
+                open.metadata.put(e)?;
+                open.logged.put(e)?;
                 open.model.put(e)?;
-                let pairing = &open.pairing;
-                pairing.ui.map(|(i, c)| [i, c]).put(e)?;
-                pairing.native.is_some().put(e)?;
-                if let Some((input, cached, response)) = pairing.native {
-                    input.put(e)?;
-                    cached.put(e)?;
-                    e.raw(&response)?;
-                }
-                pairing.turn.put(e)?;
-                pairing.fenced.put(e)?;
+                open.pairing.put(e)?;
                 match open.prior {
                     Prior::None => e.raw(&[0]),
                     Prior::V1(identity) => {
@@ -465,21 +445,10 @@ impl CodexStartTokens {
                 }
                 let parts = take_parts(&mut d)?;
                 let blocks = Durable::take(&mut d)?;
-                let metadata = take_system(&mut d)?;
-                let logged = take_system(&mut d)?;
+                let metadata = Durable::take(&mut d)?;
+                let logged = Durable::take(&mut d)?;
                 let model = Durable::take(&mut d)?;
-                let ui = <Option<[u64; 2]> as Durable>::take(&mut d)?.map(|[i, c]| (i, c));
-                let native = if bool::take(&mut d)? {
-                    Some((
-                        u64::take(&mut d)?,
-                        u64::take(&mut d)?,
-                        d.raw(32)?.try_into().map_err(|_| Corrupt)?,
-                    ))
-                } else {
-                    None
-                };
-                let turn = Durable::take(&mut d)?;
-                let fenced = bool::take(&mut d)?;
+                let pairing = Pairing::take(&mut d)?;
                 let prior = match d.raw(1)?[0] {
                     0 => Prior::None,
                     1 => Prior::V1(u64::take(&mut d)?),
@@ -503,12 +472,7 @@ impl CodexStartTokens {
                     logged_copies,
                     model,
                     input_closed,
-                    pairing: Pairing {
-                        ui,
-                        native,
-                        turn,
-                        fenced,
-                    },
+                    pairing,
                     prior,
                 })
             }
@@ -598,8 +562,6 @@ pub(in crate::snapshots) struct SealInputs {
     /// The 7 chars twins, System as the legacy projection gives it (`None`
     /// when the Codex chars are not measurable).
     pub(in crate::snapshots) chars: Option<[u64; TOKEN_PARTS]>,
-    /// The meter failed at least once on this start.
-    pub(in crate::snapshots) meter_failed: bool,
     /// The breakdown today's rule sends for this prefix (a v1 prior keeps it).
     pub(in crate::snapshots) legacy_breakdown: Option<Breakdown>,
 }
@@ -628,7 +590,12 @@ impl Provisional {
             inputs.request0,
             inputs.first_turn,
         ) {
-            (Some(ui), Some((input, cached, _)), Some(request0), Some(first_turn)) => {
+            (
+                Some(ui),
+                Some(NativeHalf { input, cached, .. }),
+                Some(request0),
+                Some(first_turn),
+            ) => {
                 !pairing.fenced
                     && ui == (input, cached)
                     && request0 == ui
@@ -667,7 +634,7 @@ impl Provisional {
             chars[SYSTEM] = system.units;
         }
         let system_chars = chars.map_or(0, |chars| chars[SYSTEM]);
-        if inputs.meter_failed || self.meter_failed {
+        if self.meter_failed {
             reason = worst(reason, Reason::MeterUnavailable);
         }
         if !proven {
@@ -703,7 +670,7 @@ impl Provisional {
             None => Outcome::Group(parts),
         };
         let proof = OpeningProof {
-            response: pairing.native.map_or([0; 32], |(_, _, response)| response),
+            response: pairing.native.map_or([0; 32], |half| half.response),
             first_turn: inputs.first_turn.unwrap_or(0),
             chars: chars.unwrap_or_default(),
             // The ordered input, bound to the System chosen and the gate

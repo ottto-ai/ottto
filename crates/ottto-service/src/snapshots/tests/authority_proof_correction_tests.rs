@@ -465,13 +465,12 @@ fn pre_change_decoder_rejects_v2_but_native_import_keeps_its_correction() {
     .unwrap();
     assert!(dropped.get("proof_correction").is_none());
 
-    // The frozen old predicate above rejects v2. Current import preserves
-    // the declared correction instead of invoking a historical JSON rebuild.
+    // The frozen old predicate above rejects v2. The native mapper preserves
+    // the declared correction.
     let scratch = crate::test_scratch::ScratchDir::new("proof-correction-old-reader");
     let path = scratch.join("index.json");
-    e2_pipeline_scan_fixture::legacy_input_for_test(&path, &serde_json::to_vec(&index).unwrap());
-    let encoded_index_bytes = fs::metadata(&path).unwrap().len();
-    let imported = ScanIndex::load(&path).unwrap();
+    let encoded_index_bytes = serde_json::to_vec(&index).unwrap().len() as u64;
+    let imported = e2_pipeline_scan_fixture::seed_index_for_test(&index, &path);
     assert_eq!(imported.generation, index.generation + 1);
     let mut imported_expected = saved;
     imported_expected["generation"] = json!(imported.generation);
@@ -1735,8 +1734,7 @@ fn contained_unbound_authority_record_does_not_latch_claude_reemission_stop() {
     let marker = ReemissionExclusions::seen_marker_path(&scratch);
     fs::create_dir_all(marker.parent().unwrap()).unwrap();
     fs::write(marker, "").unwrap();
-    let loaded =
-        ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode, &scratch).unwrap();
+    let loaded = ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode).unwrap();
     assert!(path.exists(), "the index was kept, not quarantined");
     assert_eq!(loaded.generation, 29);
     assert_eq!(
