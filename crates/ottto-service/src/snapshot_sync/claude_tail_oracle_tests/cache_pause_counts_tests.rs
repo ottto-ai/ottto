@@ -1,0 +1,494 @@
+//! Cache pause counts through the production scan: the counted request set
+//! against the money rows, coverage, copies, the subagent flag and the
+//! cold Full, Tail and restart routes. Synthetic transcripts, made-up sizes.
+use super::*;
+
+const HAIKU_5_5: &str = "claude-haiku-5-5";
+
+/// A response with chosen usage: uncached input, cache read, 5-minute and
+/// 1-hour writes, output.
+fn usage_line(session: &str, request: &str, at: &str, model: &str, usage: [u64; 5]) -> String {
+    let [input, read, write_5m, write_1h, output] = usage;
+    json!({"type":"assistant", "sessionId":session, "version":"2.1.309",
+        "timestamp":at, "requestId":request,
+        "message":{"id":format!("msg-{request}"), "model":model,
+            "usage":{"input_tokens":input, "output_tokens":output,
+                "cache_read_input_tokens":read,
+                "cache_creation_input_tokens":write_5m + write_1h,
+                "cache_creation":{"ephemeral_5m_input_tokens":write_5m,
+                    "ephemeral_1h_input_tokens":write_1h}}}})
+    .to_string()
+        + "\n"
+}
+
+fn counts(page: &Page, session: &str) -> serde_json::Value {
+    let item = body(page, session).expect("the session's body");
+    serde_json::to_value(&item.cache_pause_counts).unwrap()
+}
+
+/// Per (hour, model, context bucket): requests, uncached input, read, 5m
+/// and 1h writes.
+type Sums = BTreeMap<(String, String, Option<String>), [u64; 5]>;
+
+fn add(sums: &mut Sums, key: (String, String, Option<String>), values: [u64; 5]) {
+    let sum = sums.entry(key).or_default();
+    for (total, value) in sum.iter_mut().zip(values) {
+        *total += value;
+    }
+}
+
+/// The emitted money rows, read from the body's own usage buckets.
+fn money_sums(page: &Page, session: &str) -> Sums {
+    let item = serde_json::to_value(body(page, session).unwrap()).unwrap();
+    let mut sums = Sums::new();
+    for bucket in item["usage_buckets"].as_array().unwrap() {
+        for row in bucket["model_usage"].as_array().unwrap() {
+            let field = |name: &str| row[name].as_u64().unwrap();
+            add(
+                &mut sums,
+                (
+                    bucket["bucket_start"].as_str().unwrap().to_owned(),
+                    row["model"].as_str().unwrap().to_owned(),
+                    row["selector_context"]["context_bucket"]
+                        .as_str()
+                        .map(str::to_owned),
+                ),
+                [
+                    field("request_count"),
+                    field("input_tokens"),
+                    field("cache_read_tokens"),
+                    field("cache_creation_5m_tokens"),
+                    field("cache_creation_1h_tokens"),
+                ],
+            );
+        }
+    }
+    sums
+}
+
+/// The member's cells summed by the same key.
+fn cell_sums(member: &serde_json::Value) -> Sums {
+    let mut sums = Sums::new();
+    for cell in member["cells"].as_array().unwrap() {
+        let field = |name: &str| cell[name].as_u64().unwrap();
+        let written =
+            field("cache_read_tokens") + field("write_5m_tokens") + field("write_1h_tokens");
+        add(
+            &mut sums,
+            (
+                cell["bucket_start"].as_str().unwrap().to_owned(),
+                cell["model"].as_str().unwrap().to_owned(),
+                cell["context_bucket"].as_str().map(str::to_owned),
+            ),
+            [
+                field("requests"),
+                field("prefix_tokens") - written,
+                field("cache_read_tokens"),
+                field("write_5m_tokens"),
+                field("write_1h_tokens"),
+            ],
+        );
+    }
+    sums
+}
+
+/// One cell of a member, in the wire's key order.
+fn cell(
+    hour: &str,
+    model: &str,
+    context_bucket: Option<&str>,
+    class: (&str, &str, &str, bool, Option<&str>),
+    values: [u64; 6],
+) -> serde_json::Value {
+    let (lifetime, gap_bin, outcome, switched, band) = class;
+    let [requests, prefix, read, write_5m, write_1h, reusable] = values;
+    let mut cell = json!({"bucket_start": hour, "model": model, "lifetime": lifetime,
+        "gap_bin": gap_bin, "outcome": outcome, "switched": switched,
+        "requests": requests, "prefix_tokens": prefix, "cache_read_tokens": read,
+        "write_5m_tokens": write_5m, "write_1h_tokens": write_1h,
+        "reusable_tokens": reusable});
+    if let Some(context_bucket) = context_bucket {
+        cell["context_bucket"] = json!(context_bucket);
+    }
+    if let Some(band) = band {
+        cell["prior_size_band"] = json!(band);
+    }
+    cell
+}
+
+fn member(coverage: &str, cells: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"schema_version": 1, "coverage": coverage, "cells": cells})
+}
+
+const SEVEN: &str = "2026-08-02T07:00:00Z";
+const EIGHT: &str = "2026-08-02T08:00:00Z";
+
+/// [money] Positive control: on a clean file the cells hold exactly the
+/// money rows' requests and tokens per hour, model and context bucket (keys
+/// read from the emitted usage buckets). A zero-usage response is neither a
+/// cell nor the previous request of the next pause.
+#[test]
+fn clean_file_cells_equal_its_money_rows() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-clean");
+        let lines = [
+            usage_line(ROOT, "r1", AT, HAIKU_5_5, [1_000, 0, 0, 50_000, 5]),
+            usage_line(
+                ROOT,
+                "r2",
+                "2026-08-02T07:02:00Z",
+                HAIKU_5_5,
+                [200, 50_000, 0, 300, 5],
+            ),
+            usage_line(ROOT, "zero", "2026-08-02T07:16:00Z", HAIKU_5_5, [0; 5]),
+            usage_line(
+                ROOT,
+                "r3",
+                "2026-08-02T07:20:00Z",
+                HAIKU_5_5,
+                [500, 120_000, 0, 2_000, 5],
+            ),
+            usage_line(
+                ROOT,
+                "r4",
+                "2026-08-02T08:30:00Z",
+                HAIKU_5_5,
+                [500, 10_000, 0, 112_000, 5],
+            ),
+        ];
+        c.root(ROOT, &lines.concat());
+        let page = page(&c, ScanIndex::default(), 100, false);
+        let counted = counts(&page, ROOT);
+        let warm = |gap, band| ("1h", gap, "warm", false, band);
+        let rebuilt = |gap, band| ("1h", gap, "rebuilt", false, band);
+        let long = Some("long");
+        let short = Some("short");
+        assert_eq!(
+            counted,
+            member(
+                "complete",
+                vec![
+                    cell(
+                        SEVEN,
+                        HAIKU_5_5,
+                        long,
+                        warm("5_60m", Some("lt_100k")),
+                        [1, 122_500, 120_000, 0, 2_000, 120_000]
+                    ),
+                    cell(
+                        SEVEN,
+                        HAIKU_5_5,
+                        short,
+                        rebuilt("first", None),
+                        [1, 51_000, 0, 0, 50_000, 0]
+                    ),
+                    cell(
+                        SEVEN,
+                        HAIKU_5_5,
+                        short,
+                        warm("lt_5m", None),
+                        [1, 50_500, 50_000, 0, 300, 50_500]
+                    ),
+                    cell(
+                        EIGHT,
+                        HAIKU_5_5,
+                        long,
+                        rebuilt("gt_60m", Some("100_200k")),
+                        [1, 122_500, 10_000, 0, 112_000, 122_500]
+                    ),
+                ]
+            )
+        );
+        assert_eq!(cell_sums(&counted), money_sums(&page, ROOT));
+    });
+}
+
+/// [money] With telemetry attached the cell keys are still the emitted
+/// money keys. A request whose model only the telemetry names is left out
+/// and the list says partial; the cells stay a subset of the money rows.
+#[test]
+fn attached_telemetry_keeps_money_keys_and_a_modelless_request_is_partial() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-attached");
+        c.root(
+            ROOT,
+            &(line(ROOT, "a", AT, 10) + &line(ROOT, "b", "2026-08-02T07:01:00Z", 20)),
+        );
+        c.evidence(&[api("a", 10, 100), api("b", 20, 200)], &[]);
+        let page = page(&c, ScanIndex::default(), 100, false);
+        let counted = counts(&page, ROOT);
+        assert_eq!(counted["coverage"], "complete");
+        assert_eq!(cell_sums(&counted), money_sums(&page, ROOT));
+
+        let mut c = corpus("pause-counts-attached-modelless");
+        let modelless = line(ROOT, "c", "2026-08-02T07:02:00Z", 30)
+            .replace(",\"model\":\"claude-haiku-4-5\"", "");
+        assert!(
+            !modelless.contains("\"model\""),
+            "the fixture names no model"
+        );
+        c.root(
+            ROOT,
+            &(line(ROOT, "a", AT, 10) + &line(ROOT, "b", "2026-08-02T07:01:00Z", 20) + &modelless),
+        );
+        c.evidence(
+            &[api("a", 10, 100), api("b", 20, 200), api("c", 30, 300)],
+            &[],
+        );
+        let page = page(&c, ScanIndex::default(), 100, false);
+        let counted = counts(&page, ROOT);
+        assert_eq!(counted["coverage"], "partial");
+        let cells = cell_sums(&counted);
+        let money = money_sums(&page, ROOT);
+        assert_eq!(cells.values().map(|sum| sum[0]).sum::<u64>(), 2);
+        assert_eq!(money.values().map(|sum| sum[0]).sum::<u64>(), 3);
+        for (key, sum) in &cells {
+            let paid = money.get(key).expect("every cell key is a money key");
+            assert!(sum.iter().zip(paid).all(|(cell, paid)| cell <= paid));
+        }
+    });
+}
+
+/// [behaviour] Coverage: an id-less response or a resolver conflict leaves
+/// the other requests counted under `partial`; a replayed id that carries a
+/// different response makes `partial` with no cells.
+#[test]
+fn coverage_is_partial_when_a_request_may_be_missing() {
+    with_e2(|| {
+        let first = cell(
+            SEVEN,
+            "claude-haiku-4-5",
+            None,
+            ("unknown", "first", "rebuilt", false, None),
+            [1, 20, 3, 5, 2, 0],
+        );
+        let next = cell(
+            SEVEN,
+            "claude-haiku-4-5",
+            None,
+            ("unknown", "lt_5m", "rebuilt", false, None),
+            [1, 30, 3, 5, 2, 20],
+        );
+        let idless =
+            line(ROOT, "x", "2026-08-02T07:00:30Z", 15).replace(",\"requestId\":\"x\"", "");
+        assert!(!idless.contains("requestId"));
+        let conflict = line(ROOT, "conflict", "2026-08-02T07:00:30Z", 2);
+        let replay = line(ROOT, "a", "2026-08-02T07:00:30Z", 15).replace("msg-a", "msg-a-again");
+        for (name, middle, expected) in [
+            (
+                "pause-counts-idless",
+                idless,
+                member("partial", vec![first.clone(), next.clone()]),
+            ),
+            (
+                "pause-counts-conflict",
+                conflict.clone() + &conflict.replace("claude-haiku-4-5", "claude-sonnet-4-5"),
+                member("partial", vec![first.clone(), next.clone()]),
+            ),
+            ("pause-counts-replay", replay, member("partial", Vec::new())),
+        ] {
+            let mut c = corpus(name);
+            c.root(
+                ROOT,
+                &(line(ROOT, "a", AT, 10) + &middle + &line(ROOT, "b", "2026-08-02T07:01:00Z", 20)),
+            );
+            let page = page(&c, ScanIndex::default(), 100, false);
+            assert_eq!(counts(&page, ROOT), expected, "{name}");
+        }
+    });
+}
+
+const B_LATE: (&str, &str, &str) = ("b-late", "2026-08-02T07:02:30Z", OLD_WRITER);
+const COPY_BIRTH: &str = "2026-08-02T07:02:40Z";
+
+/// The resume's own two requests, both buckets written each time.
+fn own_cells() -> serde_json::Value {
+    member(
+        "complete",
+        vec![
+            cell(
+                SEVEN,
+                "claude-haiku-4-5",
+                None,
+                ("unknown", "first", "rebuilt", false, None),
+                [1, 20, 3, 5, 2, 0],
+            ),
+            cell(
+                SEVEN,
+                "claude-haiku-4-5",
+                None,
+                ("unknown", "lt_5m", "rebuilt", false, None),
+                [1, 20, 3, 5, 2, 20],
+            ),
+        ],
+    )
+}
+
+/// [money] A resumed file repeats its original's responses, the last one
+/// within the copy slack of its birth, which the cache rows keep. The money
+/// fold sets the copies aside, so the cells hold the resume's own requests
+/// only and its first own request is `first`, read after the original
+/// settled and with both files on one page.
+#[test]
+fn resumed_copy_is_counted_only_where_money_counts_it() {
+    with_e2(|| {
+        let copy_lines = resumed(COPY, &[A, B_LATE, C, D]);
+        let mut c = corpus("pause-counts-resume-settled");
+        c.root(ROOT, &resumed(ROOT, &[A, B_LATE]));
+        let old = ScanIndex::default();
+        let first = ready(&c, &E2ScanFixture::default(), old.clone(), 100, false);
+        let prior = settle(&c, &old, first, &mut e2_progress());
+        c.write_at(&file(COPY), &copy_lines, COPY_BIRTH);
+        let later = ready(&c, &E2ScanFixture::default(), prior, 100, false);
+        let copy = body(&later, COPY).unwrap();
+        assert_eq!(copy.request_count, 2, "money sets the copies aside");
+        assert_eq!(counts(&later, COPY), own_cells());
+
+        let mut c = corpus("pause-counts-resume-one-page");
+        c.root(ROOT, &resumed(ROOT, &[A, B_LATE]));
+        c.write_at(&file(COPY), &copy_lines, COPY_BIRTH);
+        let both = ready(
+            &c,
+            &E2ScanFixture::default(),
+            ScanIndex::default(),
+            100,
+            false,
+        );
+        assert_eq!(body(&both, COPY).unwrap().request_count, 2);
+        assert_eq!(counts(&both, COPY), own_cells());
+    });
+}
+
+/// [behaviour] A resume read with no original anywhere: money cannot prove
+/// the copies and counts them. The cells count the copy inside the slack as
+/// money does; the older copy is outside the cache rows' own requests.
+#[test]
+fn unproven_copy_counts_in_cells_as_in_money() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-resume-alone");
+        c.write_at(&file(COPY), &resumed(COPY, &[A, B_LATE, C, D]), COPY_BIRTH);
+        let page = page(&c, ScanIndex::default(), 100, false);
+        assert_eq!(body(&page, COPY).unwrap().request_count, 4);
+        assert_eq!(
+            counts(&page, COPY),
+            member(
+                "complete",
+                vec![
+                    cell(
+                        SEVEN,
+                        "claude-haiku-4-5",
+                        None,
+                        ("unknown", "first", "rebuilt", false, None),
+                        [1, 20, 3, 5, 2, 0],
+                    ),
+                    cell(
+                        SEVEN,
+                        "claude-haiku-4-5",
+                        None,
+                        ("unknown", "lt_5m", "rebuilt", false, None),
+                        [2, 40, 6, 10, 4, 40],
+                    ),
+                ]
+            )
+        );
+    });
+}
+
+/// [behaviour] Subagent files carry the provider's `isBuiltIn` flag from
+/// their sidecar: true, false, or absent without one. The root has none.
+#[test]
+fn subagent_builtin_flag_comes_from_the_sidecar() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-builtin");
+        c.root(ROOT, &line(ROOT, "root", AT, 10));
+        for (agent, meta) in [
+            (0, Some(r#"{"agentType":"Explore","isBuiltIn":true}"#)),
+            (1, Some(r#"{"agentType":"reviewer","isBuiltIn":false}"#)),
+            (2, None),
+        ] {
+            let path = c.agent(agent, &line(ROOT, &format!("agent-{agent}"), AT, 5));
+            if let Some(meta) = meta {
+                std::fs::write(path.with_extension("meta.json"), meta).unwrap();
+            }
+        }
+        let page = page(&c, ScanIndex::default(), 100, false);
+        let flag = |session: &str| counts(&page, session)["subagent_builtin"].clone();
+        assert_eq!(flag(ROOT), serde_json::Value::Null);
+        assert_eq!(flag(&format!("{ROOT}_agent-000")), json!(true));
+        assert_eq!(flag(&format!("{ROOT}_agent-001")), json!(false));
+        assert_eq!(flag(&format!("{ROOT}_agent-002")), serde_json::Value::Null);
+        assert!(counts(&page, &format!("{ROOT}_agent-002"))["cells"]
+            .as_array()
+            .is_some_and(|cells| cells.len() == 1));
+    });
+}
+
+/// [money] A Tail append after a restart that crosses a 5-60 minute pause,
+/// an hour-long pause, a size band and an hour gives the cold Full's bodies,
+/// and a quiet restart reads nothing. Positive control: two accounts, a
+/// switch, a side call, an evidence gap and tagged rows.
+#[test]
+fn tail_append_across_pauses_matches_cold_full() {
+    with_e2(|| {
+        let (c, path) = placement_corpus("pause-counts-tail");
+        let (session, index) = StateV2ColdSession::publish(
+            Source::Claude,
+            &ScanIndex::default(),
+            &c.base.join("state"),
+        );
+        let prior = commit(&session, page(&c, index, 100, true));
+        let model = "claude-haiku-4-5";
+        append(
+            &path,
+            &(usage_line(
+                ROOT,
+                "x1",
+                "2026-08-02T07:40:00Z",
+                model,
+                [1_000, 0, 249_000, 0, 5],
+            ) + &usage_line(
+                ROOT,
+                "x2",
+                "2026-08-02T08:45:00Z",
+                model,
+                [500, 240_000, 0, 9_500, 5],
+            )),
+        );
+        let cold_page = page(&c, ScanIndex::default(), 100, false);
+        let cells = counts(&cold_page, ROOT)["cells"].clone();
+        assert!(
+            cells.as_array().unwrap().contains(&cell(
+                EIGHT,
+                model,
+                None,
+                ("1h", "gt_60m", "warm", true, Some("200_300k")),
+                [1, 250_000, 240_000, 0, 9_500, 250_000],
+            )),
+            "the appended return to 1 hour: {cells}"
+        );
+        // After a both-bucket request the lifetime was unknown: no switch.
+        assert!(cells.as_array().unwrap().iter().any(|cell| {
+            cell["gap_bin"] == "5_60m"
+                && cell["lifetime"] == "5m"
+                && cell["switched"] == false
+                && cell["prior_size_band"] == "lt_100k"
+        }));
+        let cold = result(&cold_page, Mode::ColdFull);
+        assert!(
+            accounts(&cold).len() >= 2,
+            "positive control: two placed accounts"
+        );
+        let tail = hinted(&c, prior, 100, true, &[path]);
+        assert_eq!(tail.modes.0, 0, "same cursor, no Full");
+        assert!(tail.modes.1 > 0, "the append is read by Tail");
+        money_oracle::assert_equivalent(&cold, &result(&tail, Mode::Restart));
+        let index = commit(&session, tail);
+        let ((quiet, _), consumed) = fixture::observe_consumed(|| {
+            let quiet = page(&c, index, 100, true);
+            let modes = quiet.modes;
+            (quiet, modes)
+        });
+        assert!(quiet.scan.snapshots.is_empty());
+        assert_eq!(consumed, 0, "quiet restart: no transcript consumption");
+    });
+}

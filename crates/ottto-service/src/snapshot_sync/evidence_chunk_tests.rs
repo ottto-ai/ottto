@@ -151,6 +151,7 @@ thread_local! {
 /// it. Twenty-one posture fields and the fingerprint.
 const CONTEXT_FIELDS: &[&str] = &[
     "/cache_observations",
+    "/cache_pause_counts",
     "/compaction_count",
     "/context_request_count",
     "/first_own_request_at",
@@ -193,6 +194,7 @@ fn match_context_posture(item: &mut SnapshotItem, from: &SnapshotItem) {
         from.compaction_total_cumulative_dropped_tokens;
     item.compaction_total_duration_ms = from.compaction_total_duration_ms;
     item.cache_observations = from.cache_observations.clone();
+    item.cache_pause_counts = from.cache_pause_counts.clone();
     item.cache_observations_state = from.cache_observations_state.clone();
     item.snapshot_fingerprint = from.snapshot_fingerprint.clone();
 }

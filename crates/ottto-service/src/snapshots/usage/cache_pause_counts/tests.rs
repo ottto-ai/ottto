@@ -58,9 +58,6 @@ fn class(cell: &CachePauseCell) -> Class {
         cell.reusable_tokens,
     )
 }
-fn classes(rows: Vec<PauseRow>) -> Vec<Class> {
-    per_request(rows).iter().map(class).collect()
-}
 fn values(cell: &CachePauseCell) -> [u64; 6] {
     [
         cell.requests,
