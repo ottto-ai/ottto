@@ -3183,14 +3183,17 @@ mod tests {
             git_stdout_capped(&repo, &["cat-file", "-p", "missing"], 1024),
             Err(GitOutputError::Exit(128))
         );
-        // A descendant still holding stdout cannot hold the caller past the
-        // timeout; the reader thread finishes once the pipe closes.
+        // The timed-out git is killed and reaped; its sleeping alias child cannot hold the caller.
+        let alias = "alias.slow=!echo $$ $PPID >slow.pids; exec sleep 30";
         let started = Instant::now();
-        assert_eq!(
-            git_stdout_capped(&repo, &["-c", "alias.slow=!sleep 4", "slow"], 1024),
-            Err(GitOutputError::TimedOut)
-        );
-        assert!(started.elapsed() < GIT_COMMAND_TIMEOUT + Duration::from_secs(1));
+        let slow = git_stdout_capped(&repo, &["-c", alias, "slow"], 1024);
+        assert_eq!(slow, Err(GitOutputError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(15)); // a waiting caller takes 30 s
+        let pids = fs::read_to_string(repo.join("slow.pids")).unwrap();
+        let (descendant, git) = pids.trim().split_once(' ').unwrap();
+        let probe = Command::new("kill").args(["-0", git]).output();
+        let _ = Command::new("kill").arg(descendant).output();
+        assert!(!probe.unwrap().status.success(), "git {git} reaped");
         // Non-ASCII output keeps the 4,096-character (not byte) result.
         fs::write(repo.join("wide"), "\u{e9}".repeat(5000)).unwrap();
         let output = Command::new("git")
