@@ -4438,6 +4438,24 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
     env.cleanup();
 }
 
+/// [format] Shard, checkpoint and scope ids keep the FNV-1a 64 values they
+/// were stored with.
+#[test]
+fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
+    for (bytes, want) in [
+        (&b""[..], 0xcbf2_9ce4_8422_2325),
+        (&b"\0"[..], 0xaf63_bd4c_8601_b7df),
+        ("é".as_bytes(), 0x0ac2_1707_b718_1e01),
+        (&b"019a-session"[..], 0x9558_5134_05c3_35a9),
+    ] {
+        assert_eq!(super::aggregate::stable_hash(bytes), want, "{bytes:?}");
+    }
+    assert_eq!(
+        super::aggregate::session_hash("019a-session"),
+        0x9558_5134_05c3_35a9
+    );
+}
+
 mod a34;
 
 mod claude_copies;

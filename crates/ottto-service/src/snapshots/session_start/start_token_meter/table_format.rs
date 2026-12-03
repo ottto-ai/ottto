@@ -59,12 +59,19 @@ pub(crate) fn stored_matches(stored: &[u8], at: usize, raw: &[u8]) -> bool {
             .all(|(i, (s, r))| s ^ arena_key(at + i) == *r)
 }
 
+/// The 64-bit FNV-1a offset basis.
+pub(crate) const FNV1A_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// 64-bit FNV-1a: fixed, so every host builds the same table and the
 /// runtime probes it the same way.
 pub(crate) fn hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_extend(FNV1A_BASIS, bytes.iter().copied())
+}
+
+/// 64-bit FNV-1a over `bytes`, continuing from `h`.
+pub(crate) fn fnv1a_extend(mut h: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
     for byte in bytes {
-        h ^= u64::from(*byte);
+        h ^= u64::from(byte);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h

@@ -14,6 +14,7 @@
 //! Heap-free: every field is inline, so the state adds no charged heap.
 
 use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, HDigest, Refuse};
+use crate::start_token_meter::{fnv1a_extend, FNV1A_BASIS};
 
 /// The 7 token parts, in wire order.
 pub(in crate::snapshots) const TOKEN_PARTS: usize = 7;
@@ -569,8 +570,8 @@ pub(in crate::snapshots) struct SealInputs {
 impl Provisional {
     /// Folds one counted request-1 block into [`Self::blocks`].
     pub(in crate::snapshots) fn note_block(&mut self, part: usize, units: u64, text: &str) {
-        self.blocks = fnv(
-            self.blocks ^ 0xcbf2_9ce4_8422_2325,
+        self.blocks = fnv1a_extend(
+            self.blocks ^ FNV1A_BASIS,
             (part as u64)
                 .to_le_bytes()
                 .into_iter()
@@ -676,7 +677,7 @@ impl Provisional {
             // The ordered input, bound to the System chosen and the gate
             // evidence (model, version), so a stored seal applies only to
             // the same opening.
-            blocks: fnv(
+            blocks: fnv1a_extend(
                 self.blocks,
                 system
                     .map_or([0; 32], |text| text.digest)
@@ -758,12 +759,3 @@ impl Provisional {
 
 #[cfg(test)]
 mod tests;
-
-/// 64-bit FNV-1a over `bytes`, continuing from `h`.
-fn fnv(mut h: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
-    for byte in bytes {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
