@@ -148,7 +148,7 @@ thread_local! {
 /// The body fields (as `money_oracle::diff` paths) a request id reported by
 /// two families' side files can change: one pass over the page sees both
 /// owners and withholds ROOT's context posture; a chunk sees one and admits
-/// it. Twenty-one posture fields and the fingerprint.
+/// it. Twenty-two posture fields and the fingerprint.
 const CONTEXT_FIELDS: &[&str] = &[
     "/cache_observations",
     "/cache_pause_counts",

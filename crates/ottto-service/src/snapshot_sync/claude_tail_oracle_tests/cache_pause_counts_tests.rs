@@ -394,6 +394,86 @@ fn unproven_copy_counts_in_cells_as_in_money() {
     });
 }
 
+/// [regress] A `/branch` fork repeats its root's response inside the copy
+/// slack. With the root on the page money skips the copy, and so do the
+/// cells: the fork's first own request is `first`, not switched. [behaviour]
+/// The fork alone (its root never read) counts the copy in money, and the
+/// cells count it the same way.
+#[test]
+fn fork_copy_is_counted_only_where_money_counts_it() {
+    with_e2(|| {
+        let copied = "2026-08-02T07:02:30Z";
+        let fork = fork_ref(COPY, ROOT)
+            + &line(COPY, "original", copied, 10)
+            + &line(COPY, "own", "2026-08-02T07:04:00Z", 20);
+        let model = "claude-haiku-4-5";
+        let own_first = cell(
+            SEVEN,
+            model,
+            None,
+            ("unknown", "first", "rebuilt", false, None),
+            [1, 30, 3, 5, 2, 0],
+        );
+
+        let mut c = corpus("pause-counts-fork-with-root");
+        c.root(ROOT, &line(ROOT, "original", copied, 10));
+        c.write_at(&file(COPY), &fork, COPY_BIRTH);
+        let both = page(&c, ScanIndex::default(), 100, false);
+        assert_eq!(
+            body(&both, COPY).unwrap().request_count,
+            1,
+            "money skips the copy"
+        );
+        assert_eq!(counts(&both, COPY), member("complete", vec![own_first]));
+        assert_eq!(
+            counts(&both, ROOT),
+            member(
+                "complete",
+                vec![cell(
+                    SEVEN,
+                    model,
+                    None,
+                    ("unknown", "first", "rebuilt", false, None),
+                    [1, 20, 3, 5, 2, 0],
+                )]
+            ),
+            "the root counts its own response"
+        );
+
+        let mut c = corpus("pause-counts-fork-alone");
+        c.write_at(&file(COPY), &fork, COPY_BIRTH);
+        let alone = page(&c, ScanIndex::default(), 100, false);
+        assert_eq!(
+            body(&alone, COPY).unwrap().request_count,
+            2,
+            "money counts the copy"
+        );
+        assert_eq!(
+            counts(&alone, COPY),
+            member(
+                "complete",
+                vec![
+                    cell(
+                        SEVEN,
+                        model,
+                        None,
+                        ("unknown", "first", "rebuilt", false, None),
+                        [1, 20, 3, 5, 2, 0],
+                    ),
+                    cell(
+                        SEVEN,
+                        model,
+                        None,
+                        ("unknown", "lt_5m", "rebuilt", false, None),
+                        [1, 30, 3, 5, 2, 20],
+                    ),
+                ]
+            )
+        );
+        assert_eq!(cell_sums(&counts(&alone, COPY)), money_sums(&alone, COPY));
+    });
+}
+
 /// [behaviour] Subagent files carry the provider's `isBuiltIn` flag from
 /// their sidecar: true, false, or absent without one. The root has none.
 #[test]
