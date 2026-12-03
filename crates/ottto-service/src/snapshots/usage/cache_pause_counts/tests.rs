@@ -460,6 +460,120 @@ fn split_keys_keep_every_token() {
     assert_eq!(summed, expected);
 }
 
+/// [money] Split pairs: two requests in one hour and model, with the same
+/// lifetime, pause bin, outcome and switch, that differ only by the previous
+/// request's size band, or only by context bucket, stay two cells, each with
+/// its own sums; all cells together still sum to the rows.
+#[test]
+fn split_pairs_stay_two_cells_with_their_own_sums() {
+    type Key = (
+        Option<&'static str>,
+        &'static str,
+        &'static str,
+        &'static str,
+        bool,
+        Option<&'static str>,
+    );
+    let keyed = |cells: &[CachePauseCell]| {
+        cells
+            .iter()
+            .map(|cell| {
+                assert_eq!(
+                    (cell.bucket_start.as_str(), cell.model.as_str()),
+                    (HOUR, MODEL)
+                );
+                let key: Key = (
+                    cell.context_bucket,
+                    cell.lifetime,
+                    cell.gap_bin,
+                    cell.outcome,
+                    cell.switched,
+                    cell.prior_size_band,
+                );
+                (key, values(cell))
+            })
+            .collect::<Vec<_>>()
+    };
+    let totals = |rows: &[PauseRow], cells: &[CachePauseCell]| {
+        let from_rows = rows.iter().fold([0; 5], |sum, r| {
+            [
+                sum[0] + r.requests,
+                sum[1] + r.input + r.read + r.write_5m + r.write_1h,
+                sum[2] + r.read,
+                sum[3] + r.write_5m,
+                sum[4] + r.write_1h,
+            ]
+        });
+        let from_cells = cells.iter().fold([0; 5], |mut sum, cell| {
+            for (total, value) in sum.iter_mut().zip(values(cell)) {
+                *total += value;
+            }
+            sum
+        });
+        assert_eq!(from_cells, from_rows, "the cells sum to the rows");
+    };
+
+    // a. Only the prior size band differs: 250,000 then 350,000 tokens
+    // before two warm 1-hour returns after 10-minute pauses.
+    let band_rows = vec![
+        row(at(0), 240_000, 0, 0, 10_000),
+        row(at(600), 5_000, 340_000, 0, 5_000),
+        row(at(1_200), 2_000, 300_000, 0, 8_000),
+    ];
+    let band_cells = cells(&band_rows);
+    assert_eq!(band_cells.len(), 3);
+    assert_eq!(
+        keyed(&band_cells),
+        [
+            (
+                (None, "1h", "5_60m", "warm", false, Some("200_300k")),
+                [1, 350_000, 340_000, 0, 5_000, 340_000],
+            ),
+            (
+                (None, "1h", "5_60m", "warm", false, Some("300_400k")),
+                [1, 310_000, 300_000, 0, 8_000, 310_000],
+            ),
+            (
+                (None, "1h", "first", "rebuilt", false, None),
+                [1, 250_000, 0, 0, 10_000, 0],
+            ),
+        ]
+    );
+    totals(&band_rows, &band_cells);
+
+    // b. Only the context bucket differs: two warm 1-hour returns a minute
+    // apart, one short and one long.
+    let in_context = |row: PauseRow, bucket| PauseRow {
+        context_bucket: Some(bucket),
+        ..row
+    };
+    let context_rows = vec![
+        in_context(row(at(0), 1_000, 0, 0, 9_000), "short"),
+        in_context(row(at(60), 500, 9_000, 0, 500), "short"),
+        in_context(row(at(120), 1_500, 10_000, 0, 500), "long"),
+    ];
+    let context_cells = cells(&context_rows);
+    assert_eq!(context_cells.len(), 3);
+    assert_eq!(
+        keyed(&context_cells),
+        [
+            (
+                (Some("long"), "1h", "lt_5m", "warm", false, None),
+                [1, 12_000, 10_000, 0, 500, 10_000],
+            ),
+            (
+                (Some("short"), "1h", "first", "rebuilt", false, None),
+                [1, 10_000, 0, 0, 9_000, 0],
+            ),
+            (
+                (Some("short"), "1h", "lt_5m", "warm", false, None),
+                [1, 10_000, 9_000, 0, 500, 10_000],
+            ),
+        ]
+    );
+    totals(&context_rows, &context_cells);
+}
+
 /// [format] The member's wire shape: absent optional keys are omitted and a
 /// partial list may be empty. The fixture is shared with the receiver; its
 /// values were written by hand from `split_rows`.
