@@ -215,10 +215,10 @@ fn attached_telemetry_keeps_money_keys_and_a_modelless_request_is_partial() {
             &(line(ROOT, "a", AT, 10) + &line(ROOT, "b", "2026-08-02T07:01:00Z", 20)),
         );
         c.evidence(&[api("a", 10, 100), api("b", 20, 200)], &[]);
-        let page = page(&c, ScanIndex::default(), 100, false);
-        let counted = counts(&page, ROOT);
+        let clean = page(&c, ScanIndex::default(), 100, false);
+        let counted = counts(&clean, ROOT);
         assert_eq!(counted["coverage"], "complete");
-        assert_eq!(cell_sums(&counted), money_sums(&page, ROOT));
+        assert_eq!(cell_sums(&counted), money_sums(&clean, ROOT));
 
         let mut c = corpus("pause-counts-attached-modelless");
         let modelless = line(ROOT, "c", "2026-08-02T07:02:00Z", 30)
@@ -235,11 +235,11 @@ fn attached_telemetry_keeps_money_keys_and_a_modelless_request_is_partial() {
             &[api("a", 10, 100), api("b", 20, 200), api("c", 30, 300)],
             &[],
         );
-        let page = page(&c, ScanIndex::default(), 100, false);
-        let counted = counts(&page, ROOT);
+        let partial = page(&c, ScanIndex::default(), 100, false);
+        let counted = counts(&partial, ROOT);
         assert_eq!(counted["coverage"], "partial");
         let cells = cell_sums(&counted);
-        let money = money_sums(&page, ROOT);
+        let money = money_sums(&partial, ROOT);
         assert_eq!(cells.values().map(|sum| sum[0]).sum::<u64>(), 2);
         assert_eq!(money.values().map(|sum| sum[0]).sum::<u64>(), 3);
         for (key, sum) in &cells {
