@@ -198,7 +198,8 @@ fn handle_stream(path: PathBuf, mut stream: UnixStream, handler: RequestHandler)
     }
     let peer = local_client_peer(&stream);
     // Same command classes as the XPC row; an unreadable request counts as other.
-    let (response, read_failed) = match read_request(&mut stream) {
+    let read_deadline = Instant::now() + REQUEST_READ_TIMEOUT;
+    let (response, read_failed) = match read_request(&mut stream, read_deadline) {
         Ok(request) => {
             control_class(control_command_class(&request.command));
             (handler(request, peer), false)
@@ -401,27 +402,36 @@ fn peer_pid(_stream: &UnixStream) -> Option<u32> {
     None
 }
 
-fn read_request(stream: &mut UnixStream) -> Result<LocalControlRequest> {
-    let deadline = Instant::now() + REQUEST_READ_TIMEOUT;
+fn read_request(stream: &mut UnixStream, deadline: Instant) -> Result<LocalControlRequest> {
     let mut body = Vec::new();
     let mut chunk = [0_u8; 4096];
 
     loop {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::from(ErrorKind::TimedOut).into());
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
                 body.extend_from_slice(&chunk[..read]);
-                if let Ok(request) = serde_json::from_slice(&body) {
-                    return Ok(request);
+                // A complete JSON request ends in a closing delimiter. Skip decoding
+                // unfinished fragments while keeping serde authoritative for framing.
+                let last = chunk[..read]
+                    .iter()
+                    .rev()
+                    .find(|b| !b.is_ascii_whitespace());
+                if !matches!(last, Some(b'}' | b']')) {
+                    continue;
+                }
+                match serde_json::from_slice(&body) {
+                    Ok(request) if Instant::now() < deadline => return Ok(request),
+                    Ok(_) => return Err(std::io::Error::from(ErrorKind::TimedOut).into()),
+                    Err(_) => {}
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                match wait_for_fd(stream.as_raw_fd(), libc::POLLIN, Some(deadline)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::TimedOut => break,
-                    Err(error) => return Err(error.into()),
-                }
+                wait_for_fd(stream.as_raw_fd(), libc::POLLIN, Some(deadline))?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -508,6 +518,24 @@ mod tests {
     use std::sync::{mpsc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn read_request_checks_deadline_before_reading_available_bytes() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("socket pair");
+        reader.set_nonblocking(true).expect("set nonblocking");
+        writer.write_all(b"{").expect("write request prefix");
+
+        let error = match read_request(&mut reader, Instant::now()) {
+            Ok(_) => panic!("an expired read deadline accepted a request"),
+            Err(error) => error,
+        };
+        let io_error = error.downcast_ref::<std::io::Error>().expect("I/O error");
+        assert_eq!(io_error.kind(), ErrorKind::TimedOut);
+
+        let mut prefix = [0_u8; 1];
+        reader.read_exact(&mut prefix).expect("prefix was not read");
+        assert_eq!(&prefix, b"{");
+    }
 
     #[test]
     fn local_client_peer_captures_euid() {
@@ -687,7 +715,7 @@ mod tests {
 
         wait_for_socket(&path);
         let request = LocalControlRequest {
-            request_id: "req_no_shutdown".to_string(),
+            request_id: "multi_chunk_request_".repeat(512),
             protocol_version: LOCAL_CONTROL_PROTOCOL_VERSION,
             token: Some("token".to_string()),
             client_kind: Some(LocalClientKind::Cli),
@@ -698,9 +726,9 @@ mod tests {
             },
         };
         let mut stream = UnixStream::connect(&path).expect("connect socket");
-        stream
-            .write_all(&serde_json::to_vec(&request).expect("serialize request"))
-            .expect("write request");
+        let mut frame = serde_json::to_vec(&request).expect("serialize request");
+        frame.extend_from_slice(b" \r\n");
+        stream.write_all(&frame).expect("write request");
 
         let mut response = String::new();
         stream.read_to_string(&mut response).expect("read response");

@@ -294,7 +294,7 @@ cat > "$sparkle/Resources/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key>
   <string>org.sparkle-project.Sparkle</string>
   <key>CFBundleShortVersionString</key>
-  <string>${SPARKLE_FRAMEWORK_VERSION:-2.9.2}</string>
+  <string>${SPARKLE_FRAMEWORK_VERSION:-2.9.6}</string>
 </dict>
 </plist>
 PLIST
@@ -770,7 +770,7 @@ expect_sparkle_rejection() {
 }
 # [behaviour] Packaging refuses an embedded Sparkle that differs from the pin.
 SPARKLE_FRAMEWORK_VERSION=2.9.3 expect_sparkle_rejection sparkle-mismatch \
-  "Embedded Sparkle framework version must match the app source pin (2.9.2)" \
+  "Embedded Sparkle framework version must match the app source pin (2.9.6)" \
   --app-root "$app_root" --app-source-commit "$private_commit"
 # [behaviour] A lockfile without exactly one upstream Sparkle pin is refused.
 jq '.pins = []' "$app_root/Package.resolved" > "$app_root/Package.resolved.next"
