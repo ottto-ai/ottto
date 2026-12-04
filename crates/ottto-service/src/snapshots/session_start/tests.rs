@@ -1937,6 +1937,24 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     .unwrap_or_else(|| panic!("{name}: no session_start"))
 }
 
+#[test]
+fn astra_starts_count_when_the_originator_is_supported() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-astra");
+    for (model, originator, reason) in [
+        ("gpt-6.2-astra", "codex_exec", None),
+        ("unlisted-model", "codex_exec", Some("model_not_supported")),
+        ("gpt-6.2-astra", "Codex Desktop", Some("originator_gated")),
+    ] {
+        let mut rows = counted_codex_rows(CODEX_SESSION, originator);
+        rows[1]["payload"]["model"] = json!(model);
+        rows.last_mut().unwrap()["payload"]["info"]["model"] = json!(model);
+        let start = parse_codex_start(&dir, CODEX_SESSION, rows);
+        assert_eq!(start.start_tokens_unavailable, reason, "{model}");
+        let method = reason.is_none().then_some("o200k_base_v1");
+        assert_eq!(start.start_tokens_method, method, "{model}");
+    }
+}
+
 fn assert_unproven(start: &SnapshotSessionStart, label: &str) {
     assert_eq!(start.first_request_uncached_input_tokens, None, "{label}");
     assert_eq!(start.first_request_cache_read_tokens, None, "{label}");
