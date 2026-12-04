@@ -36,23 +36,28 @@ fn money_census_round_trip(census: &ClaudeRequestCensus) -> ClaudeRequestCensus 
         .clone()
 }
 
-/// Writes `index` as v1 JSON with `edit` applied, then loads it back.
+/// Round-trip the typed projection through the native store. The store goes
+/// with this scope, so the caller gets the loaded graph with no route.
 fn money_load_edited(index: &ScanIndex, edit: impl FnOnce(&mut serde_json::Value)) -> ScanIndex {
     let mut json = serde_json::to_value(index).expect("index json");
     edit(&mut json);
     let scratch = crate::test_scratch::ScratchDir::new("money-census-edited");
     let path = scratch.join("index.json");
-    std::fs::write(&path, serde_json::to_vec(&json).expect("json")).expect("write");
-    ScanIndex::load(&path).expect("a census record never quarantines the index")
+    let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(json).expect("typed fixture index"),
+        &path,
+    );
+    e2_pipeline_scan_fixture::detach_route_for_test(&mut loaded);
+    loaded
 }
 
 fn money_decode_one(record: serde_json::Value) -> Option<ClaudeRequestCensusRecord> {
-    money_load_edited(&ScanIndex::default(), |index| {
-        index["claude_request_census"] = serde_json::json!({ "/money/projects/a.jsonl": record });
-    })
-    .claude_request_census_for_test()
-    .get("/money/projects/a.jsonl")
-    .cloned()
+    serde_json::from_value(record).ok()
+}
+
+/// The native store's decode of the same record, as one stored row.
+fn money_decode_stored(record: &serde_json::Value) -> Option<ClaudeRequestCensusRecord> {
+    state_v2::money_test_support::decode_census_row(&serde_json::to_vec(record).unwrap())
 }
 
 fn hashes_base64(hashes: &[u64]) -> String {
@@ -284,10 +289,14 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     };
     let good = money_decode_one(base()).expect("control decodes");
     assert_eq!(good.request_hashes_for_test(), &[1, 2]);
+    assert_eq!(money_decode_stored(&base()), Some(good.clone()));
     // The legacy hex spelling still decodes to the same record.
     let mut legacy = base();
     legacy.as_object_mut().unwrap().remove("b");
     legacy["h"] = serde_json::json!(format!("{:016x}{:016x}", 1, 2));
+    // A stored row is written from the record, so it is canonical: the
+    // store's decoder refuses an older spelling or field (the load fails).
+    assert_eq!(money_decode_stored(&legacy), None);
     assert_eq!(money_decode_one(legacy), Some(good.clone()));
     // Retired ledger fields are unknown fields now: skipped.
     for (field, value) in [
@@ -300,6 +309,7 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     ] {
         let mut record = base();
         record[field] = value;
+        assert_eq!(money_decode_stored(&record), None, "{field}");
         assert_eq!(money_decode_one(record), Some(good.clone()), "{field}");
     }
     use base64::Engine as _;
@@ -327,31 +337,27 @@ fn money_census_decoder_refuses_hostile_record_fields() {
     // h and b together are one field twice.
     with("h-and-b", "h", serde_json::json!(format!("{:016x}", 1)));
     for (name, record) in cases {
+        assert_eq!(money_decode_stored(&record), None, "{name}");
         assert_eq!(money_decode_one(record), None, "{name}");
     }
     // Overflowing numbers are written raw, as a hostile file would.
     let raw = serde_json::to_string(&base()).unwrap();
     for field in ["bi", "r", "ur"] {
         let record = raw.replacen('{', &format!("{{\"{field}\":1e400,"), 1);
-        let mut index = serde_json::to_value(ScanIndex::default()).unwrap();
-        index["claude_request_census"] =
-            serde_json::json!({ "/money/projects/a.jsonl": "RECORD-PLACEHOLDER" });
-        let text = serde_json::to_string(&index)
-            .unwrap()
-            .replace("\"RECORD-PLACEHOLDER\"", &record);
-        let scratch = crate::test_scratch::ScratchDir::new("money-census-overflow");
-        let path = scratch.join("index.json");
-        std::fs::write(&path, text).unwrap();
-        let loaded = ScanIndex::load(&path).expect("never quarantined");
         assert!(
-            loaded.claude_request_census_for_test().is_empty(),
+            serde_json::from_str::<ClaudeRequestCensusRecord>(&record).is_err(),
             "{field}: 1e400 is malformed"
+        );
+        assert!(
+            state_v2::money_test_support::decode_census_row(record.as_bytes()).is_none(),
+            "{field}: the store refuses 1e400"
         );
     }
     // A partial birth group is malformed.
     let mut partial_birth = base();
     partial_birth["bi"] = serde_json::json!(1);
     partial_birth["bd"] = serde_json::json!(1);
+    assert_eq!(money_decode_stored(&partial_birth), None);
     assert_eq!(money_decode_one(partial_birth), None);
 }
 

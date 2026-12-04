@@ -36,10 +36,14 @@ fn terminal_contract_legacy_decode_and_lenient_repair_preserve_version() {
             if repair {
                 record["failed_reconstruction_count"] = Value::Null;
             }
-            let mut loaded = e2_pipeline_scan_fixture::seed_json_for_test(
-                &path,
-                &serde_json::to_vec(&wire).unwrap(),
+            index.quarantined_snapshot_fingerprints.remove(&fingerprint);
+            e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut index,
+                "quarantined_snapshot_fingerprints",
+                &fingerprint,
+                &record.to_string(),
             );
+            let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&index, &path);
             assert!(loaded.decode_holds.is_empty());
             assert_eq!(
                 loaded.quarantined_snapshot_fingerprints[&fingerprint].reconstruction_contract,

@@ -72,18 +72,23 @@ struct LcLoad {
     lines: Vec<String>,
 }
 
-/// Encode a legacy fixture (generation 1), apply one mutation to its bytes
-/// the way an older or defective writer would leave them, then load once
-/// through the daemon's source-aware path.
+/// Publish typed fixture rows without loading them before measuring containment.
 fn lc_load(scratch: &Path, name: &str, mutate: impl FnOnce(&mut Value)) -> LcLoad {
     let path = scratch.join(format!("{name}-claude_code-scan-index-v3.json"));
     let mut index = lc_fixture();
     index.generation = 1;
     let mut value = serde_json::to_value(&index).unwrap();
-    let generation = value["generation"].as_u64().expect("saved generation");
     mutate(&mut value);
-    let written = serde_json::to_vec(&value).unwrap();
-    fs::write(&path, &written).unwrap();
+    let index: ScanIndex = serde_json::from_value(value).unwrap();
+    let generation = index.generation;
+    e2_pipeline_scan_fixture::bind_source_for_test(&path, SnapshotSource::ClaudeCode);
+    state_v2::money_test_support::write_index_fixture(
+        &index,
+        &path,
+        &state_v2::money_test_support::FixtureProgress::default(),
+        generation,
+    );
+    let written = fs::read(&path).unwrap();
     let before = scan_index_load_drops_for_test();
     let lines_before = scan_index_containment_lines_for_test().len();
     let result = ScanIndex::load_for_snapshot_source(&path, SnapshotSource::ClaudeCode);
@@ -272,12 +277,10 @@ fn load_and_save_refuse_older_ledger_versions_and_keep_bytes() {
         let Err(error) = &load.result else {
             panic!("an older ledger is refused");
         };
-        assert!(matches!(
-            error.downcast_ref::<lenient_decode::Error>(),
-            Some(lenient_decode::Error::Refused(
-                lenient_decode::OLDER_LEDGER_REFUSAL
-            ))
-        ));
+        assert_eq!(
+            error.downcast_ref::<state_v2::Hold>(),
+            Some(&state_v2::Hold::OlderLedger)
+        );
         // One alarm per source per process: only the first refusal says so.
         let alarms = load
             .lines
@@ -301,10 +304,10 @@ fn load_and_save_refuse_older_ledger_versions_and_keep_bytes() {
     }
 }
 
-/// Unbound inspection refuses structural damage without publication authority;
-/// a valid legacy index still loads with nothing dropped.
+/// [format] A native load keeps a valid graph, and detached bytes load as missing.
+/// Structural decoding of detached old JSON was specific to the retired reader.
 #[test]
-fn unbound_load_refuses_undecodable_index_and_drops_nothing_from_valid_one() {
+fn native_load_keeps_valid_graph_and_unbound_ignores_truncation() {
     let scratch = crate::test_scratch::ScratchDir::new("load-containment-structural");
     let valid = lc_load(&scratch, "valid", |_| {});
     let (mut index, drops) = lc_assert_kept(&scratch, valid);
@@ -313,11 +316,9 @@ fn unbound_load_refuses_undecodable_index_and_drops_nothing_from_valid_one() {
 
     let path = scratch.join("truncated-claude_code-scan-index-v3.json");
     fs::write(&path, b"{\"schema_version\":").unwrap();
-    let error = ScanIndex::load(&path).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<state_v2::Hold>(),
-        Some(&state_v2::Hold::ForeignBinding)
-    );
+    let (detached, origin) = ScanIndex::load_inner(&path, None).unwrap();
+    assert!(matches!(origin, LoadOrigin::Missing));
+    assert_eq!(detached.generation, 0);
     assert_eq!(fs::read(&path).unwrap(), b"{\"schema_version\":");
     assert_eq!(lc_corrupt_siblings(&scratch), 0);
 }
@@ -359,8 +360,9 @@ fn unbound_semantic_repairs_cannot_replace_the_legacy_input() {
     let load = lc_load(&scratch, "save", |value| {
         value["snapshot_activity_at"][lc_hex('c')] = json!("not-rfc3339");
     });
-    let path = load.path.clone();
-    let raw = load.written.clone();
+    let path = scratch.join("detached.json");
+    let raw = serde_json::to_vec(&lc_fixture()).unwrap();
+    fs::write(&path, &raw).unwrap();
     let (mut repaired, drops) = lc_assert_kept(&scratch, load);
     assert_eq!(drops.activity, 1);
     let generation = repaired.generation;

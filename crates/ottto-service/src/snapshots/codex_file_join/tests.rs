@@ -2758,13 +2758,10 @@ fn malformed_or_missing_captured_metadata_holds_without_resetting_index() {
         let root = native_join_fixture_root(true);
         let (mut working, mut result) = scan(&root, ScanIndex::default(), 2);
         finalize_scan_after_policy(SnapshotSource::Codex, &mut result, &mut working);
-        let (mut captured, changed) =
+        let (captured, changed) =
             working.stage_codex_recovery_capture(&ScanIndex::default(), &result.snapshots);
         assert_eq!(changed.len(), 1);
-        let path = root.join("capture.json");
-        captured
-            .save_fixture_for_source(&path, SnapshotSource::Codex)
-            .unwrap();
+        let path = root.join("codex-capture.json");
         let key = captured
             .files
             .iter()
@@ -2772,13 +2769,9 @@ fn malformed_or_missing_captured_metadata_holds_without_resetting_index() {
             .unwrap()
             .0
             .clone();
-        let mut value = serde_json::to_value(&captured).unwrap();
-        value["files"][&key]["codex_captured_tier_receipt"] = malformed;
-        e2_pipeline_scan_fixture::seed_json_for_test(
-            &path,
-            &serde_json::to_vec(&value).unwrap(),
-        );
-        let loaded = ScanIndex::load(&path).unwrap();
+        let loaded = e2_pipeline_scan_fixture::seed_file_fault(&captured, &path, &key, |file| {
+            file["codex_captured_tier_receipt"] = malformed;
+        });
         assert_eq!(
             loaded.files.len(),
             2,
@@ -3281,12 +3274,11 @@ fn unknown_version_preserves_protected_state() {
         json!({"opaque":true}),
         Value::Null,
     ] {
-        let mut value = serde_json::to_value(&captured).unwrap();
         let key = captured.files.keys().next().unwrap();
-        value["files"][key]["codex_captured_joined_member_set"] = malformed;
-        let path = root.join("malformed.json");
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let loaded = ScanIndex::load(&path).unwrap();
+        let path = root.join("codex-malformed.json");
+        let loaded = e2_pipeline_scan_fixture::seed_file_fault(&captured, &path, key, |file| {
+            file["codex_captured_joined_member_set"] = malformed;
+        });
         assert_eq!(loaded.files.len(), 2);
         let (_, result) = scan(&root, loaded, 2);
         assert!(result.snapshots.is_empty());

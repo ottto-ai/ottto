@@ -5,9 +5,6 @@ use crate::snapshots::*;
 impl ScanIndex {
     /// Records the process's first persistent load of this destination path.
     pub(in crate::snapshots) fn note_first_index_load(&self, path: &Path) -> bool {
-        if !self.persistence_available() {
-            return false;
-        }
         static LOADED: std::sync::OnceLock<Mutex<BTreeSet<PathBuf>>> = std::sync::OnceLock::new();
         LOADED
             .get_or_init(|| Mutex::new(BTreeSet::new()))

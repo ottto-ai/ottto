@@ -1,17 +1,12 @@
-// Persistence boundary only. Holds never grant proof, acceptance or retry.
+//! Persistence boundary only. Holds never grant proof, acceptance or retry.
 use super::*;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::value::RawValue;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-// Source-owner admission: input/8 with a 1 MiB floor and 8 MiB ceiling.
-// No parser-copy/census credit is consumed. Check before allocating raw bytes.
+// Native raw custody is admitted before allocating bytes.
 const HOLD_BYTES_MAX: u64 = 8 * 1024 * 1024;
-const HOLD_BYTES_MIN: u64 = 1024 * 1024;
-pub(super) fn hold_bytes_limit(input_len: u64) -> u64 {
-    (input_len / 8).clamp(HOLD_BYTES_MIN, HOLD_BYTES_MAX)
-}
 const HOLD_COUNT_MAX: usize = 4096;
 // Inline bookkeeping retained for each slot: key/map entries, shared payload
 // and Arc counters, and both fixed-size scope keys. Tree-node slack remains
@@ -148,15 +143,25 @@ impl Holds {
         anyhow::ensure!(previous.is_none(), "state_v2_duplicate_hold");
         Ok(())
     }
+    /// Attach synthetic raw custody using the same owner proof and admission as native rows.
+    #[cfg(test)]
+    pub(super) fn insert_fixture_raw(&mut self, field: &str, key: &str, raw: &str) {
+        let owner = (field == "files")
+            .then(|| held_file_owner(serde_json::from_str(raw).unwrap()))
+            .flatten();
+        let key_len = serde_json::to_string(key).unwrap().len();
+        let charge = key_len as u64 + raw.len() as u64 + HOLD_RECORD_OVERHEAD;
+        self.v2_insert(field, key.into(), raw.as_bytes().to_vec(), owner, charge)
+            .unwrap();
+        self.rebuild_scopes();
+    }
+
     pub(super) fn v2_finish(&mut self, provenance: (u128, u64)) {
         self.1 = RepairProvenance {
             sum: provenance.0,
             count: provenance.1,
         };
         self.rebuild_scopes();
-    }
-    pub(super) fn contains_field(&self, field: &str) -> bool {
-        self.0.get(field).is_some_and(|slots| !slots.is_empty())
     }
     pub(super) fn file_keys(&self) -> impl Iterator<Item = &str> {
         self.0
@@ -285,9 +290,6 @@ impl<T: Serialize> Serialize for WireMap<'_, T> {
 
 impl Serialize for ScanIndex {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        if !self.persistence_available() {
-            return Err(serde::ser::Error::custom("scan_index_map_unavailable"));
-        }
         let mut map = serializer.serialize_map(None)?;
         macro_rules! field {
             ($name:ident) => {
@@ -492,20 +494,6 @@ pub(super) enum Error {
     #[error("lenient_hold_budget_exceeded")]
     HoldBudget,
 }
-/// Which fields one `Decoder::index` pass decodes; every other field is
-/// skipped by its lexical span, unread.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    /// Controls and counters, before any record can spend hold admission.
-    Headers,
-    Full,
-}
-fn header_field(name: &str) -> bool {
-    matches!(
-        name,
-        "schema_version" | "generation" | "accepted_snapshot_fingerprint_ledger_version"
-    )
-}
 #[derive(Default)]
 struct Counts {
     drops: ScanIndexLoadDrops,
@@ -516,14 +504,13 @@ struct Counts {
 }
 struct Decoder<R> {
     reader: R,
-    input_len: u64,
+
     held_bytes: u64,
     held_count: usize,
     holds: Holds,
     counts: Counts,
     family_spans: BTreeMap<&'static str, Span>,
-    census_resource: bool,
-    persistence_map: bool,
+
     // Hydrate keeps immutable raw evidence alive until freeze/drop analysis.
     original_holds: Option<Holds>,
 }
@@ -531,13 +518,10 @@ struct Decoder<R> {
 struct Span {
     start: u64,
     len: u64,
-    resource: bool,
 }
 
-// Constant-space gate over ORIGINAL bytes. No nesting tags/parent stack are
-// retained. Serde grammar checks run only after this gate caps their depth;
-// optional resource evidence is drained before it can reach a Serde scanner.
-const MAX_JSON_DEPTH: usize = claude_request_census::MAX_EVIDENCE_DEPTH;
+// Bound nesting before examining a native raw slot.
+const MAX_JSON_DEPTH: usize = 256;
 fn json_ws(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
@@ -605,62 +589,7 @@ impl NumberState {
         Ok(())
     }
 }
-fn lexical_optional_span<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<Span, Error> {
-    // Match CensusRead's complete field drain, including leading/trailing
-    // whitespace. Defer grammar until resource classification is final: an
-    // early bad token must not quarantine later over-depth optional evidence.
-    // The field's size is never a resource: nothing here buffers it.
-    let start = reader.stream_position()?;
-    let mut len = 0u64;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut resource = false;
-    while let Some(byte) = peek(reader)? {
-        if !quoted && depth == 0 && matches!(byte, b',' | b'}' | b']') {
-            break;
-        }
-        reader.consume(1);
-        len += 1;
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'{' | b'[' => {
-                    depth = depth
-                        .checked_add(1)
-                        .ok_or(Error::Refused("nesting resource cap"))?;
-                    resource |= depth > MAX_JSON_DEPTH;
-                }
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-    if quoted || depth != 0 {
-        return Err(syntax());
-    }
-    Ok(Span {
-        start,
-        len,
-        resource,
-    })
-}
-fn lexical_span<R: BufRead + Seek>(
-    reader: &mut R,
-    optional: bool,
-    base_depth: usize,
-) -> std::result::Result<Span, Error> {
-    if optional {
-        return lexical_optional_span(reader);
-    }
+fn lexical_span<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<Span, Error> {
     let first = whitespace(reader)?.ok_or_else(syntax)?;
     if matches!(first, b',' | b'}' | b']' | b':') {
         return Err(syntax());
@@ -704,7 +633,7 @@ fn lexical_span<R: BufRead + Seek>(
                     depth = depth
                         .checked_add(1)
                         .ok_or(Error::Refused("nesting resource cap"))?;
-                    if depth.saturating_add(base_depth) > MAX_JSON_DEPTH {
+                    if depth > MAX_JSON_DEPTH {
                         return Err(Error::Refused("main document nesting resource cap"));
                     }
                 }
@@ -717,267 +646,23 @@ fn lexical_span<R: BufRead + Seek>(
         }
     }
     number.finish()?;
-    Ok(Span {
-        start,
-        len,
-        resource: false,
-    })
+    Ok(Span { start, len })
 }
-fn checked_grammar<R: BufRead + Seek>(
-    reader: &mut R,
-    span: Span,
-) -> std::result::Result<(), Error> {
-    // Only admitted depth reaches this library parser. Its scratch is bounded
-    // by MAX_JSON_DEPTH, never the depth of discarded original evidence.
-    // Pinned serde_json 1.0.149 deserialize_ignored_any calls iterative
-    // ignore_value directly; the native 128-level check_recursion is not used.
-    reader.seek(SeekFrom::Start(span.start))?;
-    serde_json::from_reader::<_, serde::de::IgnoredAny>((&mut *reader).take(span.len)).map_err(
-        |error| {
-            if error.is_io() {
-                Error::Refused("input read failed")
-            } else {
-                Error::Syntax(error)
-            }
-        },
-    )?;
-    reader.seek(SeekFrom::Start(span.start + span.len))?;
-    Ok(())
-}
-fn validate_original<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<bool, Error> {
-    reader.seek(SeekFrom::Start(0))?;
-    let first = whitespace(reader)?.ok_or_else(syntax)?;
-    let array = first == b'[';
-    if !matches!(first, b'{' | b'[') {
-        let span = lexical_span(reader, false, 0)?;
-        checked_grammar(reader, span)?;
-        if whitespace(reader)?.is_some() {
-            return Err(syntax());
-        }
-        return Err(Error::Refused("index shape"));
-    }
-    reader.consume(1);
-    let close = if array { b']' } else { b'}' };
-    let mut position = 0;
-    let mut census_resource = false;
-    if whitespace(reader)? != Some(close) {
-        loop {
-            let name = if array {
-                FIELDS.get(position).copied()
-            } else {
-                if whitespace(reader)? != Some(b'"') {
-                    return Err(syntax());
-                }
-                let key = lexical_span(reader, false, 1)?;
-                checked_grammar(reader, key)?;
-                let name = if key.len <= 512 {
-                    reader.seek(SeekFrom::Start(key.start))?;
-                    let name = serde_json::from_reader::<_, String>((&mut *reader).take(key.len))
-                        .map_err(Error::Syntax)?;
-                    reader.seek(SeekFrom::Start(key.start + key.len))?;
-                    FIELDS.iter().copied().find(|field| *field == name)
-                } else {
-                    None
-                };
-                if whitespace(reader)? != Some(b':') {
-                    return Err(syntax());
-                }
-                reader.consume(1);
-                name
-            };
-            let optional = optional_census(name) || optional_money_hint(name);
-            // CensusRead streams positional-array separator whitespace before
-            // capture; object-field evidence starts immediately after ':'.
-            if array {
-                whitespace(reader)?;
-            }
-            let value = lexical_span(reader, optional, 1)?;
-            if optional {
-                if name == Some("claude_request_census") {
-                    census_resource |= value.resource;
-                }
-                if !value.resource {
-                    checked_grammar(reader, value)?;
-                }
-            }
-            position += 1;
-            match whitespace(reader)? {
-                Some(byte) if byte == close => break,
-                Some(b',') => {
-                    reader.consume(1);
-                }
-                _ => return Err(syntax()),
-            }
-        }
-    }
-    reader.consume(1);
-    if whitespace(reader)?.is_some() {
-        return Err(syntax());
-    }
-    reader.seek(SeekFrom::Start(0))?;
-    // CensusRead now drains depth/byte RESOURCE evidence to null. Everything
-    // else was depth-gated above. This checks full JSON grammar without a DOM,
-    // including delimiter kinds/commas and grammar in admitted optional data.
-    claude_request_census::validate_gated_syntax(&mut *reader).map_err(|error| {
-        if error.is_io() {
-            Error::Refused("input read failed")
-        } else {
-            Error::Syntax(error)
-        }
-    })?;
-    reader.seek(SeekFrom::Start(0))?;
-    Ok(census_resource)
-}
-/// Local money hints: damage drops the hint, never the index.
-fn optional_money_hint(name: Option<&str>) -> bool {
-    matches!(
-        name,
-        Some("claude_money_birth_store" | "claude_copy_removals")
-    )
-}
-
-fn optional_census(name: Option<&str>) -> bool {
-    matches!(
-        name,
-        Some("claude_request_census" | "claude_request_census_shadow" | "reread_guard")
-    )
-}
-
-fn note_refusal(error: &Error, stage: &str, source: &str) {
-    let kind = match error {
-        // The ledger-version paths already have their once-per-source alarm.
-        // Keep that existing counter/alarm contract rather than adding repeats.
-        Error::Refused("accepted-ledger version" | OLDER_LEDGER_REFUSAL) => return,
-        Error::Refused("schema_version") => "control",
-        Error::Refused("duplicate index field" | "duplicate record key") => "duplicate",
-        Error::Refused("main document nesting resource cap" | "nesting resource cap") => "resource",
-        Error::Refused("unhandled index field") => "unhandled_field",
-        Error::Refused(
-            "input changed during decode" | "changed input" | "changed repair input",
-        ) => "changed_input",
-        Error::Refused(_) => "strict_decode",
-        Error::Io(_) => "io",
-        Error::Syntax(_) | Error::HoldBudget => return,
-    };
-    emit_scan_index_containment_line(format!(
-        "local snapshot scan index {stage}: source={source} refusal_kind={kind} source_paused=1 index_kept=1; recover with compatible decoding or reviewed repair, never delete the index"
-    ));
-}
-
-pub(super) fn read<R: BufRead + Seek>(
-    reader: R,
-    stage: &str,
-    source: &'static str,
-) -> std::result::Result<ScanIndex, Error> {
-    let result = read_inner(reader, stage, source);
-    if let Err(error) = &result {
-        note_refusal(error, stage, source);
-    }
-    result
-}
-
-fn read_inner<R: BufRead + Seek>(
-    reader: R,
-    stage: &str,
-    source: &'static str,
-) -> std::result::Result<ScanIndex, Error> {
-    read_persistence_mode(reader, stage, source, false, None)
-}
-fn read_persistence_mode<R: BufRead + Seek>(
-    mut reader: R,
-    stage: &str,
-    source: &'static str,
-    map_only: bool,
-    partial: Option<[Option<scan_index_persistence::MapUnavailable>; 3]>,
-) -> std::result::Result<ScanIndex, Error> {
-    let input_len = reader.seek(SeekFrom::End(0))?;
-    reader.seek(SeekFrom::Start(0))?;
-    let census_resource = validate_original(&mut reader)?;
-    // Missing maps cannot defund already-held negative metadata. A Partial
-    // index has no publication/acquisition authority. Keep the existing absolute
-    // hold/count ceilings, then charge its retained custody in the adapter.
-    let input_len = if partial.is_some() {
-        input_len.max(HOLD_BYTES_MAX * 8)
-    } else {
-        input_len
-    };
-    let mut decoder = Decoder {
-        reader,
-        input_len,
-        held_bytes: 0,
-        held_count: 0,
-        holds: Holds::default(),
-        counts: Counts::default(),
-        family_spans: BTreeMap::new(),
-        census_resource,
-        persistence_map: map_only,
-        original_holds: None,
-    };
-    // Controls are checked before any record can exhaust hold admission.
-    // Otherwise a future ledger placed after damaged records could be renamed
-    // as corruption before this build learns it cannot interpret the file.
-    let mut headers = decoder.index(Pass::Headers)?;
-    if partial.is_some() {
-        if headers.schema_version != scan_index_persistence::OUTER_SCHEMA {
-            return Err(Error::Refused("partial storage schema"));
-        }
-        headers.schema_version = SCAN_INDEX_SCHEMA_VERSION;
-    }
-    view_controls(&headers, source, map_only)?;
-    drop(headers);
-    decoder.reader.seek(SeekFrom::Start(0))?;
-    let result = decoder.index(Pass::Full);
-    if matches!(result, Err(Error::HoldBudget)) {
-        // A load has not decided whether a rebuild is permitted yet. The
-        // quarantine boundary emits that token after its shared loop guard.
-        let fallback = if stage == "load" {
-            "pending_rebuild_guard"
-        } else {
-            "cas_refusal_without_rewrite"
-        };
-        emit_scan_index_containment_line(format!(
-            "local snapshot scan index {stage}: source={source} lenient_hold_budget_exceeded=1 fallback={fallback}"
-        ));
-    }
-    let mut index = result?;
-    if let Some(unavailable) = partial {
-        index.persistence_unavailable = unavailable;
-    }
-    if partial.is_some() {
-        index.schema_version = SCAN_INDEX_SCHEMA_VERSION;
-    }
-    finish_decode(
-        &mut index,
-        decoder.holds,
-        decoder.counts,
-        stage,
-        source,
-        map_only,
-    )?;
-    Ok(index)
-}
-
-// The common tail of full, partial and v2 reads. The raw-dependent
-// repair/freeze pass must finish before these semantic drops and scope rebuilds.
+// Complete raw-dependent repair and freezing before semantic drops and scope rebuilding.
 fn finish_decode(
     index: &mut ScanIndex,
     holds: Holds,
     mut counts: Counts,
     stage: &str,
     source: &'static str,
-    map_only: bool,
 ) -> std::result::Result<(), Error> {
-    view_controls(index, source, map_only)?;
+    controls(index, source)?;
     // Normalize on every successful read, including CAS. A bad
     // cutoff clears the loaded marker so prior-history signals re-derive it.
     index.drop_malformed_claude_history_cutoff();
     index.decode_holds = holds;
     index.decode_holds.rebuild_scopes();
-    let semantic = if !map_only && index.persistence_available() {
-        index.drop_invalid_index_records()
-    } else {
-        ScanIndexLoadDrops::default()
-    };
+    let semantic = index.drop_invalid_index_records();
     counts.drops.activity += semantic.activity;
     counts.drops.accepted += semantic.accepted;
     counts.drops.quarantine += semantic.quarantine;
@@ -992,16 +677,7 @@ fn finish_decode(
             counts.authority_repairs,
         ],
     );
-    if !map_only && index.persistence_available() {
-        index.drop_unbound_claude_authority_records(stage);
-    }
-    if map_only
-        && (!index.decode_holds.is_empty()
-            || index.decode_holds.1.count != 0
-            || counts.drops.activity + counts.drops.accepted + counts.drops.quarantine != 0)
-    {
-        return Err(Error::Refused("incomplete persistence map"));
-    }
+    index.drop_unbound_claude_authority_records(stage);
     Ok(())
 }
 
@@ -1073,7 +749,6 @@ impl Decoder<std::io::Cursor<Vec<u8>>> {
         let span = Span {
             start: 0,
             len: input.0.len() as u64,
-            resource: false,
         };
         self.reader = std::io::Cursor::new(input.0);
         Ok(Some(span))
@@ -1098,7 +773,6 @@ impl Decoder<std::io::Cursor<Vec<u8>>> {
                     Span {
                         start,
                         len: input.0.len() as u64 - start,
-                        resource: false,
                     },
                 );
             }};
@@ -1118,8 +792,7 @@ fn typed_record_hash(value: &impl Serialize) -> std::result::Result<[u8; 32], Er
         .ok_or(Error::Refused("typed row view"))
 }
 
-/// Normalize an unpublished mapped graph with the v1 record codecs and the
-/// same repair/freeze/drop tail as ordinary and claim-only v1 CAS rereads.
+/// Normalize the mapped graph for native load and CAS.
 /// The caller must supply the current storage snapshot, never a mutated working
 /// graph. Original custody stays immutable until raw-dependent decisions end.
 pub(super) fn post_decode_hydrated(
@@ -1131,7 +804,7 @@ pub(super) fn post_decode_hydrated(
     let original = std::mem::take(&mut index.decode_holds);
     let mut decoder = Decoder {
         reader: std::io::Cursor::new(Vec::new()),
-        input_len: u64::MAX,
+
         held_bytes: 0,
         held_count: 0,
         holds: Holds {
@@ -1140,8 +813,7 @@ pub(super) fn post_decode_hydrated(
         },
         counts: Counts::default(),
         family_spans: BTreeMap::new(),
-        census_resource: false,
-        persistence_map: false,
+
         original_holds: Some(original),
     };
     // Typed row views are already decoded. Re-run the exact record codecs for
@@ -1156,7 +828,6 @@ pub(super) fn post_decode_hydrated(
             }
         };
     }
-    // records takes the field before the span and the debt flag after it.
     macro_rules! records {
         ($field:ident) => {
             if let Some(span) = decoder.raw_hydrate_input(stringify!($field))? {
@@ -1164,7 +835,7 @@ pub(super) fn post_decode_hydrated(
                 for key in decoder.original_holds.as_ref().unwrap().0[stringify!($field)].keys() {
                     records.remove(key);
                 }
-                records.extend(decoder.records(stringify!($field), span, true)?);
+                records.extend(decoder.records(stringify!($field), span)?);
             }
         };
     }
@@ -1177,7 +848,7 @@ pub(super) fn post_decode_hydrated(
         index
             .v2_mut()
             .growth_retention
-            .extend(decoder.records("growth_retention", span, true)?);
+            .extend(decoder.records("growth_retention", span)?);
     }
     records!(claude_usage_family_witnesses);
     for (key, record) in &index.quarantined_snapshot_fingerprints {
@@ -1227,42 +898,17 @@ pub(super) fn post_decode_hydrated(
             );
         }
     }
-    finish_decode(index, decoder.holds, decoder.counts, stage, source, false)
+    finish_decode(index, decoder.holds, decoder.counts, stage, source)
 }
 
-pub(super) fn read_file(
-    file: File,
-    stage: &str,
-    source: &'static str,
-) -> std::result::Result<ScanIndex, Error> {
-    let before = sampled_scan::codex_cursor::OpenStamp::capture(&file)?;
-    let mut reader = BufReader::new(file);
-    let result = read(&mut reader, stage, source);
-    let after = sampled_scan::codex_cursor::OpenStamp::capture(reader.get_ref())?;
-    if before != after {
-        let error = Error::Refused("input changed during decode");
-        note_refusal(&error, stage, source);
-        return Err(error);
-    }
-    result
-}
 /// Refuse a schema or accepted-ledger version this build does not read. Only
 /// the current ledger loads: an older one is held for a reset, never migrated.
 pub(super) fn controls(index: &ScanIndex, source: &'static str) -> std::result::Result<(), Error> {
-    view_controls(index, source, false)
-}
-/// A map-only shard view is synthetic and carries no ledger (it decodes as
-/// 0), so it checks the schema only. Every other read checks the real ledger.
-fn view_controls(
-    index: &ScanIndex,
-    source: &'static str,
-    map_only: bool,
-) -> std::result::Result<(), Error> {
     if index.schema_version != SCAN_INDEX_SCHEMA_VERSION {
         return Err(Error::Refused("schema_version"));
     }
     let version = index.accepted_snapshot_fingerprint_ledger_version;
-    if map_only || version == SNAPSHOT_ACCEPTED_LEDGER_VERSION {
+    if version == SNAPSHOT_ACCEPTED_LEDGER_VERSION {
         return Ok(());
     }
     alarm_unsupported_scan_index_ledger(source, version);
@@ -1359,68 +1005,7 @@ impl<R: BufRead + Seek> Decoder<R> {
         Ok(())
     }
     fn span(&mut self) -> std::result::Result<Span, Error> {
-        lexical_span(&mut self.reader, false, 0)
-    }
-    fn span_optional(&mut self, optional: bool) -> std::result::Result<Span, Error> {
-        lexical_span(&mut self.reader, optional, 1)
-    }
-    /// The carried debt has its own entry/byte fund. Admit each key and ACK
-    /// before allocation; charge wire bytes plus conservative retained metadata.
-    fn carried_incidence(
-        &mut self,
-        span: Span,
-    ) -> std::result::Result<BTreeMap<String, BTreeSet<String>>, Error> {
-        self.reader.seek(SeekFrom::Start(span.start))?;
-        if self.ws()? != Some(b'{') {
-            return Err(Error::Refused("carried incidence type"));
-        }
-        self.eat(b'{')?;
-        let mut entries = 0usize;
-        let mut bytes = 0u64;
-        let mut result = BTreeMap::new();
-        while self.ws()? != Some(b'}') {
-            let key = self.span()?;
-            entries = entries.saturating_add(1);
-            bytes = bytes.saturating_add(key.len).saturating_add(256);
-            if entries > CARRIED_ACK_ENTRIES_MAX || bytes > CARRIED_ACK_BYTES_MAX as u64 {
-                return Err(Error::Refused(CARRIED_ACK_BUDGET_REFUSAL));
-            }
-            let key: String = self.typed(key)?;
-            self.eat(b':')?;
-            if self.ws()? != Some(b'[') {
-                return Err(Error::Refused("carried incidence members type"));
-            }
-            self.eat(b'[')?;
-            let mut members = BTreeSet::new();
-            while self.ws()? != Some(b']') {
-                let fp = self.span()?;
-                entries = entries.saturating_add(1);
-                bytes = bytes
-                    .saturating_add(fp.len.saturating_mul(2))
-                    .saturating_add(256);
-                if entries > CARRIED_ACK_ENTRIES_MAX || bytes > CARRIED_ACK_BYTES_MAX as u64 {
-                    return Err(Error::Refused(CARRIED_ACK_BUDGET_REFUSAL));
-                }
-                let fp: String = self.typed(fp)?;
-                members.insert(fp);
-                if self.ws()? == Some(b',') {
-                    self.eat(b',')?;
-                } else {
-                    break;
-                }
-            }
-            self.eat(b']')?;
-            if result.insert(key, members).is_some() {
-                return Err(Error::Refused("duplicate carried incidence key"));
-            }
-            if self.ws()? == Some(b',') {
-                self.eat(b',')?;
-            } else {
-                break;
-            }
-        }
-        self.eat(b'}')?;
-        Ok(result)
+        lexical_span(&mut self.reader)
     }
     fn typed<T: serde::de::DeserializeOwned>(
         &mut self,
@@ -1432,39 +1017,11 @@ impl<R: BufRead + Seek> Decoder<R> {
         self.reader.seek(SeekFrom::Start(span.start + span.len))?;
         result
     }
-    // A u64 needs at most 20 wire bytes (null needs four). Reject a wider
-    // diagnostic scalar before Serde can buffer a malformed JSON string.
-    fn diagnostic_timestamp(&mut self, span: Span) -> std::result::Result<Option<u64>, Error> {
-        if span.len > 20 {
-            return Ok(None);
-        }
-        self.history_scalar(span, None)
-    }
-
-    // History scalars repair only type damage, without allocating a Value for
-    // an arbitrarily large malformed record. Seek/I/O errors still propagate.
-    fn history_scalar<T: serde::de::DeserializeOwned>(
-        &mut self,
-        span: Span,
-        malformed: T,
-    ) -> std::result::Result<T, Error> {
-        self.reader.seek(SeekFrom::Start(span.start))?;
-        let result = serde_json::from_reader((&mut self.reader).take(span.len));
-        self.reader.seek(SeekFrom::Start(span.start + span.len))?;
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) if error.is_io() => Err(Error::Io(std::io::Error::new(
-                error.io_error_kind().unwrap_or(std::io::ErrorKind::Other),
-                error,
-            ))),
-            Err(_) => Ok(malformed),
-        }
-    }
     fn check_hold_bytes(&self, bytes: u64) -> std::result::Result<(), Error> {
         if self
             .held_bytes
             .checked_add(bytes)
-            .map_or(true, |total| total > hold_bytes_limit(self.input_len))
+            .map_or(true, |total| total > HOLD_BYTES_MAX)
         {
             return Err(Error::HoldBudget);
         }
@@ -1557,24 +1114,18 @@ impl<R: BufRead + Seek> Decoder<R> {
         &mut self,
         field: &'static str,
         span: Span,
-        debt: bool,
     ) -> std::result::Result<BTreeMap<String, T>, Error> {
-        self.records_checked(field, span, debt, |_| false)
+        self.records_checked(field, span, |_| false)
     }
     fn records_checked<T: serde::de::DeserializeOwned>(
         &mut self,
         field: &'static str,
         span: Span,
-        debt: bool,
         repaired: impl Fn(&T) -> bool,
     ) -> std::result::Result<BTreeMap<String, T>, Error> {
         self.reader.seek(SeekFrom::Start(span.start))?;
         if self.ws()? != Some(b'{') {
-            if debt {
-                return Err(Error::Refused("unkeyed negative collection"));
-            }
-            self.counts.drops.activity += 1;
-            return Ok(BTreeMap::new());
+            return Err(Error::Refused("unkeyed negative collection"));
         }
         self.eat(b'{')?;
         let mut values = BTreeMap::new();
@@ -1591,7 +1142,7 @@ impl<R: BufRead + Seek> Decoder<R> {
             } else {
                 self.typed(value)
             };
-            if debt && decoded.is_err() {
+            if decoded.is_err() {
                 self.check_hold_bytes(Self::hold_charge(key_span, value)?)?;
                 if self.held_count >= HOLD_COUNT_MAX {
                     return Err(Error::HoldBudget);
@@ -1609,10 +1160,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                     }
                     values.insert(key, decoded);
                 }
-                Err(_) if debt => self.hold(field, key, key_span, value)?,
-                Err(_) => {
-                    self.counts.drops.activity += 1;
-                }
+                Err(_) => self.hold(field, key, key_span, value)?,
             }
             self.reader.seek(SeekFrom::Start(value.start + value.len))?;
             if self.ws()? == Some(b',') {
@@ -1624,27 +1172,6 @@ impl<R: BufRead + Seek> Decoder<R> {
         self.eat(b'}')?;
         Ok(values)
     }
-    fn accepted(&mut self, span: Span) -> std::result::Result<BTreeSet<String>, Error> {
-        self.reader.seek(SeekFrom::Start(span.start))?;
-        self.eat(b'[')?;
-        let mut values = BTreeSet::new();
-        while self.ws()? != Some(b']') {
-            let value = self.span()?;
-            match self.typed::<String>(value) {
-                Ok(key) if is_snapshot_fingerprint(&key) => {
-                    values.insert(key);
-                }
-                _ => self.counts.drops.accepted += 1,
-            }
-            if self.ws()? == Some(b',') {
-                self.eat(b',')?;
-            } else {
-                break;
-            }
-        }
-        self.eat(b']')?;
-        Ok(values)
-    }
     fn quarantines(
         &mut self,
         span: Span,
@@ -1652,7 +1179,6 @@ impl<R: BufRead + Seek> Decoder<R> {
         let mut values = self.records_checked(
             "quarantined_snapshot_fingerprints",
             span,
-            true,
             |record: &SnapshotQuarantineRecord| !snapshot_quarantine_deadline_is_bounded(record),
         )?;
         self.repair_held(
@@ -1666,7 +1192,7 @@ impl<R: BufRead + Seek> Decoder<R> {
         &mut self,
         span: Span,
     ) -> std::result::Result<BTreeMap<String, ClaudeUsageAuthorityQuarantineRecord>, Error> {
-        let mut values = self.records("claude_usage_authority_quarantine", span, true)?;
+        let mut values = self.records("claude_usage_authority_quarantine", span)?;
         self.repair_held(
             "claude_usage_authority_quarantine",
             &mut values,
@@ -1716,341 +1242,6 @@ impl<R: BufRead + Seek> Decoder<R> {
             remaining -= count as u64;
         }
         Ok(hash.finalize().into())
-    }
-    fn index(&mut self, pass: Pass) -> std::result::Result<ScanIndex, Error> {
-        let mut index = ScanIndex {
-            accepted_snapshot_fingerprint_ledger_version: 0,
-            ..ScanIndex::default()
-        }; // legacy serde default
-        let array = self.ws()? == Some(b'[');
-        self.eat(if array { b'[' } else { b'{' })?;
-        let mut seen = BTreeSet::new();
-        let mut position = 0;
-        while self.ws()? != Some(if array { b']' } else { b'}' }) {
-            let name = if array {
-                let name = *FIELDS
-                    .get(position)
-                    .ok_or(Error::Refused("extra positional field"))?;
-                position += 1;
-                Some(name)
-            } else {
-                let key = self.span()?;
-                // Known field names have bounded escaped spellings. Unknown long
-                // keys are ignored without allocating an unbounded String.
-                let name = if key.len
-                    <= (FIELDS.iter().map(|s| s.len()).max().unwrap_or(0) * 6 + 2) as u64
-                {
-                    let key: String = self.typed(key)?;
-                    FIELDS.iter().copied().find(|name| *name == key)
-                } else {
-                    None
-                };
-                self.eat(b':')?;
-                name
-            };
-            let value = self.span_optional(optional_census(name) || optional_money_hint(name))?;
-            if let Some(name) = name {
-                if matches!(
-                    name,
-                    "claude_usage_family_witnesses" | "claude_usage_authority_quarantine"
-                ) {
-                    self.family_spans.insert(name, value);
-                }
-                if !seen.insert(name) {
-                    if name == "claude_request_census" {
-                        index.claude_request_census = ClaudeRequestCensus::default();
-                    } else if !matches!(
-                        name,
-                        "reread_guard"
-                            | "claude_request_census_shadow"
-                            | "claude_desktop_store_inventory"
-                    ) {
-                        return Err(Error::Refused("duplicate index field"));
-                    }
-                } else {
-                    match name {
-                        _ if match pass {
-                            Pass::Full => false,
-                            Pass::Headers => !header_field(name),
-                        } => {}
-                        "schema_version" => index.schema_version = self.typed(value)?,
-                        "generation" => index.generation = self.typed(value)?,
-                        "reread_guard" => {} // TOMBSTONE: decode-and-drop.
-                        "claude_desktop_store_inventory" => {
-                            // No new refusal: this key was unknown to the last
-                            // release. A digest is 64 bytes plus its quotes, so
-                            // nothing wider is buffered; a bad value is dropped.
-                            let inventory: Option<String> = if value.len > 66 {
-                                Some(String::new())
-                            } else {
-                                self.history_scalar(value, Some(String::new()))?
-                            };
-                            if !inventory.as_ref().is_some_and(|digest| digest.len() != 64) {
-                                index.claude_desktop_store_inventory = inventory;
-                            }
-                        }
-                        "upload_ack_retirement_handoff" => {
-                            // Damaged cleanup authority delays retirement; it must
-                            // never discard identity custody or pause ingestion.
-                            index.upload_ack_retirement_handoff =
-                                self.history_scalar(value, None)?
-                        }
-                        "upload_context_fingerprint" => {} // TOMBSTONE: decode-and-drop.
-                        "files" => {
-                            index.files = self.records::<Shared<_>>("files", value, true)?.into()
-                        }
-                        // Retired original fields retain their positional slots.
-                        "archives" | "archive_deferred_alarm_count" => {}
-                        "session_account_bindings" => {
-                            index.session_account_bindings = self.typed(value)?
-                        }
-                        "terminal_jsonl_dispositions" => {
-                            index.terminal_jsonl_dispositions = self.typed(value)?
-                        }
-                        "known_configured_scan_roots" => {
-                            index.known_configured_scan_roots = self.typed(value)?
-                        }
-                        "legacy_unresolved_root_file_witnesses" => {
-                            index.legacy_unresolved_root_file_witnesses = self.typed(value)?
-                        }
-                        "codex_state_only_snapshot_fingerprints"
-                        | "codex_state_only_blocked_session_ids"
-                        | "codex_state_only_blocked_by_file"
-                        | "codex_state_only_blocked_unattributed"
-                        | "codex_state_only_blocked_legacy"
-                        | "codex_state_only_blocked_attributed" => {} // TOMBSTONE: decode-and-drop.
-                        "codex_parent_ownership_refs"
-                        | "codex_parent_ownership_ledgers"
-                        | "codex_parent_side_requests"
-                        | "codex_parent_side"
-                        | "codex_parent_side_generation"
-                        | "codex_parent_proof_wrap_epoch"
-                        | "codex_parent_prefix_proofs"
-                        | "codex_parent_proof_cursor"
-                        | "codex_parent_side_cursor"
-                        | "codex_parent_proof_seq"
-                        | "codex_proof_index_incarnation" => {
-                            let _: serde::de::IgnoredAny = self.typed(value)?;
-                        }
-                        "claude_desktop_title_files" => {
-                            index.claude_desktop_title_files = self.typed(value)?
-                        }
-                        "claude_usage_family_witnesses" => {
-                            index.claude_usage_family_witnesses = self
-                                .records::<Shared<_>>("claude_usage_family_witnesses", value, true)?
-                                .into()
-                        }
-                        // TOMBSTONE: decode-and-drop (retired global census
-                        // and family account state).
-                        "claude_usage_family_pending"
-                        | "claude_account_family_witnesses"
-                        | "claude_account_family_pending"
-                        | "claude_duplicate_request_owners"
-                        | "claude_duplicate_request_witness_overflowed"
-                        | "claude_owned_start_census"
-                        | "claude_request_census_shadow"
-                        | "claude_duplicate_fence_rearm_attempt"
-                        | "claude_duplicate_fence_next_full_rearm_unix_seconds"
-                        | "claude_full_rearm_progress"
-                        | "claude_request_identity_contract_changed"
-                        | "legacy_settlement_reconcile_after_fingerprint"
-                        | "claude_stale_family_carry"
-                        | "held_audit_progress"
-                        | "claude_retired_family_tombstones"
-                        | "claude_retired_family_tombstones_initialized"
-                        | "claude_retired_family_tombstones_uncertain" => {}
-                        "claude_request_census" => {
-                            index.claude_request_census = self.census(value)?
-                        }
-                        "claude_usage_authority_quarantine" => {
-                            index.claude_usage_authority_quarantine = self.authorities(value)?
-                        }
-                        "claude_account_deferred_holds" => {
-                            index.claude_account_deferred_holds = self.typed(value)?
-                        }
-                        "claude_request_identity_contract" => {
-                            index.claude_request_identity_contract = self.typed(value)?
-                        }
-                        "claude_desktop_store_cursor" => {
-                            index.claude_desktop_store_cursor = self.typed(value)?
-                        }
-                        "claude_desktop_store_upper_bound" => {
-                            index.claude_desktop_store_upper_bound = self.typed(value)?
-                        }
-                        "claude_desktop_store_sweep_had_errors" => {
-                            index.claude_desktop_store_sweep_had_errors = self.typed(value)?
-                        }
-                        "claude_desktop_identity_census_complete" => {
-                            index.claude_desktop_identity_census_complete = self.typed(value)?
-                        }
-                        "claude_desktop_lineage_census_complete" => {
-                            index.claude_desktop_lineage_census_complete = self.typed(value)?
-                        }
-                        "claude_desktop_census_witness" => {} // TOMBSTONE: decode-and-drop.
-                        "claude_desktop_store_retry_attempt" => {
-                            index.claude_desktop_store_retry_attempt = self.typed(value)?
-                        }
-                        "claude_desktop_store_retry_not_before_unix_seconds" => {
-                            index.claude_desktop_store_retry_not_before_unix_seconds =
-                                self.typed(value)?
-                        }
-                        "resume_after_path" => index.resume_after_path = self.typed(value)?,
-                        "resume_upper_bound_path" => {
-                            index.resume_upper_bound_path = self.typed(value)?
-                        }
-                        "resume_census_window_end" => {
-                            index.resume_census_window_end = self.typed(value)?
-                        }
-                        "bounded_sweep_had_unsettled_upload" => {
-                            index.bounded_sweep_had_unsettled_upload = self.typed(value)?
-                        }
-                        "bounded_sweep_unsettled_causes" => {
-                            index.bounded_sweep_unsettled_causes = self
-                                .strict_index(value, "bounded_sweep_unsettled_causes")?
-                                .bounded_sweep_unsettled_causes
-                        }
-                        "traversal" => index.traversal = self.typed(value)?,
-                        "scan_residue_witness" => index.scan_residue_witness = self.typed(value)?,
-                        "historical_replay_generation" => {
-                            index.historical_replay_generation = self.typed(value)?
-                        }
-                        // TOMBSTONE: decode-and-drop (retired context-curve replay).
-                        "context_curve_capability_enabled"
-                        | "context_curve_replay_epoch"
-                        | "completed_context_curve_replay_generation" => {}
-                        "confirmed_empty_files" => {
-                            index.confirmed_empty_files = self.typed(value)?
-                        }
-                        "codex_counting_evicted_legacy" => {} // Retired counting history.
-                        "copy_prefix_last_accepted_nonce" => {
-                            index.copy_prefix_last_accepted_nonce = self.typed(value)?
-                        }
-                        "claude_folder_login_ledger" => {} // TOMBSTONE: decode-and-drop.
-                        "tail_discovery" => index.tail_discovery = self.typed(value)?,
-                        "upload_context_proof" => {
-                            // Damage only means owed: the proof is lost, never
-                            // the index.
-                            index.upload_context_proof =
-                                self.history_scalar(value, Default::default())?
-                        }
-                        "codex_counting_tombstones" => {} // Retired counting history.
-                        "file_snapshot_fingerprints" => {
-                            index.file_snapshot_fingerprints = self.typed(value)?
-                        }
-                        "snapshot_activity_at" => {
-                            index.snapshot_activity_at = self
-                                .records::<Shared<_>>("snapshot_activity_at", value, false)?
-                                .into()
-                        }
-                        "accepted_snapshot_fingerprints" => {
-                            index.accepted_snapshot_fingerprints = self.accepted(value)?.into()
-                        }
-                        "accepted_snapshot_fingerprint_ledger_version" => {
-                            index.accepted_snapshot_fingerprint_ledger_version =
-                                self.typed(value)?
-                        }
-                        "quarantined_snapshot_fingerprints" => {
-                            index.quarantined_snapshot_fingerprints = self.quarantines(value)?
-                        }
-                        "claude_history_cutoff_unix_seconds" => {
-                            index.claude_history_cutoff_unix_seconds =
-                                self.history_scalar(value, Some(MALFORMED_CLAUDE_HISTORY_CUTOFF))?;
-                        }
-                        "claude_history_gate_loaded" => {
-                            index.claude_history_gate_loaded = self.history_scalar(value, false)?;
-                        }
-                        "claude_history_move_not_full" => {
-                            // A damaged cross-destination hold cannot release history.
-                            index.claude_history_move_not_full =
-                                self.history_scalar(value, true)?;
-                        }
-                        "claude_history_move_released" => {
-                            index.claude_history_move_released =
-                                self.history_scalar(value, false)?;
-                        }
-                        "accepted_incidence_pending_census" => {
-                            // Damage keeps carried acknowledgements, never drops them.
-                            index.accepted_incidence_pending_census =
-                                self.history_scalar(value, true)?;
-                        }
-                        "accepted_rebuild_pending_since_unix_seconds" => {
-                            index.accepted_rebuild_pending_since_unix_seconds =
-                                self.diagnostic_timestamp(value)?;
-                        }
-                        "accepted_rebuild_last_alarm_unix_seconds" => {
-                            index.accepted_rebuild_last_alarm_unix_seconds =
-                                self.diagnostic_timestamp(value)?;
-                        }
-                        "claude_money_birth_store" => {
-                            // Optional money hints cannot rebuild or pause an otherwise valid index.
-                            // Bound allocation before decoding; do not carry through identity repair.
-                            let decoded = if !value.resource && value.len <= 4 * 1024 * 1024 {
-                                self.typed::<claude_money_birth_store::BirthStore>(value)
-                                    .ok()
-                            } else {
-                                None
-                            };
-                            if decoded.is_none() {
-                                self.counts.drops.activity += 1;
-                            }
-                            index.claude_money_birth_store = decoded.unwrap_or_default();
-                        }
-                        "claude_copy_removals" => {
-                            // Like the birth table: a damaged value decodes
-                            // as none (copies decide afresh).
-                            let decoded = if !value.resource {
-                                self.typed::<claude_request_money::copy_removals::CopyRemovals>(
-                                    value,
-                                )
-                                .ok()
-                            } else {
-                                None
-                            };
-                            if decoded.is_none() {
-                                self.counts.drops.activity += 1;
-                            }
-                            index.claude_copy_removals = decoded.unwrap_or_else(
-                                claude_request_money::copy_removals::CopyRemovals::missing,
-                            );
-                        }
-                        "accepted_rebuild_incidence" => {
-                            if value.len > CARRIED_ACK_BYTES_MAX as u64 {
-                                return Err(Error::Refused(CARRIED_ACK_BUDGET_REFUSAL));
-                            }
-                            index.accepted_rebuild_incidence = self.carried_incidence(value)?;
-                            index.admit_carried_ack_debt()?;
-                        }
-                        _ => return Err(Error::Refused("unhandled index field")),
-                    }
-                }
-            }
-            self.reader.seek(SeekFrom::Start(value.start + value.len))?;
-            if self.ws()? == Some(b',') {
-                self.eat(b',')?;
-            } else {
-                break;
-            }
-        }
-        self.eat(if array { b']' } else { b'}' })?;
-        if !self.persistence_map && !seen.contains("files") {
-            return Err(Error::Refused("missing files"));
-        }
-
-        if pass == Pass::Full {
-            // An empty undamaged store is never written: absence is an empty
-            // store, not lost metadata. Damage is `missing`.
-            if !seen.contains("claude_copy_removals") {
-                index.claude_copy_removals = Default::default();
-            }
-            migrate_carried_ack_debt(&mut index)?;
-            let authority_span = self
-                .family_spans
-                .get("claude_usage_authority_quarantine")
-                .copied();
-            self.freeze_held_families(&mut index)?;
-            self.note_authority_drops(&index, authority_span)?;
-        }
-        Ok(index)
     }
     fn freeze_unbound_authority_repairs(
         &mut self,
@@ -2157,68 +1348,6 @@ impl<R: BufRead + Seek> Decoder<R> {
         }
         Ok(())
     }
-    fn note_authority_drops(
-        &mut self,
-        index: &ScanIndex,
-        span: Option<Span>,
-    ) -> std::result::Result<(), Error> {
-        let Some(span) = span else {
-            return Ok(());
-        };
-        self.reader.seek(SeekFrom::Start(span.start))?;
-        self.eat(b'{')?;
-        while self.ws()? != Some(b'}') {
-            let key_span = self.span()?;
-            let key = self.record_key(key_span)?;
-            self.eat(b':')?;
-            let value = self.span()?;
-            if authority_is_unbound(index, &key) {
-                let hash = self.hash_span(value)?;
-                self.holds
-                    .1
-                    .add("claude_usage_authority_quarantine", &key, hash);
-            }
-            self.reader.seek(SeekFrom::Start(value.start + value.len))?;
-            if self.ws()? == Some(b',') {
-                self.eat(b',')?;
-            } else {
-                break;
-            }
-        }
-        self.eat(b'}')?;
-        Ok(())
-    }
-    fn census(&mut self, span: Span) -> std::result::Result<ClaudeRequestCensus, Error> {
-        if span.resource || self.census_resource {
-            return if self.persistence_map {
-                Err(Error::Refused("census admission"))
-            } else {
-                Ok(ClaudeRequestCensus::default())
-            };
-        }
-        if self.persistence_map {
-            self.reader.seek(SeekFrom::Start(span.start))?;
-            return claude_request_census::decode_persistence_census(
-                (&mut self.reader).take(span.len),
-            )
-            .map_err(|_| Error::Refused("incomplete persistence census"));
-        }
-        self.strict_index(span, "claude_request_census")
-            .map(|index| index.claude_request_census)
-    }
-    /// Decodes one top-level field through the strict index decoder; a
-    /// resource-limited span reads as the default.
-    fn strict_index(&mut self, span: Span, field: &str) -> std::result::Result<ScanIndex, Error> {
-        if span.resource {
-            return Ok(ScanIndex::default());
-        }
-        self.reader.seek(SeekFrom::Start(span.start))?;
-        let prefix = format!("{{\"files\":{{}},\"{field}\":");
-        let reader = std::io::Cursor::new(prefix)
-            .chain((&mut self.reader).take(span.len))
-            .chain(std::io::Cursor::new(b"}"));
-        claude_request_census::decode_index(reader).map_err(|_| Error::Refused("census decode"))
-    }
 }
 
 impl ScanIndex {
@@ -2231,8 +1360,7 @@ impl ScanIndex {
         self.decode_holds.1.count == 0 || self.decode_holds.1 == working.decode_holds.1
     }
     pub(super) fn decode_holds_family(&self, root: &str) -> bool {
-        !self.persistence_available()
-            || self.decode_holds.2.contains(&repair_key(root))
+        self.decode_holds.2.contains(&repair_key(root))
             || [
                 "claude_usage_authority_quarantine",
                 "claude_usage_family_witnesses",
@@ -2258,10 +1386,8 @@ impl ScanIndex {
     // Consumers with a file key must retain that context rather than reverse
     // scanning every incidence set for each fingerprint.
     pub(crate) fn decode_holds_entity(&self, fingerprint: &str) -> bool {
-        !self.persistence_available()
-            || self
-                .decode_holds
-                .contains("quarantined_snapshot_fingerprints", fingerprint)
+        self.decode_holds
+            .contains("quarantined_snapshot_fingerprints", fingerprint)
     }
     pub(crate) fn eligible_snapshot_fingerprint_refs(&self) -> impl Iterator<Item = &str> {
         let exact = self
@@ -2355,9 +1481,8 @@ impl ScanIndex {
 // must drop/count only the bad selection and leave that file recensus-due.
 // Ledger/version/decode errors return Err with the file unchanged. Add the
 // field policy here when the ledger composes its codec, together with the ScanIndex
-// serializer, FIELDS registry and index() dispatch; census sequence_fields()
-// asserts their agreement. Never default a failed ledger read, quarantine its
-// file, or borrow census/parser-copy credit for it.
+// serializer and FIELDS registry. Never default a failed ledger read, quarantine
+// its file, or borrow census/parser-copy credit for it.
 
 // Raw scalars borrow the admitted one-record capture. A malformed-present null
 // must stay distinguishable from a missing legacy count.
@@ -2481,19 +1606,6 @@ fn held_file_owner(raw: &RawValue) -> Option<std::ops::Range<usize>> {
     None
 }
 
-// Frozen legacy JSON encoding for decoder/import fixtures only.
-#[cfg(test)]
-pub(super) fn write_index<W: std::io::Write>(
-    writer: W,
-    index: &ScanIndex,
-) -> serde_json::Result<()> {
-    if index.decode_holds.is_empty() {
-        serde_json::to_writer(writer, index)
-    } else {
-        serde_json::to_writer_pretty(writer, index)
-    }
-}
-
 /// A full 256-bit key over the exact string: equal strings give equal keys
 /// (spelling-sensitive), so a holder or join never keeps the strings.
 pub(super) fn repair_key(value: &str) -> [u8; 32] {
@@ -2514,96 +1626,4 @@ fn repair_commitment_is_order_independent_and_removes_frozen_records() {
     let mut only_native = RepairProvenance::default();
     only_native.add("quarantined_snapshot_fingerprints", "a", [1; 32]);
     assert_eq!(right, only_native);
-}
-
-pub(super) fn validate_persistence_map(
-    field: scan_index_persistence::Field,
-    reader: &mut scan_index_persistence::LogicalReader,
-) -> anyhow::Result<()> {
-    reader.seek(SeekFrom::Start(0))?;
-    let index = read_persistence_mode(
-        BufReader::new(reader),
-        "shard_validation",
-        "unattributed",
-        true,
-        None,
-    )?;
-    anyhow::ensure!(
-        !index.decode_holds.0.contains_key(field.name()),
-        "incomplete persistence map"
-    );
-    Ok(())
-}
-pub(super) fn read_partial_persistence(
-    partial: scan_index_persistence::PartialIndex,
-    stage: &str,
-    source: &'static str,
-) -> anyhow::Result<ScanIndex> {
-    let (reader, unavailable) = partial.into_reader()?;
-    let mut index = read_persistence_mode(
-        BufReader::new(reader),
-        stage,
-        source,
-        false,
-        Some(unavailable),
-    )
-    .map_err(|error| scan_index_integration::storage_decode_error(error.into()))?;
-    index.persistence_unavailable = unavailable;
-    Ok(index)
-}
-
-/// Immutable semantic custody. Never a receipt and never replaces full CAS decode.
-#[derive(Debug, Clone)]
-pub(super) struct PersistenceControls {
-    holds: Holds,
-    claims: BTreeMap<String, SnapshotQuarantineRecord>,
-}
-crate::heap_layout_bound::fields!(PersistenceControls; holds, claims);
-pub(super) fn persistence_controls(
-    index: &ScanIndex,
-    budget: usize,
-) -> anyhow::Result<Arc<PersistenceControls>> {
-    use crate::heap_layout_bound::{Counter, HeapLayoutBound};
-    let claims = index
-        .quarantined_snapshot_fingerprints
-        .iter()
-        .filter(|(_, r)| r.contract_retry_claims.is_some());
-    let mut c = Counter::new(budget);
-    let admitted = (|| {
-        c.add(
-            std::mem::size_of::<PersistenceControls>()
-                + std::mem::align_of::<PersistenceControls>()
-                + 2 * std::mem::size_of::<usize>(),
-        )?;
-        index.decode_holds.completed_heap_bound(&mut c)?;
-        crate::heap_layout_bound::tree_nodes::<String, SnapshotQuarantineRecord>(
-            claims.clone().count(),
-            &mut c,
-        )?;
-        // Completion boundary: each claim gets its ordinary recursive visit
-        // budget, while every child spends the SAME diminishing byte budget.
-        let mut claim_bytes = 0usize;
-        for (key, record) in claims.clone() {
-            let remaining = budget.checked_sub(c.bytes)?.checked_sub(claim_bytes)?;
-            let mut child = Counter::new(remaining);
-            key.completed_heap_bound(&mut child)?;
-            record.completed_heap_bound(&mut child)?;
-            claim_bytes = claim_bytes.checked_add(child.bytes)?;
-        }
-        c.add(claim_bytes)?;
-        Some(())
-    })();
-    anyhow::ensure!(admitted.is_some(), "scan_index_storage_admission");
-    Ok(Arc::new(PersistenceControls {
-        holds: index.decode_holds.clone(),
-        claims: claims.map(|(k, r)| (k.clone(), r.clone())).collect(),
-    }))
-}
-pub(super) fn retain_persistence_claims(index: &mut ScanIndex) {
-    if let Some(controls) = &index.persistence_controls {
-        terminal_contract_retry::merge_maps(
-            &mut index.quarantined_snapshot_fingerprints,
-            &controls.claims,
-        );
-    }
 }

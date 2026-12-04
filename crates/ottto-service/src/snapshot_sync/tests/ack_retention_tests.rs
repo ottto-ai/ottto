@@ -458,13 +458,25 @@ fn retirement_requires_committed_scope_and_preserves_unindexed_carried_unknown_a
             "fresh" => committed = ScanIndex::default(),
             _ => {}
         }
-        // Exercise the real lenient decoder for unknown incidence/entity holds.
         if matches!(mode, "unknown" | "entity_hold") {
-            crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
-                &f.index_path,
-                &serde_json::to_vec(&raw).unwrap(),
+            let (field, key) = if mode == "unknown" {
+                ("files", "unknown.jsonl")
+            } else {
+                (
+                    "quarantined_snapshot_fingerprints",
+                    f.item.snapshot_fingerprint.as_str(),
+                )
+            };
+            crate::snapshots::e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut selected,
+                field,
+                key,
+                &raw[field][key].to_string(),
             );
-            selected = ScanIndex::load(&f.index_path).unwrap();
+            selected = crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+                &selected,
+                &f.index_path,
+            );
         } else {
             selected = serde_json::from_value(raw).unwrap();
         }
@@ -1052,16 +1064,24 @@ fn retirement_handoff_is_bound_to_destination_generation_body_and_saved_protecti
         }
         selected.save_fixture(&f.index_path).unwrap();
         if matches!(mode, "unknown" | "held") {
-            let mut value = serde_json::to_value(&selected).unwrap();
-            if mode == "unknown" {
-                value["files"] = serde_json::json!({"unknown.jsonl":{"size_bytes":"bad"}});
+            let (field, key, raw) = if mode == "unknown" {
+                ("files", "unknown.jsonl", r#"{"size_bytes":"bad"}"#)
             } else {
-                value["quarantined_snapshot_fingerprints"] =
-                    serde_json::json!({f.item.snapshot_fingerprint.clone():{"disposition":"bad"}});
-            }
-            crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+                (
+                    "quarantined_snapshot_fingerprints",
+                    f.item.snapshot_fingerprint.as_str(),
+                    r#"{"disposition":"bad"}"#,
+                )
+            };
+            crate::snapshots::e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut selected,
+                field,
+                key,
+                raw,
+            );
+            crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+                &selected,
                 &f.index_path,
-                &serde_json::to_vec(&value).unwrap(),
             );
         }
         if mode == "relogin" {
@@ -1152,18 +1172,25 @@ fn retirement_obligations_survive_opaque_decode_and_local_hold_cycles() {
         selected.files.clear();
         selected.file_snapshot_fingerprints.clear();
         if mode != "local_hold" {
-            let mut raw = serde_json::to_value(&selected).unwrap();
-            if mode == "opaque" {
-                raw["files"] = serde_json::json!({"damaged.jsonl":{"size_bytes":"bad"}});
+            let (field, key, raw) = if mode == "opaque" {
+                ("files", "damaged.jsonl", r#"{"size_bytes":"bad"}"#)
             } else {
-                raw["quarantined_snapshot_fingerprints"] =
-                    serde_json::json!({f.item.snapshot_fingerprint.clone():{"disposition":"bad"}});
-            }
-            crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
-                &f.index_path,
-                &serde_json::to_vec(&raw).unwrap(),
+                (
+                    "quarantined_snapshot_fingerprints",
+                    f.item.snapshot_fingerprint.as_str(),
+                    r#"{"disposition":"bad"}"#,
+                )
+            };
+            crate::snapshots::e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut selected,
+                field,
+                key,
+                raw,
             );
-            selected = ScanIndex::load(&f.index_path).unwrap();
+            selected = crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+                &selected,
+                &f.index_path,
+            );
         }
         let held = if mode == "local_hold" {
             BTreeSet::from([f.item.snapshot_fingerprint.clone()])
@@ -1208,9 +1235,9 @@ fn retirement_obligations_survive_opaque_decode_and_local_hold_cycles() {
         let mut repaired = serde_json::to_value(&previous).unwrap();
         repaired["files"] = serde_json::json!({});
         repaired["quarantined_snapshot_fingerprints"] = serde_json::json!({});
-        crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+        crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+            &serde_json::from_value(repaired).unwrap(),
             &f.index_path,
-            &serde_json::to_vec(&repaired).unwrap(),
         );
         let mut clean = ScanIndex::load(&f.index_path).unwrap();
         progress

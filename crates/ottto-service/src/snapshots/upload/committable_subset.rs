@@ -40,12 +40,6 @@ impl ScanIndex {
         locally_held: &BTreeSet<String>,
         every_batch_sent: bool,
     ) -> ScanIndex {
-        if !self.persistence_available() || !previous.persistence_available() {
-            let mut held = self.clone();
-            held.retain_persistence_baseline_from(previous);
-            return held;
-        }
-
         let accepted = accepted
             .iter()
             .filter(|fingerprint| !locally_held.contains(*fingerprint))
@@ -249,11 +243,6 @@ impl ScanIndex {
                     growth_claim_context: state.growth_claim_context.clone(),
                     growth_retention: sampled_audit::growth_subset(self, previous, &safe_keys),
                 })
-            }),
-            persistence_root: previous.persistence_root.clone(),
-            persistence_controls: previous.persistence_controls.clone(),
-            persistence_unavailable: std::array::from_fn(|i| {
-                self.persistence_unavailable[i].or(previous.persistence_unavailable[i])
             }),
             decode_holds: self.decode_holds.clone(),
             withheld_memo: self.withheld_memo.clone(),

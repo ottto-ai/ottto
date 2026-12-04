@@ -204,7 +204,14 @@ fn restored_unindexed_files_are_requeued_for_every_source() {
         });
         old["traversal"]["counts"]["oversized_file_count"] = json!(1);
         let index_path = root.join("index.json");
-        fs::write(&index_path, serde_json::to_vec(&old).unwrap()).unwrap();
+        e2_pipeline_scan_fixture::bind_source_for_test(&index_path, source);
+        let seed = serde_json::from_value(old).unwrap();
+        state_v2::money_test_support::write_index_fixture(
+            &seed,
+            &index_path,
+            &Default::default(),
+            0,
+        );
         let restored = ScanIndex::load_for_snapshot_source(&index_path, source).unwrap();
         let pending = &restored.traversal.as_ref().unwrap().pending_candidates;
         assert_eq!(
@@ -1475,62 +1482,36 @@ fn scan_index_ignores_truncated_old_json_and_saves_natively() {
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
-/// The unsettled causes are a diagnostic leaf. A malformed value decodes
-/// as unattributed beside the authoritative flag; it never discards the
-/// index or reads as a clean sweep.
+/// [format] A typed unsettled flag with no cause survives load as unattributed.
+/// Wrong-type JSON diagnostics were repaired only by the removed file reader.
 #[test]
-fn scan_index_load_isolates_a_malformed_unsettled_cause_diagnostic() {
+fn scan_index_load_keeps_unattributed_unsettled_upload() {
     let root = temp_dir("scan-index-malformed-unsettled-causes");
-    let malformed = [
-        serde_json::json!(null),
-        serde_json::json!("shed"),
-        serde_json::json!(-1),
-        serde_json::json!(65536),
-        serde_json::json!(1.5),
-        serde_json::json!([1]),
-        serde_json::json!({"shed": true}),
-    ];
     for flag in [true, false] {
-        for (case, value) in malformed.iter().enumerate() {
-            let path = root.join(format!("claude-scan-index-{flag}-{case}.json"));
-            // A fresh path takes generation 0; the save makes it 1.
-            let mut index = ScanIndex {
-                resume_after_path: Some("content-free-cursor".to_string()),
-                ..ScanIndex::default()
-            };
-            if flag {
-                index.mark_bounded_sweep_unsettled_by(UnsettledUploadCause::Shed);
-            }
-            index.save_fixture(&path).expect("persist index");
-            let mut saved = serde_json::to_value(&index).unwrap();
-            saved["bounded_sweep_unsettled_causes"] = value.clone();
-            e2_pipeline_scan_fixture::seed_json_for_test(
-                &path,
-                &serde_json::to_vec(&saved).unwrap(),
-            );
-
-            let loaded = ScanIndex::load(&path).expect("a diagnostic leaf never fails load");
-            assert!(path.exists(), "{value} must not quarantine the index");
-            assert_eq!(loaded.bounded_sweep_had_unsettled_upload, flag, "{value}");
-            assert_eq!(
-                loaded.bounded_sweep_unsettled_cause_names(),
-                if flag { vec!["unattributed"] } else { vec![] },
-                "{value}"
-            );
-            let mut reloaded = serde_json::to_value(&loaded).unwrap();
-            for object in [&mut saved, &mut reloaded] {
-                object
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("bounded_sweep_unsettled_causes");
-            }
-            assert_eq!(reloaded, saved, "{value}: the rest of the index survives");
-            assert_eq!(loaded.generation, 1);
-            assert_eq!(
-                loaded.resume_after_path.as_deref(),
-                Some("content-free-cursor")
-            );
-        }
+        let path = root.join(format!("claude-scan-index-{flag}.json"));
+        // A fresh path takes generation 0; the save makes it 1.
+        let mut index = ScanIndex {
+            resume_after_path: Some("content-free-cursor".to_string()),
+            ..ScanIndex::default()
+        };
+        index.bounded_sweep_had_unsettled_upload = flag;
+        index.save_fixture(&path).expect("persist index");
+        let saved = serde_json::to_value(&index).unwrap();
+        let loaded = ScanIndex::load(&path).expect("a diagnostic leaf never fails load");
+        assert!(path.exists(), "load preserves the index");
+        assert_eq!(loaded.bounded_sweep_had_unsettled_upload, flag);
+        assert_eq!(
+            loaded.bounded_sweep_unsettled_cause_names(),
+            if flag { vec!["unattributed"] } else { vec![] },
+            "{flag}"
+        );
+        let reloaded = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(reloaded, saved);
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(
+            loaded.resume_after_path.as_deref(),
+            Some("content-free-cursor")
+        );
     }
     assert_eq!(
         fs::read_dir(&root)
@@ -18898,8 +18879,9 @@ fn codex_archive_inventory_preserves_plain_usage_through_paged_restart() {
         if retired_header {
             legacy["archives"] = json!({local_index_key(&archive): {"owner":"unfunded-session", "disposition":{"Held":{"cause":"CompressedAdmissionRefused", "quiet":false}}, "work":{"header":{"owner":"unfunded-session"},"attempts":1}}});
         }
-        fs::write(&checkpoint, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        let index = ScanIndex::load(&checkpoint).unwrap();
+        e2_pipeline_scan_fixture::bind_source_for_test(&checkpoint, SnapshotSource::Codex);
+        let seed = serde_json::from_value(legacy).unwrap();
+        let index = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &checkpoint);
         assert!(index.decode_holds.is_empty());
         assert!(serde_json::to_value(&index)
             .unwrap()

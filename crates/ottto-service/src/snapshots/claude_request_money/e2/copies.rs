@@ -1726,13 +1726,6 @@ fn decide_holders(
     late_held: &BTreeSet<String>,
     newer_build_held: &BTreeSet<String>,
 ) -> CopyRemovalUpdates {
-    if !index.persistence_available() {
-        for at in folds {
-            hold_copies(&mut items[*at], "index_unavailable");
-        }
-        return CopyRemovalUpdates::default();
-    }
-
     struct Wanted {
         at: usize,
         session: String,

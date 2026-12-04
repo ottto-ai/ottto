@@ -730,20 +730,6 @@ impl OwnedSourceScan {
             .then(|| state_v2::telemetry::Window::begin("select"))
             .flatten();
         let file_limit = state_v2::collection_page_limit(&owned_index, file_limit);
-        if !owned_index.persistence_available() {
-            // No inventory, selection or provider I/O for an unavailable index.
-            let mut blocked = Self::new_continuation(
-                &[],
-                owned_index,
-                collected_at,
-                requested_backfill_window_days,
-                0,
-                None,
-                None,
-            );
-            blocked.source = source;
-            return blocked;
-        }
 
         // Every source: a non-Claude page emits only its retained-cache events.
         let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(true);

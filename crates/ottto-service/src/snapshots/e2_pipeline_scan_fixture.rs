@@ -218,39 +218,93 @@ pub(crate) fn load_source_for_test(
     ScanIndex::load_for_snapshot_source_with_origin(path, source)
 }
 
-/// Replace synthetic persisted state through the native mapper. Decoder tests
-/// supply legacy bytes, but never overwrite a published fence with those bytes.
-pub(crate) fn seed_json_for_test(path: &Path, bytes: &[u8]) -> ScanIndex {
-    let mut index = lenient_decode::read(std::io::Cursor::new(bytes), "load", "unattributed")
-        .expect("admitted decoder fixture");
-    // The mapper's fixture publication commits seed G+1. Keep an existing
-    // fixture generation so receipt/handoff tests still isolate their damage.
-    index.generation = index.generation.saturating_sub(1);
-    bind_input_for_test(&index, path);
-    seed_index_for_test(&index, path)
+/// Replace fixture custody while preserving its graph generation (fresh fixtures start at one).
+pub(crate) fn replace_index_for_test(index: &ScanIndex, path: &Path) -> ScanIndex {
+    seed_index_at_generation(index, path, index.generation.max(1))
 }
 
-pub(crate) fn mutate_index_for_test(path: &Path, mutate: impl FnOnce(&mut serde_json::Value)) {
-    let mut value = serde_json::to_value(ScanIndex::load(path).unwrap()).unwrap();
-    mutate(&mut value);
-    seed_json_for_test(path, &serde_json::to_vec(&value).unwrap());
+/// Publish `index` as `replace_index_for_test` does, without loading it, so
+/// the caller's one load is the only one its counters and containment lines
+/// see (an old saved file was written, then loaded once).
+pub(crate) fn write_index_for_test(index: &ScanIndex, path: &Path) {
+    bind_input_for_test(index, path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    state_v2::erase_published(path);
+    state_v2::money_test_support::write_index_fixture(
+        index,
+        path,
+        &Default::default(),
+        index.generation.max(1),
+    );
+    E2ScanFixture::register_route_for_test(path);
+}
+
+/// The persisted version a synthetic store carries.
+pub(crate) enum StoreVersion {
+    Current,
+    /// A schema only a newer app can read.
+    NewerSchema,
+    /// An accepted-ledger version only a newer app can read.
+    NewerLedger,
+}
+
+/// Publish an empty `source` store at `path` and `generation` without loading
+/// it, so the load under test sees its version first.
+pub(crate) fn publish_store_for_test(
+    path: &Path,
+    source: SnapshotSource,
+    generation: u64,
+    version: StoreVersion,
+) {
+    let mut index = ScanIndex::default();
+    match version {
+        StoreVersion::Current => {}
+        StoreVersion::NewerSchema => index.schema_version = u16::MAX,
+        StoreVersion::NewerLedger => index.accepted_snapshot_fingerprint_ledger_version = u8::MAX,
+    }
+    bind_source_for_test(path, source);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    state_v2::erase_published(path);
+    state_v2::money_test_support::write_index_fixture(
+        &index,
+        path,
+        &Default::default(),
+        generation,
+    );
+}
+
+/// Put an exact raw slot into synthetic native custody for hydration.
+pub(crate) fn attach_raw_for_test(index: &mut ScanIndex, field: &str, key: &str, raw: &str) {
+    index.decode_holds.insert_fixture_raw(field, key, raw);
+}
+
+/// Inject one damaged file slot into native fixture custody.
+pub(crate) fn seed_file_fault(
+    index: &ScanIndex,
+    path: &Path,
+    key: &str,
+    damage: impl FnOnce(&mut serde_json::Value),
+) -> ScanIndex {
+    let mut seed = index.clone();
+    let entry = seed.files.remove(key).expect("file to damage");
+    let mut raw = serde_json::to_value(entry).unwrap();
+    damage(&mut raw);
+    attach_raw_for_test(&mut seed, "files", key, &raw.to_string());
+    replace_index_for_test(&seed, path)
 }
 
 /// Install fixture state through the native mapper.
 pub(crate) fn seed_index_for_test(index: &ScanIndex, path: &Path) -> ScanIndex {
-    seed_index_at_generation(index, path, None)
+    seed_index_at_generation(index, path, index.generation + 1)
 }
 
-fn seed_index_at_generation(index: &ScanIndex, path: &Path, generation: Option<u64>) -> ScanIndex {
+fn seed_index_at_generation(index: &ScanIndex, path: &Path, generation: u64) -> ScanIndex {
     bind_input_for_test(index, path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let retained = state_v2::money_test_support::FixtureProgress::capture(path);
     state_v2::erase_published(path);
     let loaded = state_v2::money_test_support::publish_fixture_at_generation(
-        index,
-        path,
-        &retained,
-        generation.unwrap_or(index.generation + 1),
+        index, path, &retained, generation,
     );
     assert!(
         state_v2::money_test_support::FixtureProgress::capture(path) == retained,
@@ -761,17 +815,6 @@ pub(crate) fn save_owner_for_test(
     let route = bind_fixture_route(source, index, path.parent().unwrap(), &"a".repeat(64));
     save_on_route(index, &route).unwrap();
     route
-}
-
-/// The legacy JSON view of `index` at `path`, for readers whose subject is old
-/// bytes (the metadata CLI, a historical binary). It carries no continuation.
-pub(crate) fn legacy_view_for_test(index: &ScanIndex, path: &Path) {
-    bind_input_for_test(index, path);
-    let mut copy = detached_copy(index);
-    copy.generation = 1;
-    let mut bytes = Vec::new();
-    lenient_decode::write_index(&mut bytes, &copy).unwrap();
-    legacy_input_for_test(path, &bytes);
 }
 
 /// `index`'s persisted fields with no route and no runtime-only state.

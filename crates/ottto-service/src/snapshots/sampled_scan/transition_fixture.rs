@@ -208,8 +208,7 @@ pub(crate) fn legacy_pending_store(index: &super::super::ScanIndex) -> Value {
     legacy
 }
 
-/// Writes [`legacy_pending_store`] at a fresh Claude `path`, imports it as
-/// this build's source-aware load does, and reopens the import cold.
+/// Seed the live projection of a historical fixture and reopen its native route cold.
 pub(crate) fn upgrade_from_legacy_store(
     index: &super::super::ScanIndex,
     path: &std::path::Path,
@@ -228,7 +227,7 @@ pub(crate) fn upgrade_from_legacy_store(
         "a carrying walk"
     );
     fixture::bind_source_for_test(path, SnapshotSource::ClaudeCode);
-    let seeded = fixture::seed_json_for_test(path, &serde_json::to_vec(&legacy).unwrap());
+    let seeded = fixture::replace_index_for_test(&serde_json::from_value(legacy).unwrap(), path);
     fixture::cold_restart(seeded)
 }
 

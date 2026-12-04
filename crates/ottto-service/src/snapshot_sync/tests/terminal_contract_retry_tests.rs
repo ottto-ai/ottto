@@ -233,9 +233,9 @@ impl RetainedRetryFixture {
             serde_json::json!("retained-own-request-contract");
         index_guard["claude_history_gate_loaded"] = serde_json::json!(true);
         index_guard["claude_history_cutoff_unix_seconds"] = serde_json::json!(1_790_000_000_u64);
-        crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+        crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+            &serde_json::from_value(index_guard.clone()).unwrap(),
             &index_path,
-            &serde_json::to_vec(&index_guard).unwrap(),
         );
         // The graph is published first; the ledger becomes its route's rows.
         progress.save_fixture(&progress_path).unwrap();
@@ -818,11 +818,19 @@ fn terminal_contract_malformed_claims_exhaust_without_reset_or_opaque_hold() {
                     }
                 };
                 if field == "quarantined_snapshot_fingerprints" {
-                    let mut wire = serde_json::to_value(ScanIndex::load(path).unwrap()).unwrap();
+                    let mut index = ScanIndex::load(path).unwrap();
+                    let mut wire = serde_json::to_value(&index).unwrap();
                     damage(&mut wire);
-                    crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
-                        path,
-                        &serde_json::to_vec(&wire).unwrap(),
+                    let fingerprint = held_fingerprint();
+                    index.quarantined_snapshot_fingerprints.remove(&fingerprint);
+                    crate::snapshots::e2_pipeline_scan_fixture::attach_raw_for_test(
+                        &mut index,
+                        field,
+                        &fingerprint,
+                        &wire[field][&fingerprint].to_string(),
+                    );
+                    crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+                        &index, path,
                     );
                 } else {
                     // The ledger row decodes the record with the same codec.

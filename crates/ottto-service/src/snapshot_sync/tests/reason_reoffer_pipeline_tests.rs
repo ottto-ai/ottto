@@ -1850,9 +1850,9 @@ fn history_held_file_is_not_reoffered_and_its_lease_is_not_delivered() {
     }
     saved["claude_history_cutoff_unix_seconds"] = current_unix_seconds().into();
     saved["claude_history_move_not_full"] = true.into();
-    crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+    crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(saved).unwrap(),
         &index_path,
-        &serde_json::to_vec(&saved).unwrap(),
     );
     assert!(!reemission_list_path(&pipeline.support).exists(), "no list");
 
@@ -2245,9 +2245,9 @@ fn returning_history_obeys_the_move_hold() {
     std::fs::write(&transcript, &bytes).unwrap();
     saved["claude_history_cutoff_unix_seconds"] = current_unix_seconds().into();
     saved["claude_history_move_not_full"] = true.into();
-    crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+    crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(saved).unwrap(),
         &absent.index_path,
-        &serde_json::to_vec(&saved).unwrap(),
     );
     assert!(!reemission_list_path(&pipeline.support).exists());
     let offered_before = pipeline.server.offered().len();
@@ -2276,9 +2276,9 @@ fn returning_history_obeys_the_move_hold() {
     let mut saved: serde_json::Value =
         serde_json::to_value(ScanIndex::load(&absent_again.index_path).unwrap()).unwrap();
     saved["claude_history_cutoff_unix_seconds"] = current_unix_seconds().into();
-    crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+    crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+        &serde_json::from_value(saved).unwrap(),
         &absent_again.index_path,
-        &serde_json::to_vec(&saved).unwrap(),
     );
     let returned = pipeline.cycle(t0 + 2_400);
     assert!(returned.result.is_ok(), "{:?}", returned.result);

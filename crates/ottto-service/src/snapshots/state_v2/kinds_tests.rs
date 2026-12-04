@@ -374,6 +374,64 @@ fn incomplete_census_group_cannot_escape_as_a_partially_hydrated_graph() {
     }
 }
 
+/// [money] A census row the record decoder refuses never counts. A stored
+/// row that is valid JSON but not a census record (a fractional count)
+/// refuses the whole load, never skipped as absent. A number past every
+/// integer type (1e400) cannot even be committed: the save's path check
+/// refuses it, and the committed census reloads whole. The same row re-put
+/// unchanged still hydrates, so each refusal is the value's.
+#[test]
+fn undecodable_native_census_row_refuses_the_load() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let index = fixture();
+    assert!(index.claude_request_census.records().next().is_some());
+    for fault in ["", "\"r\":1.5,", "\"r\":1e400,"] {
+        let (_scratch, mut db) = Scratch::live_store();
+        commit_populate(&mut db, &index);
+        let mut tx = db.begin(TxnMode::Write).unwrap();
+        let rows = tx
+            .scan_kind(&RecordKind::parse("file.census").unwrap(), None, 2)
+            .unwrap();
+        let mut members = Vec::new();
+        for header in rows {
+            let stored = mapper::bytes(&mut tx, &header).unwrap();
+            let json = codec::expand(&stored, VALUE_BYTES).unwrap();
+            if json.windows(5).any(|w| w == b"\"fp\":") {
+                members.push((header, json));
+            }
+        }
+        assert_eq!(members.len(), 1, "one census member row");
+        let (header, json) = members.pop().unwrap();
+        let json = String::from_utf8(json).unwrap();
+        let value = json.replacen('{', &format!("{{{fault}"), 1);
+        tx.put(RowInput {
+            key: &header.key,
+            fixed: &header.fixed,
+            value_version: header.value_version,
+            value: value.as_bytes(),
+        })
+        .unwrap();
+        let committed = tx.commit(1, 2);
+        let loaded = hydrate(&mut db, Scratch::binding());
+        if fault.contains("1e400") {
+            assert_eq!(committed, DurableCommitOutcome::NotPublished, "{fault}");
+        } else {
+            assert_eq!(committed, DurableCommitOutcome::Committed(2), "{fault}");
+        }
+        if fault.contains("1.5") {
+            assert!(loaded.is_err(), "{fault}: the load refuses");
+        } else {
+            let (restored, _) = loaded.unwrap();
+            assert_eq!(
+                restored.claude_request_census, index.claude_request_census,
+                "{fault}"
+            );
+        }
+    }
+}
+
 /// [format] Preserve released census rows and rollback compatibility across
 /// a graph save that empties the old writer's populated shadow scalar.
 /// Writer capability 7 deliberately guards the rollback floor. A later
@@ -1401,6 +1459,11 @@ fn no_cap_money_survives_v1_v2_restore() {
     }
     let (_scratch, mut db) = Scratch::store();
     commit_populate(&mut db, &index);
+    // The large record's stored row spans several value parts: the load
+    // reassembles chunks, not just one inline value.
+    let (_base_scratch, mut base) = Scratch::store();
+    commit_populate(&mut base, &fixture());
+    assert!(sqlite::part_count_for_test(&db) >= sqlite::part_count_for_test(&base) + 2);
     index.generation = 1;
     let (restored, _) = hydrate(&mut db, Scratch::binding()).unwrap();
     assert_eq!(restored.claude_request_census, index.claude_request_census);
@@ -1410,6 +1473,62 @@ fn no_cap_money_survives_v1_v2_restore() {
     );
     let v1: ScanIndex = serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
     assert_eq!(v1.claude_request_census, index.claude_request_census);
+}
+
+/// [money] A census record past the native row cap fails the save closed and
+/// visibly: the save refuses with the row admission error, the row-cap alarm
+/// names the census kind, and the committed census reloads whole, unchanged.
+#[test]
+fn census_row_past_the_row_cap_refuses_the_save_and_keeps_the_committed_census() {
+    use crate::snapshots::claude_request_census::{
+        ClaudeRequestCensusRecord as Record, ClaudeRequestCensusShape as Shape,
+    };
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let fp = "a".repeat(64);
+    let (_scratch, mut db) = Scratch::live_store();
+    let mut committed = fixture();
+    committed.claude_request_census.insert(
+        "/synthetic/kept.jsonl".into(),
+        Record::synthetic_for_test(&fp, 7, Shape::Exact, vec![1, 2, 3]),
+    );
+    commit_populate(&mut db, &committed);
+    let (prev, mut cx) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(prev.claude_request_census, committed.claude_request_census);
+    let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
+    let generation = db.read_control::<u64>("generation").unwrap();
+    let digests = baseline(&prev, &mut cx).unwrap();
+    let mut next = prev.clone();
+    // Eight bytes per hash, base64 in the row: about 72 MB of JSON.
+    next.claude_request_census.insert(
+        "/synthetic/over.jsonl".into(),
+        Record::synthetic_for_test(&fp, 7, Shape::Exact, (0..VALUE_BYTES / 10).collect()),
+    );
+    let (result, records) = crate::local_resource_diagnostics::capture(|| {
+        super::save_graph(&mut db, &identity, digests, &mut next, &mut cx)
+    });
+    let Err(error) = result else {
+        panic!("the over-cap save committed");
+    };
+    assert!(
+        format!("{error:#}").contains("state_v2_value_admission"),
+        "{error:#}"
+    );
+    let latest = |r: &serde_json::Value| r["counts"]["latest"].clone();
+    assert!(records
+        .iter()
+        .any(|r| latest(r)["row_cap_max"]["kind"] == "file.census"));
+    assert!(records
+        .iter()
+        .any(|r| latest(r)["row_cap_alarm"].is_number()));
+    assert_eq!(db.read_control::<u64>("generation").unwrap(), generation);
+    let (restored, _) = hydrate(&mut db, Scratch::binding()).unwrap();
+    assert_eq!(restored.claude_request_census, prev.claude_request_census);
+    assert!(restored
+        .claude_request_census
+        .get("/synthetic/over.jsonl")
+        .is_none());
 }
 
 /// [format] Transcript records as an older release wrote them (every

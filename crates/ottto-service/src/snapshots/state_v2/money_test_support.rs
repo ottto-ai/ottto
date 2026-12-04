@@ -52,6 +52,14 @@ pub(super) fn populate(
     sqlite::Sqlite::open(path, &identity).unwrap()
 }
 
+/// The store's own decode of one census row once its shared request set is
+/// resolved (`mapper::read` after the projection): strict keys, canonical form.
+pub(crate) fn decode_census_row(
+    json: &[u8],
+) -> Option<super::super::claude_request_census::ClaudeRequestCensusRecord> {
+    super::codec::decode(json, VALUE_BYTES).ok()
+}
+
 pub(crate) fn roundtrip(index: &ScanIndex, path: &Path) -> ScanIndex {
     ColdStore::roundtrip(index, path).2
 }
@@ -249,41 +257,7 @@ pub(crate) fn publish_fixture_at_generation(
     retained: &FixtureProgress,
     generation: u64,
 ) -> ScanIndex {
-    let binding = super::super::scan_index_integration::scan_index_storage_binding(path).unwrap();
-    let identity = Identity {
-        format: FORMAT,
-        db_id: "synthetic-partial-checkpoint".into(),
-        binding: binding.clone(),
-        fence_generation: generation,
-    };
-    let mut db = sqlite::Sqlite::create_import(&fence::sibling(path, ".v2.sqlite.import")).unwrap();
-    db.control("identity", &identity).unwrap();
-    db.control("generation", &index.generation).unwrap();
-    let mut cx = KindCx::default();
-    cx.binding = Some(binding);
-    let mut tx = db.begin(TxnMode::Write).unwrap();
-    kinds::initialize_job_template_since(&mut tx).unwrap();
-    kinds::populate(index, &mut tx, &mut cx).unwrap();
-    for (header, bytes) in &retained.0 {
-        tx.put(RowInput {
-            key: &header.key,
-            fixed: &header.fixed,
-            value_version: header.value_version,
-            value: bytes,
-        })
-        .unwrap();
-    }
-    assert_eq!(
-        tx.commit(index.generation, identity.fence_generation),
-        DurableCommitOutcome::Committed(identity.fence_generation)
-    );
-    db.finish_import().unwrap();
-    ottto_core::write_owner_only_file_atomic(
-        &fence::sibling(path, ".v1-readonly"),
-        &serde_json::to_vec(index).unwrap(),
-    )
-    .unwrap();
-    fence::publish(path, &identity, &mut false).unwrap();
+    write_index_fixture(index, path, retained, generation);
     // A rare CI failure here showed only `state_v2_db_unavailable`. The shared
     // telemetry cannot say which test caused it, so name this thread's own
     // content-free cause. No cause means a direct hold, not a storage error.
@@ -296,6 +270,55 @@ pub(crate) fn publish_fixture_at_generation(
             telemetry::take_thread_event_for_test("db_unavailable_cause"),
         )
     })
+}
+
+/// Publish synthetic rows at exactly `generation` (the import commits from the
+/// one before it) without loading them, so expected refusals stay observable.
+pub(in super::super) fn write_index_fixture(
+    index: &ScanIndex,
+    path: &Path,
+    retained: &FixtureProgress,
+    generation: u64,
+) {
+    let binding = super::super::scan_index_integration::scan_index_storage_binding(path).unwrap();
+    let identity = Identity {
+        format: FORMAT,
+        db_id: "synthetic-partial-checkpoint".into(),
+        binding: binding.clone(),
+        fence_generation: generation,
+    };
+    let prior = generation.saturating_sub(1);
+    let mut db = sqlite::Sqlite::create_import(&fence::sibling(path, ".v2.sqlite.import")).unwrap();
+    db.control("identity", &identity).unwrap();
+    db.control("generation", &prior).unwrap();
+    let mut cx = KindCx::default();
+    cx.binding = Some(binding);
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    kinds::initialize_job_template_since(&mut tx).unwrap();
+    // `populate` stages the index's own generation; the CAS reads it back.
+    let mut staged = index.clone();
+    staged.generation = prior;
+    kinds::populate(&staged, &mut tx, &mut cx).unwrap();
+    for (header, bytes) in &retained.0 {
+        tx.put(RowInput {
+            key: &header.key,
+            fixed: &header.fixed,
+            value_version: header.value_version,
+            value: bytes,
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        tx.commit(prior, generation),
+        DurableCommitOutcome::Committed(generation)
+    );
+    db.finish_import().unwrap();
+    ottto_core::write_owner_only_file_atomic(
+        &fence::sibling(path, ".v1-readonly"),
+        &serde_json::to_vec(index).unwrap(),
+    )
+    .unwrap();
+    fence::publish(path, &identity, &mut false).unwrap();
 }
 
 pub(in super::super) use runtime::erase_published;

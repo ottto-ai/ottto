@@ -1,4 +1,4 @@
-# ScanIndex staged persistence: reader release N
+# Scan index persistence
 
 ## State-v2 store
 
@@ -10,7 +10,7 @@ graph, and leaves legacy siblings in place. A publication that sees an old
 root, shard directory or baseline emits one counts-only `old_state_ignored`
 observation. A final database without a valid fence holds as
 `state_v2_fence_lost`. Existing stores follow normal custody verification and
-hydrate. Detached JSON loads and read-only legacy inspection remain available.
+hydrate. An unbound path loads as missing, including when a detached file exists.
 
 Its format-1 schema uses four physical tables: control, records, shared_values
 and value_chunks. Typed per-kind headers project bounded selection fields;
@@ -134,86 +134,6 @@ deletion or money-debt retirement is authorized merely by this storage maintenan
 
 The retired restart-record directory remains part of source erasure.
 
-## Legacy reader
-
-The metadata inspection command still reads legacy logical-schema-2 JSON and
-storage format 1. Its map decoder, availability state and custody accounting
-apply to read-only inspection. Bound daemon collection uses SQLite. The
-following compatibility sections describe the legacy representation.
-
-## SOURCE packet: candidate representation
-
-The original index pathname is the sole atomic root. A legacy logical-schema-2
-JSON object/array remains readable. Candidate outer schema **3**, storage format
-**1**, logical schema **2** are independent of durable-tail record formats.
-These assignments and storage digest domains need representation review before
-production integration. No digest/generation is an acquisition or P4 receipt.
-
-New files, relative to that existing root:
-
-- `<index>.shards/metadata-<digest>.json`: one JSON object containing all shared
-  serializer fields except schema, generation and the three sharded maps.
-- `<index>.shards/{account,usage,census}-<bucket:02x>-<digest>.json`: nonempty
-  JSON objects containing complete existing-key/value entries. These represent
-  `claude_account_family_pending`, `claude_usage_family_pending` and
-  `claude_request_census`, respectively. Nested history stays intact.
-- `<index>.shards/.tmp-<32 hex>` and `<index>.storage-tmp-<32 hex>`: private
-  create-new payload/root staging files; unreferenced crash leftovers are GC
-  candidates only after current-generation validation.
-
-Directories are owner-only 0700; new files are 0600. Final-component symlinks,
-nonregular files, foreign owners, unsafe modes and hardlinks are refused.
-Existing trusted state-directory ancestors and the existing checkpoint flock
-remain caller preconditions. Payload paths are derived solely from allowlisted
-slot labels and validated lowercase digests, never manifest-provided paths.
-
-The strict, bounded manifest schema is:
-
-```json
-{
-  "schema_version": 3,
-  "files": {},
-  "storage_format": 1,
-  "logical_schema_version": 2,
-  "generation": 1,
-  "binding": {"source": "claude", "namespace_hash": "<existing 64 hex namespace>"},
-  "padding_bytes": 0,
-  "maps": [
-    {"field":"account_pending","generation":1,"buckets":[7]},
-    {"field":"usage_pending","generation":1,"buckets":[]},
-    {"field":"request_census","generation":1,"buckets":[]}
-  ],
-  "objects": [
-    {"slot": {"kind": "metadata"}, "generation": 1, "bytes": 2, "digest": "<64 hex>"},
-    {"slot": {"kind": "bucket", "field": "account_pending", "bucket": 7},
-     "generation": 1, "bytes": 100, "digest": "<64 hex>"}
-  ]
-}
-```
-
-The manifest's required `files: {}` is an empty old-reader compatibility
-sentinel. Old header visitors require its presence before checking schema;
-it contains no logical file state and never feeds the new logical view. A
-nonempty sentinel refuses. Actual files remain entirely in metadata.
-
-`source` admits `claude`, `codex`, `pi`; bucket field admits `account_pending`,
-`usage_pending`, `request_census`; bucket is u8. At most 769 ordered, unique
-objects (mandatory metadata plus 3×256 nonempty buckets) and 256 KiB root bytes.
-Unknown envelope fields/tags/versions and root bindings refuse without quarantine or reset. Unavailable map objects instead produce scoped Unknown as specified below.
-
-SHA-256 domains start with `ottto.scan-index.storage.v1\0`. Bucket assignment
-hashes `bucket\0` plus the complete existing key and uses the first byte.
-Object hashes cover `object\0`, compact JSON `(binding, slot)`, a zero byte,
-exact payload bytes and little-endian u64 length. Root identity hashes `root\0`
-plus exact root bytes. These are local storage integrity classes, not identity,
-acceptance or upload evidence. The namespace must reuse the existing destination
-scope; cloning a fixture must not invent a namespace from its scratch path.
-
-A seekable logical JSON reader retains one payload FD, bounded descriptors and
-streaming scratch. Integration runs the existing lenient semantic decoder on it.
-All nested map values and held raw values remain under the shared field table.
-This reader adds no new semantic field list and no acquisition or retry authority.
-
 ## Previous release carry
 
 The `Previous release carry` workflow
@@ -247,234 +167,14 @@ previous release's real source with test probes appended.
 Dispatch it for each release candidate with `target=<candidate sha>` and
 `previous=<previous release's source sha>`.
 
-## Historical comparison with release 0.1.201
+## Load refusal and source health
 
-This comparison uses the 0.1.201 release and the development version at the
-time of the investigation. Paths below are crate-relative.
-
-| Input at the original index path | 0.1.201 | Development version |
-| --- | --- | --- |
-| Missing, including renamed away | `snapshots.rs:46026` returns `Default`, `LoadOrigin::Missing` | `snapshots.rs:46466` does the same |
-| Syntax corruption, first event | `snapshots.rs:46079` routes quarantinable errors; `snapshots/load_containment.rs:641` renames to a corrupt sibling, syncs, returns `Default` at 645 | `snapshots.rs:46517`, same containment lines 641–645 |
-| Recent quarantine, no armed repair | `snapshots/load_containment.rs:625` refuses with rebuild-loop error at 636 | Same lines and decision |
-| Unknown schema / newer accepted-ledger version | `snapshots/lenient_decode.rs:1037` controls refuse; `:436` excludes strict refusal from quarantine | Controls `:1039`; non-quarantining classification `:435` |
-| Outer schema 3 manifest with empty `files` sentinel | Header's required-files check `snapshots/lenient_decode.rs:1947` precedes controls; then strict `scan index refused: schema_version` | Required-files check `:1949`; same schema refusal |
-
-Unparseable is not one universal category: JSON syntax and hold-budget errors
-may rebuild; unsupported shape and strict controls refuse. Missing/Quarantined
-origins count as fresh (`snapshots.rs:23669` historical, `:23870` current), so
-none of the reset cases is an acceptable downgrade mechanism. Existing history
-gates can limit collection after reset; they do not preserve the original index.
-
-The fixture freezes verbatim historical control ordering, missing-files check,
-error classification and load/quarantine branches with their source lines. A
-source guard requires those decisions to remain byte-for-byte present in the
-production decoder being exercised. Runtime fixtures call the real production
-`ScanIndex::load` for missing, renamed, syntax-corrupt and future-version inputs,
-including the frozen manifest. This qualifies those unchanged historical
-control decisions; it is not a separately built full historical executable or
-qualification of every old record decoder. Shared integration must replace the
-source guard with its integrated-reader compatibility coverage where appropriate.
-
-## Replacement and validation boundaries
-
-Historical: this section records reader release N's legacy JSON path. A bound
-daemon route never reads or converts a legacy index (see
-[State-v2 store](#state-v2-store)); the legacy path below is what a load without
-a support directory, such as a unit test or tool, still takes.
-
-Caller holds the existing checkpoint flock across open, semantic decode, full
-semantic CAS/claim merge and legacy replacement. Retain the exact loaded root
-through Clone/subsets; equal generation never substitutes for root identity.
-Legacy replacement streams to a private create-new temp, validates its control
-header, flushes/syncs, compares the original root again, renames and syncs the
-parent. Post-rename errors carry `CommitPublished`; retain the published RAM
-generation, pause effects and reload. Storage digests never act as P4 receipts.
-
-The reader retains the existing full semantic CAS and serializer. Header/root
-comparison does not replace retry-maxima merge or hold/repair checks. No change
-to synchronous saves, scan identity, selection, money, or acquisition is made.
-Fixtures cover seeking, two reads, shard-to-legacy rewrite, stale/equal-generation
-roots, corrupt/missing shards and unknown manifests. Reader tests use a frozen
-sharded bundle, not an otherwise-unused production shard writer.
-
-No local cargo test. CI executes fixtures; guarded package Clippy compiles them.
-Process-SIGKILL qualification of shard publication belongs to the writer PR;
-no power-loss claim. Full typed production round-trip, hold/positional coverage,
-resource accounting, 12k/100k measurements and P1–P4/E4 emitted-money equivalence
-remain integration gates. This component changes no live daemon or state.
-
-## SOURCE and money conditions: scoped unknown state
-
-Outer schema 3 / storage 1 / logical 2, naming and digest domains are approved.
-The root now has an explicit `maps` inventory, three `{field,generation,buckets}`
-descriptors. Each object also records its reference `generation`. References
-must pair with this root's generation; immutable bytes from an earlier physical
-write can be reused under a new reference generation when their digest matches.
-Generation remains one increment per published root; no parser/scan identity
-changes. Empty inventories are explicitly known-empty. Absent inventories or
-missing, stale, corrupt or undecodable buckets make ONLY their map UNKNOWN.
-
-`Opened::Partial` carries metadata and independently known siblings, with typed
-`MapAvailability::Unknown` for unavailable maps. There is no iterator/default or
-complete legacy-JSON conversion for Unknown. It never authorizes retirement,
-release, fence opening, acquisition re-read, whole-index quarantine or reset.
-A partial generation cannot be saved/exported over its unavailable evidence.
-Root binding/format or metadata-integrity failures still refuse because their
-files/custody authority cannot be established. Known sibling data stays usable.
-The read-only adapter supplies the existing semantic map decoder through
-`open_read_only_with_map_validator`. Semantic decoder failure becomes scoped
-Unknown.
-
-Unshipped draft roots have no compatibility inference: missing map inventories
-or bucket descriptors remain Unknown, and absent reference generations never
-become current generations. A known-empty map requires its explicit, paired empty
-inventory. Unpaired metadata refuses the root; paired metadata remains readable
-while affected maps block export and publication. Fixtures cover descriptor loss
-for each of the three maps and the rejected unshipped draft shape.
-
-The byte fixture runs the SAME real legacy ScanIndex serializer before and after
-a real-shaped shard round-trip, comparing complete serialized byte arrays and
-each moved map's bytes. A real `DurableTailStore::write_after_save` fixture
-uses the committed root generation and restores its record after store restart.
-The writer fixture executes an actual shard commit before that durable write.
-An exhaustive metadata-complement assertion keeps every other serialized field
-in metadata, including files/custody, fingerprints, versions, traversal and census
-completion. This is a serializer round-trip, not a claim of identical physical
-fragment ordering/whitespace or full emitted-money/oracle qualification.
-
-Pinned downgrade fact, including absence of all three inline maps: 0.1.201
-has logical schema 2 (`snapshots.rs:542`), header pass plus controls
-(`lenient_decode.rs:922–923`), strict schema refusal (`:1037–1040`) and
-non-quarantine refusal classification (`:436–438`). Loader `snapshots.rs:46079`
-quarantines only Syntax/HoldBudget. 0.1.202 has schema 2 at
-`snapshots.rs:566`, the same header/control sequence at `lenient_decode.rs:924–925`,
-strict refusal at `:1039–1042`, non-quarantine classification at `:435–437`, and
-loader quarantine branch at `snapshots.rs:46403`. The schema-3 root includes the
-required `files:{}` sentinel, satisfying the historical required-files check
-(:1947 in 0.1.201; :1949 in 0.1.202), then refuses BEFORE full map decoding.
-Defaulted maps in the temporary header object never escape as a loaded index.
-Exact refusal: **scan index refused: schema_version**. Neither pinned binary
-resets, quarantines or loads the absent maps empty. No inline-map duplication is
-needed; the strict refusal fence is retained and frozen for both versions.
-
-## Reader N: visible version refusal
-
-A source-aware schema or newer accepted-ledger version refusal immediately records
-`scan_index_newer_than_app` for that source. The source row is unavailable and
-its source-owned warning makes machine health degraded, preserving other
-sources. Label: **Not collecting: update Ottto**. Hover detail explains that a
-newer Ottto must load the index; preserve local state. No restart, reset,
-quarantine or transcript read is added. A compatible root load clears it;
-missing state or unrelated errors cannot clear an existing version refusal.
-
-An accepted ledger older than the current version (0 or 1, from a build that
-predates the version-2 ledger) is never migrated. Every JSON and native load and
-save refuses it, keeps its bytes (a native open reads the versions before its
-first write), and records the support-directed `index_shard_unavailable` status
-instead; stderr names the older store once per source per process. Collection
-for that source stays paused until the local data is reset.
-
-Each source transition emits one content-free log. The next daemon status emits
-one `ScanIndexCollectionChanged` event with only source slug, fixed reason,
-blocked-source count and transition count in its payload, advancing projection
-revision. Repeated passes/status reads emit no duplicate transition event.
-Machine-health uploads retain their existing cadence and envelope.
-
-Blocker codes remain open strings. The blocker's existing `source` wire string
-now also admits a source slug; machine-level authority strings remain unchanged.
-Existing backend and companion string decoders preserve unknown codes, with
-known `degraded` / `warning` enums. Updated companion/web consumers provide the
-short label and hover text; older consumers retain a degraded warning and the
-clear-condition text. No field, enum tag, parser or scan-identity bump.
-
-## Read-only reader integration
-
-Each map is validated by its existing record decoder and admission policy. Held,
-repaired or discarded records make the entire map unavailable; census validation
-uses the same index visitor with its actual dropped-record count. Metadata and
-known siblings are decoded together, preserving held-file family scopes.
-Partial views retain their schema-3 fence until this typed adapter attaches the
-three-map availability state. Clone, selected subsets and captured recovery keep
-that state and an unavailable root witness. No partial view can be exported.
-
-Any unavailable map leaves Claude family proof unproven, retains file/entity
-holds, and refuses source acquisition before restoration, cleanup or selection.
-Retirement, history release, tombstone/family-fence opening, retry admission and
-native/money fold boundaries also fail closed. Known sibling maps and metadata
-remain readable; no partial load becomes a quarantine, default index or global
-reset. Only the fixed representation-version refusal maps to the newer-app
-class; other storage shape/IO/repair errors stay repair refusals. A partial load
-cannot clear an existing newer-app blocker.
-
-Binding, root descriptor custody, the availability array, immutable held/raw
-controls and exact retry-claim maxima are charged through the ordinary heap
-visitor, including Arc headers and Clone custody. A separate preflight bounds
-additional retained baseline allocations by the shared 8 MiB parked budget.
-Root descriptors remain capped at 256 KiB / 769 objects. No field is added to
-ScanIndexEntry; its native pin follows the canonical 560-byte bound after the
-per-file context receipt change. Existing namespace
-directories may be owner-readable 0755 if owned and not writable by others;
-shard directories remain 0700 and new payloads/root/markers remain 0600.
-
-Integrated read-only fixtures cover every map and cause, retention of metadata
-and sibling maps, Clone/subset custody, and refusal to release, re-read or
-export unavailable evidence.
-
-Partial metadata retains the existing absolute hold ceiling (8 MiB / 4,096
-records) under shared admission: losing an unrelated map cannot defund negative
-metadata holds by shrinking the proportional input denominator. Original logical
-padding is retained once. Map validation keeps its existing admission policy;
-this negative-only custody exception grants no acquisition or publication.
-
-## UNKNOWN recovery, manifests and source health
-
-A partial view refuses `manifest_for_window` before window parsing or fingerprint
-selection. `scanindex_manifest_unavailable_refused` counts that refusal on the
-existing local resource diagnostic envelope; no empty eligible manifest escapes.
-
-The source-aware loader also sets the open-string reason
-`index_shard_unavailable` while any map is unavailable. Its source-owned warning
-uses the existing degraded machine-health projection. A complete successful
-reload clears it; missing/quarantined state or unrelated read errors do not prove
-recovery. Version refusal retains its distinct update-app reason. Only state
-changes emit health events, and the first unavailable load of each episode emits
-`index_shard_unavailable_alarm` on the diagnostic line. Per-map/cause counters
-continue on every load. Payload dimensions contain only source, fixed reasons
-and counts, never IDs, paths or digests.
-
-Approved presentation copy is centralized in `scan_index_health.rs`
-(`SHARD_LABEL` and `SHARD_DETAIL`). Consumer label mappings are a separate
-presentation change; the open-string reason and known degraded/warning states
-preserve compatibility without a new protocol enum tag.
-
-Native store damage that prevents hydration projects `contact_support` through
-the existing source blocker. The read-only adapter exposes a partial legacy
-view only to the inspection caller.
-
-Per-map recovery fixtures corrupt a real shard, retain a previously prepared E2
-page while UNKNOWN, restore the original bytes, then reload a complete view.
-They exercise E2, finalization, context adoption and the manifest boundary,
-compare resumed nonzero money and exact emitted bodies with an undamaged control,
-and prohibit transcript reads while held and after restoration. The old partial
-view remains unavailable; recovery never clears its flags in place.
-
-## Reserved future repair filenames
-
-The reader reserves N+1 repair filenames (class L, E7 design) inside the payload
-`.shards` directory: exactly `prior-root-[0-9]{20}-[0-9a-f]{64}.json` and
-`verified-complete.json`. Two prior-root records are tolerated during a crash
-window. These names are opaque: N never opens or validates their contents as
-objects, writes them, or removes them during recovery. With a valid current
-root they do not change inspection. A missing root with shards refuses
-read-only inspection as `scan_index_root_missing_with_shards`. Fresh native
-publication uses its own fence and DB custody evidence and leaves these names
-untouched.
-
-The writer's current-root GC also leaves these names untouched. It does not pin
-objects reachable only from a prior root: a downgrade can lose that future
-restore option while preserving current-root correctness. This reservation
-does not implement retention, restore, an acquisition cause or a repair exit.
+A native load checks the schema and accepted-ledger versions before normalizing
+records. Future versions advise an app update. An older accepted-ledger version
+requires support repair and leaves the committed store in place. Missing,
+damaged or foreign custody holds the source for repair. A compatible native
+load clears the source blocker. Scoped raw holds preserve exact record bytes
+and keep their affected files or families out of ordinary emission.
 
 ## Upload progress and ACK handoff
 

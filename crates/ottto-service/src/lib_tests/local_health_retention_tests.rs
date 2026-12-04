@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapshots::e2_pipeline_scan_fixture::{publish_store_for_test, StoreVersion};
 use crate::snapshots::{scan_index_health as health, ScanIndex, SnapshotSource};
 
 /// [behaviour] Replacing each diagnostic key preserves current facts and sequence safety.
@@ -165,7 +166,8 @@ fn local_health_retention_preserves_heads_and_sequences_through_key_replacement(
 #[test]
 fn missed_transition_batch_materializes_only_latest_polarities_before_one_status_read() {
     let scratch = crate::test_scratch::private_dir("index-health-batch");
-    let root = scratch.join("index.json");
+    // A route is bound to one source, so each source gets its own store.
+    let root = |source: SnapshotSource| scratch.join(format!("{}-index.json", source.api_slug()));
     let daemon = daemon().with_account(account("fixture_user", "fixture@example.invalid"));
     let sources = [
         SnapshotSource::ClaudeCode,
@@ -177,23 +179,18 @@ fn missed_transition_batch_materializes_only_latest_polarities_before_one_status
     let before = sources.map(health::transitions);
     for _ in 0..2 {
         for source in sources {
-            std::fs::write(
-                &root,
-                br#"{"schema_version":65535,"generation":17,"files":{}}"#,
-            )
-            .unwrap();
-            assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, source).is_err());
-            std::fs::write(&root, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-            ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
+            publish_store_for_test(&root(source), source, 17, StoreVersion::NewerSchema);
+            assert!(
+                ScanIndex::load_for_snapshot_source_with_origin(&root(source), source).is_err()
+            );
+            publish_store_for_test(&root(source), source, 1, StoreVersion::Current);
+            ScanIndex::load_for_snapshot_source_with_origin(&root(source), source).unwrap();
         }
     }
     // Leave one pair blocked to check final posture in both directions.
-    std::fs::write(
-        &root,
-        br#"{"schema_version":65535,"generation":17,"files":{}}"#,
-    )
-    .unwrap();
-    assert!(ScanIndex::load_for_snapshot_source_with_origin(&root, SnapshotSource::Pi).is_err());
+    let pi = SnapshotSource::Pi;
+    publish_store_for_test(&root(pi), pi, 17, StoreVersion::NewerSchema);
+    assert!(ScanIndex::load_for_snapshot_source_with_origin(&root(pi), pi).is_err());
     let status = daemon.status(TOKEN).unwrap();
     let events = status
         .local_health_events

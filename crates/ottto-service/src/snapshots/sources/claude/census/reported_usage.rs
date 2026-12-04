@@ -47,11 +47,9 @@ pub fn apply_claude_effort_evidence(
 pub fn apply_claude_effort_evidence_with_index(
     snapshots: &mut [SnapshotItem],
     evidence_by_session: &BTreeMap<String, Vec<crate::claude_local_otel::ClaudeLocalOtelEvidence>>,
-    index: &ScanIndex,
+    _index: &ScanIndex,
 ) {
-    if index.persistence_available() {
-        apply_claude_effort_evidence(snapshots, evidence_by_session);
-    }
+    apply_claude_effort_evidence(snapshots, evidence_by_session);
 }
 
 /// The telemetry rows the file birth tripwire may hold per root.
@@ -141,18 +139,6 @@ pub(crate) fn apply_claude_reported_usage_to_scan_with_rows(
     )
 }
 
-/// The whole page quarantined, as a fold refuses a page it cannot read
-/// (persistence unavailable).
-fn claude_page_refused(snapshots: &[SnapshotItem]) -> ClaudeUsageAuthorityDisposition {
-    ClaudeUsageAuthorityDisposition {
-        quarantined_source_session_ids: snapshots
-            .iter()
-            .map(|s| s.source_session_id.clone())
-            .collect(),
-        ..Default::default()
-    }
-}
-
 fn apply_claude_reported_usage_with_index_and_rows(
     snapshots: &mut [SnapshotItem],
     api_report: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
@@ -161,9 +147,6 @@ fn apply_claude_reported_usage_with_index_and_rows(
     identity: Option<&claude_request_identity::ScanEvidence<'_>>,
     evidence_rows: ClaudeEvidenceRows<'_>,
 ) -> ClaudeUsageAuthorityDisposition {
-    if !index.persistence_available() {
-        return claude_page_refused(snapshots);
-    }
     let reports_healthy = api_report.health.is_complete() && trace_report.is_complete();
     // The canonical ownership reducer validates semantic evidence too (row
     // fingerprints/revisions/clocks and paired clients), beyond file health.

@@ -198,14 +198,13 @@ fn final_database_without_valid_fence_holds_before_staged_resume() {
 #[test]
 fn claude_raw_hold_survives_a_native_save_and_cold_reload() {
     let f = fixture(SnapshotSource::ClaudeCode);
-    let held = s::lenient_decode::read(
-        std::io::Cursor::new(
-            br#"{"schema_version":2,"accepted_snapshot_fingerprint_ledger_version":2,"files":{"opaque":{"size_bytes":[]}}}"#,
-        ),
-        "cas",
-        "unattributed",
-    )
-    .unwrap();
+    let mut held = ScanIndex::default();
+    s::e2_pipeline_scan_fixture::attach_raw_for_test(
+        &mut held,
+        "files",
+        "opaque",
+        r#"{"size_bytes":[]}"#,
+    );
     assert!(!held.decode_holds.is_empty());
     let raw: Vec<_> = held
         .decode_holds

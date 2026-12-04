@@ -753,9 +753,9 @@ fn accepted_rows_without_receipts_never_supply_delivery_authority() {
         }
         carried["accepted_rebuild_incidence"] = serde_json::to_value(incidence).unwrap();
         carried["accepted_incidence_pending_census"] = serde_json::Value::Bool(true);
-        let mut index = crate::snapshots::e2_pipeline_scan_fixture::seed_json_for_test(
+        let mut index = crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
+            &serde_json::from_value(carried).unwrap(),
             &c.base.join("carried-scan-index.json"),
-            &serde_json::to_vec(&carried).unwrap(),
         );
         assert_eq!(
             index.upload_context_proof.request_contributions,

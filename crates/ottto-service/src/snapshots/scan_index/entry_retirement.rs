@@ -134,10 +134,6 @@ impl ScanIndex {
     }
 
     pub(in crate::snapshots) fn remove_file_entry_unless_held(&mut self, key: &str) {
-        if !self.persistence_available() {
-            return;
-        }
-
         // Account debt leaves only through a resolving parse or F4. Generic
         // age/removal callers cannot bypass the per-key absence sequence.
         if self.claude_account_deferred_holds.contains_key(key) {

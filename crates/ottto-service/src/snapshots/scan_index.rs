@@ -33,15 +33,6 @@ pub struct ScanIndex {
     #[serde(skip)]
     pub(super) v2: Option<Box<state_v2::IndexState>>,
     #[serde(skip)]
-    pub(super) persistence_root: Option<(
-        scan_index_persistence::Binding,
-        scan_index_persistence::LoadedRoot,
-    )>,
-    #[serde(skip)]
-    pub(super) persistence_unavailable: [Option<scan_index_persistence::MapUnavailable>; 3],
-    #[serde(skip)]
-    pub(super) persistence_controls: Option<Arc<lenient_decode::PersistenceControls>>,
-    #[serde(skip)]
     pub(super) decode_holds: lenient_decode::Holds,
     /// RAM-only pacing spans ordinary + continuation pages, never durable authority.
     #[serde(skip)]
@@ -604,9 +595,6 @@ impl Default for ScanIndex {
         Self {
             v2: None,
             claude_money_birth_store: Default::default(),
-            persistence_root: None,
-            persistence_unavailable: [None; 3],
-            persistence_controls: None,
             decode_holds: lenient_decode::Holds::default(),
             withheld_memo: Default::default(),
             first_read_pending: false,

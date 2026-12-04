@@ -1203,10 +1203,6 @@ impl ScanIndex {
         claim_policy_full: bool,
         entries_lost: bool,
     ) {
-        if !self.persistence_available() {
-            return;
-        }
-
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -1658,10 +1654,6 @@ impl ScanIndex {
         index_key: &str,
         source_file_fingerprint: &str,
     ) -> bool {
-        if !self.persistence_available() {
-            return false;
-        }
-
         let Some(gated) = self
             .claude_history_emission
             .files

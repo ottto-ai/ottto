@@ -13,46 +13,6 @@ pub(crate) const RETRY_CODE: &str = "index_retrying";
 const RETRY_LABEL: &str = "Not collecting: local index busy, retrying";
 const RETRY_DETAIL: &str = "Ottto is checking or retrying this app's local index. Collection resumes automatically when the check or retry succeeds. Keep the local index.";
 
-/// Fixed diagnostic causes only; these reuse the existing repair surface.
-#[derive(Clone, Copy)]
-pub(crate) enum RepairCause {
-    PriorState,
-    StorageGeneration,
-    StateV2,
-}
-impl RepairCause {
-    pub(crate) const COUNT: usize = 3;
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::PriorState => "prior_state",
-            Self::StorageGeneration => "storage_generation",
-            Self::StateV2 => "state_v2",
-        }
-    }
-    fn from_error(error: &anyhow::Error) -> Option<Self> {
-        for cause in error.chain() {
-            // The loader preserves this typed refusal after the representation
-            // adapter fails closed. Do not classify arbitrary IO/shape errors.
-            if matches!(
-                cause.downcast_ref::<lenient_decode::Error>(),
-                Some(lenient_decode::Error::Refused(
-                    "storage generation requires repair"
-                ))
-            ) {
-                return Some(Self::StorageGeneration);
-            }
-            match cause.to_string().as_str() {
-                "scan_index_prior_state_requires_repair" => return Some(Self::PriorState),
-                "scan_index_storage_generation_requires_repair" => {
-                    return Some(Self::StorageGeneration);
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
     NewerApp,
@@ -173,8 +133,7 @@ pub(crate) fn current(source: SnapshotSource) -> Option<Refusal> {
 pub(crate) fn is_version_refusal(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<lenient_decode::Error>(),
         Some(lenient_decode::Error::Refused("schema_version" | "accepted-ledger version")))
-        // The representation adapter is a separate private component. Its
-        // fixed version refusal must survive context wrapping in integration.
+        // Native storage version refusals may carry context.
         || error.chain().any(|cause| matches!(cause.to_string().as_str(), "scan_index_representation_refused" | "state_v2_newer_schema_refused"))
 }
 
@@ -183,21 +142,9 @@ pub(super) fn observe(source: SnapshotSource, loaded: &anyhow::Result<(ScanIndex
         Ok((index, origin))
             if matches!(origin, LoadOrigin::Loaded) || index.v2().persistence_v2.is_some() =>
         {
-            if index.persistence_available() {
-                set(source, Reason::NewerApp, false, 0);
-            }
-            let unavailable = index
-                .persistence_unavailable
-                .iter()
-                .filter(|v| v.is_some())
-                .count();
-            set(
-                source,
-                Reason::ShardUnavailable,
-                unavailable != 0,
-                unavailable,
-            );
-            set(source, Reason::Retrying, false, 0);
+            set(source, Reason::NewerApp, false);
+            set(source, Reason::ShardUnavailable, false);
+            set(source, Reason::Retrying, false);
         }
         Err(error) => {
             if matches!(
@@ -211,20 +158,11 @@ pub(super) fn observe(source: SnapshotSource, loaded: &anyhow::Result<(ScanIndex
                 if reason == Reason::ShardUnavailable {
                     crate::local_resource_diagnostics::scan_index_repair_required(
                         source.api_slug(),
-                        RepairCause::StateV2,
                     );
                 }
                 set_refusal(source, reason);
             } else if is_version_refusal(error) {
                 set_refusal(source, Reason::NewerApp);
-            } else if let Some(cause) = RepairCause::from_error(error) {
-                crate::local_resource_diagnostics::scan_index_repair_required(
-                    source.api_slug(),
-                    cause,
-                );
-                // The same source blocker and one-per-episode alarm as UNKNOWN.
-                // Zero map count: no unavailable shard inventory was loaded.
-                set_refusal(source, Reason::ShardUnavailable);
             }
         }
         // An unbound missing index and unrelated errors cannot prove recovery.
@@ -240,10 +178,10 @@ pub(crate) fn observe_failure(source: SnapshotSource, error: &anyhow::Error) {
 
 fn set_refusal(source: SnapshotSource, reason: Reason) {
     for candidate in REASONS {
-        set(source, candidate, candidate == reason, 0);
+        set(source, candidate, candidate == reason);
     }
 }
-fn set(source: SnapshotSource, reason: Reason, blocked: bool, unavailable: usize) {
+fn set(source: SnapshotSource, reason: Reason, blocked: bool) {
     with_states(|states| {
         let state = &mut states[reason.offset() + slot(source)];
         if state.since.is_some() == blocked {
@@ -255,7 +193,6 @@ fn set(source: SnapshotSource, reason: Reason, blocked: bool, unavailable: usize
             // First occurrence of each episode, not each pass/map/cause.
             crate::local_resource_diagnostics::scan_index_shard_alarm(
                 source.api_slug(),
-                unavailable,
                 state.transitions,
             );
         }
@@ -291,117 +228,98 @@ mod repair_refusal_tests {
     use super::*;
 
     #[test]
-    fn fixed_repair_causes_share_source_blocker_alarm_once_and_clear_on_good_load() {
+    fn native_repair_shares_source_blocker_alarm_once_and_clears_on_good_load() {
         for source in [
             SnapshotSource::ClaudeCode,
             SnapshotSource::Codex,
             SnapshotSource::Pi,
         ] {
-            for (label, error) in [
-                (
-                    "prior_state",
-                    anyhow::anyhow!("scan_index_prior_state_requires_repair")
-                        .context("opaque context"),
-                ),
-                (
-                    "storage_generation",
-                    anyhow::anyhow!("scan_index_storage_generation_requires_repair")
-                        .context("opaque context"),
-                ),
-                (
-                    "storage_generation",
-                    anyhow::Error::new(lenient_decode::Error::Refused(
-                        "storage generation requires repair",
-                    ))
-                    .context("opaque context"),
-                ),
-            ] {
-                let scratch = crate::test_scratch::private_dir("repair-refusal-health");
-                let root = scratch.join("index.json");
-                std::fs::write(&root, serde_json::to_vec(&ScanIndex::default()).unwrap()).unwrap();
-                let good_load =
-                    || ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
-                good_load();
-                let before = observations();
-                let failed = Err(error);
-                let (_, records) = crate::local_resource_diagnostics::capture(|| {
-                    observe(source, &failed);
-                    observe(source, &failed);
-                });
-                let blocked = observations();
-                assert!(blocked[1][slot(source)].0.is_some());
-                assert_eq!(blocked[1][slot(source)].1, before[1][slot(source)].1 + 1);
-                assert_eq!(blocked[0], before[0], "never update-app advice");
-                for sibling in 0..3 {
-                    if sibling != slot(source) {
-                        assert_eq!(blocked[1][sibling], before[1][sibling]);
-                    }
+            let scratch = crate::test_scratch::private_dir("repair-refusal-health");
+            let root = scratch.join("index.json");
+            super::super::e2_pipeline_scan_fixture::bind_source_for_test(&root, source);
+            let good_load =
+                || ScanIndex::load_for_snapshot_source_with_origin(&root, source).unwrap();
+            good_load();
+            let before = observations();
+            let failed = Err(anyhow::Error::new(super::super::state_v2::Hold::FenceLost)
+                .context("opaque context"));
+            let (_, records) = crate::local_resource_diagnostics::capture(|| {
+                observe(source, &failed);
+                observe(source, &failed);
+            });
+            let blocked = observations();
+            assert!(blocked[1][slot(source)].0.is_some());
+            assert_eq!(blocked[1][slot(source)].1, before[1][slot(source)].1 + 1);
+            assert_eq!(blocked[0], before[0], "never update-app advice");
+            for sibling in 0..3 {
+                if sibling != slot(source) {
+                    assert_eq!(blocked[1][sibling], before[1][sibling]);
                 }
-                let alarms: Vec<_> = records
+            }
+            let alarms: Vec<_> = records
+                .iter()
+                .filter(|r| r["counts"]["index_shard_unavailable_alarm"] == 1)
+                .collect();
+            assert_eq!(
+                alarms.len(),
+                1,
+                "one alarm per repair episode, not per load"
+            );
+            assert_eq!(alarms[0]["source"], source.api_slug());
+            assert_eq!(alarms[0]["counts"]["unavailable_maps"], 0);
+            let counters: Vec<_> = records
+                .iter()
+                .filter(|r| r["counts"].get("scan_index_repair_required").is_some())
+                .collect();
+            assert_eq!(counters.len(), 2, "counter continues for each refused load");
+            for row in counters {
+                assert_eq!(row["source"], source.api_slug());
+                assert_eq!(
+                    row["counts"]["scan_index_repair_required"]["cause"],
+                    "state_v2"
+                );
+                assert_eq!(row["counts"]["scan_index_repair_required"]["delta"], 1);
+                assert_eq!(
+                    row["counts"]["scan_index_repair_required"]
+                        .as_object()
+                        .unwrap()
+                        .len(),
+                    3
+                );
+            }
+            let (_, records) = crate::local_resource_diagnostics::capture(|| {
+                good_load();
+            });
+            assert!(observations()[1][slot(source)].0.is_none());
+            assert_eq!(
+                observations()[1][slot(source)].1,
+                before[1][slot(source)].1 + 2
+            );
+            assert!(records
+                .iter()
+                .all(|r| r["counts"].get("index_shard_unavailable_alarm").is_none()));
+            let (_, records) = crate::local_resource_diagnostics::capture(|| {
+                observe(source, &failed);
+            });
+            assert_eq!(
+                records
                     .iter()
                     .filter(|r| r["counts"]["index_shard_unavailable_alarm"] == 1)
-                    .collect();
-                assert_eq!(
-                    alarms.len(),
-                    1,
-                    "one alarm per repair episode, not per load"
-                );
-                assert_eq!(alarms[0]["source"], source.api_slug());
-                assert_eq!(alarms[0]["counts"]["unavailable_maps"], 0);
-                let counters: Vec<_> = records
-                    .iter()
-                    .filter(|r| r["counts"].get("scan_index_repair_required").is_some())
-                    .collect();
-                assert_eq!(counters.len(), 2, "counter continues for each refused load");
-                for row in counters {
-                    assert_eq!(row["source"], source.api_slug());
-                    assert_eq!(row["counts"]["scan_index_repair_required"]["cause"], label);
-                    assert_eq!(row["counts"]["scan_index_repair_required"]["delta"], 1);
-                    assert_eq!(
-                        row["counts"]["scan_index_repair_required"]
-                            .as_object()
-                            .unwrap()
-                            .len(),
-                        3
-                    );
-                }
-                let (_, records) = crate::local_resource_diagnostics::capture(|| {
-                    good_load();
-                });
-                assert!(observations()[1][slot(source)].0.is_none());
-                assert_eq!(
-                    observations()[1][slot(source)].1,
-                    before[1][slot(source)].1 + 2
-                );
-                assert!(records
-                    .iter()
-                    .all(|r| r["counts"].get("index_shard_unavailable_alarm").is_none()));
-                let (_, records) = crate::local_resource_diagnostics::capture(|| {
-                    observe(source, &failed);
-                });
-                assert_eq!(
-                    records
-                        .iter()
-                        .filter(|r| r["counts"]["index_shard_unavailable_alarm"] == 1)
-                        .count(),
-                    1,
-                    "restored then damaged is a new episode"
-                );
-                good_load();
-                std::fs::remove_dir_all(scratch).unwrap();
-            }
+                    .count(),
+                1,
+                "restored then damaged is a new episode"
+            );
+            good_load();
+            std::fs::remove_dir_all(scratch).unwrap();
         }
     }
 
     #[test]
-    fn unrelated_errors_and_code_lookalikes_do_not_create_repair_advice() {
+    fn unrelated_errors_do_not_create_repair_advice() {
         let source = SnapshotSource::ClaudeCode;
         let before = observations();
         let (_, records) = crate::local_resource_diagnostics::capture(|| {
             for error in [
-                anyhow::anyhow!("scan_index_prior_state_requires_repair_extra"),
-                anyhow::anyhow!("private/scan_index_prior_state_requires_repair"),
-                anyhow::anyhow!("scan_index_storage_generation_requires_repair_extra"),
                 anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
                 anyhow::Error::new(lenient_decode::Error::Refused("unrelated shape")),
             ] {

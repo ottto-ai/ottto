@@ -1473,6 +1473,10 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         ..ScanIndex::default()
     };
     index.activate_file_upload_context(SnapshotSource::Codex, "first".into());
+    // Each restart store outlives the next phase, as a daemon's retained store
+    // does; dropping a fixture erases its store and closes live sessions.
+    let mut restart_store = None;
+    let mut first_money = None;
     for phase in ["first", "changed"] {
         let mut candidates = VecDeque::from([f.candidate()]);
         if phase == "changed" {
@@ -1513,6 +1517,25 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         let previous = scan.index.clone();
         let (working, result) = finish_selector(scan, &checkpoint.0);
         assert!(!result.census_complete);
+        // After the first restart the scan runs on a live store, so it may stage
+        // a metadata-only Codex job head the unbound first phase cannot. The
+        // default policy strips attribution facts, job state's only route to the
+        // upload; the money equality is the guard: the new archive's money
+        // fields equal the first archive's (same rows, other session id).
+        let money: Vec<Vec<Value>> = result
+            .snapshots
+            .iter()
+            .map(|item| {
+                let item = serde_json::to_value(item).unwrap();
+                sampled_scan::transition_fixture::money_oracle::FIELDS
+                    .iter()
+                    .map(|field| item[*field].clone())
+                    .collect()
+            })
+            .collect();
+        assert!(!money.is_empty(), "{phase}: no emitted archive");
+        let expected = first_money.get_or_insert_with(|| money.clone());
+        assert_eq!(money, *expected, "{phase}: job head changed money");
         // Per item, not source-wide: the still-pending plain census member
         // earns no upload-context receipt before the census completes.
         let plain_key = local_index_key(&plain);
@@ -1523,7 +1546,14 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
         let accepted = crate::snapshot_sync::archive_upload_checkpoint(
             working, &result, &previous, "accept",
         );
-        let checkpoint = fixture(&serde_json::to_vec(&accepted).unwrap(), ".json");
+        let checkpoint = fixture(b"", ".json");
+        fs::remove_file(&checkpoint.0).unwrap();
+        accepted
+            .clone()
+            .save_fixture_for_source(&checkpoint.0, SnapshotSource::Codex)
+            .unwrap();
+        // Cold reopen, as a new process does.
+        state_v2::cold_close_for_test(&checkpoint.0).unwrap();
         index = ScanIndex::load(&checkpoint.0).unwrap();
         assert!(serde_json::to_value(&accepted)
             .unwrap()
@@ -1560,6 +1590,7 @@ fn archive_context_is_per_marker_before_source_context_promotion() {
                 "changed"
             );
         }
+        drop(restart_store.replace(checkpoint));
     }
 }
 
@@ -1584,188 +1615,73 @@ fn archive_over_the_former_file_limit_reaches_opened_identity() {
     // sparse padding is not a valid archive and is not sent to the decoder.
 }
 
-fn downgrade_member(root: &Path, owner: &str, compressed: bool) -> PathBuf {
-    let dir = root.join("sessions");
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!(
-        "rollout-{owner}.jsonl{}",
-        if compressed { ".zst" } else { "" }
-    ));
-    let bytes = codex_file_join::tests::member(owner, "response", 100, 100)
-        .iter()
-        .map(|v| format!("{v}\n"))
-        .collect::<String>();
-    fs::write(
-        &path,
-        if compressed {
-            zstd::stream::encode_all(bytes.as_bytes(), 1).unwrap()
-        } else {
-            bytes.into_bytes()
-        },
-    )
-    .unwrap();
-    path
-}
-fn downgrade_accepted(path: &Path, body: &SnapshotItem) -> ScanIndex {
-    let mut index = ScanIndex::default();
-    let key = local_index_key(path);
-    let fp = body.snapshot_fingerprint.clone();
-    index.files.insert(
-        key.clone(),
-        ScanIndexEntry {
-            source_file_fingerprint: "accepted-source".into(),
-            last_snapshot_fingerprint: Some(fp.clone()),
-            last_upload_body_witness: Some(snapshot_upload_body_witness(body)),
-            scan_identity_version: Some(LOCAL_SCAN_INDEX_IDENTITY_VERSION.into()),
-            ..Default::default()
-        },
-    );
-    index
-        .file_snapshot_fingerprints
-        .insert(key, BTreeSet::from([fp.clone()]));
-    index
-        .snapshot_activity_at
-        .insert(fp.clone(), snapshot_semantic_activity_at(body));
-    index.accepted_snapshot_fingerprints.insert(fp);
-    index
-}
-fn downgrade_seed(index: &mut ScanIndex, path: &Path) {
-    index
-        .files
-        .entry(local_index_key(path))
-        .or_default()
-        .scan_identity_version = Some(LOCAL_SCAN_INDEX_IDENTITY_VERSION.into());
-}
-/// [format] The historical-runtime driver consumes a genuine native
-/// accepted head and unknown additive marker, with a same-generation CAS.
-#[test]
-fn write_codex_zst_downgrade_fixture() {
-    let root = crate::test_scratch::private_dir("archive-old-writer");
-    let owner = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    downgrade_member(&root, owner, false);
-    let (_, native) = codex_file_join::tests::scan(&root, ScanIndex::default(), 10);
-    assert_eq!(native.snapshots.len(), 1);
-    let out = std::env::var_os("OTTTO_ZST_DOWNGRADE_FIXTURE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("out"));
-    fs::create_dir_all(&out).unwrap();
-    let index = archive_transitions::carried_downgrade_index(&out);
-    let control = serde_json::to_value(&index).unwrap();
-    let mut branch = control.clone();
-    branch["archives"] = json!({
-        "synthetic-old-held": {
-            "context": "synthetic-context", "owner": "synthetic-owner",
-            "stamp": null, "disposition": {"Held": {
-                "cause": "CompressedAdmissionRefused", "quiet": false
-            }}, "work": {"attempts": 1, "header_attempts": 1, "retry_after": 0}
-        },
-        "synthetic-old-acquired": {
-            "context": "synthetic-context", "owner": "synthetic-owner",
-            "stamp": null, "disposition": "Acquired", "work": null
-        }
-    });
-    branch["archive_deferred_alarm_count"] = json!(1);
-    fs::write(
-        out.join("branch.json"),
-        serde_json::to_vec(&branch).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        out.join("as-today.json"),
-        serde_json::to_vec(&control).unwrap(),
-    )
-    .unwrap();
-    let singleton = downgrade_member(&out.join("activation"), owner, true);
-    let mut activation = downgrade_accepted(&singleton, &native.snapshots[0]);
-    downgrade_seed(&mut activation, &singleton);
-    // The legacy decoder view is separate from the service's native route.
-    let route = out
-        .join("native-activation")
-        .join("a".repeat(64))
-        .join("codex-scan-index.json");
-    activation = e2_pipeline_scan_fixture::seed_index_for_test(&activation, &route);
-    activation.save_fixture(&route).unwrap();
-    // The historical binary reads only this legacy export.
-    e2_pipeline_scan_fixture::legacy_view_for_test(&activation, &out.join("activation.json"));
-    fs::write(out.join("activation-key.txt"), local_index_key(&singleton)).unwrap();
-    fs::remove_dir_all(root).unwrap();
-}
-/// [format] Old writers discard unknown markers without resetting native
-/// accepted incidence; re-upgrade preserves those exact accepted heads.
-#[test]
-fn verify_codex_zst_downgrade_roundtrip() {
-    let Some(root) = std::env::var_os("OTTTO_ZST_DOWNGRADE_FIXTURE_DIR").map(PathBuf::from)
-    else {
-        return;
-    };
-    let expected = ScanIndex::load(&root.join("as-today.json")).unwrap();
-    for label in ["stable", "r1"] {
-        let (index, origin) =
-            ScanIndex::load_inner(&root.join(format!("{label}.json")), None).unwrap();
-        assert!(matches!(origin, LoadOrigin::Loaded));
-        assert_eq!(index.files.len(), 2);
-        assert_eq!(
-            index.file_snapshot_fingerprints,
-            expected.file_snapshot_fingerprints
-        );
-        assert_eq!(
-            index.accepted_snapshot_fingerprints,
-            expected.accepted_snapshot_fingerprints
-        );
-        assert!(serde_json::to_value(&index)
-            .unwrap()
-            .get("archives")
-            .is_none());
-    }
-}
-/// [format] A historical census cannot erase the archive object: ordinary
-/// discovery schedules it again after re-upgrade, without fabricating ACKs.
+/// [format] A native checkpoint without the former archive entry schedules
+/// the still-present singleton without inventing file incidence.
 #[test]
 fn historical_census_saved_singleton_schedules_on_reupgrade() {
-    let Some(root) = std::env::var_os("OTTTO_ZST_DOWNGRADE_FIXTURE_DIR").map(PathBuf::from)
-    else {
-        return;
-    };
-    let key = fs::read_to_string(root.join("activation-key.txt")).unwrap();
-    for label in ["stable", "r1"] {
-        let index = ScanIndex::load(&root.join(format!("{label}-census.json"))).unwrap();
-        assert!(!index.files.contains_key(&key));
-        assert!(!index.file_snapshot_fingerprints.contains_key(&key));
-        let mut scan = OwnedSourceScan::new(
-            SnapshotSource::Codex,
-            &[root.join("activation/sessions")],
-            index,
-            NOW,
-            7,
-            10,
-            None,
-            &[],
-            false,
-        );
-        for _ in 0..100 {
-            if scan
-                .identified_candidates
-                .iter()
-                .any(|c| local_index_key(&c.path) == key)
-            {
-                break;
-            }
-            scan = match scan.step(None) {
-                OwnedSourceScanStep::Pending(next) => next,
-                OwnedSourceScanStep::Complete { .. } => panic!("archive remains discoverable"),
-            };
-        }
-        let candidate = scan
+    let root = crate::test_scratch::ScratchDir::canonical("archive-singleton-restart");
+    let owner = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let dir = root.join("sessions");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(format!("rollout-{owner}.jsonl.zst"));
+    let text = codex_file_join::tests::member(owner, "response", 100, 100)
+        .into_iter()
+        .map(|value| format!("{value}\n"))
+        .collect::<String>();
+    fs::write(&path, zstd::stream::encode_all(text.as_bytes(), 1).unwrap()).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(
+            UNIX_EPOCH + std::time::Duration::from_secs(rfc3339_unix_seconds(NOW).unwrap()),
+        )
+        .unwrap();
+    let key = local_index_key(&path);
+    let mut seed = ScanIndex::default();
+    seed.accepted_snapshot_fingerprints.insert("a".repeat(64));
+    let checkpoint = root.join("codex-scan-index.json");
+    e2_pipeline_scan_fixture::bind_source_for_test(&checkpoint, SnapshotSource::Codex);
+    e2_pipeline_scan_fixture::seed_index_for_test(&seed, &checkpoint);
+    let index = ScanIndex::load(&checkpoint).unwrap();
+    assert_eq!(
+        index.accepted_snapshot_fingerprints,
+        seed.accepted_snapshot_fingerprints
+    );
+    assert!(!index.files.contains_key(&key));
+    assert!(!index.file_snapshot_fingerprints.contains_key(&key));
+    let mut scan = OwnedSourceScan::new(
+        SnapshotSource::Codex,
+        &[root.join("sessions")],
+        index,
+        NOW,
+        7,
+        10,
+        None,
+        &[],
+        false,
+    );
+    for _ in 0..100 {
+        if scan
             .identified_candidates
             .iter()
-            .find(|c| local_index_key(&c.path) == key)
-            .unwrap();
-        assert_eq!(
-            scan.index.candidate_decision(candidate),
-            CandidateDecision::Parse
-        );
-        assert!(!scan.index.files.contains_key(&key));
+            .any(|c| local_index_key(&c.path) == key)
+        {
+            break;
+        }
+        scan = match scan.step(None) {
+            OwnedSourceScanStep::Pending(next) => next,
+            OwnedSourceScanStep::Complete { .. } => panic!("archive remains discoverable"),
+        };
     }
+    let candidate = scan
+        .identified_candidates
+        .iter()
+        .find(|c| local_index_key(&c.path) == key)
+        .unwrap();
+    assert_eq!(
+        scan.index.candidate_decision(candidate),
+        CandidateDecision::Parse
+    );
+    assert!(!scan.index.files.contains_key(&key));
 }
 /// [behaviour] Settled archive metadata owns no header/body heap and the
 /// ordinary entry retains main's layout, independent of archive population.
