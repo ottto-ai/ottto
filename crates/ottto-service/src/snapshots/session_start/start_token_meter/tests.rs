@@ -245,13 +245,47 @@ fn counting_without_a_lend_is_unavailable() {
     assert!(!lent_for_test());
 }
 
-/// A piece over the merge bound is not counted, and nothing large is
-/// allocated for it; text of many short pieces is unaffected.
+/// A piece over the 1 MiB merge bound is not counted, and gets no merge
+/// scratch; a piece at the bound counts, the bound applies after the
+/// lookahead is restored, and text of many short pieces is unaffected. Each
+/// count reports its longest piece, a counted one included. The refusal has
+/// its own counter: `count_failed` stays for overflow alone.
 #[test]
 fn a_piece_over_the_merge_bound_is_not_counted() {
-    let mut meter = Meter::build().expect("the meter builds");
-    assert_eq!(meter.count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
-    assert!(meter.count(&"word ".repeat(MAX_PIECE_BYTES / 4)).is_some());
+    use crate::local_resource_diagnostics::{
+        start_token_meter_counts_for_test, start_token_meter_longest_piece_for_test,
+    };
+    assert_eq!(MAX_PIECE_BYTES, 1024 * 1024);
+    let before = start_token_meter_counts_for_test();
+    with_test_lend(|| {
+        assert!(count(&"word ".repeat(MAX_PIECE_BYTES / 4)).is_some());
+        assert_eq!(start_token_meter_longest_piece_for_test(), 5);
+        assert!(count(&"q".repeat(MAX_PIECE_BYTES)).is_some());
+        assert_eq!(
+            start_token_meter_longest_piece_for_test(),
+            MAX_PIECE_BYTES as u64,
+            "a counted piece reports its length"
+        );
+        // The raw whitespace match is 1 MiB + 1 byte; the lookahead gives its
+        // last space to the letter, so the piece is exactly at the bound.
+        assert!(count(&(" ".repeat(MAX_PIECE_BYTES + 1) + "a")).is_some());
+        let counted = start_token_meter_counts_for_test();
+        assert_eq!(counted[5] - before[5], 0, "no count failed");
+        assert_eq!(counted[10] - before[10], 0, "no piece over the bound");
+        assert_eq!(count(&"z".repeat(MAX_PIECE_BYTES + 1)), None);
+    });
+    let after = start_token_meter_counts_for_test();
+    assert_eq!(
+        after[5] - before[5],
+        0,
+        "over the bound is not count_failed"
+    );
+    assert_eq!(after[10] - before[10], 1, "one piece over the bound");
+    assert_eq!(after[11] - before[11], 0, "no scratch was refused");
+    assert_eq!(
+        start_token_meter_longest_piece_for_test(),
+        (MAX_PIECE_BYTES + 1) as u64
+    );
 }
 
 /// Compile-time: `Meter` and `MeterSlot` are not `Clone` (the call below is
@@ -315,10 +349,10 @@ fn worst_case_inputs_count_like_tiktoken() {
 }
 
 /// Worst-case inputs for the resource budget: thread CPU per count, with a
-/// ceiling of 2 s per input up to 1 MiB and 8 s for the 8 MiB run in an
-/// optimized build. Test builds leave this crate unoptimized, so there the
-/// ceiling is four times higher; the release ceiling is judged on the
-/// installed build.
+/// ceiling of 2 s per input in an optimized build. The 1 MiB run is the
+/// largest piece counted; longer runs read as unavailable without a merge.
+/// Test builds leave this crate unoptimized, so there the ceiling is four
+/// times higher; the release ceiling is judged on the installed build.
 #[cfg(target_os = "linux")]
 #[test]
 fn worst_case_inputs_stay_within_the_cpu_ceiling() {
@@ -345,7 +379,16 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
     let inputs: Vec<(&str, String, u64)> = vec![
         ("F1 256 KiB letter run", "a".repeat(256 * 1024), 2),
         ("F2 1 MiB lowercase run", "q".repeat(MIB), 2),
-        ("F3 8 MiB lowercase run", "z".repeat(8 * MIB), 8),
+        (
+            "F3 8 MiB lowercase run (over the bound)",
+            "z".repeat(8 * MIB),
+            2,
+        ),
+        (
+            "F3 1 MiB + 1 byte lowercase run (over the bound)",
+            "z".repeat(MIB + 1),
+            2,
+        ),
         (
             "F4 1 MiB whitespace then a letter",
             " ".repeat(MIB) + "a",
@@ -359,7 +402,7 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
     let mut meter = Meter::build().expect("the meter builds");
     for (name, text, ceiling) in inputs {
         let started = thread_cpu();
-        let counted = meter.count(&text);
+        let counted = meter.count(&text).ok();
         let took = thread_cpu() - started;
         eprintln!(
             "start_token_meter {name}: {} bytes, {:?} tokens, {:?} cpu",
@@ -367,7 +410,11 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
             counted,
             took
         );
-        assert!(counted.is_some(), "{name} must count exactly");
+        if name.contains("over the bound") {
+            assert_eq!(counted, None, "{name} must read as unavailable");
+        } else {
+            assert!(counted.is_some(), "{name} must count exactly");
+        }
         if name.starts_with("F4") {
             // The parity corpus's item 29: a backtracking engine fails here.
             assert_eq!(counted, Some(8194), "{name}");
@@ -410,4 +457,13 @@ fn the_shared_fnv1a_keeps_every_stored_hash_byte_identical() {
     assert_eq!(ab, 0x089c_4407_b545_986a);
     assert_eq!(fnv1a_extend(ab, *b"cd"), 0xfc17_9f83_ee07_24dd);
     assert_eq!(fnv1a(b"abcd"), 0xfc17_9f83_ee07_24dd);
+}
+
+/// Scratch the allocator refuses is a `None` (the count fails closed as
+/// `alloc_failed`), never an abort.
+#[test]
+fn refused_scratch_is_none_not_an_abort() {
+    assert!(super::try_vec::<u64>(usize::MAX).is_none());
+    let reserved = super::try_vec::<u32>(8).expect("a small reserve succeeds");
+    assert!(reserved.is_empty() && reserved.capacity() >= 8);
 }

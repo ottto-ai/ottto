@@ -261,10 +261,14 @@ pass:
   build began, `kept` or `removed` (its first-request breakdown);
 - `codex_start_fact`: prelude facts staged, `v1` and `v2`;
 - `start_token_meter`: meter builds, build microseconds, drops, held
-  milliseconds, build and count failures, panics, counts outside a lend,
-  meters lent at a boundary, built meters alive at a boundary
-  (`alive_at_boundary`, report-only: the continuation worker may hold its
-  own), and the process's `alive_high_water`.
+  milliseconds, build failures, count overflows (`count_failed`), panics,
+  counts outside a lend, meters lent at a boundary, built meters alive at a
+  boundary (`alive_at_boundary`, report-only: the continuation worker may hold
+  its own), pieces over the 1 MiB merge bound (`piece_over_bound`), merge
+  scratch the allocator refused (`alloc_failed`; the count fails closed, never
+  an abort), the longest pre-tokenizer piece a count saw in bytes
+  (`longest_piece_bytes`, a refused piece included), and the process's
+  `alive_high_water`.
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real

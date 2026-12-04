@@ -61,6 +61,40 @@ fn a_proven_counted_start_seals_its_group_and_todays_breakdown() {
 }
 
 #[test]
+fn stored_model_indexes_are_stable_across_rollback() {
+    assert_eq!(
+        SUPPORTED_MODELS,
+        [
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-5.6-luna",
+            "gpt-6.2-astra",
+        ]
+    );
+
+    let (mut open, inputs) = passing();
+    open.model = Some(super::super::codex_model_index("gpt-6.2-astra"));
+    let tokens = CodexStartTokens::Open(open);
+    let state = Enc::count_write(usize::MAX, |e| tokens.put_state(e)).unwrap();
+    let CodexStartTokens::Open(restored) = CodexStartTokens::take_state(0, None, &state).unwrap()
+    else {
+        panic!("expected an open start");
+    };
+    assert_eq!(restored.model, Some(7));
+    let previous_models = &SUPPORTED_MODELS[..7];
+    assert_eq!(model_name(previous_models, 7), None);
+    assert_eq!(model_name(previous_models, u8::MAX), None);
+    assert_eq!(
+        restored.seal_with_models(&inputs, previous_models).outcome,
+        Outcome::Reason(Reason::ModelNotSupported)
+    );
+}
+
+#[test]
 fn a_fence_or_a_disagreeing_half_is_unproven_and_has_no_breakdown() {
     for change in 0..5 {
         let (mut open, mut inputs) = passing();

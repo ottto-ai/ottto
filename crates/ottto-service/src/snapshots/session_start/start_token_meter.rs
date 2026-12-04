@@ -34,9 +34,30 @@ use table_format::{Table, O200K_PATTERN_LINEAR};
 // The table's fixed 64-bit FNV-1a, shared by every stored hash.
 pub(crate) use table_format::{fnv1a_extend, hash as fnv1a, FNV1A_BASIS};
 
-/// The longest pre-tokenizer piece the meter merges: 8 MiB (the resource
-/// budget's largest input), whose scratch is about 224 MiB.
-const MAX_PIECE_BYTES: usize = 8 * 1024 * 1024;
+/// The longest pre-tokenizer piece the meter merges: 1 MiB, whose merge
+/// scratch is about 28 MiB. A longer piece fails the count closed
+/// (`meter_unavailable`) before anything is allocated for it.
+const MAX_PIECE_BYTES: usize = 1024 * 1024;
+
+/// Why a count gave no tokens; each has its own `start_token_meter` counter,
+/// and every one seals the start `meter_unavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountFailure {
+    /// The total overflowed (`count_failed`).
+    Overflow,
+    /// A piece over [`MAX_PIECE_BYTES`] (`piece_over_bound`).
+    PieceOverBound,
+    /// The merge scratch could not be reserved (`alloc_failed`).
+    AllocFailed,
+}
+
+/// An empty `Vec` with room for exactly `n`, or `None` when the allocator
+/// refuses it (never an abort).
+fn try_vec<T>(n: usize) -> Option<Vec<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(n).ok()?;
+    Some(vec)
+}
 
 /// The wire method these counts follow.
 pub(crate) const METHOD: &str = "o200k_base_v1";
@@ -46,23 +67,28 @@ static TABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/o200k_table.bin"
 impl Table<'_> {
     /// Tokens of one pre-tokenized piece: byte-pair merges by lowest rank,
     /// leftmost first (tiktoken's merge order), with a heap so long pieces
-    /// stay O(n log n). Every single byte is a token in o200k.
-    fn piece_tokens(&self, piece: &[u8]) -> u64 {
+    /// stay O(n log n). Every single byte is a token in o200k. `None` when
+    /// the merge scratch cannot be reserved: the count fails closed.
+    fn piece_tokens(&self, piece: &[u8]) -> Option<u64> {
         let n = piece.len();
         if n <= 1 || self.rank(piece).is_some() {
-            return n.min(1) as u64;
+            return Some(n.min(1) as u64);
         }
         // Part `i` starts at byte `i` and runs to `next[i]`; `n` ends the list.
         let end = n as u32;
-        let mut next: Vec<u32> = (1..=end).collect();
-        let mut prev: Vec<u32> = (0..end).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<u32> = try_vec(n)?;
+        next.extend(1..=end);
+        let mut prev: Vec<u32> = try_vec(n)?;
+        prev.extend((0..end).map(|i| i.wrapping_sub(1)));
         // The rank of merging part `i` with its successor, as last pushed;
         // `DEAD` once the part was merged into its predecessor.
         const DEAD: u32 = u32::MAX - 1;
-        let mut pair: Vec<u32> = vec![u32::MAX; n];
+        let mut pair: Vec<u32> = try_vec(n)?;
+        pair.resize(n, u32::MAX);
         // Each merge pushes at most two pairs for one pop: sized so the heap
         // never grows (and never reallocates) during a count.
-        let mut heap = BinaryHeap::with_capacity(2 * n);
+        let mut heap = BinaryHeap::new();
+        heap.try_reserve_exact(2 * n).ok()?;
         let pair_rank = |next: &[u32], i: usize| -> u32 {
             let j = next[i] as usize;
             if j >= n {
@@ -106,7 +132,7 @@ impl Table<'_> {
                 }
             }
         }
-        parts
+        Some(parts)
     }
 }
 
@@ -123,22 +149,38 @@ impl Meter {
         Some(Self { table, pattern })
     }
 
-    /// `encode_ordinary(text).len()`, linear in the text; `None` only when
-    /// the count overflows.
-    fn count(&mut self, text: &str) -> Option<u64> {
+    /// `encode_ordinary(text).len()`, linear in the text. Fails when a
+    /// piece (after the lookahead is restored) is over [`MAX_PIECE_BYTES`],
+    /// checked before any merge scratch is reserved for it (the pattern still
+    /// scans it), when a piece's scratch cannot be reserved, or when the
+    /// count overflows. Reports the longest piece it saw either way.
+    fn count(&mut self, text: &str) -> Result<u64, CountFailure> {
+        let mut longest = 0;
+        let counted = self.count_pieces(text, &mut longest);
+        crate::local_resource_diagnostics::start_token_meter_longest_piece(longest);
+        counted
+    }
+
+    fn count_pieces(&mut self, text: &str, longest: &mut usize) -> Result<u64, CountFailure> {
         let mut total: u64 = 0;
         let mut at = 0;
         while let Some(found) = self.pattern.find_at(text, at) {
             let piece = lookahead_piece(text, found.start(), found.end());
+            *longest = (*longest).max(piece.len());
             // A piece's merge scratch is about 28 bytes per byte: a piece over
-            // the bound is not counted (`meter_unavailable`), never allocated.
+            // the bound is not counted (`meter_unavailable`) and gets no merge
+            // scratch.
             if piece.len() > MAX_PIECE_BYTES {
-                return None;
+                return Err(CountFailure::PieceOverBound);
             }
-            total = total.checked_add(self.table.piece_tokens(&text.as_bytes()[piece.clone()]))?;
+            let tokens = self
+                .table
+                .piece_tokens(&text.as_bytes()[piece.clone()])
+                .ok_or(CountFailure::AllocFailed)?;
+            total = total.checked_add(tokens).ok_or(CountFailure::Overflow)?;
             at = piece.end;
         }
-        Some(total)
+        Ok(total)
     }
 }
 
@@ -294,9 +336,13 @@ pub(crate) fn count(text: &str) -> Option<u64> {
             return None;
         };
         match catch_unwind(AssertUnwindSafe(|| meter.count(text))) {
-            Ok(Some(tokens)) => Some(tokens),
-            Ok(None) => {
-                crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::CountFailed);
+            Ok(Ok(tokens)) => Some(tokens),
+            Ok(Err(failure)) => {
+                crate::local_resource_diagnostics::start_token_meter_event(match failure {
+                    CountFailure::Overflow => MeterEvent::CountFailed,
+                    CountFailure::PieceOverBound => MeterEvent::PieceOverBound,
+                    CountFailure::AllocFailed => MeterEvent::AllocFailed,
+                });
                 None
             }
             Err(_) => {
@@ -322,6 +368,7 @@ pub(crate) fn count(text: &str) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MeterEvent {
     BuildFailed,
+    /// The count overflowed.
     CountFailed,
     Panicked,
     OutOfScope,
@@ -329,6 +376,10 @@ pub(crate) enum MeterEvent {
     /// A built meter alive anywhere in the process at a boundary (the
     /// continuation worker's own is allowed: report-only).
     AliveAtBoundary,
+    /// A piece longer than the merge bound: the count fails closed.
+    PieceOverBound,
+    /// A piece's merge scratch could not be reserved: the count fails closed.
+    AllocFailed,
 }
 
 /// No step may hold a lent meter on this thread at `boundary` (the start of
@@ -363,7 +414,7 @@ pub(crate) fn with_test_lend<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 pub(crate) fn count_for_test(text: &str) -> Option<u64> {
     let mut meter = Meter::build()?;
-    meter.count(text)
+    meter.count(text).ok()
 }
 
 #[cfg(test)]
