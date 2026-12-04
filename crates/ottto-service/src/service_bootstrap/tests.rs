@@ -141,26 +141,19 @@ fn nonzero_command_status_is_not_success() {
 fn busy_preflight_json_is_retryable_and_has_not_written_a_plist() {
     let fixture = Fixture::new();
     let _owner = fixture.lock();
-    let cleanup_calls = std::cell::Cell::new(0);
     let writes = std::cell::Cell::new(0);
-    let busy = install_transaction(
-        &fixture.0,
-        Duration::ZERO,
-        || cleanup_calls.set(cleanup_calls.get() + 1),
-        |_| {
-            writes.set(writes.get() + 1);
-            install_with(
-                &fixture.config(),
-                &fixture.0.join("agent.plist"),
-                false,
-                false,
-                || Ok(None),
-                |_| panic!("unexpected mutation"),
-            )
-        },
-    )
+    let busy = install_transaction(&fixture.0, Duration::ZERO, |_| {
+        writes.set(writes.get() + 1);
+        install_with(
+            &fixture.config(),
+            &fixture.0.join("agent.plist"),
+            false,
+            false,
+            || Ok(None),
+            |_| panic!("unexpected mutation"),
+        )
+    })
     .unwrap_err();
-    assert_eq!(cleanup_calls.get(), 0);
     assert_eq!(writes.get(), 0);
     let payload = crate::service_command_error_payload(&busy.context("bootstrap preflight"));
     assert_eq!(payload["ok"], false);
@@ -282,38 +275,30 @@ fn explicit_owner_migration_still_allows_the_locked_plan() {
 }
 
 #[test]
-fn acquired_install_runs_cleanup_before_probe_write_and_mutation() {
+fn acquired_install_probes_before_writing_and_mutating() {
     let fixture = Fixture::new();
     let events = std::cell::RefCell::new(Vec::new());
     let plist = fixture.0.join("agent.plist");
-    install_transaction(
-        &fixture.0,
-        Duration::ZERO,
-        || events.borrow_mut().push("cleanup"),
-        |_| {
-            install_with(
-                &fixture.config(),
-                &plist,
-                false,
-                true,
-                || {
-                    events.borrow_mut().push("probe");
-                    assert!(!plist.exists());
-                    Ok(None)
-                },
-                |_| {
-                    events.borrow_mut().push("mutation");
-                    assert!(plist.exists());
-                    Ok(())
-                },
-            )
-        },
-    )
+    install_transaction(&fixture.0, Duration::ZERO, |_| {
+        install_with(
+            &fixture.config(),
+            &plist,
+            false,
+            true,
+            || {
+                events.borrow_mut().push("probe");
+                assert!(!plist.exists());
+                Ok(None)
+            },
+            |_| {
+                events.borrow_mut().push("mutation");
+                assert!(plist.exists());
+                Ok(())
+            },
+        )
+    })
     .unwrap();
-    assert_eq!(
-        *events.borrow(),
-        ["cleanup", "probe", "mutation", "mutation"]
-    );
+    assert_eq!(*events.borrow(), ["probe", "mutation", "mutation"]);
 }
 
 #[test]
