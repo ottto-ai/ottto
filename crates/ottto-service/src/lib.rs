@@ -30,7 +30,6 @@ pub mod context_footprint;
 pub mod context_posture;
 pub mod control;
 pub mod control_plane_health;
-mod desktop_recent;
 pub mod detected_uses;
 mod durable_tail_codec;
 #[cfg(unix)]

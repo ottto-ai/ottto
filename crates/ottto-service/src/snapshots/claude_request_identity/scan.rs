@@ -1,16 +1,10 @@
-//! The per-item request scan: counted transcript requests and their
-//! classification into a bounded grouping, request-owned activity staged
-//! and published per page, and `tag_item`, which installs the tags.
+//! The per-item request scan: classifying counted requests into a bounded
+//! grouping and installing their tags.
 
 use super::apply::apply_grouped_with_accepted;
-#[cfg(test)]
-use super::cycle_contract;
-#[cfg(not(test))]
-use super::COLLECTOR;
 use super::{
     accepted, bucket_row_count, classify_ref, copy_derived_rows, from_account_rule,
-    request_occurrence_facts, request_owned_grouping, spanless_first_sequence, wire_login_is_valid,
-    AcceptedBuckets, CopyInvalidation, Grouping, IdentityRef, Ineligible, MarkerVerdict, Refusal,
+    request_owned_grouping, AcceptedBuckets, CopyInvalidation, Grouping, Ineligible, MarkerVerdict,
     RequestFacts, ScanEvidence, Tagged,
 };
 use crate::snapshots::claude_request_accounts::{local_subscription, normalize_activity};
@@ -47,13 +41,6 @@ pub(in crate::snapshots) struct Request<'r> {
     pub(in crate::snapshots) bucket_start: &'r str,
     pub(in crate::snapshots) row_key: &'r RowKey,
     pub(in crate::snapshots) usage: &'r UsageTotals,
-}
-
-#[derive(Clone, Copy)]
-struct ActivityRequest<'r> {
-    request_id: &'r str,
-    occurrence: Option<(u64, bool)>,
-    timestamp: &'r str,
 }
 
 /// Classifies one item's requests as the row builder produces them and folds
@@ -157,26 +144,6 @@ impl<'s, 'a> RequestSink<'s, 'a> {
             spanless_first: false,
         };
         let identity = classify_ref(self.evidence, &facts);
-        // Activity never overrides stronger request identity. A later Desktop
-        // line can, however, qualify a marker flip the session-first CLI origin
-        // would refuse solely as UntrustedFlip.
-        if !self.grouping.unowned_request {
-            let original = match self.evidence.native_originals {
-                Some(originals) => originals.get(&item.source_session_id),
-                None => item.session_account_evidence.as_ref(),
-            };
-            Self::note_desktop_activity(
-                &mut self.grouping.desktop_recent,
-                item,
-                original,
-                ActivityRequest {
-                    request_id: request.request_id,
-                    occurrence: request.occurrence,
-                    timestamp: request.timestamp,
-                },
-                identity,
-            );
-        }
         self.grouping.add_at(
             request.bucket_start,
             request.row_key,
@@ -194,73 +161,6 @@ impl<'s, 'a> RequestSink<'s, 'a> {
                     .unwrap_or("")
             }),
         );
-    }
-
-    fn note_desktop_activity(
-        activity: &mut crate::desktop_recent::RecentActivity,
-        item: &SnapshotItem,
-        original: Option<&crate::snapshots::SessionAccountEvidence>,
-        request: ActivityRequest<'_>,
-        identity: IdentityRef<'_>,
-    ) {
-        let Some(occurrence) = item.claude_usage_occurrences.get(request.request_id) else {
-            return;
-        };
-        if !occurrence.desktop_request || !occurrence.event_clock_complete {
-            return;
-        }
-        let Some(owner) = original else {
-            return;
-        };
-        if owner.evidence_source != "claude_desktop_original:v1"
-            || owner.identity_disposition != Some("complete")
-        {
-            return;
-        }
-        let Some(account) = owner.account_identifier_hash.as_deref() else {
-            return;
-        };
-        let Some((sequence, _)) = request.occurrence else {
-            return;
-        };
-        let org = match item.claude_org_markers.as_deref() {
-            Some(markers) => match markers.verdict(sequence, true) {
-                MarkerVerdict::Trusted(org) => org,
-                _ => return,
-            },
-            None if keeps_markerless_account(item)
-                && crate::snapshots::exact_session_account_hash(item).as_deref()
-                    == Some(account) =>
-            {
-                let Some(org) = owner
-                    .provider_workspace_hash
-                    .as_deref()
-                    .filter(|hash| wire_login_is_valid(hash))
-                else {
-                    return;
-                };
-                org
-            }
-            None => return,
-        };
-        match identity {
-            IdentityRef::Refused(Refusal::UntrustedFlip) | IdentityRef::Missing => {}
-            IdentityRef::Refused(_) => return,
-            IdentityRef::Tagged(key) => {
-                if key.login.is_some_and(|login| login != account)
-                    || key.org.is_some_and(|actual| actual != org)
-                {
-                    return;
-                }
-            }
-        }
-        let (Ok(at), Ok(now)) = (
-            OffsetDateTime::parse(request.timestamp, &Rfc3339),
-            OffsetDateTime::parse(&item.collected_at, &Rfc3339),
-        ) else {
-            return;
-        };
-        activity.note(account, org, at, now);
     }
 
     pub(crate) fn finish(self) -> Grouping {
@@ -369,20 +269,6 @@ pub(crate) fn owner_root(item: &SnapshotItem) -> Option<&str> {
     }
 }
 
-/// What the classification tests run: stage, tag and publish one page.
-#[cfg(test)]
-pub(crate) fn apply_scan(
-    snapshots: &mut [SnapshotItem],
-    evidence: &ScanEvidence<'_>,
-    reported: BTreeMap<String, Grouping>,
-) -> ScanOutcome {
-    let originals = capture_request_owned_originals(snapshots);
-    let activity = stage_request_owned_activity(snapshots, evidence, &originals);
-    let outcome = apply_scan_page(snapshots, evidence, reported);
-    publish_request_owned_activity(snapshots, activity);
-    outcome
-}
-
 /// Tag every eligible Claude item of this pass. Runs before the legacy account path, which leaves
 /// new-collector items alone; ineligible items stay on today's path untouched.
 /// `reported` holds the groupings the reported rebuild produced this pass.
@@ -406,174 +292,6 @@ pub(crate) fn apply_scan_page(
         }
     }
     outcome
-}
-
-/// Each physical source's pre-enrichment native original, not a session-keyed
-/// projection where path twins can overwrite one another's creator evidence.
-#[derive(Default)]
-pub(crate) struct RequestOwnedOriginals(
-    BTreeMap<(String, Option<String>), Option<crate::snapshots::SessionAccountEvidence>>,
-);
-
-pub(crate) fn capture_request_owned_originals(items: &[SnapshotItem]) -> RequestOwnedOriginals {
-    let mut originals = RequestOwnedOriginals::default();
-
-    for item in items {
-        if item.claude_money.is_none()
-            || !item
-                .claude_usage_occurrences
-                .values()
-                .any(|occurrence| occurrence.desktop_request)
-        {
-            continue;
-        }
-        originals
-            .0
-            .entry((
-                item.source_session_id.clone(),
-                item.source_file_fingerprint.clone(),
-            ))
-            .and_modify(|original| {
-                if original.as_ref() != item.session_account_evidence.as_ref() {
-                    *original = None;
-                }
-            })
-            .or_insert_with(|| item.session_account_evidence.clone());
-    }
-    originals
-}
-
-/// Bounded validated activity, kept only across final twin removal/tagging.
-#[derive(Default)]
-pub(crate) struct RequestOwnedActivity(
-    BTreeMap<String, Vec<crate::desktop_recent::RecentActivity>>,
-);
-
-pub(crate) fn stage_request_owned_activity(
-    items: &[SnapshotItem],
-    evidence: &ScanEvidence<'_>,
-    originals: &RequestOwnedOriginals,
-) -> RequestOwnedActivity {
-    let mut page = RequestOwnedActivity::default();
-
-    for item in items {
-        if item.claude_money.is_none()
-            || !item
-                .claude_usage_occurrences
-                .values()
-                .any(|occurrence| occurrence.desktop_request)
-        {
-            continue;
-        }
-        if item
-            .model_usage
-            .iter()
-            .chain(
-                item.usage_buckets
-                    .iter()
-                    .flat_map(|bucket| &bucket.model_usage),
-            )
-            .any(|row| !local_subscription(row))
-        {
-            continue;
-        }
-        page.0
-            .entry(item.source_session_id.clone())
-            .or_default()
-            .push(collect_request_owned_activity(
-                item,
-                evidence,
-                originals
-                    .0
-                    .get(&(
-                        item.source_session_id.clone(),
-                        item.source_file_fingerprint.clone(),
-                    ))
-                    .and_then(Option::as_ref),
-            ));
-    }
-    page
-}
-
-pub(crate) fn publish_request_owned_activity(
-    items: &[SnapshotItem],
-    mut page: RequestOwnedActivity,
-) {
-    if page.0.is_empty() {
-        return;
-    }
-    for item in items {
-        if !crate::snapshots::claude_history_upgrade::is_request_owned_literal(item) {
-            continue;
-        }
-        #[cfg(not(test))]
-        let collector = COLLECTOR;
-        #[cfg(test)]
-        let collector = cycle_contract(true);
-        if item.provenance.collector != collector && !keeps_markerless_account(item) {
-            continue;
-        }
-        for activity in page.0.remove(&item.source_session_id).into_iter().flatten() {
-            crate::desktop_recent::publish(activity);
-        }
-    }
-}
-
-pub(crate) fn collect_request_owned_activity(
-    item: &SnapshotItem,
-    evidence: &ScanEvidence<'_>,
-    original: Option<&crate::snapshots::SessionAccountEvidence>,
-) -> crate::desktop_recent::RecentActivity {
-    let Some(fold) = item.claude_money.as_deref() else {
-        return Default::default();
-    };
-    let spanless_first = spanless_first_sequence(item, fold);
-    let mut activity = crate::desktop_recent::RecentActivity::default();
-    for (request_id, occurrence) in &item.claude_usage_occurrences {
-        if !occurrence.desktop_request
-            || occurrence.usage.is_zero()
-            || fold.is_skipped(occurrence.sequence)
-        {
-            continue;
-        }
-        let Some(timestamp) = occurrence.timestamp.as_deref() else {
-            continue;
-        };
-        let Some(facts) = request_occurrence_facts(item, request_id, occurrence, spanless_first)
-        else {
-            continue;
-        };
-        let identity = classify_ref(evidence, &facts);
-        RequestSink::note_desktop_activity(
-            &mut activity,
-            item,
-            original,
-            ActivityRequest {
-                request_id,
-                occurrence: Some((occurrence.sequence, occurrence.event_clock_complete)),
-                timestamp,
-            },
-            identity,
-        );
-    }
-    activity
-}
-
-fn keeps_markerless_account(item: &SnapshotItem) -> bool {
-    item.claude_org_markers.is_none()
-        && crate::snapshots::exact_session_account_hash(item).is_some()
-        && item.claude_money.as_deref().is_some_and(|fold| {
-            let mut partitions = fold.entity.grains.keys().map(|(_, _, account)| account);
-            let first = partitions.next();
-            partitions.all(|account| Some(account) == first)
-        })
-        && item
-            .claude_money
-            .as_deref()
-            .and_then(|fold| fold.accounts.as_deref())
-            .is_some_and(|accounts| {
-                !accounts.unhealthy_no_fallback && accounts.starting.is_some() && !accounts.conflict
-            })
 }
 
 fn tag_item(
@@ -695,8 +413,6 @@ fn tag_item(
         .wire_budget
         .reservation
         .map_or(0, |reserve| reserve(item));
-    let desktop_recent = std::mem::take(&mut grouping.desktop_recent);
-    let owned = !grouping.unowned_request;
     grouping.accepted_miss = miss;
     let tagged = apply_grouped_with_accepted(
         item,
@@ -704,9 +420,6 @@ fn tag_item(
         accepted,
         evidence.wire_budget.max_item_bytes,
     );
-    if tagged.is_ok() && owned {
-        crate::desktop_recent::publish(desktop_recent);
-    }
     if tagged.is_err() {
         (
             item.source_started_at,

@@ -76,9 +76,28 @@ impl Drop for Guard {
 struct MoneyCycle {
     ok: bool,
     index: Vec<u8>,
-    progress: Option<Vec<u8>>,
+    progress: serde_json::Value,
     offered: Vec<serde_json::Value>,
     terminal: Vec<serde_json::Value>,
+}
+
+/// Every durable progress row of the route at `index_path`: the keyed cache
+/// maps, the ledger, the progress generation and the identity rows.
+fn durable_progress_rows(index_path: &Path) -> serde_json::Value {
+    let read = crate::snapshot_sync::with_state_v2_progress_owner(index_path, None, |owner, _| {
+        crate::snapshots::read_progress_rows(index_path, owner)
+    })
+    .unwrap();
+    let identity =
+        crate::snapshots::state_v2::identity_rows_for_test::<serde_json::Value>(index_path)
+            .unwrap();
+    serde_json::json!({
+        "cache_state": read.cache_state,
+        "cache_head": read.cache_head,
+        "ledger": read.ledger,
+        "generation": read.rows.generation(),
+        "identity": identity,
+    })
 }
 
 /// Wall-clock stamps the arms cannot share (they run one after another and
@@ -197,7 +216,6 @@ fn e2_real_caller_parity_at_tight_allowances() {
             (index, scan)
         };
         drop(current);
-        let progress_path = preparation.upload_progress_path.clone();
         let guard = Guard::new(
             keep_prior,
             conflict.then(|| index_path.clone()),
@@ -217,11 +235,7 @@ fn e2_real_caller_parity_at_tight_allowances() {
             )
         });
         drop(guard);
-        let progress = match std::fs::read(progress_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("read final upload progress: {error}"),
-        };
+        let progress = money_unclocked(durable_progress_rows(&index_path));
         MoneyCycle {
             ok: result.is_ok(),
             index: serde_json::to_vec(&money_unclocked(
@@ -292,6 +306,10 @@ fn e2_real_caller_parity_at_tight_allowances() {
         for conflict in [false, true] {
             let baseline = run(budget, conflict, false);
             assert_eq!(baseline.ok, !conflict, "{baseline:?}");
+            assert!(
+                conflict || baseline.progress["ledger"].is_object(),
+                "an accepted cycle commits progress rows: {baseline:?}"
+            );
             assert_eq!(
                 run(budget, conflict, true), baseline,
                 "retire versus keep preserves bytes and ACKs at budget {budget}, conflict {conflict}"

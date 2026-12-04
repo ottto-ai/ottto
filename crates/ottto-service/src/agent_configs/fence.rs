@@ -1,13 +1,11 @@
+use crate::locked_state_dir::StagedFile;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const FENCE_START: &str = "# ottto:start";
 pub const FENCE_END: &str = "# ottto:end";
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FenceWriteResult {
@@ -206,42 +204,31 @@ fn write_atomic_validated(
             source,
         })?;
     }
-    let temp_path = temp_path_for(path);
-    fs::write(&temp_path, body).map_err(|source| AgentConfigError::Io {
-        path: temp_path.clone(),
+    let io_error = |source| AgentConfigError::Io {
+        path: path.to_path_buf(),
         source,
+    };
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(io_error(error)),
+    };
+    // An existing private config must never pass through wider creation
+    // permissions. New configs retain the existing process-umask convention.
+    let mode = if permissions.is_some() { 0o600 } else { 0o666 };
+    let mut temp = StagedFile::create(path, mode).map_err(io_error)?;
+    temp.file.write_all(body.as_bytes()).map_err(io_error)?;
+    temp.file.rewind().map_err(io_error)?;
+    let mut written = String::new();
+    temp.file.read_to_string(&mut written).map_err(io_error)?;
+    validator(&written).map_err(|message| AgentConfigError::ValidationFailed {
+        path: path.to_path_buf(),
+        message,
     })?;
-    if let Ok(metadata) = fs::metadata(path) {
-        let _ = fs::set_permissions(&temp_path, metadata.permissions());
+    if let Some(permissions) = permissions {
+        temp.file.set_permissions(permissions).map_err(io_error)?;
     }
-    let written = fs::read_to_string(&temp_path).map_err(|source| AgentConfigError::Io {
-        path: temp_path.clone(),
-        source,
-    })?;
-    if let Err(message) = validator(&written) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(AgentConfigError::ValidationFailed {
-            path: path.to_path_buf(),
-            message,
-        });
-    }
-    fs::rename(&temp_path, path).map_err(|source| {
-        let _ = fs::remove_file(&temp_path);
-        AgentConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
-}
-
-fn temp_path_for(path: &Path) -> PathBuf {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("config");
-    let temp_name = format!(".{file_name}.ottto-tmp-{}-{counter}", std::process::id());
-    path.with_file_name(temp_name)
+    temp.publish(path).map_err(io_error)
 }
 
 #[cfg(test)]
@@ -402,7 +389,7 @@ fn body_lines(body: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -442,6 +429,37 @@ mod tests {
                 assert_eq!(read(&path), original);
             }
         }
+    }
+
+    #[test]
+    fn private_config_stays_private_through_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = test_path("private-staging");
+        write(&path, "existing=true\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        upsert_fence_with_validator(&path, "managed=true", |_| {
+            let prefix = format!(
+                ".{}.ottto-tmp-",
+                path.file_name().unwrap().to_string_lossy()
+            );
+            let staged = fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                .expect("staged file");
+            assert_eq!(
+                staged.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

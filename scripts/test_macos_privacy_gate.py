@@ -1315,7 +1315,7 @@ class CommandLine(unittest.TestCase):
                 handle.write(macho())
         for name in g.legal_names():
             source = os.path.join(ROOT, name) if name != "LICENSE-Sparkle.txt" else os.path.join(
-                ROOT, "licenses", "Sparkle-2.9.2-LICENSE")
+                ROOT, "licenses", "Sparkle-2.9.6-LICENSE")
             shutil.copyfile(source, os.path.join(app, "Resources", name))
         table = g.sparkle_expected()
         framework = os.path.join(app, "Frameworks", "Sparkle.framework")

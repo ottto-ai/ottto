@@ -133,7 +133,6 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
             continue;
         }
         snapshot.plan_observations.push(AgentStatusPlanObservation {
-            desktop_recent_at: None,
             observed_at: Some(observed_at.clone()),
             evidence_method: Some("pi_route_metadata".to_string()),
             source_session_id: None,

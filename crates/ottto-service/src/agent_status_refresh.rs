@@ -569,15 +569,7 @@ fn cached_from_owner(
         .iter()
         .filter(|candidate| source.map_or(true, |source| source == *candidate))
         .filter_map(|source| owner.lanes[index(source)].cached())
-        .flat_map(|collection| {
-            let mut snapshots = collection.snapshots.clone();
-            crate::desktop_recent::overlay(
-                &mut snapshots,
-                &collection.source_health_snapshot,
-                OffsetDateTime::now_utc(),
-            );
-            snapshots
-        })
+        .flat_map(|collection| collection.snapshots.clone())
         .collect::<Vec<_>>()
 }
 

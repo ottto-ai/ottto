@@ -15399,7 +15399,6 @@ fn unresolved_accounts_use_only_strong_desktop_evidence_and_subtract_full_accoun
     );
     let observation =
         |hash: Option<&str>, confidence: AgentStatusConfidence| AgentStatusPlanObservation {
-            desktop_recent_at: None,
             observed_at: Some("2026-08-04T10:00:00Z".to_string()),
             evidence_method: Some("claude_desktop_session_bucket".to_string()),
             source_session_id: None,
@@ -15516,7 +15515,6 @@ fn unresolved_accounts_use_only_strong_desktop_evidence_and_subtract_full_accoun
     let pair = |account: &str, organization: &str| ClaudeDesktopPairObservation {
         binding: ClaudeStrongBinding::new(account, organization).expect("binding"),
         observation: AgentStatusPlanObservation {
-            desktop_recent_at: None,
             account_identifier_hash: Some(account.to_string()),
             organization_identifier_hash: Some(organization.to_string()),
             ..observation(Some(account), AgentStatusConfidence::High)

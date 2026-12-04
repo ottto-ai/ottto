@@ -173,13 +173,17 @@ jobs:
         if: matrix.shard == 1
         run: cargo test --manifest-path crates/Cargo.toml --workspace --locked
 
-      # ELF also packs adjacent Rust literals. Run once on the lighter shard;
-      # the macOS release gate still checks the actual shipped binaries.
+      # ELF also packs adjacent Rust literals. Run once, on shard 1: its lib
+      # share finishes first, so the release build does not extend the slowest
+      # shard. The macOS release gate still checks the actual shipped binaries.
       - name: Release binary path scan
-        if: matrix.shard == 2 && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        if: matrix.shard == 1 && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         shell: bash
         run: |
           set -euo pipefail
+          # Shard 1 saves main's cache: keep release deps out of main's saved
+          # cache, also when the build or the scan fails. Free disk for the log.
+          trap 'df -h .; rm -rf target/release' EXIT
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD -- crates/ .cargo/ Cargo.toml Cargo.lock rust-toolchain.toml \
               .github/workflows/linux-tests.yml scripts/macos_app_binary.sh scripts/macos_privacy_gate.py)

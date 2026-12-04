@@ -633,12 +633,7 @@ pub(super) fn session_hash(session: &str) -> u64 {
 
 /// FNV-1a 64: stable across builds and platforms (state is persisted).
 pub(super) fn stable_hash(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    crate::start_token_meter::fnv1a(bytes)
 }
 
 impl Aggregate {

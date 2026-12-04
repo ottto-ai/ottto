@@ -111,6 +111,38 @@ pub(crate) fn credential_agent_builder() -> ureq::AgentBuilder {
 pub(crate) fn credential_agent() -> ureq::Agent {
     credential_agent_builder().build()
 }
+/// Apply the existing cloud-session budget through TLS I/O, while keeping
+/// the ordinary credential agent's response handling and trust roots.
+pub(crate) fn cloud_session_agent_builder(deadline: Instant) -> ureq::AgentBuilder {
+    credential_agent_builder().tls_connector(Arc::new(CloudSessionTls { deadline }))
+}
+
+struct CloudSessionTls {
+    deadline: Instant,
+}
+
+impl TlsConnector for CloudSessionTls {
+    fn connect(
+        &self,
+        dns_name: &str,
+        io: Box<dyn ReadWrite>,
+    ) -> Result<Box<dyn ReadWrite>, ureq::Error> {
+        let io = DeadlineIo {
+            inner: io,
+            deadline: self.deadline,
+        };
+        let connector = default_connector();
+        #[cfg(test)]
+        let connector = TEST_CONFIG.with(|config| match config.borrow().as_ref() {
+            Some(config) => Arc::new(WebPkiTls {
+                config: config.clone(),
+            }),
+            None => connector,
+        });
+        connector.connect(dns_name, Box::new(io))
+    }
+}
+
 impl TlsConnector for WebPkiTls {
     fn connect(
         &self,
@@ -751,6 +783,25 @@ mod tests {
             crate::provider_calls::CallResult::Error("connect_error")
         );
         assert_eq!(server.join().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn cloud_session_tls_accepts_a_trusted_response() {
+        let certificates = Certificates::new("cloud-session");
+        let (certificate, key) = certificates.mint("localhost", "DNS:localhost,IP:127.0.0.1");
+        let config = trusting(&certificate);
+        let (port, server) = serve(certificate, key, 1);
+        let body = with_test_config(config, || {
+            cloud_session_agent_builder(Instant::now() + Duration::from_secs(10))
+                .build()
+                .get(&format!("https://127.0.0.1:{port}/"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap()
+        });
+        assert_eq!(body, "ok");
+        assert_eq!(server.join().unwrap(), vec![true]);
     }
 
     #[test]

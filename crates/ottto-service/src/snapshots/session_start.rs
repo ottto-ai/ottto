@@ -1804,12 +1804,7 @@ impl SessionStartState {
             return None;
         }
         let id = crate::snapshots::resolve_codex_identity(id);
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in id.bytes() {
-            h ^= u64::from(byte);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Some(h)
+        Some(crate::start_token_meter::fnv1a(id.as_bytes()))
     }
 
     /// Request-1 parts from the prelude parser: `None` unless request 1's
@@ -2364,16 +2359,7 @@ pub(in crate::snapshots) fn codex_model_index(model: &str) -> u8 {
 }
 
 pub(in crate::snapshots) fn codex_turn_hash(turn: &str) -> u64 {
-    turn_hash(turn)
-}
-
-fn turn_hash(turn: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in turn.bytes() {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    crate::start_token_meter::fnv1a(turn.as_bytes())
 }
 
 /// One owned non-header row against an open start: the request-1 input
@@ -2399,7 +2385,7 @@ fn codex_tokens_row(
     let payload_type = str_at(payload, "type");
     match kind {
         Some("turn_context") => {
-            let turn = str_at(payload, "turn_id").map(turn_hash);
+            let turn = str_at(payload, "turn_id").map(codex_turn_hash);
             if closed {
                 match (turn, open.pairing.turn) {
                     (Some(turn), Some(known)) if turn != known => open.pairing.fenced = true,

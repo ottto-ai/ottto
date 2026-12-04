@@ -76,6 +76,48 @@ fn stage(reduction: &CachedJsonlReduction, certificate: &DurableCertificate) -> 
     stage_reduction::<Claude>(reduction, certificate, &identity("session.jsonl", false))
 }
 
+/// [format] A previous writer's true Desktop flag is dropped without moving
+/// the rule epoch that follows it.
+#[test]
+fn previous_response_page_discards_retired_desktop_flag() {
+    const EPOCH: u8 = 0x5a;
+    const PREVIOUS_PAGE: &[u8] = &[
+        1, 1, b'r', // One response, key "r".
+        7, 0, 1, // Sequence, no preceding user time, one record.
+        13, 3, 0, 0, 0, 0, 0, 1, 0, // Usage counters and no costs.
+        0, 0, 0, 0, 0, 0, // Derived slot without token counts.
+        0, // Physical sequence.
+        1, 0, 1, 0, 1, 1, 1, b'q', // Own model/effort (None) and request id "q".
+        0, 0, 0, 0, 0, // No timestamp/context, interned selector 0, no tools.
+        0, 1, EPOCH, // Record limit flag, historical Desktop flag, rule epoch.
+    ];
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    Claude::decode_page(Collection::Responses, 0, PREVIOUS_PAGE, &mut acc).unwrap();
+    let book = &acc.claude_responses;
+    assert_eq!(book.slot_keys(), ["r"]);
+    let response = book.values().next().unwrap();
+    assert_eq!((response.sequence, response.rule_epoch), (7, EPOCH));
+    assert_eq!(response.records.len(), 1);
+    assert_eq!(response.records[0].request_id(None), Some("q"));
+
+    let desktop_flag = PREVIOUS_PAGE.len() - 2;
+    let mut rewritten_page = PREVIOUS_PAGE.to_vec();
+    rewritten_page[desktop_flag] = 0;
+    assert_eq!(
+        Claude::encode_pages(&acc, Collection::Responses).unwrap(),
+        [(0, rewritten_page.clone())]
+    );
+
+    let mut restored = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    Claude::decode_page(Collection::Responses, 0, &rewritten_page, &mut restored).unwrap();
+    rewritten_page[desktop_flag] = 2;
+    let mut invalid = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    assert_eq!(
+        Claude::decode_page(Collection::Responses, 0, &rewritten_page, &mut invalid),
+        Err(ReconstructCause::Corrupt)
+    );
+}
+
 /// [format] Every Claude field home round-trips: head scalars and lineage,
 /// paged collections across page boundaries, and content as session facts
 /// only (opening-call files by call id). Finish and live fields stay out.

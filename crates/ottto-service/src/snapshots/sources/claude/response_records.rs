@@ -18,6 +18,7 @@
 //! Raw request, message and tool-use ids here (class `L`) are never uploaded
 //! except where the upload contract already carries them; persisted only in
 //! the local durable-tail store.
+use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, Refuse, Shape};
 use crate::heap_layout_bound::{Counter, HeapLayoutBound};
 use crate::owned_heap::{OwnedMap, OwnedVec, ValueGuard};
 use crate::snapshots::*;
@@ -587,11 +588,32 @@ pub(in crate::snapshots) struct ClaudeResponseObservation {
     /// carry it: that book lost records, so it stays retryable until a cold
     /// read, which now keeps them all.
     record_limit_exceeded: bool,
-    pub(in crate::snapshots) desktop_request: bool,
+    desktop_request: RetiredDesktopRequest,
     /// `e2::RULE_EPOCH` at the request's first admission; a later record of
     /// the same request keeps it.
     pub(in crate::snapshots) rule_epoch: u8,
 }
+
+/// Retired Desktop request flag: its byte stays on Response pages, decoded
+/// (0 or 1) and dropped, and written as false.
+#[derive(Debug, Clone)]
+struct RetiredDesktopRequest;
+
+impl Durable for RetiredDesktopRequest {
+    fn put(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
+        false.put(e)
+    }
+
+    fn take(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
+        bool::take(d).map(|_| Self)
+    }
+
+    fn shape(s: &mut Shape) {
+        bool::shape(s);
+    }
+}
+
+crate::heap_layout_bound::no_heap!(true; RetiredDesktopRequest);
 
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::snapshots) struct ResolvedClaudeResponse {
@@ -605,7 +627,6 @@ pub(in crate::snapshots) struct ResolvedClaudeResponse {
     pub(in crate::snapshots) first_timestamp: Option<String>,
     pub(in crate::snapshots) terminal_timestamp: Option<String>,
     pub(in crate::snapshots) event_clock_complete: bool,
-    pub(in crate::snapshots) desktop_request: bool,
     pub(in crate::snapshots) preceding_user_timestamp: Option<String>,
     pub(in crate::snapshots) computed_effective_input_context: Option<u64>,
     pub(in crate::snapshots) tool_uses: BTreeMap<String, String>,
@@ -623,7 +644,6 @@ pub(crate) struct ClaudeTranscriptUsageOccurrence {
     pub(in crate::snapshots) timestamp: Option<String>,
     // Evaluated before response folding can retain a stamped partial. Local only.
     pub(in crate::snapshots) event_clock_complete: bool,
-    pub(in crate::snapshots) desktop_request: bool,
     pub(in crate::snapshots) effective_input_context: u64,
     /// Page-local `e2` outcome; neither persisted nor sent.
     pub(in crate::snapshots) telemetry_attached: bool,
@@ -672,7 +692,7 @@ impl ClaudeResponseObservation {
             )]
             .into(),
             record_limit_exceeded: false,
-            desktop_request: false,
+            desktop_request: RetiredDesktopRequest,
             rule_epoch: claude_request_money::e2::RULE_EPOCH,
         }
     }
@@ -775,7 +795,6 @@ impl ClaudeResponseObservation {
             first_timestamp,
             terminal_timestamp: aggregate.timestamp,
             event_clock_complete,
-            desktop_request: self.desktop_request,
             preceding_user_timestamp: self.preceding_user_timestamp,
             computed_effective_input_context: aggregate.computed_effective_input_context,
             tool_uses: aggregate.tool_uses,
@@ -946,10 +965,10 @@ crate::durable_tail_codec::durable_struct!(ClaudeResponseObservation {
     N preceding_user_timestamp: Option<String>,
     D records: crate::owned_heap::OwnedVec<CompactClaudeResponseRecord>,
     N record_limit_exceeded: bool,
-    N desktop_request: bool,
+    N desktop_request: RetiredDesktopRequest,
     N rule_epoch: u8,
 });
-crate::heap_layout_bound::fields!(ClaudeTranscriptUsageOccurrence; sequence, usage, model, selector, reasoning_effort, timestamp, event_clock_complete, desktop_request, effective_input_context, telemetry_attached);
+crate::heap_layout_bound::fields!(ClaudeTranscriptUsageOccurrence; sequence, usage, model, selector, reasoning_effort, timestamp, event_clock_complete, effective_input_context, telemetry_attached);
 
 #[cfg(test)]
 mod output_tests {

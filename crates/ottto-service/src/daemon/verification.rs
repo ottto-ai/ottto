@@ -8,7 +8,6 @@ use crate::claude_shell_telemetry;
 use crate::config_backup_metadata;
 use crate::control;
 use crate::current_rfc3339_timestamp;
-use crate::desktop_recent;
 use crate::detected_uses_for_health;
 use crate::next_local_health_sequence;
 use crate::no_repair_approval;
@@ -320,15 +319,7 @@ impl LocalDaemon {
             .collect::<Result<Vec<_>, _>>()?;
         let snapshots = collections
             .iter()
-            .flat_map(|collection| {
-                let mut snapshots = collection.snapshots.clone();
-                desktop_recent::overlay(
-                    &mut snapshots,
-                    &collection.source_health_snapshot,
-                    time::OffsetDateTime::now_utc(),
-                );
-                snapshots
-            })
+            .flat_map(|collection| collection.snapshots.iter().cloned())
             .collect::<Vec<_>>();
         let shell_finding = if sources.contains(&SourceKind::ClaudeCode) {
             self.shell_profile_finding(&SourceKind::ClaudeCode)?

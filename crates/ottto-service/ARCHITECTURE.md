@@ -769,8 +769,8 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Local telemetry and diagnostics**: `claude_local_otel/`, `otlp_relay/`,
   `claude_shell_telemetry`, `local_resource_diagnostics/`, `codex_scan_diagnostics`,
   `collection_health`, `source_health`, `tracking_confirmation`, `snapshot_audit`.
-- **Local session views**: `active_sessions`, `detected_uses`, `desktop_recent`,
-  `claude_desktop`, `claude_session_registrations`, `internal_session`.
+- **Local session views**: `active_sessions`, `detected_uses`, `claude_desktop`,
+  `claude_session_registrations`, `internal_session`.
 - **Small shared code**: `hex`, `canonical_json`.
 - **Test support** (compiled only for tests): `test_effects`, `test_isolation`, `test_scratch`,
   `retry_allocation_probe`, `retry_integrated_driver`, and the `*_tests.rs` files.
