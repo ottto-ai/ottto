@@ -4456,7 +4456,7 @@ fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
     );
 }
 
-mod a34;
+mod session_ids_and_openings;
 
 mod claude_copies;
 mod codex_compaction;
