@@ -33,9 +33,7 @@ use crate::agent_status::CLAUDE_OAUTH_USAGE_BREAKER_COOLDOWN_SECONDS;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_BREAKER_FILE;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_BREAKER_SCHEMA_VERSION;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_ENDPOINT;
-use crate::agent_status::CLAUDE_OAUTH_USAGE_LEGACY_BREAKER_FILE;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE;
-use crate::agent_status::CLAUDE_OAUTH_USAGE_RAW_SLOT_CALLER_KEY_PREFIX;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_SLOT_CALLER_KEY_PREFIX;
 
 pub(in crate::agent_status) fn claude_oauth_usage_slot_caller_key(slot_id: &str) -> String {
@@ -47,14 +45,6 @@ pub(in crate::agent_status) fn claude_oauth_usage_slot_caller_key(slot_id: &str)
         "{CLAUDE_OAUTH_USAGE_SLOT_CALLER_KEY_PREFIX}{}",
         &digest[..32]
     )
-}
-
-/// The opaque form of a persisted caller key; raw `slot:<id>` keys are hashed.
-pub(in crate::agent_status) fn claude_oauth_usage_opaque_caller_key(key: &str) -> String {
-    match key.strip_prefix(CLAUDE_OAUTH_USAGE_RAW_SLOT_CALLER_KEY_PREFIX) {
-        Some(slot_id) => claude_oauth_usage_slot_caller_key(slot_id),
-        None => key.to_string(),
-    }
 }
 
 /// Whether the caller's current credential is provably not the one whose
@@ -82,18 +72,28 @@ pub(in crate::agent_status) fn claude_oauth_usage_caller_streak_is_stale(
                 .saturating_add(CLAUDE_OAUTH_USAGE_BREAKER_COOLDOWN_SECONDS)
 }
 
-/// Parse a breaker file, migrating raw slot-id caller keys in place.
-pub(in crate::agent_status) fn read_claude_oauth_usage_breaker_file_migrating(
+/// Decode scoped state. A retired raw caller key refuses the entire file.
+fn read_claude_oauth_usage_breaker_file(
     path: &Path,
-) -> Option<ClaudeOAuthUsageBreaker> {
-    let body = fs::read_to_string(path).ok()?;
-    let mut breaker: ClaudeOAuthUsageBreaker = serde_json::from_str(&body).ok()?;
-    if breaker.migrate_raw_caller_keys() {
-        if let Ok(body) = serde_json::to_vec_pretty(&breaker) {
-            let _ = write_owner_only_file_atomic_if_changed(path, &body);
-        }
+) -> Result<Option<ClaudeOAuthUsageBreaker>, ()> {
+    let Ok(body) = fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let Ok(breaker) = serde_json::from_str::<ClaudeOAuthUsageBreaker>(&body) else {
+        return Ok(None);
+    };
+    if breaker
+        .auth_callers
+        .keys()
+        .any(|key| key.starts_with("slot:"))
+        || breaker
+            .last_auth_failure
+            .as_ref()
+            .is_some_and(|record| record.caller.starts_with("slot:"))
+    {
+        return Err(());
     }
-    Some(breaker)
+    Ok(Some(breaker))
 }
 
 /// Whether the off-switch sentinel is present in the daemon support dir.
@@ -138,10 +138,6 @@ pub(in crate::agent_status) fn claude_oauth_usage_breaker_path(
 ) -> PathBuf {
     claude_oauth_usage_account_state_dir(account_identifier_hash, organization_identifier_hash)
         .join(CLAUDE_OAUTH_USAGE_BREAKER_FILE)
-}
-
-pub(in crate::agent_status) fn claude_oauth_usage_legacy_breaker_path() -> PathBuf {
-    default_support_dir().join(CLAUDE_OAUTH_USAGE_LEGACY_BREAKER_FILE)
 }
 
 pub(in crate::agent_status) fn claude_oauth_account_state_lock(
@@ -245,24 +241,25 @@ pub(in crate::agent_status) fn read_claude_oauth_usage_breaker(
         organization_identifier_hash,
         config_fingerprint,
     )
+    .ok()
+    .flatten()
 }
 
-pub(in crate::agent_status) fn read_claude_oauth_usage_breaker_locked(
+fn read_claude_oauth_usage_breaker_locked(
     account_identifier_hash: &str,
     organization_identifier_hash: &str,
     config_fingerprint: &str,
-) -> Option<ClaudeOAuthUsageBreaker> {
-    let breaker = read_claude_oauth_usage_breaker_file_migrating(
-        &claude_oauth_usage_breaker_path(account_identifier_hash, organization_identifier_hash),
-    )?;
-    if breaker.schema_version != CLAUDE_OAUTH_USAGE_BREAKER_SCHEMA_VERSION
-        || breaker.account_identifier_hash != account_identifier_hash
-        || breaker.organization_identifier_hash != organization_identifier_hash
-        || breaker.config_fingerprint != config_fingerprint
-    {
-        return None;
-    }
-    Some(breaker)
+) -> Result<Option<ClaudeOAuthUsageBreaker>, ()> {
+    let breaker = read_claude_oauth_usage_breaker_file(&claude_oauth_usage_breaker_path(
+        account_identifier_hash,
+        organization_identifier_hash,
+    ))?;
+    Ok(breaker.filter(|breaker| {
+        breaker.schema_version == CLAUDE_OAUTH_USAGE_BREAKER_SCHEMA_VERSION
+            && breaker.account_identifier_hash == account_identifier_hash
+            && breaker.organization_identifier_hash == organization_identifier_hash
+            && breaker.config_fingerprint == config_fingerprint
+    }))
 }
 
 pub(in crate::agent_status) fn write_claude_oauth_usage_breaker_locked(
@@ -315,14 +312,14 @@ pub(crate) fn clear_claude_oauth_usage_auth_breaker(
 ) {
     let caller_key = ClaudeOAuthUsageCaller::RegisteredSlot(slot_id.to_string()).breaker_key();
     let retire = |path: &Path| {
-        let Some(mut breaker) =
-            read_claude_oauth_usage_breaker_file_migrating(path).filter(|breaker| {
-                breaker.account_identifier_hash == account_identifier_hash
-                    && breaker.organization_identifier_hash == organization_identifier_hash
-            })
-        else {
+        let Ok(Some(mut breaker)) = read_claude_oauth_usage_breaker_file(path) else {
             return;
         };
+        if breaker.account_identifier_hash != account_identifier_hash
+            || breaker.organization_identifier_hash != organization_identifier_hash
+        {
+            return;
+        }
         let mut changed = breaker.auth_callers.remove(&caller_key).is_some();
         // A pre-attribution account-wide auth verdict: clear only its auth
         // fields. Other callers' attributed holds were earned by credentials
@@ -410,7 +407,9 @@ pub(in crate::agent_status) fn record_claude_oauth_usage_failure(
         account_identifier_hash,
         organization_identifier_hash,
         config_fingerprint,
-    );
+    )
+    .ok()
+    .flatten();
     let was_open = previous
         .as_ref()
         .is_some_and(|breaker| claude_oauth_usage_breaker_is_open(breaker, now));
@@ -522,7 +521,9 @@ pub(in crate::agent_status) fn record_claude_oauth_usage_auth_failure(
         account_identifier_hash,
         organization_identifier_hash,
         config_fingerprint,
-    );
+    )
+    .ok()
+    .flatten();
     let was_open = previous
         .as_ref()
         .and_then(|breaker| {
@@ -613,11 +614,14 @@ pub(in crate::agent_status) fn clear_claude_oauth_usage_breaker_after_success(
     let _transaction = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let previous = read_claude_oauth_usage_breaker_locked(
+    let Ok(previous) = read_claude_oauth_usage_breaker_locked(
         account_identifier_hash,
         organization_identifier_hash,
         config_fingerprint,
-    );
+    ) else {
+        // Leave refused bytes in place until an ordinary breaker write.
+        return;
+    };
     let caller_key = caller.breaker_key();
     // Another caller's streak survives this success, held or not: it ends only
     // on that caller's own success, its credential refresh, or staleness.

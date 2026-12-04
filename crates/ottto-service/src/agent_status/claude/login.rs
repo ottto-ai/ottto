@@ -9,7 +9,6 @@ use crate::agent_status::claude_account_identifier_hash;
 #[cfg(test)]
 use crate::agent_status::claude_credentials_file_test_hooks;
 use crate::agent_status::claude_oauth_usage_account_state_dir;
-use crate::agent_status::default_support_dir;
 use crate::agent_status::first_json_string;
 use crate::agent_status::fs;
 use crate::agent_status::home_dir;
@@ -40,7 +39,6 @@ use crate::agent_status::TimeDuration;
 use crate::agent_status::Value;
 use crate::agent_status::CLAUDE_ACCESS_EXPIRY_MARGIN_SECONDS;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_CACHE_FILE;
-use crate::agent_status::CLAUDE_OAUTH_USAGE_LEGACY_CACHE_FILE;
 use crate::agent_status::COMMAND_TIMEOUT;
 
 pub(in crate::agent_status) fn claude_local_login_state(
@@ -527,10 +525,6 @@ pub(in crate::agent_status) fn claude_oauth_usage_cache_path(
 ) -> PathBuf {
     claude_oauth_usage_account_state_dir(account_identifier_hash, organization_identifier_hash)
         .join(CLAUDE_OAUTH_USAGE_CACHE_FILE)
-}
-
-pub(in crate::agent_status) fn claude_oauth_usage_legacy_cache_path() -> PathBuf {
-    default_support_dir().join(CLAUDE_OAUTH_USAGE_LEGACY_CACHE_FILE)
 }
 
 /// Identify the Claude account that currently owns the local Claude Code
