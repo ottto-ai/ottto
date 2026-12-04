@@ -1028,16 +1028,38 @@ fn codex_sidecar_change_after_commit_equals_cold_full_in_totals_and_placement() 
         let key = local_index_key(path);
         let mut parser = open_with(path, &after);
         let mut held = File::open(path).unwrap();
-        let loaded = load::<Codex>(
-            &route.index,
-            &route.path,
-            &key,
-            &id::<Codex>(&route, path),
-            &mut held,
-            &scope(),
-            &candidate(path),
-            &parser.accumulator,
-        );
+        let (loaded, records) = crate::local_resource_diagnostics::capture(|| {
+            load::<Codex>(
+                &route.index,
+                &route.path,
+                &key,
+                &id::<Codex>(&route, path),
+                &mut held,
+                &scope(),
+                &candidate(path),
+                &parser.accumulator,
+            )
+        });
+        // The refusal writes one line with the file key's short hash and the
+        // file's size, never the key or path; a reused file writes none.
+        let refusals: Vec<_> = records
+            .iter()
+            .filter(|record| record["stage"] == "tail_sidecar_binding_reconstruct")
+            .collect();
+        if n == 0 {
+            assert_eq!(refusals.len(), 1, "{records:?}");
+            assert_eq!(
+                refusals[0]["counts"],
+                serde_json::json!({
+                    "file_hash8": crate::snapshot_sync::SessionHash::of(&key).to_string(),
+                    "bytes": std::fs::metadata(path).unwrap().len(),
+                })
+            );
+            let text = refusals[0].to_string();
+            assert!(!text.contains(&key) && !text.contains(&*path.to_string_lossy()));
+        } else {
+            assert!(refusals.is_empty(), "{records:?}");
+        }
         let base = match loaded {
             Load::Cold(None) if n == 0 => {
                 assert!(matches!(
