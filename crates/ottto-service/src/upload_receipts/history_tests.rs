@@ -627,8 +627,8 @@ fn assert_cloud_checkpoint(store: &mut Store, key: &str, head: &str) {
     );
 }
 
-// The release v1 codec stores sub-512-byte JSON verbatim. Freeze that branch
-// and its digest/checksum so these rows do not depend on the current writer.
+// These release fixtures cover the v1 plain JSON representation. Freeze the
+// sub-512-byte branch and its digest/checksum.
 fn released_v1_hashes(at_ns: i64, source: &str, count: i64, json: &[u8]) -> ([u8; 16], [u8; 16]) {
     assert!(json.len() < 512);
     let mut digest = Sha256::new();
@@ -673,6 +673,7 @@ fn insert_released_v1_receipt(conn: &rusqlite::Connection, at_ns: i64, items: u6
     conn.last_insert_rowid()
 }
 
+// Decode the fixture's plain JSON using the current receipt DTO.
 fn read_released_v1_receipts(conn: &rusqlite::Connection) -> Vec<(i64, SourceKind, u64)> {
     conn.prepare(RELEASED_PAGE)
         .unwrap()

@@ -1335,9 +1335,10 @@ attempts since the daemon started; it is omitted while none are missing.
 
 SQLite history (schema version 1) is created on the first live receipt append
 or when Cloud task collection opens its checkpoint store. Until then,
-`ottto receipts` returns no attempts and reports `state_path_present: false`.
-Any legacy JSON receipt file stays on disk and contributes no attempts. An
-unsupported history schema produces `could not read snapshot upload receipts`.
+`ottto receipts` prints “No upload receipts.” Only `ottto receipts --json` shows
+`state_path_present`, which is `false` until SQLite history exists. Any legacy
+JSON receipt file stays on disk and contributes no attempts. An unsupported
+history schema produces `could not read snapshot upload receipts`.
 
 Output is newest first in the order attempts were recorded. One page returns at
 most `--limit` receipts (at most 500, reported as `ring_capacity`). When older

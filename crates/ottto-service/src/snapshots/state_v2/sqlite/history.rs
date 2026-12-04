@@ -36,9 +36,10 @@ pub(crate) use cloud::{CloudAck, CloudAckWrite};
 pub(crate) const FILE_NAME: &str = "upload_history.sqlite";
 /// Rows older than this expire at the next append, except each source's newest.
 pub(crate) const RETENTION_NS: i64 = 30 * 24 * 60 * 60 * 1_000_000_000;
-/// Never raised: released builds refuse any other version.
+/// Schema 1 is the persisted format. Opening schema 2 rewrites it to 1.
 const USER_VERSION: i64 = 1;
 const VALUE_VERSION: u32 = 1;
+// Keep ring_imported because the 0.1.268 rollback floor still queries and writes it.
 const SCHEMA: &str = "
 CREATE TABLE upload_history(
  seq INTEGER PRIMARY KEY,

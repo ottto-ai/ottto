@@ -710,9 +710,8 @@ fn serve_batch_reply(
                 if line == "\r\n" {
                     break;
                 }
-                if let Some((_, value)) = line
-                    .split_once(':')
-                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
                 {
                     length = value.trim().parse::<u64>().unwrap();
                 }
@@ -1080,6 +1079,7 @@ fn assert_receipt_residue_does_not_change_exact_ack_or_restart() {
                         "snapshot_fingerprint": entity.snapshot_fingerprint,
                         "body_witness_version": entity.body_witness_version,
                         "body_witness_digest": entity.body_witness_digest,
+                        "head_etag": "e".repeat(64),
                     }],
                 })
                 .to_string(),
@@ -1111,6 +1111,7 @@ fn assert_receipt_residue_does_not_change_exact_ack_or_restart() {
             }
 
             index.record_accepted_snapshot_fingerprints(&ledger.accepted_fingerprints);
+            // Cold reload of a settled singleton.
             let prior = session.save_reload(&mut index);
             let mut saved = reload_ledger(session.path(), snapshot_quarantine_witness(SOURCE));
             assert_eq!(
@@ -1125,7 +1126,21 @@ fn assert_receipt_residue_does_not_change_exact_ack_or_restart() {
                 saved.accepted_body_witnesses,
                 ledger.accepted_body_witnesses
             );
-            let ((_, quiet, modes), io) = oracle::observe_codex_quiet(|| page(prior.clone()));
+            let (((_, quiet, modes), io), rows) =
+                crate::local_resource_diagnostics::capture(|| {
+                    oracle::observe_codex_quiet(|| page(prior.clone()))
+                });
+            assert!(
+                quiet.census_complete,
+                "quiet restart must complete the census"
+            );
+            // A singleton's metadata-only no-op is counted as a selection Skip.
+            let counts = &rows
+                .iter()
+                .find(|row| row["stage"] == "native_collection_page")
+                .unwrap()["counts"];
+            assert_eq!(counts["page_selection"]["skipped"], 1);
+
             let mut result = oracle::scan_money(SOURCE, &prior, &quiet);
             result.mode = oracle::Mode::Restart;
             result.modes = modes;
@@ -1147,10 +1162,14 @@ fn assert_receipt_residue_does_not_change_exact_ack_or_restart() {
         });
     assert_eq!(ring_posts, clean_posts);
     assert_eq!(ring_credit, clean_credit);
-    // An identity sample is allowed only within the clean restart's window.
-    let anchor_window = clean_quiet.io.anchor_reads.unwrap();
+    // The settled Codex singleton reuses its physical stamp with zero samples.
+    assert_eq!(
+        ring_quiet.io.identity_sample_calls,
+        clean_quiet.io.identity_sample_calls
+    );
+    assert_eq!(clean_quiet.io.identity_sample_calls, Some(0));
     for quiet in [&clean_quiet, &ring_quiet] {
-        oracle::money_oracle::assert_quiet_restart_with_anchor_window(quiet, anchor_window);
+        oracle::money_oracle::assert_quiet_restart_zero_bytes(quiet);
     }
 }
 
