@@ -36,6 +36,9 @@ use crate::agent_status::CLAUDE_OAUTH_USAGE_ENDPOINT;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_SLOT_CALLER_KEY_PREFIX;
 
+/// Prefix used by the retired raw slot caller keys.
+const RETIRED_RAW_SLOT_CALLER_KEY_PREFIX: &str = "slot:";
+
 pub(in crate::agent_status) fn claude_oauth_usage_slot_caller_key(slot_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ottto:claude-oauth-usage-caller:v1\0");
@@ -85,11 +88,12 @@ fn read_claude_oauth_usage_breaker_file(
     if breaker
         .auth_callers
         .keys()
-        .any(|key| key.starts_with("slot:"))
-        || breaker
-            .last_auth_failure
-            .as_ref()
-            .is_some_and(|record| record.caller.starts_with("slot:"))
+        .any(|key| key.starts_with(RETIRED_RAW_SLOT_CALLER_KEY_PREFIX))
+        || breaker.last_auth_failure.as_ref().is_some_and(|record| {
+            record
+                .caller
+                .starts_with(RETIRED_RAW_SLOT_CALLER_KEY_PREFIX)
+        })
     {
         return Err(());
     }

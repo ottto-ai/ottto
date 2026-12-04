@@ -421,13 +421,19 @@ fn version_change_resets_raw_and_hashed_breakers_equally() {
         "ottto/999.0.0 (subscription-usage-reader; +https://ottto.net)",
         false,
     );
-    let replay = |name, fixture_key| {
+    let replay = |name, fixture_key: &str| {
         let collection = Collection::new(name, vec![Err(401)]);
         let fingerprint = claude_oauth_usage_config_fingerprint();
         assert_ne!(prior_fingerprint, fingerprint);
-        seed_slot_hold(&prior_fingerprint, fixture_key, fixture_key);
+        let (path, bytes) = seed_slot_hold(&prior_fingerprint, fixture_key, fixture_key);
         seed_due_scoped_cache();
         assert!(read_claude_oauth_usage_breaker(pair.0, pair.1, &fingerprint).is_none());
+        clear_claude_oauth_usage_breaker_after_success(&caller, pair.0, pair.1, &fingerprint, T);
+        if fixture_key == raw_key.as_str() {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
         let receipt = collection.step(T, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
         assert_scoped_stale_fallback(&receipt);
         (receipt, collection.provider_calls())
