@@ -397,12 +397,14 @@ pub(crate) fn codex_compression_carry_unproven(reason: CodexCompressionUnproven)
 }
 
 pub(crate) mod start_tokens;
-#[cfg(test)]
-pub(crate) use start_tokens::start_token_meter_counts_for_test;
 pub(crate) use start_tokens::{
     codex_start_fact, codex_start_rederived, codex_start_restored_v1_full_rederived,
     codex_start_sealed, start_token_meter_built, start_token_meter_dropped,
-    start_token_meter_event,
+    start_token_meter_event, start_token_meter_longest_piece,
+};
+#[cfg(test)]
+pub(crate) use start_tokens::{
+    start_token_meter_counts_for_test, start_token_meter_longest_piece_for_test,
 };
 
 /// Counts only: inventory header reads decode every `.zst` once per walk, so
