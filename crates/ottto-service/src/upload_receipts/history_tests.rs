@@ -87,28 +87,6 @@ fn restart(dir: &Path) {
     }
 }
 
-fn ring_row(at: OffsetDateTime, source: SourceKind, items: usize) -> serde_json::Value {
-    let mut receipt = empty_receipt(
-        source,
-        items,
-        UploadReceiptOutcomeV1::Shed,
-        Some(429),
-        Some("ring-request".into()),
-        Some(30),
-        &UploadReceiptContext::default(),
-    );
-    receipt.uploaded_at = at.format(&Rfc3339).unwrap();
-    serde_json::to_value(receipt).unwrap()
-}
-
-fn write_ring(dir: &Path, rows: &[serde_json::Value]) {
-    std::fs::write(
-        upload_receipts_path(dir),
-        serde_json::to_vec(&serde_json::json!({"schema_version":1,"receipts":rows})).unwrap(),
-    )
-    .unwrap();
-}
-
 pub(super) fn entity_counts(dir: &Path) -> Vec<i64> {
     with_history(dir, false, |store| {
         let mut statement = store
@@ -403,133 +381,49 @@ fn public_response_equals_todays_receipt_contract() {
     );
 }
 
-#[test]
-fn ring_import_is_lossless_deduped_and_survives_interruption() {
-    let dir = temp_dir();
-    let now = OffsetDateTime::now_utc();
-    // More rows than the old ring kept, with one private-evidence row.
-    let mut rows = (0..600)
-        .map(|n| ring_row(now, SourceKind::Codex, n))
-        .collect::<Vec<_>>();
-    let mut with_evidence = rows[10].clone();
-    with_evidence["validated_evidence"] = serde_json::json!({
-        "schema_version": 1, "destination_namespace_hash": "a".repeat(64),
-        "api_destination_hash": "b".repeat(64), "producer_version": null,
-        "attempt_identity": "c".repeat(64), "head_cas": false,
-        "entity_ack_contract": "snapshot_entity_ack:v1", "requested_occurrences": 0,
-        "requested_distinct_entities": 0, "retained_entities": 0, "total_entities": 0,
-        "outcome_occurrences": {}, "coverage": "complete", "entities": []
-    });
-    rows[10] = with_evidence;
-    // Before COMMIT: another writer holds the file, so the import cannot
-    // start; the ring stays whole and the next open imports it.
-    drop(open(&dir));
-    write_ring(&dir, &rows);
-    let blocker = rusqlite::Connection::open(upload_history_path(&dir)).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-    assert!(read(&dir, 500, None, None).unwrap().receipts.is_empty());
-    assert!(upload_receipts_path(&dir).exists());
-    blocker.execute_batch("ROLLBACK").unwrap();
-    drop(blocker);
-    restart(&dir);
-    let private = private_rows_for_test(&dir);
-    assert_eq!(private.len(), 600, "every ring row imports");
-    assert_eq!(private[0]["batch_item_count"], 0, "oldest first");
-    assert!(private[10]["validated_evidence"].is_object());
-    assert!(!upload_receipts_path(&dir).exists());
-    // After COMMIT but before the unlink: the same ring reappears, and an
-    // older daemon appended two rows to it meanwhile.
-    rows.push(ring_row(now, SourceKind::Pi, 700));
-    rows.push(ring_row(now, SourceKind::Pi, 701));
-    write_ring(&dir, &rows);
-    restart(&dir);
-    let private = private_rows_for_test(&dir);
-    assert_eq!(private.len(), 602, "known rows are skipped");
-    let newest = read(&dir, 2, None, None).unwrap();
-    assert_eq!(
-        newest
-            .receipts
-            .iter()
-            .map(|r| r.batch_item_count)
-            .collect::<Vec<_>>(),
-        vec![701, 700]
-    );
-    assert!(!upload_receipts_path(&dir).exists());
-}
+/// A valid receipt from the JSON file older daemons left beside SQLite.
+pub(crate) const LEGACY_RECEIPT_JSON: &[u8] = br#"{"schema_version":1,"receipts":[{
+    "uploaded_at":"2026-09-30T00:00:00Z","outcome":"transport_error","http_status":null,
+    "server_request_id":null,"retry_after_seconds":null,"source":"pi","batch_item_count":7,
+    "accepted_count":0,"accepted_entities":[],"unchanged_entities":[],"conflict_entities":[],
+    "rejected_entities":[]
+}]}"#;
 
 #[test]
-fn a_ring_with_one_unreadable_row_is_set_aside_whole() {
+fn legacy_json_alone_does_not_create_or_populate_history() {
     let dir = temp_dir();
-    let now = OffsetDateTime::now_utc();
-    write_ring(
-        &dir,
-        &[
-            ring_row(now, SourceKind::Codex, 1),
-            serde_json::json!({"outcome": "not a receipt"}),
-        ],
-    );
-    assert!(read(&dir, 500, None, None).unwrap().receipts.is_empty());
-    assert!(!upload_receipts_path(&dir).exists());
-    assert!(std::fs::read_dir(&*dir).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .contains(".corrupt.")));
-}
+    let filename = "snapshot_upload_receipts.json";
+    let legacy = dir.join(filename);
+    let filenames = || {
+        let mut names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    std::fs::write(&legacy, LEGACY_RECEIPT_JSON).unwrap();
+    let failures = ROWS_NOT_WRITTEN_HERE.with(std::cell::Cell::get);
 
-#[test]
-fn ring_import_decodes_rows_without_amplification() {
-    if !crate::heap_layout_bound::layout_supported() {
-        return;
-    }
-    // Under the old 4 MiB ring bound, a generic value tree of this row would
-    // take tens of MiB; typed per-row decoding skips the unknown field.
-    let dir = temp_dir();
-    let mut row = ring_row(OffsetDateTime::now_utc(), SourceKind::Pi, 1).to_string();
-    row.pop();
-    row.push_str(",\"unrecognized_extension\":[");
-    row.push_str(&"\"\",".repeat(900_000));
-    row.push_str("\"\"]}");
-    let body = format!("{{\"schema_version\":1,\"receipts\":[{row}]}}");
-    assert!(body.len() < 4 * 1024 * 1024);
-    std::fs::write(upload_receipts_path(&dir), &body).unwrap();
-    let (page, allocation) =
-        crate::retry_allocation_probe::measure(|| read(&dir, 500, None, None).unwrap());
-    eprintln!(
-        "ring_import bytes={} requested_peak={} usable_peak={}",
-        body.len(),
-        allocation.requested_peak,
-        allocation.usable_peak
-    );
+    let empty = read(&dir, 10, None, None).unwrap();
+    assert!(empty.receipts.is_empty());
+    assert!(!empty.state_path_present);
+    assert!(!upload_history_path(&dir).exists());
+    assert_eq!(filenames(), [filename]);
+    assert_eq!(std::fs::read(&legacy).unwrap(), LEGACY_RECEIPT_JSON);
+
+    let deferred = defer();
+    append_transport_error(&dir, SourceKind::Codex, 3).unwrap();
+    drop(deferred);
+    restart(&dir);
+    let page = read(&dir, 10, None, None).unwrap();
+    assert!(page.state_path_present);
     assert_eq!(page.receipts.len(), 1);
-    assert!(
-        allocation.requested_peak < body.len() + 1024 * 1024,
-        "{allocation:?}"
-    );
-    assert!(!upload_receipts_path(&dir).exists());
-}
-
-#[test]
-fn imported_rows_past_30_days_expire_at_the_next_append_except_the_newest() {
-    let dir = temp_dir();
-    let old = OffsetDateTime::now_utc() - time::Duration::days(40);
-    write_ring(
-        &dir,
-        &[
-            ring_row(old, SourceKind::Codex, 1),
-            ring_row(old, SourceKind::Codex, 2),
-            ring_row(old, SourceKind::Pi, 3),
-        ],
-    );
-    assert_eq!(read(&dir, 500, None, None).unwrap().receipts.len(), 3);
-    append_transport_error(&dir, SourceKind::Codex, 4).unwrap();
-    let kept = read(&dir, 500, None, None)
-        .unwrap()
-        .receipts
-        .iter()
-        .map(|r| r.batch_item_count)
-        .collect::<Vec<_>>();
-    assert_eq!(kept, vec![4, 3]);
+    assert_eq!(page.receipts[0].source, SourceKind::Codex);
+    assert_eq!(page.receipts[0].batch_item_count, 3);
+    assert_eq!(filenames(), [filename, "snapshots"]);
+    assert_eq!(std::fs::read(&legacy).unwrap(), LEGACY_RECEIPT_JSON);
+    assert_eq!(ROWS_NOT_WRITTEN_HERE.with(std::cell::Cell::get), failures);
 }
 
 #[test]
@@ -689,6 +583,114 @@ PRAGMA user_version=1;";
 /// (lines 43 and 46).
 const OLD_INSERT: &str = "INSERT INTO upload_history(uploaded_at_ns,source,entity_count,value_version,value_digest,row_checksum,value) VALUES(?1,?2,?3,?4,?5,?6,?7)";
 const OLD_EXPIRE: &str = "DELETE FROM upload_history INDEXED BY upload_history_at WHERE uploaded_at_ns < ?1 AND seq < (SELECT MAX(h.seq) FROM upload_history AS h INDEXED BY upload_history_src WHERE h.source = upload_history.source)";
+
+// The receipt DDL above is also the v0.1.268/v0.1.271/v0.1.272 receipt
+// DDL plus its version pragma. These tags open with the same additive Cloud DDL.
+const RELEASED_CLOUD_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS cloud_task_acks(
+ scope_key BLOB NOT NULL CHECK(length(scope_key)=32),
+ entity_key TEXT NOT NULL CHECK(length(entity_key) BETWEEN 1 AND 128),
+ semantic_digest BLOB NOT NULL CHECK(length(semantic_digest)=32),
+ head_etag TEXT CHECK(head_etag IS NULL OR length(head_etag)=64),
+ acked_at_unix INTEGER NOT NULL,
+ expires_at_unix INTEGER NOT NULL,
+ PRIMARY KEY(scope_key, entity_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cloud_task_acks_expiry ON cloud_task_acks(expires_at_unix);
+CREATE TABLE IF NOT EXISTS cloud_collector_state(
+ scope_key BLOB PRIMARY KEY CHECK(length(scope_key)=32),
+ crawl_completed_date TEXT
+) STRICT, WITHOUT ROWID;";
+const RELEASED_PAGE: &str = "SELECT seq,uploaded_at_ns,source,entity_count,value_version,value_digest,row_checksum,value FROM upload_history WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2";
+
+const CHECKPOINT_SCOPE: [u8; 32] = [6; 32];
+const CHECKPOINT_DIGEST: [u8; 32] = [9; 32];
+const CHECKPOINT_DATE: &str = "2026-11-11";
+const CHECKPOINT_TIME: i64 = 1_800_000_000;
+
+fn assert_cloud_checkpoint(store: &mut Store, key: &str, head: &str) {
+    assert_eq!(
+        store
+            .cloud_read_acks(&CHECKPOINT_SCOPE, &[key], CHECKPOINT_TIME)
+            .unwrap()[key],
+        CloudAck {
+            digest: CHECKPOINT_DIGEST,
+            head_etag: Some(head.into()),
+        }
+    );
+    assert_eq!(
+        store
+            .cloud_crawl_completed_date(&CHECKPOINT_SCOPE)
+            .unwrap()
+            .as_deref(),
+        Some(CHECKPOINT_DATE)
+    );
+}
+
+// The release v1 codec stores sub-512-byte JSON verbatim. Freeze that branch
+// and its digest/checksum so these rows do not depend on the current writer.
+fn released_v1_hashes(at_ns: i64, source: &str, count: i64, json: &[u8]) -> ([u8; 16], [u8; 16]) {
+    assert!(json.len() < 512);
+    let mut digest = Sha256::new();
+    digest.update(b"ottto.scan-index.state-v2.value.v1\0");
+    digest.update(1_u32.to_be_bytes());
+    digest.update(json);
+    let digest: [u8; 16] = digest.finalize()[..16].try_into().unwrap();
+
+    let mut checksum = Sha256::new();
+    checksum.update(b"ottto.upload-history.row.v1\0");
+    checksum.update(at_ns.to_be_bytes());
+    checksum.update((source.len() as u64).to_be_bytes());
+    checksum.update(source.as_bytes());
+    checksum.update(count.to_be_bytes());
+    checksum.update(1_u32.to_be_bytes());
+    checksum.update(digest);
+    (digest, checksum.finalize()[..16].try_into().unwrap())
+}
+
+fn insert_released_v1_receipt(conn: &rusqlite::Connection, at_ns: i64, items: u64) -> i64 {
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(at_ns))
+        .unwrap()
+        .format(&Rfc3339)
+        .unwrap();
+    let json = format!(
+        r#"{{"uploaded_at":"{at}","outcome":"transport_error","http_status":null,"server_request_id":null,"retry_after_seconds":null,"source":"codex","batch_item_count":{items},"accepted_count":0,"accepted_entities":[],"unchanged_entities":[],"conflict_entities":[],"rejected_entities":[]}}"#
+    );
+    let (digest, checksum) = released_v1_hashes(at_ns, "codex", 0, json.as_bytes());
+    conn.execute(
+        OLD_INSERT,
+        rusqlite::params![
+            at_ns,
+            "codex",
+            0,
+            1,
+            &digest[..],
+            &checksum[..],
+            json.as_bytes()
+        ],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+fn read_released_v1_receipts(conn: &rusqlite::Connection) -> Vec<(i64, SourceKind, u64)> {
+    conn.prepare(RELEASED_PAGE)
+        .unwrap()
+        .query_map([i64::MAX, 10], |row| {
+            let json: Vec<u8> = row.get(7)?;
+            let source: String = row.get(2)?;
+            assert_eq!(row.get::<_, u32>(4)?, 1);
+            let (digest, checksum) = released_v1_hashes(row.get(1)?, &source, row.get(3)?, &json);
+            assert_eq!(row.get::<_, Vec<u8>>(5)?, digest);
+            assert_eq!(row.get::<_, Vec<u8>>(6)?, checksum);
+            let receipt: UploadReceiptV1 = serde_json::from_slice(&json).unwrap();
+            assert_eq!(crate::source_slug(&receipt.source), source);
+            Ok((row.get(0)?, receipt.source, receipt.batch_item_count))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
 
 /// Released builds' open predicate, copied from the historical history.rs
 /// (lines 192-200): `match version { 0 => create, USER_VERSION (1) => {},
@@ -872,6 +874,75 @@ fn released_version_one_history_gains_cloud_tables_and_keeps_its_version() {
     assert_eq!(raw_receipts(store.conn_for_test()), old_rows);
 }
 
+/// The previously released v1 history already holds both receipts and Cloud state.
+#[test]
+fn released_v1_history_with_cloud_state_survives_upgrade_and_append() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = temp_dir();
+    let path = history_path(&dir);
+    let key = format!("hmac-sha256:{}", "ab".repeat(32));
+    let head = "c".repeat(64);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.join("snapshots"))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let (seq, old_rows, old_objects) = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=WAL;")
+            .unwrap();
+        conn.execute_batch(&format!("BEGIN;{OLD_SCHEMA}{RELEASED_CLOUD_SCHEMA}COMMIT;"))
+            .unwrap();
+        let seq = insert_released_v1_receipt(&conn, T0, 3);
+        conn.execute(
+            "INSERT INTO cloud_task_acks(scope_key,entity_key,semantic_digest,head_etag,acked_at_unix,expires_at_unix) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![
+                &CHECKPOINT_SCOPE[..],
+                key,
+                &CHECKPOINT_DIGEST[..],
+                head,
+                CHECKPOINT_TIME,
+                CHECKPOINT_TIME + 30 * 24 * 60 * 60,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cloud_collector_state(scope_key,crawl_completed_date) VALUES(?1,?2)",
+            rusqlite::params![&CHECKPOINT_SCOPE[..], CHECKPOINT_DATE],
+        )
+        .unwrap();
+        (seq, raw_receipts(&conn), objects(&conn))
+    };
+
+    let mut store = open(&dir);
+    assert_eq!(raw_receipts(store.conn_for_test()), old_rows);
+    assert_eq!(all(&store), [(seq, SourceKind::Codex, 3)]);
+    let next = store
+        .append(&row(T0 + DAY_NS, SourceKind::Pi, 2), T0 + DAY_NS)
+        .unwrap();
+    assert!(next > seq);
+    assert_eq!(
+        all(&store),
+        [(next, SourceKind::Pi, 2), (seq, SourceKind::Codex, 3)]
+    );
+    assert_cloud_checkpoint(&mut store, &key, &head);
+    assert!(store
+        .cloud_read_acks(&[8; 32], &[key.as_str()], CHECKPOINT_TIME)
+        .unwrap()
+        .is_empty());
+    let conn = store.conn_for_test();
+    assert_eq!(user_version(conn), 1);
+    assert_eq!(objects(conn), old_objects);
+    assert_eq!(&raw_receipts(conn)[..1], old_rows.as_slice());
+    assert_eq!(read_released_v1_receipts(conn), all(&store));
+}
+
 /// [regress] A version-2 file (written only by unreleased builds) opens,
 /// returns to version 1 and keeps its receipt and cloud rows; any other
 /// version is refused and left unchanged.
@@ -929,60 +1000,79 @@ fn version_two_history_returns_to_version_one_and_others_are_refused() {
     assert_eq!(user_version(&conn), 3);
 }
 
-/// [regress] A file this build created passes a released build's open check
-/// and accepts that build's append; the cloud rows stay untouched.
+/// [regress] The v0.1.268 reader and append SQL work on a history this build wrote.
 #[test]
 fn released_builds_open_and_append_to_a_history_this_build_wrote() {
     let dir = temp_dir();
-    {
+    let key = format!("hmac-sha256:{}", "ef".repeat(32));
+    let head = "d".repeat(64);
+    let (old, seq, current) = {
         let mut store = open(&dir);
-        store.append(&row(T0, SourceKind::Codex, 3), T0).unwrap();
-        let key = format!("hmac-sha256:{}", "ef".repeat(32));
-        store
-            .cloud_commit(
-                &[6; 32],
-                &[CloudAckWrite {
-                    entity_key: &key,
-                    digest: [9; 32],
-                    head_etag: None,
-                }],
-                None,
-                1_800_000_000,
+        let old = store
+            .append(
+                &row(T0 - RETENTION_NS, SourceKind::Codex, 1),
+                T0 - RETENTION_NS,
             )
             .unwrap();
-    }
-    let mut conn = rusqlite::Connection::open(history_path(&dir)).unwrap();
-    assert!(old_build_accepts(user_version(&conn)));
+        let seq = store.append(&row(T0, SourceKind::Codex, 3), T0).unwrap();
+        store
+            .cloud_commit(
+                &CHECKPOINT_SCOPE,
+                &[CloudAckWrite {
+                    entity_key: &key,
+                    digest: CHECKPOINT_DIGEST,
+                    head_etag: Some(&head),
+                }],
+                Some(CHECKPOINT_DATE),
+                CHECKPOINT_TIME,
+            )
+            .unwrap();
+        (old, seq, raw_receipts(store.conn_for_test()).pop().unwrap())
+    };
+
+    let path = history_path(&dir);
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(user_version(&conn), 1);
+    // The floor admits 0, 1 and 2. On an initialized v1 file, open only adds
+    // any missing Cloud tables. Its page reader checks both v1 digests.
+    conn.execute_batch(RELEASED_CLOUD_SCHEMA).unwrap();
+    assert_eq!(
+        read_released_v1_receipts(&conn),
+        [(seq, SourceKind::Codex, 3), (old, SourceKind::Codex, 1)]
+    );
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    tx.execute(
-        OLD_INSERT,
-        rusqlite::params![
-            T0 + DAY_NS,
-            "codex",
-            1_i64,
-            1_i64,
-            &[1_u8; 16][..],
-            &[2_u8; 16][..],
-            &b"{}"[..]
-        ],
-    )
-    .unwrap();
-    tx.execute(OLD_EXPIRE, [T0 + DAY_NS - RETENTION_NS])
-        .unwrap();
+    let next = insert_released_v1_receipt(&tx, T0 + DAY_NS, 2);
+    assert!(next > seq);
+    assert_eq!(
+        tx.execute(OLD_EXPIRE, [T0 + DAY_NS - RETENTION_NS])
+            .unwrap(),
+        1
+    );
+
+    let digest = &[0x42_u8; 16][..];
+    const SEEN: &str = "SELECT 1 FROM ring_imported WHERE value_digest=?1";
+    const MARK: &str = "INSERT OR IGNORE INTO ring_imported(value_digest) VALUES(?1)";
+    assert!(!tx.prepare_cached(SEEN).unwrap().exists([digest]).unwrap());
+    assert_eq!(tx.execute(MARK, [digest]).unwrap(), 1);
+    assert_eq!(tx.execute(MARK, [digest]).unwrap(), 0);
     tx.commit().unwrap();
-    let count = |table: &str| -> i64 {
-        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap()
-    };
-    assert_eq!(count("upload_history"), 2);
-    assert_eq!(count("cloud_task_acks"), 1);
+    assert!(conn.prepare_cached(SEEN).unwrap().exists([digest]).unwrap());
+    let expected = [(next, SourceKind::Codex, 2), (seq, SourceKind::Codex, 3)];
+    assert_eq!(read_released_v1_receipts(&conn), expected);
+    assert_eq!(raw_receipts(&conn)[0], current);
     assert_eq!(user_version(&conn), 1);
     let check: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(check, "ok");
+    drop(conn);
+
+    let mut store = open(&dir);
+    assert_eq!(user_version(store.conn_for_test()), 1);
+    assert_eq!(all(&store), expected);
+    assert_cloud_checkpoint(&mut store, &key, &head);
 }
 
 /// [behaviour] Expired cloud rows are pruned a bounded page per commit.

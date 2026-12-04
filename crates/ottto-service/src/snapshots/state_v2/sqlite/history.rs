@@ -271,40 +271,6 @@ impl Store {
         Ok(seq)
     }
 
-    /// Import ring rows (oldest first) in one transaction, skipping any row
-    /// an earlier import of the same ring already stored. Old rows expire at
-    /// the next append like any other.
-    pub(crate) fn import_ring(&mut self, rows: &[Encoded]) -> Result<usize> {
-        self.check_object()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut known = Vec::with_capacity(rows.len());
-        {
-            let mut seen =
-                tx.prepare_cached("SELECT 1 FROM ring_imported WHERE value_digest=?1")?;
-            for row in rows {
-                known.push(seen.exists([&row.digest[..]])?);
-            }
-        }
-        let mut imported = 0;
-        for (row, known) in rows.iter().zip(known) {
-            if !known {
-                insert(&tx, row)?;
-                imported += 1;
-            }
-        }
-        {
-            let mut mark =
-                tx.prepare_cached("INSERT OR IGNORE INTO ring_imported(value_digest) VALUES(?1)")?;
-            for row in rows {
-                mark.execute([&row.digest[..]])?;
-            }
-        }
-        tx.commit()?;
-        Ok(imported)
-    }
-
     /// One page newest first, in its own short read transaction.
     pub(crate) fn page(&self, filter: &Filter<'_>) -> Result<Page> {
         let before = filter.before.unwrap_or(i64::MAX);
