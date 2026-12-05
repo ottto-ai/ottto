@@ -2,6 +2,7 @@
 //! evidence pass, the reported-usage entry points over the index and the
 //! local API rows, and the family-root helpers they key by.
 
+use crate::snapshots::usage::cache_pause_counts::{CachePauseCounts, PauseRow};
 use crate::snapshots::*;
 
 /// The applied reasoning-effort tier recorded on this transcript record.
@@ -365,24 +366,25 @@ fn apply_claude_reported_usage_with_index_and_rows(
         // Cache rows ship only for an owned file (an Admitted file birth),
         // and only its own requests: those not more than the copy slack
         // before its content birth. No content birth (no timed own response)
-        // ships nothing.
-        item.cache_observations = cache_birth
-            .filter(|_| {
-                item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted)
-                    && !uncertified_roots.contains(&root_session_id)
-            })
-            .map(|birth| {
-                cache_wire(
-                    &item.source_session_id,
-                    item.cache_requests.iter().filter(|request| {
-                        sources::claude::context_file_birth::cache_owns(
-                            birth,
-                            &request.slot.occurred_at,
-                        )
-                    }),
-                    item.cache_requests_complete,
-                )
-            });
+        // ships nothing. The pause counts use the same gate and requests.
+        let owned_birth = cache_birth.filter(|_| {
+            item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted)
+                && !uncertified_roots.contains(&root_session_id)
+        });
+        item.cache_pause_counts =
+            owned_birth.and_then(|birth| claude_cache_pause_counts(item, birth));
+        item.cache_observations = owned_birth.map(|birth| {
+            cache_wire(
+                &item.source_session_id,
+                item.cache_requests.iter().filter(|request| {
+                    sources::claude::context_file_birth::cache_owns(
+                        birth,
+                        &request.slot.occurred_at,
+                    )
+                }),
+                item.cache_requests_complete,
+            )
+        });
         // Context posture participates in semantic identity. Recompute after
         // the ownership fold.
         item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
@@ -573,6 +575,76 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .remove(&root_session_id);
     }
     disposition
+}
+
+/// One owned file's cache pause counts (`usage/cache_pause_counts.rs`): the
+/// requests its cache rows read, less those the money fold does not count (a
+/// set-aside copy, zero usage), keyed by each one's money hour, model and
+/// context bucket. A request whose money key the cells cannot take is left
+/// out and makes the list partial. None without a money fold.
+fn claude_cache_pause_counts(item: &SnapshotItem, birth: i128) -> Option<CachePauseCounts> {
+    use crate::snapshots::usage::cache_observations::{comparable, upload::unique_owned};
+    let fold = item.claude_money.as_deref()?;
+    let owned = unique_owned(item.cache_requests.iter().filter(|request| {
+        sources::claude::context_file_birth::cache_owns(birth, &request.slot.occurred_at)
+    }));
+    let Some(owned) = owned.filter(|_| item.cache_requests_complete) else {
+        return Some(CachePauseCounts::new(
+            false,
+            item.claude_subagent_builtin,
+            &[],
+        ));
+    };
+    let mut complete =
+        item.claude_context_curve_identity_complete && fold.entity.resolver_conflicts == 0;
+    let mut rows = Vec::new();
+    let mut previous = None;
+    for request in &owned {
+        let Some(occurrence) = item.claude_usage_occurrences.get(&request.slot.request_ref) else {
+            complete = false;
+            continue;
+        };
+        if fold.is_skipped(occurrence.sequence) || occurrence.usage.is_zero() {
+            continue;
+        }
+        // An attached telemetry row may supply the money row's model; the
+        // cells cannot see it, so they take only a transcript-named model.
+        let key = (!occurrence.telemetry_attached || occurrence.model.is_some())
+            .then(|| fold.occurrence_key(occurrence))
+            .flatten();
+        let Some((bucket_start, model, context)) = key else {
+            complete = false;
+            continue;
+        };
+        let context_bucket = match context.get("context_bucket").map(String::as_str) {
+            None => None,
+            Some("short") => Some("short"),
+            Some("long") => Some("long"),
+            Some(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        let usage = &occurrence.usage;
+        rows.push(PauseRow {
+            at: request.slot.occurred_at.clone(),
+            bucket_start,
+            model,
+            context_bucket,
+            requests: usage.request_count,
+            input: usage.input_tokens,
+            read: usage.cache_read_tokens,
+            write_5m: usage.cache_creation_5m_tokens,
+            write_1h: usage.cache_creation_1h_tokens,
+            boundary: previous.is_some_and(|prior| !comparable(prior, request)),
+        });
+        previous = Some(request);
+    }
+    Some(CachePauseCounts::new(
+        complete,
+        item.claude_subagent_builtin,
+        &rows,
+    ))
 }
 
 fn confirmed_empty_claude_family_members(

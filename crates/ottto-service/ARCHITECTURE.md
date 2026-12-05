@@ -134,6 +134,15 @@ file-system hint / periodic listing → select file → read new bytes from save
   counted Full path; only a returning original object can continue from its saved suffix.
   A restart during its first read re-decodes the prefix, counted as decoder work, before reaching
   EOF. It does not restore a compressed decoder or introduce a stepped compressed reader.
+- **Codex skill-list footprint.** The line-delivery observer counts the rendered
+  world-state host skills under the scan page's existing o200k lend and charges the
+  counts to the bounded in-memory feed. With the receiver's current opt-in, each
+  skill can send its standalone line count alongside its legacy UTF-16 size.
+  The request-level total covers every skill row and any omission marker, including
+  rows withheld by the names policy. The approximate renderer cost covers those same
+  lines, rounding UTF-8 bytes including the newline up per line. The budget comes
+  from the current Codex home config or is inferred by reversing the logged usable
+  window's default 95 percent fraction. The footprint harvest itself needs no tokenizer.
 - **Codex ownership.** One secure header opener supplies ordinary membership proof for either
   encoding. A failure holds its file and decisions depending on it; an unknown header remains
   a wildcard over every potentially colliding owner. Boundary validation covers surviving
@@ -283,6 +292,20 @@ requests, without cache patches or cache-state ACK negotiation. Growth carries
 the saved ACK head etag; an owed conflict challenge replaces that base in the
 semantic envelope after the ordinary evidence chunk rebuilds the telemetry body.
 Normal source requests retain their existing batch classes and ACK contracts.
+
+**Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
+optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
+time the item is built, from the requests the cache detector already reads, less those the money
+fold does not count (a set-aside copy or zero usage); each request is keyed by its money hour,
+model and context bucket. A cell sums the requests and tokens of one hour, model, context bucket,
+cache lifetime (from the request's own cache writes, carried forward when it wrote none, unknown
+before the first write or when it wrote both buckets), pause since the previous counted request
+(first, under 5 minutes, 5 to 60 minutes, over 60 minutes), outcome (warm, rebuilt, or other by
+the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
+previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
+Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+travels with the session's next upload that changes usage. Coverage is complete or partial, never
+silent, and the schema version changes with any counting rule.
 
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions

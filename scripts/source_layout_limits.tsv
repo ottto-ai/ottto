@@ -5,7 +5,6 @@ crates/ottto-service/src/claude_browser_auth/tests.rs	4093
 crates/ottto-service/src/claude_local_otel.rs	4266
 crates/ottto-service/src/cloud_sessions/tests.rs	3458
 crates/ottto-service/src/context_composition/v2/tests.rs	4622
-crates/ottto-service/src/context_footprint.rs	3212
 crates/ottto-service/src/control/tests.rs	17694
 crates/ottto-service/src/lib_tests.rs	4495
 crates/ottto-service/src/local_resource_diagnostics.rs	5212
