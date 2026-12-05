@@ -1581,6 +1581,11 @@ feeds its error state or an alert.
 
 ## Routine census scheduling observations
 
+The `snapshot terminal_census` status line reports the disposition of held
+bodies. The `terminal_contract_retry` and `terminal_contract_retry_exhausted`
+fields were removed from that line. Ordinary quarantine retry activity appears
+in the `quarantine_retry` and `quarantine_retry_body` diagnostics.
+
 Claude, Codex and Pi share these local scheduling observations.
 `bounded_traversal_transition` rows with `event: starting` or `event: retiring`
 include `recensus_armed` (boolean) and `context_fingerprint` (only the first
@@ -1661,10 +1666,6 @@ saved. A hint, a listing request, a changed input, a failure, an account switch
 or a restart makes the next pass walk, and a settled source still walks at
 least once every listing interval (three hours). Codex home side files are not
 inputs: a change to them waits for the next walk.
-
-The terminal census reports the disposition of held bodies. Ordinary
-quarantine retry activity appears in the `quarantine_retry` and
-`quarantine_retry_body` diagnostics.
 
 Each pass that starts a walk instead of resting
 emits one `local_resources` point with stage `walk_gate` and a fixed-enum

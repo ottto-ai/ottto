@@ -2,7 +2,7 @@
 //! A source the store serves adds a row here, never a second test body.
 use super::*;
 use crate::snapshots::scan_index_persistence::Source;
-use crate::snapshots::{LoadOrigin, SnapshotSource};
+use crate::snapshots::LoadOrigin;
 use serde_json::json;
 use std::collections::BTreeSet;
 

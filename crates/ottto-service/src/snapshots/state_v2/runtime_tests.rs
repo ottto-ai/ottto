@@ -817,15 +817,53 @@ mod hydrate_parity {
             });
         }
 
-        // A retired key inside a witness is still unknown.
-        let mut nested = released.clone();
-        nested.values_mut().next().unwrap()["witness"]["reconstruction_contract"] = json!(1);
-        assert!(
-            codec::strict_json::<BTreeMap<String, s::SnapshotQuarantineRecord>>(
-                &serde_json::to_vec(&nested).unwrap()
-            )
-            .is_err()
-        );
+        let legacy = released.values().next().unwrap().to_string();
+        let current = expected.values().next().unwrap().to_string();
+        for (member, key, injected, error) in [
+            (
+                &legacy,
+                r#""witness":{"#,
+                r#""witness":{"reconstruction_contract":1,"#,
+                "state_v2_ignored_field",
+            ),
+            (
+                &current,
+                r#""disposition":"#,
+                r#""disposition":"unproven_terminal","disposition":"#,
+                "duplicate field `disposition`",
+            ),
+            (
+                &legacy,
+                r#""disposition":"#,
+                r#""disposition":"unproven_terminal","disposition":"#,
+                "duplicate field `disposition`",
+            ),
+            (
+                &current,
+                r#""snapshot_schema_version":"#,
+                r#""snapshot_schema_version":6,"snapshot_schema_version":"#,
+                "duplicate field `snapshot_schema_version`",
+            ),
+            (
+                &legacy,
+                r#""snapshot_schema_version":"#,
+                r#""snapshot_schema_version":6,"snapshot_schema_version":"#,
+                "duplicate field `snapshot_schema_version`",
+            ),
+            (
+                &legacy,
+                r#""reconstruction_contract":"#,
+                r#""reconstruction_contract":1,"reconstruction_contract":"#,
+                "duplicate field `reconstruction_contract`",
+            ),
+        ] {
+            let damaged = member.replacen(key, injected, 1);
+            let raw = format!(r#"{{"legacy":{legacy},"member":{damaged}}}"#);
+            let refusal =
+                codec::strict_json::<BTreeMap<String, s::SnapshotQuarantineRecord>>(raw.as_bytes())
+                    .unwrap_err();
+            assert!(refusal.to_string().contains(error), "{refusal:#}");
+        }
     }
     /// [money] typed unbound authority rearms files.
     #[test]

@@ -1086,9 +1086,9 @@ fn every_retired_kind_hydrates_without_a_value_read() {
     assert_eq!(cx.retired, seeded);
 }
 
-/// [regress] Rows the last release with legacy reconciliation wrote hydrate
-/// here, and a save keeps every row byte-identical, so that release still
-/// opens the store. Its retired sweep cursor row stays, null.
+/// [regress] Rows from the last release with legacy reconciliation hydrate
+/// here and still open in that release after a save. The save keeps the null
+/// sweep cursor, drops retired refusal leaves and updates legacy counting rows.
 #[test]
 fn last_reconciling_release_rows_survive_a_save_byte_identical() {
     deep_stack(|| {

@@ -386,19 +386,25 @@ fn unchanged_quarantine_waits_without_hot_loop_then_retries_backend_recovery() {
 /// disposable ledger erase the index-owned retry obligation.
 #[test]
 fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
+    use crate::scan_clock::with_clock;
+    use crate::snapshots::e2_pipeline_scan_fixture::edit_record_for_test;
+
     let root = test_dir("due-quarantine-terminal-unhealthy-empty-scan");
     let session_path = root.join("session.jsonl");
-    std::fs::create_dir_all(&root).expect("create retry fixture root");
-    std::fs::write(
-        &session_path,
-        concat!(
-            "{\"type\":\"session\",\"id\":\"fixture-session\",\"timestamp\":\"2026-08-31T08:00:00Z\"}\n",
-            "{\"type\":\"message_end\",\"message\":{\"model\":\"gpt-5.4\",\"timestamp\":1788163201000,\"usage\":{\"input\":12,\"output\":4}}}\n",
-        ),
-    )
-    .expect("write manifest-present source revision");
     let duplicate_path = root.join("z-copy.jsonl");
+    let terminal_path = root.join("terminal.jsonl");
+    let transcript = concat!(
+        "{\"type\":\"session\",\"id\":\"fixture-session\",\"timestamp\":\"2026-08-31T08:00:00Z\"}\n",
+        "{\"type\":\"message_end\",\"message\":{\"model\":\"gpt-5.4\",\"timestamp\":1788163201000,\"usage\":{\"input\":12,\"output\":4}}}\n",
+    );
+    std::fs::create_dir_all(&root).expect("create retry fixture root");
+    std::fs::write(&session_path, transcript).expect("write manifest-present source revision");
     std::fs::copy(&session_path, &duplicate_path).unwrap();
+    std::fs::write(
+        &terminal_path,
+        transcript.replace("fixture-session", "fixture-terminal"),
+    )
+    .unwrap();
     let mut index = ScanIndex::default();
     let mut first_scan = crate::snapshots::scan_source_roots(
         SnapshotSource::Pi,
@@ -409,18 +415,38 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     )
     .expect("seed manifest-present revision");
     crate::snapshots::finalize_scan_after_policy(SnapshotSource::Pi, &mut first_scan, &mut index);
-    let fingerprint = first_scan.snapshots[0].snapshot_fingerprint.clone();
-    assert_eq!(index.file_snapshot_fingerprints.len(), 2);
-    assert!(index
-        .file_snapshot_fingerprints
-        .values()
-        .all(|fingerprints| { fingerprints == &BTreeSet::from([fingerprint.clone()]) }));
+    let item = |session_id| {
+        first_scan
+            .snapshots
+            .iter()
+            .find(|item| item.source_session_id == session_id)
+            .unwrap()
+    };
+    let pending = item("fixture-session");
+    let sibling = item("fixture-terminal");
+    let fingerprint = pending.snapshot_fingerprint.clone();
+    let terminal_fingerprint = sibling.snapshot_fingerprint.clone();
+    let body_witness = snapshot_upload_body_witness(pending);
+    assert_eq!(index.file_snapshot_fingerprints.len(), 3);
+    for path in [&session_path, &duplicate_path] {
+        assert_eq!(
+            index.file_snapshot_fingerprints[path.to_str().unwrap()],
+            BTreeSet::from([fingerprint.clone()])
+        );
+    }
     let mut quarantine = crate::snapshots::snapshot_quarantine_record(SnapshotSource::Pi);
     quarantine.retry_after_unix_seconds = 0;
-    quarantine.upload_body_witness = Some(fingerprint.clone());
+    quarantine.upload_body_witness = Some(body_witness.clone());
+    let mut sibling_quarantine = quarantine.clone();
+    sibling_quarantine.disposition = SnapshotQuarantineDisposition::UnprovenTerminal;
+    sibling_quarantine.failed_reconstruction_count = MAX_SNAPSHOT_RECONSTRUCTION_FAILURES;
+    sibling_quarantine.upload_body_witness = Some(snapshot_upload_body_witness(sibling));
     index
         .quarantined_snapshot_fingerprints
         .insert(fingerprint.clone(), quarantine);
+    index
+        .quarantined_snapshot_fingerprints
+        .insert(terminal_fingerprint.clone(), sibling_quarantine);
     let collected_at = "2026-09-01T03:27:03Z";
     index.install_terminal_unhealthy_traversal_for_retry_test(
         SnapshotSource::Pi,
@@ -488,7 +514,8 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     // absent from its candidate queue, just like the four quarantines observed live.
     let mut state = serde_json::to_value(&index).unwrap();
     state["traversal"]["scan_roots"] = serde_json::json!([root]);
-    state["traversal"]["observed_index_keys"] = serde_json::json!([session_path, duplicate_path]);
+    state["traversal"]["observed_index_keys"] =
+        serde_json::json!([session_path, duplicate_path, terminal_path]);
     assert_eq!(
         state["traversal"]["pending_candidates"],
         serde_json::json!([])
@@ -538,18 +565,21 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
             .quarantined_snapshot_fingerprints[&fingerprint],
         progress.quarantined_fingerprints[&fingerprint]
     );
-    let (pending, reads) = crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
-        crate::snapshots::scan_source_roots_with_test_limit_and_hints(
-            SnapshotSource::Pi,
-            std::slice::from_ref(&root),
-            &mut index,
-            collected_at,
-            crate::snapshots::BACKFILL_WINDOW_DAYS,
-            0,
-            &hints,
-        )
-        .unwrap()
-    });
+    let scan_with_hints = |index: &mut ScanIndex, limit, hints: &[PathBuf]| {
+        crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
+            crate::snapshots::scan_source_roots_with_test_limit_and_hints(
+                SnapshotSource::Pi,
+                std::slice::from_ref(&root),
+                index,
+                collected_at,
+                crate::snapshots::BACKFILL_WINDOW_DAYS,
+                limit,
+                hints,
+            )
+            .unwrap()
+        })
+    };
+    let (pending, reads) = scan_with_hints(&mut index, 0, &hints);
     assert!(reads.is_empty());
     assert!(pending.snapshots.is_empty());
     assert!(index.quarantine_retry_is_queued(&fingerprint));
@@ -562,18 +592,7 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
         progress.quarantined_fingerprints[&fingerprint].retry_after_unix_seconds,
         0
     );
-    let (mut retry, reads) = crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
-        crate::snapshots::scan_source_roots_with_test_limit_and_hints(
-            SnapshotSource::Pi,
-            std::slice::from_ref(&root),
-            &mut index,
-            collected_at,
-            crate::snapshots::BACKFILL_WINDOW_DAYS,
-            1,
-            &hints,
-        )
-        .unwrap()
-    });
+    let (mut retry, reads) = scan_with_hints(&mut index, 1, &hints);
     crate::snapshots::finalize_scan_after_policy(SnapshotSource::Pi, &mut retry, &mut index);
     assert_eq!(reads.values().sum::<usize>(), 1);
     assert_eq!(reads.get(&session_path), Some(&1));
@@ -581,12 +600,13 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     assert_eq!(retry.snapshots[0].snapshot_fingerprint, fingerprint);
     assert!(!progress.defer_held_quarantine_retries(&retry.snapshots, &index, SnapshotSource::Pi));
     // The existing DNS incident class fails before a batch can be sent.
-    let unsent = upload_resumable_batches(
+    let unsent = upload_resumable_batches_with_body_witness(
         &retry.snapshots,
         &unique_poison_scope(),
         &mut progress,
         &mut accepted,
         |item| item.snapshot_fingerprint.as_str(),
+        snapshot_upload_body_witness,
         |_| {
             Err(anyhow::Error::new(UploadFailureDiagnostics::for_test(
                 "local snapshot upload",
@@ -604,12 +624,13 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
         0
     );
     // An invalid ACK still proves the retry reached the backend.
-    let replied = upload_resumable_batches(
+    let replied = upload_resumable_batches_with_body_witness(
         &retry.snapshots,
         &unique_poison_scope(),
         &mut progress,
         &mut accepted,
         |item| item.snapshot_fingerprint.as_str(),
+        snapshot_upload_body_witness,
         |_| {
             let mut response = entity_ack_response(1);
             response.entity_ack_contract = None;
@@ -635,94 +656,146 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     )
     .unwrap();
     assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    // Finish the paced index save, then reopen both checkpoints before expiry.
+    // Store the released leaves in both checkpoints before the cold retry.
     index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
     index.save(&index_path).unwrap();
+    let add_released_leaves = |record: &mut serde_json::Value, claims| {
+        record["reconstruction_contract"] = serde_json::json!(1);
+        record["contract_retry_claims"] = serde_json::json!(claims);
+    };
+    let old_rows = [(&fingerprint, 2), (&terminal_fingerprint, 0)];
+    for (name, claims) in old_rows {
+        edit_record_for_test(&index, "refusal.snapshot", name, |record| {
+            add_released_leaves(record, claims);
+        });
+    }
+    crate::snapshots::state_v2::edit_progress_rows_for_test(&index_path, &index, |_, _, ledger| {
+        for (name, claims) in old_rows {
+            add_released_leaves(
+                &mut ledger["quarantined_fingerprints"][name.as_str()],
+                claims,
+            );
+        }
+    });
+
     let namespace = progress.destination_namespace_hash.clone();
     drop(index);
     drop(progress);
-    crate::snapshots::state_v2::cold_close_for_test(&index_path).unwrap();
-    let mut index = ScanIndex::load(&index_path).unwrap();
-    let mut progress = SnapshotUploadProgress::load_fixture(
-        &progress_path,
-        &namespace,
-        snapshot_quarantine_witness(SnapshotSource::Pi),
-    )
-    .unwrap();
-    assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    let (quiet, reads) = crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
-        crate::snapshots::scan_source_roots_with_test_limit_and_hints(
-            SnapshotSource::Pi,
-            std::slice::from_ref(&root),
-            &mut index,
-            collected_at,
-            crate::snapshots::BACKFILL_WINDOW_DAYS,
-            1,
-            &[],
+    let reopen = || {
+        crate::snapshots::state_v2::cold_close_for_test(&index_path).unwrap();
+        let index = ScanIndex::load(&index_path).unwrap();
+        let progress = SnapshotUploadProgress::load_fixture(
+            &progress_path,
+            &namespace,
+            snapshot_quarantine_witness(SnapshotSource::Pi),
         )
-        .unwrap()
-    });
-    assert!(reads.is_empty());
-    assert!(quiet.snapshots.is_empty());
-
-    // The next ordinary deadline becomes due and the retained body sends once.
-    progress
-        .quarantined_fingerprints
-        .get_mut(&fingerprint)
-        .unwrap()
-        .retry_after_unix_seconds = 0;
-    assert!(progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    progress.save(&progress_path).unwrap();
-    upload_resumable_batches_with_body_witness(
-        &retry.snapshots,
-        &unique_poison_scope(),
-        &mut progress,
-        &mut accepted,
-        |item| item.snapshot_fingerprint.as_str(),
-        snapshot_upload_body_witness,
-        |batch| {
-            upload_calls += 1;
-            assert_eq!(batch.len(), 1);
-            claude_money_e2_pipeline_tests::ack(batch)
-        },
-        |state| state.save_fixture(&progress_path),
-    )
-    .unwrap();
+        .unwrap();
+        (index, progress)
+    };
+    let (mut index, mut progress) = reopen();
     assert_eq!(
-        progress.accepted_body_witnesses[&fingerprint],
-        snapshot_upload_body_witness(&retry.snapshots[0])
+        index.quarantined_snapshot_fingerprints,
+        progress.quarantined_fingerprints
     );
-    index.record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
+    let saved = &progress.quarantined_fingerprints[&fingerprint];
+    let deadline = saved.retry_after_unix_seconds;
+    assert_eq!(
+        saved.upload_body_witness.as_deref(),
+        Some(body_witness.as_str())
+    );
+    assert_eq!(
+        progress.quarantined_fingerprints[&terminal_fingerprint].disposition,
+        SnapshotQuarantineDisposition::UnprovenTerminal
+    );
+    with_clock(deadline - 1, || {
+        assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
+        let (quiet, reads) = scan_with_hints(&mut index, 3, &[]);
+        assert!(reads.is_empty());
+        assert!(quiet.snapshots.is_empty());
+    });
+
+    drop(index);
+    drop(progress);
+    let (mut index, mut progress) = reopen();
+    let due = with_clock(deadline, || {
+        assert!(progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
+        assert_eq!(
+            progress.active_quarantine_retries,
+            BTreeSet::from([fingerprint.clone()])
+        );
+        progress.save(&progress_path).unwrap();
+        let hints = save_quarantine_retries_for_scan(&mut index, &progress, &index_path).unwrap();
+        assert_eq!(hints, vec![session_path.clone()]);
+        let (mut due, reads) = scan_with_hints(&mut index, 3, &hints);
+        crate::snapshots::finalize_scan_after_policy(SnapshotSource::Pi, &mut due, &mut index);
+        assert_eq!(reads.get(&session_path), Some(&1));
+        assert_eq!(reads.get(&duplicate_path), None);
+        assert_eq!(reads.get(&terminal_path), None);
+        assert_eq!(reads.values().sum::<usize>(), 1);
+        assert_eq!(due.snapshots.len(), 1);
+        upload_resumable_batches_with_body_witness(
+            &due.snapshots,
+            &unique_poison_scope(),
+            &mut progress,
+            &mut accepted,
+            |item| item.snapshot_fingerprint.as_str(),
+            snapshot_upload_body_witness,
+            |batch| {
+                upload_calls += 1;
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].snapshot_fingerprint, fingerprint);
+                assert_eq!(snapshot_upload_body_witness(batch[0]), body_witness);
+                claude_money_e2_pipeline_tests::ack(batch)
+            },
+            |state| state.save(&progress_path),
+        )
+        .unwrap();
+        due
+    });
+    assert_eq!((upload_calls, accepted), (1, 1));
+
+    // Crash after saving the ACK, before the index retires its due debt.
+    drop(index);
+    drop(progress);
+    let (mut index, mut progress) = reopen();
+    assert_eq!(
+        index.quarantined_snapshot_fingerprints[&fingerprint].retry_after_unix_seconds,
+        deadline
+    );
+    assert!(!index.accepted_snapshot_fingerprint_recorded(&fingerprint));
+    assert_eq!(progress.accepted_body_witnesses[&fingerprint], body_witness);
+    with_clock(deadline, || {
+        assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
+        let hints = save_quarantine_retries_for_scan(&mut index, &progress, &index_path).unwrap();
+        assert!(hints.is_empty());
+        upload_resumable_batches_with_body_witness(
+            &due.snapshots,
+            &unique_poison_scope(),
+            &mut progress,
+            &mut accepted,
+            |item| item.snapshot_fingerprint.as_str(),
+            snapshot_upload_body_witness,
+            |_| panic!("the exact ACK suppresses this body with an older index"),
+            |state| state.save(&progress_path),
+        )
+        .unwrap();
+    });
+
     index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
+    index.record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
     index.save(&index_path).unwrap();
     drop(index);
     drop(progress);
-    crate::snapshots::state_v2::cold_close_for_test(&index_path).unwrap();
-    let mut index = ScanIndex::load(&index_path).unwrap();
-    let mut progress = SnapshotUploadProgress::load_fixture(
-        &progress_path,
-        &namespace,
-        snapshot_quarantine_witness(SnapshotSource::Pi),
-    )
-    .unwrap();
+    let (mut index, mut progress) = reopen();
     assert!(index.accepted_snapshot_fingerprint_recorded(&fingerprint));
-    assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    let hints = save_quarantine_retries_for_scan(&mut index, &progress, &index_path).unwrap();
-    assert!(hints.is_empty());
-    let (quiet, reads) = crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
-        crate::snapshots::scan_source_roots_with_test_limit_and_hints(
-            SnapshotSource::Pi,
-            std::slice::from_ref(&root),
-            &mut index,
-            collected_at,
-            crate::snapshots::BACKFILL_WINDOW_DAYS,
-            1,
-            &hints,
-        )
-        .unwrap()
+    with_clock(deadline, || {
+        assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
+        let hints = save_quarantine_retries_for_scan(&mut index, &progress, &index_path).unwrap();
+        assert!(hints.is_empty());
+        let (quiet, reads) = scan_with_hints(&mut index, 3, &hints);
+        assert!(reads.is_empty());
+        assert!(quiet.snapshots.is_empty());
     });
-    assert!(reads.is_empty());
-    assert!(quiet.snapshots.is_empty());
     assert_eq!((upload_calls, accepted), (1, 1));
     let _ = std::fs::remove_dir_all(root);
     crate::snapshots::state_v2::close_removed_routes_for_test();

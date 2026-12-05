@@ -150,9 +150,9 @@ pub(super) fn strict_json<T: DeserializeOwned + Serialize>(json: &[u8]) -> Resul
     Ok(value)
 }
 /// Retired leaves of individually decoded rows, by path from the row root.
-/// Decode drops each before
-/// the strict and exact checks (v2 reads and v1 import); nothing writes one
-/// again. Any other unknown or noncanonical key still refuses.
+/// Decode drops each before the strict and exact checks (v2 reads and v1
+/// import); nothing writes one again. Any other unknown or noncanonical key
+/// still refuses.
 fn retired_leaves<T>() -> &'static [&'static [&'static str]] {
     use std::any::type_name;
     let row = type_name::<T>();
@@ -226,29 +226,31 @@ fn guarded<T: DeserializeOwned>(
             }
         }
     }
-    // The native refusal reader checks the assembled fingerprint map.
-    // Drop only direct record keys, leaving the coverage of all siblings intact.
-    if std::any::type_name::<T>()
+    let stripped = retired.then(|| serde_json::to_vec(&input)).transpose()?;
+    // Decode refusal members from their original bytes so serde still sees
+    // duplicate fields. Omit the same two direct keys from the coverage check.
+    let retired_member_fields: &[&str] = if std::any::type_name::<T>()
         == std::any::type_name::<
             std::collections::BTreeMap<String, crate::snapshots::SnapshotQuarantineRecord>,
-        >()
+        >() {
+        &["reconstruction_contract", "contract_retry_claims"]
+    } else {
+        &[]
+    };
+    if !retired_member_fields.is_empty()
         && let Some(records) = input.as_object_mut()
     {
         for record in records
             .values_mut()
             .filter_map(serde_json::Value::as_object_mut)
         {
-            retired |= record.remove("reconstruction_contract").is_some();
-            retired |= record.remove("contract_retry_claims").is_some();
+            for key in retired_member_fields {
+                retired |= record.remove(*key).is_some();
+            }
         }
     }
-    let stripped = if retired {
-        Some(serde_json::to_vec(&input)?)
-    } else {
-        None
-    };
     let mut de = serde_json::Deserializer::from_slice(stripped.as_deref().unwrap_or(json));
-    let (value, observed) = super::ignored::deserialize::<T, _>(&mut de)?;
+    let (value, observed) = super::ignored::deserialize::<T, _>(&mut de, retired_member_fields)?;
     de.end()?;
     Ok((value, observed, input, retired))
 }

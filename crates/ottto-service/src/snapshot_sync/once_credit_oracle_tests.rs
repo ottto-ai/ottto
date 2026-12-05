@@ -1031,6 +1031,8 @@ impl OracleHome {
                 "challenges":progress.head_conflict_challenges.len(),
                 "retry":progress.active_quarantine_retries.len(),
                 "reoffer":progress.active_reason_reoffers.len(),
+                // Keep this key for trace equivalence.
+                "pending_save": false,
                 "receipt_candidates":progress.context_receipt_candidates.len(),
             });
             test_effects::record(

@@ -283,23 +283,28 @@ pub(crate) fn released_quarantine_rows() -> (
 
     let mut released = BTreeMap::new();
     let mut expected = BTreeMap::new();
-    for (n, (version, claim, terminal)) in [
-        (json!(1), json!(0), false),
-        (json!(1), json!(1), false),
-        (json!(1), json!(2), false),
-        (json!(1), json!(0), true),
-        (json!(0), json!(0), true),
-        (json!(null), json!(null), false),
-        (json!("1"), json!("1"), false),
-        (json!(-1), json!(-1), false),
-        (json!(65536), json!(65536), false),
-        (json!([1]), json!([1]), false),
-        (json!({"version": 1}), json!({"claim": 1}), false),
+    let due = Some(1_795_000_000);
+    let future = Some(crate::scan_clock::utc_seconds() + SNAPSHOT_QUARANTINE_RETRY_SECONDS);
+    for (n, (version, claim, deadline)) in [
+        (json!(1), None, due),
+        (json!(1), None, future),
+        (json!(1), Some(json!(0)), due),
+        (json!(1), Some(json!(1)), due),
+        (json!(1), Some(json!(2)), due),
+        (json!(1), Some(json!(0)), None),
+        (json!(0), Some(json!(0)), None),
+        (json!(null), Some(json!(null)), due),
+        (json!("1"), Some(json!("1")), due),
+        (json!(-1), Some(json!(-1)), due),
+        (json!(65536), Some(json!(65536)), due),
+        (json!([1]), Some(json!([1])), due),
+        (json!({"version": 1}), Some(json!({"claim": 1})), due),
     ]
     .into_iter()
     .enumerate()
     {
         let fingerprint = format!("{:064x}", n + 16);
+        let terminal = deadline.is_none();
         let record = json!({
             "witness": {
                 "contract": "snapshot_quarantine:v1",
@@ -310,14 +315,16 @@ pub(crate) fn released_quarantine_rows() -> (
                 "entity_ack_contract": "snapshot_entity_ack:v1",
                 "item_wire_byte_limit": 655360,
             },
-            "retry_after_unix_seconds": if terminal { 0 } else { 1_795_000_000 },
+            "retry_after_unix_seconds": deadline.unwrap_or_default(),
             "upload_body_witness": "f".repeat(64),
             "failed_reconstruction_count": if terminal { 4 } else { 3 },
             "disposition": if terminal { "unproven_terminal" } else { "retry_pending" },
         });
         let mut old = record.clone();
         old["reconstruction_contract"] = version;
-        old["contract_retry_claims"] = claim;
+        if let Some(claim) = claim {
+            old["contract_retry_claims"] = claim;
+        }
         released.insert(fingerprint.clone(), old);
         expected.insert(fingerprint, record);
     }
