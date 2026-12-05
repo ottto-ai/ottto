@@ -8,7 +8,7 @@ use serde_json::Value;
 mod tests {
     pub(in super::super) mod witness_upgrade;
 }
-pub(super) use tests::witness_upgrade as witness_upgrade_fixtures;
+pub(super) use self::tests::witness_upgrade as witness_upgrade_fixtures;
 
 fn supported(name: &str) -> bool {
     if !crate::heap_layout_bound::layout_supported() {
