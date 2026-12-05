@@ -273,6 +273,57 @@ pub(crate) fn publish_store_for_test(
     );
 }
 
+/// The quarantine record written by 0.1.272, with the old decoder's
+/// malformed scalar and container cases alongside its well-formed rows.
+pub(crate) fn released_quarantine_rows() -> (
+    BTreeMap<String, serde_json::Value>,
+    BTreeMap<String, serde_json::Value>,
+) {
+    use serde_json::json;
+
+    let mut released = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    for (n, (version, claim, terminal)) in [
+        (json!(1), json!(0), false),
+        (json!(1), json!(1), false),
+        (json!(1), json!(2), false),
+        (json!(1), json!(0), true),
+        (json!(0), json!(0), true),
+        (json!(null), json!(null), false),
+        (json!("1"), json!("1"), false),
+        (json!(-1), json!(-1), false),
+        (json!(65536), json!(65536), false),
+        (json!([1]), json!([1]), false),
+        (json!({"version": 1}), json!({"claim": 1}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fingerprint = format!("{:064x}", n + 16);
+        let record = json!({
+            "witness": {
+                "contract": "snapshot_quarantine:v1",
+                "collector_version": "0.1.272",
+                "parser_version": "claude_code_jsonl:v40",
+                "scan_identity_version": "claude_code_jsonl:v30",
+                "snapshot_schema_version": 6,
+                "entity_ack_contract": "snapshot_entity_ack:v1",
+                "item_wire_byte_limit": 655360,
+            },
+            "retry_after_unix_seconds": if terminal { 0 } else { 1_795_000_000 },
+            "upload_body_witness": "f".repeat(64),
+            "failed_reconstruction_count": if terminal { 4 } else { 3 },
+            "disposition": if terminal { "unproven_terminal" } else { "retry_pending" },
+        });
+        let mut old = record.clone();
+        old["reconstruction_contract"] = version;
+        old["contract_retry_claims"] = claim;
+        released.insert(fingerprint.clone(), old);
+        expected.insert(fingerprint, record);
+    }
+    (released, expected)
+}
+
 /// Put an exact raw slot into synthetic native custody for hydration.
 pub(crate) fn attach_raw_for_test(index: &mut ScanIndex, field: &str, key: &str, raw: &str) {
     index.decode_holds.insert_fixture_raw(field, key, raw);

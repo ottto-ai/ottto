@@ -530,7 +530,7 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
         SnapshotQuarantineDisposition::SupersededTerminal
     );
     assert!(progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    let hints = save_terminal_contract_claims_for_scan(&mut index, &progress, &index_path).unwrap();
+    let hints = save_quarantine_retries_for_scan(&mut index, &progress, &index_path).unwrap();
     assert_eq!(hints, vec![session_path.clone()]);
     assert_eq!(
         ScanIndex::load(&index_path)
@@ -635,19 +635,51 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
     )
     .unwrap();
     assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    // The next ordinary deadline becomes due; the retained body sends once.
+    // Finish the paced index save, then reopen both checkpoints before expiry.
+    index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
+    index.save(&index_path).unwrap();
+    let namespace = progress.destination_namespace_hash.clone();
+    drop(index);
+    drop(progress);
+    crate::snapshots::state_v2::cold_close_for_test(&index_path).unwrap();
+    let mut index = ScanIndex::load(&index_path).unwrap();
+    let mut progress = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &namespace,
+        snapshot_quarantine_witness(SnapshotSource::Pi),
+    )
+    .unwrap();
+    assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
+    let (quiet, reads) = crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
+        crate::snapshots::scan_source_roots_with_test_limit_and_hints(
+            SnapshotSource::Pi,
+            std::slice::from_ref(&root),
+            &mut index,
+            collected_at,
+            crate::snapshots::BACKFILL_WINDOW_DAYS,
+            1,
+            &[],
+        )
+        .unwrap()
+    });
+    assert!(reads.is_empty());
+    assert!(quiet.snapshots.is_empty());
+
+    // The next ordinary deadline becomes due and the retained body sends once.
     progress
         .quarantined_fingerprints
         .get_mut(&fingerprint)
         .unwrap()
         .retry_after_unix_seconds = 0;
     assert!(progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    upload_resumable_batches(
+    progress.save(&progress_path).unwrap();
+    upload_resumable_batches_with_body_witness(
         &retry.snapshots,
         &unique_poison_scope(),
         &mut progress,
         &mut accepted,
         |item| item.snapshot_fingerprint.as_str(),
+        snapshot_upload_body_witness,
         |batch| {
             upload_calls += 1;
             assert_eq!(batch.len(), 1);
@@ -656,10 +688,26 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
         |state| state.save_fixture(&progress_path),
     )
     .unwrap();
+    assert_eq!(
+        progress.accepted_body_witnesses[&fingerprint],
+        snapshot_upload_body_witness(&retry.snapshots[0])
+    );
     index.record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
     index.retain_quarantined_fingerprints(&progress.quarantined_fingerprints);
+    index.save(&index_path).unwrap();
+    drop(index);
+    drop(progress);
+    crate::snapshots::state_v2::cold_close_for_test(&index_path).unwrap();
+    let mut index = ScanIndex::load(&index_path).unwrap();
+    let mut progress = SnapshotUploadProgress::load_fixture(
+        &progress_path,
+        &namespace,
+        snapshot_quarantine_witness(SnapshotSource::Pi),
+    )
+    .unwrap();
+    assert!(index.accepted_snapshot_fingerprint_recorded(&fingerprint));
     assert!(!progress.prepare_quarantine_retries(&index.quarantined_snapshot_fingerprints));
-    let hints = save_terminal_contract_claims_for_scan(&mut index, &progress, &index_path).unwrap();
+    let hints = save_quarantine_retries_for_scan(&mut index, &progress, &index_path).unwrap();
     assert!(hints.is_empty());
     let (quiet, reads) = crate::snapshots::terminal_contract_retry::source_acquisitions(|| {
         crate::snapshots::scan_source_roots_with_test_limit_and_hints(
@@ -999,7 +1047,6 @@ fn supersede_while_quarantined_preserves_absence_holds_and_retry_budgets() {
         "refused",
         "stale_debt",
         "failures",
-        "claims",
     ] {
         let mut index = ScanIndex::default();
         index
@@ -1033,14 +1080,6 @@ fn supersede_while_quarantined_preserves_absence_holds_and_retry_budgets() {
                     .get_mut(&stale)
                     .unwrap()
                     .failed_reconstruction_count = MAX_SNAPSHOT_RECONSTRUCTION_FAILURES
-            }
-            "claims" => {
-                blocked
-                    .quarantined_fingerprints
-                    .get_mut(&stale)
-                    .unwrap()
-                    .contract_retry_claims =
-                    Some(crate::snapshots::terminal_contract_retry::MAX_CLAIMS)
             }
             _ => unreachable!(),
         }

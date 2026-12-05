@@ -51,8 +51,6 @@ fn lc_fixture() -> ScanIndex {
     index.quarantined_snapshot_fingerprints.insert(
         lc_hex('f'),
         SnapshotQuarantineRecord {
-            contract_retry_claims: None,
-            reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
             witness: snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
             retry_after_unix_seconds: 0,
             upload_body_witness: None,
@@ -316,7 +314,7 @@ fn native_load_keeps_valid_graph_and_unbound_ignores_truncation() {
 
     let path = scratch.join("truncated-claude_code-scan-index-v3.json");
     fs::write(&path, b"{\"schema_version\":").unwrap();
-    let (detached, origin) = ScanIndex::load_inner(&path, None).unwrap();
+    let (detached, origin) = ScanIndex::load_inner(&path).unwrap();
     assert!(matches!(origin, LoadOrigin::Missing));
     assert_eq!(detached.generation, 0);
     assert_eq!(fs::read(&path).unwrap(), b"{\"schema_version\":");

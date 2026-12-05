@@ -186,7 +186,7 @@ use self::prepare::note_claude_index_rebuild_for_destination;
 use self::prepare::prepare_upload_progress_for_cycle;
 use self::prepare::prepare_upload_progress_for_cycle_with_reoffer;
 #[cfg(test)]
-use self::prepare::save_terminal_contract_claims_for_scan;
+use self::prepare::save_quarantine_retries_for_scan;
 use self::progress_rows::sync_progress_parent;
 use self::progress_rows::HeadConflictChallenge;
 use self::progress_rows::PendingCacheHeadFile;

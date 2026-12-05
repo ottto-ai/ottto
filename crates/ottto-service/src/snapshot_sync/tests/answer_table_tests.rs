@@ -25,7 +25,6 @@
 // 11. retryable usage-decrease hold -> settled 1/0; held(1, RP, 6h)
 // 12. conflict, new challenge -> settled 1/1; held(1, RP, now), challenge saved
 // 13. conflict, same challenge answered again -> held(1, RP, probe), attempt counted
-// 14. conflict on a contract re-arm -> held(3, RP, 6h), its claim kept
 // 15. mixed page (accepted, unchanged, two retryable, permanent, conflict)
 //     -> settled 3/2 and each entity's row as in 1, 3, 10, 11, 9 and the probe of 13
 // 16. ACK omits a sent entity, validator in the callback -> its error; nothing saved
@@ -204,11 +203,8 @@ fn held(
     count: u8,
     disposition: SnapshotQuarantineDisposition,
     retry_after: u64,
-    claims: Option<u16>,
 ) {
     let record = SnapshotQuarantineRecord {
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
-        contract_retry_claims: claims,
         witness: progress.active_quarantine_witness.clone().unwrap(),
         retry_after_unix_seconds: retry_after,
         upload_body_witness: Some(witness(fingerprint)),
@@ -228,7 +224,6 @@ fn held_6h(progress: &mut SnapshotUploadProgress, fingerprint: &str) {
         1,
         RP,
         quarantine_retry_after(fingerprint),
-        None,
     );
 }
 
@@ -238,7 +233,7 @@ fn refused(
     reason: RejectedUsageReason,
     reoffer: Option<RefusalReoffer>,
 ) {
-    held(progress, fingerprint, 4, UT, 0, None);
+    held(progress, fingerprint, 4, UT, 0);
     progress.permanent_rejections.insert(
         fingerprint.into(),
         PermanentSnapshotRejection {
@@ -395,7 +390,7 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
             "4 unchanged usage_identical",
             |b| unchanged(unstored(b[0], "usage_identical")),
             Page::Settled(0, 0),
-            |p, f| held(p, &f[0], 4, UT, 0, None),
+            |p, f| held(p, &f[0], 4, UT, 0),
         ),
         PageRow::new(
             "5 unchanged dominated_by_head",
@@ -407,7 +402,7 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
             },
             Page::Settled(0, 0),
             |p, f| {
-                held(p, &f[0], 4, UT, 0, None);
+                held(p, &f[0], 4, UT, 0);
                 p.accepted_cache_heads.insert(session_key(&f[0]), hex('e'));
             },
         ),
@@ -476,7 +471,7 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
             |b| challenged(b[0], false),
             Page::Settled(1, 1),
             |p, f| {
-                held(p, &f[0], 1, RP, NOW, None);
+                held(p, &f[0], 1, RP, NOW);
                 p.head_conflict_challenges
                     .insert(session_key(&f[0]), challenge(0, 0));
             },
@@ -486,7 +481,7 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
             |b| challenged(b[0], true),
             Page::Settled(1, 1),
             |p, f| {
-                held(p, &f[0], 1, RP, conflict_probe_after(&f[0], NOW), None);
+                held(p, &f[0], 1, RP, conflict_probe_after(&f[0], NOW));
                 p.head_conflict_challenges
                     .insert(session_key(&f[0]), challenge(1, NOW));
             },
@@ -495,13 +490,6 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
             p.head_conflict_challenges
                 .insert(session_key(&f[0]), challenge(0, 0));
         }),
-        PageRow::new(
-            "14 conflict on a contract re-arm",
-            |b| Ok(answer(vec![], vec![], vec![], vec![entity_ack_ref(b[0])])),
-            Page::Settled(1, 1),
-            |p, f| held(p, &f[0], 3, RP, quarantine_retry_after(&f[0]), Some(1)),
-        )
-        .seed(|p, f| held(p, &f[0], 3, RP, 0, Some(1))),
         // conflicted = 1 conflict + 2 retryable; isolated = 1 conflict + the
         // one ordinary retryable reason. Each entity's row is its own row's.
         PageRow::new(
@@ -530,7 +518,7 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
                     RejectedUsageReason::Other,
                     Some(RefusalReoffer::Classified),
                 );
-                held(p, &f[5], 1, RP, conflict_probe_after(&f[5], NOW), None);
+                held(p, &f[5], 1, RP, conflict_probe_after(&f[5], NOW));
             },
         )
         .items(6),
@@ -751,7 +739,7 @@ fn outage() -> UploadFailureDiagnostics {
 
 /// Item 0 held once until `retry_after`; item 1 accepted.
 fn first_held(progress: &mut SnapshotUploadProgress, f: &[String], retry_after: u64) {
-    held(progress, &f[0], 1, RP, retry_after, None);
+    held(progress, &f[0], 1, RP, retry_after);
     accept(progress, &f[1]);
 }
 
@@ -787,7 +775,7 @@ fn every_pass_answer_stores_its_exact_ledger_rows() {
         PassRow {
             seed: |p, f| {
                 for (fingerprint, count) in [(&f[0], 2), (&f[1], 3)] {
-                    held(p, fingerprint, count, RP, 0, None);
+                    held(p, fingerprint, count, RP, 0);
                     p.active_quarantine_retries.insert(fingerprint.clone());
                 }
             },
@@ -798,8 +786,8 @@ fn every_pass_answer_stores_its_exact_ledger_rows() {
             )
         }
         .then(resent(), 0, 2, |p, f| {
-            held(p, &f[0], 3, RP, quarantine_retry_after(&f[0]), None);
-            held(p, &f[1], 4, UT, 0, None);
+            held(p, &f[0], 3, RP, quarantine_retry_after(&f[0]));
+            held(p, &f[1], 4, UT, 0);
         }),
         PassRow::new(
             "24 validation 422 naming item 0",
@@ -829,8 +817,8 @@ fn every_pass_answer_stores_its_exact_ledger_rows() {
             deferred(2, 2, 2),
         )
         .then(vec![vec![0, 1]], 0, 1, |p, f| {
-            held(p, &f[0], 1, RP, NOW + 1_800, None);
-            held(p, &f[1], 1, RP, NOW + 1_800, None);
+            held(p, &f[0], 1, RP, NOW + 1_800);
+            held(p, &f[1], 1, RP, NOW + 1_800);
         }),
         PassRow::new(
             "28 plain shed",

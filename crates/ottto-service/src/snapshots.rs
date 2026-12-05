@@ -456,6 +456,7 @@ include!("snapshots/load_containment.rs");
 mod lenient_decode;
 #[cfg(test)]
 mod lenient_decode_tests;
+#[cfg(test)]
 pub(crate) use upload::terminal_contract_retry;
 
 #[cfg(test)]

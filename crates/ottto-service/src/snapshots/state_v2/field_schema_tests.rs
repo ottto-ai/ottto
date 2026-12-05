@@ -1117,8 +1117,8 @@ fn last_reconciling_release_rows_survive_a_save_byte_identical() {
         assert_eq!(restored.legacy_settlement_reconcile_after_fingerprint, None);
         let previous = restored.clone();
         super::save_graph(&mut db, &identity, &previous, &mut restored, &mut cx).unwrap();
-        // The retired Codex counting history is the one change: a save keeps
-        // only the empty roots that older readers require.
+        // The save keeps the counting roots older readers require and omits
+        // the retired quarantine leaves from each refusal member.
         let expected: Vec<_> = before
             .iter()
             .filter_map(|row| match (row.0.as_str(), row.2) {
@@ -1128,6 +1128,18 @@ fn last_reconciling_release_rows_survive_a_save_byte_identical() {
                 ("v1_field.codex_counting_tombstones", _) => None,
                 ("v1_field.codex_counting_evicted_legacy", _) => {
                     Some((row.0.clone(), row.1.clone(), 0, "[]".to_owned()))
+                }
+                ("refusal.snapshot", 1) => {
+                    let remaining = row
+                        .3
+                        .strip_prefix(r#"{"reconstruction_contract":1,"contract_retry_claims":1,"#)
+                        .unwrap();
+                    Some((
+                        row.0.clone(),
+                        row.1.clone(),
+                        row.2,
+                        format!("{{{remaining}"),
+                    ))
                 }
                 _ => Some(row.clone()),
             })

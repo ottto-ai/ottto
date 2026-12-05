@@ -149,8 +149,8 @@ pub(super) fn strict_json<T: DeserializeOwned + Serialize>(json: &[u8]) -> Resul
     key_coverage(&before, &after, &observed, &mut Vec::new())?;
     Ok(value)
 }
-/// The one ledger of leaves a shipped writer stored that the current types
-/// retired, per row type, by path from the row root. Decode drops each before
+/// Retired leaves of individually decoded rows, by path from the row root.
+/// Decode drops each before
 /// the strict and exact checks (v2 reads and v1 import); nothing writes one
 /// again. Any other unknown or noncanonical key still refuses.
 fn retired_leaves<T>() -> &'static [&'static [&'static str]] {
@@ -224,6 +224,22 @@ fn guarded<T: DeserializeOwned>(
             if let Some(map) = object(&mut input, grand) {
                 map.remove(*last);
             }
+        }
+    }
+    // The native refusal reader checks the assembled fingerprint map.
+    // Drop only direct record keys, leaving the coverage of all siblings intact.
+    if std::any::type_name::<T>()
+        == std::any::type_name::<
+            std::collections::BTreeMap<String, crate::snapshots::SnapshotQuarantineRecord>,
+        >()
+        && let Some(records) = input.as_object_mut()
+    {
+        for record in records
+            .values_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            retired |= record.remove("reconstruction_contract").is_some();
+            retired |= record.remove("contract_retry_claims").is_some();
         }
     }
     let stripped = if retired {

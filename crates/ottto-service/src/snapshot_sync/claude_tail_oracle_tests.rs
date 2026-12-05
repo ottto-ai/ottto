@@ -1260,7 +1260,7 @@ fn current_again_quarantines_retry_root_and_subagent_without_changing_money() {
         assert!(progress.prepare_quarantine_retries(&prior.quarantined_snapshot_fingerprints));
         progress.save_fixture(&progress_path).unwrap();
         let hints =
-            save_terminal_contract_claims_for_scan(&mut prior, &progress, session.path()).unwrap();
+            save_quarantine_retries_for_scan(&mut prior, &progress, session.path()).unwrap();
         assert_eq!(
             hints.iter().cloned().collect::<BTreeSet<_>>(),
             BTreeSet::from([root_path, child_path.clone()])
@@ -1368,7 +1368,7 @@ fn current_again_quarantines_retry_root_and_subagent_without_changing_money() {
             .is_some());
         let mut prior = session.save_reload(&mut retry.index);
         assert!(
-            save_terminal_contract_claims_for_scan(&mut prior, &restored, session.path())
+            save_quarantine_retries_for_scan(&mut prior, &restored, session.path())
                 .unwrap()
                 .is_empty()
         );

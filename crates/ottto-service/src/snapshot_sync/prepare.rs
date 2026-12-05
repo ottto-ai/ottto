@@ -1049,7 +1049,7 @@ pub(super) fn prepare_sync_source_inner(
         upload_progress.save(&upload_progress_path)?;
     }
     let quarantine_retry_paths =
-        save_terminal_contract_claims_for_scan(&mut index, &upload_progress, &index_path)?;
+        save_quarantine_retries_for_scan(&mut index, &upload_progress, &index_path)?;
     index.refusal_exposure = upload_progress.refusal_exposure(current_unix_seconds());
     index.refusal_exposure.held_terminal_entities = index.snapshot_unproven_terminal_count();
     if !quarantine_retry_paths.is_empty() {
@@ -1355,15 +1355,15 @@ pub(super) fn capture_codex_recovery_evidence(
     adopted
 }
 
-/// Progress claims were saved by the caller. Mirror claims and current-again
-/// ordinary retries before source acquisition, then bind each retry to one file.
+/// The caller saves progress before this step. Mirror current-again retries
+/// and stale debt before source acquisition, then bind each retry to one file.
 /// Ordinary offered/queued retries stay due; source-held ones use ordinary backoff.
-pub(super) fn save_terminal_contract_claims_for_scan(
+pub(super) fn save_quarantine_retries_for_scan(
     index: &mut ScanIndex,
     progress: &SnapshotUploadProgress,
     index_path: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let mut changed = index.merge_terminal_contract_claims(&progress.quarantined_fingerprints);
+    let mut changed = false;
     for (fingerprint, record) in &progress.quarantined_fingerprints {
         let current_again = progress.active_quarantine_retries.contains(fingerprint)
             && index
@@ -1371,7 +1371,6 @@ pub(super) fn save_terminal_contract_claims_for_scan(
                 .any(|current| current == fingerprint)
             && !index.decode_holds_entity(fingerprint)
             && !progress.permanent_rejections.contains_key(fingerprint)
-            && record.contract_retry_claims.is_none()
             && record.disposition == SnapshotQuarantineDisposition::RetryPending
             && record.failed_reconstruction_count < MAX_SNAPSHOT_RECONSTRUCTION_FAILURES
             && index
@@ -1493,7 +1492,6 @@ pub(super) fn prepare_upload_progress_for_cycle_with_reoffer(
             .iter()
             .filter(|(fingerprint, record)| {
                 parsed.contains(fingerprint)
-                    || record.contract_retry_claims.is_some()
                     || record.disposition != SnapshotQuarantineDisposition::UnprovenTerminal
             })
             .map(|(fingerprint, record)| (fingerprint.clone(), record.clone()))

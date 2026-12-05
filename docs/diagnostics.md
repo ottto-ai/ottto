@@ -1662,6 +1662,10 @@ or a restart makes the next pass walk, and a settled source still walks at
 least once every listing interval (three hours). Codex home side files are not
 inputs: a change to them waits for the next walk.
 
+The terminal census reports the disposition of held bodies. Ordinary
+quarantine retry activity appears in the `quarantine_retry` and
+`quarantine_retry_body` diagnostics.
+
 Each pass that starts a walk instead of resting
 emits one `local_resources` point with stage `walk_gate` and a fixed-enum
 `rest_veto`: the first condition that failed, in the gate's order. The values
