@@ -286,6 +286,7 @@ pub(crate) fn observe_codex_quiet_with_bytes<T>(run: impl FnOnce() -> (T, u64)) 
     let activity = codex_zst_refusal_tests::activity();
     let (value, consumed) = run();
     let after = START_IDENTITY_SAMPLE_FOR_TEST.with(Cell::get);
+    let identity_sample_calls = after.0.checked_sub(samples.0);
     let anchor_bytes = after.1.checked_sub(samples.1);
     // Identity samples have their own byte counter. Report those bytes even
     // when nonzero: the zero-byte assertion still rejects them, while the
@@ -298,6 +299,7 @@ pub(crate) fn observe_codex_quiet_with_bytes<T>(run: impl FnOnce() -> (T, u64)) 
             consumed,
             cheap_checks: measured,
             anchor_reads: measured.and(anchor_bytes),
+            identity_sample_calls,
             other_reads: measured,
             ..Default::default()
         },
@@ -325,6 +327,8 @@ pub(crate) struct IoBytes {
     /// are separate from body/fragment re-derivation and other cheap/raw reads;
     /// None is unmeasured, not zero. Quiet callers must supply the exact window.
     pub(crate) anchor_reads: Option<u64>,
+    /// Identity-sample calls, measured independently of bytes.
+    pub(crate) identity_sample_calls: Option<u64>,
     pub(crate) other_reads: Option<u64>,
     /// None means this driver did not capture the existing activity counters.
     pub(crate) parse_activity: Option<ParseActivity>,

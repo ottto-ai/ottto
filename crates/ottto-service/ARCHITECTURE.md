@@ -999,13 +999,15 @@ head stores none, earns no credit and is not resent until it changes. Fixed
 expiry permits safe re-offering; the server returns no-op for an exact repeat
 even after ACK loss or restart. Requests are packed under 200 tasks and the
 server's 512 KiB body ceiling. The cache contains no task payloads, titles or
-raw IDs and never enters local graph load/save or receipt settlement. The file
-stays at `user_version` 1: its cloud tables are created if missing at open, and
-older builds open the file and ignore them. Cloud failures and retry deadlines
-do not change local delivery. Every hint, provider, send and cache admission
-validates current local identity; identity changes close admission and drain
-admitted I/O before replacing account or device state. Startup removes the
-retired per-Mac grant files under `cloud_sessions/` and nothing else.
+raw IDs and never enters local graph load/save or receipt settlement. History
+uses `user_version` 1. Opening an initialized v1 file adds any missing Cloud
+tables. Files at v2 are normalized to v1. Version 0.1.268 already uses the
+same Cloud tables. An unsupported history schema makes Cloud collection back
+off before delivery. Cloud failures and retry deadlines do not change local
+delivery. Every hint, provider, send and cache admission validates current
+local identity. Identity changes close admission and drain admitted I/O
+before replacing account or device state. Startup removes the retired
+per-Mac grant files under `cloud_sessions/` and nothing else.
 
 ### Collector approval continuity
 

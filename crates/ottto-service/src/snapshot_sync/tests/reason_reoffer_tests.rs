@@ -235,7 +235,7 @@ fn old_daemon_reads_new_refusal_records_and_receipt_reason() {
             .unwrap();
     assert_eq!(rewritten.reoffer, None);
 
-    // The private receipt ring keeps the old vocabulary too.
+    // Private upload history uses the same rejection vocabulary.
     let rejection = crate::snapshot_client::SnapshotEntityRejection {
         source_session_id: "synthetic".into(),
         snapshot_fingerprint: fp(2),
