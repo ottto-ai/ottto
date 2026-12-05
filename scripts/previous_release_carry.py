@@ -109,7 +109,7 @@ mod previous_release_carry_probe_progress {
         let rows_before = rows(&path);
         let opened = {
             let _lock = crate::snapshots::CheckpointLock::acquire(&path).unwrap();
-            load_locked(&path, false, published(&path).unwrap())
+            __LOAD_LOCKED__
         };
         let error = match opened {
             Ok(_) => panic!("the previous release opened a newer writer's store"),
@@ -902,28 +902,52 @@ def check_per_file_report(report):
     return failures, summary
 
 
-# How the previous release's scan fixture begins a Claude pass. Releases up to
-# 0.1.271 pass the state directory and index path; later ones take only the
-# source. The probe saves the completed index either way.
+# Probe calls whose signature changed in the previous release's own source.
+# Each is picked from that source's signature (parameter types, not names),
+# never from a version string. Releases up to 0.1.271 take the original
+# arguments, so their probes are byte-identical to before; later ones take
+# fewer. The probes check and save the same things either way.
 BEGIN_PASS_WITH_INDEX = "scanner.begin_pass(source, &manifest.support, &manifest.index_path);"
 BEGIN_PASS_SOURCE_ONLY = "scanner.begin_pass(source);"
+LOAD_LOCKED_WITH_CUSTODY = "load_locked(&path, false, published(&path).unwrap())"
+LOAD_LOCKED_PATH_ONLY = "load_locked(&path)"
+FIXTURE = "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
+RUNTIME = "crates/ottto-service/src/snapshots/state_v2/runtime.rs"
 BEGIN_PASS_FORMS = (
-    (re.compile(r"\bfn begin_pass\(\s*&self,\s*source: SnapshotSource,\s*state_dir: &Path,"
-                r"\s*index_path: &Path,?\s*\)"), BEGIN_PASS_WITH_INDEX),
-    (re.compile(r"\bfn begin_pass\(\s*&self,\s*source: SnapshotSource,?\s*\)"),
+    (re.compile(r"\bfn begin_pass\(\s*&self,\s*\w+: SnapshotSource,\s*\w+: &Path,"
+                r"\s*\w+: &Path,?\s*\)"), BEGIN_PASS_WITH_INDEX),
+    (re.compile(r"\bfn begin_pass\(\s*&self,\s*\w+: SnapshotSource,?\s*\)"),
      BEGIN_PASS_SOURCE_ONLY),
+)
+LOAD_LOCKED_FORMS = (
+    (re.compile(r"\bfn load_locked\(\s*\w+: &Path,\s*\w+: bool,\s*\w+: bool,?\s*\)"),
+     LOAD_LOCKED_WITH_CUSTODY),
+    (re.compile(r"\bfn load_locked\(\s*\w+: &Path,?\s*\)"), LOAD_LOCKED_PATH_ONLY),
 )
 
 
-def begin_pass_call(old):
-    """The begin_pass call that matches the previous release's own fixture."""
-    fixture = old / "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
-    text = fixture.read_text() if fixture.is_file() else ""
-    found = [call for pattern, call in BEGIN_PASS_FORMS if pattern.search(text)]
+def api_call(old, relative, forms, name):
+    """The call that matches exactly one known signature in the previous source."""
+    path = old / relative
+    text = path.read_text() if path.is_file() else ""
+    found = [call for pattern, call in forms if pattern.search(text)]
     if len(found) != 1:
-        raise RuntimeError("previous-release per-file probe: E2ScanFixture::begin_pass in "
-                           f"{fixture} matches {len(found)} known signatures, expected 1")
+        raise RuntimeError(f"previous-release probe: {name} in {path} matches {len(found)} "
+                           "known signatures, expected 1")
     return found[0]
+
+
+def begin_pass_call(old):
+    return api_call(old, FIXTURE, BEGIN_PASS_FORMS, "E2ScanFixture::begin_pass")
+
+
+def load_locked_call(old):
+    return api_call(old, RUNTIME, LOAD_LOCKED_FORMS, "state_v2 load_locked")
+
+
+def progress_probe(old):
+    """The store-wide progress probe for the previous release's source."""
+    return PROGRESS_PROBE.replace("__LOAD_LOCKED__", load_locked_call(old))
 
 
 def per_file_probe(old):
@@ -1038,7 +1062,8 @@ def main():
 
             # 2. The previous release refuses both, changing no row.
             runtime = old / "crates/ottto-service/src/snapshots/state_v2/runtime.rs"
-            runtime.write_text(runtime.read_text() + PROGRESS_PROBE)
+            runtime.write_text(runtime.read_text() + progress_probe(old))
+            print(f"progress load_locked: {load_locked_call(old)}", flush=True)
             sync = old / "crates/ottto-service/src/snapshot_sync.rs"
             sync.write_text(sync.read_text() + TELEMETRY_PROBE)
         else:
