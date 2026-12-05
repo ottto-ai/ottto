@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Synthetic checks of the previous-release carry rules. Never builds or runs
 the daemon: the rows and decisions below stand in for a probe report."""
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
 
-from previous_release_carry import (FACT_PAGES_OWN_DECISION, FACT_PAGES_READ,
+from previous_release_carry import (BEGIN_PASS_SOURCE_ONLY, BEGIN_PASS_WITH_INDEX,
+                                    FACT_PAGES_OWN_DECISION, FACT_PAGES_READ,
                                     HEAD_DEBT_PARTS, HELD_DEBT_ROW_KINDS,
+                                    LOAD_LOCKED_PATH_ONLY, LOAD_LOCKED_WITH_CUSTODY,
                                     REVISION_FRAGMENT_OWNER, check_per_file_report,
-                                    decode_head, per_file_probe)
+                                    decode_head, per_file_probe, progress_probe)
 
 FILE = "/synthetic/projects/rich.jsonl"
 FILE_KEY = FILE.encode().hex()
@@ -348,6 +351,38 @@ class KeptFile(unittest.TestCase):
         self.assertIn("held after the scan", check_per_file_report(report)[0][0])
 
 
+INDEX_FIXTURE = ("    pub(crate) fn begin_pass(&self, source: SnapshotSource, state_dir: &Path, "
+                 "index_path: &Path) {\n")
+SOURCE_ONLY_FIXTURE = "    pub(crate) fn begin_pass(&self, source: SnapshotSource) {\n"
+CUSTODY_RUNTIME = ("pub(in super::super) fn load_locked(\n    path: &Path,\n    _importable: bool,\n"
+                   "    custody: bool,\n) -> Result<(ScanIndex, super::super::LoadOrigin)> {\n")
+PATH_ONLY_RUNTIME = ("pub(in super::super) fn load_locked(\n    path: &Path,\n"
+                     ") -> Result<Option<(ScanIndex, super::super::LoadOrigin)>> {\n")
+# SHA-256 of the probes main built before the signature choice (d579dd23^ = 880dda84):
+# a previous release with the original signatures must still get exactly these bytes.
+MAIN_PER_FILE_READ = "29e01d44ac54719a67c3741802ae5f37d1e2cc694ad8f32301020f14b8ea44d1"
+MAIN_PER_FILE_OWN = "8ea145a39bace764ee485eede5345407b3dcd7f1de8cf0687dd645c908430093"
+MAIN_PROGRESS = "34a44208e7062fdad4242889405448c7363ec8d9f9af2148110913e15bf9bc85"
+
+
+def write(old, relative, text):
+    path = old / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def fixture(old, text):
+    write(old, "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs", text)
+
+
+def runtime(old, text):
+    write(old, "crates/ottto-service/src/snapshots/state_v2/runtime.rs", text)
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 class Contract(unittest.TestCase):
     def test_named_exclusions(self):
         self.assertEqual(HELD_DEBT_ROW_KINDS, ("tail.revision",))
@@ -366,6 +401,7 @@ class Contract(unittest.TestCase):
     def test_probe_uses_the_previous_release_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp)
+            fixture(old, SOURCE_ONLY_FIXTURE)
             probe, classifier = per_file_probe(old)
             self.assertEqual(classifier, "read_fact_page")
             self.assertIn(FACT_PAGES_READ, probe)
@@ -376,6 +412,78 @@ class Contract(unittest.TestCase):
             self.assertEqual(classifier, "check_fact_tags")
             self.assertIn(FACT_PAGES_OWN_DECISION, probe)
             self.assertNotIn("__FACT_PAGES__", probe)
+
+    def test_probe_begins_the_pass_the_previous_release_way(self):
+        for text, call, other in ((INDEX_FIXTURE, BEGIN_PASS_WITH_INDEX, BEGIN_PASS_SOURCE_ONLY),
+                                  (SOURCE_ONLY_FIXTURE, BEGIN_PASS_SOURCE_ONLY,
+                                   BEGIN_PASS_WITH_INDEX)):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                fixture(old, text)
+                probe, _ = per_file_probe(old)
+                self.assertIn(call, probe)
+                self.assertNotIn(other, probe)
+                self.assertNotIn("__BEGIN_PASS__", probe)
+                # The completed index is still saved for the target to read.
+                self.assertEqual(probe.count(".save(&manifest.index_path)"), 2)
+
+    def test_original_signatures_build_mains_exact_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp)
+            fixture(old, INDEX_FIXTURE)
+            runtime(old, CUSTODY_RUNTIME)
+            probe, _ = per_file_probe(old)
+            self.assertEqual(digest(probe), MAIN_PER_FILE_READ)
+            write(old, "crates/ottto-service/src/snapshots/tail_source/load.rs",
+                  "pub(super) fn check_fact_tags(\n")
+            probe, _ = per_file_probe(old)
+            self.assertEqual(digest(probe), MAIN_PER_FILE_OWN)
+            self.assertEqual(digest(progress_probe(old)), MAIN_PROGRESS)
+
+    def test_progress_probe_opens_the_store_the_previous_release_way(self):
+        for text, call, other in ((CUSTODY_RUNTIME, LOAD_LOCKED_WITH_CUSTODY, LOAD_LOCKED_PATH_ONLY),
+                                  (PATH_ONLY_RUNTIME, LOAD_LOCKED_PATH_ONLY,
+                                   LOAD_LOCKED_WITH_CUSTODY)):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                runtime(old, text)
+                probe = progress_probe(old)
+                self.assertIn(call, probe)
+                self.assertNotIn(other, probe)
+                self.assertNotIn("__LOAD_LOCKED__", probe)
+                # Both refusal checks stay.
+                self.assertIn("Hold::NewerSchema", probe)
+                self.assertIn("assert!(changed.is_empty()", probe)
+
+    def test_parameter_names_do_not_decide_the_form(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp)
+            fixture(old, "    pub(crate) fn begin_pass(&self, src: SnapshotSource) {\n")
+            runtime(old, "pub(in super::super) fn load_locked(\n    p: &Path,\n    a: bool,\n"
+                         "    b: bool,\n) -> Result<(ScanIndex, LoadOrigin)> {\n")
+            probe, _ = per_file_probe(old)
+            self.assertIn(BEGIN_PASS_SOURCE_ONLY, probe)
+            self.assertIn(LOAD_LOCKED_WITH_CUSTODY, progress_probe(old))
+
+    def test_unknown_or_missing_begin_pass_fails(self):
+        for text in (None, "pub(crate) fn begin_pass(&self, source: SnapshotSource, depth: u8) {\n",
+                     INDEX_FIXTURE + SOURCE_ONLY_FIXTURE):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                if text is not None:
+                    fixture(old, text)
+                with self.assertRaises(RuntimeError):
+                    per_file_probe(old)
+
+    def test_unknown_or_missing_load_locked_fails(self):
+        for text in (None, "fn load_locked(path: &Path, custody: bool) {\n",
+                     CUSTODY_RUNTIME + PATH_ONLY_RUNTIME):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                if text is not None:
+                    runtime(old, text)
+                with self.assertRaises(RuntimeError):
+                    progress_probe(old)
 
 
 if __name__ == "__main__":
