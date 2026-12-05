@@ -546,6 +546,8 @@ fn row_checksum(h: &Header) -> Result<[u8; 16]> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::upgrade_rows::seed_published_rows_for_test;
 
 /// Controls are stored as plain serde JSON, bounded before allocation grows.
 fn control_json<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
