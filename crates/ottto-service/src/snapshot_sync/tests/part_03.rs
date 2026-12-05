@@ -664,11 +664,8 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
         record["contract_retry_claims"] = serde_json::json!(claims);
     };
     let old_rows = [(&fingerprint, 2), (&terminal_fingerprint, 0)];
-    for (name, claims) in old_rows {
-        edit_record_for_test(&index, "refusal.snapshot", name, |record| {
-            add_released_leaves(record, claims);
-        });
-    }
+    // Progress first: a direct record edit moves the store past the session,
+    // so a later progress page would need a reload.
     crate::snapshots::state_v2::edit_progress_rows_for_test(&index_path, &index, |_, _, ledger| {
         for (name, claims) in old_rows {
             add_released_leaves(
@@ -677,6 +674,11 @@ fn due_not_pending_quarantine_resends_once_and_paces_local_holds() {
             );
         }
     });
+    for (name, claims) in old_rows {
+        edit_record_for_test(&index, "refusal.snapshot", name, |record| {
+            add_released_leaves(record, claims);
+        });
+    }
 
     let namespace = progress.destination_namespace_hash.clone();
     drop(index);

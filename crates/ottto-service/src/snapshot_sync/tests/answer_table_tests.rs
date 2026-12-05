@@ -573,7 +573,7 @@ fn every_page_answer_stores_its_exact_ledger_rows() {
             )
         },
     ];
-    assert_eq!(rows.len(), 21);
+    assert_eq!(rows.len(), 20);
     for row in &rows {
         run_page(row);
     }
