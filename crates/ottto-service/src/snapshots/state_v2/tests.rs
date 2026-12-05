@@ -2145,3 +2145,4 @@ fn serial_scan_propagates_maintenance_refusal_without_consuming_custody() {
 
 #[cfg(unix)]
 mod per_file_carry;
+pub(super) mod upgrade_rows;
