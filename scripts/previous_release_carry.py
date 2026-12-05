@@ -517,7 +517,7 @@ __FACT_PAGES__
             |manifest, index| {
                 let source = SnapshotSource::ClaudeCode;
                 let scanner = E2ScanFixture::clocked_collection();
-                scanner.begin_pass(source, &manifest.support, &manifest.index_path);
+                __BEGIN_PASS__
                 let (mut index, mut scan, _) = scanner.scan(
                     std::slice::from_ref(&manifest.corpus_root),
                     &manifest.support,
@@ -902,12 +902,37 @@ def check_per_file_report(report):
     return failures, summary
 
 
+# How the previous release's scan fixture begins a Claude pass. Releases up to
+# 0.1.271 pass the state directory and index path; later ones take only the
+# source. The probe saves the completed index either way.
+BEGIN_PASS_WITH_INDEX = "scanner.begin_pass(source, &manifest.support, &manifest.index_path);"
+BEGIN_PASS_SOURCE_ONLY = "scanner.begin_pass(source);"
+BEGIN_PASS_FORMS = (
+    (re.compile(r"\bfn begin_pass\(\s*&self,\s*source: SnapshotSource,\s*state_dir: &Path,"
+                r"\s*index_path: &Path,?\s*\)"), BEGIN_PASS_WITH_INDEX),
+    (re.compile(r"\bfn begin_pass\(\s*&self,\s*source: SnapshotSource,?\s*\)"),
+     BEGIN_PASS_SOURCE_ONLY),
+)
+
+
+def begin_pass_call(old):
+    """The begin_pass call that matches the previous release's own fixture."""
+    fixture = old / "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
+    text = fixture.read_text() if fixture.is_file() else ""
+    found = [call for pattern, call in BEGIN_PASS_FORMS if pattern.search(text)]
+    if len(found) != 1:
+        raise RuntimeError("previous-release per-file probe: E2ScanFixture::begin_pass in "
+                           f"{fixture} matches {len(found)} known signatures, expected 1")
+    return found[0]
+
+
 def per_file_probe(old):
     """The probe for the previous release's source, with how it decides a hold."""
+    probe = PER_FILE_PROBE.replace("__BEGIN_PASS__", begin_pass_call(old))
     load = old / "crates/ottto-service/src/snapshots/tail_source/load.rs"
     if load.is_file() and re.search(r"\bfn check_fact_tags\b", load.read_text()):
-        return PER_FILE_PROBE.replace("__FACT_PAGES__", FACT_PAGES_OWN_DECISION), "check_fact_tags"
-    return PER_FILE_PROBE.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
+        return probe.replace("__FACT_PAGES__", FACT_PAGES_OWN_DECISION), "check_fact_tags"
+    return probe.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
 
 
 CAPABILITY = re.compile(r"\(\s*(\d+),")
@@ -1028,6 +1053,7 @@ def main():
             raise RuntimeError("previous-release per-file probe requires snapshots/tail_source.rs")
         probe, classifier = per_file_probe(old)
         print(f"per-file hold decision: the previous release's {classifier}", flush=True)
+        print(f"per-file begin_pass: {begin_pass_call(old)}", flush=True)
         tail_source.write_text(tail_source.read_text() + probe)
         old_channel = channel(old)
         if old_channel != channel(repo):

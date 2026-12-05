@@ -5,8 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from previous_release_carry import (FACT_PAGES_OWN_DECISION, FACT_PAGES_READ,
-                                    HEAD_DEBT_PARTS, HELD_DEBT_ROW_KINDS,
+from previous_release_carry import (BEGIN_PASS_SOURCE_ONLY, BEGIN_PASS_WITH_INDEX,
+                                    FACT_PAGES_OWN_DECISION, FACT_PAGES_READ,
+                                    HEAD_DEBT_PARTS, HELD_DEBT_ROW_KINDS, PER_FILE_PROBE,
                                     REVISION_FRAGMENT_OWNER, check_per_file_report,
                                     decode_head, per_file_probe)
 
@@ -348,6 +349,17 @@ class KeptFile(unittest.TestCase):
         self.assertIn("held after the scan", check_per_file_report(report)[0][0])
 
 
+INDEX_FIXTURE = ("    pub(crate) fn begin_pass(&self, source: SnapshotSource, state_dir: &Path, "
+                 "index_path: &Path) {\n")
+SOURCE_ONLY_FIXTURE = "    pub(crate) fn begin_pass(&self, source: SnapshotSource) {\n"
+
+
+def fixture(old, text):
+    path = old / "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
 class Contract(unittest.TestCase):
     def test_named_exclusions(self):
         self.assertEqual(HELD_DEBT_ROW_KINDS, ("tail.revision",))
@@ -366,6 +378,7 @@ class Contract(unittest.TestCase):
     def test_probe_uses_the_previous_release_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp)
+            fixture(old, SOURCE_ONLY_FIXTURE)
             probe, classifier = per_file_probe(old)
             self.assertEqual(classifier, "read_fact_page")
             self.assertIn(FACT_PAGES_READ, probe)
@@ -376,6 +389,38 @@ class Contract(unittest.TestCase):
             self.assertEqual(classifier, "check_fact_tags")
             self.assertIn(FACT_PAGES_OWN_DECISION, probe)
             self.assertNotIn("__FACT_PAGES__", probe)
+
+    def test_probe_begins_the_pass_the_previous_release_way(self):
+        for text, call, other in ((INDEX_FIXTURE, BEGIN_PASS_WITH_INDEX, BEGIN_PASS_SOURCE_ONLY),
+                                  (SOURCE_ONLY_FIXTURE, BEGIN_PASS_SOURCE_ONLY,
+                                   BEGIN_PASS_WITH_INDEX)):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                fixture(old, text)
+                probe, _ = per_file_probe(old)
+                self.assertIn(call, probe)
+                self.assertNotIn(other, probe)
+                self.assertNotIn("__BEGIN_PASS__", probe)
+                # The completed index is still saved for the target to read.
+                self.assertEqual(probe.count(".save(&manifest.index_path)"), 2)
+
+    def test_index_form_probe_is_the_original_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp)
+            fixture(old, INDEX_FIXTURE)
+            probe, _ = per_file_probe(old)
+            self.assertEqual(probe, PER_FILE_PROBE.replace("__BEGIN_PASS__", BEGIN_PASS_WITH_INDEX)
+                             .replace("__FACT_PAGES__", FACT_PAGES_READ))
+
+    def test_unknown_or_missing_begin_pass_fails(self):
+        for text in (None, "pub(crate) fn begin_pass(&self, source: SnapshotSource, depth: u8) {\n",
+                     INDEX_FIXTURE + SOURCE_ONLY_FIXTURE):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                if text is not None:
+                    fixture(old, text)
+                with self.assertRaises(RuntimeError):
+                    per_file_probe(old)
 
 
 if __name__ == "__main__":
