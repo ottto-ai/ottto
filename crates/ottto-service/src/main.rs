@@ -48,8 +48,8 @@ enum Command {
         json: bool,
     },
     Serve {
-        #[arg(long)]
-        socket: PathBuf,
+        #[arg(long, required = !cfg!(target_os = "macos"))]
+        socket: Option<PathBuf>,
         #[arg(long)]
         once: bool,
     },
@@ -305,6 +305,7 @@ fn main() -> Result<()> {
         Command::Serve { socket, once } => {
             #[cfg(unix)]
             {
+                let socket = socket.unwrap_or_else(ottto_core::default_socket_path);
                 // One Ottto per Mac and the app wins: a Homebrew copy steps
                 // aside before it touches any Ottto state.
                 if !once {

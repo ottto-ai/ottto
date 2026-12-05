@@ -30,5 +30,6 @@ thiserror.workspace = true
 unicode-normalization.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 security-framework.workspace = true
 security-framework-sys.workspace = true
