@@ -16,65 +16,55 @@ const REMOVAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub(super) fn install(
-    home: &Path,
     config: &LaunchAgentConfig,
     plist: &Path,
     migrate_owner: bool,
     execute: bool,
 ) -> Result<LaunchAgentInstallPlan> {
     let principal = ServiceLifecyclePrincipal::current()?;
-    install_transaction(
-        &principal.home,
-        LOCK_TIMEOUT,
-        || {
-            ottto_service::legacy_service::cleanup_legacy_services(home);
-        },
-        |lock| {
-            install_with(
-                config,
-                plist,
-                migrate_owner,
-                execute,
-                || loaded_program(lock, COMMAND_TIMEOUT),
-                |args| {
-                    let (program, rest) = args.split_first().context("empty service command")?;
-                    // Plans retain their existing CLI strings; execution uses a fixed path.
-                    anyhow::ensure!(program == "launchctl", "unexpected service command");
-                    let mut command = Command::new("/bin/launchctl");
-                    command.args(rest);
-                    let ran = lock.run(&mut command, COMMAND_TIMEOUT);
-                    // Even a failed or timed-out command may have changed the job.
-                    macos_service::invalidate_status_launchd_probe();
-                    let (status, _) = ran?;
-                    anyhow::ensure!(
-                status.success(),
-                "service lifecycle command failed ({status}); installation may be partial: {}",
-                args.join(" ")
-            );
-                    // `bootout` can return before launchd removes the job, and a
-                    // bootstrap that arrives first fails. Wait for removal.
-                    if rest.first().map(String::as_str) == Some("bootout") {
-                        wait_until_job_absent(
-                            |timeout| loaded_program(lock, timeout),
-                            REMOVAL_BUDGET,
-                            REMOVAL_POLL_INTERVAL,
-                        )?;
-                    }
-                    Ok(())
-                },
-            )
-        },
-    )
+    install_transaction(&principal.home, LOCK_TIMEOUT, |lock| {
+        install_with(
+            config,
+            plist,
+            migrate_owner,
+            execute,
+            || loaded_program(lock, COMMAND_TIMEOUT),
+            |args| {
+                let (program, rest) = args.split_first().context("empty service command")?;
+                // Plans retain their existing CLI strings; execution uses a fixed path.
+                anyhow::ensure!(program == "launchctl", "unexpected service command");
+                let mut command = Command::new("/bin/launchctl");
+                command.args(rest);
+                let ran = lock.run(&mut command, COMMAND_TIMEOUT);
+                // Even a failed or timed-out command may have changed the job.
+                macos_service::invalidate_status_launchd_probe();
+                let (status, _) = ran?;
+                anyhow::ensure!(
+                    status.success(),
+                    "service lifecycle command failed ({status}); installation may be partial: {}",
+                    args.join(" ")
+                );
+                // `bootout` can return before launchd removes the job, and a
+                // bootstrap that arrives first fails. Wait for removal.
+                if rest.first().map(String::as_str) == Some("bootout") {
+                    wait_until_job_absent(
+                        |timeout| loaded_program(lock, timeout),
+                        REMOVAL_BUDGET,
+                        REMOVAL_POLL_INTERVAL,
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    })
 }
 
 fn install_transaction<T>(
     lock_home: &Path,
     timeout: Duration,
-    cleanup: impl FnOnce(),
     install: impl FnOnce(&ServiceLifecycleTransaction) -> Result<T>,
 ) -> Result<T> {
     let lock = ServiceLifecycleTransaction::acquire(lock_home, timeout)?;
-    cleanup();
     install(&lock)
 }
 
