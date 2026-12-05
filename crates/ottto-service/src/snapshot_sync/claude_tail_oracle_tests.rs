@@ -1116,6 +1116,8 @@ fn changed_account_evidence_matches_cold_placement() {
 
 mod pause_guard_oracle_tests;
 
+mod cache_pause_counts_tests;
+
 mod subagent_twin_tests;
 
 #[path = "unkept_requeue_oracle_tests.rs"]

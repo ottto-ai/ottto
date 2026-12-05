@@ -2,12 +2,14 @@
 //! stamps its per-request `context_bucket` from, and the bucket rule itself.
 //!
 //! `cache_observations` prepares the cache-observation upload state of one
-//! item against its acknowledged predecessor.
+//! item against its acknowledged predecessor. `cache_pause_counts` sums a
+//! file's counted requests into cache pause cells.
 //!
 //! `UsageTotals` and `UsageCosts` are the token counters and exact cost picos
 //! a row accumulates, with their add, monotonic and delta rules.
 
 pub(crate) mod cache_observations;
+pub(crate) mod cache_pause_counts;
 
 use super::{usd_picos_string, SnapshotCost, SnapshotItem, SnapshotModelUsage};
 

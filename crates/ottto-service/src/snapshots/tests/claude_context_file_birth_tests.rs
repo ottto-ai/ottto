@@ -201,7 +201,7 @@ fn differing_keys(left: &SnapshotItem, right: &SnapshotItem) -> BTreeSet<String>
 }
 
 /// The rule's outputs: the context keys, the session start and, for an
-/// Admitted file, its cache rows. Usage, cost and identity never differ.
+/// Admitted file, its cache rows and pause counts. Usage, cost and identity never differ.
 fn allowed_difference() -> BTreeSet<String> {
     CONTEXT_KEYS
         .iter()
@@ -210,6 +210,7 @@ fn allowed_difference() -> BTreeSet<String> {
             "snapshot_fingerprint",
             "context_curve",
             "cache_observations",
+            "cache_pause_counts",
         ])
         .map(|key| key.to_string())
         .collect()

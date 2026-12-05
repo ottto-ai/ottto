@@ -293,6 +293,20 @@ the saved ACK head etag; an owed conflict challenge replaces that base in the
 semantic envelope after the ordinary evidence chunk rebuilds the telemetry body.
 Normal source requests retain their existing batch classes and ACK contracts.
 
+**Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
+optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
+time the item is built, from the requests the cache detector already reads, less those the money
+fold does not count (a set-aside copy or zero usage); each request is keyed by its money hour,
+model and context bucket. A cell sums the requests and tokens of one hour, model, context bucket,
+cache lifetime (from the request's own cache writes, carried forward when it wrote none, unknown
+before the first write or when it wrote both buckets), pause since the previous counted request
+(first, under 5 minutes, 5 to 60 minutes, over 60 minutes), outcome (warm, rebuilt, or other by
+the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
+previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
+Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+travels with the session's next upload that changes usage. Coverage is complete or partial, never
+silent, and the schema version changes with any counting rule.
+
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
 unchanged. Owed entities never grant an automatic rebuild or re-offer. Retries

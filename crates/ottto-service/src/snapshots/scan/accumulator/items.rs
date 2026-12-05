@@ -517,6 +517,9 @@ impl SnapshotAccumulator {
             claude_usage_occurrences: self.claude_usage_occurrences,
             request_contributions: Box::new([]),
             cache_observations: self.cache_observations,
+            // Set at the cache site of the ownership fold, never here.
+            cache_pause_counts: None,
+            claude_subagent_builtin: claude_agent_meta.built_in,
             cache_observations_state: None,
             cache_base_head_etag: None,
             cache_conflict_answer: None,
