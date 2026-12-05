@@ -1068,7 +1068,7 @@ fn retired_codex_state_only_fields_decode_and_drop() {
     assert_eq!(serde_json::to_value(&decoded).unwrap(), current);
 }
 
-/// [format] historical named and positional writers preserve appended v1 fields.
+/// [format] historical named-map writers preserve appended v1 fields.
 #[test]
 fn main_and_pre_merge_e2_indexes_keep_appended_fields() {
     // Main shipped audit progress first. The earlier `e2` writer saved a named
@@ -1115,84 +1115,26 @@ fn main_and_pre_merge_e2_indexes_keep_appended_fields() {
         } else {
             "claude_money_birth_store"
         });
-        let mut forms = vec![legacy.clone()];
-        if !earlier_e2 {
-            // The main positional schema ends at audit progress; appending `e2`
-            // must leave every already-shipped position intact.
-            forms.push(Value::Array(
-                fields[..fields.len() - 4]
-                    .iter()
-                    .map(|name| legacy[*name].clone())
-                    .collect(),
-            ));
-        }
-        for form in forms {
-            let bytes = serde_json::to_vec(&form).unwrap();
-            let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-            assert!(decoded.decode_holds.is_empty());
-            assert_sibling(&decoded);
-            assert_eq!(
-                serde_json::to_value(&decoded).unwrap(),
-                legacy,
-                "legacy writer earlier_e2={earlier_e2}"
-            );
-        }
-    }
-}
-
-const DESKTOP_INVENTORY: &str = "claude_desktop_store_inventory";
-
-#[test]
-fn desktop_inventory_keeps_existing_positional_index_slots() {
-    let mut current = serde_json::to_value(every_persisted_field_fixture()).unwrap();
-    current.as_object_mut().unwrap().remove("archives");
-    current
-        .as_object_mut()
-        .unwrap()
-        .remove("archive_deferred_alarm_count");
-    current
-        .as_object_mut()
-        .unwrap()
-        .remove("copy_prefix_last_accepted_nonce");
-    for appended in ["claude_folder_login_ledger", "tail_discovery"] {
-        current.as_object_mut().unwrap().remove(appended);
-    }
-    // Exercise the historical schema, before the appended archive slots.
-    let fields = &lenient_decode::FIELDS[..89];
-    let tombstone_slot = fields.len() - 3;
-    assert_eq!(fields[tombstone_slot], DESKTOP_INVENTORY);
-    assert_eq!(fields[tombstone_slot + 1], "claude_copy_removals");
-    assert_eq!(fields[tombstone_slot + 2], "upload_context_proof");
-    let slot = |name: &&str| current[*name].clone();
-    let shorter: Vec<Value> = fields[..tombstone_slot].iter().map(slot).collect();
-    let mut legacy = current.clone();
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("claude_copy_removals");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("upload_context_proof");
-    let mut full = shorter.clone();
-    full.push(serde_json::json!("a".repeat(64)));
-    full.push(current["claude_copy_removals"].clone());
-    full.push(current["upload_context_proof"].clone());
-    for (slots, expected) in [(shorter, &legacy), (full, &current)] {
-        let bytes = serde_json::to_vec(&Value::Array(slots)).unwrap();
+        let bytes = serde_json::to_vec(&legacy).unwrap();
         let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
+        assert!(decoded.decode_holds.is_empty());
+        assert_sibling(&decoded);
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            legacy,
+            "legacy writer earlier_e2={earlier_e2}"
+        );
     }
 }
 
-/// [format] v1 keeps main's positional slots and skips v2-only growth custody.
+/// [format] v1 skips v2-only growth custody in a named-map index.
 #[test]
-fn growth_retention_keeps_existing_positional_index_slots() {
+fn growth_retention_v2_only_key_is_skipped() {
     let current = serde_json::to_value(every_persisted_field_fixture()).unwrap();
     assert!(current.get("growth_retention").is_none());
     let fields = lenient_decode::FIELDS;
     assert_eq!(fields[85], "claude_money_birth_store");
-    assert_eq!(fields[86], DESKTOP_INVENTORY);
+    assert_eq!(fields[86], "claude_desktop_store_inventory");
     assert_eq!(fields[87], "claude_copy_removals");
     assert_eq!(fields[88], "upload_context_proof");
     assert_eq!(fields[89], "archives");
@@ -1201,53 +1143,12 @@ fn growth_retention_keeps_existing_positional_index_slots() {
     assert_eq!(fields[92], "claude_folder_login_ledger");
     assert_eq!(fields[93], "tail_discovery");
     assert_eq!(fields.len(), 94);
-    let positional = Value::Array(fields.iter().map(|name| current[*name].clone()).collect());
     let mut unknown = current.clone();
     unknown["growth_retention"] = serde_json::json!({"v2-only": {"owed": true}});
-    for form in [positional, unknown] {
-        let bytes = serde_json::to_vec(&form).unwrap();
-        let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        assert!(decoded.v2.is_none());
-        assert_eq!(serde_json::to_value(decoded).unwrap(), current);
-    }
-}
-
-#[test]
-fn copy_removals_keep_existing_positional_index_slots() {
-    let mut current = serde_json::to_value(every_persisted_field_fixture()).unwrap();
-    current.as_object_mut().unwrap().remove("archives");
-    current
-        .as_object_mut()
-        .unwrap()
-        .remove("archive_deferred_alarm_count");
-    current
-        .as_object_mut()
-        .unwrap()
-        .remove("copy_prefix_last_accepted_nonce");
-    for appended in ["claude_folder_login_ledger", "tail_discovery"] {
-        current.as_object_mut().unwrap().remove(appended);
-    }
-    let mut legacy = current.clone();
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("claude_copy_removals");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("upload_context_proof");
-    // Exercise the historical schema, before the appended archive slots.
-    let fields = &lenient_decode::FIELDS[..89];
-    assert_eq!(fields[fields.len() - 2], "claude_copy_removals");
-    assert_eq!(fields.last(), Some(&"upload_context_proof"));
-    for (expected, slots) in [(&legacy, &fields[..fields.len() - 2]), (&current, fields)] {
-        let bytes = serde_json::to_vec(&Value::Array(
-            slots.iter().map(|name| expected[*name].clone()).collect(),
-        ))
-        .unwrap();
-        let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), *expected);
-    }
+    let bytes = serde_json::to_vec(&unknown).unwrap();
+    let decoded: ScanIndex = serde_json::from_slice(&bytes).unwrap();
+    assert!(decoded.v2.is_none());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), current);
 }
 
 #[test]
@@ -2204,7 +2105,7 @@ fn legacy_nested_positional_traversal_counts_keep_their_original_slots() {
     }
 }
 
-// Pin every positional slot, including the decode-and-drop inventory tombstone.
+// Pin every accepted presence name and its order, including retired names.
 #[test]
 fn scan_index_full_positional_field_order_is_pinned() {
     assert_eq!(
@@ -2212,18 +2113,18 @@ fn scan_index_full_positional_field_order_is_pinned() {
         &[
             "schema_version",
             "generation",
-            "upload_context_fingerprint", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+            "upload_context_fingerprint", // TOMBSTONE: retired; the name stays accepted in stored field presence.
             "files",
             "session_account_bindings",
             "terminal_jsonl_dispositions",
             "known_configured_scan_roots",
             "legacy_unresolved_root_file_witnesses",
-            "codex_state_only_snapshot_fingerprints", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-            "codex_state_only_blocked_session_ids", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-            "codex_state_only_blocked_by_file", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-            "codex_state_only_blocked_unattributed", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-            "codex_state_only_blocked_legacy", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-            "codex_state_only_blocked_attributed", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+            "codex_state_only_snapshot_fingerprints", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+            "codex_state_only_blocked_session_ids", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+            "codex_state_only_blocked_by_file", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+            "codex_state_only_blocked_unattributed", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+            "codex_state_only_blocked_legacy", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+            "codex_state_only_blocked_attributed", // TOMBSTONE: retired; the name stays accepted in stored field presence.
             "codex_parent_ownership_refs",
             "codex_parent_ownership_ledgers",
             "codex_parent_side_requests",
@@ -2260,7 +2161,7 @@ fn scan_index_full_positional_field_order_is_pinned() {
             "claude_desktop_store_sweep_had_errors",
             "claude_desktop_identity_census_complete",
             "claude_desktop_lineage_census_complete",
-            "claude_desktop_census_witness", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+            "claude_desktop_census_witness", // TOMBSTONE: retired; the name stays accepted in stored field presence.
             "claude_desktop_store_retry_attempt",
             "claude_desktop_store_retry_not_before_unix_seconds",
             "resume_after_path",
@@ -2291,7 +2192,7 @@ fn scan_index_full_positional_field_order_is_pinned() {
             "accepted_rebuild_pending_since_unix_seconds",
             "accepted_rebuild_last_alarm_unix_seconds",
             "codex_counting_tombstones",
-            "reread_guard", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+            "reread_guard", // TOMBSTONE: retired; the name stays accepted in stored field presence.
             "codex_counting_evicted_legacy",
             "upload_ack_retirement_handoff",
             "held_audit_progress",
@@ -2302,7 +2203,7 @@ fn scan_index_full_positional_field_order_is_pinned() {
             "archives",
             "archive_deferred_alarm_count",
             "copy_prefix_last_accepted_nonce",
-            "claude_folder_login_ledger", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+            "claude_folder_login_ledger", // TOMBSTONE: retired; the name stays accepted in stored field presence.
             "tail_discovery",
         ]
     );

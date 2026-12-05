@@ -6,41 +6,30 @@
 //! order; the heap walk sums monotonically, so its order is not observable.
 use super::*;
 
-/// `field => Group (codec [Members]) [owned kinds] heap`. Codecs:
-/// `control`/`misc`/`map`/`scalar` are generated, `hook` is hand code, and
-/// `runtime`/`retired none` are never stored or read; hydrate names an
+/// `field => Group (codec [Members]) [owned kinds] heap`, in two blocks.
+/// Codecs: `control`/`misc`/`map`/`scalar` are generated, `hook` is hand code,
+/// and `runtime`/`retired none` are never stored or read; hydrate names an
 /// earlier store's retired rows and the next save removes them.
-/// The trailing `own`/`side` heap marker is kept in the table but no longer
-/// read: no per-category retained-heap walk remains. The heap bound visits every
-/// field, so adding or deleting a ScanIndex slot fails to compile until its
-/// entry is chosen here.
+/// The first block lists every ScanIndex field. The second lists field-less
+/// kinds: its first column is a label (the retired slot's old name), not a
+/// field. `each` and `heap` read the first block, `fieldless` the second, and
+/// `owned`/`layouts` both. The trailing `own`/`side` heap marker is kept in the
+/// table but no longer read: no per-category retained-heap walk remains. The
+/// heap bound visits every field, so adding or deleting a ScanIndex slot fails
+/// to compile until its entry is chosen in the first block.
 macro_rules! scan_index_fields {
     (each $m:ident) => { scan_index_fields! { @list [each $m] } };
+    (fieldless $m:ident) => { scan_index_fields! { @list [fieldless $m] } };
     (heap) => { scan_index_fields! { @list [heap] } };
     (owned) => { scan_index_fields! { @list [owned] } };
     (layouts) => { scan_index_fields! { @list [layouts] } };
     (@list $ctx:tt) => {
-        scan_index_fields! { @apply $ctx
+        scan_index_fields! { @apply $ctx {
             schema_version => Misc (control) [] side,
             generation => Misc (control) [] side,
             known_configured_scan_roots => Misc (misc Set) ["v1_field.known_configured_scan_roots" => 1] side,
             legacy_unresolved_root_file_witnesses => Misc (misc Set) ["v1_field.legacy_unresolved_root_file_witnesses" => 1] side,
-            codex_parent_ownership_refs => Misc (retired none) ["v1_field.codex_parent_ownership_refs" => 1] side,
-            codex_parent_ownership_ledgers => Misc (retired none) ["v1_field.codex_parent_ownership_ledgers" => 1] side,
-            codex_parent_side_requests => Misc (retired none) ["v1_field.codex_parent_side_requests" => 1] side,
-            codex_parent_side => Misc (retired none) ["v1_field.codex_parent_side" => 1] side,
-            codex_parent_side_generation => Misc (retired none) ["v1_field.codex_parent_side_generation" => 1] side,
-            codex_parent_proof_wrap_epoch => Misc (retired none) ["v1_field.codex_parent_proof_wrap_epoch" => 1] side,
-            codex_parent_prefix_proofs => Misc (retired none) ["v1_field.codex_parent_prefix_proofs" => 1] side,
-            codex_parent_proof_cursor => Misc (retired none) ["v1_field.codex_parent_proof_cursor" => 1] side,
-            codex_parent_side_cursor => Misc (retired none) ["v1_field.codex_parent_side_cursor" => 1] side,
-            codex_parent_proof_seq => Misc (retired none) ["v1_field.codex_parent_proof_seq" => 1] side,
-            codex_proof_index_incarnation => Misc (retired none) ["v1_field.codex_proof_index_incarnation" => 1] side,
-            retired_claude_duplicate_fence_rearm_attempt => Misc (retired none) ["scan_state.claude_duplicate_fence_rearm_attempt" => 1] side,
-            retired_claude_duplicate_fence_next_full_rearm_unix_seconds => Misc (retired none) ["scan_state.claude_duplicate_fence_next_full_rearm_unix_seconds" => 1] side,
-            retired_claude_full_rearm_progress => Misc (retired none) ["scan_state.claude_full_rearm_progress" => 1] side,
             claude_request_identity_contract => Misc (misc Field) ["setting.claude_request_identity_contract" => 1] side,
-            retired_claude_request_identity_contract_changed => Misc (retired none) ["setting.claude_request_identity_contract_changed" => 1] side,
             claude_desktop_store_cursor => Misc (misc Field) ["v1_field.claude_desktop_store_cursor" => 1] side,
             claude_desktop_store_upper_bound => Misc (misc Field) ["v1_field.claude_desktop_store_upper_bound" => 1] side,
             claude_desktop_store_sweep_had_errors => Misc (misc Field) ["v1_field.claude_desktop_store_sweep_had_errors" => 1] side,
@@ -54,7 +43,6 @@ macro_rules! scan_index_fields {
             bounded_sweep_had_unsettled_upload => Misc (misc Field) ["scan_state.bounded_sweep_had_unsettled_upload" => 1] side,
             bounded_sweep_unsettled_causes => Misc (misc Field) ["scan_state.bounded_sweep_unsettled_causes" => 1] side,
             traversal => Misc (misc Field) ["scan_state.traversal" => 1] side,
-            retired_claude_stale_family_carry => Misc (retired none) ["scan_state.claude_stale_family_carry" => 1] side,
             scan_residue_witness => Misc (misc Field) ["scan_state.scan_residue_witness" => 1] side,
             historical_replay_generation => Misc (misc Field) ["setting.historical_replay_generation" => 1] side,
             accepted_snapshot_fingerprints => Misc (misc Set) ["accepted.entity" => 1] side,
@@ -72,18 +60,12 @@ macro_rules! scan_index_fields {
             accepted_rebuild_pending_since_unix_seconds => Misc (misc Field) ["v1_field.accepted_rebuild_pending_since_unix_seconds" => 1] side,
             accepted_rebuild_last_alarm_unix_seconds => Misc (misc Field) ["v1_field.accepted_rebuild_last_alarm_unix_seconds" => 1] side,
             upload_ack_retirement_handoff => Misc (misc Field) ["accepted.ack_handoff" => 1] side,
-            retired_codex_counting_tombstones => Misc (retired none) ["v1_field.codex_counting_tombstones" => 1] side,
-            retired_codex_counting_evicted_legacy => Misc (retired none) ["v1_field.codex_counting_evicted_legacy" => 1] side,
-            retired_held_audit_progress => Misc (retired none) ["scan_state.held_audit_progress" => 1] side,
             claude_money_birth_store => Misc (misc Field) ["v1_field.birth_store" => 1] side,
             claude_desktop_store_inventory => Misc (misc Field) ["v1_field.claude_desktop_store_inventory" => 1] side,
             deleted_holders => Misc (runtime none) [] side,
             claude_copy_removals => Misc (misc Field) ["v1_field.claude_copy_removals" => 1] side,
             // Its stamps are one row per entity, as accepted.entity (layout 6).
             upload_context_proof => Misc (misc Field) ["v1_field.upload_context_proof" => 2, "proof.upload_context" => 6, "proof.request_contribution" => 8] side,
-            // Accepted for retirement by the next committed graph save.
-            retired_archives => Misc (retired none) ["v1_field.archives" => 2] side,
-            retired_archive_deferred_alarm_count => Misc (retired none) ["v1_field.archive_deferred_alarm_count" => 2] side,
             decode_holds => Misc (hook none) ["v1_field.repair_provenance" => 1, "raw_hold.files" => 1, "raw_hold.growth_retention" => 1, "raw_hold.claude_usage_family_witnesses" => 1, "raw_hold.claude_usage_authority_quarantine" => 1, "raw_hold.quarantined_snapshot_fingerprints" => 1] side,
             files => Files (map) ["file.progress" => 1] own,
             terminal_jsonl_dispositions => Files (map) ["file.terminal" => 1] side,
@@ -92,25 +74,11 @@ macro_rules! scan_index_fields {
             claude_desktop_title_files => Files (map) ["v1_field.claude_desktop_title_files" => 1] side,
             confirmed_empty_files => Files (hook) ["file.confirmed_empty" => 1] side,
             v2 => Files (hook none) ["file.growth_retention" => 1] own,
-            // Retired, but keeps its group: removing a row releases its shared
-            // request sets through the group's reference extractor. An earlier
-            // store's raw holds of the field retire with it.
-            retired_claude_usage_family_pending => Accounts (retired none) ["usage.pending" => 1, "raw_hold.claude_usage_family_pending" => 1] side,
-            retired_claude_account_family_witnesses => Accounts (retired none) ["proof.account" => 1, "raw_hold.claude_account_family_witnesses" => 1] side,
             claude_usage_family_witnesses => Accounts (map) ["proof.usage" => 1] side,
             claude_usage_authority_quarantine => Accounts (map) ["refusal.authority" => 1] side,
             claude_account_deferred_holds => Accounts (map) ["proof.deferred_account" => 1] side,
             session_account_bindings => Accounts (map) ["setting.binding" => 1] side,
-            retired_claude_account_family_pending => Accounts (retired none) ["account_window" => 1, "account.current" => 1, "account.absent_members" => 1, "raw_hold.claude_account_family_pending" => 1] side,
             claude_request_census => Census (hook) ["file.census" => 1] own,
-            retired_family_requests => Census (retired none) ["family.requests" => 1] side,
-            retired_claude_retired_family_tombstones => Census (retired none) ["tombstone.claude_retired_family_tombstones" => 1] side,
-            retired_claude_duplicate_request_owners => Census (retired none) ["v1_field.duplicate_owners" => 1] side,
-            retired_claude_owned_start_census => Census (retired none) ["proof.owned_start" => 1] side,
-            retired_claude_request_census_shadow => Census (hook none) ["v1_field.census_shadow" => 1] side,
-            retired_claude_duplicate_request_witness_overflowed => Census (retired none) ["setting.claude_duplicate_request_witness_overflowed" => 1] side,
-            retired_claude_retired_family_tombstones_initialized => Census (retired none) ["setting.claude_retired_family_tombstones_initialized" => 1] side,
-            retired_claude_retired_family_tombstones_uncertain => Census (retired none) ["setting.claude_retired_family_tombstones_uncertain" => 1] side,
             withheld_memo => Accounts (runtime none) [] side,
             active_quarantine_witness => Misc (runtime none) [] side,
             active_upload_context_fingerprint => Files (runtime none) [] side,
@@ -123,21 +91,6 @@ macro_rules! scan_index_fields {
             head_conflict_sessions => Misc (runtime none) [] side,
             refusal_exposure => Misc (runtime none) [] side,
             reason_reoffer_cooldowns => Misc (runtime none) [] side,
-            retired_reread_guard => Misc (retired none) [] side,
-            // Retired: an earlier store's rows are accepted on load and purged by the next save.
-            retired_upload_context_fingerprint => Misc (retired none) ["setting.upload_context_fingerprint" => 1] side,
-            retired_context_curve_capability_enabled => Misc (retired none) [] side,
-            retired_context_curve_replay_epoch => Misc (retired none) [] side,
-            retired_completed_context_curve_replay_generation => Misc (retired none) [] side,
-            // Retired: an earlier store's rows are accepted on load and purged by the next save.
-            retired_claude_desktop_census_witness => Misc (retired none) ["v1_field.claude_desktop_census_witness" => 1] side,
-            // An earlier store's rows stay accepted and are never read or written.
-            retired_codex_state_only_snapshot_fingerprints => Misc (retired none) ["v1_field.codex_state_only_snapshot_fingerprints" => 1] side,
-            retired_codex_state_only_blocked_session_ids => Misc (retired none) ["v1_field.codex_state_only_blocked_session_ids" => 1] side,
-            retired_codex_state_only_blocked_by_file => Misc (retired none) ["v1_field.codex_state_only_blocked_by_file" => 1] side,
-            retired_codex_state_only_blocked_unattributed => Misc (retired none) ["v1_field.codex_state_only_blocked_unattributed" => 1] side,
-            retired_codex_state_only_blocked_legacy => Misc (retired none) ["v1_field.codex_state_only_blocked_legacy" => 1] side,
-            retired_codex_state_only_blocked_attributed => Misc (retired none) ["v1_field.codex_state_only_blocked_attributed" => 1] side,
             claude_no_list_policy => Misc (runtime none) [] side,
             claude_history_emission => Misc (runtime none) [] side,
             first_read_pending => Misc (runtime none) [] side,
@@ -146,22 +99,71 @@ macro_rules! scan_index_fields {
             backfill_cutoff_nanos => Misc (runtime none) [] side,
             copy_prefix_base_upload_context => Misc (runtime none) [] side,
             copy_prefix_last_accepted_nonce => Misc (misc Field) ["setting.copy_prefix_last_accepted_nonce" => 3] side,
-            // An earlier store's row stays accepted and is never read or written.
-            retired_claude_folder_login_ledger => Misc (retired none) ["v1_field.claude_folder_login_ledger" => 5] side,
             tail_discovery => Misc (misc Field) ["scan_state.tail_discovery" => 5] side,
-        }
+        } {
+            // Field-less kinds: no ScanIndex slot; the label names the retired
+            // slot. `retired none`: an earlier store's rows are accepted, never
+            // read, and removed by the next save. `hook none`: hand code owns the row.
+            codex_parent_ownership_refs => Misc (retired none) ["v1_field.codex_parent_ownership_refs" => 1] side,
+            codex_parent_ownership_ledgers => Misc (retired none) ["v1_field.codex_parent_ownership_ledgers" => 1] side,
+            codex_parent_side_requests => Misc (retired none) ["v1_field.codex_parent_side_requests" => 1] side,
+            codex_parent_side => Misc (retired none) ["v1_field.codex_parent_side" => 1] side,
+            codex_parent_side_generation => Misc (retired none) ["v1_field.codex_parent_side_generation" => 1] side,
+            codex_parent_proof_wrap_epoch => Misc (retired none) ["v1_field.codex_parent_proof_wrap_epoch" => 1] side,
+            codex_parent_prefix_proofs => Misc (retired none) ["v1_field.codex_parent_prefix_proofs" => 1] side,
+            codex_parent_proof_cursor => Misc (retired none) ["v1_field.codex_parent_proof_cursor" => 1] side,
+            codex_parent_side_cursor => Misc (retired none) ["v1_field.codex_parent_side_cursor" => 1] side,
+            codex_parent_proof_seq => Misc (retired none) ["v1_field.codex_parent_proof_seq" => 1] side,
+            codex_proof_index_incarnation => Misc (retired none) ["v1_field.codex_proof_index_incarnation" => 1] side,
+            retired_claude_duplicate_fence_rearm_attempt => Misc (retired none) ["scan_state.claude_duplicate_fence_rearm_attempt" => 1] side,
+            retired_claude_duplicate_fence_next_full_rearm_unix_seconds => Misc (retired none) ["scan_state.claude_duplicate_fence_next_full_rearm_unix_seconds" => 1] side,
+            retired_claude_full_rearm_progress => Misc (retired none) ["scan_state.claude_full_rearm_progress" => 1] side,
+            retired_claude_request_identity_contract_changed => Misc (retired none) ["setting.claude_request_identity_contract_changed" => 1] side,
+            retired_claude_stale_family_carry => Misc (retired none) ["scan_state.claude_stale_family_carry" => 1] side,
+            retired_codex_counting_tombstones => Misc (retired none) ["v1_field.codex_counting_tombstones" => 1] side,
+            retired_codex_counting_evicted_legacy => Misc (retired none) ["v1_field.codex_counting_evicted_legacy" => 1] side,
+            retired_held_audit_progress => Misc (retired none) ["scan_state.held_audit_progress" => 1] side,
+            retired_archives => Misc (retired none) ["v1_field.archives" => 2] side,
+            retired_archive_deferred_alarm_count => Misc (retired none) ["v1_field.archive_deferred_alarm_count" => 2] side,
+            // Retired, but keeps its group: removing a row releases its shared
+            // request sets through the group's reference extractor. An earlier
+            // store's raw holds of the field retire with it.
+            retired_claude_usage_family_pending => Accounts (retired none) ["usage.pending" => 1, "raw_hold.claude_usage_family_pending" => 1] side,
+            retired_claude_account_family_witnesses => Accounts (retired none) ["proof.account" => 1, "raw_hold.claude_account_family_witnesses" => 1] side,
+            retired_claude_account_family_pending => Accounts (retired none) ["account_window" => 1, "account.current" => 1, "account.absent_members" => 1, "raw_hold.claude_account_family_pending" => 1] side,
+            retired_family_requests => Census (retired none) ["family.requests" => 1] side,
+            retired_claude_retired_family_tombstones => Census (retired none) ["tombstone.claude_retired_family_tombstones" => 1] side,
+            retired_claude_duplicate_request_owners => Census (retired none) ["v1_field.duplicate_owners" => 1] side,
+            retired_claude_owned_start_census => Census (retired none) ["proof.owned_start" => 1] side,
+            retired_claude_request_census_shadow => Census (hook none) ["v1_field.census_shadow" => 1] side,
+            retired_claude_duplicate_request_witness_overflowed => Census (retired none) ["setting.claude_duplicate_request_witness_overflowed" => 1] side,
+            retired_claude_retired_family_tombstones_initialized => Census (retired none) ["setting.claude_retired_family_tombstones_initialized" => 1] side,
+            retired_claude_retired_family_tombstones_uncertain => Census (retired none) ["setting.claude_retired_family_tombstones_uncertain" => 1] side,
+            retired_upload_context_fingerprint => Misc (retired none) ["setting.upload_context_fingerprint" => 1] side,
+            retired_claude_desktop_census_witness => Misc (retired none) ["v1_field.claude_desktop_census_witness" => 1] side,
+            retired_codex_state_only_snapshot_fingerprints => Misc (retired none) ["v1_field.codex_state_only_snapshot_fingerprints" => 1] side,
+            retired_codex_state_only_blocked_session_ids => Misc (retired none) ["v1_field.codex_state_only_blocked_session_ids" => 1] side,
+            retired_codex_state_only_blocked_by_file => Misc (retired none) ["v1_field.codex_state_only_blocked_by_file" => 1] side,
+            retired_codex_state_only_blocked_unattributed => Misc (retired none) ["v1_field.codex_state_only_blocked_unattributed" => 1] side,
+            retired_codex_state_only_blocked_legacy => Misc (retired none) ["v1_field.codex_state_only_blocked_legacy" => 1] side,
+            retired_codex_state_only_blocked_attributed => Misc (retired none) ["v1_field.codex_state_only_blocked_attributed" => 1] side,
+            retired_claude_folder_login_ledger => Misc (retired none) ["v1_field.claude_folder_login_ledger" => 5] side,
+        } }
     };
-    (@apply [each $m:ident] $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)*) => {
+    (@apply [each $m:ident] { $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)* } $fieldless:tt) => {
         $($m!($f, $g, $store, [$($kind),*], $heap);)*
     };
-    (@apply [heap] $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)*) => {
+    (@apply [fieldless $m:ident] $fields:tt { $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)* }) => {
+        $($m!($f, $g, $store, [$($kind),*], $heap);)*
+    };
+    (@apply [heap] { $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)* } $fieldless:tt) => {
         crate::heap_layout_bound::fields!(ScanIndex; $($f),*);
     };
-    (@apply [layouts] $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)*) => {
-        &[$($(($kind, stringify!($f), $introduced),)*)*]
+    (@apply [layouts] { $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)* } { $($r:ident => $rg:ident $rstore:tt [$($rkind:literal => $rintroduced:literal),*] $rheap:ident,)* }) => {
+        &[$($(($kind, stringify!($f), $introduced),)*)* $($(($rkind, stringify!($r), $rintroduced),)*)*]
     };
-    (@apply [owned] $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)*) => {
-        &[$($(($kind, Group::$g),)*)*]
+    (@apply [owned] { $($f:ident => $g:ident $store:tt [$($kind:literal => $introduced:literal),*] $heap:ident,)* } { $($r:ident => $rg:ident $rstore:tt [$($rkind:literal => $rintroduced:literal),*] $rheap:ident,)* }) => {
+        &[$($(($kind, Group::$g),)*)* $($(($rkind, Group::$rg),)*)*]
     };
 }
 pub(super) use scan_index_fields;
@@ -284,7 +286,7 @@ pub(super) fn retired(kind: &str) -> bool {
         };
         ($($t:tt)*) => {};
     }
-    scan_index_fields!(each retired);
+    scan_index_fields!(fieldless retired);
     false
 }
 #[cfg(test)]
