@@ -1,6 +1,5 @@
 //! Physical member rows for cold-open fixtures.
 use super::super::*;
-use serde_json::value::RawValue;
 
 /// Add literal members to a published kind in one storage transaction.
 /// The mapper gives shared request sets the same encoding and custody as a
@@ -18,8 +17,8 @@ pub(crate) fn seed_published_rows_for_test(index: &ScanIndex, kind: &str, rows: 
         for &(name, json) in rows {
             let key = mapper::key(kind, name, 1).unwrap();
             assert!(tx.get(&key).unwrap().is_none(), "duplicate fixture member");
-            let value: &RawValue = serde_json::from_str(json).unwrap();
-            mapper::put(&mut tx, &key, value).unwrap();
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            mapper::put(&mut tx, &key, &value).unwrap();
         }
         mapper::put(&mut tx, &manifest, &(count + rows.len())).unwrap();
         assert_eq!(
