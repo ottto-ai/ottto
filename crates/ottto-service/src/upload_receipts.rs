@@ -21,9 +21,6 @@ use crate::snapshots::{SnapshotBatchRequest, SnapshotItem};
 
 /// Most receipts one `ottto receipts` page returns.
 pub const UPLOAD_RECEIPT_PAGE_SIZE: usize = 500;
-/// The ring file earlier releases kept; now only imported once, then removed.
-const UPLOAD_RECEIPTS_FILENAME: &str = "snapshot_upload_receipts.json";
-const UPLOAD_RECEIPTS_DISK_SCHEMA_VERSION: u16 = 1;
 const UPLOAD_RECEIPTS_RESPONSE_SCHEMA: &str = "ottto.upload_receipts.v1";
 const ID_PREFIX_LEN: usize = 12;
 const MAX_SERVER_REQUEST_ID_LEN: usize = 128;
@@ -85,12 +82,10 @@ pub(crate) fn sample_pager_writes() {
         history.iter().for_each(Store::sample_pager_writes);
     }
 }
-static CORRUPTION_LOGGED: AtomicBool = AtomicBool::new(false);
 static APPEND_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 /// History rows this process could not write (open, lock or write failure),
 /// shown as `history_rows_not_written` by `ottto receipts --json`.
 static HISTORY_ROWS_NOT_WRITTEN: AtomicU64 = AtomicU64::new(0);
-static IMPORT_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static DEFERRED: RefCell<Option<Vec<(PathBuf, Encoded)>>> = const { RefCell::new(None) };
@@ -100,23 +95,6 @@ thread_local! {
     /// This thread's share of the process count, so a test can assert it
     /// exactly while other tests run.
     static ROWS_NOT_WRITTEN_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// The legacy ring, each row left as its borrowed JSON text so no row is
-/// decoded into a generic value tree.
-#[derive(Debug, Deserialize)]
-struct RingFile<'a> {
-    schema_version: u16,
-    #[serde(borrow)]
-    receipts: Vec<&'a serde_json::value::RawValue>,
-}
-
-/// The private part of one ring row. Decoded apart from the public part so
-/// that unknown fields are skipped, never buffered (as `flatten` would).
-#[derive(Debug, Deserialize)]
-struct RingEvidence {
-    #[serde(default)]
-    validated_evidence: Option<ValidatedReceiptEvidence>,
 }
 
 // Internal disk fields never enter the public protocol DTO or diagnostics reader.
@@ -562,11 +540,6 @@ pub struct UploadReceiptContext {
     pub account_binding: Option<LocalAccountState>,
 }
 
-/// The ring file earlier releases wrote; read only by the one-time import.
-pub fn upload_receipts_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(UPLOAD_RECEIPTS_FILENAME)
-}
-
 pub(crate) fn upload_history_path(state_dir: &Path) -> PathBuf {
     Store::path(&state_dir.join("snapshots"))
 }
@@ -940,9 +913,8 @@ fn append_now(state_dir: &Path, row: &Encoded) -> Result<()> {
     Ok(())
 }
 
-/// Run `f` on the history writer for `state_dir`, opening it (and importing
-/// any ring file) first. Without `create`, a support directory with neither a
-/// history nor a ring file is reported as empty and nothing is created.
+/// Run `f` on the history writer for `state_dir`, opening it if needed.
+/// Without `create`, missing SQLite history is reported as empty.
 fn with_history<T>(
     state_dir: &Path,
     create: bool,
@@ -960,7 +932,7 @@ fn with_history<T>(
         *history = None;
     }
     if history.is_none() {
-        if !create && !path.exists() && !upload_receipts_path(state_dir).exists() {
+        if !create && !path.exists() {
             return Ok(None);
         }
         *history = Some(open_history(state_dir)?);
@@ -1017,70 +989,7 @@ fn open_history(state_dir: &Path) -> Result<Store> {
         .recursive(true)
         .mode(0o700)
         .create(&snapshots)?;
-    let mut store = Store::open(&Store::path(&snapshots))?;
-    // A failed import keeps the ring file for the next open, so no row is
-    // lost and nothing is counted as not written.
-    if import_ring(state_dir, &mut store).is_err()
-        && !IMPORT_FAILURE_LOGGED.swap(true, Ordering::Relaxed)
-    {
-        eprintln!("ottto-service: snapshot upload receipt ring import failed; kept for retry");
-    }
-    Ok(store)
-}
-
-/// Import every row of the legacy ring file, oldest first, in one
-/// transaction, then remove the file. Rows an earlier import of the same file
-/// stored are skipped. A failure keeps the file for the next open.
-fn import_ring(state_dir: &Path, store: &mut Store) -> Result<()> {
-    let path = upload_receipts_path(state_dir);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(metadata.is_file(), "upload_receipt_ring_unimportable");
-    // Peak memory is the file (the old writers kept it under 4 MiB) plus the
-    // encoded rows: each row is decoded typed from its own bytes, encoded,
-    // and dropped.
-    let bytes = std::fs::read(&path).context("read upload receipt ring")?;
-    let ring = match serde_json::from_slice::<RingFile<'_>>(&bytes) {
-        Ok(ring) if ring.schema_version == UPLOAD_RECEIPTS_DISK_SCHEMA_VERSION => ring,
-        Ok(_) | Err(_) => {
-            quarantine_corrupt_file(&path);
-            return Ok(());
-        }
-    };
-    let mut rows = Vec::with_capacity(ring.receipts.len());
-    for raw in ring.receipts {
-        // One undecodable row quarantines the whole file, like a bad file.
-        let (Ok(public), Ok(private)) = (
-            serde_json::from_str::<UploadReceiptV1>(raw.get()),
-            serde_json::from_str::<RingEvidence>(raw.get()),
-        ) else {
-            quarantine_corrupt_file(&path);
-            return Ok(());
-        };
-        let entity_count = private
-            .validated_evidence
-            .as_ref()
-            .map(|evidence| evidence.total_entities)
-            .unwrap_or(
-                public.accepted_entities.len()
-                    + public.unchanged_entities.len()
-                    + public.conflict_entities.len()
-                    + public.rejected_entities.len(),
-            );
-        rows.push(encode(
-            &PersistedReceipt {
-                public,
-                validated_evidence: private.validated_evidence,
-            },
-            entity_count as u64,
-        )?);
-    }
-    store.import_ring(&rows)?;
-    std::fs::remove_file(&path)?;
-    Ok(())
+    Store::open(&Store::path(&snapshots))
 }
 
 fn encode(receipt: &PersistedReceipt, entity_count: u64) -> Result<Encoded> {
@@ -1098,17 +1007,6 @@ fn encode(receipt: &PersistedReceipt, entity_count: u64) -> Result<Encoded> {
 
 fn clamp_ns(ns: i128) -> i64 {
     ns.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
-fn quarantine_corrupt_file(path: &Path) {
-    let suffix = OffsetDateTime::now_utc().unix_timestamp_nanos();
-    let quarantine = path.with_extension(format!("json.corrupt.{suffix}"));
-    let _ = std::fs::rename(path, quarantine);
-    if !CORRUPTION_LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "ottto-service: corrupt snapshot upload receipt ring was quarantined; it was not imported"
-        );
-    }
 }
 
 /// Every stored private row, oldest first, for tests that inspect evidence.
@@ -1226,6 +1124,8 @@ fn now_rfc3339() -> String {
 
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+pub(crate) use history_tests::LEGACY_RECEIPT_JSON;
 
 #[cfg(test)]
 mod tests {
@@ -1543,7 +1443,7 @@ mod tests {
             failure.rejection_usage.as_ref().unwrap().reason,
             RejectedUsageReason::UsageAccountingAuthorityDowngrade
         );
-        // Internal extension is optional: old ring rows decode with no invented evidence.
+        // Older v1 history rows may omit this private field.
         let mut old = serde_json::to_value(failure).unwrap();
         old.as_object_mut().unwrap().remove("rejection_usage");
         let old: ValidatedReceiptEntity = serde_json::from_value(old).unwrap();
@@ -1631,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn private_proof_truncation_and_old_ring_rows_remain_readable() {
+    fn private_proof_truncation_is_preserved_in_history() {
         let dir = temp_dir();
         let mut request = proof_request("codex", false);
         let first = request.snapshots[0].clone();
@@ -1671,18 +1571,6 @@ mod tests {
         assert_eq!(stored[0]["accepted_entities"].as_array().unwrap().len(), 50);
         assert_eq!(stored[0]["validated_evidence"]["total_entities"], 51);
         assert_eq!(super::history_tests::entity_counts(&dir), vec![51]);
-        // A ring row written before private evidence existed imports as is.
-        let old = read(&dir, 1, None, None).unwrap().receipts.remove(0);
-        let other = temp_dir();
-        std::fs::write(
-            upload_receipts_path(&other),
-            serde_json::to_vec(&serde_json::json!({"schema_version":1,"receipts":[old]})).unwrap(),
-        )
-        .unwrap();
-        let migrated = private_rows_for_test(&other);
-        assert!(migrated[0].get("validated_evidence").is_none());
-        assert_eq!(read(&other, 1, None, None).unwrap().receipts[0], old);
-        assert!(!upload_receipts_path(&other).exists());
     }
 
     #[test]
@@ -1755,21 +1643,6 @@ mod tests {
         let codex = read(&dir, 500, None, Some(SourceKind::Codex)).unwrap();
         assert_eq!(codex.receipts.len(), 500);
         assert_eq!(codex.receipts[0].batch_item_count, 499);
-    }
-
-    #[test]
-    fn corrupt_ring_is_quarantined_and_recovers_on_append() {
-        let dir = temp_dir();
-        std::fs::write(upload_receipts_path(&dir), b"not json").unwrap();
-        let empty = read(&dir, 50, None, None).unwrap();
-        assert!(empty.receipts.is_empty());
-        assert!(std::fs::read_dir(&dir).unwrap().any(|entry| entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains(".corrupt.")));
-        append_transport_error(&dir, SourceKind::Pi, 3).unwrap();
-        assert_eq!(read(&dir, 50, None, None).unwrap().receipts.len(), 1);
     }
 }
 

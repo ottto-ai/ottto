@@ -2785,7 +2785,7 @@ fn handles_authenticated_status_request() {
 
 #[test]
 #[serial]
-fn handles_authenticated_receipts_request_from_private_ring() {
+fn handles_authenticated_receipts_request_from_private_history() {
     let support_root = control_test_root("receipts-control");
     let _support_guard = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support_root);
     crate::upload_receipts::append_transport_error(&support_root, SourceKind::Codex, 3).unwrap();
@@ -5320,6 +5320,7 @@ fn forget_installation_clears_identity_and_credentials_and_keeps_collected_state
         );
     })
     .unwrap();
+    // Legacy receipt residue is outside the account state Forget removes.
     fs::write(
         support_root.join("snapshot_upload_receipts.json"),
         b"upload receipt",
