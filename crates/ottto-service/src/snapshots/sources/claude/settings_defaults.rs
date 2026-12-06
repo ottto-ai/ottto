@@ -10,6 +10,10 @@ use std::path::Path;
 /// are a few KiB; anything larger is not a config file we should be parsing.
 const MAX_CLAUDE_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Smallest auto-compact window Claude Code accepts; a smaller or non-integer
+/// value is ignored by Claude Code as if unset, and so here.
+const MIN_CLAUDE_AUTO_COMPACT_WINDOW: u64 = 100_000;
+
 /// Most models reported in a per-model map such as `reasoning_effort_by_model`.
 /// Real files hold a handful; the cap only bounds a pathological one.
 const MAX_CLAUDE_BY_MODEL_ENTRIES: usize = 16;
@@ -59,6 +63,13 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// `fast_mode_enabled` is the one field with a default: Claude Code's Fast is
 /// off until `fastMode` is saved, so a readable chain without that key reports
 /// `false` with the `claude_code.default.fastMode` source.
+///
+/// `auto_compact_tokens` is the top-level `autoCompactWindow` and
+/// `auto_compact_tokens_by_model` the per-model window `/autocompact` saves
+/// under `modelSettings.<model>.autoCompactWindow`, resolved like effort (see
+/// `value_for_key`). `auto_compact_enabled` is `autoCompactEnabled`, which
+/// Claude Code's `/config` toggle saves. All three are absent when no file sets
+/// them: Claude Code's own default window applies and auto-compact is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeConfigDefaults {
     pub model: Option<String>,
@@ -68,6 +79,10 @@ pub(crate) struct ClaudeConfigDefaults {
     pub approval_policy: Option<String>,
     pub fast_mode_enabled: Option<bool>,
     pub sandbox_mode: Option<String>,
+    pub auto_compact_tokens: Option<u64>,
+    /// Canonical `modelSettings` key to its window in tokens.
+    pub auto_compact_tokens_by_model: BTreeMap<String, u64>,
+    pub auto_compact_enabled: Option<bool>,
     pub selector_context: BTreeMap<String, String>,
     pub selector_sources: BTreeMap<String, String>,
 }
@@ -117,6 +132,26 @@ struct ClaudeSettingsRaw {
     fast_mode_per_session_opt_in: Option<(bool, String)>,
     sandbox_enabled: Option<(bool, String)>,
     sandbox_auto_allow_bash: Option<(bool, String)>,
+    /// One entry per readable file, lowest precedence first.
+    auto_compact_scopes: Vec<ClaudeModelScope<ClaudeAutoCompactWindow>>,
+    auto_compact_enabled: Option<(bool, String)>,
+}
+
+/// One `autoCompactWindow` value: a token count, or (per model only) `"auto"`,
+/// Claude Code's own window for the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeAutoCompactWindow {
+    Tokens(u64),
+    Auto,
+}
+
+impl ClaudeAutoCompactWindow {
+    fn tokens(self) -> Option<u64> {
+        match self {
+            Self::Tokens(tokens) => Some(tokens),
+            Self::Auto => None,
+        }
+    }
 }
 
 /// One per-model setting from one Claude Code settings file: its top-level
@@ -136,13 +171,15 @@ struct ClaudeModelScope<T> {
 /// (`~/.claude/settings.json`); each readable file overwrites the keys it sets,
 /// so the highest-precedence file wins per key.
 /// Only specifically-named keys are ever read: `model`, `effortLevel`,
-/// `modelSettings.<model>.effortLevel`, `permissions.defaultMode`, `fastMode`/`fastModePerSessionOptIn`, and
-/// `sandbox.enabled`/`sandbox.autoAllowBashIfSandboxed`. `env`,
+/// `modelSettings.<model>.effortLevel`, `permissions.defaultMode`, `fastMode`/`fastModePerSessionOptIn`,
+/// `sandbox.enabled`/`sandbox.autoAllowBashIfSandboxed`, `autoCompactWindow`,
+/// `modelSettings.<model>.autoCompactWindow`, and `autoCompactEnabled`. `env`,
 /// `permissions.allow`/`ask`/`deny`, `apiKeyHelper`, `statusLine`,
 /// `sandbox.credentials`, and `sandbox.filesystem` are never read, so no path,
 /// environment value, token, or permission rule can ride along. Environment
 /// variables are never consulted either, so `CLAUDE_CODE_EFFORT_LEVEL` cannot
-/// leak in through this path.
+/// leak in through this path, nor `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or
+/// `DISABLE_AUTO_COMPACT`.
 pub(crate) fn load_claude_settings_defaults(
     scopes: &[ClaudeSettingsScope<'_>],
 ) -> ClaudeConfigDefaultsOutcome {
@@ -228,6 +265,42 @@ pub(crate) fn load_claude_settings_defaults(
     if let Some((mode, source)) = sandbox_mode {
         insert(&mut defaults, "sandbox_mode", mode.to_string(), &source);
         defaults.sandbox_mode = Some(mode.to_string());
+    }
+    // The highest file's top-level window, which Claude Code applies to every
+    // model without a per-model window.
+    if let Some((tokens, label)) = raw.auto_compact_scopes.iter().rev().find_map(|scope| {
+        scope
+            .top_level
+            .and_then(ClaudeAutoCompactWindow::tokens)
+            .map(|tokens| (tokens, scope.label.as_str()))
+    }) {
+        let source = format!("{label}.autoCompactWindow");
+        insert(
+            &mut defaults,
+            "auto_compact_tokens",
+            tokens.to_string(),
+            &source,
+        );
+        defaults.auto_compact_tokens = Some(tokens);
+    }
+    if let Some((by_model, source)) =
+        claude_value_by_model(&raw.auto_compact_scopes, "autoCompactWindow", |window| {
+            window.tokens()
+        })
+    {
+        defaults
+            .selector_sources
+            .insert("auto_compact_tokens_by_model".to_string(), source);
+        defaults.auto_compact_tokens_by_model = by_model;
+    }
+    if let Some((enabled, source)) = raw.auto_compact_enabled.clone() {
+        insert(
+            &mut defaults,
+            "auto_compact_enabled",
+            enabled.to_string(),
+            &source,
+        );
+        defaults.auto_compact_enabled = Some(enabled);
     }
 
     ClaudeConfigDefaultsOutcome::Configured(defaults)
@@ -351,6 +424,7 @@ fn apply_claude_settings_scope(
         raw.fast_mode_per_session_opt_in =
             Some((opt_in, format!("{label}.fastModePerSessionOptIn")));
     }
+    apply_claude_auto_compact_scope(raw, label, document);
     if let Some(sandbox) = document.get("sandbox") {
         if let Some(enabled) = sandbox.get("enabled").and_then(Value::as_bool) {
             raw.sandbox_enabled = Some((enabled, format!("{label}.sandbox.enabled")));
@@ -365,6 +439,51 @@ fn apply_claude_settings_scope(
             ));
         }
     }
+}
+
+/// Auto-compact keys from one settings file. Like Claude Code, an invalid window
+/// counts as unset, and a canonical `modelSettings` key beats an alias spelling.
+fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, document: &Value) {
+    let mut scope = ClaudeModelScope {
+        label: label.to_string(),
+        top_level: document
+            .get("autoCompactWindow")
+            .and_then(claude_auto_compact_tokens)
+            .map(ClaudeAutoCompactWindow::Tokens),
+        by_model: BTreeMap::new(),
+    };
+    if let Some(model_settings) = document.get("modelSettings").and_then(Value::as_object) {
+        for (key, settings) in model_settings {
+            let Some(canonical) = display_safe_config_scalar(&claude_model_settings_key(key))
+            else {
+                continue;
+            };
+            let Some(window) = settings.get("autoCompactWindow").and_then(|value| {
+                if value.as_str() == Some("auto") {
+                    Some(ClaudeAutoCompactWindow::Auto)
+                } else {
+                    claude_auto_compact_tokens(value).map(ClaudeAutoCompactWindow::Tokens)
+                }
+            }) else {
+                continue;
+            };
+            if *key == canonical || !scope.by_model.contains_key(&canonical) {
+                scope.by_model.insert(canonical, window);
+            }
+        }
+    }
+    raw.auto_compact_scopes.push(scope);
+    if let Some(enabled) = document.get("autoCompactEnabled").and_then(Value::as_bool) {
+        raw.auto_compact_enabled = Some((enabled, format!("{label}.autoCompactEnabled")));
+    }
+}
+
+/// A window Claude Code accepts: an integer of at least
+/// `MIN_CLAUDE_AUTO_COMPACT_WINDOW` tokens.
+fn claude_auto_compact_tokens(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .filter(|tokens| *tokens >= MIN_CLAUDE_AUTO_COMPACT_WINDOW)
 }
 
 /// The value Claude Code applies to the model with canonical `modelSettings`

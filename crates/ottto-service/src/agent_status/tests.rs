@@ -13931,6 +13931,46 @@ fn claude_runtime_defaults_carry_config_file_provenance() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The auto-compact window and switch reach the upload as numbers and
+/// booleans and survive the backend-facing guard.
+#[test]
+fn claude_runtime_defaults_carry_auto_compact_settings() {
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact",
+        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let mut snapshot = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-25T10:00:00Z".to_string(),
+        "2026-07-25T10:05:00Z".to_string(),
+    );
+    snapshot.runtime_defaults = Some(defaults);
+    let survived = snapshot
+        .redacted_for_backend()
+        .runtime_defaults
+        .expect("survives redaction");
+    assert_eq!(survived.auto_compact_tokens, Some(300_000));
+    assert_eq!(
+        survived.auto_compact_tokens_by_model,
+        std::collections::BTreeMap::from([("claude-opus-5-5".to_string(), 400_000)])
+    );
+    assert_eq!(survived.auto_compact_enabled, Some(false));
+    assert_eq!(
+        survived
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactWindow")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Claude Code's legacy top-level `effortLevel` still maps straight through
 /// to `reasoning_effort` when no `modelSettings` entry applies. Current
 /// `/effort` saves per model; see the `modelSettings` tests in snapshots.
