@@ -7549,6 +7549,33 @@ fn claude_settings_defaults_read_auto_compact_window_and_switch() {
     );
     assert_eq!(defaults.auto_compact_enabled, Some(true));
 
+    // A higher file's `"auto"` beats a lower file's number for that model, so
+    // the model is left out rather than reported with the lower number.
+    fs::remove_file(&managed).expect("remove managed settings");
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}, \"claude-sonnet-5\": {\"autoCompactWindow\": 300000}}}\n",
+    )
+    .expect("rewrite user settings");
+    fs::write(
+        claude_dir.join("settings.local.json"),
+        "{\"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": \"auto\"}}}\n",
+    )
+    .expect("rewrite local settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([("claude-sonnet-5".to_string(), 300_000)])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.settings.modelSettings")
+    );
+
     let _ = fs::remove_dir_all(root);
 }
 

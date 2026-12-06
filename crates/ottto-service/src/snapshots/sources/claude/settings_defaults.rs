@@ -69,7 +69,9 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// under `modelSettings.<model>.autoCompactWindow`, resolved like effort (see
 /// `value_for_key`). `auto_compact_enabled` is `autoCompactEnabled`, which
 /// Claude Code's `/config` toggle saves. All three are absent when no file sets
-/// them: Claude Code's own default window applies and auto-compact is on.
+/// them: Claude Code's own default window applies and auto-compact is on. A
+/// model whose winning window is `"auto"` (Claude Code's own window, saved when
+/// the user accepts it) is left out of the map, which holds numbers only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeConfigDefaults {
     pub model: Option<String>,
@@ -380,32 +382,13 @@ fn apply_claude_settings_scope(
             .take()
             .map(|level| (level, format!("{label}.effortLevel")));
     }
-    let mut effort = ClaudeModelScope {
+    raw.effort_scopes.push(ClaudeModelScope {
         label: label.to_string(),
         top_level,
-        by_model: BTreeMap::new(),
-    };
-    if let Some(model_settings) = document.get("modelSettings").and_then(Value::as_object) {
-        for (key, settings) in model_settings {
-            let Some(canonical) = display_safe_config_scalar(&claude_model_settings_key(key))
-            else {
-                continue;
-            };
-            let Some(level) = settings
-                .get("effortLevel")
-                .and_then(Value::as_str)
-                .and_then(display_safe_config_scalar)
-            else {
-                continue;
-            };
-            // Like Claude Code, a key already in canonical form beats an alias
-            // spelling of the same model.
-            if *key == canonical || !effort.by_model.contains_key(&canonical) {
-                effort.by_model.insert(canonical, level);
-            }
-        }
-    }
-    raw.effort_scopes.push(effort);
+        by_model: claude_model_settings_values(document, "effortLevel", |value| {
+            value.as_str().and_then(display_safe_config_scalar)
+        }),
+    });
     if let Some(mode) = document
         .get("permissions")
         .and_then(|permissions| permissions.get("defaultMode"))
@@ -441,38 +424,49 @@ fn apply_claude_settings_scope(
     }
 }
 
+/// `modelSettings.<key>.<field>` values that `parse` accepts, by canonical
+/// display-safe model key. Like Claude Code, a key already in canonical form
+/// beats an alias spelling of the same model.
+fn claude_model_settings_values<T>(
+    document: &Value,
+    field: &str,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> BTreeMap<String, T> {
+    let mut by_model = BTreeMap::new();
+    let Some(model_settings) = document.get("modelSettings").and_then(Value::as_object) else {
+        return by_model;
+    };
+    for (key, settings) in model_settings {
+        let Some(canonical) = display_safe_config_scalar(&claude_model_settings_key(key)) else {
+            continue;
+        };
+        let Some(value) = settings.get(field).and_then(&parse) else {
+            continue;
+        };
+        if *key == canonical || !by_model.contains_key(&canonical) {
+            by_model.insert(canonical, value);
+        }
+    }
+    by_model
+}
+
 /// Auto-compact keys from one settings file. Like Claude Code, an invalid window
-/// counts as unset, and a canonical `modelSettings` key beats an alias spelling.
+/// counts as unset.
 fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, document: &Value) {
-    let mut scope = ClaudeModelScope {
+    raw.auto_compact_scopes.push(ClaudeModelScope {
         label: label.to_string(),
         top_level: document
             .get("autoCompactWindow")
             .and_then(claude_auto_compact_tokens)
             .map(ClaudeAutoCompactWindow::Tokens),
-        by_model: BTreeMap::new(),
-    };
-    if let Some(model_settings) = document.get("modelSettings").and_then(Value::as_object) {
-        for (key, settings) in model_settings {
-            let Some(canonical) = display_safe_config_scalar(&claude_model_settings_key(key))
-            else {
-                continue;
-            };
-            let Some(window) = settings.get("autoCompactWindow").and_then(|value| {
-                if value.as_str() == Some("auto") {
-                    Some(ClaudeAutoCompactWindow::Auto)
-                } else {
-                    claude_auto_compact_tokens(value).map(ClaudeAutoCompactWindow::Tokens)
-                }
-            }) else {
-                continue;
-            };
-            if *key == canonical || !scope.by_model.contains_key(&canonical) {
-                scope.by_model.insert(canonical, window);
+        by_model: claude_model_settings_values(document, "autoCompactWindow", |value| {
+            if value.as_str() == Some("auto") {
+                Some(ClaudeAutoCompactWindow::Auto)
+            } else {
+                claude_auto_compact_tokens(value).map(ClaudeAutoCompactWindow::Tokens)
             }
-        }
-    }
-    raw.auto_compact_scopes.push(scope);
+        }),
+    });
     if let Some(enabled) = document.get("autoCompactEnabled").and_then(Value::as_bool) {
         raw.auto_compact_enabled = Some((enabled, format!("{label}.autoCompactEnabled")));
     }
