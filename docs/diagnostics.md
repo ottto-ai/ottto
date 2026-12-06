@@ -1332,8 +1332,13 @@ logged once and never holds or retries an upload; a file another process holds
 costs at most a brief wait, and the attempt is then missing from the history.
 `history_rows_not_written` in `ottto receipts --json` counts those missing
 attempts since the daemon started; it is omitted while none are missing.
-The receipt ring file earlier releases kept is imported once, oldest first, and
-then removed; a ring with any unreadable row is set aside whole, not imported.
+
+SQLite history (schema version 1) is created on the first live receipt append
+or when Cloud task collection opens its checkpoint store. Until then,
+`ottto receipts` prints “No upload receipts.” Only `ottto receipts --json` shows
+`state_path_present`, which is `false` until SQLite history exists. Any legacy
+JSON receipt file stays on disk and contributes no attempts. An unsupported
+history schema produces `could not read snapshot upload receipts`.
 
 Output is newest first in the order attempts were recorded. One page returns at
 most `--limit` receipts (at most 500, reported as `ring_capacity`). When older
@@ -1580,6 +1585,11 @@ The store census also reports `max_depth_seen` as a diagnostic scalar; depth nev
 feeds its error state or an alert.
 
 ## Routine census scheduling observations
+
+The `snapshot terminal_census` status line reports the disposition of held
+bodies. The `terminal_contract_retry` and `terminal_contract_retry_exhausted`
+fields were removed from that line. Ordinary quarantine retry activity appears
+in the `quarantine_retry` and `quarantine_retry_body` diagnostics.
 
 Claude, Codex and Pi share these local scheduling observations.
 `bounded_traversal_transition` rows with `event: starting` or `event: retiring`

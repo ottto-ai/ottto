@@ -128,3 +128,27 @@ fn expiry_needs_task_idle_and_observed_stable_configuration() {
         "unclear"
     );
 }
+
+/// [behaviour] The shared request set: a replay of the same request is one
+/// request; a replayed id with a different request or an unreadable time
+/// gives no set (the callers then ship `partial` with no rows or cells).
+#[test]
+fn unique_owned_dedupes_replays_and_refuses_conflicts_and_bad_times() {
+    use super::upload::unique_owned;
+    let a = request("A", 90_000);
+    let b = request("B", 0);
+    let refs = |set: Vec<OwnedRequest>| {
+        set.into_iter()
+            .map(|request| request.slot.request_ref)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        unique_owned([&a, &b, &a]).map(refs),
+        Some(vec!["A".to_string(), "B".to_string()])
+    );
+    let conflicting = request("A", 1);
+    assert_eq!(unique_owned([&a, &b, &conflicting]), None);
+    let mut unreadable = request("C", 0);
+    unreadable.slot.occurred_at = "not a time".into();
+    assert_eq!(unique_owned([&a, &unreadable]), None);
+}

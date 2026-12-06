@@ -227,21 +227,9 @@ pub(in crate::snapshots) fn cache_wire<'a>(
     requests: impl IntoIterator<Item = &'a OwnedRequest>,
     complete: bool,
 ) -> CacheObservations {
-    let mut seen = BTreeMap::new();
-    let mut unique = Vec::new();
-    for request in requests {
-        if OffsetDateTime::parse(&request.slot.occurred_at, &Rfc3339).is_err() {
-            return CacheObservations::partial(None);
-        }
-        match seen.get(&request.slot.request_ref) {
-            Some(prior) if prior != &request.slot => return CacheObservations::partial(None),
-            Some(_) => {}
-            None => {
-                seen.insert(request.slot.request_ref.clone(), request.slot.clone());
-                unique.push(request.clone());
-            }
-        }
-    }
+    let Some(unique) = unique_owned(requests) else {
+        return CacheObservations::partial(None);
+    };
     if !complete {
         return CacheObservations::partial(None);
     }
@@ -257,4 +245,24 @@ pub(in crate::snapshots) fn cache_wire<'a>(
         omitted_observation_count: None,
         full_replacement: false,
     }
+}
+/// The owned requests, one per request id, in session order. None when a
+/// time does not parse or a replayed id carries a different request.
+pub(in crate::snapshots) fn unique_owned<'a>(
+    requests: impl IntoIterator<Item = &'a OwnedRequest>,
+) -> Option<Vec<OwnedRequest>> {
+    let mut seen = BTreeMap::new();
+    let mut unique = Vec::new();
+    for request in requests {
+        OffsetDateTime::parse(&request.slot.occurred_at, &Rfc3339).ok()?;
+        match seen.get(&request.slot.request_ref) {
+            Some(prior) if prior != &request.slot => return None,
+            Some(_) => {}
+            None => {
+                seen.insert(request.slot.request_ref.clone(), request.slot.clone());
+                unique.push(request.clone());
+            }
+        }
+    }
+    Some(unique)
 }

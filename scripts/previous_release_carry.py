@@ -109,7 +109,7 @@ mod previous_release_carry_probe_progress {
         let rows_before = rows(&path);
         let opened = {
             let _lock = crate::snapshots::CheckpointLock::acquire(&path).unwrap();
-            load_locked(&path, false, published(&path).unwrap())
+            __LOAD_LOCKED__
         };
         let error = match opened {
             Ok(_) => panic!("the previous release opened a newer writer's store"),
@@ -517,7 +517,7 @@ __FACT_PAGES__
             |manifest, index| {
                 let source = SnapshotSource::ClaudeCode;
                 let scanner = E2ScanFixture::clocked_collection();
-                scanner.begin_pass(source, &manifest.support, &manifest.index_path);
+                __BEGIN_PASS__
                 let (mut index, mut scan, _) = scanner.scan(
                     std::slice::from_ref(&manifest.corpus_root),
                     &manifest.support,
@@ -902,12 +902,89 @@ def check_per_file_report(report):
     return failures, summary
 
 
+# Probe calls whose signature changed in the previous release's own source.
+# Each is picked from that source's signature (parameter types, not names),
+# never from a version string. Releases up to 0.1.271 take the original
+# arguments, so their probes are byte-identical to before; later ones take
+# fewer. The probes check and save the same things either way.
+BEGIN_PASS_WITH_INDEX = "scanner.begin_pass(source, &manifest.support, &manifest.index_path);"
+BEGIN_PASS_SOURCE_ONLY = "scanner.begin_pass(source);"
+LOAD_LOCKED_WITH_CUSTODY = "load_locked(&path, false, published(&path).unwrap())"
+LOAD_LOCKED_PATH_ONLY = "load_locked(&path)"
+FIXTURE = "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
+RUNTIME = "crates/ottto-service/src/snapshots/state_v2/runtime.rs"
+BEGIN_PASS_FORMS = (
+    (re.compile(r"\bfn begin_pass\(\s*&self,\s*\w+: SnapshotSource,\s*\w+: &Path,"
+                r"\s*\w+: &Path,?\s*\)"), BEGIN_PASS_WITH_INDEX),
+    (re.compile(r"\bfn begin_pass\(\s*&self,\s*\w+: SnapshotSource,?\s*\)"),
+     BEGIN_PASS_SOURCE_ONLY),
+)
+LOAD_LOCKED_FORMS = (
+    (re.compile(r"\bfn load_locked\(\s*\w+: &Path,\s*\w+: bool,\s*\w+: bool,?\s*\)"),
+     LOAD_LOCKED_WITH_CUSTODY),
+    (re.compile(r"\bfn load_locked\(\s*\w+: &Path,?\s*\)"), LOAD_LOCKED_PATH_ONLY),
+)
+
+
+# Rust raw, plain and byte string literals, char literals, line and doc
+# comments, and the start of a block comment, in the order they must be tried.
+RUST_TOKEN = re.compile(r'b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?\'(?:\\.|[^\'\\\n])\'|//[^\n]*|/\*',
+                        re.DOTALL)
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
+def code_only(text):
+    """Rust source with each comment (nested blocks included) blanked and each
+    string or char literal emptied, so quoted or commented-out text never counts."""
+    out, pos = [], 0
+    while token := RUST_TOKEN.search(text, pos):
+        out.append(text[pos:token.start()])
+        pos = token.end()
+        if token.group().startswith("/*"):
+            depth = 1
+            while depth and (edge := BLOCK_COMMENT_EDGE.search(text, pos)):
+                depth += 1 if edge.group() == "/*" else -1
+                pos = edge.end()
+            if depth:
+                pos = len(text)
+        out.append(" " if token.group().startswith("/") else '""')
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def api_call(old, relative, forms, name):
+    """The call for the one declaration of a known signature in the previous source."""
+    path = old / relative
+    text = code_only(path.read_text()) if path.is_file() else ""
+    counts = [(len(pattern.findall(text)), call) for pattern, call in forms]
+    total = sum(n for n, _ in counts)
+    if total != 1:
+        raise RuntimeError(f"previous-release probe: {name} in {path} has {total} declarations "
+                           f"of known signatures ({', '.join(str(n) for n, _ in counts)} by "
+                           "form), expected exactly 1")
+    return next(call for n, call in counts if n)
+
+
+def begin_pass_call(old):
+    return api_call(old, FIXTURE, BEGIN_PASS_FORMS, "E2ScanFixture::begin_pass")
+
+
+def load_locked_call(old):
+    return api_call(old, RUNTIME, LOAD_LOCKED_FORMS, "state_v2 load_locked")
+
+
+def progress_probe(old):
+    """The store-wide progress probe for the previous release's source."""
+    return PROGRESS_PROBE.replace("__LOAD_LOCKED__", load_locked_call(old))
+
+
 def per_file_probe(old):
     """The probe for the previous release's source, with how it decides a hold."""
+    probe = PER_FILE_PROBE.replace("__BEGIN_PASS__", begin_pass_call(old))
     load = old / "crates/ottto-service/src/snapshots/tail_source/load.rs"
     if load.is_file() and re.search(r"\bfn check_fact_tags\b", load.read_text()):
-        return PER_FILE_PROBE.replace("__FACT_PAGES__", FACT_PAGES_OWN_DECISION), "check_fact_tags"
-    return PER_FILE_PROBE.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
+        return probe.replace("__FACT_PAGES__", FACT_PAGES_OWN_DECISION), "check_fact_tags"
+    return probe.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
 
 
 CAPABILITY = re.compile(r"\(\s*(\d+),")
@@ -1013,7 +1090,8 @@ def main():
 
             # 2. The previous release refuses both, changing no row.
             runtime = old / "crates/ottto-service/src/snapshots/state_v2/runtime.rs"
-            runtime.write_text(runtime.read_text() + PROGRESS_PROBE)
+            runtime.write_text(runtime.read_text() + progress_probe(old))
+            print(f"progress load_locked: {load_locked_call(old)}", flush=True)
             sync = old / "crates/ottto-service/src/snapshot_sync.rs"
             sync.write_text(sync.read_text() + TELEMETRY_PROBE)
         else:
@@ -1028,6 +1106,7 @@ def main():
             raise RuntimeError("previous-release per-file probe requires snapshots/tail_source.rs")
         probe, classifier = per_file_probe(old)
         print(f"per-file hold decision: the previous release's {classifier}", flush=True)
+        print(f"per-file begin_pass: {begin_pass_call(old)}", flush=True)
         tail_source.write_text(tail_source.read_text() + probe)
         old_channel = channel(old)
         if old_channel != channel(repo):

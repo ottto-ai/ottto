@@ -21,7 +21,7 @@ use super::discovery::traversal::terminal_unhealthy_retry_due;
 use super::*;
 use super::{
     claude_request_money, deserialize_lenient_claude_history_cutoff, deserialize_lenient_move_hold,
-    deserialize_lenient_true, terminal_contract_retry,
+    deserialize_lenient_true,
 };
 use serde_lenient::{deserialize_lenient_default, deserialize_unsettled_causes};
 
@@ -58,10 +58,6 @@ pub struct ScanIndex {
     pub schema_version: u16,
     #[serde(default)]
     pub generation: u64,
-    /// retired_<old>: the source-wide upload context, replaced by per-file
-    /// receipts and per-entity stamps. Decode-only; never written.
-    #[serde(rename = "upload_context_fingerprint", default, skip_serializing)]
-    pub(super) retired_upload_context_fingerprint: serde::de::IgnoredAny,
     pub files: SharedMap<String, ScanIndexEntry>,
     /// Hash-only owner proof keyed by machine and session in this source index.
     /// A later current login can never replace it.
@@ -89,73 +85,20 @@ pub struct ScanIndex {
     /// paths clear when a resolved root covers them or the root context changes.
     #[serde(default)]
     pub(super) legacy_unresolved_root_file_witnesses: BTreeSet<String>,
-    /// retired_<old>: decode-only placeholders; keep positional slots; never written.
-    /// The Codex state-only usage fallback and its blocks, retired with it.
-    #[serde(rename = "codex_state_only_snapshot_fingerprints", default)]
-    pub(super) retired_codex_state_only_snapshot_fingerprints: serde::de::IgnoredAny,
-    #[serde(rename = "codex_state_only_blocked_session_ids", default)]
-    pub(super) retired_codex_state_only_blocked_session_ids: serde::de::IgnoredAny,
-    #[serde(rename = "codex_state_only_blocked_by_file", default)]
-    pub(super) retired_codex_state_only_blocked_by_file: serde::de::IgnoredAny,
-    #[serde(rename = "codex_state_only_blocked_unattributed", default)]
-    pub(super) retired_codex_state_only_blocked_unattributed: serde::de::IgnoredAny,
-    #[serde(rename = "codex_state_only_blocked_legacy", default)]
-    pub(super) retired_codex_state_only_blocked_legacy: serde::de::IgnoredAny,
-    #[serde(rename = "codex_state_only_blocked_attributed", default)]
-    pub(super) retired_codex_state_only_blocked_attributed: serde::de::IgnoredAny,
-    // Empty compatibility roots for retired state; never used for runtime decisions.
-    #[serde(default)]
-    pub(super) codex_parent_ownership_refs: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_ownership_ledgers: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_side_requests: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_side: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_side_generation: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_proof_wrap_epoch: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_prefix_proofs: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_proof_cursor: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_side_cursor: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_parent_proof_seq: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) codex_proof_index_incarnation: serde::de::IgnoredAny,
     /// Durable, local-only index of Claude Desktop naming sidecars. Paging the
     /// store without retaining these safe extracted fields would make titles
     /// disappear whenever their file was outside the current bounded page.
     #[serde(default)]
     pub(super) claude_desktop_title_files: SharedMap<String, ClaudeDesktopTitleIndexEntry>,
-    /// retired_<old>: the family account proof and its account windows.
-    /// Decode-only; stored rows are purged by the next save.
-    #[serde(rename = "claude_account_family_witnesses", default)]
-    pub(super) retired_claude_account_family_witnesses: serde::de::IgnoredAny,
-    #[serde(rename = "claude_account_family_pending", default)]
-    pub(super) retired_claude_account_family_pending: serde::de::IgnoredAny,
     /// Complete Claude request-ownership witnesses. These are local-only and
     /// persist only content-free request-set fingerprints; raw provider request
     /// ids remain in the transcript/API sidecars that produced them.
     #[serde(default)]
     pub(super) claude_usage_family_witnesses: SharedMap<String, ClaudeUsageFamilyWitness>,
-    /// retired_<old>: per-family pending request evidence of the retired
-    /// global census. Decode-only; stored rows are purged by the next save.
-    #[serde(rename = "claude_usage_family_pending", default)]
-    pub(super) retired_claude_usage_family_pending: serde::de::IgnoredAny,
-    /// retired_<old>: the census membership count derived from the pending
-    /// evidence above. Never a v1 field; stored rows are purged by the next save.
-    #[serde(skip)]
-    pub(super) retired_family_requests: serde::de::IgnoredAny,
     /// Local hashed request evidence bound to the parsed revision and window.
     /// Holder and copy decisions use these records. Malformed entries drop individually.
     #[serde(default)]
     pub(super) claude_request_census: ClaudeRequestCensus,
-    #[serde(rename = "claude_request_census_shadow", default, skip_serializing)]
-    pub(super) retired_claude_request_census_shadow: serde::de::IgnoredAny,
     /// Families whose current transcript revision could not reconstruct a
     /// previously proven session-exclusive usage witness. Unlike backend
     /// poison quarantine, these revisions are not settled and never enter the
@@ -165,24 +108,6 @@ pub struct ScanIndex {
     #[serde(default)]
     pub(super) claude_usage_authority_quarantine:
         BTreeMap<String, ClaudeUsageAuthorityQuarantineRecord>,
-    /// retired_<old>: the retired-family tombstones, their marker and their
-    /// uncertainty fence. Decode-only placeholders that keep positional
-    /// slots; stored rows are purged by the next save.
-    #[serde(rename = "claude_retired_family_tombstones", default)]
-    pub(super) retired_claude_retired_family_tombstones: serde::de::IgnoredAny,
-    #[serde(rename = "claude_retired_family_tombstones_initialized", default)]
-    pub(super) retired_claude_retired_family_tombstones_initialized: serde::de::IgnoredAny,
-    #[serde(rename = "claude_retired_family_tombstones_uncertain", default)]
-    pub(super) retired_claude_retired_family_tombstones_uncertain: serde::de::IgnoredAny,
-    /// retired_<old>: the duplicate-request owners, fence and owned-start
-    /// witnesses of the retired global census. Decode-only placeholders that
-    /// keep positional slots; stored rows are purged by the next save.
-    #[serde(rename = "claude_duplicate_request_owners", default)]
-    pub(super) retired_claude_duplicate_request_owners: serde::de::IgnoredAny,
-    #[serde(rename = "claude_duplicate_request_witness_overflowed", default)]
-    pub(super) retired_claude_duplicate_request_witness_overflowed: serde::de::IgnoredAny,
-    #[serde(rename = "claude_owned_start_census", default)]
-    pub(super) retired_claude_owned_start_census: serde::de::IgnoredAny,
     /// Index keys whose parsed revision is held locally because its session
     /// ownership could not be bound, mapped to that held source fingerprint.
     /// The held body is never uploaded and the key keeps its previously
@@ -195,27 +120,12 @@ pub struct ScanIndex {
     // Correctness hold: recorded ownership debt survives age and growth. Only
     // approved interim withheld_reparse{start,evidence,growth} may Full here.
     pub(super) claude_account_deferred_holds: BTreeMap<String, String>,
-    /// retired_<old>: the duplicate fence's full re-arm schedule and memory.
-    /// Decode-only placeholders; stored rows are purged by the next save.
-    #[serde(rename = "claude_duplicate_fence_rearm_attempt", default)]
-    pub(super) retired_claude_duplicate_fence_rearm_attempt: serde::de::IgnoredAny,
-    #[serde(
-        rename = "claude_duplicate_fence_next_full_rearm_unix_seconds",
-        default
-    )]
-    pub(super) retired_claude_duplicate_fence_next_full_rearm_unix_seconds: serde::de::IgnoredAny,
-    #[serde(rename = "claude_full_rearm_progress", default)]
-    pub(super) retired_claude_full_rearm_progress: serde::de::IgnoredAny,
     /// Contract-5 identity contract observed when the current traversal
     /// started: the full collector token under a permit, `""` without one, or
     /// a placeholder that matches no contract once it changed mid-traversal.
     /// `None` is unknown (an old index, or one an old decoder rewrote).
     #[serde(default)]
     pub(super) claude_request_identity_contract: Option<String>,
-    /// retired_<old>: the identity-contract latch. Decode-only; stored rows
-    /// are purged by the next save.
-    #[serde(rename = "claude_request_identity_contract_changed", default)]
-    pub(super) retired_claude_request_identity_contract_changed: serde::de::IgnoredAny,
     #[serde(default)]
     pub(super) claude_desktop_store_cursor: Option<String>,
     #[serde(default)]
@@ -232,10 +142,6 @@ pub struct ScanIndex {
     /// the identity census so lineage churn never moves identity evidence.
     #[serde(default)]
     pub(super) claude_desktop_lineage_census_complete: bool,
-    /// retired_<old>: decode-only placeholder; keeps positional slots; never written.
-    /// The Desktop census completion witness, retired with its only consumer.
-    #[serde(rename = "claude_desktop_census_witness", default)]
-    pub(super) retired_claude_desktop_census_witness: serde::de::IgnoredAny,
     #[serde(default)]
     pub(super) claude_desktop_store_retry_attempt: u8,
     #[serde(default)]
@@ -276,10 +182,6 @@ pub struct ScanIndex {
     /// this finite queue without an O(all paths) tick.
     #[serde(default)]
     pub(super) traversal: Option<ScanTraversalCheckpoint>,
-    /// retired_<old>: the stale-family carry of a traversal start. Decode-only;
-    /// stored rows are purged by the next save.
-    #[serde(rename = "claude_stale_family_carry", default)]
-    pub(super) retired_claude_stale_family_carry: serde::de::IgnoredAny,
     /// Residue named by the last completed census, see `ScanResidueWitness`.
     /// Absent while the last completed census was clean.
     #[serde(default)]
@@ -289,16 +191,6 @@ pub struct ScanIndex {
     /// clears only derived transcript settlement state once.
     #[serde(default)]
     pub(super) historical_replay_generation: Option<String>,
-    /// retired_<old>: decode-only placeholder; keeps positional slots; never written.
-    /// The three curve replay slots retired with full context-curve upload.
-    #[serde(rename = "context_curve_capability_enabled", default)]
-    pub(super) retired_context_curve_capability_enabled: serde::de::IgnoredAny,
-    /// retired_<old>: decode-only placeholder; keeps positional slots; never written.
-    #[serde(rename = "context_curve_replay_epoch", default)]
-    pub(super) retired_context_curve_replay_epoch: serde::de::IgnoredAny,
-    /// retired_<old>: decode-only placeholder; keeps positional slots; never written.
-    #[serde(rename = "completed_context_curve_replay_generation", default)]
-    pub(super) retired_completed_context_curve_replay_generation: serde::de::IgnoredAny,
     /// Files that were fully read and valid but intentionally produced no
     /// snapshot. Separate from `last_snapshot_fingerprint=None`, which legacy
     /// indexes can only treat as unknown/incomplete.
@@ -426,22 +318,9 @@ pub struct ScanIndex {
     /// Persisted alarm throttle; a future value stays throttled on rollback.
     #[serde(default, deserialize_with = "deserialize_lenient_default")]
     pub(super) accepted_rebuild_last_alarm_unix_seconds: Option<u64>,
-    /// Retired counting history: preserve the positional slot, retain no values.
-    #[serde(rename = "codex_counting_tombstones", default, skip_serializing)]
-    pub(super) retired_codex_counting_tombstones: serde::de::IgnoredAny,
-    /// Retired replay slot: drain old values without retaining authority.
-    #[serde(rename = "reread_guard", default, skip_serializing)]
-    pub(super) retired_reread_guard: serde::de::IgnoredAny,
-    /// Retired counting diagnostic history, decoded and dropped.
-    #[serde(rename = "codex_counting_evicted_legacy", default, skip_serializing)]
-    pub(super) retired_codex_counting_evicted_legacy: serde::de::IgnoredAny,
     /// Appended persisted field: preserve every older positional index slot.
     #[serde(default)]
     pub(crate) upload_ack_retirement_handoff: Option<UploadAckRetirementHandoff>,
-    /// retired_<old>: the paced held-audit slot. Decode-only; stored rows are
-    /// purged by the next save.
-    #[serde(rename = "held_audit_progress", default)]
-    pub(super) retired_held_audit_progress: serde::de::IgnoredAny,
     /// Runtime-only, Claude only: what owed history does this cycle where no
     /// list is intended, set with the cutoff before scanning.
     #[serde(skip)]
@@ -482,11 +361,6 @@ pub struct ScanIndex {
         skip_serializing_if = "upload_context_receipt::ProofState::is_empty"
     )]
     pub(crate) upload_context_proof: upload_context_receipt::ProofState,
-    // Inert accepted fields preserve the catalogue and old positional slots.
-    #[serde(rename = "archives", default)]
-    pub(super) retired_archives: serde::de::IgnoredAny,
-    #[serde(rename = "archive_deferred_alarm_count", default)]
-    pub(super) retired_archive_deferred_alarm_count: serde::de::IgnoredAny,
     /// Runtime base delivery context; local copy-mode retry isolation is
     /// source-wide, while reacquisition is restricted to requested files.
     #[serde(skip)]
@@ -494,10 +368,6 @@ pub struct ScanIndex {
     /// Local destination-scoped publication authority, saved with re-owed marks.
     #[serde(default)]
     pub(crate) copy_prefix_last_accepted_nonce: Option<String>,
-    /// retired_<old>: decode-only placeholder; keeps positional slots; never written.
-    /// The per-folder login ledger, retired with its only consumer.
-    #[serde(rename = "claude_folder_login_ledger", default)]
-    pub(super) retired_claude_folder_login_ledger: serde::de::IgnoredAny,
     /// Durable debt facts that outlive any one traversal (state layout 5).
     #[serde(default)]
     pub(crate) tail_discovery: TailDiscovery,
@@ -604,85 +474,40 @@ impl Default for ScanIndex {
             schema_version: SCAN_INDEX_SCHEMA_VERSION,
             generation: 0,
             upload_ack_retirement_handoff: None,
-            retired_upload_context_fingerprint: serde::de::IgnoredAny,
-            retired_archives: serde::de::IgnoredAny,
-            retired_archive_deferred_alarm_count: serde::de::IgnoredAny,
             files: SharedMap::default(),
-            retired_reread_guard: serde::de::IgnoredAny,
             session_account_bindings: BTreeMap::new(),
             terminal_jsonl_dispositions: BTreeMap::new(),
             known_configured_scan_roots: BTreeSet::new(),
             legacy_unresolved_root_file_witnesses: BTreeSet::new(),
-            retired_codex_state_only_snapshot_fingerprints: serde::de::IgnoredAny,
-            retired_codex_state_only_blocked_session_ids: serde::de::IgnoredAny,
-            retired_codex_state_only_blocked_by_file: serde::de::IgnoredAny,
-            retired_codex_state_only_blocked_unattributed: serde::de::IgnoredAny,
-            retired_codex_state_only_blocked_legacy: serde::de::IgnoredAny,
-            retired_codex_state_only_blocked_attributed: serde::de::IgnoredAny,
-            codex_parent_ownership_refs: Default::default(),
-            codex_parent_ownership_ledgers: Default::default(),
-            codex_parent_side_requests: Default::default(),
-            codex_parent_side: Default::default(),
-            codex_parent_side_generation: Default::default(),
-            codex_parent_proof_wrap_epoch: Default::default(),
-            codex_parent_prefix_proofs: Default::default(),
-            codex_parent_proof_cursor: Default::default(),
-            codex_parent_side_cursor: Default::default(),
-            codex_parent_proof_seq: Default::default(),
-            codex_proof_index_incarnation: Default::default(),
             claude_desktop_title_files: SharedMap::default(),
-            retired_claude_account_family_witnesses: serde::de::IgnoredAny,
-            retired_claude_account_family_pending: serde::de::IgnoredAny,
             claude_usage_family_witnesses: SharedMap::default(),
-            retired_claude_usage_family_pending: serde::de::IgnoredAny,
-            retired_family_requests: serde::de::IgnoredAny,
             claude_request_census: ClaudeRequestCensus::default(),
-            retired_claude_request_census_shadow: serde::de::IgnoredAny,
             claude_usage_authority_quarantine: BTreeMap::new(),
-            retired_claude_retired_family_tombstones: serde::de::IgnoredAny,
-            retired_claude_retired_family_tombstones_initialized: serde::de::IgnoredAny,
-            retired_claude_retired_family_tombstones_uncertain: serde::de::IgnoredAny,
-            retired_claude_duplicate_request_owners: serde::de::IgnoredAny,
-            retired_claude_duplicate_request_witness_overflowed: serde::de::IgnoredAny,
-            retired_claude_owned_start_census: serde::de::IgnoredAny,
             claude_account_deferred_holds: BTreeMap::new(),
-            retired_claude_duplicate_fence_rearm_attempt: serde::de::IgnoredAny,
-            retired_claude_duplicate_fence_next_full_rearm_unix_seconds: serde::de::IgnoredAny,
-            retired_claude_full_rearm_progress: serde::de::IgnoredAny,
             claude_request_identity_contract: None,
-            retired_claude_request_identity_contract_changed: serde::de::IgnoredAny,
             claude_desktop_store_inventory: None,
             claude_copy_removals: Default::default(),
             deleted_holders: Default::default(),
             upload_context_proof: Default::default(),
             copy_prefix_base_upload_context: None,
             copy_prefix_last_accepted_nonce: None,
-            retired_claude_folder_login_ledger: serde::de::IgnoredAny,
             tail_discovery: TailDiscovery::default(),
             claude_desktop_store_cursor: None,
             claude_desktop_store_upper_bound: None,
             claude_desktop_store_sweep_had_errors: false,
             claude_desktop_identity_census_complete: false,
             claude_desktop_lineage_census_complete: false,
-            retired_claude_desktop_census_witness: serde::de::IgnoredAny,
             claude_desktop_store_retry_attempt: 0,
             claude_desktop_store_retry_not_before_unix_seconds: None,
             resume_after_path: None,
             resume_upper_bound_path: None,
             resume_census_window_end: None,
-            retired_held_audit_progress: serde::de::IgnoredAny,
             bounded_sweep_had_unsettled_upload: false,
             bounded_sweep_unsettled_causes: 0,
             traversal: None,
-            retired_claude_stale_family_carry: serde::de::IgnoredAny,
             scan_residue_witness: None,
             historical_replay_generation: None,
-            retired_context_curve_capability_enabled: serde::de::IgnoredAny,
-            retired_context_curve_replay_epoch: serde::de::IgnoredAny,
-            retired_completed_context_curve_replay_generation: serde::de::IgnoredAny,
             confirmed_empty_files: BTreeSet::new(),
-            retired_codex_counting_tombstones: serde::de::IgnoredAny,
-            retired_codex_counting_evicted_legacy: serde::de::IgnoredAny,
             file_snapshot_fingerprints: SharedMap::default(),
             snapshot_activity_at: SharedMap::default(),
             accepted_snapshot_fingerprints: Default::default(),
@@ -754,20 +579,6 @@ pub(super) const fn legacy_snapshot_item_wire_byte_limit() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotQuarantineRecord {
-    /// Reconstruction semantics last assessed; legacy records were assessed under v1.
-    #[serde(
-        default = "terminal_contract_retry::legacy_contract",
-        deserialize_with = "terminal_contract_retry::decode_contract"
-    )]
-    pub reconstruction_contract: u16,
-    /// Claimed source acquisitions for a contract-origin retry at this version.
-    /// None is an ordinary retry; Some(0) is a newly owed contract attempt.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "terminal_contract_retry::decode_claims"
-    )]
-    pub contract_retry_claims: Option<u16>,
     pub witness: SnapshotQuarantineWitness,
     pub retry_after_unix_seconds: u64,
     /// Optional exact hash-neutral body rejected under this contract. A body
@@ -842,8 +653,6 @@ pub fn snapshot_quarantine_record(source: SnapshotSource) -> SnapshotQuarantineR
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
     SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(source),
         retry_after_unix_seconds: now.saturating_add(SNAPSHOT_QUARANTINE_RETRY_SECONDS),
         upload_body_witness: None,
@@ -961,7 +770,7 @@ pub(super) fn claude_terminal_predates_e2(record: &ClaudeUsageAuthorityQuarantin
 crate::heap_layout_bound::fields!(ClaudeUsageAuthorityQuarantineRecord; contract, proven_witness_fingerprint, member_source_file_fingerprints, failed_reconstruction_count, disposition, retry_after_unix_seconds, proof_correction);
 crate::heap_layout_bound::fields!(ClaudeUsageFamilyWitness; evidence_fingerprint, member_request_id_fingerprints, member_occurrence_fingerprints, assigned_request_id_fingerprints, legacy_excluded_request_id_hashes, legacy_exclusion_evidence_fingerprint, legacy_owner_roots);
 crate::heap_layout_bound::fields!(SessionAccountBinding; account_identifier_hash, workspace_identifier_hash);
-crate::heap_layout_bound::fields!(SnapshotQuarantineRecord; reconstruction_contract, contract_retry_claims, witness, retry_after_unix_seconds, upload_body_witness, failed_reconstruction_count, disposition);
+crate::heap_layout_bound::fields!(SnapshotQuarantineRecord; witness, retry_after_unix_seconds, upload_body_witness, failed_reconstruction_count, disposition);
 crate::heap_layout_bound::fields!(SnapshotQuarantineWitness; contract, collector_version, parser_version, scan_identity_version, snapshot_schema_version, entity_ack_contract, item_wire_byte_limit);
 
 impl ScanIndex {

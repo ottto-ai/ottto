@@ -293,12 +293,32 @@ the saved ACK head etag; an owed conflict challenge replaces that base in the
 semantic envelope after the ordinary evidence chunk rebuilds the telemetry body.
 Normal source requests retain their existing batch classes and ACK contracts.
 
+**Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
+optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
+time the item is built, from the requests the cache detector already reads, less those the money
+fold does not count (a set-aside copy or zero usage); each request is keyed by its money hour,
+model and context bucket. A cell sums the requests and tokens of one hour, model, context bucket,
+cache lifetime (from the request's own cache writes, carried forward when it wrote none, unknown
+before the first write or when it wrote both buckets), pause since the previous counted request
+(first, under 5 minutes, 5 to 60 minutes, over 60 minutes), outcome (warm, rebuilt, or other by
+the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
+previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
+Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+travels with the session's next upload that changes usage. Coverage is complete or partial, never
+silent, and the schema version changes with any counting rule.
+
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
-unchanged. Owed entities never grant an automatic rebuild or re-offer. Retries
-use retained bodies; transcripts are read again only for changed input. Unknown
-non-permanent reasons hold their entity without invalidating sibling ACKs.
-Eligible superseded quarantines that become current again resume their remaining ordinary retry budget, saved before source acquisition.
+unchanged. Owed entities never grant an automatic rebuild or re-offer. For
+stale-body debt, retries use retained bodies and the scanner reads transcripts
+again only when the input changes. Unknown non-permanent reasons hold their
+entity without invalidating sibling ACKs.
+Ordinary quarantine retries use the saved failure count, deadline and witness.
+Eligible superseded quarantines that become current again resume their remaining
+retry budget. Preparation saves progress before leasing an indexed owning file,
+and an exact ACK in progress supersedes older index retry debt.
+Older quarantine records open with their refusal evidence intact. An ordinary
+save omits the retired reconstruction version and acquisition budget.
 
 **Refusal custody.** A fresh permanent `accepted_log_stale_older_upload` refusal
 follows the existing dominated, terminal residue path and never becomes an
@@ -979,13 +999,15 @@ head stores none, earns no credit and is not resent until it changes. Fixed
 expiry permits safe re-offering; the server returns no-op for an exact repeat
 even after ACK loss or restart. Requests are packed under 200 tasks and the
 server's 512 KiB body ceiling. The cache contains no task payloads, titles or
-raw IDs and never enters local graph load/save or receipt settlement. The file
-stays at `user_version` 1: its cloud tables are created if missing at open, and
-older builds open the file and ignore them. Cloud failures and retry deadlines
-do not change local delivery. Every hint, provider, send and cache admission
-validates current local identity; identity changes close admission and drain
-admitted I/O before replacing account or device state. Startup removes the
-retired per-Mac grant files under `cloud_sessions/` and nothing else.
+raw IDs and never enters local graph load/save or receipt settlement. History
+uses `user_version` 1. Opening an initialized v1 file adds any missing Cloud
+tables. Files at v2 are normalized to v1. Version 0.1.268 already uses the
+same Cloud tables. An unsupported history schema makes Cloud collection back
+off before delivery. Cloud failures and retry deadlines do not change local
+delivery. Every hint, provider, send and cache admission validates current
+local identity. Identity changes close admission and drain admitted I/O
+before replacing account or device state. Startup removes the retired
+per-Mac grant files under `cloud_sessions/` and nothing else.
 
 ### Collector approval continuity
 

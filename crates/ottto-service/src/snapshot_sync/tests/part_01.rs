@@ -85,9 +85,6 @@ mod upload_error_tests {
 pub(super) mod codex_archive_tests {
     include!("codex_archive_tests.rs");
 }
-mod terminal_contract_retry_tests {
-    include!("terminal_contract_retry_tests.rs");
-}
 mod ack_retention_tests {
     include!("ack_retention_tests.rs");
 }

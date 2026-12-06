@@ -386,18 +386,18 @@ impl Serialize for ScanIndex {
 pub(super) const FIELDS: &[&str] = &[
     "schema_version",
     "generation",
-    "upload_context_fingerprint", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "upload_context_fingerprint", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "files",
     "session_account_bindings",
     "terminal_jsonl_dispositions",
     "known_configured_scan_roots",
     "legacy_unresolved_root_file_witnesses",
-    "codex_state_only_snapshot_fingerprints", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "codex_state_only_blocked_session_ids", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "codex_state_only_blocked_by_file", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "codex_state_only_blocked_unattributed", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "codex_state_only_blocked_legacy", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "codex_state_only_blocked_attributed", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "codex_state_only_snapshot_fingerprints", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "codex_state_only_blocked_session_ids", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "codex_state_only_blocked_by_file", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "codex_state_only_blocked_unattributed", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "codex_state_only_blocked_legacy", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "codex_state_only_blocked_attributed", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "codex_parent_ownership_refs",
     "codex_parent_ownership_ledgers",
     "codex_parent_side_requests",
@@ -410,31 +410,31 @@ pub(super) const FIELDS: &[&str] = &[
     "codex_parent_proof_seq",
     "codex_proof_index_incarnation",
     "claude_desktop_title_files",
-    "claude_account_family_witnesses", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_account_family_pending", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_account_family_witnesses", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_account_family_pending", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_usage_family_witnesses",
-    "claude_usage_family_pending", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_usage_family_pending", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_request_census",
-    "claude_request_census_shadow", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_request_census_shadow", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_usage_authority_quarantine",
-    "claude_retired_family_tombstones", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_retired_family_tombstones_initialized", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_retired_family_tombstones_uncertain", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_duplicate_request_owners", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_duplicate_request_witness_overflowed", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_owned_start_census", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_retired_family_tombstones", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_retired_family_tombstones_initialized", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_retired_family_tombstones_uncertain", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_duplicate_request_owners", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_duplicate_request_witness_overflowed", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_owned_start_census", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_account_deferred_holds",
-    "claude_duplicate_fence_rearm_attempt", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_duplicate_fence_next_full_rearm_unix_seconds", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "claude_full_rearm_progress", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_duplicate_fence_rearm_attempt", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_duplicate_fence_next_full_rearm_unix_seconds", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "claude_full_rearm_progress", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_request_identity_contract",
-    "claude_request_identity_contract_changed", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_request_identity_contract_changed", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_desktop_store_cursor",
     "claude_desktop_store_upper_bound",
     "claude_desktop_store_sweep_had_errors",
     "claude_desktop_identity_census_complete",
     "claude_desktop_lineage_census_complete",
-    "claude_desktop_census_witness", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_desktop_census_witness", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_desktop_store_retry_attempt",
     "claude_desktop_store_retry_not_before_unix_seconds",
     "resume_after_path",
@@ -443,18 +443,18 @@ pub(super) const FIELDS: &[&str] = &[
     "bounded_sweep_had_unsettled_upload",
     "bounded_sweep_unsettled_causes",
     "traversal",
-    "claude_stale_family_carry", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_stale_family_carry", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "scan_residue_witness",
     "historical_replay_generation",
-    "context_curve_capability_enabled", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "context_curve_replay_epoch", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
-    "completed_context_curve_replay_generation", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "context_curve_capability_enabled", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "context_curve_replay_epoch", // TOMBSTONE: retired; the name stays accepted in stored field presence.
+    "completed_context_curve_replay_generation", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "confirmed_empty_files",
     "file_snapshot_fingerprints",
     "snapshot_activity_at",
     "accepted_snapshot_fingerprints",
     "accepted_snapshot_fingerprint_ledger_version",
-    "legacy_settlement_reconcile_after_fingerprint", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "legacy_settlement_reconcile_after_fingerprint", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "quarantined_snapshot_fingerprints",
     "claude_history_cutoff_unix_seconds",
     "claude_history_gate_loaded",
@@ -465,10 +465,10 @@ pub(super) const FIELDS: &[&str] = &[
     "accepted_rebuild_pending_since_unix_seconds",
     "accepted_rebuild_last_alarm_unix_seconds",
     "codex_counting_tombstones",
-    "reread_guard", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "reread_guard", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "codex_counting_evicted_legacy",
     "upload_ack_retirement_handoff",
-    "held_audit_progress", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "held_audit_progress", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "claude_money_birth_store",
     "claude_desktop_store_inventory", // Only versioned cursor fences are serialized.
     "claude_copy_removals",
@@ -476,7 +476,7 @@ pub(super) const FIELDS: &[&str] = &[
     "archives",
     "archive_deferred_alarm_count",
     "copy_prefix_last_accepted_nonce",
-    "claude_folder_login_ledger", // TOMBSTONE: decode-and-drop; preserve the legacy positional slot.
+    "claude_folder_login_ledger", // TOMBSTONE: retired; the name stays accepted in stored field presence.
     "tail_discovery",
 ];
 
@@ -1493,13 +1493,6 @@ fn present_raw<'de, D: serde::Deserializer<'de>>(
 }
 #[derive(Deserialize)]
 struct QuarantineRepair<'a> {
-    #[serde(
-        default = "terminal_contract_retry::legacy_contract",
-        deserialize_with = "terminal_contract_retry::decode_contract"
-    )]
-    reconstruction_contract: u16,
-    #[serde(default, deserialize_with = "terminal_contract_retry::decode_claims")]
-    contract_retry_claims: Option<u16>,
     witness: SnapshotQuarantineWitness,
     #[serde(borrow)]
     retry_after_unix_seconds: &'a RawValue,
@@ -1521,8 +1514,6 @@ fn repaired_quarantine(raw: &RawValue) -> Option<SnapshotQuarantineRecord> {
         })
     });
     let mut record = SnapshotQuarantineRecord {
-        contract_retry_claims: wire.contract_retry_claims,
-        reconstruction_contract: wire.reconstruction_contract,
         witness: wire.witness,
         retry_after_unix_seconds: serde_json::from_str(wire.retry_after_unix_seconds.get())
             .unwrap_or(0),

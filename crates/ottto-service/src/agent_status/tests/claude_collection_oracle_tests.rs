@@ -127,8 +127,7 @@ fn step(clock: u64, caller: &str, outcome: Value, requests: usize, saved: Value)
 }
 
 /// Read one saved file directly, never through the eligibility readers: they
-/// collapse a wrong-identity, wrong-fingerprint or unparseable file to
-/// "nothing" and can migrate keys while probing.
+/// collapse a wrong-identity, wrong-fingerprint or refused file to "nothing".
 fn raw_file(path: &Path) -> Value {
     match fs::read(path) {
         Ok(bytes) => present(
@@ -253,6 +252,197 @@ fn choose_upkeep_consent(consent: bool) {
             consent,
         )
         .unwrap();
+}
+
+const SIBLING_SLOT_ID: &str = "claude_slot_sibling_fixture";
+
+fn seed_slot_hold(fingerprint: &str, map_key: &str, history_key: &str) -> (PathBuf, Vec<u8>) {
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let path = claude_oauth_usage_breaker_path(account, organization);
+    let hold = json!({
+        "consecutive_failures": 3, "last_status": 401,
+        "last_failure_at_epoch_seconds": T - 1, "backoff_until_epoch_seconds": T - 1 + 86_400,
+        "credential_expires_at": TOKEN_EXPIRY
+    });
+    let bytes = serde_json::to_vec_pretty(&json!({
+        "schema_version": 1, "account_identifier_hash": account,
+        "organization_identifier_hash": organization, "config_fingerprint": fingerprint,
+        "auth_callers": {
+            (map_key): hold,
+            (claude_oauth_usage_slot_caller_key(SIBLING_SLOT_ID)): hold,
+        },
+        "last_auth_failure": {"caller": history_key, "status": 401, "at_epoch_seconds": T - 1},
+    }))
+    .unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    (path, bytes)
+}
+
+fn seed_due_scoped_cache() -> PathBuf {
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let path = claude_oauth_usage_cache_path(account, organization);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, SCOPED_USAGE_CACHE).unwrap();
+    path
+}
+
+fn assert_scoped_stale_fallback(receipt: &Value) {
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let mut cache: Value = serde_json::from_str(SCOPED_USAGE_CACHE).unwrap();
+    assert_eq!(receipt["saved"]["cache"], present(cache.clone()));
+    assert_eq!(receipt["saved"]["schedule"], absent());
+    let breaker = &receipt["saved"]["breaker"]["json"];
+    assert_eq!(breaker["account_identifier_hash"], account);
+    assert_eq!(breaker["organization_identifier_hash"], organization);
+
+    cache["windows"][0]["status"] = json!("unknown");
+    cache["windows"][0]["freshness"] = json!("stale");
+    cache["credit_balances"][0]["freshness"] = json!("stale");
+    assert_eq!(
+        receipt["outcome"]["result"]["ok"],
+        json!({
+            "windows": cache["windows"],
+            "credits": cache["credit_balances"],
+            "account_weekly_not_offered": false,
+            "account_session_not_offered": false,
+        })
+    );
+    let diagnostics = receipt["outcome"]["diagnostics"].as_array().unwrap();
+    assert!(!diagnostics.is_empty());
+    for diagnostic in diagnostics {
+        assert_eq!(diagnostic["account_identifier_hash"], account);
+        assert_eq!(diagnostic["organization_identifier_hash"], organization);
+    }
+}
+
+#[test]
+#[serial]
+fn raw_slot_breaker_refuses_and_next_provider_write_is_opaque() {
+    let pair = SCOPED_USAGE_PAIR;
+    let caller = slot(SCOPED_USAGE_SLOT_ID);
+    let key = caller.breaker_key();
+    let raw_key = format!("slot:{SCOPED_USAGE_SLOT_ID}");
+    let fingerprint = {
+        let _oauth = OAuthGuard::new("raw-breaker-refusal");
+        let fingerprint = claude_oauth_usage_config_fingerprint();
+        for (map_key, history_key) in [
+            (raw_key.as_str(), key.as_str()),
+            (key.as_str(), raw_key.as_str()),
+            (raw_key.as_str(), raw_key.as_str()),
+        ] {
+            let (path, bytes) = seed_slot_hold(&fingerprint, map_key, history_key);
+            assert!(read_claude_oauth_usage_breaker(pair.0, pair.1, &fingerprint).is_none());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            clear_claude_oauth_usage_auth_breaker(pair.0, pair.1, SIBLING_SLOT_ID);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            clear_claude_oauth_usage_breaker_after_success(
+                &caller,
+                pair.0,
+                pair.1,
+                &fingerprint,
+                T,
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fingerprint
+    };
+
+    let held = {
+        let collection = Collection::new("hashed-breaker-hold", vec![]);
+        let (path, bytes) = seed_slot_hold(&fingerprint, &key, &key);
+        seed_due_scoped_cache();
+        let held = collection.step(T, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
+        assert_scoped_stale_fallback(&held);
+        assert_eq!(
+            held["outcome"]["diagnostics"][0]["code"],
+            "claude_oauth_usage_circuit_open"
+        );
+        assert_eq!(collection.provider_calls(), 0);
+        let later = collection.step(T + 901, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
+        assert_scoped_stale_fallback(&later);
+        assert_eq!(collection.provider_calls(), 0);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        held
+    };
+
+    let collection = Collection::new("raw-breaker-opaque-write", vec![Err(401), Err(401)]);
+    let (path, _) = seed_slot_hold(&fingerprint, &raw_key, &raw_key);
+    let cache_path = seed_due_scoped_cache();
+    let first = collection.step(T, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
+    assert_eq!(collection.provider_calls(), 1);
+    assert_scoped_stale_fallback(&first);
+    assert_eq!(first["outcome"]["result"], held["outcome"]["result"]);
+    assert_eq!(
+        first["outcome"]["diagnostics"][0]["code"],
+        "claude_oauth_usage_auth_rejected"
+    );
+    let breaker = &first["saved"]["breaker"]["json"];
+    assert_eq!(
+        breaker["auth_callers"],
+        json!({ (key.as_str()): {
+            "consecutive_failures": 1, "last_status": 401, "last_failure_at_epoch_seconds": T,
+            "backoff_until_epoch_seconds": T + 900, "credential_expires_at": TOKEN_EXPIRY,
+        }})
+    );
+    assert_eq!(
+        breaker["last_auth_failure"],
+        json!({"caller": key, "status": 401, "at_epoch_seconds": T})
+    );
+    let rewritten = fs::read_to_string(&path).unwrap();
+    assert!(!rewritten.contains("slot:"));
+    assert!(!rewritten.contains(SCOPED_USAGE_SLOT_ID));
+    assert_eq!(
+        fs::read(&cache_path).unwrap(),
+        SCOPED_USAGE_CACHE.as_bytes()
+    );
+
+    let repeat = collection.step(T, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
+    assert_scoped_stale_fallback(&repeat);
+    assert_eq!(collection.provider_calls(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), rewritten);
+
+    let later = collection.step(T + 901, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
+    assert_scoped_stale_fallback(&later);
+    // Observed same-version behavior after the first strike's 900-second hold, not a cap.
+    assert_eq!(collection.provider_calls(), 2);
+}
+
+#[test]
+#[serial]
+fn version_change_resets_raw_and_hashed_breakers_equally() {
+    let pair = SCOPED_USAGE_PAIR;
+    let caller = slot(SCOPED_USAGE_SLOT_ID);
+    let key = caller.breaker_key();
+    let raw_key = format!("slot:{SCOPED_USAGE_SLOT_ID}");
+    let prior_fingerprint = claude::oauth_state::claude_oauth_usage_config_fingerprint_for(
+        CLAUDE_OAUTH_USAGE_ENDPOINT,
+        CLAUDE_OAUTH_BETA_HEADER,
+        "ottto/999.0.0 (subscription-usage-reader; +https://ottto.net)",
+        false,
+    );
+    let replay = |name, fixture_key: &str| {
+        let collection = Collection::new(name, vec![Err(401)]);
+        let fingerprint = claude_oauth_usage_config_fingerprint();
+        assert_ne!(prior_fingerprint, fingerprint);
+        let (path, bytes) = seed_slot_hold(&prior_fingerprint, fixture_key, fixture_key);
+        seed_due_scoped_cache();
+        assert!(read_claude_oauth_usage_breaker(pair.0, pair.1, &fingerprint).is_none());
+        clear_claude_oauth_usage_breaker_after_success(&caller, pair.0, pair.1, &fingerprint, T);
+        if fixture_key == raw_key.as_str() {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
+        let receipt = collection.step(T, &key, pair, || collect(pair, &caller, TOKEN_EXPIRY));
+        assert_scoped_stale_fallback(&receipt);
+        (receipt, collection.provider_calls())
+    };
+    let (hashed, hashed_calls) = replay("old-version-hashed-breaker", &key);
+    let (raw, raw_calls) = replay("old-version-raw-breaker", &raw_key);
+    assert_eq!(hashed_calls, 1);
+    assert_eq!(raw_calls, hashed_calls);
+    assert_eq!(raw, hashed);
 }
 
 mod money_equivalence_tests {

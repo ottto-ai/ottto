@@ -1359,6 +1359,8 @@ mod tests {
             claude_usage_occurrences: std::collections::BTreeMap::new(),
             request_contributions: Box::new([]),
             cache_observations: None,
+            cache_pause_counts: None,
+            claude_subagent_builtin: None,
             cache_observations_state: None,
             cache_base_head_etag: None,
             cache_conflict_answer: None,

@@ -125,7 +125,6 @@ use claude::login::claude_oauth_account_identifier_hash_for;
 use claude::login::claude_oauth_keychain_lookup_arguments;
 use claude::login::claude_oauth_usage_cache_path;
 use claude::login::claude_oauth_usage_error;
-use claude::login::claude_oauth_usage_legacy_cache_path;
 use claude::login::claude_strong_oauth_identity_hashes;
 use claude::login::effective_user_account_name;
 #[cfg(unix)]
@@ -190,9 +189,7 @@ use claude::oauth_cache::claude_snapshot_account_weekly_not_offered;
 use claude::oauth_cache::claude_snapshot_has_account_windows;
 use claude::oauth_cache::fresh_quota_windows;
 pub(crate) use claude::oauth_cache::ottto_user_agent;
-#[cfg(test)]
 use claude::oauth_cache::read_claude_oauth_usage_cache;
-use claude::oauth_cache::read_claude_oauth_usage_cache_with_legacy_migration;
 use claude::oauth_cache::write_claude_oauth_usage_cache;
 use claude::oauth_schedule::claude_background_read_withheld;
 #[cfg(test)]
@@ -248,9 +245,7 @@ use claude::oauth_state::claude_oauth_usage_caller_auth_hold_diagnostic;
 use claude::oauth_state::claude_oauth_usage_circuit_open_diagnostic;
 use claude::oauth_state::claude_oauth_usage_config_fingerprint;
 use claude::oauth_state::claude_oauth_usage_failure_class;
-use claude::oauth_state::claude_oauth_usage_legacy_breaker_path;
 pub(crate) use claude::oauth_state::claude_oauth_usage_network_disabled;
-use claude::oauth_state::claude_oauth_usage_opaque_caller_key;
 use claude::oauth_state::claude_oauth_usage_slot_caller_key;
 #[cfg(test)]
 pub(crate) use claude::oauth_state::clear_claude_oauth_usage_auth_breaker;
@@ -713,7 +708,6 @@ use types::CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX;
 use types::CLAUDE_OAUTH_BEFORE_SEND_HOOK;
 use types::CLAUDE_OAUTH_BETA_HEADER;
 use types::CLAUDE_OAUTH_COLLECTION_ATTEMPT_LOCKS;
-use types::CLAUDE_OAUTH_LEGACY_MIGRATION_LOCK;
 #[cfg(test)]
 use types::CLAUDE_OAUTH_PROVIDER_CALLS;
 #[cfg(test)]
@@ -734,11 +728,7 @@ use types::CLAUDE_OAUTH_USAGE_CACHE_FRESH_AGE_SECONDS;
 use types::CLAUDE_OAUTH_USAGE_CACHE_MAX_AGE_SECONDS;
 use types::CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION;
 use types::CLAUDE_OAUTH_USAGE_ENDPOINT;
-use types::CLAUDE_OAUTH_USAGE_LEGACY_BREAKER_FILE;
-use types::CLAUDE_OAUTH_USAGE_LEGACY_CACHE_FILE;
-use types::CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION;
 pub(crate) use types::CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE;
-use types::CLAUDE_OAUTH_USAGE_RAW_SLOT_CALLER_KEY_PREFIX;
 use types::CLAUDE_OAUTH_USAGE_REFRESH_SECONDS;
 use types::CLAUDE_OAUTH_USAGE_RETRY_AFTER_FALLBACK_SECONDS;
 use types::CLAUDE_OAUTH_USAGE_SLOT_CALLER_KEY_PREFIX;

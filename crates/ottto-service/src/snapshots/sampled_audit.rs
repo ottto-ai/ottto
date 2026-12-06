@@ -390,13 +390,13 @@ mod tests {
             ("prefix", Some(prefix.as_str())),
         ]);
         index.save_fixture(&path).unwrap();
-        let (raw, _) = ScanIndex::load_inner(&path, None).unwrap();
+        let (raw, _) = ScanIndex::load_inner(&path).unwrap();
         assert_eq!(version(&raw, "complete"), Some(complete));
         let mut loaded = ScanIndex::load(&path).unwrap();
         assert_eq!(version(&loaded, "complete").as_deref(), Some(PLAIN));
         assert_eq!(version(&loaded, "prefix"), Some(prefix.clone()));
         loaded.save(&path).unwrap();
-        let (raw, _) = ScanIndex::load_inner(&path, None).unwrap();
+        let (raw, _) = ScanIndex::load_inner(&path).unwrap();
         assert_eq!(version(&raw, "complete").as_deref(), Some(PLAIN));
         assert_eq!(version(&raw, "prefix"), Some(prefix));
         let restarted = ScanIndex::load(&path).unwrap();

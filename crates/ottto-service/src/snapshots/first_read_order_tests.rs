@@ -550,7 +550,7 @@ fn a_tier_waits_only_for_work_inside_the_import() {
         .insert("fp-retry".into(), key(&old));
     assert!(
         !index.first_read_tier_finished(source, ledger),
-        "a contract retry holds the tier"
+        "an ordinary retry holds the tier"
     );
     let _ = fs::remove_dir_all(root);
 }

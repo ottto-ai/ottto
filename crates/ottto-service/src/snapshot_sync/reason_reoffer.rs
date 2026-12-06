@@ -636,8 +636,6 @@ impl SnapshotUploadProgress {
         self.active_reason_reoffers.clear();
         self.attempted_reason_reoffers.clear();
         self.reason_reoffer_counts = reason_reoffer::ReofferCounts::default();
-        let mut contract_retry_changed =
-            std::mem::take(&mut self.terminal_contract_retry_pending_save);
         // The upload ledger is saved immediately after an exact ACK, before
         // the index can retire its older quarantine. On crash/restart that ACK
         // is the stronger fact and must not be overwritten by restoring the
@@ -668,43 +666,15 @@ impl SnapshotUploadProgress {
                     .quarantined_fingerprints
                     .get(fingerprint)
                     .is_some_and(|old| {
-                        old.reconstruction_contract < record.reconstruction_contract
-                            || (old.reconstruction_contract == record.reconstruction_contract
-                                && old.witness.item_wire_byte_limit
-                                    < record.witness.item_wire_byte_limit)
+                        old.witness.item_wire_byte_limit < record.witness.item_wire_byte_limit
                     })
                 {
-                    contract_retry_changed |= self.quarantined_fingerprints[fingerprint]
-                        .reconstruction_contract
-                        < record.reconstruction_contract;
-                    let mut replacement = record.clone();
-                    crate::snapshots::terminal_contract_retry::merge_claims(
-                        &mut replacement,
-                        &self.quarantined_fingerprints[fingerprint],
-                    );
                     self.quarantined_fingerprints
-                        .insert(fingerprint.clone(), replacement);
+                        .insert(fingerprint.clone(), record.clone());
                 }
                 self.quarantined_fingerprints
                     .entry(fingerprint.clone())
-                    .or_insert_with(|| {
-                        contract_retry_changed |= record.reconstruction_contract > 1;
-                        record.clone()
-                    });
-            }
-        }
-        contract_retry_changed |= crate::snapshots::terminal_contract_retry::merge_maps(
-            &mut self.quarantined_fingerprints,
-            index_quarantine,
-        );
-        for (fingerprint, record) in &mut self.quarantined_fingerprints {
-            if !self
-                .permanent_rejections
-                .get(fingerprint)
-                .is_some_and(PermanentSnapshotRejection::has_stale_debt)
-            {
-                contract_retry_changed |=
-                    crate::snapshots::terminal_contract_retry::exhaust(record);
+                    .or_insert_with(|| record.clone());
             }
         }
         // The server-permanent exact-body fact dominates an older index timer.
@@ -762,8 +732,7 @@ impl SnapshotUploadProgress {
                         .as_deref()
                         .is_some_and(|body| self.refused_body(fingerprint, body))
                     && record.disposition == SnapshotQuarantineDisposition::RetryPending
-                    && ((record.contract_retry_claims.is_none()
-                        && !record.witness.same_retry_contract(active)
+                    && ((!record.witness.same_retry_contract(active)
                         && !crate::snapshots::quarantine_context_only_changed(
                             &record.witness,
                             active,
@@ -812,23 +781,10 @@ impl SnapshotUploadProgress {
             }
         }
         self.reason_reoffer_counts.deferred_budget = due_reoffers.len();
-        for fingerprint in &retry {
-            let record = self
-                .quarantined_fingerprints
-                .get_mut(fingerprint)
-                .expect("selected quarantine retry exists");
-            if record.contract_retry_claims.is_some() {
-                crate::snapshots::terminal_contract_retry::claim(record);
-                self.pace_retry(fingerprint);
-            }
-            // Selection is not a send. Offered or still-queued work keeps its
-            // deadline; source-held work is paced at the final offer boundary.
-        }
+        // Offered or still-queued work keeps its deadline. Source-held work
+        // is paced at the final offer boundary.
         self.active_quarantine_retries = retry;
-        !self.active_quarantine_retries.is_empty()
-            || version_only_kept > 0
-            || reoffer_changed
-            || contract_retry_changed
+        !self.active_quarantine_retries.is_empty() || version_only_kept > 0 || reoffer_changed
     }
 
     /// Due, exactly bound refusal re-offers: fingerprint -> (deadline, body).
@@ -1081,9 +1037,7 @@ impl SnapshotUploadProgress {
             let Some(record) = self.quarantined_fingerprints.get_mut(fingerprint) else {
                 return true;
             };
-            if record.contract_retry_claims.is_some()
-                || record.disposition != SnapshotQuarantineDisposition::RetryPending
-            {
+            if record.disposition != SnapshotQuarantineDisposition::RetryPending {
                 return true;
             }
             record.witness = self
@@ -1153,24 +1107,13 @@ impl SnapshotUploadProgress {
             .active_quarantine_witness
             .clone()
             .expect("upload progress always has an active quarantine witness");
-        let budget = self
+        let existing = self
             .quarantined_fingerprints
             .get(fingerprint)
             .filter(|record| {
                 record.upload_body_witness.as_deref() == Some(body_witness)
-                    || (record.upload_body_witness.is_none()
-                        && record.contract_retry_claims.is_some())
+                    && record.witness.same_retry_contract(&witness)
             });
-        let existing = budget.filter(|record| record.witness.same_retry_contract(&witness));
-        let contract_retry_claims = budget.and_then(|record| record.contract_retry_claims);
-        let reconstruction_contract = budget.map_or(
-            crate::snapshots::terminal_contract_retry::current_contract(),
-            |record| {
-                record
-                    .reconstruction_contract
-                    .max(crate::snapshots::terminal_contract_retry::current_contract())
-            },
-        );
         let stale_owed = self.owed_stale_body(fingerprint, body_witness);
         // A refused stale body owes an answer; it spends no reconstruction
         // exhaustion budget. Keep the existing RetryPending decoder contract.
@@ -1197,8 +1140,6 @@ impl SnapshotUploadProgress {
         self.quarantined_fingerprints.insert(
             fingerprint.to_string(),
             SnapshotQuarantineRecord {
-                contract_retry_claims,
-                reconstruction_contract,
                 witness,
                 retry_after_unix_seconds: if disposition
                     == SnapshotQuarantineDisposition::UnprovenTerminal
@@ -1317,7 +1258,6 @@ impl SnapshotUploadProgress {
             .expect("quarantine just recorded");
         if stale_owed {
             record.disposition = SnapshotQuarantineDisposition::RetryPending;
-            record.contract_retry_claims = None;
         } else if self.context_resend.is_candidate(fingerprint) && !usage_identical {
             // Current-context not_stored re-offers retain ordinary retry custody.
             // Exponential 6h/12h, capped by the existing 12h decoder bound.
@@ -1367,14 +1307,9 @@ impl SnapshotUploadProgress {
             .quarantined_fingerprints
             .get_mut(fingerprint)
             .expect("quarantine just recorded");
-        record.failed_reconstruction_count = if record.contract_retry_claims.is_some() {
-            MAX_SNAPSHOT_RECONSTRUCTION_FAILURES - 1
-        } else {
-            1
-        };
+        record.failed_reconstruction_count = 1;
         record.disposition = SnapshotQuarantineDisposition::RetryPending;
         record.retry_after_unix_seconds = retry_after_unix_seconds;
-        crate::snapshots::terminal_contract_retry::exhaust(record);
     }
 
     /// Outage custody: hold each body of the page that has no exact ACK, hold
@@ -1441,9 +1376,6 @@ impl SnapshotUploadProgress {
                 && !self.permanent_rejections.contains_key(fingerprint)
                 && record.disposition == SnapshotQuarantineDisposition::SupersededTerminal
                 && record.failed_reconstruction_count < MAX_SNAPSHOT_RECONSTRUCTION_FAILURES
-                && record
-                    .contract_retry_claims
-                    .is_none_or(|n| n < crate::snapshots::terminal_contract_retry::MAX_CLAIMS)
             {
                 record.disposition = SnapshotQuarantineDisposition::RetryPending;
                 record.retry_after_unix_seconds = 0;
