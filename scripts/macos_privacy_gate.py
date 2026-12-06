@@ -81,6 +81,9 @@ ROLE_FILES = {
 JSON_ROLES = {"sbom", "launch_smoke", "manifest", "rc_evidence", "clean_machine_evidence", "privacy_receipt"}
 ZIP_EXECUTABLES = {"cli_zip": "ottto", "service_zip": "ottto-service"}
 PRODUCT_SLOTS = {"Contents/MacOS/Ottto", "Contents/Helpers/ottto", "Contents/Helpers/ottto-service"}
+# The Companion's Developer ID provisioning profile (signed builds only). It names the signer: its
+# certificate list holds the Developer ID leaf and its plist the team name.
+PROFILE_REL = "Contents/embedded.provisionprofile"
 SPARKLE_DIR = "Contents/Frameworks/Sparkle.framework/"
 CPU_ARM64, CPU_X86_64 = 0x0100000C, 0x01000007
 ARCH_NAMES = {CPU_ARM64: "arm64", CPU_X86_64: "x86_64"}
@@ -892,6 +895,15 @@ class Representation:
         return False
 
 
+class VerifiedProfile(list):
+    """[(0, len)] for an embedded profile bound to its app's verified leaf; .leaf is that leaf's
+    SHA-256, the one DeveloperCertificates entry whose decoded bytes keep the signer omission."""
+
+    def __init__(self, length, leaf):
+        super().__init__([(0, length)])
+        self.leaf = leaf
+
+
 class Gate:
     def __init__(self, policy, markers, profile, scratch=None):
         self.policy, self.profile, self.markers = policy, profile, markers
@@ -1020,41 +1032,51 @@ class Gate:
             raise Incomplete("json_parse")
         self.walk_values(document, rep)
 
-    def walk_values(self, value, rep, key=""):
+    def walk_values(self, value, rep, profile_leaf=None):
         counter = [0]
 
-        def visit(item, field_key):
+        def visit(item, path, field_key):
             counter[0] += 1
             if isinstance(item, dict):
                 for k, v in item.items():
-                    self.scan_text(str(k), rep, counter[0], "key")
-                    visit(v, str(k))
+                    key = str(k)
+                    self.scan_text(key, rep, counter[0], "key")
+                    visit(v, (*path, key), key)
             elif isinstance(item, list):
-                for v in item:
-                    visit(v, field_key)
+                for index, v in enumerate(item):
+                    visit(v, (*path, index), field_key)
             elif isinstance(item, str):
-                self.scan_text(item, rep, counter[0])
+                text_rep = rep
+                if profile_leaf and path == ("TeamName",):
+                    text_rep = Representation(rep.role, rep.key, signed=True)
+                self.scan_text(item, text_rep, counter[0])
                 if "%" in item and (item.lower().startswith(("http://", "https://"))
                                     or field_key.lower().endswith("url")):
                     self.scan_text(url_decoded(item), rep, counter[0], "url")
             elif isinstance(item, (bytes, bytearray)):
-                self.scan_bytes(bytes(item), Representation(rep.role, (rep.key, "data", counter[0])))
+                item = bytes(item)
+                signed = (profile_leaf is not None and len(path) == 2 and path[0] == "DeveloperCertificates"
+                          and isinstance(path[1], int) and sha256(item) == profile_leaf)
+                self.scan_bytes(item, Representation(rep.role, (rep.key, "data", counter[0]), signed=signed))
             elif isinstance(item, (int, float)) and not isinstance(item, bool):
                 # A consumer that reserializes the document (the attestation action sends the
                 # SBOM as a parsed object) can print a number in another form.
                 for form in number_forms(item):
                     self.scan_text(form, rep, counter[0], "number")
-        visit(value, key)
+        visit(value, (), "")
 
-    def scan_plist(self, data, rep):
-        self.scan_bytes(data, rep)
+    def scan_plist(self, data, rep, profile_leaf=None):
+        # A verified profile's serialization repeats signer literals already covered by the
+        # signed CMS byte scan. Apply the field-specific policy to the parsed values below.
+        raw_rep = Representation(rep.role, rep.key, signed=True) if profile_leaf else rep
+        self.scan_bytes(data, raw_rep)
         if re.search(rb"<!ENTITY", data, re.I):
             raise Incomplete("plist_entity")
         try:
             document = plistlib.loads(data, dict_type=NoDuplicateDict)
         except Exception:
             raise Incomplete("plist_parse")
-        self.walk_values(document, rep)
+        self.walk_values(document, rep, profile_leaf=profile_leaf)
 
     def scan_xml(self, data, rep):
         self.scan_bytes(data, rep)
@@ -1098,7 +1120,7 @@ class Gate:
 
     def verified_signature(self, path, role, deep=False, arch=None):
         """Native Developer ID verification of a signed path (or one architecture of it) plus the
-        pinned leaf of that same signature."""
+        pinned leaf of that same signature. Returns that leaf's SHA-256 (truthy) or None."""
         if not self.trust_tool_available():
             raise Incomplete("trust_unavailable")
         parent, name = os.path.split(os.path.abspath(path))
@@ -1106,7 +1128,7 @@ class Gate:
         args = ["--verify", "--strict"] + select + (["--deep"] if deep else []) + ["-R", DEVID_REQ, name]
         if run_tool("codesign", args, cwd=parent).returncode != 0:
             self.finding(role, "signature", "verify")
-            return False
+            return None
         work = tempfile.mkdtemp(dir=self.scratch)
         try:
             run_tool("codesign", ["-d"] + select + ["--extract-certificates=" + os.path.join(work, "cert"), name],
@@ -1120,8 +1142,8 @@ class Gate:
             remove_tree(work)
         if leaf not in self.policy.leaf:
             self.finding(role, "signature", "leaf_pin")
-            return False
-        return True
+            return None
+        return leaf
 
     def verified_intervals(self, path, role, data):
         """Byte intervals of the Mach-O slices whose own signature verifies against the pin.
@@ -1148,6 +1170,34 @@ class Gate:
             return self.verified_intervals(path, role, data)
         finally:
             remove_tree(work)
+
+    def profile_content(self, data):
+        """The provisioning profile's property list as `security cms -D` decodes it, or None."""
+        if not self.trust_tool_available():
+            raise Incomplete("trust_unavailable")
+        result = run_tool("security", ["cms", "-D"], inp=data)
+        return result.stdout if result.returncode == 0 and result.stdout else None
+
+    def verified_profile(self, data, role, leaf):
+        """A VerifiedProfile when the profile lists `leaf`, else []. `leaf` is the pinned leaf
+        SHA-256 that verified_signature returned for the app tree holding this profile (that
+        signature seals the profile). The profile is bound to that one leaf: listing some other
+        pinned certificate (two pins during a rotation) does not qualify."""
+        if not (isinstance(leaf, str) and leaf in self.policy.leaf):
+            self.finding(role, "signature", "profile_leaf")
+            return []
+        content = self.profile_content(data)
+        try:
+            certificates = plistlib.loads(content).get("DeveloperCertificates") if content else None
+        except Exception:
+            certificates = None
+        if not isinstance(certificates, list) or not all(isinstance(c, bytes) for c in certificates):
+            self.finding(role, "signature", "profile_verify")
+            return []
+        if leaf not in {sha256(c) for c in certificates}:
+            self.finding(role, "signature", "profile_leaf")
+            return []
+        return VerifiedProfile(len(data), leaf)
 
     # --- Mach-O policy
     def check_macho(self, data, role, slot):
@@ -1183,7 +1233,18 @@ class Gate:
         signed_ok(rel, data) returns the verified slice intervals of a signed Mach-O (or [])."""
         legal = legal_name is not None and self.legal_ok(legal_name, data)
         rep = Representation(role, rep_key, legal=legal)
-        if is_macho(data[:4]):
+        if rel == PROFILE_REL:
+            # A profile qualifies only when it lists the verified app signature's pinned leaf.
+            verified = signed_ok(rel, data) if signed_ok else []
+            leaf = getattr(verified, "leaf", None)
+            rep.signed = leaf is not None
+            self.scan_bytes(data, rep)
+            content = self.profile_content(data)
+            if content is None:
+                self.finding(role, "structure", "profile_decode")
+            else:
+                self.scan_plist(content, Representation(role, (rep_key, "profile")), profile_leaf=leaf)
+        elif is_macho(data[:4]):
             slot = ("companion" if rel == "Contents/MacOS/Ottto" else "product") if rel in PRODUCT_SLOTS else None
             if rel.startswith(SPARKLE_DIR):
                 slot = "sparkle:" + rel[len(SPARKLE_DIR):]
@@ -1273,17 +1334,22 @@ class Gate:
     # --- roles
     def scan_app_tree(self, path, role, signed, shipped, inventory=None):
         """Ottto.app: unsigned before signing, or a verified signed bundle."""
-        tree_ok = signed and self.verified_signature(path, role, deep=True)
+        tree_leaf = self.verified_signature(path, role, deep=True) if signed else None
 
         def signed_ok(rel, data):
-            return self.verified_intervals(os.path.join(path, rel), role, data) if tree_ok else []
+            if not tree_leaf:
+                return []
+            if rel == PROFILE_REL:
+                return self.verified_profile(data, role, tree_leaf)
+            return self.verified_intervals(os.path.join(path, rel), role, data)
 
         if self.sparkle is None:
             self.sparkle = sparkle_expected()
         seen_macho = set()
 
         def tracking_ok(rel, data):
-            seen_macho.add(rel)
+            if rel != PROFILE_REL:
+                seen_macho.add(rel)
             return signed_ok(rel, data)
 
         self.scan_xattrs(path, role, (role, "tree", ""), shipped)
@@ -1324,33 +1390,44 @@ class Gate:
         """The temporary app ZIP: exactly the checked app tree, and the app extracted from these
         exact bytes verifies natively (deep, strict, Developer ID, pinned leaf per slice)."""
         expected = {"": ("d", stat.S_IMODE(os.lstat(expect_app).st_mode))}
-        source_ok = self.verified_signature(expect_app, role, deep=True)
+        source_leaf = self.verified_signature(expect_app, role, deep=True)
 
         def source_signed(rel, content):
-            return self.verified_intervals(os.path.join(expect_app, rel), role, content) if source_ok else []
+            if not source_leaf:
+                return []
+            if rel == PROFILE_REL:
+                return self.verified_profile(content, role, source_leaf)
+            return self.verified_intervals(os.path.join(expect_app, rel), role, content)
 
         self.walk_tree(expect_app, role, False, source_signed, app_link_ok, "Contents/Resources/", expected)
         members = zip_members(data)
         files = {k: v for k, v in expected.items() if v[0] != "d"}
         # ditto sees the archive only when its members are already exactly the checked tree with
         # the allowed links; otherwise nothing is extracted and no signed omission applies.
-        extracted, extracted_ok = None, False
+        extracted, extracted_leaf = None, None
         if zip_layout(members, expected) == files:
             extracted = self.extract_app_zip(path)
-            extracted_ok = self.verified_signature(extracted, role, deep=True)
+            extracted_leaf = self.verified_signature(extracted, role, deep=True)
             copy = {}
             self.walk_tree(extracted, role, False, inventory=copy, scan=False)
             if {k: v for k, v in copy.items() if v[0] != "d"} != files:
                 self.finding(role, "structure", "zip_extracted")
-                extracted_ok = False
+                extracted_leaf = None
+            elif extracted_leaf and extracted_leaf != source_leaf:
+                self.finding(role, "signature", "zip_leaf")
+                extracted_leaf = None
         else:
             self.finding(role, "structure", "zip_layout")
         cache = {}
 
         def signed_ok(rel, content):
             if rel not in cache:
-                cache[rel] = (self.verified_intervals(os.path.join(extracted, rel), role, content)
-                              if extracted_ok and files.get(rel, (None,))[-1] == sha256(content) else [])
+                if not (extracted_leaf and files.get(rel, (None,))[-1] == sha256(content)):
+                    cache[rel] = []
+                elif rel == PROFILE_REL:
+                    cache[rel] = self.verified_profile(content, role, extracted_leaf)
+                else:
+                    cache[rel] = self.verified_intervals(os.path.join(extracted, rel), role, content)
             return cache[rel]
 
         actual, intervals = {}, []
@@ -1383,7 +1460,7 @@ class Gate:
             legal_name = rel.rsplit("/", 1)[-1] if rel.startswith("Contents/Resources/") and rel.count("/") == 2 else None
             self.scan_member(rel, content, role, rep_key, signed_ok, legal_name)
             if stored:
-                if is_macho(content[:4]):
+                if is_macho(content[:4]) or rel == PROFILE_REL:
                     intervals += [(stored[0] + low, stored[0] + high, True, False)
                                   for low, high in signed_ok(rel, content)]
                 elif legal_name is not None and self.legal_ok(legal_name, content):
@@ -1408,7 +1485,7 @@ class Gate:
         attachment. A check that cannot run makes the scan incomplete."""
         if not self.trust_tool_available():
             raise Incomplete("trust_unavailable")
-        signed = self.verified_signature(path, role)
+        signed = bool(self.verified_signature(path, role))
         parent, name = os.path.split(os.path.abspath(path))
         if run_tool("hdiutil", ["verify", "-quiet", name], cwd=parent).returncode != 0:
             self.finding(role, "structure", "dmg_verify")

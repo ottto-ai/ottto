@@ -289,6 +289,20 @@ digest and counts, never a literal.
   name inside signed bytes is not flagged; it is public through `NOTICE` and
   every signature. A legal name that appears in the license files must be
   tagged `owner+signer:`, because the decoded disk has no per-file exception.
+- The Developer ID provisioning profile at
+  `Ottto.app/Contents/embedded.provisionprofile` names the signer in its team
+  name and in the subject of its certificate. `signer:` and `owner+signer:`
+  literals in the signed CMS bytes are omitted when the app's own signature
+  (which seals the profile) verifies to a pinned leaf and the decoded profile
+  lists that same leaf. A profile that lists only another pin (two pins during
+  a certificate rotation) does not qualify. In the fields decoded with
+  `security cms -D`, the omission applies only to the top-level `TeamName`
+  string and the matching certificate bytes in the top-level
+  `DeveloperCertificates` array. Other decoded fields use normal marker rules.
+  In the app ZIP, the extracted app must verify to the same leaf as the
+  checked tree. A profile that does not decode, or does not list the leaf,
+  blocks as `structure` or `signature`, and every other marker in it still
+  blocks.
 - The account's full name, when it equals a listed literal (NFC,
   case-folded), takes that literal's tag and omissions and is still searched
   in its own spelling. Every other machine string (user, home, host, runner,
@@ -480,7 +494,8 @@ design and is scanned again at each later stage.
   checked as a typed field, plus the gate's fixed diagnostics.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
-  signing reads a copy of the committed entitlements from a temporary folder,
+  signing reads a copy of the committed entitlements (and, for Developer ID
+  signing, the committed provisioning profile) from a temporary folder,
   so no child tool gets the checkout path as an operand. The one exception is
   the compiler's prefix map, which must name the checkout to remove it from
   the binaries (SwiftPM passes the compiler absolute source paths itself). In

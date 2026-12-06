@@ -43,6 +43,13 @@ exit 0
 SH
 chmod +x "$FAKE_BIN/spctl"
 
+cat > "$FAKE_BIN/syspolicy_check" <<'SH'
+#!/usr/bin/env sh
+printf 'syspolicy_check %s\n' "$*" >> "$OTTTO_NOTARIZE_TEST_LOG"
+exit "${OTTTO_NOTARIZE_TEST_SYSPOLICY_STATUS:-0}"
+SH
+chmod +x "$FAKE_BIN/syspolicy_check"
+
 cat > "$FAKE_BIN/ditto" <<'SH'
 #!/usr/bin/env sh
 printf 'ditto %s\n' "$*" >> "$OTTTO_NOTARIZE_TEST_LOG"
@@ -480,6 +487,13 @@ if ! grep -q "spctl --assess --type execute .*Ottto.app$" "$VALIDATE_ONLY_LOG"; 
   echo "Expected app Gatekeeper assessment to use execute policy" >&2
   exit 1
 fi
+# [behaviour] The stapled app passes the launch-time checks (embedded profile
+# included) before it is marked notarized; helpers are not app bundles.
+if ! grep -q "syspolicy_check distribution .*Ottto.app$" "$VALIDATE_ONLY_LOG" ||
+  grep -q "syspolicy_check distribution .*ottto$" "$VALIDATE_ONLY_LOG"; then
+  echo "Expected syspolicy_check distribution on the app only" >&2
+  exit 1
+fi
 if [[ "$(jq -r '.artifacts[0].notarized' "$VALIDATE_ONLY_MANIFEST")" != "true" ]]; then
   echo "Expected validate-only app artifact to be marked notarized" >&2
   exit 1
@@ -535,6 +549,29 @@ if OTTTO_NOTARIZE_TEST_LOG="$GATE_LOG" \
   echo "Expected notarize to refuse a privacy policy without a marker list" >&2
   exit 1
 fi
+# [behaviour] An app macOS would refuse to launch (for example a provisioning
+# profile it rejects) stops notarization before the manifest says notarized.
+REFUSED_MANIFEST="$TMP_DIR/syspolicy-refused-manifest.json"
+write_manifest "$REFUSED_MANIFEST"
+if OTTTO_NOTARIZE_TEST_LOG="$TMP_DIR/syspolicy-refused.log" \
+  OTTTO_NOTARIZE_TEST_SYSPOLICY_STATUS=1 \
+  PATH="$FAKE_BIN:$PATH" \
+  "$NOTARIZE" \
+    --manifest "$REFUSED_MANIFEST" \
+    --artifact-name Ottto.app \
+    --validate-only >"$TMP_DIR/syspolicy-refused.out" 2>&1; then
+  echo "Expected a syspolicy_check distribution refusal to fail notarization" >&2
+  exit 1
+fi
+grep -Fq "syspolicy_check distribution refused Ottto.app" "$TMP_DIR/syspolicy-refused.out" || {
+  echo "Notarization did not report the syspolicy_check refusal: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
+  exit 1
+}
+if [[ "$(jq -r '.artifacts[0].notarized' "$REFUSED_MANIFEST")" != "false" ]]; then
+  echo "A refused app must not be marked notarized" >&2
+  exit 1
+fi
+
 chflags -R nouchg "$GATE_WORK" 2>/dev/null || true
 
 echo "macos_notarize artifact filter tests passed"
