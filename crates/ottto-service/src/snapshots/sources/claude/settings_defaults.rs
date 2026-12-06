@@ -10,9 +10,9 @@ use std::path::Path;
 /// are a few KiB; anything larger is not a config file we should be parsing.
 const MAX_CLAUDE_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Most models reported in `reasoning_effort_by_model`. Real files hold a
-/// handful; the cap only bounds a pathological one.
-const MAX_CLAUDE_EFFORT_BY_MODEL_ENTRIES: usize = 16;
+/// Most models reported in a per-model map such as `reasoning_effort_by_model`.
+/// Real files hold a handful; the cap only bounds a pathological one.
+const MAX_CLAUDE_BY_MODEL_ENTRIES: usize = 16;
 
 /// Models that still take the user file's legacy top-level `effortLevel` when
 /// nothing else sets their effort, as listed by Claude Code 2.1.300. Newer models
@@ -51,7 +51,7 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// `reasoning_effort` comes from Claude Code's durable effort setting. Current
 /// Claude Code saves `/effort` per model under `modelSettings.<model>.effortLevel`;
 /// the user file's top-level `effortLevel` is the legacy key it no longer
-/// updates. See `effort_for_key` and `resolve_claude_effort` for which value
+/// updates. See `value_for_key` and `resolve_claude_effort` for which value
 /// wins. The value is reported exactly as configured; nothing is normalized and
 /// no default is invented when the key is absent. `reasoning_effort_by_model` reports every saved per-model effort
 /// on its own, so a `/effort` change shows even when no model is saved.
@@ -63,7 +63,7 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 pub(crate) struct ClaudeConfigDefaults {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
-    /// Canonical `modelSettings` key to its effort; see `claude_effort_by_model`.
+    /// Canonical `modelSettings` key to its effort; see `claude_value_by_model`.
     pub reasoning_effort_by_model: BTreeMap<String, String>,
     pub approval_policy: Option<String>,
     pub fast_mode_enabled: Option<bool>,
@@ -108,7 +108,7 @@ struct ClaudeSettingsRaw {
     /// One entry per readable file, lowest precedence first. Effort is resolved
     /// only after the winning `model` is known, because the per-model key it
     /// selects may come from a different file.
-    effort_scopes: Vec<ClaudeEffortScope>,
+    effort_scopes: Vec<ClaudeModelScope<String>>,
     /// The user file's top-level `effortLevel`, which Claude Code treats as
     /// legacy; see `resolve_claude_effort`.
     legacy_effort: Option<(String, String)>,
@@ -119,14 +119,15 @@ struct ClaudeSettingsRaw {
     sandbox_auto_allow_bash: Option<(bool, String)>,
 }
 
-/// Effort keys from one Claude Code settings file.
-#[derive(Debug, Clone, Default)]
-struct ClaudeEffortScope {
+/// One per-model setting from one Claude Code settings file: its top-level
+/// value and its `modelSettings.<key>` values. For effort the top-level key is
+/// `effortLevel`, except in the user file (see `legacy_effort`).
+#[derive(Debug, Clone)]
+struct ClaudeModelScope<T> {
     label: String,
-    /// Top-level `effortLevel`, except in the user file (see `legacy_effort`).
-    top_level: Option<String>,
-    /// `modelSettings.<key>.effortLevel` by canonical model key.
-    by_model: BTreeMap<String, String>,
+    top_level: Option<T>,
+    /// Values by canonical `modelSettings` key.
+    by_model: BTreeMap<String, T>,
 }
 
 /// Resolve display-safe Claude Code defaults from the settings chain.
@@ -179,7 +180,11 @@ pub(crate) fn load_claude_settings_defaults(
         insert(&mut defaults, "reasoning_effort", effort.clone(), &source);
         defaults.reasoning_effort = Some(effort);
     }
-    if let Some((by_model, source)) = claude_effort_by_model(&raw.effort_scopes) {
+    if let Some((by_model, source)) =
+        claude_value_by_model(&raw.effort_scopes, "effortLevel", |effort| {
+            Some(effort.clone())
+        })
+    {
         defaults
             .selector_sources
             .insert("reasoning_effort_by_model".to_string(), source);
@@ -302,7 +307,7 @@ fn apply_claude_settings_scope(
             .take()
             .map(|level| (level, format!("{label}.effortLevel")));
     }
-    let mut effort = ClaudeEffortScope {
+    let mut effort = ClaudeModelScope {
         label: label.to_string(),
         top_level,
         by_model: BTreeMap::new(),
@@ -362,30 +367,30 @@ fn apply_claude_settings_scope(
     }
 }
 
-/// The effort Claude Code applies to the model with canonical `modelSettings`
-/// key `key`, as Claude Code 2.1.300 resolves it: the highest file that answers
-/// wins, with its entry for `key`, or else its top-level `effortLevel`. The user
-/// file's top-level value is legacy and never answers here. Returns the effort,
+/// The value Claude Code applies to the model with canonical `modelSettings`
+/// key `key`, as Claude Code 2.1.300 resolves effort: the highest file that
+/// answers wins, with its entry for `key`, or else its top-level value. The user
+/// file's top-level effort is legacy and never answers here. Returns the value,
 /// the file's label, and whether the value is the file's per-model entry.
-fn effort_for_key<'a>(
-    scopes: &'a [ClaudeEffortScope],
+fn value_for_key<'a, T>(
+    scopes: &'a [ClaudeModelScope<T>],
     key: &str,
-) -> Option<(&'a str, &'a str, bool)> {
+) -> Option<(&'a T, &'a str, bool)> {
     scopes
         .iter()
         .rev()
         .find_map(|scope| match scope.by_model.get(key) {
-            Some(effort) => Some((effort.as_str(), scope.label.as_str(), true)),
+            Some(value) => Some((value, scope.label.as_str(), true)),
             None => scope
                 .top_level
-                .as_deref()
-                .map(|effort| (effort, scope.label.as_str(), false)),
+                .as_ref()
+                .map(|value| (value, scope.label.as_str(), false)),
         })
 }
 
 /// Pick the configured effort and the key that supplied it.
 ///
-/// - With a saved `model`, `effort_for_key` for it. If no file answers, the
+/// - With a saved `model`, `value_for_key` for it. If no file answers, the
 ///   user file's legacy top-level `effortLevel`, but only for the older models
 ///   Claude Code still applies it to.
 /// - Without one, the effort depends on which model Claude Code starts with,
@@ -405,7 +410,7 @@ fn resolve_claude_effort(raw: &ClaudeSettingsRaw) -> Option<(String, String)> {
         }
         return None;
     };
-    match effort_for_key(&raw.effort_scopes, key) {
+    match value_for_key(&raw.effort_scopes, key) {
         Some((effort, label, true)) => Some((
             effort.to_string(),
             format!("{label}.modelSettings.{key}.effortLevel"),
@@ -418,23 +423,29 @@ fn resolve_claude_effort(raw: &ClaudeSettingsRaw) -> Option<(String, String)> {
     }
 }
 
-/// `effort_for_key` for every model with a `modelSettings` entry in any file,
-/// plus a source naming each file and field (`modelSettings` or `effortLevel`)
-/// that supplied a value, lowest precedence first. Keys are canonical
-/// `modelSettings` keys, already display-safe. Past
-/// `MAX_CLAUDE_EFFORT_BY_MODEL_ENTRIES` the first keys in sort order are kept.
-fn claude_effort_by_model(
-    scopes: &[ClaudeEffortScope],
-) -> Option<(BTreeMap<String, String>, String)> {
+/// `value_for_key` for every model with a `modelSettings` entry in any file,
+/// mapped through `report` (`None` leaves the model out), plus a source naming
+/// each file and field (`modelSettings` or `top_level_field`) that supplied a
+/// reported value, lowest precedence first. Keys are canonical `modelSettings`
+/// keys, already display-safe. Past `MAX_CLAUDE_BY_MODEL_ENTRIES` the first keys
+/// in sort order are kept.
+fn claude_value_by_model<T, V>(
+    scopes: &[ClaudeModelScope<T>],
+    top_level_field: &str,
+    report: impl Fn(&T) -> Option<V>,
+) -> Option<(BTreeMap<String, V>, String)> {
     let keys: BTreeSet<&str> = scopes
         .iter()
         .flat_map(|scope| scope.by_model.keys().map(String::as_str))
         .collect();
     let mut by_model = BTreeMap::new();
     let mut supplied = BTreeSet::new();
-    for key in keys.into_iter().take(MAX_CLAUDE_EFFORT_BY_MODEL_ENTRIES) {
-        if let Some((effort, label, per_model)) = effort_for_key(scopes, key) {
-            by_model.insert(key.to_string(), effort.to_string());
+    for key in keys.into_iter().take(MAX_CLAUDE_BY_MODEL_ENTRIES) {
+        let Some((value, label, per_model)) = value_for_key(scopes, key) else {
+            continue;
+        };
+        if let Some(reported) = report(value) {
+            by_model.insert(key.to_string(), reported);
             supplied.insert((label, per_model));
         }
     }
@@ -443,7 +454,7 @@ fn claude_effort_by_model(
     }
     let mut sources = Vec::new();
     for scope in scopes {
-        for (per_model, field) in [(true, "modelSettings"), (false, "effortLevel")] {
+        for (per_model, field) in [(true, "modelSettings"), (false, top_level_field)] {
             if supplied.contains(&(scope.label.as_str(), per_model)) {
                 sources.push(format!("{}.{field}", scope.label));
             }
