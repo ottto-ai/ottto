@@ -201,6 +201,7 @@ pub(crate) mod rearm_cause;
 pub(crate) mod rest_heap;
 #[cfg(unix)]
 mod shutdown;
+pub(crate) mod stage_memory;
 #[cfg(unix)]
 mod stderr_rotation;
 
@@ -1599,6 +1600,8 @@ fn prepare_due_counts() -> BTreeMap<&'static str, u64> {
 
 /// Local prepare window, including index load/baseline work before page probes.
 /// Return values and errors pass through; unwinding closes sampling silently.
+/// The row also carries what this thread's open stage-memory scope for the
+/// same source recorded, and closes that scope.
 pub(crate) fn source_prepare<T>(
     source: &str,
     inner: impl FnOnce() -> T,
@@ -1624,8 +1627,15 @@ pub(crate) fn source_prepare<T>(
     }
     let footprint = footprint::Stage::begin();
     let result = inner();
-    if source == "claude_code" && v2_active(&result) {
+    if v2_active(&result) {
         crate::snapshots::state_v2_prepare_observed();
+    }
+    #[derive(Serialize)]
+    struct Counts {
+        #[serde(flatten)]
+        due: BTreeMap<&'static str, u64>,
+        #[serde(flatten)]
+        stages: Option<stage_memory::Counts>,
     }
     emit(&Record {
         schema_version: SCHEMA_VERSION,
@@ -1639,7 +1649,10 @@ pub(crate) fn source_prepare<T>(
             cli_children: cli_children::snapshot(),
             ..probe.stage_observation(footprint.as_ref())
         },
-        counts: prepare_due_counts(),
+        counts: Counts {
+            due: prepare_due_counts(),
+            stages: stage_memory::take(source),
+        },
     });
     result
 }
@@ -1672,14 +1685,16 @@ fn source_finish_inner<T>(
     if let Some(exposure) = exposure {
         window.set_refusal_exposure(exposure);
     }
-    let v2_active = source == "claude_code" && v2_active;
     let v2_window = v2_active
         .then(crate::snapshots::state_v2_finish_window)
         .flatten();
     let result = inner();
     drop(v2_window);
-    if v2_active {
-        crate::snapshots::state_v2_post_pass_observed();
+    // One plateau per finished pass of any source whose index is on state v2.
+    if let Some(source) =
+        crate::snapshots::snapshot_source_from_api_slug(source).filter(|_| v2_active)
+    {
+        crate::snapshots::state_v2_post_pass_observed(source);
     }
     let started = Instant::now();
     let after = process_sample();
@@ -2212,9 +2227,20 @@ pub(crate) fn claude_reemission_stop_latched(reminder: bool, counts: &impl Seria
     traversal_point(stage, "claude_code", counts);
 }
 /// State-v2 backend observations use the existing local-only diagnostics sink.
-/// Callers supply counts, lengths and bounded states, never storage keys.
-pub(crate) fn claude_state_v2(counts: &impl Serialize) {
-    traversal_point("claude_state_v2", "claude_code", counts);
+/// Callers supply counts, lengths and bounded states, never storage keys. The
+/// row's source is the open prepare scope's, else `explicit`, else this
+/// thread's route tag, else `unknown`. Rows before this stage name carried
+/// `claude_state_v2` and `claude_code` for every source.
+pub(crate) fn state_v2(
+    explicit: Option<crate::snapshots::SnapshotSource>,
+    counts: &impl Serialize,
+) {
+    let source = stage_memory::source_or(explicit);
+    traversal_point(
+        "state_v2",
+        source.map_or("unknown", crate::snapshots::SnapshotSource::api_slug),
+        counts,
+    );
 }
 /// The page's local counter line, as [since last, total] counts. No path, id or
 /// wire event.
@@ -4640,12 +4666,16 @@ impl StateV2Probe {
 
 /// V2 growth counters use the existing local diagnostics row. No keys or paths.
 pub(crate) fn v2_growth_retained(bytes: u64) {
-    claude_state_v2(&serde_json::json!({"v2_growth_retained": {"files": 1, "bytes": bytes}}));
+    state_v2(
+        None,
+        &serde_json::json!({"v2_growth_retained": {"files": 1, "bytes": bytes}}),
+    );
 }
 /// One row per revalidating loop: its (stats, uncertain) sums, when any.
 pub(crate) fn v2_growth_revalidate((stats, uncertain): (u64, u64)) {
     if stats > 0 {
-        claude_state_v2(
+        state_v2(
+            None,
             &serde_json::json!({"v2_growth_revalidate": {"stats": stats, "uncertain": uncertain}}),
         );
     }

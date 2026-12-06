@@ -259,6 +259,10 @@ pub(crate) fn close_removed_routes_for_test() {
     }
 }
 fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> Result<T> {
+    // Storage events outside a prepare carry this route's source.
+    let _route = binding(path).map(|binding| {
+        crate::local_resource_diagnostics::stage_memory::route(binding.source.snapshot())
+    });
     let state = {
         let mut states = states().lock().map_err(|_| Hold::DbUnavailable)?;
         // Latches are never evicted. Release the registry before blocking work.
@@ -409,7 +413,7 @@ fn load_with_custody(
             LoadOrigin::Loaded
         };
         if let Some((identity, db_path)) = pair {
-            telemetry::hydrate_checkpoint("hydrate_route_entry", 0, None);
+            telemetry::hydrate_checkpoint(telemetry::Checkpoint::HydrateRouteEntry, 0, None);
             load_started = Some(Instant::now());
             state.latched = true;
             state.pending_publication = None;
@@ -513,7 +517,7 @@ fn hydrate_image(
     fresh: impl FnOnce(&ScanIndex, &sqlite::Sqlite) -> Result<Option<(u64, u64)>>,
 ) -> Result<Option<Image>> {
     let (mut index, mut cx) = import::hydrate_context(db).context("state_v2_open_hydrate")?;
-    telemetry::hydrate_checkpoint("hydrate_after_decode", 0, Some(&cx));
+    telemetry::hydrate_checkpoint(telemetry::Checkpoint::HydrateAfterDecode, 0, Some(&cx));
     #[cfg(test)]
     if let Some(key) = tests::DELETE_DURING_HYDRATE.with(std::cell::Cell::take) {
         let stamps = sqlite::delete_row_elsewhere_for_test(db, &key);
@@ -525,14 +529,22 @@ fn hydrate_image(
     // Digest the exact persisted image: a save then also persists whatever
     // normalization changes.
     let digests = import::baseline(db, &index, &mut cx)?;
-    telemetry::hydrate_checkpoint("hydrate_after_baseline", digests.rows.len(), Some(&cx));
+    telemetry::hydrate_checkpoint(
+        telemetry::Checkpoint::HydrateAfterBaseline,
+        digests.rows.len(),
+        Some(&cx),
+    );
     normalize_hydrated(&mut index, source).context("state_v2_open_normalize")?;
     Ok(Some((index, cx, digests, stamp)))
 }
 
 /// The hydrated baseline becomes the next save's baseline.
 fn adopt(state: &mut RouteState, digests: kinds::Baseline, cx: &KindCx) {
-    telemetry::hydrate_checkpoint("hydrate_exit", digests.rows.len(), Some(cx));
+    telemetry::hydrate_checkpoint(
+        telemetry::Checkpoint::HydrateExit,
+        digests.rows.len(),
+        Some(cx),
+    );
     state.save_digests = Some(digests);
 }
 fn normalize_hydrated(

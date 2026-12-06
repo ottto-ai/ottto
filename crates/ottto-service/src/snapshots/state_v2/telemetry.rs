@@ -1,5 +1,8 @@
 //! Counts, bytes and times only. Reuse local diagnostics and their bounded process sampler.
 use super::*;
+use crate::local_resource_diagnostics::stage_memory;
+pub(super) use crate::local_resource_diagnostics::stage_memory::Checkpoint;
+use crate::snapshots::SnapshotSource;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -81,31 +84,37 @@ pub(super) fn event(name: &'static str, value: &impl Serialize) {
                 if matches!(name, "baseline_age_s" | "baseline_14day_escalation_alarm") {
                     return;
                 }
-                crate::local_resource_diagnostics::claude_state_v2(&serde_json::json!({
-                    "latest": { name: value }
-                }));
+                crate::local_resource_diagnostics::state_v2(
+                    None,
+                    &serde_json::json!({ "latest": { name: value } }),
+                );
             }
         } else {
-            print_snapshot(&mut stats);
+            print_snapshot(&mut stats, None);
         }
     }
 }
 /// Report the publication once, outside the sticky latest-value gauges.
 pub(super) fn old_state_ignored() {
-    crate::local_resource_diagnostics::claude_state_v2(&serde_json::json!({
-        "latest": { "old_state_ignored": 1 }
-    }));
+    crate::local_resource_diagnostics::state_v2(
+        None,
+        &serde_json::json!({ "latest": { "old_state_ignored": 1 } }),
+    );
+}
+/// The maintenance gauges' row, on the same stage and source as every other.
+pub(super) fn maintenance(stats: &impl Serialize) {
+    crate::local_resource_diagnostics::state_v2(None, stats);
 }
 
 /// Samples in this thread's pass fold into its full plateau row. Outside a
 /// pass, omit unchanged latest snapshots except for fresh memory measurements.
 fn publish(stats: &mut Stats, memory_sample: bool) {
     if !in_pass() && (memory_sample || stats.last_printed_latest.as_ref() != Some(&stats.latest)) {
-        print_snapshot(stats);
+        print_snapshot(stats, None);
     }
 }
-fn print_snapshot(stats: &mut Stats) {
-    crate::local_resource_diagnostics::claude_state_v2(&*stats);
+fn print_snapshot(stats: &mut Stats, source: Option<SnapshotSource>) {
+    crate::local_resource_diagnostics::state_v2(source, &*stats);
     stats.last_printed_latest = Some(stats.latest.clone());
 }
 fn in_pass() -> bool {
@@ -173,6 +182,8 @@ pub(super) struct Stage {
     kind: Kind,
     probe: crate::local_resource_diagnostics::StateV2Probe,
     finished: bool,
+    /// A hydrate inside a prepare is also that prepare's nested storage stage.
+    _prepare: Option<stage_memory::Interval>,
 }
 impl Stage {
     pub(super) fn new(kind: Kind) -> Self {
@@ -183,6 +194,9 @@ impl Stage {
             kind,
             probe: crate::local_resource_diagnostics::StateV2Probe::begin(),
             finished: false,
+            _prepare: matches!(kind, Kind::Hydrate)
+                .then(|| stage_memory::interval(stage_memory::Stage::StorageHydrate))
+                .flatten(),
         }
     }
     fn record(&mut self) {
@@ -230,14 +244,17 @@ fn start_hydrate() {
 }
 /// Instantaneous counts-only checkpoints; CPU is cumulative process CPU, so
 /// adjacent readings can be subtracted even across ACK work outside hydrate.
+/// Inside a prepare the open stage-memory scope records the point too.
 pub(super) fn hydrate_checkpoint(
-    name: &'static str,
+    point: Checkpoint,
     save_digests: usize,
     cx: Option<&kinds::KindCx>,
 ) {
+    stage_memory::checkpoint(point);
     if !PASS.with(|pass| pass.borrow().active) {
         return;
     }
+    let name = point.name();
     initialize_pass();
     let cpu = crate::local_resource_diagnostics::state_v2_cpu();
     let window = MemoryWindow {
@@ -256,6 +273,24 @@ pub(super) fn hydrate_checkpoint(
             .push((name, serde_json::to_value(&window).unwrap()));
     });
     record_memory(name, window);
+}
+
+/// One verified row read: its stored bytes and, when the digest check
+/// expanded a frame, the expansion's bytes (else the stored bytes again).
+pub(super) fn row_read(stored: usize, expanded: Option<usize>) {
+    stage_memory::gauge(stage_memory::Gauge::StoredRowBytes, stored as u64);
+    stage_memory::gauge(
+        stage_memory::Gauge::ExpandedRowBytes,
+        expanded.unwrap_or(stored) as u64,
+    );
+}
+/// The zstd decoder context's size after one frame expansion.
+pub(super) fn decoder_context(bytes: usize) {
+    stage_memory::gauge(stage_memory::Gauge::DecoderContextBytes, bytes as u64);
+}
+/// The upload ledger's reassembled text, once per read.
+pub(super) fn ledger_read(bytes: usize) {
+    stage_memory::gauge(stage_memory::Gauge::LedgerBytes, bytes as u64);
 }
 
 pub(super) const BASELINE_RETENTION: Duration = Duration::from_secs(14 * 86400);
@@ -320,6 +355,11 @@ struct TailPass {
 struct Pass {
     active: bool,
     started: bool,
+    /// The source whose prepare or route started this pass, when known.
+    source: Option<SnapshotSource>,
+    /// Per source slot: a pass started here and its plateau row is still
+    /// owed. Kept across another source's pass start.
+    plateau_owed: [bool; 3],
     cpu_start: Option<u64>,
     written_start: Option<u64>,
     decoded: Decoded,
@@ -331,10 +371,18 @@ thread_local! {
     static PASS: std::cell::RefCell<Pass> = std::cell::RefCell::new(Pass::default());
 }
 pub(in super::super) fn pass_start() {
+    let source = stage_memory::source_or(None);
     PASS.with(|pass| {
-        *pass.borrow_mut() = Pass {
+        let mut pass = pass.borrow_mut();
+        let mut plateau_owed = pass.plateau_owed;
+        if let Some(source) = source {
+            plateau_owed[source.slot()] = true;
+        }
+        *pass = Pass {
             started: true,
             active: true,
+            source,
+            plateau_owed,
             cpu_start: crate::local_resource_diagnostics::state_v2_cpu_us(),
             written_start: process_written_bytes(),
             ..Default::default()
@@ -342,8 +390,19 @@ pub(in super::super) fn pass_start() {
     });
 }
 /// Failed v2 hydration cannot carry a baseline into a later preparation.
+/// Another source's owed plateau survives.
 pub(super) fn abort_pass() {
-    PASS.with(|pass| *pass.borrow_mut() = Pass::default());
+    PASS.with(|pass| {
+        let mut pass = pass.borrow_mut();
+        let mut plateau_owed = pass.plateau_owed;
+        if let Some(source) = pass.source {
+            plateau_owed[source.slot()] = false;
+        }
+        *pass = Pass {
+            plateau_owed,
+            ..Default::default()
+        };
+    });
 }
 pub(in super::super) fn phase(name: &'static str) {
     if !PASS.with(|pass| pass.borrow().active) {
@@ -383,42 +442,54 @@ pub(in super::super) fn retained_pass_end(index: &ScanIndex) {
         retained(index, "active_graph");
     }
 }
-pub(in super::super) fn plateau() {
-    if !PASS.with(|pass| pass.borrow().active) {
-        return;
-    }
-    record_memory(
-        "post_pass_plateau",
-        MemoryWindow {
-            current: crate::local_resource_diagnostics::state_v2_memory(),
-            ..Default::default()
-        },
-    );
+/// One full row per finished pass of `source` on state v2; a completed pass
+/// prints no second one. The per-pass counters belong to the pass that
+/// started them: when another source's pass now holds this thread's
+/// counters, the row carries none rather than theirs.
+pub(in super::super) fn plateau(source: SnapshotSource) {
+    let current = crate::local_resource_diagnostics::state_v2_memory();
     PASS.with(|pass| {
         let mut pass = pass.borrow_mut();
-        if !pass.active {
+        let owned = pass.active && pass.source.is_none_or(|started| started == source);
+        let owed = std::mem::take(&mut pass.plateau_owed[source.slot()]);
+        if !owned && !owed {
             return;
         }
         if let Ok(mut stats) = stats().lock() {
-            if let Some(cpu) = pass
-                .cpu_start
-                .take()
-                .zip(crate::local_resource_diagnostics::state_v2_cpu_us())
-                .and_then(|(a, b)| b.checked_sub(a))
-            {
-                stats.cpu_per_pass_us.observe(cpu);
+            stats.stage_memory.insert(
+                "post_pass_plateau",
+                MemoryWindow {
+                    current,
+                    ..Default::default()
+                },
+            );
+            if owned {
+                if let Some(cpu) = pass
+                    .cpu_start
+                    .take()
+                    .zip(crate::local_resource_diagnostics::state_v2_cpu_us())
+                    .and_then(|(a, b)| b.checked_sub(a))
+                {
+                    stats.cpu_per_pass_us.observe(cpu);
+                }
+                stats.bytes_written_per_pass = pass
+                    .written_start
+                    .take()
+                    .zip(process_written_bytes())
+                    .and_then(|(a, b)| b.checked_sub(a));
+                stats.decoded_per_pass = pass.decoded;
+                stats.tail_per_pass = std::mem::take(&mut pass.tail);
+            } else {
+                stats.bytes_written_per_pass = None;
+                stats.decoded_per_pass = Decoded::default();
+                stats.tail_per_pass = TailPass::default();
             }
-            stats.bytes_written_per_pass = pass
-                .written_start
-                .take()
-                .zip(process_written_bytes())
-                .and_then(|(a, b)| b.checked_sub(a));
-            stats.decoded_per_pass = pass.decoded;
-            stats.tail_per_pass = std::mem::take(&mut pass.tail);
-            print_snapshot(&mut stats);
+            print_snapshot(&mut stats, Some(source));
         }
-        pass.active = false;
-        pass.started = false;
+        if owned {
+            pass.active = false;
+            pass.started = false;
+        }
     });
 }
 /// Successful physical decodes, including repeated reads for checks/encoding.
@@ -536,7 +607,7 @@ pub(in super::super) fn acquire_window(index: &ScanIndex) -> Option<Window> {
 }
 
 /// One bounded sample per save attempt; rejected work is visible too. Gauges
-/// share the claude_state_v2 diagnostic row and contain counts/bytes only.
+/// share the state_v2 diagnostic row and contain counts/bytes only.
 pub(super) fn save_work(rows: u64, bytes: u64) {
     #[cfg(all(test, unix))]
     crate::snapshots::resource_fixture::record_save(rows, bytes);
@@ -599,7 +670,7 @@ mod ops_tests {
         abort_pass();
         super::super::erase_published(&path);
         THREAD_CHECKPOINTS.with(|checkpoints| checkpoints.borrow_mut().clear());
-        hydrate_checkpoint("hydrate_route_entry", 0, None);
+        hydrate_checkpoint(Checkpoint::HydrateRouteEntry, 0, None);
         assert_eq!(PASS.with(|pass| pass.borrow().clone()), Pass::default());
         THREAD_CHECKPOINTS.with(|checkpoints| assert!(checkpoints.borrow().is_empty()));
         for cold in [true, false] {
@@ -664,12 +735,12 @@ mod ops_tests {
         decoded(13, 0, 0);
         let (_, records) = crate::local_resource_diagnostics::capture(|| {
             ScanIndex::load(&path).unwrap();
-            plateau();
+            plateau(SnapshotSource::ClaudeCode);
         });
         let record = records
             .iter()
             .rev()
-            .find(|record| record["stage"] == "claude_state_v2")
+            .find(|record| record["stage"] == "state_v2")
             .unwrap();
         assert!(record["counts"]["decoded_per_pass"]["rows"]
             .as_u64()
@@ -699,7 +770,7 @@ mod ops_tests {
             save_work(1, 1);
             decoded(5, 0, 0);
             event("hold", &"none");
-            plateau();
+            plateau(SnapshotSource::ClaudeCode);
         });
         let (_, outside) = crate::local_resource_diagnostics::capture(|| {
             event("hold", &"none");
@@ -708,7 +779,7 @@ mod ops_tests {
         let rows = |records: Vec<serde_json::Value>| {
             records
                 .into_iter()
-                .filter(|record| record["stage"] == "claude_state_v2")
+                .filter(|record| record["stage"] == "state_v2")
                 .map(|record| record["counts"].clone())
                 .collect::<Vec<_>>()
         };
@@ -769,8 +840,8 @@ mod ops_tests {
             }
             for _ in 0..2 {
                 pass_start();
-                plateau();
-                plateau(); // A completed pass cannot emit a second end row.
+                plateau(SnapshotSource::ClaudeCode);
+                plateau(SnapshotSource::ClaudeCode); // A completed pass cannot emit a second end row.
             }
         });
         PASS.with(|pass| *pass.borrow_mut() = previous);
@@ -794,7 +865,7 @@ mod ops_tests {
         let (_, records) = crate::local_resource_diagnostics::capture(|| {
             pass_start();
             baseline(Path::new("/synthetic-missing-baseline/scan-index.json"));
-            plateau();
+            plateau(SnapshotSource::ClaudeCode);
         });
         PASS.with(|pass| *pass.borrow_mut() = previous);
         assert_eq!(records.len(), 1, "{records:?}");
@@ -825,12 +896,12 @@ mod ops_tests {
             }
             tail_stage(2, 100, 100);
             tail_stage(5, 40, 100);
-            plateau();
+            plateau(SnapshotSource::ClaudeCode);
         });
         let tail = PASS.with(|pass| std::mem::replace(&mut *pass.borrow_mut(), previous).tail);
         let rows: Vec<_> = records
             .into_iter()
-            .filter(|record| record["stage"] == "claude_state_v2")
+            .filter(|record| record["stage"] == "state_v2")
             .map(|record| record["counts"].clone())
             .collect();
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -858,7 +929,7 @@ mod ops_tests {
         PASS.with(|pass| *pass.borrow_mut() = previous);
         let rows: Vec<_> = records
             .into_iter()
-            .filter(|record| record["stage"] == "claude_state_v2")
+            .filter(|record| record["stage"] == "state_v2")
             .map(|record| record["counts"].clone())
             .collect();
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -893,7 +964,7 @@ mod ops_tests {
                 drop(Stage::new(Kind::Save));
             }
             save_work(1, 1);
-            plateau();
+            plateau(SnapshotSource::ClaudeCode);
             PASS.with(|pass| *pass.borrow_mut() = previous);
             let mut window = crate::local_resource_diagnostics::StageSum::begin(
                 "claude_code",
@@ -904,7 +975,7 @@ mod ops_tests {
         let save = records
             .iter()
             .rev()
-            .find(|record| record["stage"] == "claude_state_v2")
+            .find(|record| record["stage"] == "state_v2")
             .map(|record| &record["counts"]["stage_memory"]["save"])
             .unwrap();
         let cross = records
@@ -960,6 +1031,102 @@ mod ops_tests {
                 .collect::<Vec<_>>(),
             ["source_finish", "source_prepare"]
         );
+    }
+
+    /// [behaviour] A store hydrate inside a prepare's hydrate stage stays its
+    /// own nested stage, and its checkpoints and rows carry that prepare's
+    /// source, for a source other than Claude too.
+    #[test]
+    fn storage_hydrate_nests_inside_the_prepare_hydrate_stage() {
+        use crate::snapshots::scan_index_persistence::Source;
+        let root = crate::test_scratch::canonical_private_dir("nested-storage-hydrate");
+        let (session, cold) = super::super::money_test_support::ColdSession::publish(
+            Source::Codex,
+            &ScanIndex::default(),
+            &root,
+        );
+        drop(cold);
+        let previous = PASS.with(|pass| std::mem::take(&mut *pass.borrow_mut()));
+        let (loaded, records) = crate::local_resource_diagnostics::capture(|| {
+            let _scope = stage_memory::open(SnapshotSource::Codex);
+            crate::local_resource_diagnostics::source_prepare(
+                "codex",
+                || {
+                    let _hydrate = stage_memory::interval(stage_memory::Stage::Hydrate);
+                    ScanIndex::load_inner(session.path(), Some(SnapshotSource::Codex)).unwrap()
+                },
+                |_| false,
+            )
+        });
+        crate::local_resource_diagnostics::pass_ended("codex");
+        PASS.with(|pass| *pass.borrow_mut() = previous);
+        drop(loaded);
+        let prepare = records
+            .iter()
+            .find(|record| record["stage"] == "source_prepare")
+            .unwrap();
+        assert_eq!(prepare["source"], "codex");
+        let stages = &prepare["counts"]["stage_memory"];
+        assert!(stages["hydrate"]["wall_us"].is_u64());
+        assert!(stages["hydrate"].get("within").is_none());
+        assert_eq!(stages["storage_hydrate"]["within"], "hydrate");
+        assert_eq!(stages["storage_hydrate"]["intervals"], 1);
+        let checkpoints = &prepare["counts"]["stage_checkpoints"];
+        for name in [
+            "hydrate_route_entry",
+            "hydrate_after_decode",
+            "hydrate_exit",
+        ] {
+            assert_eq!(checkpoints[name]["within"], "hydrate", "{name}");
+        }
+        let rows: Vec<_> = records
+            .iter()
+            .filter(|record| record["stage"] == "state_v2")
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row["source"] == "codex"), "{rows:?}");
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// [behaviour] Interleaved state-v2 passes of two sources each print one
+    /// plateau row under their own source; only the pass that holds this
+    /// thread's counters reports them, and a source with no pass prints none.
+    #[test]
+    fn plateau_prints_once_per_state_v2_source() {
+        let previous = PASS.with(|pass| std::mem::take(&mut *pass.borrow_mut()));
+        let (_, records) = crate::local_resource_diagnostics::capture(|| {
+            for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+                let _route = stage_memory::route(source);
+                pass_start();
+            }
+            decoded(3, 0, 0);
+            for source in [
+                SnapshotSource::ClaudeCode,
+                SnapshotSource::Codex,
+                SnapshotSource::Pi,
+            ] {
+                plateau(source);
+                plateau(source);
+            }
+        });
+        PASS.with(|pass| *pass.borrow_mut() = previous);
+        let rows: Vec<_> = records
+            .iter()
+            .filter(|record| record["stage"] == "state_v2")
+            .map(|record| (record["source"].as_str().unwrap(), &record["counts"]))
+            .collect();
+        assert_eq!(
+            rows.iter().map(|(source, _)| *source).collect::<Vec<_>>(),
+            ["claude_code", "codex"]
+        );
+        for (_, counts) in &rows {
+            assert!(counts["stage_memory"]["post_pass_plateau"]["current"].is_object());
+        }
+        // Codex started last, so it holds the counters; Claude's row has none.
+        assert_eq!(rows[0].1["decoded_per_pass"]["rows"], 0);
+        assert!(rows[0].1["bytes_written_per_pass"].is_null());
+        assert_eq!(rows[1].1["decoded_per_pass"]["rows"], 3);
     }
 
     /// [behaviour] The existing state_v2 line flags census occupancy at 75%

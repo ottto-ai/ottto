@@ -86,6 +86,7 @@ pub(super) fn expand_frame(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
         decoder.window_log_max(cap.next_power_of_two().ilog2().clamp(10, 26))?;
         let mut out = Vec::new();
         decoder.take(cap + 1).read_to_end(&mut out)?;
+        super::telemetry::decoder_context(context.sizeof());
         ensure!(out.len() as u64 <= cap, "state_v2_value_admission");
         Ok(out)
     })

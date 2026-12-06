@@ -6,6 +6,7 @@ mod step;
 #[cfg(test)]
 mod trace_projection;
 
+use crate::local_resource_diagnostics::stage_memory::{self, Gauge};
 use crate::snapshots::discovery::traversal::scan_traversal_context_fingerprint;
 use crate::snapshots::*;
 
@@ -726,9 +727,8 @@ impl OwnedSourceScan {
             crate::local_resource_diagnostics::jsonl::Scope::begin(source.api_slug());
         #[cfg(test)]
         let file_limit = trace_projection::requested_file_limit(file_limit);
-        let _select_window = state_v2::state_v2_growth_retention_active(&owned_index)
-            .then(|| state_v2::telemetry::Window::begin("select"))
-            .flatten();
+        // Every source: a prepare's nested selector stage.
+        let _select = stage_memory::interval(stage_memory::Stage::Select);
         let file_limit = state_v2::collection_page_limit(&owned_index, file_limit);
 
         // Every source: a non-Claude page emits only its retained-cache events.
@@ -744,6 +744,10 @@ impl OwnedSourceScan {
             index
                 .withheld_memo
                 .retain_held(&index.claude_account_deferred_holds);
+            stage_memory::gauge(
+                Gauge::ClaudeCensusHashes,
+                index.claude_request_census.hash_total() as u64,
+            );
         }
         index.activate_quarantine_witness(source);
         let backfill_window_days = effective_backfill_window_days(requested_backfill_window_days);
@@ -757,6 +761,9 @@ impl OwnedSourceScan {
                 },
             );
             metadata.scope_created_thread_census(index, roots);
+            let d = &metadata.local_diagnostics;
+            stage_memory::gauge(Gauge::CodexSidecarRetainedBytes, d.sidecar_facts_heap_bytes);
+            stage_memory::gauge(Gauge::CodexSidecarReloadBytes, d.sidecar_reload_heap_bytes);
             metadata
         } else {
             CodexTitleMetadata::default()
@@ -1257,6 +1264,7 @@ impl OwnedSourceScan {
         ] {
             page_selection(source.api_slug(), event, amount as u64);
         }
+        stage_memory::gauge(Gauge::SelectedFiles, pending_paths.len() as u64);
         index.resume_census_window_end = Some(census_window_end.clone());
         let mut census = ScanCensus {
             causes,

@@ -604,6 +604,11 @@ pub(crate) struct CodexScanDiagnostics {
     /// kept. Emitted on the terminal census row only.
     #[serde(skip)]
     pub sidecar_facts_heap_bytes: u64,
+    /// Heap of the sidecar facts this load read from disk, every reloaded
+    /// home and a cold fallback load included; 0 when all were reused.
+    /// Local diagnostics only.
+    #[serde(skip)]
+    pub sidecar_reload_heap_bytes: u64,
     /// Why reuse of the kept sidecar facts was refused ("" when reused), and
     /// why this load's group is not kept. Content-free; terminal row only.
     #[serde(skip)]
@@ -676,7 +681,7 @@ pub(crate) struct CountingV2Receipts {
 
 // Exhaustive inventory preserves optional scan overlap admission under the
 // existing layout contract. Fixed arrays add no separately owned heap bytes.
-crate::heap_layout_bound::fields!(CodexScanDiagnostics; version, generation, state_titles, state_threads, spawn_edges, rollout_extents, session_index, created_thread_scoped_rollouts, identity_conflict_taxonomy, gates, unreadable_causes, quarantine_count, sample_offset, lineage, creator_slot_naming, sidecar_facts_heap_bytes, sidecar_reload_cause, sidecar_keep_declined, sidecar_changed_homes);
+crate::heap_layout_bound::fields!(CodexScanDiagnostics; version, generation, state_titles, state_threads, spawn_edges, rollout_extents, session_index, created_thread_scoped_rollouts, identity_conflict_taxonomy, gates, unreadable_causes, quarantine_count, sample_offset, lineage, creator_slot_naming, sidecar_facts_heap_bytes, sidecar_reload_heap_bytes, sidecar_reload_cause, sidecar_keep_declined, sidecar_changed_homes);
 crate::heap_layout_bound::fields!(CountingV2Receipts; v2_sessions, native_counted, native_not_authority, native_restated, native_inside_holed_coverage, native_inside_holed_coverage_usage, native_chain_gap, native_chain_overlap, native_chain_overlap_covered, native_epoch_reset, native_conflict, native_outside_open_turn, native_outside_open_turn_usage, native_after_turn_closed, native_after_turn_closed_usage, native_after_ui_flush, native_after_ui_flush_usage, ui_equal_total_repeat, ui_equal_total_repeat_usage, ui_in_native_turn_not_counted, ui_in_native_turn_not_counted_usage, ui_in_unbound_span, v2_cumulative_base_uncounted, v2_cumulative_base_uncounted_usage, turn_closure_mismatch, turn_reopened, closed_filter_hit_unconfirmed, closed_filter_hit_unconfirmed_native_usage, pending_overflow_flushes, open_turn_ui_pending_sessions_this_scan, open_turn_ui_pending_events_this_scan, open_turn_ui_pending_usage_this_scan, open_turn_ui_pending_unsummable_this_scan);
 crate::heap_layout_bound::fields!(LoaderEvidence; reused_roots, reloaded_roots, absent_roots, completed_roots, failed_roots, reason, mixed_failure_reasons, identity_conflict, first_failure_root_digest, first_failure_stage, sqlite_extended_code, transient_retries, completed_after_retry, snapshot_fallbacks);
 crate::heap_layout_bound::fields!(CensusGates; discovery_done, traversal_healthy, frozen_generation, state_complete, sidecar_complete, reconciliation_complete, clean_followup, census_complete);

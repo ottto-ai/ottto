@@ -75,7 +75,7 @@ pub(crate) const CLAUDE_REQUEST_CENSUS_CANARY: (u16, &str) = (
     1,
     "13c57766a314142a46296ef186e752768a2e5dd18822bb8c0a9300bcfc74af76",
 );
-/// Alarm base only: the per-pass `claude_state_v2` line flags census
+/// Alarm base only: the per-pass `state_v2` line flags census
 /// occupancy at 75% of this many request hashes. Nothing refuses, strips or
 /// tombstones a record by it; a record lives while its file is indexed.
 pub(crate) const CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE: usize = 2_097_152;

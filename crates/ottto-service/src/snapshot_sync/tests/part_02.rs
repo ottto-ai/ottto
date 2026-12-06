@@ -998,7 +998,7 @@ fn published_custody_authenticates_before_damaged_progress_containment() {
         } else {
             "state_v2_fence_lost"
         }));
-        assert!(records.iter().any(|r| r["stage"] == "claude_state_v2"
+        assert!(records.iter().any(|r| r["stage"] == "state_v2"
             && r["counts"]["latest"]["hold"]
                 == if stat_error {
                     "db_unavailable"

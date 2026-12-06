@@ -64,6 +64,7 @@ impl SidecarFacts {
         let mut reused = BTreeSet::new();
         let mut after = BTreeMap::new();
         let mut loaded = BTreeMap::new();
+        let mut reload_bytes = 0u64;
         for home in &listed {
             let raw = match (witness(&before[home]), self.homes.kept.get(home)) {
                 (Some(now), Some((old, facts))) if now.same(old) => {
@@ -73,6 +74,10 @@ impl SidecarFacts {
                 _ => {
                     let (facts, witness) = load_home(home, &before[home]);
                     after.insert(home.clone(), witness);
+                    // Charged as `charge_homes` charges a kept home.
+                    let bytes = crate::heap_layout_bound::completed_bound(&facts, usize::MAX)
+                        .unwrap_or(usize::MAX);
+                    reload_bytes = reload_bytes.saturating_add(bytes as u64);
                     Arc::new(facts)
                 }
             };
@@ -104,11 +109,14 @@ impl SidecarFacts {
                 let mut metadata = self.load(roots);
                 let d = &mut metadata.local_diagnostics;
                 (d.sidecar_reload_cause, d.sidecar_changed_homes) = (fallback, cause.1);
+                d.sidecar_reload_heap_bytes =
+                    d.sidecar_reload_heap_bytes.saturating_add(reload_bytes);
                 return metadata;
             }
         }
         let d = &mut metadata.local_diagnostics;
         (d.sidecar_reload_cause, d.sidecar_changed_homes) = cause;
+        d.sidecar_reload_heap_bytes = reload_bytes;
         if !exact {
             // Both complete flags already imply no identity conflict.
             if !metadata.state_census_incomplete

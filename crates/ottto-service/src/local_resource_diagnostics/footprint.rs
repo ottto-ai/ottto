@@ -372,6 +372,32 @@ impl Observation {
     pub(super) fn memory(&self) -> (StateV2Memory, StateV2Memory) {
         (self.memory_end, self.memory_peak)
     }
+    /// The primary footprint's endpoints and sampled peak, the successful
+    /// reads, and the microseconds the periodic samples (not the endpoint
+    /// reads) covered.
+    pub(super) fn span(&self) -> Span {
+        let samples = self.footprint_samples.unwrap_or(0);
+        let endpoints = u64::from(self.stage_start_footprint_bytes.is_some())
+            + u64::from(self.stage_end_footprint_bytes.is_some());
+        Span {
+            start: self.stage_start_footprint_bytes,
+            peak: self.stage_peak_footprint_bytes,
+            end: self.stage_end_footprint_bytes,
+            samples,
+            covered_us: samples
+                .saturating_sub(endpoints)
+                .saturating_mul(INTERVAL.as_micros() as u64),
+        }
+    }
+}
+/// One closed window's footprint, as `Observation::span` reads it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Span {
+    pub(super) start: Option<u64>,
+    pub(super) peak: Option<u64>,
+    pub(super) end: Option<u64>,
+    pub(super) samples: u64,
+    pub(super) covered_us: u64,
 }
 
 impl crate::heap_layout_bound::HeapLayoutBound for Stage {
