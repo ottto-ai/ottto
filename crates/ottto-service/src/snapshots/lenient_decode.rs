@@ -1359,6 +1359,16 @@ impl ScanIndex {
         // is safe (the old per-record iteration was vacuously true here too).
         self.decode_holds.1.count == 0 || self.decode_holds.1 == working.decode_holds.1
     }
+    pub(super) fn stored_proof_decode_hold_count(&self) -> usize {
+        [
+            "claude_usage_family_witnesses",
+            "claude_usage_authority_quarantine",
+        ]
+        .into_iter()
+        .filter_map(|field| self.decode_holds.0.get(field))
+        .map(HeldSlots::len)
+        .sum()
+    }
     pub(super) fn decode_holds_family(&self, root: &str) -> bool {
         self.decode_holds.2.contains(&repair_key(root))
             || [

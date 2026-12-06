@@ -40,6 +40,8 @@ pub(crate) struct PassOutcomes {
     pub(crate) tier_pulled_family: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) tier_pulled_folder: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stored_proof: Option<super::stored_proof::Counts>,
 }
 thread_local! {
     // Rotation owns a source from prepare through finish on the same thread.

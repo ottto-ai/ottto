@@ -878,14 +878,24 @@ fn claude_usage_authority_census_counts(
         }
     }
     let mut index = claude_usage_authority_index(dispositions);
-    let mut scan = crate::snapshots::scan_source_roots(
-        SnapshotSource::ClaudeCode,
-        std::slice::from_ref(&root),
-        &mut index,
-        "2026-06-01T10:00:00Z",
-        183,
-    )
-    .expect("scan empty Claude root");
+    let (mut scan, close) = stored_proof::observe(|| {
+        crate::snapshots::scan_source_roots(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_ref(&root),
+            &mut index,
+            "2026-06-01T10:00:00Z",
+            183,
+        )
+        .expect("scan empty Claude root")
+    });
+    let pending = dispositions
+        .iter()
+        .filter(|(state, _)| *state == "retry_pending")
+        .count();
+    if pending > 0 {
+        assert!(!scan.census_complete);
+        assert_eq!(close["holds"], pending);
+    }
     if index.account_claude_usage_authority_census_health(&mut scan) {
         scan.census_complete = false;
         scan.scan_cap_hit = true;
