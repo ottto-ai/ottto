@@ -76,6 +76,14 @@ When several Claude Code slots are registered, one collection pass uses one
 capture time and produces one row per distinct strong **account + organization**
 binding. The same account identifier under two organizations remains two quota
 subscriptions with independent caches, cadence, retries, and circuit breakers.
+The daemon leaves old unscoped cache and breaker files untouched.
+
+Only development builds wrote raw slot IDs. A build with the same release
+version as the one that wrote a raw slot key treats that scoped breaker as
+absent, as on a fresh install. The file stays in place until the next breaker
+write. Published upgrades and rollbacks reset breakers through the version
+fingerprint.
+
 One failed slot does not stop healthy siblings. If a registered slot
 temporarily fails after Ottto has already proved both its account and
 organization, the daemon sends a degraded witness for that same strong

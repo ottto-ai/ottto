@@ -10285,213 +10285,180 @@ fn claude_oauth_usage_cache_identity_match_is_exact_both_ways() {
     ));
 }
 
+// Synthetic documents in the released scoped writer's v4/v1 shapes.
+const SCOPED_USAGE_PAIR: (&str, &str) = ("account-scoped-fixture", "org-scoped-fixture");
+const SCOPED_USAGE_SLOT_ID: &str = "claude_slot_scoped_fixture";
+const SCOPED_USAGE_CACHE: &str = r#"{
+  "schema_version": 4,
+  "account_identifier_hash": "account-scoped-fixture",
+  "organization_identifier_hash": "org-scoped-fixture",
+  "observed_at_epoch_seconds": 1785884400,
+  "next_refresh_after_epoch_seconds": 1785884700,
+  "windows": [
+    {
+      "name": "session",
+      "scope": "account",
+      "status": "ok",
+      "freshness": "fresh",
+      "observed_at": "2026-08-04T23:00:00Z",
+      "account_identifier_hash": "account-scoped-fixture",
+      "organization_identifier_hash": "org-scoped-fixture",
+      "window_seconds": 18000,
+      "started_at": "2026-08-04T23:00:00Z",
+      "started_at_basis": "assumed_duration",
+      "resets_at": "2026-08-05T04:00:00Z",
+      "quota": null,
+      "remaining": null,
+      "used_percent": 12,
+      "left_percent": 88
+    }
+  ],
+  "credit_balances": [
+    {
+      "name": "Usage credits",
+      "status": "ok",
+      "freshness": "fresh",
+      "unit": "usd",
+      "account_identifier_hash": "account-scoped-fixture",
+      "organization_identifier_hash": "org-scoped-fixture",
+      "remaining": 9,
+      "used": 1,
+      "quota": 10,
+      "currency": "USD",
+      "used_percent": 10,
+      "enabled": true,
+      "observed_at": "2026-08-04T23:00:00Z",
+      "kind": "usage_credits"
+    }
+  ]
+}"#;
+const SCOPED_USAGE_BREAKER: &str = r#"{
+  "schema_version": 1,
+  "account_identifier_hash": "account-scoped-fixture",
+  "organization_identifier_hash": "org-scoped-fixture",
+  "config_fingerprint": "0123456789abcdef",
+  "auth_failures": 0,
+  "shape_failures": 0,
+  "rate_limit_failures": 0,
+  "opened_at_epoch_seconds": 0,
+  "reopen_after_epoch_seconds": 0,
+  "opened_by": "",
+  "auth_callers": {
+    "default": {
+      "consecutive_failures": 1,
+      "last_status": 401,
+      "last_failure_at_epoch_seconds": 1000,
+      "backoff_until_epoch_seconds": 1900
+    },
+    "slot-sha256:2435bd23747e0b0c27a2709429ef3312": {
+      "consecutive_failures": 1,
+      "last_status": 403,
+      "last_failure_at_epoch_seconds": 1001,
+      "backoff_until_epoch_seconds": 1901
+    }
+  },
+  "last_auth_failure": {
+    "caller": "slot-sha256:2435bd23747e0b0c27a2709429ef3312",
+    "status": 403,
+    "at_epoch_seconds": 1001
+  }
+}"#;
+
 #[test]
 #[serial]
-fn legacy_usage_cache_migrates_into_its_physical_account_store() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-cache-migration-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
-    let _guard = EnvVarGuard::set_os(
+fn root_only_claude_oauth_state_is_ignored_and_left_intact() {
+    let scratch = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-root-only");
+    let _support = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+        scratch.to_path_buf().into_os_string(),
     );
-    let cache = ClaudeOAuthUsageCache {
-        schema_version: CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION,
-        account_identifier_hash: "account-a".to_string(),
-        organization_identifier_hash: "organization-a".to_string(),
-        observed_at_epoch_seconds: 100,
-        next_refresh_after_epoch_seconds: 200,
-        windows: vec![AgentQuotaWindow {
-            name: "session".to_string(),
-            account_identifier_hash: Some("account-a".to_string()),
-            organization_identifier_hash: Some("organization-a".to_string()),
-            ..Default::default()
-        }],
-        credit_balances: Vec::new(),
-        account_weekly_not_offered: false,
-        account_session_not_offered: false,
-    };
-    fs::write(
-        claude_oauth_usage_legacy_cache_path(),
-        serde_json::to_vec_pretty(&cache).expect("serialize legacy cache"),
-    )
-    .expect("write legacy cache");
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let root_cache = scratch.join("claude-code-oauth-usage-cache.json");
+    let root_breaker = scratch.join("claude-oauth-usage-breaker.json");
+    fs::write(&root_cache, SCOPED_USAGE_CACHE).unwrap();
+    fs::write(&root_breaker, SCOPED_USAGE_BREAKER).unwrap();
 
-    {
-        let lock = claude_oauth_account_state_lock("account-b", "organization-b");
-        let _transaction = lock.lock().expect("account lock");
-        let _migration = CLAUDE_OAUTH_LEGACY_MIGRATION_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("migration lock");
-        claude::oauth_cache::migrate_legacy_claude_oauth_usage_cache_locked(
-            "account-b",
-            "organization-b",
-        );
-    }
-    assert!(read_claude_oauth_usage_cache_with_legacy_migration(
-        "account-b",
-        "organization-b",
-        false,
-    )
-    .is_none());
-    assert!(claude_oauth_usage_legacy_cache_path().is_file());
+    assert!(read_claude_oauth_usage_cache(account, organization).is_none());
+    assert!(read_claude_oauth_usage_breaker(account, organization, "0123456789abcdef").is_none());
+    assert_eq!(fs::read(root_cache).unwrap(), SCOPED_USAGE_CACHE.as_bytes());
     assert_eq!(
-        read_claude_oauth_usage_cache("account-a", "organization-a")
-            .expect("migrated cache")
-            .account_identifier_hash,
-        "account-a"
+        fs::read(root_breaker).unwrap(),
+        SCOPED_USAGE_BREAKER.as_bytes()
     );
-    assert!(claude_oauth_usage_cache_path("account-a", "organization-a").is_file());
-    assert!(!claude_oauth_usage_legacy_cache_path().exists());
-    let _ = fs::remove_dir_all(support_dir);
+    assert!(!claude_oauth_usage_account_state_dir(account, organization).exists());
 }
 
 #[test]
 #[serial]
-fn legacy_root_cleanup_removes_leftovers_and_preserves_account_files() {
-    let support_dir = single_caller_test_support_dir("root-cleanup");
-    let _support_guard = EnvVarGuard::set_os(
+fn scoped_claude_oauth_release_files_round_trip() {
+    let scratch = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-scoped-release");
+    let _support = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+        scratch.to_path_buf().into_os_string(),
     );
-    let (account, organization) = ("account-cleanup", "organization-cleanup");
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let fingerprint = "0123456789abcdef";
     let cache_path = claude_oauth_usage_cache_path(account, organization);
     let breaker_path = claude_oauth_usage_breaker_path(account, organization);
-    fs::create_dir_all(cache_path.parent().expect("account dir")).expect("create account dir");
-    fs::write(&cache_path, b"account cache").expect("write account cache");
-    fs::write(&breaker_path, b"account breaker").expect("write account breaker");
-    let root_cache = claude_oauth_usage_legacy_cache_path();
-    let root_breaker = claude_oauth_usage_legacy_breaker_path();
-    fs::write(&root_cache, b"old cache").expect("write root cache");
-    fs::write(&root_breaker, b"old breaker").expect("write root breaker");
+    fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    fs::write(&cache_path, SCOPED_USAGE_CACHE).unwrap();
+    fs::write(&breaker_path, SCOPED_USAGE_BREAKER).unwrap();
 
-    let lock = claude_oauth_account_state_lock(account, organization);
-    let _transaction = lock.lock().expect("account lock");
-    let cleanup = std::sync::Once::new();
-    claude::oauth_cache::migrate_and_clean_up_legacy_claude_oauth_usage_locked(
-        account,
-        organization,
-        &cleanup,
-    );
-    assert!(!root_cache.exists());
-    assert!(!root_breaker.exists());
+    let cache = read_claude_oauth_usage_cache(account, organization).expect("released cache");
+    let breaker = read_claude_oauth_usage_breaker(account, organization, fingerprint)
+        .expect("released breaker");
     assert_eq!(
-        fs::read(&cache_path).expect("account cache"),
-        b"account cache"
+        serde_json::to_string_pretty(&cache).unwrap(),
+        SCOPED_USAGE_CACHE
     );
     assert_eq!(
-        fs::read(&breaker_path).expect("account breaker"),
-        b"account breaker"
+        serde_json::to_string_pretty(&breaker).unwrap(),
+        SCOPED_USAGE_BREAKER
+    );
+    assert!(read_claude_oauth_usage_breaker(account, organization, "fedcba9876543210").is_none());
+    assert_eq!(
+        fs::read(&cache_path).unwrap(),
+        SCOPED_USAGE_CACHE.as_bytes()
+    );
+    assert_eq!(
+        fs::read(&breaker_path).unwrap(),
+        SCOPED_USAGE_BREAKER.as_bytes()
     );
 
-    // The process makes only one removal attempt, even if a root file reappears.
-    fs::write(&root_breaker, b"reappeared").expect("recreate root breaker");
-    claude::oauth_cache::migrate_and_clean_up_legacy_claude_oauth_usage_locked(
+    fs::remove_file(&cache_path).unwrap();
+    fs::remove_file(&breaker_path).unwrap();
+    write_claude_oauth_usage_cache(&cache).unwrap();
+    record_claude_oauth_usage_auth_failure(
+        &ClaudeOAuthUsageCaller::Default,
+        401,
         account,
         organization,
-        &cleanup,
+        fingerprint,
+        1_000,
+        None,
     );
-    assert_eq!(fs::read(&root_breaker).expect("one attempt"), b"reappeared");
-    let _ = fs::remove_dir_all(support_dir);
-}
-
-#[test]
-#[serial]
-fn legacy_root_cleanup_tolerates_missing_files() {
-    let support_dir = single_caller_test_support_dir("root-cleanup-missing");
-    let _support_guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+    record_claude_oauth_usage_auth_failure(
+        &ClaudeOAuthUsageCaller::RegisteredSlot(SCOPED_USAGE_SLOT_ID.to_string()),
+        403,
+        account,
+        organization,
+        fingerprint,
+        1_001,
+        None,
     );
-    let root_cache = claude_oauth_usage_legacy_cache_path();
-    let root_breaker = claude_oauth_usage_legacy_breaker_path();
-    assert!(!root_cache.exists());
-    assert!(!root_breaker.exists());
-    // A missing cache must not prevent removal of the other leftover file.
-    fs::write(&root_breaker, b"old breaker").expect("write root breaker");
-    let lock = claude_oauth_account_state_lock("account-missing", "organization-missing");
-    let _transaction = lock.lock().expect("account lock");
-    let cleanup = std::sync::Once::new();
-    claude::oauth_cache::migrate_and_clean_up_legacy_claude_oauth_usage_locked(
-        "account-missing",
-        "organization-missing",
-        &cleanup,
+    assert_eq!(
+        fs::read(&cache_path).unwrap(),
+        SCOPED_USAGE_CACHE.as_bytes()
     );
-    assert!(cleanup.is_completed());
-    assert!(!root_cache.exists());
-    assert!(!root_breaker.exists());
-    assert!(!claude_oauth_usage_cache_path("account-missing", "organization-missing").exists());
-    assert!(!claude_oauth_usage_breaker_path("account-missing", "organization-missing").exists());
-    let _ = fs::remove_dir_all(support_dir);
-}
-
-#[test]
-#[serial]
-fn concurrent_legacy_cache_migration_is_single_copy_and_owner_only() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-cache-concurrent-migration-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
-    let _guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+    assert_eq!(
+        fs::read(&breaker_path).unwrap(),
+        SCOPED_USAGE_BREAKER.as_bytes()
     );
-    let cache = ClaudeOAuthUsageCache {
-        schema_version: CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION,
-        account_identifier_hash: "account-concurrent".to_string(),
-        organization_identifier_hash: "organization-concurrent".to_string(),
-        observed_at_epoch_seconds: 100,
-        next_refresh_after_epoch_seconds: 200,
-        windows: vec![AgentQuotaWindow {
-            name: "session".to_string(),
-            account_identifier_hash: Some("account-concurrent".to_string()),
-            organization_identifier_hash: Some("organization-concurrent".to_string()),
-            ..Default::default()
-        }],
-        credit_balances: Vec::new(),
-        account_weekly_not_offered: false,
-        account_session_not_offered: false,
-    };
-    fs::write(
-        claude_oauth_usage_legacy_cache_path(),
-        serde_json::to_vec_pretty(&cache).expect("serialize legacy cache"),
-    )
-    .expect("write legacy cache");
-
-    let workers: Vec<_> = (0..12)
-        .map(|_| {
-            std::thread::spawn(|| {
-                read_claude_oauth_usage_cache("account-concurrent", "organization-concurrent")
-                    .expect("migrated cache")
-                    .account_identifier_hash
-            })
-        })
-        .collect();
-    for worker in workers {
-        assert_eq!(worker.join().expect("worker"), "account-concurrent");
-    }
-    let target = claude_oauth_usage_cache_path("account-concurrent", "organization-concurrent");
-    assert!(target.is_file());
-    assert!(!claude_oauth_usage_legacy_cache_path().exists());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&target)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-    let _ = fs::remove_dir_all(support_dir);
+    assert!(read_claude_oauth_usage_cache(account, organization).is_some());
+    assert_eq!(
+        read_claude_oauth_usage_breaker(account, organization, fingerprint),
+        Some(breaker)
+    );
 }
 
 #[test]
@@ -11607,7 +11574,7 @@ fn breaker_file_stays_compatible_in_both_directions() {
 
 #[test]
 #[serial]
-fn breaker_files_never_persist_the_raw_slot_id_and_migrate_raw_keys() {
+fn breaker_files_never_persist_raw_slot_ids() {
     let support_dir = single_caller_test_support_dir("opaque-key");
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
@@ -11647,50 +11614,6 @@ fn breaker_files_never_persist_the_raw_slot_id_and_migrate_raw_keys() {
         claude_oauth_usage_slot_caller_key("claude_slot_other")
     );
 
-    // A file already written with raw `slot:<id>` keys is migrated on read.
-    let (account, organization) = ("account-raw", "organization-raw");
-    let path = claude_oauth_usage_breaker_path(account, organization);
-    fs::create_dir_all(path.parent().expect("parent")).expect("state dir");
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CLAUDE_OAUTH_USAGE_BREAKER_SCHEMA_VERSION,
-            "account_identifier_hash": account,
-            "organization_identifier_hash": organization,
-            "config_fingerprint": fingerprint,
-            "auth_callers": {
-                format!("slot:{raw_slot_id}"): {
-                    "consecutive_failures": 2,
-                    "last_status": 403,
-                    "last_failure_at_epoch_seconds": 1_000,
-                    "backoff_until_epoch_seconds": 2_800
-                }
-            },
-            "last_auth_failure": {
-                "caller": format!("slot:{raw_slot_id}"),
-                "status": 403,
-                "at_epoch_seconds": 1_000
-            }
-        }))
-        .expect("raw fixture"),
-    )
-    .expect("write raw-key breaker");
-    let migrated = read_claude_oauth_usage_breaker(account, organization, fingerprint)
-        .expect("migrated breaker");
-    assert_eq!(
-        migrated.auth_callers[&slot.breaker_key()].consecutive_failures,
-        2
-    );
-    assert_eq!(
-        migrated.last_auth_failure.expect("history").caller,
-        slot.breaker_key()
-    );
-    assert!(
-        !fs::read_to_string(&path)
-            .expect("rewritten")
-            .contains(raw_slot_id),
-        "the migration is persisted"
-    );
     let _ = fs::remove_dir_all(support_dir);
 }
 
