@@ -380,6 +380,8 @@ pub(super) struct SourcePreparation {
     pub(super) backfill_state: crate::backfill::BackfillState,
     pub(super) backfill_pending: bool,
     pub(super) scan: Option<crate::snapshots::OwnedSourceScan>,
+    /// The pass's state-v2 owner; finish consumes it, a dropped frame retires it.
+    pub(super) state_v2_pass: crate::snapshots::StateV2Pass,
 }
 
 #[allow(clippy::large_enum_variant, reason = "moves the owned context unboxed")]
@@ -598,6 +600,9 @@ pub(super) fn prepare_sync_source(
     );
     // Every source's prepare stages; `source_prepare` reports and closes it.
     let stages = stage_memory::open(source);
+    // The pass's state-v2 owner: a returned frame carries it to finish; any
+    // other exit retires the pass here.
+    let state_v2_pass = crate::snapshots::StateV2Pass::own(source);
     let result = crate::local_resource_diagnostics::source_prepare(
         source.api_slug(),
         || {
@@ -625,6 +630,12 @@ pub(super) fn prepare_sync_source(
         },
     );
     drop(stages);
+    let result = result.map(|preparation| {
+        preparation.map(|mut preparation| {
+            preparation.state_v2_pass = state_v2_pass;
+            preparation
+        })
+    });
     with_source_cadence_state(source, |cadence| {
         if let Some(pulse) = cadence.collection.as_mut() {
             pulse.prepare_outcome(result.as_ref().err());
@@ -679,8 +690,8 @@ pub(super) fn load_source_checkpoints(
         ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
     crate::snapshots::state_v2_before_collection(&index)?;
     drop(hydrate);
-    let progress_stage = stage_memory::interval(Stage::Progress);
     // A fresh store may publish during this load: progress follows the index.
+    // The load measures its own `progress` stage.
     let progress = SnapshotUploadProgress::load_for_index(
         &index,
         index_path,
@@ -688,7 +699,6 @@ pub(super) fn load_source_checkpoints(
         destination,
         witness,
     )?;
-    drop(progress_stage);
     Ok((index, origin, progress))
 }
 
@@ -877,6 +887,17 @@ pub(super) fn prepare_sync_source_inner(
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
+    stage_memory::gauges([
+        (
+            Gauge::StatusHomes,
+            scan_agent_status_collection.codex_scan_homes.len() as u64,
+        ),
+        (
+            Gauge::StatusBindings,
+            scan_agent_status_collection.codex_home_bindings.len() as u64,
+        ),
+        (Gauge::ScanRoots, roots.len() as u64),
+    ]);
     let mut encoded_attribution_key = activity_hint.session_attribution_hmac_key.take();
     let attribution_context = SessionAttributionContext::from_activity_hint(
         source,
@@ -1253,6 +1274,7 @@ pub(super) fn prepare_sync_source_inner(
         backfill_state,
         backfill_pending,
         scan: Some(scan),
+        state_v2_pass: Default::default(),
     }))
 }
 

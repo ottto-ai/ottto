@@ -259,10 +259,6 @@ pub(crate) fn close_removed_routes_for_test() {
     }
 }
 fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> Result<T> {
-    // Storage events outside a prepare carry this route's source.
-    let _route = binding(path).map(|binding| {
-        crate::local_resource_diagnostics::stage_memory::route(binding.source.snapshot())
-    });
     let state = {
         let mut states = states().lock().map_err(|_| Hold::DbUnavailable)?;
         // Latches are never evicted. Release the registry before blocking work.
@@ -292,9 +288,10 @@ fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> R
 
 /// Probe native custody without admitting an unpublished path to the registry.
 pub(in super::super) fn published(path: &Path) -> Result<bool> {
-    if binding(path).is_none() {
+    let Some(binding) = binding(path) else {
         return Ok(false);
-    }
+    };
+    let _route = routed(&binding);
     let state = states()
         .lock()
         .map_err(|_| Hold::DbUnavailable)?
@@ -311,6 +308,20 @@ pub(in super::super) fn published(path: &Path) -> Result<bool> {
 fn binding(path: &Path) -> Option<super::super::scan_index_persistence::Binding> {
     super::super::scan_index_integration::scan_index_storage_binding(path)
         .filter(|b| v2_on(b.source))
+}
+/// Tags this thread's storage events with the bound route's source for the
+/// rest of the operation, its result reporting included. Events inside a
+/// prepare keep that prepare's source.
+fn routed(
+    binding: &super::super::scan_index_persistence::Binding,
+) -> crate::local_resource_diagnostics::stage_memory::Route {
+    crate::local_resource_diagnostics::stage_memory::route(binding.source.snapshot())
+}
+impl Runtime {
+    /// `routed` for an operation on this live route.
+    pub(super) fn routed(&self) -> crate::local_resource_diagnostics::stage_memory::Route {
+        crate::local_resource_diagnostics::stage_memory::route(self.source)
+    }
 }
 
 pub(in super::super) struct Session {
@@ -354,6 +365,7 @@ fn active(
 ) -> Arc<Runtime> {
     Arc::new(Runtime {
         active: true,
+        source: identity.binding.source.snapshot(),
         session: Mutex::new(Some(Session {
             db,
             cx,
@@ -390,6 +402,7 @@ fn load_with_custody(
 ) -> Result<(ScanIndex, super::super::LoadOrigin)> {
     use super::super::LoadOrigin;
 
+    let _route = routed(binding);
     let mut load_started = None;
     let result = held(with_state(path, |state| {
         let mut resumed = false;
@@ -628,7 +641,7 @@ pub(in super::super) fn save_locked(
     index: &mut ScanIndex,
     claim_only: bool,
 ) -> Result<()> {
-    binding_for(path)?;
+    let _route = routed(&binding_for(path)?);
     ensure!(index.v2().persistence_v2.is_some(), Hold::ReloadRequired);
     // This accessor authenticates the owner/session; call before route/session locks.
     let claim_generation = super::super::sampled_audit::own_growth_claim_generation(index, path);
@@ -700,6 +713,7 @@ fn with_save_session<T>(
     write: impl FnOnce(&mut RouteState, &mut Session, Identity) -> Result<T>,
 ) -> Result<Option<T>> {
     let binding = binding_for(path)?;
+    let _route = routed(&binding);
     let mut stale_graph = false;
     let mut result = held(with_state(path, |state| {
         let pair = fence::reconcile(path, &binding, state.latched)?;
@@ -789,7 +803,7 @@ pub(in super::super) fn claim_growth_locked(
     decide: impl FnOnce(&mut GrowthRows, bool, &BTreeSet<String>) -> bool,
 ) -> Result<(bool, GrowthRows)> {
     let runtime = index.v2().persistence_v2.clone();
-    ensure!(runtime.is_some(), Hold::ReloadRequired);
+    let _route = runtime.as_ref().ok_or(Hold::ReloadRequired)?.routed();
     let _save_window = telemetry::Window::begin("save");
     with_save_session(path, runtime, expected, |state, session, id| {
         typed_write(session, |session| {
@@ -965,6 +979,7 @@ fn guard_current(
     let Some(runtime) = runtime else {
         return Ok(());
     };
+    let _route = runtime.routed();
     let _lock = super::super::CheckpointLock::acquire(path)?;
     held(with_state(path, |state| {
         if external {
@@ -1067,7 +1082,8 @@ impl Drop for BaselineRelease {
     fn drop(&mut self) {
         // The end of a snapshot cycle, after every exit: nothing lent.
         crate::start_token_meter::assert_no_meter("cycle end");
-        if let Some((path, _)) = &self.0 {
+        if let Some((path, runtime)) = &self.0 {
+            let _route = runtime.upgrade().map(|runtime| runtime.routed());
             tail_route::discard_at_exit(path);
             let _ = with_state(path, |state| {
                 state.save_digests = None;
@@ -1080,6 +1096,7 @@ pub(in super::super) fn idle(path: &Path, index: &ScanIndex, quiet: bool) -> Res
     let Some(runtime) = &index.v2().persistence_v2 else {
         return Ok(());
     };
+    let _route = runtime.routed();
     // The cycle can finish without saving. Release its baseline even if
     // advisory maintenance cannot acquire the checkpoint lock or fails.
     with_state(path, |state| {
@@ -1303,6 +1320,11 @@ pub(in super::super) fn confirmed_growth_stamp(
     index: &ScanIndex,
     path: &Path,
 ) -> Result<(u64, u64)> {
+    let _route = index
+        .v2()
+        .persistence_v2
+        .as_ref()
+        .map(|runtime| runtime.routed());
     held(with_state(path, |state| {
         let runtime = index
             .v2()

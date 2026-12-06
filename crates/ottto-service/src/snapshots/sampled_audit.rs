@@ -1167,7 +1167,7 @@ fn reclaim_growth(
 fn note_growth_reclaimed(reclaimed: usize) {
     if reclaimed > 0 {
         crate::local_resource_diagnostics::state_v2(
-            None,
+            crate::local_resource_diagnostics::stage_memory::source(),
             &serde_json::json!({ "growth_claim_reclaimed": reclaimed }),
         );
     }

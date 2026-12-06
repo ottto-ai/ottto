@@ -14,6 +14,12 @@ pub(crate) struct Properties {
     pub(crate) snapshot: SnapshotSource,
     /// Queue order during the source's first read (`first_read_order.rs`).
     pub(crate) first_read_newest_first: bool,
+    /// The adapter's retained-heap observation of a state-v2 graph at pass
+    /// end, for the `state_v2` row; `None` when the format keeps none.
+    pub(crate) retained_heap: fn(&ScanIndex) -> Option<serde_json::Value>,
+}
+fn no_retained_heap(_: &ScanIndex) -> Option<serde_json::Value> {
+    None
 }
 
 // Enum ordinals index this table and Stores' slots.
@@ -22,16 +28,19 @@ pub(crate) const SOURCES: &[Properties] = &[
         source: DurableSource::ClaudeCode,
         snapshot: SnapshotSource::ClaudeCode,
         first_read_newest_first: false,
+        retained_heap: claude_request_census::retained_heap,
     },
     Properties {
         source: DurableSource::Codex,
         snapshot: SnapshotSource::Codex,
         first_read_newest_first: true,
+        retained_heap: no_retained_heap,
     },
     Properties {
         source: DurableSource::Pi,
         snapshot: SnapshotSource::Pi,
         first_read_newest_first: true,
+        retained_heap: no_retained_heap,
     },
 ];
 

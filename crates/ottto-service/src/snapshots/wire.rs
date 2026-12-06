@@ -36,8 +36,22 @@ crate::durable_tail_codec::durable_enum!(SnapshotSource {
     1 => ClaudeCode,
     2 => Pi,
 });
+const _: () = {
+    let mut slot = 0;
+    while slot < SnapshotSource::ALL.len() {
+        assert!(SnapshotSource::ALL[slot].slot() == slot);
+        slot += 1;
+    }
+};
 
 impl SnapshotSource {
+    /// Every source, at its `slot`.
+    pub(crate) const ALL: [SnapshotSource; 3] = [
+        SnapshotSource::Codex,
+        SnapshotSource::ClaudeCode,
+        SnapshotSource::Pi,
+    ];
+
     pub fn api_slug(self) -> &'static str {
         match self {
             SnapshotSource::Codex => "codex",
@@ -46,8 +60,8 @@ impl SnapshotSource {
         }
     }
 
-    /// The index of a process-local per-source array.
-    pub(crate) fn slot(self) -> usize {
+    /// The index of a process-local per-source array, below `ALL.len()`.
+    pub(crate) const fn slot(self) -> usize {
         match self {
             SnapshotSource::Codex => 0,
             SnapshotSource::ClaudeCode => 1,

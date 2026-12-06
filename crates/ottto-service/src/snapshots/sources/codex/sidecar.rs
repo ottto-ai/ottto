@@ -529,6 +529,22 @@ impl CodexTitleMetadata {
         metadata
     }
 
+    /// The Codex adapter's fields of the open prepare scope at scan setup:
+    /// the sidecar facts kept across passes, why kept facts were not reused,
+    /// and the traversal's rollout roster.
+    pub(in crate::snapshots) fn record_stage_fields(&self, rollout_paths: usize) {
+        use crate::local_resource_diagnostics::stage_memory;
+        let d = &self.local_diagnostics;
+        stage_memory::adapter_count(
+            "codex_sidecar_retained_heap_bytes",
+            d.sidecar_facts_heap_bytes,
+        );
+        if !d.sidecar_reload_cause.is_empty() {
+            stage_memory::adapter_label("codex_sidecar_reload_cause", d.sidecar_reload_cause);
+        }
+        stage_memory::adapter_count("codex_rollout_paths", rollout_paths as u64);
+    }
+
     fn merge_roots(
         homes: BTreeMap<PathBuf, Arc<sources::codex::root_copies::RootSidecar>>,
         reused: &BTreeSet<PathBuf>,

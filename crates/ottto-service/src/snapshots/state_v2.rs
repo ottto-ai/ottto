@@ -125,6 +125,8 @@ crate::heap_layout_bound::fields!(IndexState; persistence_v2, growth_claim_conte
 #[derive(Debug)]
 pub(super) struct Runtime {
     active: bool,
+    /// The route's source: its storage diagnostics carry it.
+    source: crate::snapshots::SnapshotSource,
     session: std::sync::Mutex<Option<runtime::Session>>,
 }
 impl crate::heap_layout_bound::HeapLayoutBound for Runtime {

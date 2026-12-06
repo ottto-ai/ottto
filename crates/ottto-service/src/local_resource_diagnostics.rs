@@ -1665,19 +1665,23 @@ pub(crate) fn source_finish<T>(
     v2_active: bool,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    source_finish_inner(source, v2_active, None, inner)
+    let v2 = crate::snapshots::snapshot_source_from_api_slug(source)
+        .filter(|_| v2_active)
+        .map(crate::snapshots::StateV2Pass::own);
+    source_finish_inner(source, v2, None, inner)
 }
+/// `v2` is the finishing pass's state-v2 owner when its index is on state v2.
 pub(crate) fn source_finish_with_refusals<T>(
     source: &str,
-    v2_active: bool,
+    v2: Option<crate::snapshots::StateV2Pass>,
     exposure: RefusalExposure,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    source_finish_inner(source, v2_active, Some(exposure), inner)
+    source_finish_inner(source, v2, Some(exposure), inner)
 }
 fn source_finish_inner<T>(
     source: &str,
-    v2_active: bool,
+    v2: Option<crate::snapshots::StateV2Pass>,
     exposure: Option<RefusalExposure>,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -1685,16 +1689,14 @@ fn source_finish_inner<T>(
     if let Some(exposure) = exposure {
         window.set_refusal_exposure(exposure);
     }
-    let v2_window = v2_active
-        .then(crate::snapshots::state_v2_finish_window)
-        .flatten();
+    let v2_window = v2
+        .as_ref()
+        .and_then(|_| crate::snapshots::state_v2_finish_window());
     let result = inner();
     drop(v2_window);
-    // One plateau per finished pass of any source whose index is on state v2.
-    if let Some(source) =
-        crate::snapshots::snapshot_source_from_api_slug(source).filter(|_| v2_active)
-    {
-        crate::snapshots::state_v2_post_pass_observed(source);
+    // One plateau per finished state-v2 pass, consumed by its owner.
+    if let Some(v2) = v2 {
+        v2.finish();
     }
     let started = Instant::now();
     let after = process_sample();
@@ -2227,15 +2229,10 @@ pub(crate) fn claude_reemission_stop_latched(reminder: bool, counts: &impl Seria
     traversal_point(stage, "claude_code", counts);
 }
 /// State-v2 backend observations use the existing local-only diagnostics sink.
-/// Callers supply counts, lengths and bounded states, never storage keys. The
-/// row's source is the open prepare scope's, else `explicit`, else this
-/// thread's route tag, else `unknown`. Rows before this stage name carried
-/// `claude_state_v2` and `claude_code` for every source.
-pub(crate) fn state_v2(
-    explicit: Option<crate::snapshots::SnapshotSource>,
-    counts: &impl Serialize,
-) {
-    let source = stage_memory::source_or(explicit);
+/// Callers supply counts, lengths and bounded states, never storage keys, and
+/// the row's owner: a source, else `unknown`. Rows before this stage name
+/// carried `claude_state_v2` and `claude_code` for every source.
+pub(crate) fn state_v2(source: Option<crate::snapshots::SnapshotSource>, counts: &impl Serialize) {
     traversal_point(
         "state_v2",
         source.map_or("unknown", crate::snapshots::SnapshotSource::api_slug),
@@ -4623,6 +4620,8 @@ pub(crate) struct StateV2Probe {
     started: Instant,
     footprint: Option<footprint::Stage>,
     cpu: Option<ProcessSample>,
+    /// The open prepare's nested stage this probe also measures, if any.
+    stage: Option<stage_memory::Mark>,
 }
 impl StateV2Probe {
     pub(crate) fn begin() -> Self {
@@ -4630,6 +4629,16 @@ impl StateV2Probe {
             started: Instant::now(),
             footprint: footprint::Stage::begin(),
             cpu: process_sample(),
+            stage: None,
+        }
+    }
+    /// `begin`, also measuring `stage` in this thread's open prepare scope
+    /// with the same sampler slot and readings.
+    pub(crate) fn begin_in(stage: stage_memory::Stage) -> Self {
+        let stage = stage_memory::mark(stage);
+        Self {
+            stage,
+            ..Self::begin()
         }
     }
     pub(crate) fn wall_us(&self) -> u64 {
@@ -4638,11 +4647,14 @@ impl StateV2Probe {
     pub(crate) fn disk(&self) -> Option<DiskBytes> {
         DiskBytes::between(self.cpu, process_sample())
     }
-    pub(crate) fn memory(&self) -> (StateV2Memory, StateV2Memory) {
-        self.footprint
-            .as_ref()
-            .map(|s| s.finish().memory())
-            .unwrap_or_default()
+    /// End and peak memory; closes the sampler slot and records the nested
+    /// prepare stage from the same observation.
+    pub(crate) fn memory(&mut self) -> (StateV2Memory, StateV2Memory) {
+        let observation = self.footprint.as_ref().map(footprint::Stage::finish);
+        if let Some(stage) = self.stage.take() {
+            stage.record(observation.as_ref().map(|o| o.span()).unwrap_or_default());
+        }
+        observation.map(|o| o.memory()).unwrap_or_default()
     }
 
     pub(crate) fn finish(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
@@ -4667,7 +4679,7 @@ impl StateV2Probe {
 /// V2 growth counters use the existing local diagnostics row. No keys or paths.
 pub(crate) fn v2_growth_retained(bytes: u64) {
     state_v2(
-        None,
+        stage_memory::source(),
         &serde_json::json!({"v2_growth_retained": {"files": 1, "bytes": bytes}}),
     );
 }
@@ -4675,7 +4687,7 @@ pub(crate) fn v2_growth_retained(bytes: u64) {
 pub(crate) fn v2_growth_revalidate((stats, uncertain): (u64, u64)) {
     if stats > 0 {
         state_v2(
-            None,
+            stage_memory::source(),
             &serde_json::json!({"v2_growth_revalidate": {"stats": stats, "uncertain": uncertain}}),
         );
     }
