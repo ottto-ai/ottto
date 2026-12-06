@@ -414,6 +414,16 @@ pub(crate) struct AgentStatusCollection {
 }
 
 impl AgentStatusCollection {
+    /// The Codex adapter's status fields of the open prepare scope: homes
+    /// reported for scanning and home bindings. Other sources have neither.
+    pub(crate) fn record_codex_stage_fields(&self) {
+        use crate::local_resource_diagnostics::stage_memory::adapter_count;
+        adapter_count("codex_status_homes", self.codex_scan_homes.len() as u64);
+        adapter_count(
+            "codex_status_bindings",
+            self.codex_home_bindings.len() as u64,
+        );
+    }
     /// The uploaded row the setup scan reports for this source, if any.
     pub(crate) fn setup_snapshot(&self) -> Option<&AgentStatusSnapshot> {
         self.snapshots.get(self.setup_snapshot_index?)

@@ -39,7 +39,7 @@ fn consecutive_sources_report_only_their_own_stages() {
             adapter_count("codex_sidecar_reload_heap_bytes", 11);
             adapter_count("codex_sidecar_reload_heap_bytes", 5);
             adapter_label("codex_sidecar_reload_cause", "stamp_changed");
-            gauges([(Gauge::StatusHomes, 2), (Gauge::ScanRoots, 3)]);
+            gauges([(Gauge::SelectedFiles, 2), (Gauge::ScanRoots, 3)]);
             gauge_with(Gauge::DecoderContextBytes, || 9);
         });
         prepare(SnapshotSource::Pi, || drop(interval(Stage::RpcStatus)));
@@ -68,7 +68,7 @@ fn consecutive_sources_report_only_their_own_stages() {
     );
     assert_eq!(
         rows[1]["counts"]["stage_gauges"],
-        json!({"status_homes": 2, "scan_roots": 3, "decoder_context_high_water_bytes": 9})
+        json!({"selected_files": 2, "scan_roots": 3, "decoder_context_high_water_bytes": 9})
     );
     for row in [rows[0], rows[2]] {
         assert!(row["counts"].get("stage_gauges").is_none());
@@ -160,29 +160,17 @@ fn events_take_the_prepare_source_then_the_route() {
 }
 
 /// [behaviour] A top-level stage started while another is still open names
-/// it as `within` and hands it back when it ends; a stage interval that
-/// straddles a sampler tick covers at most its own wall time; adapter fields
-/// beyond the fixed slots are not recorded.
+/// it as `within` and hands it back when it ends; adapter fields beyond the
+/// fixed slots are not recorded.
 #[test]
-fn overlapping_stages_and_coverage_are_bounded() {
+fn overlapping_stages_and_adapter_fields_are_bounded() {
     let (_, rows) = capture(|| {
         prepare(SnapshotSource::Codex, || {
             let progress = interval(Stage::Progress);
             drop(interval(Stage::ProgressImport));
             drop(interval(Stage::Select));
             drop(progress);
-            // Two equal intervals, one claiming three 50 ms ticks: without
-            // the cap the stage would read fully covered.
-            for covered_us in [150_000, 0] {
-                let mark = mark(Stage::IndexClone).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                mark.record(footprint::Span {
-                    samples: covered_us / 50_000,
-                    covered_us,
-                    ..Default::default()
-                });
-            }
-            for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
                 adapter_count(name, 1);
             }
         });
@@ -192,10 +180,6 @@ fn overlapping_stages_and_coverage_are_bounded() {
     assert_eq!(stages["progress_import"]["within"], "progress");
     assert_eq!(stages["select"]["within"], "progress");
     assert!(stages["progress"].get("within").is_none());
-    let clone = &stages["index_clone"];
-    assert_eq!(clone["intervals"], 2);
-    assert!(clone["wall_us"].as_u64().unwrap() < 150_000);
-    assert!(clone["coverage_pct"].as_u64().unwrap() < 100, "{clone}");
     assert_eq!(
         rows[0]["counts"]["stage_adapter"]
             .as_object()
@@ -203,4 +187,47 @@ fn overlapping_stages_and_coverage_are_bounded() {
             .len(),
         ADAPTER_FIELDS
     );
+}
+
+/// [behaviour] An interval that straddles a sampler tick covers at most its
+/// own wall time: two 2 ms intervals, one claiming three 50 ms ticks, read
+/// as half covered, not fully. Fixed wall times; no clock is read.
+#[test]
+fn coverage_is_capped_per_interval() {
+    let span = |covered_us: u64| footprint::Span {
+        samples: covered_us / 50_000,
+        covered_us,
+        ..Default::default()
+    };
+    let first = Row::merge(None, span(150_000), 2_000, Some(Stage::Claims));
+    assert_eq!((first.covered_us, first.coverage_pct), (2_000, 100));
+    let both = Row::merge(Some(first), span(0), 2_000, None);
+    assert_eq!(
+        (
+            both.wall_us,
+            both.covered_us,
+            both.coverage_pct,
+            both.intervals
+        ),
+        (4_000, 2_000, 50, 2)
+    );
+    assert_eq!(both.footprint_samples, 3);
+    assert_eq!(both.within, Some("claims"));
+}
+
+/// [behaviour] An interval left open across a reopened scope records into
+/// neither scope, and the replaced scope's guard leaves the new one open.
+#[test]
+fn a_stale_interval_records_only_into_its_own_scope() {
+    let first = open(SnapshotSource::Codex);
+    let stale = interval(Stage::Claims);
+    assert!(stale.is_some());
+    let second = open(SnapshotSource::Codex);
+    drop(stale);
+    drop(first);
+    assert!(active());
+    let counts = take(SnapshotSource::Codex.api_slug()).expect("the reopened scope");
+    assert_eq!(serde_json::to_value(&counts).unwrap(), json!({}));
+    drop(second);
+    assert!(!active());
 }

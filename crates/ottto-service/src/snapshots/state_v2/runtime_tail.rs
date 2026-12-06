@@ -245,6 +245,12 @@ pub(in crate::snapshots) fn load_tail_pages(
     include: impl Fn(Collection) -> bool,
     mut visit: impl FnMut(Collection, u64, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
+    // The read and its report after the transaction are the route's.
+    let _route = index
+        .v2()
+        .persistence_v2
+        .as_ref()
+        .map(|runtime| runtime.routed());
     let started = Instant::now();
     let mut bytes = 0u64;
     read_txn_at(index, |tx, stamp| {

@@ -1003,22 +1003,42 @@ pub(crate) fn codex_memo_lifecycle_totals(source: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Source {
-    ClaudeCode,
-    Codex,
-    Pi,
-    Unknown,
-}
+/// A row's source: a typed snapshot source, else `unknown` for process-wide
+/// or ownerless work. Serialized as its slug and ordered by it, so every
+/// source in `SnapshotSource::ALL` keeps its own rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source(Option<crate::snapshots::SnapshotSource>);
 impl Source {
+    const CODEX: Self = Self(Some(crate::snapshots::SnapshotSource::Codex));
+    const UNKNOWN: Self = Self(None);
     fn from_slug(slug: &str) -> Self {
-        match slug {
-            "claude_code" => Self::ClaudeCode,
-            "codex" => Self::Codex,
-            "pi" => Self::Pi,
-            _ => Self::Unknown,
-        }
+        Self(
+            crate::snapshots::SnapshotSource::ALL
+                .into_iter()
+                .find(|source| source.api_slug() == slug),
+        )
+    }
+    fn slug(self) -> &'static str {
+        self.0
+            .map_or("unknown", crate::snapshots::SnapshotSource::api_slug)
+    }
+}
+impl Ord for Source {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.slug().cmp(other.slug())
+    }
+}
+impl PartialOrd for Source {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Serialize for Source {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.slug())
     }
 }
 
@@ -2199,7 +2219,7 @@ pub(crate) fn codex_census_fence(
         schema_version: SCHEMA_VERSION,
         process_id: std::process::id(),
         stage: "codex_census_fence",
-        source: Source::Codex,
+        source: Source::CODEX,
         // A point observation has no measured resource window. Do not take
         // extra CPU/RSS samples or invent numeric measurements for this event.
         observation: Observation::point(),
@@ -3129,7 +3149,7 @@ mod tests {
                     schema_version: SCHEMA_VERSION,
                     process_id: std::process::id(),
                     stage: "offpass_cloud_sessions",
-                    source: Source::Codex,
+                    source: Source::CODEX,
                     observation: Observation::between(
                         7,
                         Some(ProcessSample {
@@ -3202,7 +3222,7 @@ mod tests {
                     schema_version: SCHEMA_VERSION,
                     process_id: std::process::id(),
                     stage: "offpass_cloud_sessions",
-                    source: Source::Codex,
+                    source: Source::CODEX,
                     observation: Observation::between(7, Some(sample(1)), Some(sample(1 + d))),
                     counts: OffpassCounts {
                         count: 1,
@@ -4641,39 +4661,44 @@ impl StateV2Probe {
             ..Self::begin()
         }
     }
-    pub(crate) fn wall_us(&self) -> u64 {
-        wall_us(self.started)
-    }
-    pub(crate) fn disk(&self) -> Option<DiskBytes> {
-        DiskBytes::between(self.cpu, process_sample())
-    }
-    /// End and peak memory; closes the sampler slot and records the nested
-    /// prepare stage from the same observation.
-    pub(crate) fn memory(&mut self) -> (StateV2Memory, StateV2Memory) {
+    /// Closes the probe's sampler slot once and returns its one
+    /// observation; the nested prepare stage, if any, records the same span.
+    pub(crate) fn finish(mut self) -> StateV2Observation {
         let observation = self.footprint.as_ref().map(footprint::Stage::finish);
         if let Some(stage) = self.stage.take() {
-            stage.record(observation.as_ref().map(|o| o.span()).unwrap_or_default());
+            stage.record(
+                observation
+                    .as_ref()
+                    .map(footprint::Observation::span)
+                    .unwrap_or_default(),
+            );
         }
-        observation.map(|o| o.memory()).unwrap_or_default()
-    }
-
-    pub(crate) fn finish(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
-        let (steady, peak) = self
-            .footprint
+        let (end, peak) = observation
             .as_ref()
-            .map(|s| {
-                let (end, peak) = s.finish().memory();
-                (end.rss_bytes, peak.rss_bytes)
-            })
+            .map(footprint::Observation::memory)
             .unwrap_or_default();
-        (
-            self.cpu
-                .zip(process_sample())
+        let now = process_sample();
+        StateV2Observation {
+            cpu_us: self
+                .cpu
+                .zip(now)
                 .and_then(|(a, b)| b.cpu_us.checked_sub(a.cpu_us)),
-            steady,
+            wall_us: wall_us(self.started),
+            disk: DiskBytes::between(self.cpu, now),
+            end,
             peak,
-        )
+        }
     }
+}
+/// One finished state-v2 probe: process CPU and wall time, process disk
+/// bytes, and the window's end and peak memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StateV2Observation {
+    pub(crate) cpu_us: Option<u64>,
+    pub(crate) wall_us: u64,
+    pub(crate) disk: Option<DiskBytes>,
+    pub(crate) end: StateV2Memory,
+    pub(crate) peak: StateV2Memory,
 }
 
 /// V2 growth counters use the existing local diagnostics row. No keys or paths.

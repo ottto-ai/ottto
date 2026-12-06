@@ -1161,7 +1161,12 @@ fn cloud_cache_history_does_not_expand_the_active_page() {
         let page = active_keys.iter().map(String::as_str).collect::<Vec<_>>();
         let probe = crate::local_resource_diagnostics::StateV2Probe::begin();
         let found = store.cloud_read_acks(&scope, &page, 0).unwrap();
-        let (cpu_us, steady, peak) = probe.finish();
+        let observed = probe.finish();
+        let (cpu_us, steady, peak) = (
+            observed.cpu_us,
+            observed.end.rss_bytes,
+            observed.peak.rss_bytes,
+        );
         assert_eq!(found.len(), page.len());
         let heap = found.capacity() * std::mem::size_of::<(String, CloudAck)>()
             + found

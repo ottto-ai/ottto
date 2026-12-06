@@ -5,6 +5,7 @@ pub(in super::super::super) fn before_collection(index: &ScanIndex) -> Result<()
     let Some(runtime) = &index.v2().persistence_v2 else {
         return Ok(());
     };
+    let _route = runtime.routed();
     // Release the session lock before acquiring the checkpoint lock, preserving
     // the established checkpoint -> route -> session ordering.
     let (path, due) = {

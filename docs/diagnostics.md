@@ -63,7 +63,8 @@ appear in this section. Approved upload uses the existing disclosure and consent
 The state-v2 store, the scan-index store of every source it serves, uses stage
 `state_v2` in this same local sink. A row's `source` is the source whose prepare
 is running on that thread; outside a prepare it is the source of the store route,
-collection step or finish then running, and `unknown` when none is. Rows written
+collection step or finish then running, and `unknown` when none is; the
+source-erasure failure alarm names the source it failed for. Rows written
 before this stage name used stage `claude_state_v2` with source `claude_code`
 whatever source they came from; their fields are unchanged, so a historical
 query reads both stage names. Each source's finish of a state-v2 pass prints the
@@ -77,12 +78,33 @@ own); `rss_bytes` is the process RSS read at that source's store stages. The
 pass values (`stage_memory`, `retained_heap_bytes`, `decoded_per_pass`,
 `tail_per_pass`) belong to the source's pass on its thread: passes of different
 sources may interleave there without mixing. The plateau row carries the pass's
-totals and `bytes_written_per_pass`; any other full row carries the source's
-running totals since its last pass ended and a null `bytes_written_per_pass`.
-A pass that ends without a finish (no work, a failed load, a refused collection
-step or an unwind) is dropped whole and prints no plateau row. Rows before
-this ownership reported one process-wide record under every source, with the
-last plateau's per-pass values on every later full row; the keys are unchanged.
+totals and `bytes_written_per_pass`; any other full row in a pass carries the
+pass's running totals and a null `bytes_written_per_pass`. A pass that ends
+without a finish (no work, a failed load, a refused collection step or an
+unwind) is dropped whole and prints no plateau row. Rows before this ownership
+reported one process-wide record under every source, with the last plateau's
+per-pass values on every later full row; the keys are unchanged.
+
+Pass values collect only under a live holder on the thread: an ordinary
+prepare's pass (carried by its frame to finish), a continuation page's own pass
+on its worker, or one standalone store load. A load inside a held pass joins
+it. A standalone load (outside any prepare, collection step or continuation
+page) folds its hydrate window, checkpoints, decodes, Tail totals and events
+(`load_span` with `duration_ms` and `generation`, `hold`, ...) into one full row
+printed when the load ends, with a null `bytes_written_per_pass` and no
+`pass_end`; it leaves nothing behind, so a later off-pass event prints at once.
+Other work outside a holder prints its own row and keeps nothing: decodes there
+are not counted. A completed, uncommitted continuation page prints one full row
+with `pass_end: "continuation_page"`, its window `continuation_page_end` in
+place of `post_pass_plateau`, and its CPU kept out of `cpu_per_pass_us`; a
+refused, failed or unwound page prints none. Every key of that row:
+`pass_end`, `latest`, `cpu_per_pass_us`, `save_dirty_rows`, `save_dirty_bytes`,
+`rss_bytes`, `stage_memory` (with `continuation_page_end`),
+`retained_heap_bytes`, `decoded_per_pass`, `tail_per_pass`,
+`bytes_written_per_pass`. Its stage is `state_v2` and its source the page's
+(`codex`). Before this holder, rows from a continuation page or a standalone
+load came out as one-key rows or under `unknown`, and their decodes and windows
+joined the next row of that source on the thread.
 
 While a pass runs on the scanning thread, each event below (`save_span`,
 `hold`, `growth_claim_refused`, ...) prints its own row with only the changed
@@ -525,19 +547,22 @@ state-v2 row's stored bytes, control rows included, and its bytes after the
 digest check's expansion, or the stored bytes when that check expanded none),
 `decoder_context_high_water_bytes` (the zstd decoder context's size after a frame
 expansion, measured only inside a prepare), `max_ledger_bytes` (the reassembled
-upload ledger), `status_homes`, `status_bindings` and `scan_roots` (the homes and
-home bindings the agent status collection reported and the scan roots the
-prepare resolved), `indexed_files` (files in the index at the clone) and
-`selected_files` (files the selector chose; absent when the walk stayed idle).
+upload ledger), `scan_roots` (the scan roots the prepare resolved),
+`indexed_files` (files in the index at the clone) and `selected_files` (files
+the selector chose; absent when the walk stayed idle).
 `stage_adapter` holds a source adapter's own fields, named by that adapter (at
-most six per prepare): `claude_census_hashes` (Claude); and for Codex
-`codex_sidecar_retained_heap_bytes` (sidecar facts kept across passes),
+most eight per prepare): `claude_census_hashes` (Claude); and for Codex
+`codex_status_homes` and `codex_status_bindings` (the homes and home bindings
+the agent status collection reported), `codex_sidecar_retained_heap_bytes`
+(sidecar facts kept across passes; absent when a kept home's heap is unknown),
 `codex_sidecar_reload_heap_bytes` (sidecar facts this prepare read from disk,
 every reloaded home and a cold fallback load included; absent when any reloaded
 home's heap is unknown, as on builds whose layout is not measured),
 `codex_sidecar_reload_cause` (why kept facts were not reused; absent when they
-were) and `codex_rollout_paths` (the traversal's rollout roster at scan setup).
-Counts keep their largest value, a cause its last. The scope is
+were) and `codex_rollout_paths` (the rollout roster the selection chose from).
+Unreleased builds of this row carried `stage_gauges.status_homes` and
+`stage_gauges.status_bindings` for every source (zero for Claude and Pi) and
+measured `codex_rollout_paths` before the roster refresh. Counts keep their largest value, a cause its last. The scope is
 thread-local and fixed-size; it is closed when the prepare returns, fails or
 unwinds, so nothing carries into another source's prepare. An unwound prepare
 prints no row.
