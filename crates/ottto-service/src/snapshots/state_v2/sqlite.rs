@@ -1272,6 +1272,7 @@ fn verified_value(conn: &Connection, h: &Header) -> Result<(Vec<u8>, Option<Vec<
     let Some((_, expanded)) = verified.filter(|(digest, _)| *digest == h.digest) else {
         bail!("state_v2_value_digest")
     };
+    super::telemetry::row_read(stored.len(), expanded.as_ref().map(Vec::len));
     Ok((stored, expanded))
 }
 

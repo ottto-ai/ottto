@@ -19,7 +19,7 @@ fn fixture(source: SnapshotSource) -> tests::Fixture {
 fn ignored_events(rows: &[serde_json::Value]) -> usize {
     rows.iter()
         .filter(|row| {
-            row["stage"] == "claude_state_v2" && row["counts"]["latest"]["old_state_ignored"] == 1
+            row["stage"] == "state_v2" && row["counts"]["latest"]["old_state_ignored"] == 1
         })
         .count()
 }

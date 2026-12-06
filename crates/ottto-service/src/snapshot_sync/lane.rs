@@ -759,6 +759,8 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
         frame: SourcePreparation,
         _remaining: Option<usize>,
     ) -> crate::source_rotation::Step<SourcePreparation, Self::Completed> {
+        // Steps of different sources interleave here: tag this one's events.
+        let _route = crate::local_resource_diagnostics::stage_memory::route(frame.source);
         match frame.step() {
             SourcePreparationStep::Pending(frame) => crate::source_rotation::Step::Pending(frame),
             SourcePreparationStep::Refused(frame, reason) => {
@@ -774,6 +776,7 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
     }
     fn finish(&mut self, mut completed: Self::Completed, remaining: Option<usize>) -> Result<()> {
         let source = completed.0.source;
+        let _route = crate::local_resource_diagnostics::stage_memory::route(source);
         // Read before the scan is consumed; kept only if the finish succeeds.
         let continuation_ticket = (source == SnapshotSource::Codex
             && completed.2.continuation_ticket().is_some())
