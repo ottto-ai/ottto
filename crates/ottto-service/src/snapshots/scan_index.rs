@@ -90,22 +90,15 @@ pub struct ScanIndex {
     /// disappear whenever their file was outside the current bounded page.
     #[serde(default)]
     pub(super) claude_desktop_title_files: SharedMap<String, ClaudeDesktopTitleIndexEntry>,
-    /// Complete Claude request-ownership witnesses. These are local-only and
-    /// persist only content-free request-set fingerprints; raw provider request
-    /// ids remain in the transcript/API sidecars that produced them.
-    #[serde(default)]
+    // Earlier stores carried these witnesses. Loads leave the runtime map empty.
+    #[serde(skip)]
     pub(super) claude_usage_family_witnesses: SharedMap<String, ClaudeUsageFamilyWitness>,
     /// Local hashed request evidence bound to the parsed revision and window.
     /// Holder and copy decisions use these records. Malformed entries drop individually.
     #[serde(default)]
     pub(super) claude_request_census: ClaudeRequestCensus,
-    /// Families whose current transcript revision could not reconstruct a
-    /// previously proven session-exclusive usage witness. Unlike backend
-    /// poison quarantine, these revisions are not settled and never enter the
-    /// upload or manifest set. The prior witness remains durable so a later
-    /// family scan can re-prove authority without trusting the older body
-    /// itself.
-    #[serde(default)]
+    // Retired together with the witnesses that bound these records.
+    #[serde(skip)]
     pub(super) claude_usage_authority_quarantine:
         BTreeMap<String, ClaudeUsageAuthorityQuarantineRecord>,
     /// Index keys whose parsed revision is held locally because its session

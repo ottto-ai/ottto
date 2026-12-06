@@ -1512,6 +1512,7 @@ impl Drop for ApcFixture {
 /// certify a complete census; later clean accepting generations re-parse
 /// (at least once), settle exactly and re-prove without a fresh grant.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 // A shed page records RatelimitBackoff in the shared client_report counters.
 #[serial(client_report)]
@@ -1631,6 +1632,7 @@ fn crash_and_shed_before_settlement_keep_the_grant_unchanged() {
 /// real settlement seam, drains nothing; the current revision's ACK drains it
 /// and records that revision in the same settlement.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 // A shed page records RatelimitBackoff in the shared client_report counters.
 #[serial(client_report)]
@@ -1733,6 +1735,7 @@ fn superseded_revision_ack_never_drains_the_current_revision() {
 /// and the deadline unchanged; held bodies are never ACKed; and an unhealthy
 /// census never grants again.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn unhealthy_evidence_after_the_grant_fails_closed_without_a_fresh_grant() {
     // Reported-authority replacement/proof corrections; `e2` literals never demote to native.
@@ -1787,6 +1790,7 @@ fn unhealthy_evidence_after_the_grant_fails_closed_without_a_fresh_grant() {
 /// no-op while the other agent's withheld owner proof keeps it account-held
 /// and owed; the record is kept until that member's own settlement.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn controlled_three_owed_members_settle_on_their_own_pages_while_one_is_account_held() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
@@ -2143,18 +2147,21 @@ fn apc_checkpoint_last_owed_empty_agent(prior: bool, census_complete: bool) {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn controlled_last_owed_empty_member_with_a_prior_entity_rolls_back_on_a_partial_checkpoint() {
     apc_checkpoint_last_owed_empty_agent(true, false);
     apc_checkpoint_last_owed_empty_agent(true, true);
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn controlled_last_owed_empty_member_without_a_prior_entity_carries_its_pair_and_drains() {
     apc_checkpoint_last_owed_empty_agent(false, false);
     apc_checkpoint_last_owed_empty_agent(false, true);
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn last_empty_correction_completes_replay_in_its_drain_cycle() {
     for complete in [false, true] {
         for (outcome, held, expected_transport) in [
@@ -2217,6 +2224,7 @@ fn last_empty_correction_completes_replay_in_its_drain_cycle() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 // A rejected entity records Poisoned in the shared client_report counters.
 #[serial(client_report)]
@@ -2274,6 +2282,7 @@ fn exact_permanent_refusal_drains_correction_and_keeps_refusal_witness() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn retryable_refusal_keeps_its_member_owed_across_restart() {
     // Reported-authority replacement/proof corrections; `e2` literals never demote to native.
@@ -2295,6 +2304,7 @@ fn retryable_refusal_keeps_its_member_owed_across_restart() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn complete_cutoff_drains_without_upload_or_repeated_grant_parse() {
     // Reported-authority replacement/proof corrections; `e2` literals never demote to native.
@@ -2316,98 +2326,91 @@ fn complete_cutoff_drains_without_upload_or_repeated_grant_parse() {
         .all(|page| page.parsed.is_disjoint(&apc_family_sessions())));
 }
 
-/// Requested bytes of the actual locked partial checkpoint on the small
-/// synthetic family shape (32 and 64 roots), for old-contract records, granted
-/// records owing every member, and granted records whose every agent carries
-/// an A1 advance that the selection rolls back (prior entities) or carries
-/// (none). Every measured graph, including the progress lock, file reads and
-/// the save, is born inside `probe::measure`; only the paths and an empty scan
-/// result built before it are borrowed. Receipts are count/byte only:
-/// allocation-request accounting, not RSS.
+/// Measure the locked partial checkpoint while it removes an old authority
+/// row. With no body acknowledgement the changed file keeps its prior stamp.
 #[test]
 fn locked_partial_checkpoint_requested_bytes_receipt() {
     let scan = apc_m2_scan(false);
-    let variants: [(&str, usize, bool, bool); 4] = [
-        ("v1", 0, false, true),
-        ("v2_owed_all", APC_M2_MEMBERS, false, true),
-        ("v2_empty_advance_rollback", APC_M2_MEMBERS, true, true),
-        ("v2_empty_advance_carry", APC_M2_MEMBERS, true, false),
-    ];
     for roots in [32, 64] {
-        for (variant, owed, advance, prior) in variants {
-            let scratch = crate::test_scratch::ScratchDir::new("apc-checkpoint-bytes");
-            let index_path = scratch.join("claude-scan-index.json");
-            let progress_path = snapshot_upload_progress_path(&index_path);
-            let ((phase_peak, owed_after, agent_revision, expected_revision), stats) =
-                crate::retry_allocation_probe::measure(|| {
-                    let committed = crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(
-                        &apc_m2_index(roots, owed, false, prior),
-                        &index_path,
-                    );
-                    let mut current = apc_m2_index(roots, owed, advance, prior);
-                    current.retain_persistence_baseline_from(&committed);
-                    current.generation = committed.generation;
-                    let mut progress = test_upload_progress();
-                    progress
-                        .save_fixture(&progress_path)
-                        .expect("persist upload progress");
-                    crate::retry_allocation_probe::phase_begin();
-                    let committable = checkpoint_partial_snapshot_index(
-                        &current,
-                        &committed,
-                        &progress,
-                        &[],
-                        Some(&scan),
-                        &BTreeSet::new(),
-                        &index_path,
-                        &progress_path,
-                        || Ok(()),
-                    )
-                    .expect("locked partial checkpoint");
-                    let phase_peak = crate::retry_allocation_probe::phase_peak();
-                    let (session, agent) = (apc_m2_root(0), apc_m2_agent(0));
-                    let record = committable
-                        .claude_authority_record_for_test(&session)
-                        .expect("record kept");
-                    let source = if advance && !prior {
-                        &current
-                    } else {
-                        &committed
-                    };
-                    let expected = source
-                        .claude_authority_record_for_test(&session)
-                        .expect("record")
-                        .member_source_file_fingerprints[&agent]
-                        .clone();
+        let scratch = crate::test_scratch::ScratchDir::new("partial-checkpoint-bytes");
+        let index_path = scratch.join("claude-scan-index.json");
+        let progress_path = snapshot_upload_progress_path(&index_path);
+        let ((phase_peak, retained_stamp), stats) = crate::retry_allocation_probe::measure(|| {
+            let files = (0..roots)
+                .map(|root| {
+                    let agent = apc_m2_agent_key(root);
                     (
-                        phase_peak,
-                        record.correction.map(|(_, owed)| owed.len()),
-                        record.member_source_file_fingerprints[&agent].clone(),
-                        expected,
+                        agent,
+                        json!({
+                            "size_bytes": 1,
+                            "modified_unix_seconds": 0,
+                            "source_file_fingerprint": apc_m2_digest(2, root),
+                            "last_snapshot_fingerprint": apc_m2_digest(3, root),
+                        }),
                     )
-                });
-            assert_eq!(owed_after, (owed > 0).then_some(owed), "{variant}");
-            assert_eq!(
-                agent_revision, expected_revision,
-                "{variant}: roll the map back for restored entities and carry it forward otherwise"
+                })
+                .collect::<Map<_, _>>();
+            let seed: ScanIndex = serde_json::from_value(json!({"files": files})).unwrap();
+            let committed =
+                crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(&seed, &index_path);
+            let session = apc_m2_root(0);
+            crate::snapshots::state_v2::seed_published_rows_for_test(
+                &committed,
+                "refusal.authority",
+                &[(&session, r#"{"disposition":"unproven_terminal"}"#)],
             );
-            let saved = std::fs::metadata(&index_path).expect("saved index").len();
-            let line = serde_json::json!({
-                "receipt": "claude_authority_proof_correction_checkpoint_bytes:v1",
-                "synthetic_family_roots": roots,
-                "members_per_root": APC_M2_MEMBERS,
-                "variant": variant,
-                "owed_members_per_root": owed,
-                "locked_checkpoint_requested_phase_peak_bytes": phase_peak,
-                "scope_requested_peak_bytes": stats.requested_peak,
-                "scope_allocations": stats.allocations,
-                "scope_deallocations": stats.deallocations,
-                "saved_index_bytes": saved,
-            });
-            std::io::stderr()
-                .write_all(format!("{line}\n").as_bytes())
-                .expect("write checkpoint receipt");
-        }
+            drop(committed);
+            crate::snapshots::state_v2::cold_close_for_test(&index_path).unwrap();
+            let committed = ScanIndex::load(&index_path).unwrap();
+            let key = apc_m2_agent_key(0);
+            let mut current = committed.clone();
+            let entry = current.files.get_mut(&key).unwrap();
+            entry.source_file_fingerprint = apc_m2_digest(7, 0);
+            entry.last_snapshot_fingerprint = Some(apc_m2_digest(8, 0));
+            let mut progress = test_upload_progress();
+            progress.save_fixture(&progress_path).unwrap();
+            crate::retry_allocation_probe::phase_begin();
+            let committable = checkpoint_partial_snapshot_index(
+                &current,
+                &committed,
+                &progress,
+                &[],
+                Some(&scan),
+                &BTreeSet::new(),
+                &index_path,
+                &progress_path,
+                || Ok(()),
+            )
+            .expect("locked partial checkpoint");
+            let phase_peak = crate::retry_allocation_probe::phase_peak();
+            assert!(committable
+                .claude_authority_record_for_test(&session)
+                .is_none());
+            let saved = ScanIndex::load(&index_path).unwrap();
+            assert!(saved.claude_authority_record_for_test(&session).is_none());
+            assert_eq!(
+                saved.files[&key].last_snapshot_fingerprint,
+                committed.files[&key].last_snapshot_fingerprint
+            );
+            (
+                phase_peak,
+                saved.files[&key].source_file_fingerprint.clone(),
+            )
+        });
+        assert_eq!(retained_stamp, apc_m2_digest(2, 0));
+        let saved = std::fs::metadata(&index_path).expect("saved index").len();
+        let line = serde_json::json!({
+            "receipt": "claude_authority_proof_correction_checkpoint_bytes:v1",
+            "synthetic_family_roots": roots,
+            "locked_checkpoint_requested_phase_peak_bytes": phase_peak,
+            "scope_requested_peak_bytes": stats.requested_peak,
+            "scope_allocations": stats.allocations,
+            "scope_deallocations": stats.deallocations,
+            "saved_index_bytes": saved,
+        });
+        std::io::stderr()
+            .write_all(format!("{line}\n").as_bytes())
+            .expect("write checkpoint receipt");
     }
 }
 
@@ -2417,6 +2420,7 @@ fn locked_partial_checkpoint_requested_bytes_receipt() {
 /// re-forms bound to the current witness, or with no witness left the family
 /// stays unproven residue with no record. Nothing is stranded.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn controlled_unbound_record_rearms_its_family_and_reforms_bound() {
     // Reported-authority replacement/proof corrections; `e2` literals never demote to native.
@@ -2530,6 +2534,7 @@ fn controlled_unbound_record_rearms_its_family_and_reforms_bound() {
 /// owed members' first request-owned bodies, through the same exact-ACK
 /// settlement, with one read each; once clear nothing is re-offered.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn e2_pre_flip_correction_settles_on_the_first_request_owned_bodies() {
     let _source_manifests = SourceManifestTestGuard::new();
@@ -2714,6 +2719,7 @@ fn e2_pre_flip_correction_settles_on_the_first_request_owned_bodies() {
 /// accepted upload reads and offers nothing. The money matches a cold Full,
 /// with and without a restart before the return.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn returning_family_under_its_authority_record_publishes_once() {
     use crate::snapshots::sampled_scan::transition_fixture::money_oracle;
@@ -3100,6 +3106,7 @@ fn apc_r2_redrain(
 /// checkpoint saves the drain beside the kept entry, so `apc_r2_drained_pairs`
 /// panics "drained at a revision its saved entry ... does not have".
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 // A shed page records RatelimitBackoff in the shared client_report counters.
 #[serial(client_report)]
@@ -3162,6 +3169,7 @@ fn sidecar_only_revision_move_then_a_shed_page_keeps_no_op_members_owed() {
 /// finish saved the drain beside a kept entry, so `apc_r2_drained_pairs`
 /// panicked "drained at a revision its saved entry ... does not have".
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 #[serial(client_report)]
 fn sidecar_only_revision_move_then_a_held_page_keeps_no_op_members_owed() {
@@ -3398,6 +3406,7 @@ fn apc_redrain(
 /// before the release, carries the drain and clears the record, so
 /// `apc_released_members_stay_owed` panics "the record is kept".
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn released_account_hold_clear_keeps_the_last_owed_member_owed() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
@@ -3452,6 +3461,7 @@ fn released_account_hold_clear_keeps_the_last_owed_member_owed() {
 /// it owed, and the page exposes no pre-release entry to distinguish them.
 /// The last-owed and permanent-refusal cases distinguish the ordering.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
@@ -3525,6 +3535,7 @@ fn released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() {
 /// reaches the restore and clears the record, so
 /// `apc_released_members_stay_owed` panics "the record is kept".
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 // A rejected entity records Poisoned in the shared client_report counters.
 #[serial(client_report)]

@@ -2295,6 +2295,7 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn claude_authority_quarantine_is_durable_and_retries_on_change_or_deadline() {
     let root_session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let root = temp_dir("claude-authority-quarantine-retry");
@@ -2499,6 +2500,7 @@ fn claude_authority_preflight_identity_fence_is_family_scoped() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn claude_authority_family_evolution_reparses_every_quarantined_sibling() {
     let root_session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let root = temp_dir("claude-authority-family-evolution");

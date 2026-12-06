@@ -1,66 +1,31 @@
-//! Verify that the saved-row fixtures exercise the old reader and evidence fold.
+//! Cold-open checks for the saved-row fixtures and their live evidence scope.
 use super::super::super::money_equivalence_tests::witness_upgrade_fixtures::{
     growth_store, legacy_store, GROWTH_ROWS, LEGACY_OWNER, LEGACY_ROWS,
 };
 use super::super::super::*;
-use crate::claude_local_otel::{
-    load_claude_api_request_evidence_report, load_claude_trace_ownership_evidence,
-};
-use crate::snapshots::claude_cross_root_evidence::{CrossRootEvidence, EvidenceScope};
-use serde_json::Value;
+use crate::claude_local_otel::load_claude_api_request_evidence_report;
+use crate::snapshots::claude_cross_root_evidence::EvidenceScope;
 
-fn assert_hydrated_witnesses(index: &ScanIndex, rows: &[(&str, &str)]) {
+fn assert_no_hydrated_witnesses(index: &ScanIndex, rows: &[(&str, &str)]) {
     let encoded = serde_json::to_value(index).unwrap();
-    let witnesses = encoded["claude_usage_family_witnesses"]
-        .as_object()
-        .unwrap();
-    assert_eq!(witnesses.len(), rows.len());
-    for &(root, json) in rows {
-        // The serializer also carries raw holds. Require a typed witness.
+    assert!(encoded.get("claude_usage_family_witnesses").is_none());
+    assert!(encoded.get("claude_usage_authority_quarantine").is_none());
+    for &(root, _) in rows {
         assert!(index
             .claude_usage_family_witness_digest_for_test(root)
-            .is_some());
-        assert_eq!(
-            witnesses[root],
-            serde_json::from_str::<Value>(json).unwrap()
-        );
+            .is_none());
+        assert!(index.claude_authority_record_for_test(root).is_none());
     }
 }
 
 #[test]
-fn old_claude_usage_witnesses_hydrate_and_feed_the_page() {
+fn old_claude_usage_rows_leave_only_live_evidence_in_scope() {
     if !crate::heap_layout_bound::layout_supported() {
         return;
     }
     with_e2(|| {
-        let (c, path, _, restart, prior) = growth_store("witness-growth-baseline");
-        assert_hydrated_witnesses(&prior, GROWTH_ROWS);
-
-        let first = c.raw(
-            &E2ScanFixture::default(),
-            ScanIndex::default(),
-            100,
-            false,
-            &[],
-        );
-        let mut computed = ScanIndex::default();
-        assert!(
-            computed.install_stored_claude_family_witness_from_support_for_test(
-                ROOT,
-                &first.scan.snapshots,
-                &c.support,
-            )
-        );
-        let mut encoded = serde_json::to_value(&computed).unwrap();
-        let witness = encoded["claude_usage_family_witnesses"][ROOT]
-            .as_object_mut()
-            .unwrap();
-        // The stored shape predates occurrence fingerprints.
-        assert!(witness.remove("member_occurrence_fingerprints").is_some());
-        assert_eq!(
-            encoded["claude_usage_family_witnesses"][ROOT],
-            serde_json::from_str::<Value>(GROWTH_ROWS[0].1).unwrap(),
-        );
+        let (c, path, _, restart, prior) = growth_store("witness-growth-upgrade");
+        assert_no_hydrated_witnesses(&prior, GROWTH_ROWS);
 
         money_equivalence_tests::grow(&path, "r2", 20);
         let mut grown = c.raw(&restart, prior, 100, true, &[]);
@@ -76,13 +41,9 @@ fn old_claude_usage_witnesses_hydrate_and_feed_the_page() {
             (ROOT, 2)
         );
         assert!(crate::snapshots::claude_request_money::is_request_owned_literal(item));
-        assert_ne!(
-            item.usage_accounting_contract.as_deref(),
-            Some("session_exclusive_reported_usage:v1"),
-        );
 
-        let (c, restart, prior) = legacy_store("witness-legacy-owner-baseline");
-        assert_hydrated_witnesses(&prior, LEGACY_ROWS);
+        let (c, restart, prior) = legacy_store("witness-legacy-owner-upgrade");
+        assert_no_hydrated_witnesses(&prior, LEGACY_ROWS);
         let mut page = c.raw(&restart, prior, 100, true, &[]);
         let items = &page.scan.snapshots;
         let kept = crate::snapshot_sync::telemetry_only::claude_evidence_root_session_ids(items)
@@ -93,32 +54,58 @@ fn old_claude_usage_witnesses_hydrate_and_feed_the_page() {
         assert!(parents.is_empty());
         let own = load_claude_api_request_evidence_report(&c.support, kept.iter().cloned());
         let scope = EvidenceScope::of_page(items, &page.index, &kept, parents, &own.evidence);
-        let roots = scope.roots().cloned().collect::<Vec<_>>();
-        assert_eq!(roots, [ROOT, LEGACY_OWNER]);
-
-        let mut cross = CrossRootEvidence::new(items, scope);
-        assert!(!cross.named_owners(ROOT, "r1").any(|id| id == LEGACY_OWNER));
-        assert_eq!(cross.request_roots.get("r1"), None);
-        let api = load_claude_api_request_evidence_report(&c.support, roots.iter().cloned());
-        let trace = load_claude_trace_ownership_evidence(&c.support, roots.iter().cloned());
-        assert!(api.health.is_complete() && trace.is_complete());
-        for root in &roots {
-            let api_rows = &api.evidence[root];
-            let trace_rows = &trace.evidence[root];
-            let api_ids = api_rows.iter().map(|row| row.request_id.as_str()).collect();
-            let trace_ids = trace_rows
-                .iter()
-                .map(|row| row.request_id.as_str())
-                .collect();
-            cross.add_root(root, Some(api_rows), Some(trace_rows), &api_ids, &trace_ids);
-        }
-        assert_eq!(api.evidence[LEGACY_OWNER][0].request_id, "r1");
-        assert_eq!(cross.request_roots.get("r1"), Some(Some(1)));
+        assert_eq!(
+            scope.roots().map(String::as_str).collect::<Vec<_>>(),
+            [ROOT]
+        );
+        assert!(!scope.roots().any(|root| root == LEGACY_OWNER));
 
         page.enrich(&c);
         page.finish();
-        assert_eq!(page.stats.candidate_root_count, 2);
-        assert_eq!(page.stats.complete_sidecar_root_count, 2);
-        assert_eq!(page.stats.api_evidence_row_count, 2);
+        assert_eq!(page.stats.candidate_root_count, 1);
+        assert_eq!(page.stats.complete_sidecar_root_count, 1);
+        assert_eq!(page.stats.api_evidence_row_count, 1);
+    });
+}
+
+#[test]
+fn two_passes_leave_the_unchanged_accepted_file_unread() {
+    use crate::snapshots::e2_pipeline_scan_fixture::route_of;
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    with_e2(|| {
+        let (c, path, _, restart, mut prior) = growth_store("witness-unchanged-control");
+        let route = route_of(&prior).unwrap();
+        let key = path.to_string_lossy().into_owned();
+        let stamp = prior.files[&key].source_file_fingerprint.clone();
+        assert!(!stamp.is_empty());
+        let accepted = prior.accepted_snapshot_fingerprints_for_test().clone();
+        let cleared = crate::snapshots::claude_authority_drops_for_test().1;
+        for _ in 0..2 {
+            let mut page = c.raw(&restart, prior, 100, true, &[]);
+            assert_eq!(page.modes, (0, 0, 0));
+            assert!(restart.paths().is_empty());
+            page.enrich(&c);
+            page.finish();
+            assert!(page.scan.snapshots.is_empty());
+            let (result, wire, _) = upload(&page.scan.snapshots, &mut e2_progress(), ack);
+            assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+            assert!(wire.is_empty());
+            assert_eq!(page.index.files[&key].source_file_fingerprint, stamp);
+            assert_eq!(
+                page.index.accepted_snapshot_fingerprints_for_test(),
+                &accepted
+            );
+            page.index.save(&route).unwrap();
+            drop(page);
+            crate::snapshots::state_v2::cold_close_for_test(&route).unwrap();
+            prior = ScanIndex::load(&route).unwrap();
+            assert_eq!(prior.files[&key].source_file_fingerprint, stamp);
+            assert_eq!(
+                crate::snapshots::claude_authority_drops_for_test().1,
+                cleared
+            );
+        }
     });
 }

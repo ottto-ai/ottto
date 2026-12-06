@@ -1475,6 +1475,7 @@ fn claude_authority_terminal_members(home: &OracleHome) -> usize {
 /// finish fold: the walk discloses it as settled ownership loss and still
 /// arms, and the idle passes after it send no receipt.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn claude_standing_authority_hold_arms_and_idles() {
@@ -1516,6 +1517,7 @@ fn claude_standing_authority_hold_arms_and_idles() {
 /// Control: the same standing hold plus a transcript whose positive usage
 /// yields no entity (this walk's own loss) never arms; each pass reports.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn claude_standing_authority_hold_with_walk_loss_never_arms() {

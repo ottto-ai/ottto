@@ -449,6 +449,7 @@ fn joined_native_owner_drives_launch_demand_and_preserves_exact_settlement() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn held_claude_launcher_revision_keeps_retry_cadence_after_restart() {
     let home = Home::new();
     let root = home.0.join(".claude/projects");

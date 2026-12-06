@@ -849,6 +849,7 @@ fn receipt_requires_exact_ack_or_accepted_noop_after_selected_save() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn proof_revision_reparse_and_restart_preserve_body_custody() {
     for change in ["proof", "revision"] {
         let (fixture, mut index) = corrected_body_fixture("exact_ack");

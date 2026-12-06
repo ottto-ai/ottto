@@ -374,6 +374,7 @@ fn census_pre_hold_parity_arm(name: &str, records: bool) -> (Vec<serde_json::Val
 /// Compare every candidate body before hold filtering, including candidates
 /// absent from the returned PipelinePage and its committed body witnesses.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn census_every_offered_and_held_body_matches_control() {
     // Pre-`e2` invariant: `e2` reads census records as copy-holder evidence.

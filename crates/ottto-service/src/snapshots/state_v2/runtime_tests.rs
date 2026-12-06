@@ -465,7 +465,6 @@ mod hydrate_parity {
             "/synthetic/family.jsonl".into(),
             s::tests::manifest_index_entry(Some(&"a".repeat(64))),
         );
-        index.insert_retry_pending_claude_authority_for_test("family");
         index
     }
     fn raw_slot(bytes: &[u8], field: &str, key: &str) -> String {
@@ -865,22 +864,149 @@ mod hydrate_parity {
             assert!(refusal.to_string().contains(error), "{refusal:#}");
         }
     }
-    /// [money] typed unbound authority rearms files.
     #[test]
-    fn typed_unbound_authority_rearms_files() {
-        let mut index = seed();
-        index
-            .claude_usage_family_witnesses
-            .get_mut("family")
-            .unwrap()
-            .legacy_owner_roots
-            .insert("unbound-owner".into());
-        let actual = compare(index);
+    fn typed_authority_retirement_keeps_the_source_stamp() {
+        let f = Fixture::new();
+        let index = seed();
+        let key = "/synthetic/family.jsonl";
+        let stamp = index.files[key].source_file_fingerprint.clone();
+        assert!(!stamp.is_empty());
+        publish(&f, &index);
+        let index = ScanIndex::load(&f.path).unwrap();
+        let mut authority = ScanIndex::default();
+        authority.insert_retry_pending_claude_authority_for_test("family");
+        let mut named = serde_json::to_value(&authority).unwrap();
+        assert!(named.get("claude_usage_family_witnesses").is_none());
+        assert!(named.get("claude_usage_authority_quarantine").is_none());
+        named["claude_usage_family_witnesses"] =
+            serde_json::to_value(&authority.claude_usage_family_witnesses).unwrap();
+        named["claude_usage_authority_quarantine"] =
+            serde_json::to_value(&authority.claude_usage_authority_quarantine).unwrap();
+        let decoded: ScanIndex = serde_json::from_value(named).unwrap();
+        assert!(decoded.claude_usage_family_witnesses.is_empty());
+        assert!(decoded.claude_usage_authority_quarantine.is_empty());
+        let record =
+            serde_json::to_string(&authority.claude_usage_authority_quarantine["family"]).unwrap();
+        super::super::seed_published_rows_for_test(
+            &index,
+            "refusal.authority",
+            &[("family", &record)],
+        );
+        drop(index);
+        cold_close_for_test(&f.path).unwrap();
+        let mut actual = ScanIndex::load(&f.path).unwrap();
         assert!(actual.claude_usage_authority_quarantine.is_empty());
-        assert!(actual.files["/synthetic/family.jsonl"]
-            .source_file_fingerprint
-            .is_empty());
+        assert!(actual.claude_usage_family_witnesses.is_empty());
+        assert_eq!(actual.files[key].source_file_fingerprint, stamp);
+        actual.save(&f.path).unwrap();
+        drop(actual);
+        cold_close_for_test(&f.path).unwrap();
+        let actual = ScanIndex::load(&f.path).unwrap();
+        assert_eq!(actual.files[key].source_file_fingerprint, stamp);
+        assert!(actual.claude_usage_authority_quarantine.is_empty());
     }
+    #[test]
+    fn graph_and_subset_saves_purge_retired_holds_but_keep_live_custody() {
+        const KEY: &str = "/synthetic/family.jsonl";
+        const SIBLING: &str = "/synthetic/family/subagents/agent-sibling.jsonl";
+        const RAW_FIELDS: [&str; 2] = [
+            "claude_usage_family_witnesses",
+            "claude_usage_authority_quarantine",
+        ];
+        for subset in [false, true] {
+            let f = Fixture::new();
+            let mut index = seed();
+            index
+                .claude_account_deferred_holds
+                .insert(KEY.into(), index.files[KEY].source_file_fingerprint.clone());
+            s::e2_pipeline_scan_fixture::attach_raw_for_test(
+                &mut index,
+                "files",
+                SIBLING,
+                r#"{"size_bytes":[true], "opaque":"future"}"#,
+            );
+            index.decode_holds.v2_finish((41, 1));
+            publish(&f, &index);
+            let index = ScanIndex::load(&f.path).unwrap();
+            let raw_key = mapper::key("raw_hold.files", SIBLING, 0).unwrap();
+            let account = mapper::key("proof.deferred_account", KEY, 1).unwrap();
+            let progress = mapper::key("file.progress", KEY, 1).unwrap();
+            let accepted = mapper::key("accepted.entity", &"a".repeat(64), 1).unwrap();
+            let metadata = mapper::key("v1_field.repair_provenance", "", 0).unwrap();
+            let disk = |index: &ScanIndex, old: bool| {
+                let mut result = None;
+                with_session_db(index, |db| {
+                    let mut tx = db.begin(TxnMode::Read).unwrap();
+                    let stable = [&raw_key, &account, &progress, &accepted].map(|key| {
+                        let h = tx.get(key).unwrap().unwrap();
+                        mapper::bytes(&mut tx, &h).unwrap()
+                    });
+                    let header = tx.get(&metadata).unwrap().unwrap();
+                    let value: serde_json::Value = mapper::read(&mut tx, &header, None).unwrap();
+                    for kind in ["proof.usage", "refusal.authority"] {
+                        let root = mapper::key(kind, "", 0).unwrap();
+                        let h = tx.get(&root).unwrap().unwrap();
+                        assert_eq!(
+                            mapper::bytes(&mut tx, &h).unwrap(),
+                            if old { b"1" } else { b"0" }
+                        );
+                        assert_eq!(
+                            tx.get(&mapper::key(kind, "family", 1).unwrap())
+                                .unwrap()
+                                .is_some(),
+                            old
+                        );
+                    }
+                    for field in RAW_FIELDS {
+                        assert_eq!(value["entries"].get(field).is_some(), old);
+                        let raw = mapper::key(&format!("raw_hold.{field}"), "family", 0).unwrap();
+                        assert_eq!(tx.get(&raw).unwrap().is_some(), old);
+                    }
+                    result = Some((
+                        stable,
+                        value["entries"]["files"].clone(),
+                        value["provenance"].clone(),
+                    ));
+                });
+                result.unwrap()
+            };
+            for kind in ["proof.usage", "refusal.authority"] {
+                super::super::seed_published_rows_for_test(
+                    &index,
+                    kind,
+                    &[("family", r#"{"old_value":true}"#)],
+                );
+            }
+            for field in RAW_FIELDS {
+                super::super::seed_retired_raw_hold_for_test(
+                    &index,
+                    field,
+                    "family",
+                    r#"{"invalid":[1]}"#,
+                );
+            }
+            let before = disk(&index, true);
+            drop(index);
+            cold_close_for_test(&f.path).unwrap();
+            let old = ScanIndex::load(&f.path).unwrap();
+            assert!(old.decode_holds_family("family"));
+            assert!(old.decode_holds_file(SIBLING));
+            assert!(old.claude_usage_family_witnesses.is_empty());
+            assert!(old.claude_usage_authority_quarantine.is_empty());
+            let mut next = if subset {
+                old.committable_subset(&old, &BTreeSet::new(), &BTreeMap::new())
+            } else {
+                old.clone()
+            };
+            next.save(&f.path).unwrap();
+            drop((old, next));
+            cold_close_for_test(&f.path).unwrap();
+            let saved = ScanIndex::load(&f.path).unwrap();
+            assert_eq!(disk(&saved, false), before);
+            assert!(saved.decode_holds_file(SIBLING));
+        }
+    }
+
     /// [money] raw quarantine repairs and opaque file freezes match native CAS custody.
     #[test]
     fn raw_quarantine_repairs_and_opaque_file_freezes_match_native_cas() {
@@ -922,49 +1048,6 @@ mod hydrate_parity {
         let actual = compare(index);
         assert!(actual.decode_holds_family("family"));
         assert!(actual.claude_usage_authority_quarantine.is_empty());
-    }
-    /// [money] original mistyped authority freezes siblings before canonicalization and bound control repairs.
-    #[test]
-    fn original_mistyped_authority_freezes_siblings_before_canonicalization_and_bound_control_repairs(
-    ) {
-        for bound in [false, true] {
-            let mut index = seed();
-            if !bound {
-                index
-                    .claude_usage_family_witnesses
-                    .get_mut("family")
-                    .unwrap()
-                    .legacy_owner_roots
-                    .insert("unbound-owner".into());
-            }
-            // Preserve noncanonical spacing and number spelling in the original
-            // raw slot. Re-encoding the repaired authority would lose this proof.
-            let canonical = serde_json::to_vec(&index).unwrap();
-            let original = raw_slot(&canonical, "claude_usage_authority_quarantine", "family");
-            let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
-            value["retry_after_unix_seconds"] = "mistyped-original".into();
-            let raw = serde_json::to_string_pretty(&value).unwrap();
-            index.claude_usage_authority_quarantine.clear();
-            s::e2_pipeline_scan_fixture::attach_raw_for_test(
-                &mut index,
-                "claude_usage_authority_quarantine",
-                "family",
-                &raw,
-            );
-            let actual = compare(index);
-            assert_eq!(actual.decode_holds_family("family"), !bound);
-            assert!(actual
-                .accepted_snapshot_fingerprints
-                .contains(&"a".repeat(64)));
-            assert_eq!(actual.decode_holds.v2_provenance().1, u64::from(bound));
-            if !bound {
-                assert!(actual.claude_usage_family_witnesses.is_empty());
-                assert_eq!(
-                    actual.files["/synthetic/family.jsonl"].source_file_fingerprint,
-                    "source"
-                );
-            }
-        }
     }
 }
 

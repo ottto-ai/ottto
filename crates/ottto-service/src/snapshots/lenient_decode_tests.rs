@@ -98,16 +98,6 @@ fn lenient_opaque_holds_refuse_new_cas_then_round_trip_original_slot() {
             "e".repeat(64),
             serde_json::json!({"disposition": "PRIVATE_FUTURE_DISPOSITION", "retry_after_unix_seconds": 0}),
         ),
-        (
-            "claude_usage_authority_quarantine",
-            "family".into(),
-            serde_json::json!({"proof_correction": {"owed_member_ids": {"unknown": true}}, "disposition": "unproven_terminal"}),
-        ),
-        (
-            "claude_usage_family_witnesses",
-            "family".into(),
-            serde_json::json!({"legacy_owners": [17]}),
-        ),
     ];
     for (field, key, bad) in cases {
         let scratch = crate::test_scratch::ScratchDir::new("lenient-hold");
@@ -240,6 +230,7 @@ fn lenient_native_retry_and_terminal_scalar_repairs() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
     for terminal in [false, true] {
         let scratch = crate::test_scratch::ScratchDir::new("lenient-authority");
@@ -446,31 +437,6 @@ fn repaired_records_can_advance_after_load_but_new_cas_damage_still_requires_rel
                 .contains_key(&fingerprint));
         }
     }
-    let scratch = crate::test_scratch::ScratchDir::new("lenient-authority-advance");
-    let path = scratch.as_ref().join("index.json");
-    let mut index = fixture();
-    index.insert_retry_pending_claude_authority_for_test("family");
-    let mut value = serde_json::to_value(&index).unwrap();
-    value["claude_usage_authority_quarantine"]["family"]["failed_reconstruction_count"] =
-        serde_json::json!(300);
-    index.claude_usage_authority_quarantine.remove("family");
-    e2_pipeline_scan_fixture::attach_raw_for_test(
-        &mut index,
-        "claude_usage_authority_quarantine",
-        "family",
-        &value["claude_usage_authority_quarantine"]["family"].to_string(),
-    );
-    let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&index, &path);
-    loaded.insert_unproven_terminal_claude_authority_for_test("family", &"1".repeat(64));
-    loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-    loaded.save(&path).unwrap();
-    assert_eq!(
-        ScanIndex::load(&path)
-            .unwrap()
-            .claude_usage_authority_quarantine["family"]
-            .disposition,
-        ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-    );
 }
 #[test]
 fn held_entity_finalization_keeps_file_membership_and_never_confirms_empty() {
@@ -536,6 +502,7 @@ fn held_entity_finalization_keeps_file_membership_and_never_confirms_empty() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn unbound_type_repair_freezes_siblings_without_retaining_repair_keys() {
     let scratch = crate::test_scratch::ScratchDir::new("lenient-fixed-provenance-hold");
     let path = scratch.as_ref().join("index.json");
@@ -757,9 +724,7 @@ fn si_unknown_contract_persists_through_save_and_restart() {
 }
 
 fn every_persisted_field_fixture() -> ScanIndex {
-    let mut seed = fixture();
-    seed.insert_retry_pending_claude_authority_for_test("valid-family");
-    let mut value = serde_json::to_value(&seed).unwrap();
+    let mut value = serde_json::to_value(fixture()).unwrap();
     // Explicit, non-default fixture for EVERY registry member. New fields must
     // add native evidence here as well as serializer/registry/dispatch entries.
     for &field in lenient_decode::FIELDS {
@@ -966,6 +931,8 @@ fn every_persisted_field_serializes_and_crosses_the_serde_boundary() {
                             | "context_curve_replay_epoch"
                             | "completed_context_curve_replay_generation"
                             | "claude_usage_family_pending"
+                            | "claude_usage_family_witnesses"
+                            | "claude_usage_authority_quarantine"
                             | "claude_account_family_witnesses"
                             | "claude_account_family_pending"
                             | "claude_duplicate_request_owners"
@@ -1153,123 +1120,140 @@ fn growth_retention_v2_only_key_is_skipped() {
 
 #[test]
 #[serial_test::serial(source_manifests)]
-fn actual_transcript_rescans_keep_file_and_family_holds_out_of_publication() {
+fn actual_transcript_rescans_keep_file_holds_out_of_publication() {
     for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
-        for family_slot in [false, true] {
-            if source == SnapshotSource::Codex && family_slot {
-                continue;
-            }
-            let scratch = crate::test_scratch::ScratchDir::new("lenient-real-rescan");
-            let path = scratch.as_ref().join("index.json");
-            e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
-            let root = scratch.as_ref().join("projects");
-            let session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-            fs::create_dir_all(&root).unwrap();
-            let mut transcript_paths = Vec::new();
-            if source == SnapshotSource::ClaudeCode {
-                let file = root.join(format!("{session}.jsonl"));
-                fs::write(&file, format!("{{\"timestamp\":\"2026-10-21T10:01:00Z\",\"sessionId\":\"{session}\",\"message\":{{\"id\":\"message\",\"model\":\"claude-opus-4-8\",\"usage\":{{\"input_tokens\":35,\"output_tokens\":8}}}}}}\n")).unwrap();
+        let scratch = crate::test_scratch::ScratchDir::new("lenient-real-rescan");
+        let path = scratch.as_ref().join("index.json");
+        e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
+        let root = scratch.as_ref().join("projects");
+        let session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        fs::create_dir_all(&root).unwrap();
+        let mut transcript_paths = Vec::new();
+        if source == SnapshotSource::ClaudeCode {
+            let file = root.join(format!("{session}.jsonl"));
+            fs::write(&file, format!("{{\"timestamp\":\"2026-10-21T10:01:00Z\",\"sessionId\":\"{session}\",\"message\":{{\"id\":\"message\",\"model\":\"claude-opus-4-8\",\"usage\":{{\"input_tokens\":35,\"output_tokens\":8}}}}}}\n")).unwrap();
+            transcript_paths.push(file);
+        } else {
+            for (name, response, input, total) in
+                [("a", "response-a", 100, 100), ("b", "response-b", 200, 300)]
+            {
+                let file = root.join(format!("{name}.jsonl"));
+                let rows = codex_file_join::tests::member(session, response, input, total);
+                fs::write(
+                    &file,
+                    rows.iter()
+                        .map(|row| serde_json::to_string(row).unwrap() + "\n")
+                        .collect::<String>(),
+                )
+                .unwrap();
                 transcript_paths.push(file);
-            } else {
-                for (name, response, input, total) in
-                    [("a", "response-a", 100, 100), ("b", "response-b", 200, 300)]
-                {
-                    let file = root.join(format!("{name}.jsonl"));
-                    let rows = codex_file_join::tests::member(session, response, input, total);
-                    fs::write(
-                        &file,
-                        rows.iter()
-                            .map(|row| serde_json::to_string(row).unwrap() + "\n")
-                            .collect::<String>(),
-                    )
-                    .unwrap();
-                    transcript_paths.push(file);
+            }
+        }
+        let mut index = ScanIndex::default();
+        let first = scan_source_roots(
+            source,
+            std::slice::from_ref(&root),
+            &mut index,
+            "2026-10-22T00:00:00Z",
+            BACKFILL_WINDOW_DAYS,
+        )
+        .unwrap();
+        assert!(
+            !first.snapshots.is_empty(),
+            "healthy scan must exercise emission: {source:?}"
+        );
+        assert_eq!(first.scanned_file_count, transcript_paths.len());
+        assert_eq!(index.files.len(), transcript_paths.len());
+        let accepted = first
+            .snapshots
+            .iter()
+            .map(|s| s.snapshot_fingerprint.clone())
+            .collect();
+        index.record_accepted_snapshot_fingerprints(&accepted);
+        let key = local_index_key(&transcript_paths[0]);
+        let (field, held_key) = ("files", key.clone());
+        let mut value = serde_json::to_value(&index).unwrap();
+        assert!(
+            value[field].get(&held_key).is_some(),
+            "corrupt an existing persisted slot"
+        );
+        value[field][&held_key] = serde_json::json!({"members": [false], "opaque": "future"});
+        let bytes = serde_json::to_vec_pretty(&value).unwrap();
+        let original = raw_slot(&bytes, field, &held_key);
+        index.files.remove(&held_key);
+        e2_pipeline_scan_fixture::attach_raw_for_test(&mut index, field, &held_key, &original);
+        let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&index, &path);
+        assert!(loaded.decode_holds_file(&key));
+        // Pins the NewFile decision independently of the scan's earlier
+        // candidate guard, including when the held native entry is absent.
+        let candidate = CandidateFile {
+            physical_identity: None,
+            scan_root: root.clone(),
+            path: transcript_paths[0].clone(),
+            size_bytes: fs::metadata(&transcript_paths[0]).unwrap().len(),
+            modified_unix_seconds: 0,
+            modified_unix_nanos: 0,
+            source_file_fingerprint: "different-revision".into(),
+            legacy_source_file_fingerprint: String::new(),
+            legacy_config_reconciliation_required: false,
+            opened_object_identity: String::new(),
+            fingerprint_changed_nanos: 0,
+            fingerprint_birth_nanos: 0,
+            withheld_content_stamp: None,
+        };
+        assert_eq!(
+            loaded.candidate_decision_with_reason(&candidate),
+            (CandidateDecision::Skip, None)
+        );
+        // Inspect real continuations too: selection must never queue a
+        // held group, even if its boot guard would later catch it.
+        let mut owned = OwnedSourceScan::new(
+            source,
+            std::slice::from_ref(&root),
+            loaded.clone(),
+            "2026-10-22T00:01:00Z",
+            BACKFILL_WINDOW_DAYS,
+            MAX_BACKFILL_FILES_PER_SOURCE,
+            None,
+            &[],
+            false,
+        );
+        if source == SnapshotSource::ClaudeCode {
+            // An owed family reparse bypasses the ordinary candidate
+            // decision. The earlier hold guard must stop it independently.
+            owned.forced_claude_family_reparses.insert(session.into());
+        }
+        let mut completed = None;
+        for _ in 0..1000 {
+            assert_eq!(
+                owned.census.parse_reasons[CandidateParseReason::NewFile as usize],
+                0
+            );
+            assert!(owned
+                .codex_join_groups
+                .iter()
+                .all(|group| group.members.iter().all(|member| !owned
+                    .index
+                    .decode_holds_file(&local_index_key(&member.path)))));
+            match owned.step(None) {
+                OwnedSourceScanStep::Pending(next) => owned = next,
+                OwnedSourceScanStep::Complete { index, scan, .. } => {
+                    completed = Some((index, scan));
+                    break;
                 }
             }
-            let mut index = ScanIndex::default();
-            let first = scan_source_roots(
+        }
+        let (mut rescanned_index, mut rescanned) = completed.expect("rescan finished");
+        finalize_scan_after_policy(source, &mut rescanned, &mut rescanned_index);
+        loaded = rescanned_index;
+        if source == SnapshotSource::Codex {
+            // A queued continuation must recheck custody at boot as well.
+            // Install the actual disk-decoded hold at that boundary, while
+            // preserving the continuation's live traversal.
+            let mut queued = OwnedSourceScan::new(
                 source,
                 std::slice::from_ref(&root),
-                &mut index,
-                "2026-10-22T00:00:00Z",
-                BACKFILL_WINDOW_DAYS,
-            )
-            .unwrap();
-            assert!(
-                !first.snapshots.is_empty(),
-                "healthy scan must exercise emission: {source:?}"
-            );
-            assert_eq!(first.scanned_file_count, transcript_paths.len());
-            assert_eq!(index.files.len(), transcript_paths.len());
-            let accepted = first
-                .snapshots
-                .iter()
-                .map(|s| s.snapshot_fingerprint.clone())
-                .collect();
-            index.record_accepted_snapshot_fingerprints(&accepted);
-            let key = local_index_key(&transcript_paths[0]);
-            if family_slot {
-                // A prior, valid native family witness exists on disk before
-                // corruption. The real scan supplies its member revision;
-                // this fixture does not construct a hold or infer authority.
-                index.claude_usage_family_witnesses.insert(
-                    session.into(),
-                    serde_json::from_value(serde_json::json!({
-                        "evidence_fingerprint": "e".repeat(64),
-                        "member_request_id_fingerprints": {session: "f".repeat(64)},
-                        "assigned_request_id_fingerprints": {},
-                    }))
-                    .unwrap(),
-                );
-            }
-            let (field, held_key) = if family_slot {
-                ("claude_usage_family_witnesses", session.to_owned())
-            } else {
-                ("files", key.clone())
-            };
-            let mut value = serde_json::to_value(&index).unwrap();
-            assert!(
-                value[field].get(&held_key).is_some(),
-                "corrupt an existing persisted slot"
-            );
-            value[field][&held_key] = serde_json::json!({"members": [false], "opaque": "future"});
-            let bytes = serde_json::to_vec_pretty(&value).unwrap();
-            let original = raw_slot(&bytes, field, &held_key);
-            if family_slot {
-                index.claude_usage_family_witnesses.remove(&held_key);
-            } else {
-                index.files.remove(&held_key);
-            }
-            e2_pipeline_scan_fixture::attach_raw_for_test(&mut index, field, &held_key, &original);
-            let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&index, &path);
-            assert!(loaded.decode_holds_file(&key));
-            // Pins the NewFile decision independently of the scan's earlier
-            // candidate guard, including when the held native entry is absent.
-            let candidate = CandidateFile {
-                physical_identity: None,
-                scan_root: root.clone(),
-                path: transcript_paths[0].clone(),
-                size_bytes: fs::metadata(&transcript_paths[0]).unwrap().len(),
-                modified_unix_seconds: 0,
-                modified_unix_nanos: 0,
-                source_file_fingerprint: "different-revision".into(),
-                legacy_source_file_fingerprint: String::new(),
-                legacy_config_reconciliation_required: false,
-                opened_object_identity: String::new(),
-                fingerprint_changed_nanos: 0,
-                fingerprint_birth_nanos: 0,
-                withheld_content_stamp: None,
-            };
-            assert_eq!(
-                loaded.candidate_decision_with_reason(&candidate),
-                (CandidateDecision::Skip, None)
-            );
-            // Inspect real continuations too: selection must never queue a
-            // held group, even if its boot guard would later catch it.
-            let mut owned = OwnedSourceScan::new(
-                source,
-                std::slice::from_ref(&root),
-                loaded.clone(),
+                ScanIndex::default(),
                 "2026-10-22T00:01:00Z",
                 BACKFILL_WINDOW_DAYS,
                 MAX_BACKFILL_FILES_PER_SOURCE,
@@ -1277,175 +1261,77 @@ fn actual_transcript_rescans_keep_file_and_family_holds_out_of_publication() {
                 &[],
                 false,
             );
-            if source == SnapshotSource::ClaudeCode {
-                // An owed family reparse bypasses the ordinary candidate
-                // decision. The earlier hold guard must stop it independently.
-                owned.forced_claude_family_reparses.insert(session.into());
-            }
-            let mut completed = None;
+            let mut reached_queue = false;
             for _ in 0..1000 {
-                assert_eq!(
-                    owned.census.parse_reasons[CandidateParseReason::NewFile as usize],
-                    0
-                );
-                assert!(owned
-                    .codex_join_groups
-                    .iter()
-                    .all(|group| group.members.iter().all(|member| !owned
-                        .index
-                        .decode_holds_file(&local_index_key(&member.path)))));
-                match owned.step(None) {
-                    OwnedSourceScanStep::Pending(next) => owned = next,
-                    OwnedSourceScanStep::Complete { index, scan, .. } => {
-                        completed = Some((index, scan));
-                        break;
-                    }
+                if !queued.codex_join_groups.is_empty() {
+                    reached_queue = true;
+                    break;
+                }
+                match queued.step(None) {
+                    OwnedSourceScanStep::Pending(next) => queued = next,
+                    OwnedSourceScanStep::Complete { .. } => panic!("group never queued"),
                 }
             }
-            let (mut rescanned_index, mut rescanned) = completed.expect("rescan finished");
-            finalize_scan_after_policy(source, &mut rescanned, &mut rescanned_index);
-            loaded = rescanned_index;
-            if source == SnapshotSource::Codex {
-                // A queued continuation must recheck custody at boot as well.
-                // Install the actual disk-decoded hold at that boundary, while
-                // preserving the continuation's live traversal.
-                let mut queued = OwnedSourceScan::new(
-                    source,
-                    std::slice::from_ref(&root),
-                    ScanIndex::default(),
-                    "2026-10-22T00:01:00Z",
-                    BACKFILL_WINDOW_DAYS,
-                    MAX_BACKFILL_FILES_PER_SOURCE,
-                    None,
-                    &[],
-                    false,
-                );
-                let mut reached_queue = false;
-                for _ in 0..1000 {
-                    if !queued.codex_join_groups.is_empty() {
-                        reached_queue = true;
-                        break;
-                    }
-                    match queued.step(None) {
-                        OwnedSourceScanStep::Pending(next) => queued = next,
-                        OwnedSourceScanStep::Complete { .. } => panic!("group never queued"),
-                    }
-                }
-                assert!(reached_queue);
-                let traversal = queued.index.traversal.take();
-                queued.index = loaded.clone();
-                queued.index.traversal = traversal;
-                let OwnedSourceScanStep::Pending(after) = queued.step(None) else {
-                    panic!("boot yielded")
-                };
-                assert_eq!(after.scanned_file_count, 0);
-                assert!(after.codex_join_active.is_none());
-                assert!(after.active_file.is_none());
-                assert!(after.snapshots.is_empty());
-            }
-            assert!(
-                rescanned.snapshots.is_empty(),
-                "held file/group emitted: {source:?} family={family_slot}"
-            );
-            assert_eq!(
-                rescanned.scanned_file_count, 0,
-                "no parse, including NewFile, may begin"
-            );
-            assert_eq!(rescanned.scanned_session_count, 0);
-            // The selection guard must disclose the known held group before
-            // generic missing-owner recovery can misclassify it as new loss.
-            assert_eq!(rescanned.ownership_incomplete_file_count, 0);
-            assert_eq!(rescanned.unreadable_path_count, 0);
-            assert!(!rescanned.census_complete);
-            loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-            assert!(
-                !crate::snapshot_sync::decode_hold_manifest_published_for_test(
-                    &mut loaded,
-                    &path,
-                    source,
-                    rescanned.census_complete
-                )
-                .unwrap()
-            );
-            assert_eq!(
-                raw_slot(
-                    &serde_json::to_vec(&ScanIndex::load(&path).unwrap()).unwrap(),
-                    field,
-                    &held_key
-                ),
-                original
-            );
-            let mut restarted = ScanIndex::load(&path).unwrap();
-            assert!(restarted.decode_holds.same_as(&loaded.decode_holds));
-            assert_eq!(
-                raw_slot(
-                    &serde_json::to_vec_pretty(&restarted).unwrap(),
-                    field,
-                    &held_key
-                ),
-                original
-            );
-            if family_slot {
-                // A held-family file remains typed; exercise missing-file
-                // reconciliation as well, so its exact incidence survives.
-                let incidence = restarted.file_snapshot_fingerprints[&key].clone();
-                fs::remove_file(&transcript_paths[0]).unwrap();
-                let missing = scan_source_roots(
-                    source,
-                    std::slice::from_ref(&root),
-                    &mut restarted,
-                    "2026-10-22T00:02:00Z",
-                    BACKFILL_WINDOW_DAYS,
-                )
-                .unwrap();
-                assert!(missing.snapshots.is_empty());
-                assert!(!missing.census_complete);
-                assert!(restarted.files.contains_key(&key));
-                if let Some(traversal) = restarted.traversal.as_mut() {
-                    traversal.observed_index_keys.clear();
-                    traversal.reconciliation_upper_bound = Some(key.clone());
-                    traversal.reconciliation_after = None;
-                } else {
-                    // A fresh scan start owns the existing traversal shape.
-                    let mut context = OwnedSourceScan::new(
-                        source,
-                        std::slice::from_ref(&root),
-                        restarted.clone(),
-                        "2026-10-22T00:03:00Z",
-                        BACKFILL_WINDOW_DAYS,
-                        MAX_BACKFILL_FILES_PER_SOURCE,
-                        None,
-                        &[],
-                        false,
-                    );
-                    restarted.traversal = context.index.traversal.take();
-                    let traversal = restarted.traversal.as_mut().unwrap();
-                    traversal.observed_index_keys.clear();
-                    traversal.reconciliation_upper_bound = Some(key.clone());
-                    traversal.reconciliation_after = None;
-                }
-                assert!(reconcile_missing_index_entries_with_limit(
-                    &mut restarted,
-                    1
-                ));
-                assert!(restarted.files.contains_key(&key));
-                assert_eq!(restarted.file_snapshot_fingerprints[&key], incidence);
-                restarted.save_fixture(&path).unwrap();
-                assert_eq!(
-                    raw_slot(
-                        &serde_json::to_vec(&ScanIndex::load(&path).unwrap()).unwrap(),
-                        field,
-                        &held_key
-                    ),
-                    original
-                );
-            }
+            assert!(reached_queue);
+            let traversal = queued.index.traversal.take();
+            queued.index = loaded.clone();
+            queued.index.traversal = traversal;
+            let OwnedSourceScanStep::Pending(after) = queued.step(None) else {
+                panic!("boot yielded")
+            };
+            assert_eq!(after.scanned_file_count, 0);
+            assert!(after.codex_join_active.is_none());
+            assert!(after.active_file.is_none());
+            assert!(after.snapshots.is_empty());
         }
+        assert!(
+            rescanned.snapshots.is_empty(),
+            "held file/group emitted: {source:?} file custody"
+        );
+        assert_eq!(
+            rescanned.scanned_file_count, 0,
+            "no parse, including NewFile, may begin"
+        );
+        assert_eq!(rescanned.scanned_session_count, 0);
+        // The selection guard must disclose the known held group before
+        // generic missing-owner recovery can misclassify it as new loss.
+        assert_eq!(rescanned.ownership_incomplete_file_count, 0);
+        assert_eq!(rescanned.unreadable_path_count, 0);
+        assert!(!rescanned.census_complete);
+        loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
+        assert!(
+            !crate::snapshot_sync::decode_hold_manifest_published_for_test(
+                &mut loaded,
+                &path,
+                source,
+                rescanned.census_complete
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            raw_slot(
+                &serde_json::to_vec(&ScanIndex::load(&path).unwrap()).unwrap(),
+                field,
+                &held_key
+            ),
+            original
+        );
+        let restarted = ScanIndex::load(&path).unwrap();
+        assert!(restarted.decode_holds.same_as(&loaded.decode_holds));
+        assert_eq!(
+            raw_slot(
+                &serde_json::to_vec_pretty(&restarted).unwrap(),
+                field,
+                &held_key
+            ),
+            original
+        );
     }
 }
 
 /// [format] Native cutoff normalization preserves fail-closed move debt through restart and release.
 /// A malformed old boolean or optional scalar was repaired only by the whole-file reader.
+
 #[test]
 fn native_history_gate_keeps_move_hold_through_restart_and_release() {
     for damage_cutoff in [false, true] {
@@ -1772,9 +1658,9 @@ fn carried_ack_for_unvisited_family_hold_survives_until_reconstruction() {
     rebuilt.save_fixture(&path).unwrap();
     e2_pipeline_scan_fixture::attach_raw_for_test(
         &mut rebuilt,
-        "claude_usage_family_witnesses",
-        session,
-        r#"{"members":[false],"opaque":"future"}"#,
+        "files",
+        &key,
+        r#"{"size_bytes":[false],"opaque":"future"}"#,
     );
     let mut held = e2_pipeline_scan_fixture::replace_index_for_test(&rebuilt, &path);
     assert!(held.decode_holds_file(&key));
@@ -1806,11 +1692,10 @@ fn carried_ack_for_unvisited_family_hold_survives_until_reconstruction() {
     assert_eq!(restarted.accepted_snapshot_fingerprints, accepted);
     assert!(restarted.accepted_incidence_pending_census);
     fs::write(&transcript, original_transcript).unwrap();
-    // A compatible repair understands/removes the bad witness; the missing
+    // A compatible repair understands the held file record; the missing
     // derived file entry now forces actual reconstruction on a healthy pass.
     let mut repaired = restarted;
     repaired.decode_holds = Default::default();
-    repaired.claude_usage_family_witnesses.clear();
     let mut healthy = e2_pipeline_scan_fixture::replace_index_for_test(&repaired, &path);
     let release = scan(&mut healthy, "2026-10-22T00:02:00Z");
     assert!(release.census_complete);

@@ -154,8 +154,7 @@ pub(super) fn bytes(tx: &mut (impl Transaction + ?Sized), h: &Header) -> Result<
 }
 /// Shared-evidence kinds: (kind, field holding request-set references, class).
 /// Census keeps one set; contributions keep pairs; the others keep maps.
-/// Retired `account_window` and `usage.pending` stay listed so removing their
-/// rows releases their sets.
+/// Retired kinds stay listed so removing their rows releases their sets.
 const SHARED: [(&str, &str, &str); 5] = [
     ("account_window", "r", "account"),
     ("usage.pending", "member_request_id_hashes", "requests"),
@@ -664,6 +663,13 @@ pub(super) fn references(
         return Ok(());
     };
     if shared(kind.name()).is_none() {
+        if kind.name() == "refusal.authority" {
+            // Validate the discarded JSON even when path extraction can skip it
+            // because this transaction already records an erasure.
+            let bytes = codec::capture(value, value_cap(&h.key))?;
+            let json = codec::expand(&bytes, value_cap(&h.key))?;
+            serde_json::from_slice::<&serde_json::value::RawValue>(&json)?;
+        }
         return Ok(());
     }
     let bytes = codec::capture(value, value_cap(&h.key))?;

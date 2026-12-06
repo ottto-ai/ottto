@@ -35,24 +35,35 @@ fn read_field<T: serde::de::DeserializeOwned + Serialize>(
     mapper::field_read(tx, kind, field_mode(kind), seed, default)
 }
 
-/// Older readers require these roots, even though their history is retired.
-/// Only the exact empty encodings survive; no member or diagnostic is retained.
-pub(super) fn empty_counting_root(tx: &mut dyn Transaction, h: &Header) -> Result<bool> {
+// Older readers require these physical roots even after their members retire.
+const COMPATIBILITY_ROOTS: &[(&str, &[u8])] = &[
+    ("v1_field.codex_counting_tombstones", b"0"),
+    ("v1_field.codex_counting_evicted_legacy", b"[]"),
+    ("proof.usage", b"0"),
+    ("refusal.authority", b"0"),
+];
+
+fn compatibility_root_value(key: &RowKey) -> Option<&'static [u8]> {
     let RowKey::Record {
         kind,
         key_bytes,
         position: 0,
-    } = &h.key
+    } = key
     else {
-        return Ok(false);
+        return None;
     };
     if !key_bytes.is_empty() {
-        return Ok(false);
+        return None;
     }
-    let expected: &[u8] = match kind.name() {
-        "v1_field.codex_counting_tombstones" => b"0",
-        "v1_field.codex_counting_evicted_legacy" => b"[]",
-        _ => return Ok(false),
+    COMPATIBILITY_ROOTS
+        .iter()
+        .find(|(name, _)| *name == kind.name())
+        .map(|(_, empty)| *empty)
+}
+
+pub(super) fn empty_compatibility_root(tx: &mut dyn Transaction, h: &Header) -> Result<bool> {
+    let Some(expected) = compatibility_root_value(&h.key) else {
+        return Ok(false);
     };
     Ok(h.len == expected.len() as u64 && mapper::bytes(tx, h)? == expected)
 }
@@ -73,6 +84,9 @@ fn write_holds(index: &ScanIndex, rows: &mut mapper::Rows<'_>) -> Result<()> {
     };
     for (field, key, raw, owner, charge) in index.decode_holds.v2_entries() {
         let kind = format!("raw_hold.{field}");
+        if catalogue::retired(&kind) {
+            continue;
+        }
         ensure!(
             catalogue::group(&kind) == Some(catalogue::Group::Misc),
             "state_v2_misc_unmapped_hold"
@@ -113,7 +127,6 @@ fn read_holds(
         // This live row can still name a retired field's holds. Drop the
         // entry: hydrate's retired walk names those rows for the next save.
         if catalogue::retired(&kind) {
-            expected += slots.len();
             continue;
         }
         ensure!(
@@ -154,7 +167,7 @@ fn read_holds(
     let mut actual = 0;
     for (kind, _) in catalogue::OWNED
         .iter()
-        .filter(|(k, _)| k.starts_with("raw_hold."))
+        .filter(|(k, _)| k.starts_with("raw_hold.") && !catalogue::retired(k))
     {
         mapper::rows(txn, kind, |_, _| {
             actual += 1;
@@ -216,43 +229,8 @@ pub(super) fn merge_cas_at(
         .filter(|(field, ..)| *field == "quarantined_snapshot_fingerprints")
         .map(|(_, key, ..)| key.to_owned())
         .collect();
-    let roots = super::super::lenient_decode::cas_hold_roots(&custody);
-    kinds_accounts::hydrate_filtered(tx, &mut custody, &mut KindCx::default(), Some(&roots))?;
     super::super::lenient_decode::post_decode_hydrated(&mut custody, "cas", "claude_code")?;
 
-    // Outside held roots, only authority+witness binding affects the repair
-    // commitment. Visit one family, never a second full account graph.
-    let kind = RecordKind::parse("refusal.authority")?;
-    let mut after = None;
-    let mut last = None;
-    loop {
-        let page = tx.scan_kind(&kind, after.as_ref(), 64)?;
-        if page.is_empty() {
-            break;
-        }
-        for h in &page {
-            let RowKey::Record { key_bytes, .. } = &h.key else {
-                bail!("state_v2_cas_authority_key");
-            };
-            if matches!(&h.key, RowKey::Record { position: 0, .. }) {
-                continue;
-            }
-            let root = kinds_accounts::dependency_family(key_bytes)?;
-            if last.as_ref() == Some(&root) {
-                continue;
-            }
-            last = Some(root.clone());
-            if roots.contains(&root) {
-                continue;
-            }
-            let one = BTreeSet::from([root]);
-            let mut family = ScanIndex::default();
-            kinds_accounts::hydrate_filtered(tx, &mut family, &mut KindCx::default(), Some(&one))?;
-            super::super::lenient_decode::post_decode_hydrated(&mut family, "cas", "claude_code")?;
-            super::super::lenient_decode::add_cas_provenance(&mut custody, &family);
-        }
-        after = page.last().map(|h| h.key.clone());
-    }
     mapper::rows(tx, "refusal.snapshot", |tx, h| {
         let RowKey::Record {
             key_bytes,
@@ -321,18 +299,10 @@ pub(super) fn rows(index: &ScanIndex, rows: &mut mapper::Rows<'_>, cx: &mut Kind
         ($($t:tt)*) => {};
     }
     scan_index_fields!(each save);
-    mapper::field_write(
-        rows,
-        "v1_field.codex_counting_tombstones",
-        &BTreeMap::<String, ()>::new(),
-        mapper::Members::Map,
-    )?;
-    mapper::field_write(
-        rows,
-        "v1_field.codex_counting_evicted_legacy",
-        &Vec::<()>::new(),
-        mapper::Members::Field,
-    )?;
+    for &(kind, empty) in COMPATIBILITY_ROOTS {
+        let value: &serde_json::value::RawValue = serde_json::from_slice(empty)?;
+        rows.put(mapper::key(kind, "", 0)?, value)?;
+    }
     write_holds(index, rows)?;
     rows.raw(
         RowKey::Meta("field_presence".into()),
@@ -382,16 +352,12 @@ pub(super) fn hydrate_txn(
         ($($t:tt)*) => {};
     }
     scan_index_fields!(each load);
-    for kind in [
-        "v1_field.codex_counting_tombstones",
-        "v1_field.codex_counting_evicted_legacy",
-    ] {
+    for &(kind, _) in COMPATIBILITY_ROOTS {
         let key = mapper::key(kind, "", 0)?;
-        if let Some(h) = tx.get(&key)? {
-            if empty_counting_root(tx, &h)? {
-                // Match the ordinary row writer's digest without hydrating history.
-                mapper::read::<serde_json::Value>(tx, &h, Some(&mut cx.digests))?;
-            }
+        // The retired walk already marks nonempty roots dirty. An absent
+        // root must also differ from the logical empty value we enumerate.
+        if tx.get(&key)?.is_none() {
+            cx.missing_compatibility_roots.insert(key);
         }
     }
     read_holds(index, tx, Some(&mut cx.digests))

@@ -533,6 +533,7 @@ pub(crate) fn history_permitted_not_stamped(reason: NotStamped) {
         *n = n.saturating_add(1);
     });
 }
+#[cfg(test)]
 pub(crate) fn authority_normalization(cleared: u64) {
     update(|counts| {
         let n = &mut counts.claude_reread.authority_normalization_cleared;

@@ -425,7 +425,7 @@ mod codec_mapper_regressions {
         index
             .decode_holds
             .v2_insert(
-                "claude_usage_family_witnesses",
+                "files",
                 "synthetic-raw".into(),
                 br#"{ "retry_after_unix_seconds": "bad", "text": "\u0061" }"#.to_vec(),
                 None,
@@ -493,18 +493,19 @@ mod codec_mapper_regressions {
         assert!(!verified.presence.is_empty());
     }
 
-    /// [format] read back counts aggregated references to repeated empty evidence.
+    /// [format] read back counts aggregated references to shared census evidence.
     #[test]
-    fn read_back_counts_aggregated_references_to_repeated_empty_evidence() {
+    fn read_back_counts_aggregated_references_to_shared_census_evidence() {
         let scratch = crate::test_scratch::ScratchDir::canonical("codec-ref-readback");
-        let index: ScanIndex = serde_json::from_value(serde_json::json!({
-            "schema_version":2,"files":{},"claude_usage_family_witnesses":{"f":{
-                "evidence_fingerprint":"A","member_request_id_fingerprints":{},
-                "assigned_request_id_fingerprints":{},
-                "legacy_excluded_request_id_hashes":{"a":[],"b":[]}
-            }}
-        }))
-        .unwrap();
+        let mut index = kinds::tests::fixture();
+        let census = index
+            .claude_request_census
+            .get("synthetic-file")
+            .unwrap()
+            .clone();
+        index
+            .claude_request_census
+            .insert("other-file".into(), census);
         let mut db = money_test_support::populate(
             super::super::super::scan_index_persistence::Source::Claude,
             &scratch.join("state.v2.sqlite.import"),

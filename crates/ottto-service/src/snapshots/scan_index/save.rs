@@ -31,7 +31,6 @@ impl ScanIndex {
         }
         lenient_decode::controls(self, scan_index_source_label(None))?;
         if !claim_only {
-            self.drop_unbound_claude_authority_records("save");
             let drops = self.drop_invalid_index_records();
             note_scan_index_record_drops("save", scan_index_source_label(None), drops);
         }

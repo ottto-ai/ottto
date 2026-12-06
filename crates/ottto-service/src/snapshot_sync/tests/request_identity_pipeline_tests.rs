@@ -531,11 +531,13 @@ fn write_native_bootstrap_sidecars(fixture: &IdentityPipelineHome, support: &Pat
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests)]
-fn preparation_error_preserves_normalization_counts() {
-    run_on_scan_worker_stack(preparation_error_preserves_normalization_counts_on_scan_worker);
+fn preparation_error_after_authority_retirement_preserves_the_index() {
+    run_on_scan_worker_stack(
+        preparation_error_after_authority_retirement_preserves_the_index_on_scan_worker,
+    );
 }
 
-fn preparation_error_preserves_normalization_counts_on_scan_worker() {
+fn preparation_error_after_authority_retirement_preserves_the_index_on_scan_worker() {
     let fixture = IdentityPipelineHome::new();
     let _cadence = IdentityPipelineCadence::new();
     let source = SnapshotSource::ClaudeCode;
@@ -558,15 +560,13 @@ fn preparation_error_preserves_normalization_counts_on_scan_worker() {
         "last_snapshot_fingerprint": "b".repeat(64)
     }});
     // Structurally valid, but no retained witness binds this record.
-    value["claude_usage_authority_quarantine"] = serde_json::json!({root: {
+    let authority = serde_json::json!({
         "contract": "claude_usage_authority_quarantine:v1",
         "proven_witness_fingerprint": "9".repeat(64),
         "member_source_file_fingerprints": {root: "a".repeat(64)},
         "failed_reconstruction_count": 1, "disposition": "retry_pending",
         "retry_after_unix_seconds": 0
-    }});
-    let authority = value["claude_usage_authority_quarantine"][root].clone();
-    value["claude_usage_authority_quarantine"] = serde_json::json!({});
+    });
     let index = crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
         &serde_json::from_value(value).unwrap(),
         &index_path,
@@ -583,11 +583,10 @@ fn preparation_error_preserves_normalization_counts_on_scan_worker() {
     progress.save(&progress_path).unwrap();
     crate::snapshots::e2_pipeline_scan_fixture::exhaust_progress_generation_for_test(&index);
     let index = ScanIndex::load(&index_path).unwrap();
-    crate::snapshots::e2_pipeline_scan_fixture::edit_record_for_test(
+    crate::snapshots::state_v2::seed_published_rows_for_test(
         &index,
         "refusal.authority",
-        root,
-        |record| *record = authority,
+        &[(root, &authority.to_string())],
     );
     let client = SnapshotApiClient::new(snapshot_status_server_with_hint_extras(
         Arc::new(Mutex::new(Vec::new())),
@@ -631,21 +630,14 @@ fn preparation_error_preserves_normalization_counts_on_scan_worker() {
         )),
         "{error:#}"
     );
-    let events = rows
-        .iter()
-        .filter(|row| {
-            row["counts"]["claude_reread"]["authority_normalization_cleared"]
-                .as_u64()
-                .is_some()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(events.len(), 1, "{rows:?}");
-    assert_eq!(events[0]["stage"], "native_collection_page");
-    assert_eq!(events[0]["source"], "claude_code");
-    assert_eq!(
-        events[0]["counts"]["claude_reread"]["authority_normalization_cleared"],
-        1
-    );
+    assert!(rows.iter().all(|row| {
+        row["counts"]["claude_reread"]["authority_normalization_cleared"]
+            .as_u64()
+            .unwrap_or(0)
+            == 0
+    }));
+    let loaded = ScanIndex::load(&index_path).unwrap();
+    assert_eq!(loaded.files[&key].source_file_fingerprint, "a".repeat(64));
     assert_eq!(
         SnapshotUploadProgress::load_for_index(
             &ScanIndex::load(&index_path).unwrap(),

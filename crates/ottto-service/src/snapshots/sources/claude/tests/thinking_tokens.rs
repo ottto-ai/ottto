@@ -44,6 +44,7 @@ fn parse_member(path: &Path, fingerprint: &str) -> SnapshotItem {
 /// thinking and the same request set. It cannot be rebuilt against the stored
 /// witness, so it is held for a bounded retry, never lost or terminal.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn family_stored_before_thinking_reader_is_held_after_upgrade() {
     // Legacy reported-usage rebuild and selectors; `e2` attaches telemetry to native grains.
 

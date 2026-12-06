@@ -861,6 +861,7 @@ fn mixed_rejected_fixture(name: &str, account_hold: bool) -> (PipelineFixture, S
 /// Actual entity ACKs, uploader result, durable refusal ledger, restore, and
 /// next-page census. Exercise both ordinary and backend-dominated refusals.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 #[serial(client_report)]
 fn real_rejected_page_restores_terminal_hold_and_discloses_refusal_beside_accepted_sibling() {
@@ -1152,6 +1153,7 @@ fn assert_real_rejected_hold(
 /// terminal authority hold or a RetryPending family. Only the terminal-bound
 /// case may use H1's restorable-hold settlement; real retry debt stays owed.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn due_reoffer_rejected_page_preserves_terminal_and_retry_pending_holds() {
     // Terminal-authority hold/rearm policy; `e2` literal bodies bypass legacy demotion.
@@ -1567,6 +1569,7 @@ fn grown_listed_family(
 /// fold holds it. No body of it reaches the uploader, its accepted body and
 /// witness stay the prior ones, and no smaller body replaces them.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn witnessed_listed_family_grows_held_never_smaller() {
     use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, scan_money};

@@ -990,6 +990,7 @@ fn a_settled_residue_census_reports_census_residue_once_the_backend_admits_it() 
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage authority hydration"]
 #[serial(source_manifests)]
 fn exhausted_claude_authority_is_terminal_residue() {
     let _source_manifests = SourceManifestTestGuard::new();
@@ -1029,6 +1030,7 @@ fn exhausted_claude_authority_is_terminal_residue() {
 /// derivation path so that zero disclosed-loss counters can never turn the
 /// pending family into a clean terminal receipt.
 #[test]
+#[ignore = "Exercises retired Claude usage authority hydration"]
 #[serial(source_manifests)]
 fn retry_pending_only_claude_authority_reports_census_status() {
     let _source_manifests = SourceManifestTestGuard::new();
@@ -1075,7 +1077,7 @@ fn claude_index_with(entries: serde_json::Value) -> ScanIndex {
 
 /// An account-deferred hold is retried every generation. It joins the
 /// public ownership-incomplete count but never the settled share, so even
-/// beside settled terminal authority residue the Claude receipt stays an
+/// beside settled terminal residue the Claude receipt stays an
 /// unsettled `parse_error` while the hold persists.
 #[test]
 #[serial(source_manifests)]
@@ -1085,11 +1087,13 @@ fn account_deferred_holds_keep_the_claude_receipt_unsettled() {
         "claude_account_deferred_holds": {"/opaque/deferred.jsonl": "deferred-source"},
     }));
     assert_eq!(held.claude_account_deferred_hold_count(), 1);
-    let counts = claude_usage_authority_census_counts(
-        "account-deferred-hold-receipt",
-        &[("unproven_terminal", 1)],
-    )
-    .with_snapshot_terminal_counts(&held);
+    let residue = SyncCounts {
+        census_complete: true,
+        ownership_incomplete_file_count: 1,
+        terminal_ownership_incomplete_file_count: 1,
+        ..SyncCounts::default()
+    };
+    let counts = residue.with_snapshot_terminal_counts(&held);
     assert!(counts.census_complete);
     assert_eq!(counts.ownership_incomplete_file_count, 2);
     assert_eq!(counts.terminal_ownership_incomplete_file_count, 1);
@@ -1109,11 +1113,7 @@ fn account_deferred_holds_keep_the_claude_receipt_unsettled() {
     assert_eq!(receipt["last_terminal_ownership_incomplete_file_count"], 1);
 
     // Without a hold the same terminal residue settles.
-    let settled = claude_usage_authority_census_counts(
-        "account-deferred-hold-released-receipt",
-        &[("unproven_terminal", 1)],
-    )
-    .with_snapshot_terminal_counts(&ScanIndex::default());
+    let settled = residue.with_snapshot_terminal_counts(&ScanIndex::default());
     assert_eq!(
         settled.ownership_incomplete_file_count,
         settled.terminal_ownership_incomplete_file_count

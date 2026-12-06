@@ -24,12 +24,12 @@ type Row = (String, String, u64, Box<RawValue>);
 
 const HISTORY: &str = "tests/fixtures/state_v2/serialized-fields.json";
 /// Frozen releases: each one's rows, the catalogue layout it wrote, and the
-/// retired rows and kinds the next save drops (an exact empty counting root
+/// retired rows and kinds the next save drops (an exact empty compatibility root
 /// stays).
 const RELEASES: [(&str, u32, usize, usize); 3] = [
-    ("tests/fixtures/state_v2/release-0.1.216.json", 5, 97, 40),
-    ("tests/fixtures/state_v2/release-0.1.218.json", 5, 46, 17),
-    (RELEASE_0_1_258, 8, 5, 2),
+    ("tests/fixtures/state_v2/release-0.1.216.json", 5, 102, 42),
+    ("tests/fixtures/state_v2/release-0.1.218.json", 5, 51, 19),
+    (RELEASE_0_1_258, 8, 10, 4),
 ];
 /// The last release with legacy settlement reconciliation: its sample with
 /// accepted ledger 2 and a null retired sweep cursor, as it wrote them.
@@ -660,12 +660,16 @@ fn read_fixture(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
+fn empty_rollback_root(kind: &str) -> Option<&'static str> {
+    match kind {
+        "proof.usage" | "refusal.authority" | "v1_field.codex_counting_tombstones" => Some("0"),
+        "v1_field.codex_counting_evicted_legacy" => Some("[]"),
+        _ => None,
+    }
+}
 /// Owned kinds no sample field writes: opaque v1 holds and retired kinds.
 fn unwritten(kind: &str) -> bool {
-    if matches!(
-        kind,
-        "v1_field.codex_counting_tombstones" | "v1_field.codex_counting_evicted_legacy"
-    ) {
+    if empty_rollback_root(kind).is_some() {
         return false; // Empty compatibility roots, never historical values.
     }
     catalogue::retired(kind) || kind.starts_with("raw_hold.")
@@ -898,12 +902,11 @@ impl Transaction for ValueReads<'_> {
 /// Hydrates `db` and requires that no value of an `unread` key was read.
 /// Any read attempt counts, whatever became of its result, so a decode whose
 /// error or value is discarded still fails here. The one allowed read is the
-/// counting-root classifier (`kinds_misc::empty_counting_root`): it compares
+/// compatibility-root classifier (`kinds_misc::empty_compatibility_root`): it compares
 /// an exact root's stored bytes with the empty encoding when their lengths
 /// match. That is a byte comparison, not a decode, but a read guard cannot
 /// tell the two apart, so only that root key at that length is allowed, and
-/// only the two classifier reads (retired walk and misc load). A third read of
-/// a retired root is a decode.
+/// only a single classifier read during the retired walk.
 fn hydrate_unread(
     db: &mut sqlite::Sqlite,
     unread: &BTreeSet<RowKey>,
@@ -920,11 +923,9 @@ fn hydrate_unread(
             kind,
             key_bytes,
             position: 0,
-        } if key_bytes.is_empty() && count <= 2 => matches!(
-            (kind.name(), len),
-            ("v1_field.codex_counting_tombstones", 1)
-                | ("v1_field.codex_counting_evicted_legacy", 2)
-        ),
+        } if key_bytes.is_empty() && count == 1 => {
+            empty_rollback_root(kind.name()).is_some_and(|empty| empty.len() as u64 == len)
+        }
         _ => false,
     };
     let read: Vec<&RowKey> = guard
@@ -962,13 +963,7 @@ fn previous_release_check(path: &str, layout: u32, dropped_rows: usize, dropped_
     }
     let key = |row: &Row| mapper::key(&row.0, &row.1, row.2).unwrap();
     let empty_root = |row: &Row| {
-        row.1.is_empty()
-            && row.2 == 0
-            && matches!(
-                (row.0.as_str(), row.3.get()),
-                ("v1_field.codex_counting_tombstones", "0")
-                    | ("v1_field.codex_counting_evicted_legacy", "[]")
-            )
+        row.1.is_empty() && row.2 == 0 && empty_rollback_root(&row.0) == Some(row.3.get())
     };
     let retired: Vec<&Row> = release
         .rows
@@ -1027,6 +1022,8 @@ fn previous_release_check(path: &str, layout: u32, dropped_rows: usize, dropped_
     assert_eq!(
         kept,
         [
+            ("proof.usage", "", 0, "0"),
+            ("refusal.authority", "", 0, "0"),
             ("v1_field.census_shadow", "", 0, "{}"),
             ("v1_field.codex_counting_evicted_legacy", "", 0, "[]"),
             ("v1_field.codex_counting_tombstones", "", 0, "0"),
@@ -1052,11 +1049,11 @@ fn previous_release_check(path: &str, layout: u32, dropped_rows: usize, dropped_
 
 /// [format] A row of every retired kind, the retired raw holds with their
 /// hold metadata included, hydrates without its value being read and is
-/// named for removal. The frozen releases hold no row of five of these kinds.
+/// named for removal, including kinds absent from the frozen releases.
 #[test]
 fn every_retired_kind_hydrates_without_a_value_read() {
     let (_scratch, mut db) = Scratch::store();
-    commit_populate(&mut db, &with_co_owned_witness(fixture()));
+    commit_populate(&mut db, &fixture());
     let mut seeded = seed_retired_rows(&mut db, true);
     let metadata = mapper::key("v1_field.repair_provenance", "", 0).unwrap();
     let mut tx = db.begin(TxnMode::Write).unwrap();
@@ -1066,6 +1063,8 @@ fn every_retired_kind_hydrates_without_a_value_read() {
         "claude_usage_family_pending",
         "claude_account_family_pending",
         "claude_account_family_witnesses",
+        "claude_usage_family_witnesses",
+        "claude_usage_authority_quarantine",
     ] {
         let hold = mapper::key(&format!("raw_hold.{field}"), CHUNKED, 0).unwrap();
         mapper::put(&mut tx, &hold, &json!({"invalid": "held"})).unwrap();
@@ -1081,9 +1080,127 @@ fn every_retired_kind_hydrates_without_a_value_read() {
             _ => None,
         })
         .collect();
-    assert_eq!(kinds.len(), 45, "every retired kind is seeded");
+    assert_eq!(kinds.len(), 49, "every retired kind is seeded");
     let (_, cx) = hydrate_unread(&mut db, &seeded).unwrap();
     assert_eq!(cx.retired, seeded);
+}
+
+/// The graph catalogue, required roots and positional field names are the
+/// same in both tagged rollback readers. Freeze them independently of the
+/// current catalogue so moving a kind to retired cannot hide a missing root.
+#[derive(Deserialize)]
+struct RollbackSchema {
+    releases: Vec<String>,
+    layout: u32,
+    writer_capability: u64,
+    schema_version: u16,
+    accepted_ledger_version: u8,
+    required_roots: BTreeSet<String>,
+    counted_roots: BTreeSet<String>,
+    known_graph_kinds: BTreeSet<String>,
+    fields: Vec<String>,
+}
+
+#[test]
+fn purged_store_has_the_roots_required_by_both_rollback_releases() {
+    let schema: RollbackSchema = serde_json::from_str(&read_fixture(
+        "tests/fixtures/state_v2/rollback-0.1.268-0.1.273.json",
+    ))
+    .unwrap();
+    assert_eq!(schema.releases, ["0.1.268", "0.1.273"]);
+    let registered = crate::snapshots::lenient_decode::FIELDS;
+    assert!(registered
+        .iter()
+        .take(schema.fields.len())
+        .copied()
+        .eq(schema.fields.iter().map(String::as_str)));
+    for root_state in ["absent", "empty", "populated"] {
+        let (_scratch, mut db) = stored(&fixture()).unwrap();
+        let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
+        let mut tx = db.begin(TxnMode::Write).unwrap();
+        for kind in ["proof.usage", "refusal.authority"] {
+            let root = mapper::key(kind, "", 0).unwrap();
+            let header = tx.get(&root).unwrap().unwrap();
+            assert_eq!(mapper::bytes(&mut tx, &header).unwrap(), b"0");
+            match root_state {
+                "absent" => assert!(tx.delete(&root).unwrap()),
+                "empty" => {}
+                "populated" => {
+                    mapper::put(&mut tx, &root, &1).unwrap();
+                    let member = mapper::key(kind, "synthetic-family", 1).unwrap();
+                    mapper::put(&mut tx, &member, &json!({"old_value": true})).unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        let presence = schema
+            .fields
+            .iter()
+            .map(|name| (name, true))
+            .collect::<BTreeMap<_, _>>();
+        mapper::put(&mut tx, &RowKey::Meta("field_presence".into()), &presence).unwrap();
+        assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
+        let (restored, _) = hydrate(&mut db, identity.binding.clone()).unwrap();
+        assert!(restored.claude_usage_authority_quarantine.is_empty());
+        assert!(restored.claude_usage_family_witnesses.is_empty());
+        purge(&mut db, identity.binding).unwrap();
+        assert_eq!(
+            db.read_control::<u64>("minimum_writer_capability").unwrap(),
+            Some(schema.writer_capability)
+        );
+        let saved = dump(&mut db).unwrap();
+        assert_eq!(
+            serde_json::from_str::<u32>(saved.meta["catalogue_layout"].get()).unwrap(),
+            schema.layout
+        );
+        assert_eq!(
+            serde_json::from_str::<u16>(saved.meta["schema_version"].get()).unwrap(),
+            schema.schema_version
+        );
+        let written =
+            serde_json::from_str::<BTreeMap<String, bool>>(saved.meta["field_presence"].get())
+                .unwrap();
+        assert_eq!(
+            written,
+            schema
+                .fields
+                .iter()
+                .map(|name| (name.clone(), true))
+                .collect::<BTreeMap<_, _>>()
+        );
+        assert!(saved
+            .rows
+            .iter()
+            .all(|row| schema.known_graph_kinds.contains(&row.0)));
+        for kind in &schema.required_roots {
+            let root = saved
+                .rows
+                .iter()
+                .find(|row| &row.0 == kind && row.1.is_empty() && row.2 == 0)
+                .unwrap_or_else(|| panic!("{root_state}: rollback reader requires {kind}"));
+            if schema.counted_roots.contains(kind) {
+                let count = serde_json::from_str::<usize>(root.3.get()).unwrap();
+                assert_eq!(
+                    count,
+                    saved
+                        .rows
+                        .iter()
+                        .filter(|row| &row.0 == kind && row.2 == 1)
+                        .count(),
+                    "{root_state}: {kind}"
+                );
+            }
+            if let Some(empty) = empty_rollback_root(kind) {
+                assert_eq!(root.3.get(), empty, "{root_state}: {kind}");
+            }
+            if kind == "v1_field.accepted_snapshot_fingerprint_ledger_version" {
+                assert_eq!(
+                    serde_json::from_str::<u8>(root.3.get()).unwrap(),
+                    schema.accepted_ledger_version
+                );
+            }
+        }
+    }
 }
 
 /// [regress] Rows from the last release with legacy reconciliation hydrate
@@ -1129,6 +1246,10 @@ fn last_reconciling_release_rows_survive_a_save_byte_identical() {
                 ("v1_field.codex_counting_evicted_legacy", _) => {
                     Some((row.0.clone(), row.1.clone(), 0, "[]".to_owned()))
                 }
+                ("proof.usage" | "refusal.authority", 0) => {
+                    Some((row.0.clone(), row.1.clone(), 0, "0".to_owned()))
+                }
+                ("proof.usage" | "refusal.authority", _) => None,
                 ("refusal.snapshot", 1) => {
                     let remaining = row
                         .3

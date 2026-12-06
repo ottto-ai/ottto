@@ -5,10 +5,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::snapshots::claude_index_path_member_ref;
 use crate::snapshots::{
-    claude_history_upgrade, claude_index_path_family_member, claude_index_path_member_ref,
-    claude_snapshot_family_root, claude_usage_authority_preserves_pending, sha256_hex,
-    snapshot_file_upload_body_set_hex, snapshot_fingerprint, ClaudeUsageAuthorityDisposition,
+    claude_history_upgrade, claude_index_path_family_member, claude_snapshot_family_root,
+    claude_usage_authority_preserves_pending, sha256_hex, snapshot_file_upload_body_set_hex,
+    snapshot_fingerprint, ClaudeUsageAuthorityDisposition,
     ClaudeUsageAuthorityQuarantineDisposition, ClaudeUsageAuthorityQuarantineRecord, ScanIndex,
     SnapshotItem, SnapshotQuarantineDisposition, SnapshotSource, SourceScanResult,
     CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION,
@@ -106,12 +108,15 @@ impl ClaudeProofCorrectionCandidate {
 /// Content-free counts of unbound Claude authority records dropped on load or
 /// save, of the indexed family members re-armed with them, and of demotions
 /// that found no current witness and so formed no record.
+#[cfg(test)]
 static CLAUDE_AUTHORITY_DROPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
 static CLAUDE_AUTHORITY_DROP_REARMED_FILES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static CLAUDE_AUTHORITY_UNWITNESSED_DEMOTIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
 const CLAUDE_AUTHORITY_DROP_LOGGED_REFS: usize = 4;
 
 #[cfg(test)]
@@ -155,11 +160,8 @@ impl ScanIndex {
             .any(|record| record.proof_correction.is_some())
     }
 
-    // An unbound or ill-formed record fails closed alone, on
-    // load and on save. Terminal refusals and
-    // the upload ledger stay. Its indexed members are re-armed, bounded by
-    // family size, so the next pass re-reads the family and re-forms the
-    // record against the current witness, or leaves unproven residue.
+    // Historical behavior exercised by the synthetic correction suite.
+    #[cfg(test)]
     pub(in crate::snapshots) fn drop_unbound_claude_authority_records(&mut self, stage: &str) {
         let witnesses = &self.claude_usage_family_witnesses;
         let unbound = self

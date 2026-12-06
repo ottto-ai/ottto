@@ -8,6 +8,7 @@ use super::*;
 
 /// [regress] A grown revision-2 root can retry an old terminal verdict exactly once.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn pre_e2_terminal_retries_once_and_matches_cold_full() {
     let scratch = crate::test_scratch::ScratchDir::new("claude-terminal-e2-retry");
     let root = scratch.join("project");

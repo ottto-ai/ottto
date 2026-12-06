@@ -49,6 +49,7 @@ impl RepairProvenance {
             .checked_add(1)
             .expect("input record count fits u64");
     }
+    #[cfg(test)]
     fn remove(&mut self, field: &str, key: &str, raw_hash: [u8; 32]) {
         self.sum = self.sum.wrapping_sub(Self::entry(field, key, raw_hash));
         self.count = self.count.checked_sub(1).expect("record was repaired");
@@ -110,11 +111,7 @@ impl Holds {
         anyhow::ensure!(
             matches!(
                 field,
-                "files"
-                    | "growth_retention"
-                    | "claude_usage_family_witnesses"
-                    | "claude_usage_authority_quarantine"
-                    | "quarantined_snapshot_fingerprints"
+                "files" | "growth_retention" | "quarantined_snapshot_fingerprints"
             ),
             "state_v2_unknown_hold"
         );
@@ -323,9 +320,7 @@ impl Serialize for ScanIndex {
         field!(known_configured_scan_roots, BTreeSet::is_empty);
         field!(legacy_unresolved_root_file_witnesses, BTreeSet::is_empty);
         field!(claude_desktop_title_files, BTreeMap::is_empty);
-        field!(held claude_usage_family_witnesses);
         field!(claude_request_census, ClaudeRequestCensus::is_empty);
-        field!(held claude_usage_authority_quarantine);
         field!(claude_account_deferred_holds, BTreeMap::is_empty);
         field!(claude_request_identity_contract, Option::is_none);
         field!(claude_desktop_store_cursor, Option::is_none);
@@ -509,7 +504,6 @@ struct Decoder<R> {
     held_count: usize,
     holds: Holds,
     counts: Counts,
-    family_spans: BTreeMap<&'static str, Span>,
 
     // Hydrate keeps immutable raw evidence alive until freeze/drop analysis.
     original_holds: Option<Holds>,
@@ -648,7 +642,7 @@ fn lexical_span<R: BufRead + Seek>(reader: &mut R) -> std::result::Result<Span, 
     number.finish()?;
     Ok(Span { start, len })
 }
-// Complete raw-dependent repair and freezing before semantic drops and scope rebuilding.
+// Complete raw-dependent repair before semantic drops and scope rebuilding.
 fn finish_decode(
     index: &mut ScanIndex,
     holds: Holds,
@@ -677,11 +671,10 @@ fn finish_decode(
             counts.authority_repairs,
         ],
     );
-    index.drop_unbound_claude_authority_records(stage);
     Ok(())
 }
 
-// Only raw custody and siblings that will be frozen are materialized here.
+// Only raw custody is materialized here.
 // This is a bounded raw-field reader, never an encoded ScanIndex or CAS graph.
 struct HydrateInput(Vec<u8>);
 impl std::io::Write for HydrateInput {
@@ -711,31 +704,6 @@ impl Serialize for RawSlots<'_> {
         map.end()
     }
 }
-struct FamilyView<'a, T> {
-    typed: &'a BTreeMap<String, T>,
-    raw: Option<&'a HeldSlots>,
-    roots: &'a BTreeSet<&'a str>,
-}
-impl<T: Serialize> Serialize for FamilyView<'_, T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        for (key, value) in self.typed {
-            if self.roots.contains(key.as_str())
-                && !self.raw.is_some_and(|slots| slots.contains_key(key))
-            {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        if let Some(slots) = self.raw {
-            for (key, raw) in slots {
-                if self.roots.contains(key.as_str()) {
-                    map.serialize_entry(key, raw.0.as_ref())?;
-                }
-            }
-        }
-        map.end()
-    }
-}
 impl Decoder<std::io::Cursor<Vec<u8>>> {
     fn raw_hydrate_input(
         &mut self,
@@ -752,35 +720,6 @@ impl Decoder<std::io::Cursor<Vec<u8>>> {
         };
         self.reader = std::io::Cursor::new(input.0);
         Ok(Some(span))
-    }
-    fn hydrate_family_input(&mut self, index: &ScanIndex) -> std::result::Result<(), Error> {
-        // Only held roots are serialized.
-        let roots = family_hold_roots(&self.holds.0);
-        let mut input = HydrateInput(Vec::new());
-        self.family_spans.clear();
-        macro_rules! field {
-            ($field:ident) => {{
-                let name = stringify!($field);
-                let start = input.0.len() as u64;
-                let view = FamilyView {
-                    typed: Records::records(&index.$field),
-                    raw: self.original_holds.as_ref().and_then(|h| h.0.get(name)),
-                    roots: &roots,
-                };
-                serde_json::to_writer(&mut input, &view).map_err(|_| Error::HoldBudget)?;
-                self.family_spans.insert(
-                    name,
-                    Span {
-                        start,
-                        len: input.0.len() as u64 - start,
-                    },
-                );
-            }};
-        }
-        field!(claude_usage_family_witnesses);
-        field!(claude_usage_authority_quarantine);
-        self.reader = std::io::Cursor::new(input.0);
-        Ok(())
     }
 }
 
@@ -812,12 +751,11 @@ pub(super) fn post_decode_hydrated(
             ..Holds::default()
         },
         counts: Counts::default(),
-        family_spans: BTreeMap::new(),
 
         original_holds: Some(original),
     };
     // Typed row views are already decoded. Re-run the exact record codecs for
-    // every original raw slot, including valid siblings frozen by an old read.
+    // every retained original raw slot.
     macro_rules! raw_map {
         ($field:ident, $method:ident) => {
             if let Some(span) = decoder.raw_hydrate_input(stringify!($field))? {
@@ -850,7 +788,6 @@ pub(super) fn post_decode_hydrated(
             .growth_retention
             .extend(decoder.records("growth_retention", span)?);
     }
-    records!(claude_usage_family_witnesses);
     for (key, record) in &index.quarantined_snapshot_fingerprints {
         if !decoder
             .original_holds
@@ -867,37 +804,7 @@ pub(super) fn post_decode_hydrated(
         }
     }
     raw_map!(quarantined_snapshot_fingerprints, quarantines);
-    raw_map!(claude_usage_authority_quarantine, authorities);
     migrate_carried_ack_debt(index)?;
-    // The authority reader still contains ORIGINAL raw slots. Resolve unbound
-    // repairs before selecting sibling views; no canonical repaired record can
-    // replace the evidence tested by freeze_unbound_authority_repairs.
-    decoder.family_spans.clear();
-    if let Some(span) = decoder.raw_hydrate_input("claude_usage_authority_quarantine")? {
-        decoder
-            .family_spans
-            .insert("claude_usage_authority_quarantine", span);
-        decoder.freeze_unbound_authority_repairs(index)?;
-    }
-    decoder.hydrate_family_input(index)?;
-    decoder.freeze_held_families(index)?;
-    for (key, record) in &index.claude_usage_authority_quarantine {
-        if authority_is_unbound(index, key) {
-            decoder.holds.1.add(
-                "claude_usage_authority_quarantine",
-                key,
-                match decoder.original_holds.as_ref().and_then(|holds| {
-                    holds
-                        .0
-                        .get("claude_usage_authority_quarantine")
-                        .and_then(|slots| slots.get(key))
-                }) {
-                    Some(raw) => repair_key(raw.get()),
-                    None => typed_record_hash(record)?,
-                },
-            );
-        }
-    }
     finish_decode(index, decoder.holds, decoder.counts, stage, source)
 }
 
@@ -920,31 +827,6 @@ pub(super) fn controls(index: &ScanIndex, source: &'static str) -> std::result::
         },
     ))
 }
-fn family_hold_roots<'a>(holds: &'a BTreeMap<&'static str, HeldSlots>) -> BTreeSet<&'a str> {
-    holds
-        .iter()
-        .filter(|(field, _)| field.starts_with("claude_"))
-        .flat_map(|(_, slots)| slots.keys().map(String::as_str))
-        .chain(
-            holds
-                .get("files")
-                .into_iter()
-                .flat_map(|slots| slots.keys())
-                .filter_map(|key| {
-                    claude_index_path_member_ref(Path::new(key)).map(|member| member.root)
-                }),
-        )
-        .collect()
-}
-
-// CAS materializes only roots that can acquire raw sibling custody. Other
-// authorities/quarantines are normalized one record/family at a time.
-pub(super) fn cas_hold_roots(index: &ScanIndex) -> BTreeSet<String> {
-    family_hold_roots(&index.decode_holds.0)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
 pub(super) fn add_cas_provenance(target: &mut ScanIndex, normalized: &ScanIndex) {
     target.decode_holds.1.sum = target
         .decode_holds
@@ -957,18 +839,6 @@ pub(super) fn add_cas_provenance(target: &mut ScanIndex, normalized: &ScanIndex)
         .count
         .checked_add(normalized.decode_holds.1.count)
         .expect("record admission");
-}
-
-fn authority_is_unbound(index: &ScanIndex, key: &str) -> bool {
-    index
-        .claude_usage_authority_quarantine
-        .get(key)
-        .is_some_and(|record| {
-            !index
-                .claude_usage_family_witnesses
-                .get(key)
-                .is_some_and(|witness| claude_usage_authority_preserves_pending(record, witness))
-        })
 }
 
 fn migrate_carried_ack_debt(index: &mut ScanIndex) -> std::result::Result<(), Error> {
@@ -1188,18 +1058,6 @@ impl<R: BufRead + Seek> Decoder<R> {
         )?;
         Ok(values)
     }
-    fn authorities(
-        &mut self,
-        span: Span,
-    ) -> std::result::Result<BTreeMap<String, ClaudeUsageAuthorityQuarantineRecord>, Error> {
-        let mut values = self.records("claude_usage_authority_quarantine", span)?;
-        self.repair_held(
-            "claude_usage_authority_quarantine",
-            &mut values,
-            repaired_authority,
-        )?;
-        Ok(values)
-    }
     fn repair_held<T>(
         &mut self,
         field: &'static str,
@@ -1214,12 +1072,7 @@ impl<R: BufRead + Seek> Decoder<R> {
                     self.held_count -= 1;
                     self.held_bytes -= raw.2;
                     self.counts.held -= 1;
-                    if field == "quarantined_snapshot_fingerprints" {
-                        self.counts.drops.quarantine += 1;
-                    } else {
-                        self.counts.families -= 1;
-                        self.counts.authority_repairs += 1;
-                    }
+                    self.counts.drops.quarantine += 1;
                 } else {
                     self.holds.0.entry(field).or_default().insert(key, raw);
                 }
@@ -1243,111 +1096,6 @@ impl<R: BufRead + Seek> Decoder<R> {
         }
         Ok(hash.finalize().into())
     }
-    fn freeze_unbound_authority_repairs(
-        &mut self,
-        index: &mut ScanIndex,
-    ) -> std::result::Result<(), Error> {
-        if self.counts.authority_repairs == 0 {
-            return Ok(());
-        }
-        let field = "claude_usage_authority_quarantine";
-        let Some(span) = self.family_spans.get(field).copied() else {
-            return Ok(());
-        };
-        self.reader.seek(SeekFrom::Start(span.start))?;
-        self.eat(b'{')?;
-        while self.ws()? != Some(b'}') {
-            let key_span = self.span()?;
-            let key = self.record_key(key_span)?;
-            self.eat(b':')?;
-            let value = self.span()?;
-            let unbound = authority_is_unbound(index, &key);
-            if unbound
-                && self
-                    .typed::<ClaudeUsageAuthorityQuarantineRecord>(value)
-                    .is_err()
-            {
-                let hash = self.hash_span(value)?;
-                self.holds.1.remove(field, &key, hash);
-                self.counts.authority_repairs -= 1;
-                index.claude_usage_authority_quarantine.remove(&key);
-                self.hold(field, key, key_span, value)?;
-            }
-            self.reader.seek(SeekFrom::Start(value.start + value.len))?;
-            if self.ws()? == Some(b',') {
-                self.eat(b',')?;
-            } else {
-                break;
-            }
-        }
-        self.eat(b'}')?;
-        Ok(())
-    }
-    fn freeze_held_families(&mut self, index: &mut ScanIndex) -> std::result::Result<(), Error> {
-        // A held family proof/pending slot also freezes any intact correction
-        // and exclusion state for that family. Existing reproof/prune code may
-        // not erase its debt just because its typed witness is now absent.
-        // Admit unbound type repairs as raw holds first, so all sibling maps
-        // share their root fence without a corpus-sized temporary key set.
-        self.freeze_unbound_authority_repairs(index)?;
-        let original = std::mem::take(&mut self.holds.0);
-        let roots = family_hold_roots(&original);
-        let fields = std::mem::take(&mut self.family_spans);
-        for (field, span) in fields {
-            self.reader.seek(SeekFrom::Start(span.start))?;
-            self.eat(b'{')?;
-            while self.ws()? != Some(b'}') {
-                let key_span = self.span()?;
-                let key = self.record_key(key_span)?;
-                self.eat(b':')?;
-                let value = self.span()?;
-                let root_held = roots.contains(key.as_str());
-                // Inspect only one original record at a time. No per-repair key
-                // set survives this pass (or exists transiently for the corpus).
-                let repaired = field == "claude_usage_authority_quarantine"
-                    && self.counts.authority_repairs > 0
-                    && root_held
-                    && index.claude_usage_authority_quarantine.contains_key(&key)
-                    && self
-                        .typed::<ClaudeUsageAuthorityQuarantineRecord>(value)
-                        .is_err();
-                if root_held
-                    && !original
-                        .get(field)
-                        .is_some_and(|slots| slots.contains_key(&key))
-                    && !self.holds.contains(field, &key)
-                {
-                    if repaired {
-                        let hash = self.hash_span(value)?;
-                        self.holds.1.remove(field, &key, hash);
-                        self.counts.authority_repairs -= 1;
-                    }
-                    match field {
-                        "claude_usage_family_witnesses" => {
-                            index.claude_usage_family_witnesses.remove(&key);
-                        }
-                        "claude_usage_authority_quarantine" => {
-                            index.claude_usage_authority_quarantine.remove(&key);
-                        }
-                        _ => return Err(Error::Refused("unhandled index field")),
-                    }
-                    self.hold(field, key, key_span, value)?;
-                }
-                self.reader.seek(SeekFrom::Start(value.start + value.len))?;
-                if self.ws()? == Some(b',') {
-                    self.eat(b',')?;
-                } else {
-                    break;
-                }
-            }
-            self.eat(b'}')?;
-        }
-        drop(roots);
-        for (field, slots) in original {
-            self.holds.0.entry(field).or_default().extend(slots);
-        }
-        Ok(())
-    }
 }
 
 impl ScanIndex {
@@ -1361,12 +1109,6 @@ impl ScanIndex {
     }
     pub(super) fn decode_holds_family(&self, root: &str) -> bool {
         self.decode_holds.2.contains(&repair_key(root))
-            || [
-                "claude_usage_authority_quarantine",
-                "claude_usage_family_witnesses",
-            ]
-            .iter()
-            .any(|field| self.decode_holds.contains(field, root))
     }
     pub(crate) fn decode_holds_file(&self, key: &str) -> bool {
         self.decode_holds.contains("files", key)
@@ -1524,56 +1266,6 @@ fn repaired_quarantine(raw: &RawValue) -> Option<SnapshotQuarantineRecord> {
     normalize_snapshot_quarantine_record(&mut record, sampled_scan::now_seconds());
     Some(record)
 }
-#[derive(Deserialize)]
-struct AuthorityRepair<'a> {
-    contract: String,
-    proven_witness_fingerprint: String,
-    member_source_file_fingerprints: BTreeMap<String, String>,
-    #[serde(default, borrow, deserialize_with = "present_raw")]
-    failed_reconstruction_count: Option<&'a RawValue>,
-    #[serde(default)]
-    disposition: ClaudeUsageAuthorityQuarantineDisposition,
-    #[serde(borrow)]
-    retry_after_unix_seconds: &'a RawValue,
-    #[serde(default)]
-    proof_correction: Option<ClaudeAuthorityProofCorrection>,
-}
-fn repaired_authority(raw: &RawValue) -> Option<ClaudeUsageAuthorityQuarantineRecord> {
-    let wire: AuthorityRepair<'_> = serde_json::from_str(raw.get()).ok()?;
-    let terminal = wire.disposition == ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal;
-    let count: u8 = wire.failed_reconstruction_count.map_or(1, |raw| {
-        serde_json::from_str(raw.get()).unwrap_or(if terminal {
-            MAX_CLAUDE_USAGE_AUTHORITY_FAILURES
-        } else {
-            MAX_CLAUDE_USAGE_AUTHORITY_FAILURES - 1
-        })
-    });
-    let mut record = ClaudeUsageAuthorityQuarantineRecord {
-        contract: wire.contract,
-        proven_witness_fingerprint: wire.proven_witness_fingerprint,
-        member_source_file_fingerprints: wire.member_source_file_fingerprints,
-        failed_reconstruction_count: if terminal {
-            MAX_CLAUDE_USAGE_AUTHORITY_FAILURES
-        } else {
-            count.clamp(1, MAX_CLAUDE_USAGE_AUTHORITY_FAILURES - 1)
-        },
-        disposition: wire.disposition,
-        proof_correction: wire.proof_correction,
-        retry_after_unix_seconds: if terminal {
-            0
-        } else {
-            serde_json::from_str(wire.retry_after_unix_seconds.get()).unwrap_or(0)
-        },
-    };
-    if record.retry_after_unix_seconds
-        > sampled_scan::now_seconds()
-            .saturating_add(CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS.saturating_mul(2))
-    {
-        record.retry_after_unix_seconds = 0;
-    }
-    claude_authority_record_contract_is_valid(&record).then_some(record)
-}
-
 fn held_file_owner(raw: &RawValue) -> Option<std::ops::Range<usize>> {
     #[derive(Deserialize)]
     struct Owner<'a> {

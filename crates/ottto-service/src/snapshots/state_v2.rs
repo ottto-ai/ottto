@@ -549,6 +549,36 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::upgrade_rows::seed_published_rows_for_test;
 
+/// Recreate a retired raw slot and its inventory in a published fixture.
+#[cfg(test)]
+pub(crate) fn seed_retired_raw_hold_for_test(index: &ScanIndex, field: &str, key: &str, raw: &str) {
+    runtime::with_session_db(index, |db| {
+        let generation = db.read_control::<u64>("generation").unwrap().unwrap();
+        let mut tx = db.begin(TxnMode::Write).unwrap();
+        let kind = format!("raw_hold.{field}");
+        assert!(catalogue::retired(&kind));
+        let hold = mapper::key(&kind, key, 0).unwrap();
+        tx.put(RowInput {
+            key: &hold,
+            fixed: &Fixed::None,
+            value_version: 1,
+            value: raw.as_bytes(),
+        })
+        .unwrap();
+        let metadata = mapper::key("v1_field.repair_provenance", "", 0).unwrap();
+        let header = tx.get(&metadata).unwrap().unwrap();
+        let mut value: serde_json::Value = mapper::read(&mut tx, &header, None).unwrap();
+        value["entries"][field] = serde_json::json!({
+            key: {"charge": raw.len() + key.len() + 1024, "owner": null}
+        });
+        mapper::put(&mut tx, &metadata, &value).unwrap();
+        assert_eq!(
+            tx.commit(generation, generation + 1),
+            DurableCommitOutcome::Committed(generation + 1)
+        );
+    });
+}
+
 /// Controls are stored as plain serde JSON, bounded before allocation grows.
 fn control_json<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
     codec::json(value, CONTROL_BYTES)

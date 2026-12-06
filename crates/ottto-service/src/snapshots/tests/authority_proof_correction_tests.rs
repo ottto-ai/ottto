@@ -211,6 +211,7 @@ fn an_unchanged_unindexed_member_waits_for_its_family_authority() {
 /// every owed member bypasses the terminal gate, and the grant survives a
 /// save and reload.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn a_persisted_grant_owes_every_member_past_the_terminal_gate() {
     let mut index = apc_terminal_fixture();
     for slot in 0..2 {
@@ -300,6 +301,7 @@ fn apc_load_value(scratch: &Path, name: &str, value: &Value) -> (ScanIndex, bool
 /// v2 exactly when a correction is present, on a terminal record. Every other
 /// shape drops only the authority record.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn invalid_correction_states_drop_only_the_affected_authority_record() {
     let scratch = crate::test_scratch::ScratchDir::new("proof-correction-load");
     let mut index = apc_terminal_fixture();
@@ -412,6 +414,7 @@ fn invalid_correction_states_drop_only_the_affected_authority_record() {
 /// reloads identically. The source-pinned pre-change decoder reads the same
 /// bytes back unchanged.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn new_reader_keeps_old_contract_records_byte_identical() {
     let mut index = apc_terminal_fixture();
     let record = apc_record(&index).clone();
@@ -451,6 +454,7 @@ fn new_reader_keeps_old_contract_records_byte_identical() {
 /// the new reader rejects v1 with the field). This characterizes the pinned
 /// source; it is not an execution of an older binary.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn pre_change_decoder_rejects_v2_but_native_import_keeps_its_correction() {
     let mut index = apc_terminal_fixture();
     apc_prove(&mut index, &apc_witness('f'));
@@ -508,6 +512,7 @@ fn pre_change_decoder_rejects_v2_but_native_import_keeps_its_correction() {
 /// with every member whose corrected body is not durably settled, binds it to
 /// the retained proof, and reloads intact while the unACKed file reverts.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn partial_checkpoint_subset_keeps_every_unsettled_owed_member() {
     let previous = apc_terminal_fixture();
     let mut current = previous.clone();
@@ -739,6 +744,7 @@ fn apc_quarantine_bytes(index: &ScanIndex) -> Vec<u8> {
 /// changes. At an incomplete census the paired facts persist, and a later page
 /// of a complete census drains them after restart.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn current_revision_empty_member_drains_without_a_body_only_at_a_complete_census() {
     let [root, agent] = apc_members();
     let [root_key, _] = apc_keys();
@@ -781,6 +787,7 @@ fn current_revision_empty_member_drains_without_a_body_only_at_a_complete_census
 /// (an incomplete one where the read failed), and reloads intact. The last
 /// shape then advances on its own same-pass empty parse and drains.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn older_legacy_failed_partial_and_unpaired_empty_facts_stay_owed() {
     let [root, agent] = apc_members();
     let [root_key, _] = apc_keys();
@@ -878,6 +885,7 @@ fn older_legacy_failed_partial_and_unpaired_empty_facts_stay_owed() {
 /// has an unsettled read. Exercise the production scan-aware authority seam,
 /// including a failed newer revision that produced no snapshot at all.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn current_page_reads_defer_a_previously_durable_empty_pair_until_settlement() {
     let [root, agent] = apc_members();
     let current = apc_revisions()[0].clone();
@@ -922,6 +930,7 @@ fn current_page_reads_defer_a_previously_durable_empty_pair_until_settlement() {
 /// byte-identical; the three facts persist together through restart; the
 /// next page of a complete census then drains the member with no upload.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn earlier_partial_empty_page_advances_only_the_map_then_a_complete_census_drains() {
     let [root, agent] = apc_members();
     let [root_key, _] = apc_keys();
@@ -980,6 +989,7 @@ fn earlier_partial_empty_page_advances_only_the_map_then_a_complete_census_drain
 /// empty entry advances the map, and neither the current-page drain nor a
 /// later page of a complete census after restart drains the member.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn held_restoration_of_an_older_empty_entry_never_advances_or_drains() {
     let [root, agent] = apc_members();
     let [root_key, _] = apc_keys();
@@ -1045,6 +1055,7 @@ fn held_restoration_of_an_older_empty_entry_never_advances_or_drains() {
 /// restart and a later complete census. Held restoration of an unrelated held
 /// body carries the paired advance intact.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn shed_after_an_empty_advance_rolls_the_map_back_and_keeps_the_last_owed_member() {
     let [root, agent] = apc_members();
     let [root_key, _] = apc_keys();
@@ -1112,6 +1123,7 @@ fn shed_after_an_empty_advance_rolls_the_map_back_and_keeps_the_last_owed_member
 /// empty mark, persists through restart, and a later page of a complete census
 /// drains it and clears the record.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn partial_save_without_a_prior_entity_carries_the_pair_and_drains_at_a_complete_census() {
     let [root, agent] = apc_members();
     let [_, agent_key] = apc_keys();
@@ -1161,6 +1173,7 @@ fn partial_save_without_a_prior_entity_carries_the_pair_and_drains_at_a_complete
 /// revision never advances the map at any census; the changed revision takes
 /// the existing `AuthorityQuarantine` path, and the member stays owed through restart.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn a_non_empty_parse_never_advances_the_map() {
     let [root, agent] = apc_members();
     let [root_key, _] = apc_keys();
@@ -1274,6 +1287,7 @@ fn an_accepted_unchanged_body_drains_as_a_no_op_without_an_upload() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn terminal_refusal_requires_current_proof_revision_body_and_nonpartial_outcome() {
     let [root, agent] = apc_members();
     let key = apc_keys()[0].clone();
@@ -1400,6 +1414,7 @@ fn apc_cutoff_item(revision: &str, activity: &str) -> SnapshotItem {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn cutoff_only_completion_carries_its_selected_empty_facts_or_stays_owed() {
     let [root, agent] = apc_members();
     let key = apc_keys()[0].clone();
@@ -1700,6 +1715,7 @@ fn apc_without_unbound_record(index: &ScanIndex) -> Value {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     ignore = "needs macOS heap layout"
@@ -1735,6 +1751,7 @@ fn load_drops_unbound_authority_record_and_keeps_index() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     ignore = "needs macOS heap layout"
@@ -1767,6 +1784,7 @@ fn contained_unbound_authority_record_does_not_latch_claude_reemission_stop() {
 /// An existing orphan fails closed for its one record at save, in
 /// debug and release alike; the save succeeds and the result loads as is.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn save_drops_existing_orphan_authority_record_and_succeeds() {
     let scratch = crate::test_scratch::ScratchDir::new("authority-save-containment");
     let path = scratch.join("index.json");
@@ -1801,6 +1819,7 @@ fn save_drops_existing_orphan_authority_record_and_succeeds() {
 }
 
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn empty_map_restore_never_removes_owed_member() {
     let scratch = crate::test_scratch::ScratchDir::new("authority-empty-restore");
     let mut index = apc_granted();
@@ -1890,6 +1909,7 @@ fn apc_r2_page(last_owed: bool, revision: &str) -> (ScanIndex, ScanIndex, Claude
 /// accepted body are unchanged, and the restarted index parses the
 /// member again for its correction.
 #[test]
+#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn a_no_op_drain_whose_revision_the_partial_save_does_not_select_stays_owed() {
     let [root, _] = apc_members();
     let [root_key, _] = apc_keys();

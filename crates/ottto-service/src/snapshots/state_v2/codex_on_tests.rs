@@ -188,8 +188,7 @@ fn v2_reload_keeps_per_path_first_load_membership() {
 }
 
 /// [format] A previous release's store holds rows of every retired kind:
-/// Claude's with usage and account members (request sets shared with a live
-/// row or between retired rows, values stored in chunks), Codex's and Pi's
+/// Claude's with usage and account members (request sets shared between retired rows, values stored in chunks), Codex's and Pi's
 /// manifest-only. A save that fails leaves every live row as it was; one
 /// hydrate and save removes the retired rows, releases each request set by
 /// its retired owners and their chunks, and leaves every live row, account
@@ -197,10 +196,8 @@ fn v2_reload_keeps_per_path_first_load_membership() {
 #[test]
 fn previous_release_store_retired_rows_absent_after_save_and_reopen() {
     use kinds::tests::{referenced_sets, set_refs};
-    const LIVE: [&str; 6] = [
+    const LIVE: [&str; 4] = [
         "accepted.entity",
-        "refusal.authority",
-        "proof.usage",
         "file.census",
         "setting.binding",
         "proof.deferred_account",
@@ -222,7 +219,7 @@ fn previous_release_store_retired_rows_absent_after_save_and_reopen() {
         let scratch = crate::test_scratch::ScratchDir::canonical("retired-purge");
         let path = scratch.join("state.v2.sqlite.import");
         let index = if claude {
-            let mut index = kinds::tests::with_co_owned_witness(build());
+            let mut index = build();
             let (file, entry) = index.files.iter().next().expect("a Claude file");
             let (file, fingerprint) = (file.clone(), entry.source_file_fingerprint.clone());
             index
@@ -258,7 +255,7 @@ fn previous_release_store_retired_rows_absent_after_save_and_reopen() {
             let mut tx = db.begin(TxnMode::Read).unwrap();
             for key in retired.iter().filter(|key| {
                 matches!(key, RowKey::Record { kind, position, .. }
-                    if *position > 0 && matches!(kind.name(), "usage.pending" | "account_window"))
+                    if *position > 0 && matches!(kind.name(), "usage.pending" | "proof.usage" | "account_window"))
             }) {
                 let h = tx.get(key).unwrap().unwrap();
                 for chunked in ["usage.pending", "account_window"] {
@@ -290,7 +287,7 @@ fn previous_release_store_retired_rows_absent_after_save_and_reopen() {
                 assert!(
                     tx.get(key)
                         .unwrap()
-                        .is_none_or(|h| kinds_misc::empty_counting_root(&mut tx, &h).unwrap()),
+                        .is_none_or(|h| kinds_misc::empty_compatibility_root(&mut tx, &h).unwrap()),
                     "{source:?}: {key:?}"
                 );
             }
@@ -304,11 +301,8 @@ fn previous_release_store_retired_rows_absent_after_save_and_reopen() {
                 );
             }
         }
-        // A live row's set survives; one two retired rows shared does not.
-        assert!(
-            sets.values().any(|(refs, owners)| refs > owners) == claude,
-            "{source:?}"
-        );
+        // Each retired set loses all of its references.
+        assert!(sets.values().all(|(refs, owners)| refs == owners));
         assert!(
             sets.values().any(|(_, owners)| *owners == 2) == claude,
             "{source:?}"
