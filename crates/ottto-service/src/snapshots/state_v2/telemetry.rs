@@ -1324,7 +1324,7 @@ mod ops_tests {
                     "codex",
                     || {
                         let _hydrate = stage_memory::interval(stage_memory::Stage::Hydrate);
-                        ScanIndex::load_inner(session.path(), Some(SnapshotSource::Codex)).unwrap()
+                        ScanIndex::load_inner(session.path()).unwrap()
                     },
                     |_| false,
                 )
@@ -1476,7 +1476,7 @@ mod ops_tests {
             let result = crate::local_resource_diagnostics::source_prepare(
                 source.api_slug(),
                 || {
-                    let index = ScanIndex::load_inner(&path(source), Some(source)).unwrap();
+                    let index = ScanIndex::load_inner(&path(source)).unwrap();
                     assert!(!pass_is_clear(Some(source)), "a started pass");
                     if fail {
                         anyhow::bail!("synthetic progress failure");
