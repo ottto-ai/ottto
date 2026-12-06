@@ -1182,6 +1182,26 @@ fn record_headers(
 }
 
 fn read_value(conn: &Connection, h: &Header, out: &mut dyn Write) -> Result<()> {
+    let (stored, expanded) = verified_value(conn, h)?;
+    drop(expanded);
+    out.write_all(&stored)?;
+    super::telemetry::decoded(1, 0, 0);
+    Ok(())
+}
+/// `read_value`'s checks, moving the verified buffer out instead of copying
+/// it. The bytes never exceed the row's cap: a control value is bounded by
+/// `read_piece`, a record by its checked header length.
+fn read_owned(conn: &Connection, h: &Header) -> Result<ValueRead> {
+    let read = match verified_value(conn, h)? {
+        (_, Some(expanded)) => ValueRead::Expanded(expanded),
+        (stored, None) => ValueRead::Stored(stored),
+    };
+    super::telemetry::decoded(1, 0, 0);
+    Ok(read)
+}
+/// The row's stored bytes after every shape, length and digest check, with
+/// the expansion the digest check hashed, if it expanded one.
+fn verified_value(conn: &Connection, h: &Header) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     ensure!(h.len <= value_cap(&h.key), "state_v2_value_shape");
     if let RowKey::Meta(name) = &h.key {
         let bytes = read_piece(conn, h, 0)?;
@@ -1189,9 +1209,7 @@ fn read_value(conn: &Connection, h: &Header, out: &mut dyn Write) -> Result<()> 
             control_checksum(name, h.value_version, &bytes) == h.row_checksum,
             "state_v2_control_checksum"
         );
-        out.write_all(&bytes)?;
-        super::telemetry::decoded(1, 0, 0);
-        return Ok(());
+        return Ok((bytes, None));
     }
     // Every Header is verified when it is read or built; the value stays bound
     // to it by the length and digest checks below.
@@ -1199,7 +1217,8 @@ fn read_value(conn: &Connection, h: &Header, out: &mut dyn Write) -> Result<()> 
         row_checksum(h).is_ok_and(|c| c == h.row_checksum),
         "state_v2_row_checksum"
     );
-    let mut stored = Vec::new();
+    // One allocation at the checked header length; parts never grow it.
+    let mut stored = Vec::with_capacity(h.len as usize);
     let mut len = 0_u64;
     let mut consume = |bytes: &[u8]| -> Result<()> {
         len = len
@@ -1245,13 +1264,16 @@ fn read_value(conn: &Connection, h: &Header, out: &mut dyn Write) -> Result<()> 
         }
         ensure!(part == h.parts, "state_v2_missing_parts");
     }
-    ensure!(
-        len == h.len && codec::stored_digest(&h.key, h.value_version, &stored)? == h.digest,
-        "state_v2_value_digest"
-    );
-    out.write_all(&stored)?;
-    super::telemetry::decoded(1, 0, 0);
-    Ok(())
+    // The length is checked first; the digest's expansion can still err.
+    let verified = if len == h.len {
+        Some(codec::verified_digest(&h.key, h.value_version, &stored)?)
+    } else {
+        None
+    };
+    let Some((_, expanded)) = verified.filter(|(digest, _)| *digest == h.digest) else {
+        bail!("state_v2_value_digest")
+    };
+    Ok((stored, expanded))
 }
 
 /// The semantic encoder owns path classification, including paths inside raw
@@ -1535,6 +1557,9 @@ impl Transaction for Txn<'_> {
     }
     fn read_value(&mut self, h: &Header, out: &mut dyn Write) -> Result<()> {
         read_value(self.store.conn()?, h, out)
+    }
+    fn read_owned(&mut self, h: &Header) -> Result<ValueRead> {
+        read_owned(self.store.conn()?, h)
     }
     fn put(&mut self, row: RowInput<'_>) -> Result<Header> {
         ensure!(self.write && !self.failed, "state_v2_transaction_refused");
