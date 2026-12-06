@@ -55,8 +55,14 @@ service uses the per-user launchd label `net.ottto.service`, the same label
 as the app, and runs:
 
 ```bash
-ottto-service serve --socket "$HOME/Library/Application Support/Ottto/ottto-service.sock"
+ottto-service serve
 ```
+
+The service and CLI compute the same per-user socket. If an older formula
+registered an absolute socket path that exceeds macOS's byte limit, upgrade the
+formula and restart its service to regenerate the job. When using the Mac app,
+update the app and daemon together. An explicit `--socket` or
+`OTTTO_SERVICE_SOCKET` remains literal and must fit macOS's socket address.
 
 On a Mac without the app, use Homebrew to manage that service:
 

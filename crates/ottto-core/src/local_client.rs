@@ -1,3 +1,8 @@
+#[cfg(target_os = "macos")]
+mod daemon_peer;
+#[cfg(target_os = "macos")]
+pub mod darwin_socket_path;
+
 use crate::{OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV};
 use anyhow::{Context, Result};
 use ottto_protocol::{LocalControlRequest, LocalControlResponse};
@@ -189,14 +194,31 @@ pub fn default_socket_path() -> PathBuf {
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Ottto")
-            .join(OTTTO_SERVICE_SOCKET_NAME);
+        return socket_path_for_home(std::path::Path::new(&home));
     }
-
     std::env::temp_dir().join(OTTTO_SERVICE_SOCKET_NAME)
+}
+
+/// Normal computed socket path, shared by launchd registration and clients.
+pub fn socket_path_for_home(home: &std::path::Path) -> PathBuf {
+    socket_path_for_scope(
+        home,
+        std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+}
+
+pub fn socket_path_for_scope(home: &std::path::Path, state: Option<&std::path::Path>) -> PathBuf {
+    #[cfg(not(target_os = "macos"))]
+    let _ = state;
+    let legacy = home
+        .join("Library/Application Support/Ottto")
+        .join(OTTTO_SERVICE_SOCKET_NAME);
+    #[cfg(target_os = "macos")]
+    return darwin_socket_path::select(legacy, state);
+    #[cfg(not(target_os = "macos"))]
+    legacy
 }
 
 #[cfg(unix)]
@@ -226,6 +248,11 @@ pub fn request_unix_socket_with_timeout(
     let mut stream = UnixStream::connect(path)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
+    #[cfg(target_os = "macos")]
+    darwin_socket_path::check(path, false)
+        .and_then(|()| daemon_peer::verify(&stream))
+        .context("verify daemon identity before writing request")
+        .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
 
     // Once connected, every remaining step (timeout setup, write, read, parse)
     // is a transport failure: the daemon is alive, so a read timeout means it is
@@ -306,6 +333,11 @@ fn request_unix_socket_until_retrying(
     let mut stream: UnixStream = connect_until_accepting(path, deadline, refused_retry)
         .with_context(|| format!("connect socket {}", path.display()))
         .map_err(LocalRequestError::Connect)?;
+    #[cfg(target_os = "macos")]
+    darwin_socket_path::check(path, false)
+        .and_then(|()| daemon_peer::verify(&stream))
+        .context("verify daemon identity before writing request")
+        .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
     let retryable = |kind: ErrorKind| {
         matches!(
             kind,
