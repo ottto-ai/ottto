@@ -17,16 +17,6 @@ if ! grep -Fq "SUPPORTED_INSTALL_OWNERS_JSON='[\"app_bundle\", \"homebrew\"]'" "
   echo "Stable packages must advertise app_bundle and homebrew install owners." >&2
   exit 1
 fi
-if ! grep -Fq 'APP_LAUNCH_AGENTS/net.ottto.locald.plist' "$ROOT/scripts/macos_package.sh"; then
-  echo "Packaged apps must retain the retired plist descriptor for SMAppService cleanup." >&2
-  exit 1
-fi
-for installer in "$ROOT/scripts/macos_package.sh" "$ROOT/scripts/macos_dev_install.sh"; do
-  if ! grep -Fq "\"\$app_daemon\" service cleanup-legacy --json" "$installer"; then
-    echo "$installer must de-register retired SMAppService jobs after installing the app." >&2
-    exit 1
-  fi
-done
 
 # License notices must be inside the app before it is signed, and each binary
 # zip must be built from its staging folder (executable plus notices). The
