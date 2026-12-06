@@ -744,10 +744,7 @@ impl OwnedSourceScan {
             index
                 .withheld_memo
                 .retain_held(&index.claude_account_deferred_holds);
-            stage_memory::gauge(
-                Gauge::ClaudeCensusHashes,
-                index.claude_request_census.hash_total() as u64,
-            );
+            index.claude_request_census.record_stage_hashes();
         }
         index.activate_quarantine_witness(source);
         let backfill_window_days = effective_backfill_window_days(requested_backfill_window_days);
@@ -761,9 +758,12 @@ impl OwnedSourceScan {
                 },
             );
             metadata.scope_created_thread_census(index, roots);
-            let d = &metadata.local_diagnostics;
-            stage_memory::gauge(Gauge::CodexSidecarRetainedBytes, d.sidecar_facts_heap_bytes);
-            stage_memory::gauge(Gauge::CodexSidecarReloadBytes, d.sidecar_reload_heap_bytes);
+            metadata.record_stage_fields(
+                index
+                    .traversal
+                    .as_ref()
+                    .map_or(0, |traversal| traversal.codex_rollout_paths.len()),
+            );
             metadata
         } else {
             CodexTitleMetadata::default()

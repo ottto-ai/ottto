@@ -6,6 +6,7 @@
 //! A page COMMIT is the receipt: a crash before it re-offers the exact body,
 //! and once it is durable the graph may settle against it.
 use super::*;
+use crate::local_resource_diagnostics::stage_memory;
 use crate::snapshots::claude_request_identity::{AcceptedSession, IdentityScope};
 use crate::snapshots::{ProgressMarker, ProgressPage, ProgressPoint, ProgressRead};
 
@@ -43,12 +44,19 @@ impl SnapshotUploadProgress {
         if !crate::snapshots::state_v2_growth_retention_active(index) {
             return Err(crate::snapshots::state_v2::Hold::ReloadRequired.into());
         }
+        // The prepare's `progress` stage is the lock and read; a first
+        // import and its commit are `progress_import`, after it.
+        let read_stage = stage_memory::interval(stage_memory::Stage::Progress);
         let owner = SnapshotProgressLock::acquire(path)?.for_v2(path);
         let read = crate::snapshots::read_progress_rows(index_path, &owner)?;
         let mut progress = if read.ledger.is_none() && read.marker.is_none() {
+            drop(read_stage);
+            let _import = stage_memory::interval(stage_memory::Stage::ProgressImport);
             Self::init_rows(index, index_path, &owner, namespace, &witness)?
         } else {
-            Self::from_rows(read, namespace, &witness)?
+            let progress = Self::from_rows(read, namespace, &witness)?;
+            drop(read_stage);
+            progress
         };
         progress.finish_load(witness);
         Ok(progress)

@@ -168,6 +168,7 @@ impl ContinuationFixture {
             backfill_state: Default::default(),
             backfill_pending: false,
             scan: None,
+            state_v2_pass: Default::default(),
             walk_idle_pass: None,
         }
     }

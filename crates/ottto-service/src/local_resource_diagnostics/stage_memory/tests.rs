@@ -30,14 +30,17 @@ fn consecutive_sources_report_only_their_own_stages() {
         prepare(SnapshotSource::ClaudeCode, || {
             drop(interval(Stage::RpcStatus));
             let _hydrate = interval(Stage::Hydrate);
-            gauge(Gauge::ClaudeCensusHashes, 7);
+            adapter_count("claude_census_hashes", 7);
         });
         prepare(SnapshotSource::Codex, || {
             drop(interval(Stage::RpcStatus));
             let _scan_setup = interval(Stage::ScanSetup);
             drop(interval(Stage::Select));
-            gauge(Gauge::CodexSidecarReloadBytes, 11);
-            gauge(Gauge::CodexSidecarReloadBytes, 5);
+            adapter_count("codex_sidecar_reload_heap_bytes", 11);
+            adapter_count("codex_sidecar_reload_heap_bytes", 5);
+            adapter_label("codex_sidecar_reload_cause", "stamp_changed");
+            gauges([(Gauge::StatusHomes, 2), (Gauge::ScanRoots, 3)]);
+            gauge_with(Gauge::DecoderContextBytes, || 9);
         });
         prepare(SnapshotSource::Pi, || drop(interval(Stage::RpcStatus)));
     });
@@ -52,14 +55,25 @@ fn consecutive_sources_report_only_their_own_stages() {
     assert_eq!(stages(rows[1]), ["rpc_status", "scan_setup", "select"]);
     assert_eq!(stages(rows[2]), ["rpc_status"]);
     assert_eq!(
-        rows[0]["counts"]["stage_gauges"],
+        rows[0]["counts"]["stage_adapter"],
         json!({"claude_census_hashes": 7})
+    );
+    assert!(rows[0]["counts"].get("stage_gauges").is_none());
+    assert_eq!(
+        rows[1]["counts"]["stage_adapter"],
+        json!({
+            "codex_sidecar_reload_heap_bytes": 11,
+            "codex_sidecar_reload_cause": "stamp_changed",
+        })
     );
     assert_eq!(
         rows[1]["counts"]["stage_gauges"],
-        json!({"codex_sidecar_reload_heap_bytes": 11})
+        json!({"status_homes": 2, "scan_roots": 3, "decoder_context_high_water_bytes": 9})
     );
-    assert!(rows[2]["counts"].get("stage_gauges").is_none());
+    for row in [rows[0], rows[2]] {
+        assert!(row["counts"].get("stage_gauges").is_none());
+    }
+    assert!(rows[2]["counts"].get("stage_adapter").is_none());
     let select = &rows[1]["counts"]["stage_memory"]["select"];
     assert_eq!(select["within"], "scan_setup");
     for row in &rows {
@@ -74,7 +88,7 @@ fn consecutive_sources_report_only_their_own_stages() {
             }
         }
     }
-    assert_eq!(source_or(None), None);
+    assert_eq!(source(), None);
 }
 
 /// [behaviour] A skipped, refused or failed prepare reports only the stages
@@ -89,7 +103,7 @@ fn early_exits_close_the_scope_and_leave_nothing_stale() {
         assert!(skipped.is_none());
         let refused = prepare(SnapshotSource::ClaudeCode, || {
             let _hydrate = interval(Stage::Hydrate);
-            checkpoint(Checkpoint::HydrateRouteEntry);
+            checkpoint(Checkpoint::HydrateRouteEntry, StateV2Memory::default());
             Err::<(), _>(anyhow::anyhow!("synthetic refusal"))
         });
         assert!(refused.is_err());
@@ -97,17 +111,19 @@ fn early_exits_close_the_scope_and_leave_nothing_stale() {
             prepare(SnapshotSource::Pi, || {
                 let _claims = interval(Stage::Claims);
                 gauge(Gauge::LedgerBytes, 5);
-                checkpoint(Checkpoint::HydrateExit);
+                checkpoint(Checkpoint::HydrateExit, StateV2Memory::default());
                 panic!("synthetic prepare failure");
             })
         });
         assert!(unwound.is_err());
         pass_ended(SnapshotSource::Pi.api_slug());
-        assert_eq!(source_or(None), None);
-        // Outside a scope nothing is recorded or kept for the next one.
-        assert!(interval(Stage::Select).is_none());
+        assert_eq!(source(), None);
+        // Outside a scope nothing is recorded, computed or kept for the next one.
+        assert!(!active() && interval(Stage::Select).is_none());
         gauge(Gauge::SelectedFiles, 3);
-        checkpoint(Checkpoint::HydrateExit);
+        gauge_with(Gauge::DecoderContextBytes, || unreachable!("no open scope"));
+        adapter_count("claude_census_hashes", 3);
+        checkpoint(Checkpoint::HydrateExit, StateV2Memory::default());
         prepare(SnapshotSource::Pi, || ());
     });
     let rows = prepare_rows(&rows);
@@ -129,23 +145,62 @@ fn early_exits_close_the_scope_and_leave_nothing_stale() {
 /// innermost route tag; a route tag ends with its guard.
 #[test]
 fn events_take_the_prepare_source_then_the_route() {
-    assert_eq!(source_or(None), None);
+    assert_eq!(source(), None);
     let codex = route(SnapshotSource::Codex);
-    assert_eq!(source_or(None), Some(SnapshotSource::Codex));
+    assert_eq!(source(), Some(SnapshotSource::Codex));
     {
         let _pi = route(SnapshotSource::Pi);
-        assert_eq!(source_or(None), Some(SnapshotSource::Pi));
+        assert_eq!(source(), Some(SnapshotSource::Pi));
         let _scope = open(SnapshotSource::ClaudeCode);
-        assert_eq!(
-            source_or(Some(SnapshotSource::Pi)),
-            Some(SnapshotSource::ClaudeCode)
-        );
+        assert_eq!(source(), Some(SnapshotSource::ClaudeCode));
     }
-    assert_eq!(source_or(None), Some(SnapshotSource::Codex));
-    assert_eq!(
-        source_or(Some(SnapshotSource::Pi)),
-        Some(SnapshotSource::Pi)
-    );
+    assert_eq!(source(), Some(SnapshotSource::Codex));
     drop(codex);
-    assert_eq!(source_or(None), None);
+    assert_eq!(source(), None);
+}
+
+/// [behaviour] A top-level stage started while another is still open names
+/// it as `within` and hands it back when it ends; a stage interval that
+/// straddles a sampler tick covers at most its own wall time; adapter fields
+/// beyond the fixed slots are not recorded.
+#[test]
+fn overlapping_stages_and_coverage_are_bounded() {
+    let (_, rows) = capture(|| {
+        prepare(SnapshotSource::Codex, || {
+            let progress = interval(Stage::Progress);
+            drop(interval(Stage::ProgressImport));
+            drop(interval(Stage::Select));
+            drop(progress);
+            // Two equal intervals, one claiming three 50 ms ticks: without
+            // the cap the stage would read fully covered.
+            for covered_us in [150_000, 0] {
+                let mark = mark(Stage::IndexClone).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                mark.record(footprint::Span {
+                    samples: covered_us / 50_000,
+                    covered_us,
+                    ..Default::default()
+                });
+            }
+            for name in ["a", "b", "c", "d", "e", "f", "g"] {
+                adapter_count(name, 1);
+            }
+        });
+    });
+    let rows = prepare_rows(&rows);
+    let stages = &rows[0]["counts"]["stage_memory"];
+    assert_eq!(stages["progress_import"]["within"], "progress");
+    assert_eq!(stages["select"]["within"], "progress");
+    assert!(stages["progress"].get("within").is_none());
+    let clone = &stages["index_clone"];
+    assert_eq!(clone["intervals"], 2);
+    assert!(clone["wall_us"].as_u64().unwrap() < 150_000);
+    assert!(clone["coverage_pct"].as_u64().unwrap() < 100, "{clone}");
+    assert_eq!(
+        rows[0]["counts"]["stage_adapter"]
+            .as_object()
+            .unwrap()
+            .len(),
+        ADAPTER_FIELDS
+    );
 }

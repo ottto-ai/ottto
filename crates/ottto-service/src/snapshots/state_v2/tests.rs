@@ -949,6 +949,7 @@ fn growth_retention_follows_runtime_custody_through_clones_subsets_and_baselines
     let v1_bytes = serde_json::to_vec(&committed).unwrap();
     committed.v2_mut().persistence_v2 = Some(Arc::new(Runtime {
         active: true,
+        source: crate::snapshots::SnapshotSource::ClaudeCode,
         session: std::sync::Mutex::new(None),
     }));
     assert!(state_v2_growth_retention_active(&committed));
@@ -2328,6 +2329,7 @@ fn serial_scan_propagates_maintenance_refusal_without_consuming_custody() {
         .insert("synthetic-private-path".into());
     let route = std::sync::Arc::new(Runtime {
         active: true,
+        source: crate::snapshots::SnapshotSource::ClaudeCode,
         session: std::sync::Mutex::new(None),
     });
     index.v2_mut().persistence_v2 = Some(route.clone());

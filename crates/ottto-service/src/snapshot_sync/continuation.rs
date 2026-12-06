@@ -1729,5 +1729,6 @@ pub(super) fn prepare_continuation_source(
         backfill_state,
         backfill_pending: false,
         scan: Some(scan),
+        state_v2_pass: Default::default(),
     }))
 }

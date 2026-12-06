@@ -1169,6 +1169,7 @@ pub(super) fn finish_sync_source(
         backfill_state,
         backfill_pending,
         scan: _,
+        state_v2_pass: _,
     } = preparation;
     let cache_full_replacement = cache_full_replacement_negotiated(source, &activity_hint);
     let scan_agent_status_collection =

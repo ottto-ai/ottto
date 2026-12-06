@@ -804,11 +804,14 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
                 self.daemon.codex_versions.clone(),
             ))
         });
-        let v2_active = crate::snapshots::state_v2_growth_retention_active(&completed.1);
+        // A state-v2 pass's owner leaves the frame to consume its plateau
+        // once, at finish; otherwise the dropped frame retires it.
+        let v2 = crate::snapshots::state_v2_growth_retention_active(&completed.1)
+            .then(|| std::mem::take(&mut completed.0.state_v2_pass));
         let exposure = completed.1.refusal_exposure;
         let finished = crate::local_resource_diagnostics::source_finish_with_refusals(
             source.api_slug(),
-            v2_active,
+            v2,
             exposure,
             || self.finish_completed(completed),
         );
