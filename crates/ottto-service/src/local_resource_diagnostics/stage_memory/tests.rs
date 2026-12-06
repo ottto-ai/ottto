@@ -103,7 +103,7 @@ fn early_exits_close_the_scope_and_leave_nothing_stale() {
         assert!(skipped.is_none());
         let refused = prepare(SnapshotSource::ClaudeCode, || {
             let _hydrate = interval(Stage::Hydrate);
-            checkpoint(Checkpoint::HydrateRouteEntry, StateV2Memory::default());
+            checkpoint(Checkpoint::RouteEntry, StateV2Memory::default());
             Err::<(), _>(anyhow::anyhow!("synthetic refusal"))
         });
         assert!(refused.is_err());
@@ -111,7 +111,7 @@ fn early_exits_close_the_scope_and_leave_nothing_stale() {
             prepare(SnapshotSource::Pi, || {
                 let _claims = interval(Stage::Claims);
                 gauge(Gauge::LedgerBytes, 5);
-                checkpoint(Checkpoint::HydrateExit, StateV2Memory::default());
+                checkpoint(Checkpoint::Exit, StateV2Memory::default());
                 panic!("synthetic prepare failure");
             })
         });
@@ -123,7 +123,7 @@ fn early_exits_close_the_scope_and_leave_nothing_stale() {
         gauge(Gauge::SelectedFiles, 3);
         gauge_with(Gauge::DecoderContextBytes, || unreachable!("no open scope"));
         adapter_count("claude_census_hashes", 3);
-        checkpoint(Checkpoint::HydrateExit, StateV2Memory::default());
+        checkpoint(Checkpoint::Exit, StateV2Memory::default());
         prepare(SnapshotSource::Pi, || ());
     });
     let rows = prepare_rows(&rows);

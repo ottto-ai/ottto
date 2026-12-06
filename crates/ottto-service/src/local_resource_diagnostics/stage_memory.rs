@@ -63,27 +63,27 @@ impl Stage {
 /// Fixed instant checkpoints: the state-v2 hydrate boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Checkpoint {
-    HydrateRouteEntry,
-    HydrateAfterCatalogue,
-    HydrateAfterMisc,
-    HydrateAfterFiles,
-    HydrateAfterAccounts,
-    HydrateAfterDecode,
-    HydrateAfterBaseline,
-    HydrateExit,
+    RouteEntry,
+    AfterCatalogue,
+    AfterMisc,
+    AfterFiles,
+    AfterAccounts,
+    AfterDecode,
+    AfterBaseline,
+    Exit,
 }
 const CHECKPOINTS: usize = 8;
 impl Checkpoint {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::HydrateRouteEntry => "hydrate_route_entry",
-            Self::HydrateAfterCatalogue => "hydrate_after_catalogue",
-            Self::HydrateAfterMisc => "hydrate_after_misc",
-            Self::HydrateAfterFiles => "hydrate_after_files",
-            Self::HydrateAfterAccounts => "hydrate_after_accounts",
-            Self::HydrateAfterDecode => "hydrate_after_decode",
-            Self::HydrateAfterBaseline => "hydrate_after_baseline",
-            Self::HydrateExit => "hydrate_exit",
+            Self::RouteEntry => "hydrate_route_entry",
+            Self::AfterCatalogue => "hydrate_after_catalogue",
+            Self::AfterMisc => "hydrate_after_misc",
+            Self::AfterFiles => "hydrate_after_files",
+            Self::AfterAccounts => "hydrate_after_accounts",
+            Self::AfterDecode => "hydrate_after_decode",
+            Self::AfterBaseline => "hydrate_after_baseline",
+            Self::Exit => "hydrate_exit",
         }
     }
 }
@@ -161,14 +161,14 @@ const ALL_GAUGES: [Gauge; GAUGES] = [
     Gauge::ScanRoots,
 ];
 const ALL_CHECKPOINTS: [Checkpoint; CHECKPOINTS] = [
-    Checkpoint::HydrateRouteEntry,
-    Checkpoint::HydrateAfterCatalogue,
-    Checkpoint::HydrateAfterMisc,
-    Checkpoint::HydrateAfterFiles,
-    Checkpoint::HydrateAfterAccounts,
-    Checkpoint::HydrateAfterDecode,
-    Checkpoint::HydrateAfterBaseline,
-    Checkpoint::HydrateExit,
+    Checkpoint::RouteEntry,
+    Checkpoint::AfterCatalogue,
+    Checkpoint::AfterMisc,
+    Checkpoint::AfterFiles,
+    Checkpoint::AfterAccounts,
+    Checkpoint::AfterDecode,
+    Checkpoint::AfterBaseline,
+    Checkpoint::Exit,
 ];
 
 /// One stage's measurements. A stage reached more than once keeps its first
@@ -218,11 +218,11 @@ impl Row {
         // A short interval that straddles one shared tick covers at most
         // its own duration.
         row.covered_us = row.covered_us.saturating_add(span.covered_us.min(wall));
-        row.coverage_pct = if row.wall_us == 0 {
-            0
-        } else {
-            (row.covered_us.saturating_mul(100) / row.wall_us).min(100)
-        };
+        row.coverage_pct = row
+            .covered_us
+            .saturating_mul(100)
+            .checked_div(row.wall_us)
+            .map_or(0, |pct| pct.min(100));
         row.intervals = row.intervals.saturating_add(1);
         row
     }
