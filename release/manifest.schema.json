@@ -60,6 +60,12 @@
       "description": "User-facing What's new notes rendered by the macOS Updates screen and Sparkle appcast. Stable releases require a non-empty string at publish time; non-stable channels may omit it or set null.",
       "type": ["string", "null"]
     },
+    "companion_profile_sha256": {
+      "description": "SHA-256 of Contents/embedded.provisionprofile in the signed app shipped in the DMG. Omitted when the file is absent.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
     "min_supported_version": {
       "type": "string",
       "minLength": 1

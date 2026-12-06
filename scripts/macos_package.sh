@@ -744,11 +744,24 @@ LAUNCH_SMOKE_EVIDENCE="$OUTPUT_DIR/packaged-app-launch-smoke.json"
   --wait-seconds "${OTTTO_MACOS_LAUNCH_SMOKE_WAIT_SECONDS:-10}" \
   --output "$LAUNCH_SMOKE_EVIDENCE"
 
+sha256_file() {
+  shasum -a 256 < "$1" | awk '{print $1}'
+}
+
 APP_DMG="$OUTPUT_DIR/Ottto-macos-$ARCH.dmg"
 DMG_STAGING="$OUTPUT_DIR/dmg-staging"
 rm -rf "$DMG_STAGING"
 mkdir -p "$DMG_STAGING"
 ditto "$APP_BUNDLE" "$DMG_STAGING/Ottto.app"
+embedded_profile="$DMG_STAGING/Ottto.app/Contents/embedded.provisionprofile"
+companion_profile_sha256=""
+if [[ -L "$embedded_profile" ]] || { [[ -e "$embedded_profile" ]] && [[ ! -f "$embedded_profile" ]]; }; then
+  echo "Embedded provisioning profile is not a regular file; refusing to package." >&2
+  exit 1
+fi
+if [[ -f "$embedded_profile" ]]; then
+  companion_profile_sha256="$(sha256_file "$embedded_profile")"
+fi
 ln -s /Applications "$DMG_STAGING/Applications"
 # -mode: the volume root otherwise takes the staging folder's mode (0700 under umask 077).
 hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -mode 0755 -ov -format UDZO "$APP_DMG" >/dev/null
@@ -775,10 +788,6 @@ if [[ "$ARCH" != "arm64" ]]; then
 fi
 "$ROOT/scripts/cyclonedx_sbom.sh" --output "$SBOM_PATH" --version "$VERSION" \
   --sparkle-version "$sparkle_version" --sparkle-revision "$sparkle_revision" >/dev/null
-
-sha256_file() {
-  shasum -a 256 "$1" | awk '{print $1}'
-}
 
 gatekeeper_assessment_type() {
   local kind="$1"
@@ -829,6 +838,7 @@ jq -n \
   --arg app_url "$ARTIFACT_BASE_URL/$(basename "$APP_DMG")" \
   --arg app_verification_path "$(basename "$APP_BUNDLE")" \
   --arg app_sha "$APP_SHA" \
+  --arg companion_profile_sha256 "$companion_profile_sha256" \
   --arg cli_path "ottto" \
   --arg cli_url "$ARTIFACT_BASE_URL/$(basename "$CLI_ZIP")" \
   --arg cli_sha "$CLI_SHA" \
@@ -996,7 +1006,9 @@ jq -n \
         gatekeeper_assessed: $daemon_gatekeeper
       }
     ]
-  }' > "$OUTPUT_DIR/release-manifest.json"
+  } + (if $companion_profile_sha256 == "" then {} else {
+    companion_profile_sha256: $companion_profile_sha256
+  } end)' > "$OUTPUT_DIR/release-manifest.json"
 
 INSTALLER_SCRIPT="$OUTPUT_DIR/install-macos-dev.sh"
 cat > "$INSTALLER_SCRIPT" <<'INSTALLER'
