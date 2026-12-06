@@ -28,7 +28,9 @@ Codex, finds every sealed start unchanged.
 
 With --rollback-open, run only the target's ignored rollback fixture writer
 and the previous release's native Claude load on a copy of that fixture.
-This requires a target that implements the fixture writer.
+Dispatch it with the full SHA of a target that implements the fixture writer:
+  gh workflow run previous-release-carry.yml -f target="$TARGET_SHA" -f previous="$PREVIOUS_SHA" -f rollback_open=true
+This mode skips the ordinary carry. Dispatch the ordinary carry separately.
 
 The previous release is a commit of this repository, given by full SHA; its
 signed build is macOS-only, so this builds the same commit's source.
@@ -977,6 +979,8 @@ mod previous_release_rollback_open {
         assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
         assert!(index.v2().persistence_v2.is_some());
         assert!(index.decode_holds.is_empty());
+        assert_eq!(super::scan_index_load_drops_for_test(), Default::default());
+        assert!(super::scan_index_containment_lines_for_test().is_empty());
         assert!(index.claude_usage_family_witnesses.is_empty());
         assert!(index.claude_usage_authority_quarantine.is_empty());
         let file_stamps: BTreeMap<_, _> = index
@@ -1076,9 +1080,11 @@ def run(args, **kwargs):
     return result
 
 
-def cargo_test(tree, name, env, markers, count=1, ignored=False, exact=False):
+def cargo_test(tree, name, env, markers, count=1, ignored=False, exact=False, *,
+               captured_marker=None):
+    output_flag = "--show-output" if captured_marker is not None else "--nocapture"
     args = ["cargo", "test", "-p", "ottto-service", "--lib", "--locked", name,
-            "--", "--nocapture", "--test-threads=1"]
+            "--", output_flag, "--test-threads=1"]
     if ignored:
         args.append("--ignored")
     if exact:
@@ -1090,6 +1096,13 @@ def cargo_test(tree, name, env, markers, count=1, ignored=False, exact=False):
     for marker in markers:
         if marker not in result.stdout:
             raise RuntimeError(f"{name}: marker {marker} missing")
+    if captured_marker is not None:
+        # libtest labels captured output with the exact test name and lists
+        # successful tests after those sections.
+        _, header, output = result.stdout.partition(f"\n---- {name} stdout ----\n")
+        output, footer, _ = output.rpartition("\nsuccesses:\n")
+        if not (header and footer and output.splitlines().count(captured_marker) == 1):
+            raise RuntimeError(f"{name}: expected one {captured_marker} line in test output")
     return result.stdout
 
 
@@ -1145,7 +1158,7 @@ def rollback_open(repo, root, previous):
     try:
         cargo_test(repo, ROLLBACK_OPEN_WRITER,
                    dict(os.environ, OTTTO_ROLLBACK_OPEN_DIR=str(fixture)),
-                   ["ROLLBACK_OPEN_FIXTURE_WRITTEN"], ignored=True, exact=True)
+                   [], ignored=True, exact=True, captured_marker="ROLLBACK_OPEN_FIXTURE_WRITTEN")
     except RuntimeError as error:
         raise RuntimeError("--rollback-open requires the target to provide and run the ignored "
                            f"fixture writer {ROLLBACK_OPEN_WRITER}: {error}") from error
@@ -1188,7 +1201,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="previous-release-carry-", dir=temp) as tmp:
         root = Path(tmp).resolve()
         if args.rollback_open:
-            print("rollback open: running the fixture and open probe only", flush=True)
+            print("rollback open: skipping ordinary carry and running the fixture and open probe",
+                  flush=True)
             rollback_open(repo, root, args.previous)
             return
         progress = root / "progress"

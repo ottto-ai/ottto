@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Synthetic checks of the previous-release carry rules. Never builds or runs
 the daemon: the rows and decisions below stand in for a probe report."""
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,7 +18,7 @@ from previous_release_carry import (BEGIN_PASS_SOURCE_ONLY, BEGIN_PASS_WITH_INDE
                                     REVISION_FRAGMENT_OWNER, ROLLBACK_OPEN_INDEX,
                                     ROLLBACK_OPEN_TEST, ROLLBACK_OPEN_WRITER, SNAPSHOTS,
                                     SOURCE_LOAD, check_per_file_report,
-                                    code_only, decode_head, per_file_probe,
+                                    code_only, decode_head, main, per_file_probe,
                                     progress_probe, rollback_open, rollback_open_probe)
 
 FILE = "/synthetic/projects/rich.jsonl"
@@ -422,6 +426,52 @@ class RollbackOpen(unittest.TestCase):
     load_signature = ("pub(crate) fn load_for_snapshot_source_with_origin(\n"
                       "    path: &Path,\n    source: SnapshotSource,\n")
     receipt = f"ROLLBACK_OPEN previous={previous} refusals=0"
+    marker = "ROLLBACK_OPEN_FIXTURE_WRITTEN"
+    one_passed = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n"
+    zero_passed = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n"
+    contents = {ROLLBACK_OPEN_INDEX: "fence",
+                Path(str(ROLLBACK_OPEN_INDEX) + ".v2.sqlite"): "db",
+                Path("manifest.json"): "manifest"}
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.old = self.root / "old"
+        write(self.old, SOURCE_LOAD, self.load_signature + ") {}")
+        write(self.old, SNAPSHOTS, "// previous snapshot module\n")
+        for tree in (self.root, self.old):
+            write(tree, "rust-toolchain.toml", '[toolchain]\nchannel = "stable"\n')
+        self.fixture_contents = self.contents.copy()
+        self.writer_output = self.writer_report(self.marker)
+        self.probe_output = self.receipt + "\n" + self.one_passed
+        self.probe_returncode = 0
+        self.archive = self.enterContext(patch("previous_release_carry.archive_previous",
+                                               return_value=self.old))
+        self.subprocess_run = self.enterContext(patch("previous_release_carry.subprocess.run",
+                                                     side_effect=self.cargo_result))
+        self.stdout = self.enterContext(redirect_stdout(StringIO()))
+
+    def writer_report(self, captured):
+        return (f"running 1 test\ntest {ROLLBACK_OPEN_WRITER} ... ok\n\nsuccesses:\n\n"
+                f"---- {ROLLBACK_OPEN_WRITER} stdout ----\n{captured}\n\n"
+                f"successes:\n    {ROLLBACK_OPEN_WRITER}\n\n" + self.one_passed)
+
+    def cargo_result(self, args, *, cwd, env, **kwargs):
+        self.assertEqual(args[:6], ["cargo", "test", "-p", "ottto-service", "--lib", "--locked"])
+        fixture = Path(env["OTTTO_ROLLBACK_OPEN_DIR"])
+        if cwd == self.root:
+            self.assertEqual(args[6:], [ROLLBACK_OPEN_WRITER, "--", "--show-output",
+                                        "--test-threads=1", "--ignored", "--exact"])
+            for path, content in self.fixture_contents.items():
+                write(fixture, path, content)
+            return subprocess.CompletedProcess(args, 0, stdout=self.writer_output)
+        self.assertEqual(cwd, self.old)
+        self.assertEqual(args[6:], [ROLLBACK_OPEN_TEST, "--", "--nocapture",
+                                    "--test-threads=1", "--exact"])
+        self.assertEqual(fixture, self.root / "rollback-copy")
+        for path, content in self.contents.items():
+            self.assertEqual((fixture / path).read_text(), content)
+        self.assertIn(self.receipt, (self.old / SNAPSHOTS).read_text())
+        return subprocess.CompletedProcess(args, self.probe_returncode, stdout=self.probe_output)
 
     def test_probe_binds_both_release_signatures(self):
         for support in ("", "    support_dir: &Path,\n"):
@@ -434,51 +484,97 @@ class RollbackOpen(unittest.TestCase):
                 self.assertIn(ROLLBACK_OPEN_INDEX.as_posix(), probe)
                 self.assertIn(self.receipt, probe)
 
-    @patch("previous_release_carry.cargo_test", side_effect=RuntimeError("0 tests"))
-    @patch("previous_release_carry.archive_previous")
-    def test_missing_writer_fails_before_archiving(self, archive, cargo):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with self.assertRaisesRegex(RuntimeError, "target to provide and run the ignored"):
-                rollback_open(root, root, self.previous)
-        self.assertEqual(cargo.call_args.args[1], ROLLBACK_OPEN_WRITER)
-        self.assertEqual(cargo.call_args.kwargs, {"ignored": True, "exact": True})
-        archive.assert_not_called()
+    def test_probe_requires_one_supported_load_declaration(self):
+        write(self.old, SOURCE_LOAD, "fn another_load() {}\n")
+        with self.assertRaisesRegex(RuntimeError, "has 0 declarations of known signatures"):
+            rollback_open_probe(self.old, self.previous)
 
-    def test_probe_gets_copy_and_must_emit_exact_receipt(self):
-        for output in (self.receipt + "\n", "prefix " + self.receipt + "\n"):
-            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                old = root / "old"
-                write(old, SOURCE_LOAD, self.load_signature + ") {}")
-                write(old, SNAPSHOTS, "// previous snapshot module\n")
-                contents = {ROLLBACK_OPEN_INDEX: "fence",
-                            Path(str(ROLLBACK_OPEN_INDEX) + ".v2.sqlite"): "db",
-                            Path("manifest.json"): "manifest"}
+    def test_zero_writer_tests_fail_before_archiving(self):
+        self.writer_output = self.zero_passed
+        with self.assertRaisesRegex(RuntimeError, "ignored fixture writer .*expected exactly 1"):
+            rollback_open(self.root, self.root, self.previous)
+        self.archive.assert_not_called()
 
-                def cargo(tree, name, env, markers, **options):
-                    fixture = Path(env["OTTTO_ROLLBACK_OPEN_DIR"])
-                    if name == ROLLBACK_OPEN_WRITER:
-                        self.assertEqual(tree, root)
-                        for path, content in contents.items():
-                            write(fixture, path, content)
+    def test_writer_requires_one_standalone_marker_in_its_test_output(self):
+        outputs = {
+            "missing": self.writer_report("wrote fixture"),
+            "duplicate": self.writer_report(f"{self.marker}\n{self.marker}"),
+            "embedded": self.writer_report(f"diagnostic: {self.marker}"),
+            "outside test": f"{self.marker}\n" + self.writer_report("wrote fixture"),
+            "wrong test": self.writer_report(self.marker).replace(
+                f"---- {ROLLBACK_OPEN_WRITER} stdout ----", "---- another_test stdout ----"),
+        }
+        for index, (case, output) in enumerate(outputs.items()):
+            with self.subTest(case=case):
+                scratch = self.root / f"marker-{index}"
+                scratch.mkdir()
+                self.writer_output = output
+                with self.assertRaisesRegex(RuntimeError, f"expected one {self.marker} line"):
+                    rollback_open(self.root, scratch, self.previous)
+        self.archive.assert_not_called()
+
+    def test_writer_requires_nonempty_fixture_files(self):
+        for index, path in enumerate(self.contents):
+            for missing in (True, False):
+                with self.subTest(path=path, missing=missing):
+                    scratch = self.root / f"fixture-{index}-{missing}"
+                    scratch.mkdir()
+                    self.fixture_contents = self.contents.copy()
+                    if missing:
+                        del self.fixture_contents[path]
                     else:
-                        self.assertEqual((tree, name), (old, ROLLBACK_OPEN_TEST))
-                        self.assertTrue(options["exact"])
-                        self.assertEqual(fixture, root / "rollback-copy")
-                        for path, content in contents.items():
-                            self.assertEqual((fixture / path).read_text(), content)
-                        self.assertIn(self.receipt, (old / SNAPSHOTS).read_text())
-                    return output
+                        self.fixture_contents[path] = ""
+                    with self.assertRaisesRegex(RuntimeError, "fixture writer did not leave") as error:
+                        rollback_open(self.root, scratch, self.previous)
+                    self.assertTrue(str(error.exception).endswith(str(path)))
+        self.archive.assert_not_called()
 
-                with (patch("previous_release_carry.cargo_test", side_effect=cargo),
-                      patch("previous_release_carry.archive_previous", return_value=old),
-                      patch("previous_release_carry.channel", return_value="stable")):
-                    if output.startswith("prefix"):
-                        with self.assertRaisesRegex(RuntimeError, "expected one receipt line"):
-                            rollback_open(root, root, self.previous)
-                    else:
-                        rollback_open(root, root, self.previous)
+    def test_probe_gets_copy_and_passes_with_one_receipt(self):
+        rollback_open(self.root, self.root, self.previous)
+        self.archive.assert_called_once_with(self.root, self.root, self.previous)
+        self.assertEqual(self.subprocess_run.call_count, 2)
+
+    def test_zero_probe_tests_fail_even_with_receipt(self):
+        self.probe_output = self.receipt + "\n" + self.zero_passed
+        with self.assertRaisesRegex(RuntimeError, f"{ROLLBACK_OPEN_TEST}: expected exactly 1"):
+            rollback_open(self.root, self.root, self.previous)
+
+    def test_probe_panic_fails_even_with_receipt(self):
+        self.probe_output = self.receipt + "\nthread panicked\ntest result: FAILED.\n"
+        self.probe_returncode = 101
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            rollback_open(self.root, self.root, self.previous)
+        self.assertEqual(error.exception.returncode, 101)
+
+    def assert_invalid_receipt(self, output):
+        self.probe_output = output + self.one_passed
+        with self.assertRaisesRegex(RuntimeError, "expected one receipt line"):
+            rollback_open(self.root, self.root, self.previous)
+
+    def test_probe_receipt_cannot_be_missing(self):
+        self.assert_invalid_receipt("")
+
+    def test_probe_receipt_cannot_be_embedded(self):
+        self.assert_invalid_receipt(f"prefix {self.receipt}\n")
+
+    def test_probe_receipt_cannot_be_duplicated(self):
+        self.assert_invalid_receipt(f"{self.receipt}\n{self.receipt}\n")
+
+    def test_main_rollback_open_skips_ordinary_carry(self):
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "TMPDIR": str(self.root)}
+        args = ["carry", "--previous", self.previous, "--tree", str(self.root), "--rollback-open"]
+        with (patch.dict(os.environ, env, clear=True), patch("sys.argv", args),
+              patch("previous_release_carry.rollback_open") as opened,
+              patch("previous_release_carry.barriers") as ordinary):
+            main()
+        opened.assert_called_once()
+        repo, scratch, previous = opened.call_args.args
+        self.assertEqual((repo, previous), (self.root, self.previous))
+        self.assertEqual(scratch.parent, self.root)
+        ordinary.assert_not_called()
+        self.archive.assert_not_called()
+        self.subprocess_run.assert_not_called()
+        self.assertIn("skipping ordinary carry", self.stdout.getvalue())
 
 
 class Contract(unittest.TestCase):
