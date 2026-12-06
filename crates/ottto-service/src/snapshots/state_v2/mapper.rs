@@ -152,6 +152,18 @@ pub(super) fn bytes(tx: &mut (impl Transaction + ?Sized), h: &Header) -> Result<
     tx.read_value(h, &mut out)?;
     Ok(out.inner)
 }
+/// `codec::expand(&bytes(tx, h)?, value_cap(&h.key))`, without copying a plain
+/// row or expanding a compressed one again after the store's digest check.
+fn expanded(tx: &mut dyn Transaction, h: &Header) -> Result<Vec<u8>> {
+    ensure!(
+        h.value_version == 1 && h.len <= value_cap(&h.key),
+        "state_v2_record_version"
+    );
+    match tx.read_owned(h)? {
+        ValueRead::Expanded(json) => Ok(json),
+        ValueRead::Stored(stored) => codec::expand_owned(stored, value_cap(&h.key)),
+    }
+}
 /// Shared-evidence kinds: (kind, field holding request-set references, class).
 /// Census keeps one set; contributions keep pairs; the others keep maps.
 /// Retired `account_window` and `usage.pending` stay listed so removing their
@@ -223,21 +235,24 @@ struct Projection {
     refs: Vec<RowKey>,
     created: Vec<RowKey>,
 }
+/// Consumes `json`: an unshared row moves through, a shared row's input is
+/// released once parsed.
 fn shared_json(
     tx: &mut dyn Transaction,
     kind: &str,
-    json: &[u8],
+    json: Vec<u8>,
     acquire: bool,
 ) -> Result<Projection> {
     let Some((field, class)) = shared(kind).filter(|_| json.first() == Some(&b'{')) else {
         return Ok(Projection {
-            json: json.to_vec(),
+            json,
             refs: Vec::new(),
             created: Vec::new(),
         });
     };
     let mut root: BTreeMap<String, Box<serde_json::value::RawValue>> =
-        serde_json::from_slice(json)?;
+        serde_json::from_slice(&json)?;
+    drop(json);
     let mut refs = Vec::new();
     let mut created = Vec::new();
     if let Some(raw) = root.get_mut(field) {
@@ -279,14 +294,13 @@ pub(super) fn read<T: DeserializeOwned + Serialize>(
     h: &Header,
     seed: Option<&mut Digests>,
 ) -> Result<T> {
-    let stored = bytes(tx, h)?;
-    let json = codec::expand(&stored, value_cap(&h.key))?;
+    let json = expanded(tx, h)?;
     let kind = match &h.key {
         RowKey::Record { kind, .. } => kind.name(),
         _ => "",
     };
-    let projection = shared_json(tx, kind, &json, false)?;
-    let (value, canonical) = codec::exact_json(&projection.json)?;
+    let projection = shared_json(tx, kind, json, false)?;
+    let (value, canonical) = codec::exact_json_owned(projection.json)?;
     if let Some(seed) = seed {
         // Same bytes and domain as `digest(&value)`, without serializing again.
         use sha2::Digest;
@@ -320,7 +334,7 @@ pub(super) fn put<T: Serialize + ?Sized>(
             return Ok(old.clone());
         }
     }
-    let projection = shared_json(tx, kind, &json, true)?;
+    let projection = shared_json(tx, kind, json, true)?;
     json = projection.json;
     // New shared owners already hold their first reference. Treat that one
     // acquisition as old custody when diffing the final reference multisets.

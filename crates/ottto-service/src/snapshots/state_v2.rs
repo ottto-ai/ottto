@@ -299,9 +299,29 @@ pub(super) struct RowPrefix {
     table: Table,
 }
 
+/// One verified row value, owned by the reader.
+pub(super) enum ValueRead {
+    /// The stored bytes, exactly as `read_value` writes them.
+    Stored(Vec<u8>),
+    /// The store's digest check expanded the stored zstd frame and hashed
+    /// this expansion: exactly `codec::expand(stored, value_cap(key))`.
+    Expanded(Vec<u8>),
+}
 pub(super) trait Transaction {
     fn get(&mut self, key: &RowKey) -> Result<Option<Header>>;
     fn read_value(&mut self, header: &Header, out: &mut dyn Write) -> Result<()>;
+    /// `read_value` into one owned buffer bounded by the row's cap. A store
+    /// may instead return the expansion its digest check verified, so the
+    /// reader neither copies the stored bytes nor expands them again.
+    fn read_owned(&mut self, header: &Header) -> Result<ValueRead> {
+        let mut out = codec::Limited {
+            inner: Vec::new(),
+            len: 0,
+            cap: value_cap(&header.key),
+        };
+        self.read_value(header, &mut out)?;
+        Ok(ValueRead::Stored(out.inner))
+    }
     fn put(&mut self, row: RowInput<'_>) -> Result<Header>;
     fn delete(&mut self, key: &RowKey) -> Result<bool>;
     /// Compare complete admitted bytes, never just a digest. Corruption errs.

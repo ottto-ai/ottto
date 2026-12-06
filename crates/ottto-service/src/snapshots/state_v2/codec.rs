@@ -2,6 +2,7 @@
 use super::*;
 use anyhow::{ensure, Context};
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 pub(super) const MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
@@ -83,19 +84,42 @@ pub(super) fn expand_frame(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
             .map_err(|_| anyhow::anyhow!("state_v2_zstd_reset"))?;
         let mut decoder = zstd::stream::read::Decoder::with_context(bytes, &mut context);
         decoder.window_log_max(cap.next_power_of_two().ilog2().clamp(10, 26))?;
-        let mut out = Vec::new();
+        // Size the output once from a declared size within the bound, so it
+        // never grows through doubled copies. The decode still enforces both.
+        let declared = zstd::zstd_safe::get_frame_content_size(bytes)
+            .ok()
+            .flatten();
+        let mut out = Vec::with_capacity(declared.filter(|n| *n <= cap).unwrap_or(0) as usize);
         decoder.take(cap + 1).read_to_end(&mut out)?;
         ensure!(out.len() as u64 <= cap, "state_v2_value_admission");
         Ok(out)
     })
 }
 pub(super) fn expand(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
+    Ok(expand_borrowed(bytes, cap)?.into_owned())
+}
+/// `expand`, borrowing a plain value instead of copying it.
+fn expand_borrowed(bytes: &[u8], cap: u64) -> Result<Cow<'_, [u8]>> {
     let json = if bytes.starts_with(MAGIC) {
-        expand_frame(bytes, cap)?
+        Cow::Owned(expand_frame(bytes, cap)?)
     } else {
         ensure!(bytes.len() as u64 <= cap, "state_v2_value_admission");
-        bytes.to_vec()
+        Cow::Borrowed(bytes)
     };
+    json_start(&json)?;
+    Ok(json)
+}
+/// `expand`, consuming the stored bytes: a plain value moves, and a frame's
+/// stored bytes are released as soon as it is expanded.
+pub(super) fn expand_owned(bytes: Vec<u8>, cap: u64) -> Result<Vec<u8>> {
+    if bytes.starts_with(MAGIC) {
+        return expand(&bytes, cap);
+    }
+    ensure!(bytes.len() as u64 <= cap, "state_v2_value_admission");
+    json_start(&bytes)?;
+    Ok(bytes)
+}
+fn json_start(json: &[u8]) -> Result<()> {
     ensure!(
         matches!(
             json.iter().copied().find(|b| !b.is_ascii_whitespace()),
@@ -103,7 +127,7 @@ pub(super) fn expand(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
         ),
         "state_v2_value_codec"
     );
-    Ok(json)
+    Ok(())
 }
 pub(super) fn digest(json: &[u8]) -> [u8; 16] {
     use sha2::Digest;
@@ -114,31 +138,58 @@ pub(super) fn digest(json: &[u8]) -> [u8; 16] {
 /// Physical storage also holds opaque raw holds and binary Tail values; only
 /// other rows' zstd frames expand.
 pub(super) fn stored_digest(key: &RowKey, version: u32, bytes: &[u8]) -> Result<[u8; 16]> {
+    Ok(verified_digest(key, version, bytes)?.0)
+}
+/// `stored_digest`, also returning the expansion it hashed, if any: exactly
+/// `expand(bytes, value_cap(key))`, so a reader can decode it without a
+/// second expansion.
+pub(super) fn verified_digest(
+    key: &RowKey,
+    version: u32,
+    bytes: &[u8],
+) -> Result<([u8; 16], Option<Vec<u8>>)> {
     use sha2::Digest;
     let mut h = value_digest_start(version);
     let opaque = matches!(key,RowKey::Record{kind,..} if kind.name().starts_with("raw_hold."))
         || tail::owned(key);
-    if !matches!(key, RowKey::Meta(_)) && !opaque && bytes.starts_with(MAGIC) {
-        h.update(expand(bytes, value_cap(key))?);
+    let expanded = if !matches!(key, RowKey::Meta(_)) && !opaque && bytes.starts_with(MAGIC) {
+        let json = expand(bytes, value_cap(key))?;
+        h.update(&json);
+        Some(json)
     } else {
         h.update(bytes);
-    }
-    Ok(integrity(h))
+        None
+    };
+    Ok((integrity(h), expanded))
 }
 pub(super) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8], cap: u64) -> Result<T> {
-    Ok(exact_json(&expand(bytes, cap)?)?.0)
+    Ok(exact(expand_borrowed(bytes, cap)?)?.0)
 }
 /// `strict_json` plus value equality, sharing one parse of each side. Also
 /// returns the value's compact serialization, which the equality check proved.
 pub(super) fn exact_json<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<(T, Vec<u8>)> {
-    let (value, observed, original, retired) = guarded::<T>(json)?;
-    let canonical = serde_json::to_vec(&value)?;
+    exact(Cow::Borrowed(json))
+}
+/// `exact_json`, consuming the input: it is released before the canonical
+/// re-encode unless a dropped retired leaf makes it the returned seed.
+pub(super) fn exact_json_owned<T: DeserializeOwned + Serialize>(
+    json: Vec<u8>,
+) -> Result<(T, Vec<u8>)> {
+    exact(Cow::Owned(json))
+}
+fn exact<T: DeserializeOwned + Serialize>(json: Cow<'_, [u8]>) -> Result<(T, Vec<u8>)> {
+    let (value, observed, original, retired) = guarded::<T>(&json)?;
+    let len = json.len();
+    // A dropped retired leaf leaves the stored row unlike the value; commit the
+    // seed to the stored bytes so the next save rewrites the row without it.
+    let seed = retired.then_some(json);
+    // Same bytes as `serde_json::to_vec`, sized once from the input.
+    let mut canonical = Vec::with_capacity(len);
+    serde_json::to_writer(&mut canonical, &value)?;
     let restored: serde_json::Value = serde_json::from_slice(&canonical)?;
     key_coverage(&original, &restored, &observed, &mut Vec::new())?;
     ensure!(original == restored, "state_v2_noncanonical_value");
-    // A dropped retired leaf leaves the stored row unlike the value; commit the
-    // seed to the stored bytes so the next save rewrites the row without it.
-    Ok((value, if retired { json.to_vec() } else { canonical }))
+    Ok((value, seed.map_or(canonical, Cow::into_owned)))
 }
 /// Existing v1 deserializers include opaque RawValue and flatten boundaries.
 /// Validate the consumed key coverage too, so those boundaries cannot hide an
