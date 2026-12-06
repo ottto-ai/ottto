@@ -410,8 +410,6 @@ pub use scan_index::entry::ScanIndexEntry;
 use scan_index::serde_lenient::deserialize_lenient_default;
 #[cfg(test)]
 pub use scan_index::snapshot_quarantine_record;
-#[cfg(all(test, unix))]
-use scan_index::PRE_E2_TERMINAL_DEADLINE_CUTOFF;
 use scan_index::{
     claude_terminal_predates_e2, codex_protected_owner,
     initial_claude_usage_authority_failure_count, snapshot_quarantine_deadline_is_bounded_at,
@@ -440,8 +438,6 @@ pub(crate) use upload::finalize::{
 
 #[cfg(test)]
 pub(crate) use sources::claude::census::authority_proof_correction::claude_authority_drops_for_test;
-#[cfg(test)]
-use sources::claude::census::authority_proof_correction::ClaudeEmptyMapAdvance;
 use sources::claude::census::authority_proof_correction::{
     claude_authority_record_contract_is_valid, count_claude_authority_unwitnessed_demotion,
     ClaudeAuthorityProofCorrection,

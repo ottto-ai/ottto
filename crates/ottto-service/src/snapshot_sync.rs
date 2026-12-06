@@ -158,8 +158,6 @@ use self::finish::settle_upload_corrections_after_selection;
 use self::finish::upload_settled_without_account_holds;
 use self::finish::withdraw_source_manifest;
 #[cfg(test)]
-use self::finish::AccountHoldRelease;
-#[cfg(test)]
 use self::finish::LocalHoldSettlement;
 #[cfg(test)]
 use self::finish::SelectedSettlementInputs;

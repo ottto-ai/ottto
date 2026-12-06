@@ -554,7 +554,7 @@ fn preparation_error_after_authority_retirement_preserves_the_index_on_scan_work
     let root = IDENTITY_PIPELINE_ROOT;
     let key = format!("/synthetic/projects/{root}.jsonl");
     let mut value = serde_json::to_value(ScanIndex::default()).unwrap();
-    value["files"] = serde_json::json!({key: {
+    value["files"] = serde_json::json!({key.clone(): {
         "size_bytes": 1, "modified_unix_seconds": 1,
         "source_file_fingerprint": "a".repeat(64),
         "last_snapshot_fingerprint": "b".repeat(64)
