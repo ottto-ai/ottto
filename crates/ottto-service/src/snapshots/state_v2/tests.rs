@@ -1748,7 +1748,7 @@ fn persisted_digests_match_golden_bytes() {
         let want: [u8; 16] = hex_bytes(digest);
         let header = tx.get(key).unwrap().unwrap();
         let version = header.value_version;
-        let stored = mapper::bytes(&mut tx, &header).unwrap();
+        let stored = value(&mut tx, &header);
         assert_eq!(stored.starts_with(codec::MAGIC), *framed, "{key:?}");
         if !expands {
             assert_eq!(&stored, logical, "{key:?}");
