@@ -137,7 +137,7 @@ pub(crate) fn collection(homes: &[PathBuf]) -> AgentStatusCollection {
             collect_codex_home_candidate(slot, captured_at, expires_at, CodexQuotaRead::Saved)
         })
         .collect::<Vec<_>>();
-    let codex_home_bindings = candidates
+    let codex_home_bindings: Vec<CodexHomeBinding> = candidates
         .iter()
         .filter_map(|candidate| {
             let (account_identifier_hash, workspace_identifier_hash) = candidate.binding.clone()?;
