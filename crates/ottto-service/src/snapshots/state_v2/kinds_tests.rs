@@ -2074,7 +2074,7 @@ fn checkpoint_without_rewalk_owed_keeps_its_bytes() {
     let stored = serde_json::to_vec(&fixture().traversal).unwrap();
     let row: serde_json::Value = serde_json::from_slice(&stored).unwrap();
     assert!(row.get("rewalk_owed").is_none());
-    let (decoded, canonical) = codec::exact_json::<Checkpoint>(&stored).unwrap();
+    let (decoded, canonical) = codec::exact_json::<Checkpoint>(stored.as_slice().into()).unwrap();
     assert_eq!(canonical, stored);
     let mut checkpoint = decoded.unwrap();
     assert!(!checkpoint.rewalk_owed);
