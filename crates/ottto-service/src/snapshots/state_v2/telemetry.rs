@@ -788,7 +788,7 @@ mod ops_tests {
         abort_pass();
         super::super::erase_published(&path);
         THREAD_CHECKPOINTS.with(|checkpoints| checkpoints.borrow_mut().clear());
-        hydrate_checkpoint(Checkpoint::HydrateRouteEntry, 0, None);
+        hydrate_checkpoint(Checkpoint::RouteEntry, 0, None);
         assert!(pass_is_clear(claude));
         THREAD_CHECKPOINTS.with(|checkpoints| assert!(checkpoints.borrow().is_empty()));
         for cold in [true, false] {
