@@ -24,33 +24,34 @@ use super::{
     SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT, USAGE_DECREASE_HOLD_ACK_CONTRACT,
 };
 
-/// Declares every snapshot source once: its variant and durable tag, in slot
-/// order. The enum, its codec, `ALL` and `slot` all derive from this list, so
-/// a new source cannot be left out of any of them.
-macro_rules! snapshot_sources {
-    ($($tag:literal => $source:ident,)+) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum SnapshotSource {
-            $($source,)+
-        }
-        crate::durable_tail_codec::durable_enum!(SnapshotSource {
-            $($tag => $source,)+
-        });
-        impl SnapshotSource {
-            /// Every source, at its `slot`.
-            pub(crate) const ALL: [SnapshotSource; [$($tag),+].len()] =
-                [$(SnapshotSource::$source),+];
-        }
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotSource {
+    Codex,
+    ClaudeCode,
+    Pi,
 }
-snapshot_sources! {
+crate::durable_tail_codec::durable_enum!(SnapshotSource {
     0 => Codex,
     1 => ClaudeCode,
     2 => Pi,
-}
+});
+const _: () = {
+    let mut slot = 0;
+    while slot < SnapshotSource::ALL.len() {
+        assert!(SnapshotSource::ALL[slot].slot() == slot);
+        slot += 1;
+    }
+};
 
 impl SnapshotSource {
+    /// Every source, at its `slot`.
+    pub(crate) const ALL: [SnapshotSource; 3] = [
+        SnapshotSource::Codex,
+        SnapshotSource::ClaudeCode,
+        SnapshotSource::Pi,
+    ];
+
     pub fn api_slug(self) -> &'static str {
         match self {
             SnapshotSource::Codex => "codex",
@@ -59,10 +60,13 @@ impl SnapshotSource {
         }
     }
 
-    /// The index of a process-local per-source array: this source's
-    /// position in `ALL`, by declaration.
+    /// The index of a process-local per-source array, below `ALL.len()`.
     pub(crate) const fn slot(self) -> usize {
-        self as usize
+        match self {
+            SnapshotSource::Codex => 0,
+            SnapshotSource::ClaudeCode => 1,
+            SnapshotSource::Pi => 2,
+        }
     }
 
     pub fn parser_version(self) -> &'static str {
