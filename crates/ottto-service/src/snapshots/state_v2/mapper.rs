@@ -139,11 +139,16 @@ impl KeyRows {
         Ok(self.page.pop_front())
     }
 }
-pub(super) fn bytes(tx: &mut (impl Transaction + ?Sized), h: &Header) -> Result<Vec<u8>> {
+/// A record value is version 1 and within its cap, checked before any read.
+fn admit(h: &Header) -> Result<()> {
     ensure!(
         h.value_version == 1 && h.len <= value_cap(&h.key),
         "state_v2_record_version"
     );
+    Ok(())
+}
+pub(super) fn bytes(tx: &mut (impl Transaction + ?Sized), h: &Header) -> Result<Vec<u8>> {
+    admit(h)?;
     let mut out = codec::Limited {
         inner: Vec::new(),
         len: 0,
@@ -155,10 +160,7 @@ pub(super) fn bytes(tx: &mut (impl Transaction + ?Sized), h: &Header) -> Result<
 /// `codec::expand(&bytes(tx, h)?, value_cap(&h.key))`, without copying a plain
 /// row or expanding a compressed one again after the store's digest check.
 fn expanded(tx: &mut dyn Transaction, h: &Header) -> Result<Vec<u8>> {
-    ensure!(
-        h.value_version == 1 && h.len <= value_cap(&h.key),
-        "state_v2_record_version"
-    );
+    admit(h)?;
     match tx.read_owned(h)? {
         ValueRead::Expanded(json) => Ok(json),
         ValueRead::Stored(stored) => codec::expand_owned(stored, value_cap(&h.key)),
@@ -300,7 +302,7 @@ pub(super) fn read<T: DeserializeOwned + Serialize>(
         _ => "",
     };
     let projection = shared_json(tx, kind, json, false)?;
-    let (value, canonical) = codec::exact_json_owned(projection.json)?;
+    let (value, canonical) = codec::exact_json(projection.json.into())?;
     if let Some(seed) = seed {
         // Same bytes and domain as `digest(&value)`, without serializing again.
         use sha2::Digest;

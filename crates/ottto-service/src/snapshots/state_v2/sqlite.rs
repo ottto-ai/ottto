@@ -1217,8 +1217,7 @@ fn verified_value(conn: &Connection, h: &Header) -> Result<(Vec<u8>, Option<Vec<
         row_checksum(h).is_ok_and(|c| c == h.row_checksum),
         "state_v2_row_checksum"
     );
-    // One allocation at the checked header length; parts never grow it.
-    let mut stored = Vec::with_capacity(h.len as usize);
+    let mut stored = Vec::new();
     let mut len = 0_u64;
     let mut consume = |bytes: &[u8]| -> Result<()> {
         len = len
