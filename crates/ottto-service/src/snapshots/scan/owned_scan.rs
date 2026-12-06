@@ -1131,6 +1131,11 @@ impl OwnedSourceScan {
         }
         let page_file_limit_hit = file_limit > 0 && pending_paths.len() >= file_limit;
         if source == SnapshotSource::Codex {
+            // The Codex adapter's roster: the rollouts this selection chose from.
+            stage_memory::adapter_count(
+                "codex_rollout_paths",
+                traversal.codex_rollout_paths.len() as u64,
+            );
             // The same selection, read census members first. The
             // reserved census member and every other first read are charged
             // to the page's singleton budget before any re-read (a watcher
@@ -1260,17 +1265,6 @@ impl OwnedSourceScan {
             page_selection(source.api_slug(), event, amount as u64);
         }
         stage_memory::gauge(Gauge::SelectedFiles, pending_paths.len() as u64);
-        if let Some(traversal) = index
-            .traversal
-            .as_ref()
-            .filter(|_| source == SnapshotSource::Codex)
-        {
-            // The Codex adapter's roster: the rollouts this selection chose from.
-            stage_memory::adapter_count(
-                "codex_rollout_paths",
-                traversal.codex_rollout_paths.len() as u64,
-            );
-        }
         index.resume_census_window_end = Some(census_window_end.clone());
         let mut census = ScanCensus {
             causes,

@@ -692,6 +692,7 @@ use types::CodexHomeSlot;
 use types::CodexIdentityHashes;
 use types::CodexQuotaRead;
 use types::CodexSlotCandidate;
+pub(crate) use types::CodexStatusCounts;
 pub(crate) use types::CodexStrongIdentity;
 use types::CodexUsageProbe;
 use types::CodexWorkspaceTargetEvidence;

@@ -892,8 +892,8 @@ pub(super) fn prepare_sync_source_inner(
         &scan_agent_status_collection.codex_scan_homes,
     )?;
     stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
-    if source == SnapshotSource::Codex {
-        scan_agent_status_collection.record_codex_stage_fields();
+    if let Some(counts) = scan_agent_status_collection.codex_status_counts {
+        counts.record_stage_fields();
     }
     let mut encoded_attribution_key = activity_hint.session_attribution_hmac_key.take();
     let attribution_context = SessionAttributionContext::from_activity_hint(

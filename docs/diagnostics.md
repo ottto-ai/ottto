@@ -90,14 +90,20 @@ prepare's pass (carried by its frame to finish), a continuation page's own pass
 on its worker, or one standalone store load. A load inside a held pass joins
 it. A standalone load (outside any prepare, collection step or continuation
 page) folds its hydrate window, checkpoints, decodes, Tail totals and events
-(`load_span` with `duration_ms` and `generation`, `hold`, ...) into one full row
-printed when the load ends, with a null `bytes_written_per_pass` and no
-`pass_end`; it leaves nothing behind, so a later off-pass event prints at once.
+into one full row printed when the load ends, refused or not, with a null
+`bytes_written_per_pass` and no `pass_end`. That row's `latest` holds only the
+load's own events (`load_span` with `duration_ms` and `generation`, `hold`,
+...), never an earlier operation's; the events also update the source's sticky
+`latest`. It leaves nothing behind, so a later off-pass event prints at once.
+Each load has one `hydrate` window, from its verified route's entry through a
+warm attempt and any reopen after it.
 Other work outside a holder prints its own row and keeps nothing: decodes there
 are not counted. A completed, uncommitted continuation page prints one full row
 with `pass_end: "continuation_page"`, its window `continuation_page_end` in
-place of `post_pass_plateau`, and its CPU kept out of `cpu_per_pass_us`; a
-refused, failed or unwound page prints none. Every key of that row:
+place of `post_pass_plateau`, and its CPU kept out of `cpu_per_pass_us`. A
+page is accepted only when it produced no snapshots before EOF; a refused,
+failed, unexpected or unwound page omits this row and its pass totals (one-key
+`latest` event rows may still print as it runs). Every key of that row:
 `pass_end`, `latest`, `cpu_per_pass_us`, `save_dirty_rows`, `save_dirty_bytes`,
 `rss_bytes`, `stage_memory` (with `continuation_page_end`),
 `retained_heap_bytes`, `decoded_per_pass`, `tail_per_pass`,
@@ -545,15 +551,17 @@ largest value of each shared gauge seen in the prepare, each recorded where its
 unit is known: `max_stored_row_bytes` and `max_expanded_row_bytes` (a verified
 state-v2 row's stored bytes, control rows included, and its bytes after the
 digest check's expansion, or the stored bytes when that check expanded none),
-`decoder_context_high_water_bytes` (the zstd decoder context's size after a frame
-expansion, measured only inside a prepare), `max_ledger_bytes` (the reassembled
+`decoder_context_high_water_bytes` (the zstd decoder context's size after an
+attempted frame expansion, before its length and digest checks; measured only
+inside a prepare), `max_ledger_bytes` (the reassembled
 upload ledger), `scan_roots` (the scan roots the prepare resolved),
 `indexed_files` (files in the index at the clone) and `selected_files` (files
 the selector chose; absent when the walk stayed idle).
 `stage_adapter` holds a source adapter's own fields, named by that adapter (at
 most eight per prepare): `claude_census_hashes` (Claude); and for Codex
 `codex_status_homes` and `codex_status_bindings` (the homes and home bindings
-the agent status collection reported), `codex_sidecar_retained_heap_bytes`
+the Codex status collection reported, supplied with that collection, cached or
+fresh; absent for collections without them), `codex_sidecar_retained_heap_bytes`
 (sidecar facts kept across passes; absent when a kept home's heap is unknown),
 `codex_sidecar_reload_heap_bytes` (sidecar facts this prepare read from disk,
 every reloaded home and a cold fallback load included; absent when any reloaded

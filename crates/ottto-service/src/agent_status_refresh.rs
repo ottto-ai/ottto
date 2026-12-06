@@ -777,6 +777,7 @@ mod tests {
             runtime_defaults: None,
         };
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![snapshot.clone()],
             source_health_snapshot: snapshot,
             codex_scan_homes: Vec::new(),

@@ -34,10 +34,9 @@ fn owner() -> Owner {
 }
 
 /// One owner's sticky gauges, kept across its passes.
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Sticky {
     latest: BTreeMap<&'static str, serde_json::Value>,
-    #[serde(skip)]
     last_printed_latest: Option<BTreeMap<&'static str, serde_json::Value>>,
     cpu_per_pass_us: Distribution,
     save_dirty_rows: Distribution,
@@ -78,14 +77,18 @@ fn stats() -> &'static Mutex<[Sticky; OWNERS]> {
     static STATS: OnceLock<Mutex<[Sticky; OWNERS]>> = OnceLock::new();
     STATS.get_or_init(|| Mutex::new(std::array::from_fn(|_| Sticky::default())))
 }
-/// The full row: the owner's sticky gauges and its pass on this thread.
+/// The full row: the owner's sticky gauges and its pass on this thread. A
+/// standalone load's row shows its own events as `latest`.
 #[derive(Serialize)]
 struct Row<'a> {
     /// Set only on a pass end other than the ordinary plateau.
     #[serde(skip_serializing_if = "Option::is_none")]
     pass_end: Option<&'static str>,
-    #[serde(flatten)]
-    sticky: &'a Sticky,
+    latest: &'a BTreeMap<&'static str, serde_json::Value>,
+    cpu_per_pass_us: &'a Distribution,
+    save_dirty_rows: &'a Distribution,
+    save_dirty_bytes: &'a Distribution,
+    rss_bytes: &'a Rss,
     stage_memory: &'a BTreeMap<&'static str, MemoryWindow>,
     retained_heap_bytes: &'a BTreeMap<&'static str, serde_json::Value>,
     decoded_per_pass: Decoded,
@@ -115,12 +118,18 @@ pub(super) fn event_as(owner: Owner, name: &'static str, value: &impl Serialize)
     }
     #[cfg(test)]
     THREAD_EVENTS.with(|events| events.borrow_mut().insert(name, value.clone()));
-    let (holder, in_pass) = with_pass(owner, |pass| (pass.holder, pass.active));
+    let (holder, in_pass) = with_pass(owner, |pass| {
+        if pass.holder == Holder::Load {
+            // The load's own value: never another operation's on its row.
+            pass.latest.insert(name, value.clone());
+        }
+        (pass.holder, pass.active)
+    });
     if let Ok(mut stats) = stats().lock() {
         let sticky = &mut stats[slot(owner)];
         sticky.latest.insert(name, value.clone());
         match (holder, in_pass) {
-            // A standalone load prints its events on its one row.
+            // A standalone load prints its own events on its one row.
             (Holder::Load, _) => {}
             (_, false) => print_snapshot(owner, sticky),
             // Baseline gauges already ride the pass-end latest snapshot.
@@ -171,7 +180,15 @@ fn print_row(
         owner,
         &Row {
             pass_end,
-            sticky,
+            latest: if pass.holder == Holder::Load {
+                &pass.latest
+            } else {
+                &sticky.latest
+            },
+            cpu_per_pass_us: &sticky.cpu_per_pass_us,
+            save_dirty_rows: &sticky.save_dirty_rows,
+            save_dirty_bytes: &sticky.save_dirty_bytes,
+            rss_bytes: &sticky.rss_bytes,
             stage_memory: &pass.stage_memory,
             retained_heap_bytes: &pass.retained_heap_bytes,
             decoded_per_pass: pass.decoded,
@@ -360,8 +377,8 @@ pub(super) fn row_read(stored: usize, expanded: Option<usize>) {
         ),
     ]);
 }
-/// The zstd decoder context's size after one frame expansion, measured only
-/// inside a prepare.
+/// The zstd decoder context's size after one attempted frame expansion,
+/// before its length and digest checks; measured only inside a prepare.
 pub(super) fn decoder_context(bytes: impl FnOnce() -> usize) {
     stage_memory::gauge_with(stage_memory::Gauge::DecoderContextBytes, || bytes() as u64);
 }
@@ -452,6 +469,8 @@ struct Pass {
     decoded: Decoded,
     tail: TailPass,
     acquire_sampled: bool,
+    /// A standalone load's own events, printed as its row's `latest`.
+    latest: BTreeMap<&'static str, serde_json::Value>,
     stage_memory: BTreeMap<&'static str, MemoryWindow>,
     retained_heap_bytes: BTreeMap<&'static str, serde_json::Value>,
 }
@@ -482,12 +501,16 @@ pub(in super::super) fn pass_start() {
     with_pass(owner(), |pass| *pass = Pass::started(pass.holder));
 }
 /// Failed v2 hydration cannot carry a baseline into a later preparation.
-/// Only this owner's pass values are dropped; its holder stays.
+/// Only this owner's pass values are dropped; its holder stays. A
+/// standalone load keeps what it measured until its row prints: the load
+/// ends there and leaves nothing behind.
 pub(super) fn abort_pass() {
     with_pass(owner(), |pass| {
-        *pass = Pass {
-            holder: pass.holder,
-            ..Default::default()
+        if pass.holder != Holder::Load {
+            *pass = Pass {
+                holder: pass.holder,
+                ..Default::default()
+            }
         }
     });
 }
@@ -881,6 +904,7 @@ mod ops_tests {
                 && !pass.active
                 && !pass.started
                 && !pass.acquire_sampled
+                && pass.latest.is_empty()
                 && pass.cpu_start.is_none()
                 && pass.written_start.is_none()
                 && pass.decoded == Decoded::default()
@@ -1632,7 +1656,12 @@ mod ops_tests {
             .as_u64()
             .is_some_and(|rows| rows >= 4));
         let windows = end[0]["stage_memory"].as_object().unwrap();
-        for window in ["hydrate", "acquire", "continuation_page_end"] {
+        for window in [
+            "hydrate",
+            "hydrate_route_entry",
+            "acquire",
+            "continuation_page_end",
+        ] {
             assert!(windows.contains_key(window), "{window}: {windows:?}");
         }
         assert!(!windows.contains_key("post_pass_plateau"));
@@ -1641,6 +1670,41 @@ mod ops_tests {
         assert!(plateau_rows(&completed).is_empty() && plateau_rows(&refused).is_empty());
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// [behaviour] A standalone load refused after its hydrate began keeps
+    /// what it measured through its one row: the hydrate window, its entry
+    /// checkpoint, its decodes and its own events only, never another
+    /// operation's `load_span`. The same order as a refused bound load.
+    #[test]
+    fn a_refused_standalone_load_prints_what_it_measured() {
+        let codex = Some(SnapshotSource::Codex);
+        let (records, cleared) = with_fresh_passes(|| {
+            let _route = route(SnapshotSource::Codex);
+            let (_, records) = capture(|| {
+                let _load = Load::begin();
+                {
+                    let _hydrate = Stage::new(Kind::Hydrate);
+                    hydrate_checkpoint(Checkpoint::RouteEntry, 0, None);
+                    decoded(3, 1, 0);
+                }
+                event("hold", &"db_unavailable");
+                abort_pass();
+            });
+            (records, pass_is_clear(codex))
+        });
+        let rows = v2_rows(&records);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (source, row) = rows[0];
+        assert_eq!(source, "codex");
+        assert!(row["stage_memory"]["hydrate"]["wall_us"].is_u64());
+        assert!(row["stage_memory"]["hydrate_route_entry"]["current"].is_object());
+        assert_eq!(
+            row["decoded_per_pass"],
+            serde_json::json!({"rows": 3, "headers": 1, "chunks": 0})
+        );
+        assert_eq!(row["latest"], serde_json::json!({"hold": "db_unavailable"}));
+        assert!(cleared);
     }
 
     /// [behaviour] A pass handle moved to another thread holds nothing

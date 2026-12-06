@@ -12286,6 +12286,7 @@ fn setup_scan_sources_carry_scan_time_and_the_selected_status_row() {
     }))
     .unwrap();
     let collection = crate::agent_status::AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![cached.clone()],
         source_health_snapshot: cached.clone(),
         codex_scan_homes: Vec::new(),
