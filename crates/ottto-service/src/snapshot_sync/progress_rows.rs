@@ -423,8 +423,6 @@ pub(super) struct SnapshotUploadProgress {
     pub(super) attempted_reason_reoffers: BTreeSet<String>,
     #[serde(skip)]
     pub(super) reason_reoffer_counts: reason_reoffer::ReofferCounts,
-    #[serde(skip)]
-    pub(super) terminal_contract_retry_pending_save: bool,
     /// Only exact entity ACKs observed in this cycle; never restored from disk.
     #[serde(skip)]
     pub(super) fresh_context_body_acks: BTreeMap<String, String>,
@@ -503,7 +501,6 @@ impl SnapshotUploadProgress {
             active_reason_reoffers: BTreeMap::new(),
             attempted_reason_reoffers: BTreeSet::new(),
             reason_reoffer_counts: reason_reoffer::ReofferCounts::default(),
-            terminal_contract_retry_pending_save: false,
             fresh_context_body_acks: BTreeMap::new(),
             context_receipt_candidates: Vec::new(),
             request_contributions: BTreeMap::new(),
@@ -572,17 +569,6 @@ impl SnapshotUploadProgress {
 
     /// Runtime state a loaded ledger starts every pass with.
     pub(super) fn finish_load(&mut self, active_quarantine_witness: SnapshotQuarantineWitness) {
-        let permanent = &self.permanent_rejections;
-        self.terminal_contract_retry_pending_save = crate::snapshots::terminal_contract_retry::rearm(
-            self.quarantined_fingerprints
-                .iter_mut()
-                .filter(|(fingerprint, record)| {
-                    !permanent.get(*fingerprint).is_some_and(|refusal| {
-                        record.upload_body_witness.as_deref() == Some(refusal.body_witness.as_str())
-                    })
-                }),
-            Some(&active_quarantine_witness),
-        ) > 0;
         self.active_quarantine_witness = Some(active_quarantine_witness);
         self.active_quarantine_retries.clear();
         self.active_reason_reoffers.clear();
@@ -854,7 +840,7 @@ fn fixture_index_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-crate::heap_layout_bound::fields!(SnapshotUploadProgress; telemetry_only, schema_version, rows, generation, destination_namespace_hash, historical_replay_generation, accepted_fingerprints, accepted_body_witnesses, accepted_body_contexts, context_resend, ack_capacity, retained_stale_ack_count, accepted_cache_states, accepted_identity_buckets, accepted_identity_scope, accepted_cache_heads, pending_cache_heads, head_conflict_challenges, quarantined_fingerprints, permanent_rejections, active_quarantine_witness, active_quarantine_retries, active_reason_reoffers, attempted_reason_reoffers, reason_reoffer_counts, terminal_contract_retry_pending_save, fresh_context_body_acks, context_receipt_candidates, identity_503_pending, identity_503_pass, request_contributions);
+crate::heap_layout_bound::fields!(SnapshotUploadProgress; telemetry_only, schema_version, rows, generation, destination_namespace_hash, historical_replay_generation, accepted_fingerprints, accepted_body_witnesses, accepted_body_contexts, context_resend, ack_capacity, retained_stale_ack_count, accepted_cache_states, accepted_identity_buckets, accepted_identity_scope, accepted_cache_heads, pending_cache_heads, head_conflict_challenges, quarantined_fingerprints, permanent_rejections, active_quarantine_witness, active_quarantine_retries, active_reason_reoffers, attempted_reason_reoffers, reason_reoffer_counts, fresh_context_body_acks, context_receipt_candidates, identity_503_pending, identity_503_pass, request_contributions);
 
 crate::heap_layout_bound::fields!(PendingCacheHeadFile; source_file_fingerprint, group_fingerprint, entities, reselected_heads, settled_entities);
 

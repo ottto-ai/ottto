@@ -715,54 +715,40 @@ fn seeded_census_baseline_commits_to_the_stored_row() {
     assert_eq!(restored.claude_request_census.get(&name), Some(&changed));
 }
 
-/// [money] streamed cas merges retry and growth maxima without resurrecting removed quarantine.
+/// [money] streamed CAS merges growth maxima without resurrecting removed quarantine.
 #[test]
-fn streamed_cas_merges_retry_and_growth_maxima_without_resurrecting_removed_quarantine() {
+fn streamed_cas_merges_growth_maxima_without_resurrecting_removed_quarantine() {
     let (_scratch, mut db) = Scratch::store();
     let mut index = fixture();
-    let mut record =
+    let record =
         crate::snapshots::snapshot_quarantine_record(crate::snapshots::SnapshotSource::ClaudeCode);
-    record.contract_retry_claims = Some(7);
-    let key = "a".repeat(64);
+    let fingerprint = "b".repeat(64);
     index
         .quarantined_snapshot_fingerprints
-        .insert(key.clone(), record.clone());
-    index
-        .quarantined_snapshot_fingerprints
-        .insert("b".repeat(64), record);
+        .insert(fingerprint.clone(), record);
     index.v2_mut().growth_retention.insert(
         "/synthetic/grown".into(),
         serde_json::from_value(serde_json::json!({"last_growth_full_unix":20})).unwrap(),
     );
     commit_populate(&mut db, &index);
     let (mut working, _) = hydrate(&mut db, Scratch::binding()).unwrap();
-    let current_claims = working.quarantined_snapshot_fingerprints[&key].contract_retry_claims;
     working
         .quarantined_snapshot_fingerprints
-        .get_mut(&key)
-        .unwrap()
-        .contract_retry_claims = Some(0);
-    working
-        .quarantined_snapshot_fingerprints
-        .remove(&"b".repeat(64));
+        .remove(&fingerprint);
     working.v2_mut().growth_retention.clear();
     let mut tx = db.begin(TxnMode::Read).unwrap();
     let generation = working.generation;
-    kinds_misc::merge_cas_at(&mut tx, &mut working, generation).unwrap();
+    kinds_misc::merge_cas_at(&mut tx, &working, generation).unwrap();
     kinds_files::merge_growth_cas(&mut tx, &mut working).unwrap();
-    assert_eq!(
-        working.quarantined_snapshot_fingerprints[&key].contract_retry_claims,
-        current_claims
-    );
     assert!(!working
         .quarantined_snapshot_fingerprints
-        .contains_key(&"b".repeat(64)));
+        .contains_key(&fingerprint));
     assert_eq!(
         serde_json::to_value(&working.v2().growth_retention["/synthetic/grown"]).unwrap()
             ["last_growth_full_unix"],
         20
     );
-    assert!(kinds_misc::merge_cas_at(&mut tx, &mut working, generation + 1).is_err());
+    assert!(kinds_misc::merge_cas_at(&mut tx, &working, generation + 1).is_err());
     drop(tx);
     let (previous, mut cx) = hydrate(&mut db, Scratch::binding()).unwrap();
     let identity = db.read_control::<Identity>("identity").unwrap().unwrap();
@@ -802,9 +788,9 @@ fn growth_raw_hold_survives_composed_hydration_and_cas_cannot_release_it() {
         assert_eq!(working.decode_holds.v2_provenance(), (19, 3));
         let mut tx = db.begin(TxnMode::Read).unwrap();
         let generation = working.generation;
-        kinds_misc::merge_cas_at(&mut tx, &mut working, generation).unwrap();
+        kinds_misc::merge_cas_at(&mut tx, &working, generation).unwrap();
         working.decode_holds = Default::default();
-        assert!(kinds_misc::merge_cas_at(&mut tx, &mut working, generation).is_err());
+        assert!(kinds_misc::merge_cas_at(&mut tx, &working, generation).is_err());
     }
 }
 

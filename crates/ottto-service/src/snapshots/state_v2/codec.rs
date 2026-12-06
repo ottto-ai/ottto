@@ -149,10 +149,10 @@ pub(super) fn strict_json<T: DeserializeOwned + Serialize>(json: &[u8]) -> Resul
     key_coverage(&before, &after, &observed, &mut Vec::new())?;
     Ok(value)
 }
-/// The one ledger of leaves a shipped writer stored that the current types
-/// retired, per row type, by path from the row root. Decode drops each before
-/// the strict and exact checks (v2 reads and v1 import); nothing writes one
-/// again. Any other unknown or noncanonical key still refuses.
+/// Retired leaves of individually decoded rows, by path from the row root.
+/// Decode drops each before the strict and exact checks (v2 reads and v1
+/// import); nothing writes one again. Any other unknown or noncanonical key
+/// still refuses.
 fn retired_leaves<T>() -> &'static [&'static [&'static str]] {
     use std::any::type_name;
     let row = type_name::<T>();
@@ -226,13 +226,31 @@ fn guarded<T: DeserializeOwned>(
             }
         }
     }
-    let stripped = if retired {
-        Some(serde_json::to_vec(&input)?)
+    let stripped = retired.then(|| serde_json::to_vec(&input)).transpose()?;
+    // Decode refusal members from their original bytes so serde still sees
+    // duplicate fields. Omit the same two direct keys from the coverage check.
+    let retired_member_fields: &[&str] = if std::any::type_name::<T>()
+        == std::any::type_name::<
+            std::collections::BTreeMap<String, crate::snapshots::SnapshotQuarantineRecord>,
+        >() {
+        &["reconstruction_contract", "contract_retry_claims"]
     } else {
-        None
+        &[]
     };
+    if !retired_member_fields.is_empty()
+        && let Some(records) = input.as_object_mut()
+    {
+        for record in records
+            .values_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            for key in retired_member_fields {
+                retired |= record.remove(*key).is_some();
+            }
+        }
+    }
     let mut de = serde_json::Deserializer::from_slice(stripped.as_deref().unwrap_or(json));
-    let (value, observed) = super::ignored::deserialize::<T, _>(&mut de)?;
+    let (value, observed) = super::ignored::deserialize::<T, _>(&mut de, retired_member_fields)?;
     de.end()?;
     Ok((value, observed, input, retired))
 }
