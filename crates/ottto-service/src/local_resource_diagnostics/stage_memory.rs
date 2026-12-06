@@ -15,121 +15,105 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Instant;
 
-/// Fixed prepare stages. The top-level stages run in this order on the shared
-/// prepare path; a nested stage records the top-level stage it ran within and
-/// stays a separate entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stage {
-    /// Relay token, activity hint, status, policy and cadence gate, roots and upload context.
-    RpcStatus,
-    /// Custody check and scan-index load.
-    Hydrate,
-    /// Upload-progress lock and read, up to any first import.
-    Progress,
-    /// A route's first upload-progress import and its commit, when it has no
-    /// progress rows yet.
-    ProgressImport,
-    /// Recovery, claims and their saves, up to the committed index clone.
-    Claims,
-    /// The committed index clone alone.
-    IndexClone,
-    /// Scan construction after the clone, including selection.
-    ScanSetup,
-    /// Nested: one state-v2 store hydrate.
-    StorageHydrate,
-    /// Nested: the selector building the first scan frame.
-    Select,
-}
-const STAGES: usize = 9;
-impl Stage {
-    fn name(self) -> &'static str {
-        match self {
-            Self::RpcStatus => "rpc_status",
-            Self::Hydrate => "hydrate",
-            Self::Progress => "progress",
-            Self::ProgressImport => "progress_import",
-            Self::Claims => "claims",
-            Self::IndexClone => "index_clone",
-            Self::ScanSetup => "scan_setup",
-            Self::StorageHydrate => "storage_hydrate",
-            Self::Select => "select",
+/// Declares a fixed set once: its values in order, each with its row label.
+/// The count, the ordered list (each value's array index) and the label
+/// match all derive from this one declaration.
+macro_rules! fixed_set {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $($(#[$value_meta:meta])* $value:ident => $label:literal,)+
         }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $name {
+            $($(#[$value_meta])* $value,)+
+        }
+        impl $name {
+            const COUNT: usize = [$($label),+].len();
+            /// Every value, at its array index.
+            const ALL: [Self; Self::COUNT] = [$(Self::$value),+];
+            /// The value's fixed row label.
+            $vis fn name(self) -> &'static str {
+                match self {
+                    $(Self::$value => $label,)+
+                }
+            }
+        }
+    };
+}
+
+fixed_set! {
+    /// Fixed prepare stages. The top-level stages run in this order on the
+    /// shared prepare path; a nested stage records the top-level stage it ran
+    /// within and stays a separate entry.
+    pub(crate) enum Stage {
+        /// Relay token, activity hint, status, policy and cadence gate, roots and upload context.
+        RpcStatus => "rpc_status",
+        /// Custody check and scan-index load.
+        Hydrate => "hydrate",
+        /// Upload-progress lock and read, up to any first import.
+        Progress => "progress",
+        /// A route's first upload-progress import and its commit, when it has
+        /// no progress rows yet.
+        ProgressImport => "progress_import",
+        /// Recovery, claims and their saves, up to the committed index clone.
+        Claims => "claims",
+        /// The committed index clone alone.
+        IndexClone => "index_clone",
+        /// Scan construction after the clone, including selection.
+        ScanSetup => "scan_setup",
+        /// Nested: one state-v2 store hydrate.
+        StorageHydrate => "storage_hydrate",
+        /// Nested: the selector building the first scan frame.
+        Select => "select",
     }
+}
+impl Stage {
     fn nested(self) -> bool {
         matches!(self, Self::StorageHydrate | Self::Select)
     }
 }
 
-/// Fixed instant checkpoints: the state-v2 hydrate boundaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Checkpoint {
-    RouteEntry,
-    AfterCatalogue,
-    AfterMisc,
-    AfterFiles,
-    AfterAccounts,
-    AfterDecode,
-    AfterBaseline,
-    Exit,
-}
-const CHECKPOINTS: usize = 8;
-impl Checkpoint {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::RouteEntry => "hydrate_route_entry",
-            Self::AfterCatalogue => "hydrate_after_catalogue",
-            Self::AfterMisc => "hydrate_after_misc",
-            Self::AfterFiles => "hydrate_after_files",
-            Self::AfterAccounts => "hydrate_after_accounts",
-            Self::AfterDecode => "hydrate_after_decode",
-            Self::AfterBaseline => "hydrate_after_baseline",
-            Self::Exit => "hydrate_exit",
-        }
+fixed_set! {
+    /// Fixed instant checkpoints: the state-v2 hydrate boundaries.
+    pub(crate) enum Checkpoint {
+        RouteEntry => "hydrate_route_entry",
+        AfterCatalogue => "hydrate_after_catalogue",
+        AfterMisc => "hydrate_after_misc",
+        AfterFiles => "hydrate_after_files",
+        AfterAccounts => "hydrate_after_accounts",
+        AfterDecode => "hydrate_after_decode",
+        AfterBaseline => "hydrate_after_baseline",
+        Exit => "hydrate_exit",
     }
 }
 
-/// Fixed shared gauges, each the largest value seen in the prepare and
-/// recorded where its unit is known. A source's own fields are adapter
-/// fields (`adapter_count`, `adapter_label`), named by that source's adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gauge {
-    /// State-v2 store: a verified row's stored bytes.
-    StoredRowBytes,
-    /// State-v2 store: that row's bytes after the digest check's expansion.
-    ExpandedRowBytes,
-    /// State-v2 codec: the decoder context's size after a frame expansion.
-    DecoderContextBytes,
-    /// State-v2 progress: the reassembled upload ledger's bytes.
-    LedgerBytes,
-    /// The pass: files in the index at the committed clone.
-    IndexedFiles,
-    /// The pass: files the selector chose for the first page.
-    SelectedFiles,
-    /// The pass: homes the agent status collection reported for scanning.
-    StatusHomes,
-    /// The pass: home bindings the agent status collection reported.
-    StatusBindings,
-    /// The pass: scan roots the prepare resolved.
-    ScanRoots,
-}
-const GAUGES: usize = 9;
-impl Gauge {
-    fn name(self) -> &'static str {
-        match self {
-            Self::StoredRowBytes => "max_stored_row_bytes",
-            Self::ExpandedRowBytes => "max_expanded_row_bytes",
-            Self::DecoderContextBytes => "decoder_context_high_water_bytes",
-            Self::LedgerBytes => "max_ledger_bytes",
-            Self::IndexedFiles => "indexed_files",
-            Self::SelectedFiles => "selected_files",
-            Self::StatusHomes => "status_homes",
-            Self::StatusBindings => "status_bindings",
-            Self::ScanRoots => "scan_roots",
-        }
+fixed_set! {
+    /// Fixed shared gauges, each the largest value seen in the prepare and
+    /// recorded where its unit is known. A source's own fields are adapter
+    /// fields (`adapter_count`, `adapter_label`), named by that source's
+    /// adapter.
+    pub(crate) enum Gauge {
+        /// State-v2 store: a verified row's stored bytes.
+        StoredRowBytes => "max_stored_row_bytes",
+        /// State-v2 store: that row's bytes after the digest check's expansion.
+        ExpandedRowBytes => "max_expanded_row_bytes",
+        /// State-v2 codec: the decoder context's size after a frame expansion.
+        DecoderContextBytes => "decoder_context_high_water_bytes",
+        /// State-v2 progress: the reassembled upload ledger's bytes.
+        LedgerBytes => "max_ledger_bytes",
+        /// The pass: files in the index at the committed clone.
+        IndexedFiles => "indexed_files",
+        /// The pass: files the selector chose for the first page.
+        SelectedFiles => "selected_files",
+        /// The pass: scan roots the prepare resolved.
+        ScanRoots => "scan_roots",
     }
 }
 /// Adapter fields one prepare keeps; a further name is not recorded.
-const ADAPTER_FIELDS: usize = 6;
+const ADAPTER_FIELDS: usize = 8;
 /// An adapter field's value: a count kept at its largest, or a bounded label
 /// kept as last set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -138,38 +122,6 @@ enum AdapterValue {
     Count(u64),
     Label(&'static str),
 }
-const ALL_STAGES: [Stage; STAGES] = [
-    Stage::RpcStatus,
-    Stage::Hydrate,
-    Stage::Progress,
-    Stage::ProgressImport,
-    Stage::Claims,
-    Stage::IndexClone,
-    Stage::ScanSetup,
-    Stage::StorageHydrate,
-    Stage::Select,
-];
-const ALL_GAUGES: [Gauge; GAUGES] = [
-    Gauge::StoredRowBytes,
-    Gauge::ExpandedRowBytes,
-    Gauge::DecoderContextBytes,
-    Gauge::LedgerBytes,
-    Gauge::IndexedFiles,
-    Gauge::SelectedFiles,
-    Gauge::StatusHomes,
-    Gauge::StatusBindings,
-    Gauge::ScanRoots,
-];
-const ALL_CHECKPOINTS: [Checkpoint; CHECKPOINTS] = [
-    Checkpoint::RouteEntry,
-    Checkpoint::AfterCatalogue,
-    Checkpoint::AfterMisc,
-    Checkpoint::AfterFiles,
-    Checkpoint::AfterAccounts,
-    Checkpoint::AfterDecode,
-    Checkpoint::AfterBaseline,
-    Checkpoint::Exit,
-];
 
 /// One stage's measurements. A stage reached more than once keeps its first
 /// start and nesting, the highest peak, its last end and summed wall time.
@@ -245,9 +197,9 @@ struct Scope {
     source: SnapshotSource,
     opened: Instant,
     running: Option<Stage>,
-    stages: [Option<Row>; STAGES],
-    checkpoints: [Option<Point>; CHECKPOINTS],
-    gauges: [Option<u64>; GAUGES],
+    stages: [Option<Row>; Stage::COUNT],
+    checkpoints: [Option<Point>; Checkpoint::COUNT],
+    gauges: [Option<u64>; Gauge::COUNT],
     adapter: [Option<(&'static str, AdapterValue)>; ADAPTER_FIELDS],
 }
 struct Thread {
@@ -305,9 +257,9 @@ pub(crate) fn open(source: SnapshotSource) -> ScopeGuard {
             source,
             opened: Instant::now(),
             running: None,
-            stages: [None; STAGES],
-            checkpoints: [None; CHECKPOINTS],
-            gauges: [None; GAUGES],
+            stages: [None; Stage::COUNT],
+            checkpoints: [None; Checkpoint::COUNT],
+            gauges: [None; Gauge::COUNT],
             adapter: [None; ADAPTER_FIELDS],
         });
         thread.epoch
@@ -549,17 +501,17 @@ pub(super) fn take(source: &str) -> Option<Counts> {
         .ok()
         .flatten()?;
     let mut counts = Counts::default();
-    for (stage, row) in ALL_STAGES.iter().zip(scope.stages) {
+    for (stage, row) in Stage::ALL.into_iter().zip(scope.stages) {
         if let Some(row) = row {
             counts.stage_memory.insert(stage.name(), row);
         }
     }
-    for (point, at) in ALL_CHECKPOINTS.iter().zip(scope.checkpoints) {
+    for (point, at) in Checkpoint::ALL.into_iter().zip(scope.checkpoints) {
         if let Some(at) = at {
             counts.stage_checkpoints.insert(point.name(), at);
         }
     }
-    for (gauge, value) in ALL_GAUGES.iter().zip(scope.gauges) {
+    for (gauge, value) in Gauge::ALL.into_iter().zip(scope.gauges) {
         if let Some(value) = value {
             counts.stage_gauges.insert(gauge.name(), value);
         }

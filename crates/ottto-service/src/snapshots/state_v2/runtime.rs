@@ -283,6 +283,9 @@ fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> R
             .clone()
     };
     let mut state = state.lock().map_err(|_| Hold::DbUnavailable)?;
+    // Work under a live route's state is that route's source's, its
+    // in-closure reporting included; no namespace is built.
+    let _route = state.current.as_ref().map(|runtime| runtime.routed());
     f(&mut state)
 }
 
@@ -403,6 +406,8 @@ fn load_with_custody(
     use super::super::LoadOrigin;
 
     let _route = routed(binding);
+    // Outside a held pass this load is measured alone, `load_span` included.
+    let _load = telemetry::Load::begin();
     let mut load_started = None;
     let result = held(with_state(path, |state| {
         let mut resumed = false;
@@ -925,6 +930,7 @@ pub(super) fn with_progress_read<T>(
     crate::snapshot_sync::with_state_v2_progress_owner(path, Some(owner), |_, _| {
         let runtime =
             with_state(path, |state| Ok(state.current.clone()))?.ok_or(Hold::ReloadRequired)?;
+        let _route = runtime.routed();
         let mut guard = runtime.session.lock().map_err(|_| Hold::DbUnavailable)?;
         let session = guard.as_mut().ok_or(Hold::ReloadRequired)?;
         ensure!(
@@ -1213,8 +1219,15 @@ pub(crate) fn retired_record_dir(index_path: &Path) -> PathBuf {
     index_path.with_extension("durable-tail")
 }
 
-pub(crate) fn source_erasure_alarm(consecutive_failures: u32) {
-    telemetry::event("source_erasure_failure_alarm", &consecutive_failures);
+pub(crate) fn source_erasure_alarm(
+    source: crate::snapshots::SnapshotSource,
+    consecutive_failures: u32,
+) {
+    telemetry::event_as(
+        Some(source),
+        "source_erasure_failure_alarm",
+        &consecutive_failures,
+    );
 }
 
 /// Uninstall retains its existing OS/ownership/cleanup ordering. Close native
@@ -1284,6 +1297,7 @@ fn read_txn_at<R>(
         .persistence_v2
         .as_ref()
         .ok_or(Hold::DbUnavailable)?;
+    let _route = runtime.routed();
     let mut guard = runtime.session.lock().map_err(|_| Hold::DbUnavailable)?;
     let session = guard.as_mut().ok_or(Hold::DbUnavailable)?;
     ensure!(

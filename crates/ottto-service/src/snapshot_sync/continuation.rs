@@ -1502,6 +1502,9 @@ pub(super) fn continuation_upload_claim_needed(
     )
 }
 
+/// The one source a continuation page collects.
+const CONTINUATION_SOURCE: SnapshotSource = SnapshotSource::Codex;
+
 /// How a continuation page's scan ended, on the worker.
 pub(super) enum ContinuationScan {
     /// Refused before any transcript read: nothing was stepped or saved.
@@ -1547,6 +1550,11 @@ pub(super) fn run_continuation_scan(
             ContinuationRefusal::EvidenceChanged,
         ));
     }
+    // The page's measurements are its source's, from prepare through its
+    // last step, in the page's own pass on this worker. Only a completed
+    // page reports them; a refusal, error or panic drops them.
+    let _route = crate::local_resource_diagnostics::stage_memory::route(CONTINUATION_SOURCE);
+    let state_v2 = crate::snapshots::StateV2Pass::own(CONTINUATION_SOURCE);
     let mut preparation = match prepare_continuation_source(
         home,
         support_dir,
@@ -1579,6 +1587,7 @@ pub(super) fn run_continuation_scan(
             } => {
                 inputs.evidence = scan.take_continuation_evidence();
                 inputs.attribution_context = preparation.attribution_context.take();
+                state_v2.finish_continuation_page();
                 return Ok(ContinuationScan::Uncommitted {
                     ticket: scan.continuation_ticket().cloned(),
                     snapshots: scan.snapshots.len(),
@@ -1604,7 +1613,7 @@ pub(super) fn prepare_continuation_source(
     ordinary_equivalent: Option<Duration>,
     deadline: Instant,
 ) -> Result<std::result::Result<SourcePreparation, ContinuationRefusal>> {
-    let source = SnapshotSource::Codex;
+    let source = CONTINUATION_SOURCE;
     let scan_started_at = current_rfc3339();
     let checkpoint_namespace = inputs
         .attribution_context

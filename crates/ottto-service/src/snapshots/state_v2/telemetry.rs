@@ -6,6 +6,11 @@
 //! its pass (windows, decoded counts, Tail totals, baselines) in this
 //! thread's record, so a row for one source serializes only that source's
 //! values, however passes of different sources interleave.
+//!
+//! A thread's record collects only under a live measurement holder: a
+//! `StateV2Pass` (an ordinary prepare's frame or a continuation page) or one
+//! standalone bound load (`Load`). Without one, each measurement prints its
+//! own row and nothing stays behind.
 use super::*;
 use crate::local_resource_diagnostics::stage_memory;
 pub(super) use crate::local_resource_diagnostics::stage_memory::Checkpoint;
@@ -76,6 +81,9 @@ fn stats() -> &'static Mutex<[Sticky; OWNERS]> {
 /// The full row: the owner's sticky gauges and its pass on this thread.
 #[derive(Serialize)]
 struct Row<'a> {
+    /// Set only on a pass end other than the ordinary plateau.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pass_end: Option<&'static str>,
     #[serde(flatten)]
     sticky: &'a Sticky,
     stage_memory: &'a BTreeMap<&'static str, MemoryWindow>,
@@ -93,27 +101,34 @@ pub(super) fn wal_checkpoint_counts(log: u64, done: u64) {
     }
 }
 pub(super) fn event(name: &'static str, value: &impl Serialize) {
-    let owner = owner();
+    event_as(owner(), name, value);
+}
+/// `event` for an explicit owner, when the caller holds the typed source.
+pub(super) fn event_as(owner: Owner, name: &'static str, value: &impl Serialize) {
     let Ok(value) = serde_json::to_value(value) else {
         return;
     };
     if name == "route" {
-        with_pass(owner, |pass| pass.active = value.as_str() == Some("v2"));
+        with_pass(owner, |pass| {
+            pass.active = pass.holder != Holder::Off && value.as_str() == Some("v2");
+        });
     }
     #[cfg(test)]
     THREAD_EVENTS.with(|events| events.borrow_mut().insert(name, value.clone()));
-    let in_pass = in_pass(owner);
+    let (holder, in_pass) = with_pass(owner, |pass| (pass.holder, pass.active));
     if let Ok(mut stats) = stats().lock() {
         let sticky = &mut stats[slot(owner)];
         sticky.latest.insert(name, value.clone());
-        // Baseline gauges already ride the pass-end latest snapshot.
-        if !in_pass {
-            print_snapshot(owner, sticky);
-        } else if !matches!(name, "baseline_age_s" | "baseline_14day_escalation_alarm") {
-            crate::local_resource_diagnostics::state_v2(
+        match (holder, in_pass) {
+            // A standalone load prints its events on its one row.
+            (Holder::Load, _) => {}
+            (_, false) => print_snapshot(owner, sticky),
+            // Baseline gauges already ride the pass-end latest snapshot.
+            _ if matches!(name, "baseline_age_s" | "baseline_14day_escalation_alarm") => {}
+            _ => crate::local_resource_diagnostics::state_v2(
                 owner,
                 &serde_json::json!({ "latest": { name: value } }),
-            );
+            ),
         }
     }
 }
@@ -129,12 +144,12 @@ pub(super) fn maintenance(stats: &impl Serialize) {
     crate::local_resource_diagnostics::state_v2(owner(), stats);
 }
 
-/// Samples in a pass fold into its full plateau row. Outside a pass, omit
-/// unchanged latest snapshots except for fresh memory measurements.
+/// Samples in a pass or a standalone load fold into its full row.
+/// Otherwise, omit unchanged latest snapshots except for fresh memory
+/// measurements.
 fn publish(owner: Owner, sticky: &mut Sticky, memory_sample: bool) {
-    if !in_pass(owner)
-        && (memory_sample || sticky.last_printed_latest.as_ref() != Some(&sticky.latest))
-    {
+    let folds = with_pass(owner, |pass| pass.active || pass.holder == Holder::Load);
+    if !folds && (memory_sample || sticky.last_printed_latest.as_ref() != Some(&sticky.latest)) {
         print_snapshot(owner, sticky);
     }
 }
@@ -142,13 +157,20 @@ fn publish(owner: Owner, sticky: &mut Sticky, memory_sample: bool) {
 /// totals and no written bytes.
 fn print_snapshot(owner: Owner, sticky: &mut Sticky) {
     with_pass(owner, |pass| {
-        print_row(owner, sticky, pass, None);
+        print_row(owner, sticky, pass, None, None);
     });
 }
-fn print_row(owner: Owner, sticky: &mut Sticky, pass: &Pass, written: Option<u64>) {
+fn print_row(
+    owner: Owner,
+    sticky: &mut Sticky,
+    pass: &Pass,
+    written: Option<u64>,
+    pass_end: Option<&'static str>,
+) {
     crate::local_resource_diagnostics::state_v2(
         owner,
         &Row {
+            pass_end,
             sticky,
             stage_memory: &pass.stage_memory,
             retained_heap_bytes: &pass.retained_heap_bytes,
@@ -229,8 +251,7 @@ pub(super) enum Kind {
 pub(super) struct Stage {
     kind: Kind,
     owner: Owner,
-    probe: crate::local_resource_diagnostics::StateV2Probe,
-    finished: bool,
+    probe: Option<crate::local_resource_diagnostics::StateV2Probe>,
 }
 impl Stage {
     pub(super) fn new(kind: Kind) -> Self {
@@ -247,52 +268,46 @@ impl Stage {
         Self {
             kind,
             owner,
-            probe,
-            finished: false,
-        }
-    }
-    fn record(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        let (cpu, steady, peak) = self.probe.finish();
-        let (current, peak_memory) = self.probe.memory();
-        let name = match self.kind {
-            Kind::Save => "save",
-            Kind::Hydrate => "hydrate",
-        };
-        let window = MemoryWindow {
-            current,
-            peak: peak_memory,
-            cpu_us: cpu,
-            wall_us: Some(self.probe.wall_us()),
-            disk: self.probe.disk(),
-            ..Default::default()
-        };
-        with_pass(self.owner, |pass| pass.stage_memory.insert(name, window));
-        if let Ok(mut stats) = stats().lock() {
-            let sticky = &mut stats[slot(self.owner)];
-            sticky.rss_bytes.steady = steady;
-            sticky.rss_bytes.peak = sticky.rss_bytes.peak.into_iter().chain(peak).max();
-            publish(self.owner, sticky, true);
+            probe: Some(probe),
         }
     }
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        self.record();
+        let Some(probe) = self.probe.take() else {
+            return;
+        };
+        let observed = probe.finish();
+        let name = match self.kind {
+            Kind::Save => "save",
+            Kind::Hydrate => "hydrate",
+        };
+        if let Ok(mut stats) = stats().lock() {
+            let rss = &mut stats[slot(self.owner)].rss_bytes;
+            rss.steady = observed.end.rss_bytes;
+            rss.peak = rss.peak.into_iter().chain(observed.peak.rss_bytes).max();
+        }
+        record(self.owner, true, |pass| {
+            pass.stage_memory
+                .insert(name, MemoryWindow::observed(observed));
+        });
     }
 }
 
+/// Starts or joins the hydrating owner's pass under its holder; without a
+/// holder the hydrate is measured alone.
 fn start_hydrate(owner: Owner) {
-    // The first adopted load has no active runtime at prepare entry.
-    // Start its v2 window here, after publication has been verified.
-    if !with_pass(owner, |pass| pass.started) {
-        pass_start();
-    }
-    with_pass(owner, |pass| pass.active = true);
-    initialize_pass(owner);
+    with_pass(owner, |pass| {
+        if pass.holder == Holder::Off {
+            return;
+        }
+        // The first adopted load has no active runtime at prepare entry.
+        // Start its v2 window here, after publication has been verified.
+        if !pass.started {
+            *pass = Pass::started(pass.holder);
+        }
+        pass.active = true;
+    });
 }
 /// Instantaneous counts-only checkpoints; CPU is cumulative process CPU, so
 /// adjacent readings can be subtracted even across ACK work outside hydrate.
@@ -313,7 +328,6 @@ pub(super) fn hydrate_checkpoint(
         return;
     }
     let name = point.name();
-    initialize_pass(owner);
     let cpu = crate::local_resource_diagnostics::state_v2_cpu();
     let window = MemoryWindow {
         current,
@@ -330,7 +344,9 @@ pub(super) fn hydrate_checkpoint(
             .borrow_mut()
             .push((name, serde_json::to_value(&window).unwrap()));
     });
-    record_memory(owner, name, window);
+    record(owner, true, |pass| {
+        pass.stage_memory.insert(name, window);
+    });
 }
 
 /// One verified row read: its stored bytes and, when the digest check
@@ -411,9 +427,24 @@ struct TailPass {
     stage_files_max: u64,
     stage_bytes_max: u64,
 }
-/// One owner's pass on this thread: its baselines, totals and windows.
+/// What holds an owner's record on this thread, and so whether work folds
+/// into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Holder {
+    /// No measurement lifetime: each measurement prints its own row and
+    /// nothing is kept.
+    #[default]
+    Off,
+    /// A `StateV2Pass`: work folds into the pass until its end.
+    Pass,
+    /// One standalone bound load: work folds into it and its end prints one
+    /// full row.
+    Load,
+}
+/// One owner's pass on this thread: its holder, baselines, totals and windows.
 #[derive(Default)]
 struct Pass {
+    holder: Holder,
     active: bool,
     started: bool,
     cpu_start: Option<u64>,
@@ -421,7 +452,6 @@ struct Pass {
     decoded: Decoded,
     tail: TailPass,
     acquire_sampled: bool,
-    initialized: bool,
     stage_memory: BTreeMap<&'static str, MemoryWindow>,
     retained_heap_bytes: BTreeMap<&'static str, serde_json::Value>,
 }
@@ -432,23 +462,36 @@ thread_local! {
 fn with_pass<T>(owner: Owner, f: impl FnOnce(&mut Pass) -> T) -> T {
     PASSES.with(|passes| f(&mut passes.borrow_mut()[slot(owner)]))
 }
-/// Starts this thread's owner's pass, replacing only that owner's record.
+impl Pass {
+    /// A started pass under `holder`, its CPU and written bytes from now;
+    /// it collects only under a holder.
+    fn started(holder: Holder) -> Self {
+        Self {
+            holder,
+            started: true,
+            active: holder != Holder::Off,
+            cpu_start: crate::local_resource_diagnostics::state_v2_cpu_us(),
+            written_start: process_written_bytes(),
+            ..Default::default()
+        }
+    }
+}
+/// Starts this thread's owner's pass, replacing only that owner's record and
+/// keeping its holder.
 pub(in super::super) fn pass_start() {
-    let pass = Pass {
-        started: true,
-        active: true,
-        cpu_start: crate::local_resource_diagnostics::state_v2_cpu_us(),
-        written_start: process_written_bytes(),
-        ..Default::default()
-    };
-    with_pass(owner(), |owned| *owned = pass);
+    with_pass(owner(), |pass| *pass = Pass::started(pass.holder));
 }
 /// Failed v2 hydration cannot carry a baseline into a later preparation.
-/// Only this owner's pass is dropped.
+/// Only this owner's pass values are dropped; its holder stays.
 pub(super) fn abort_pass() {
-    retire(owner());
+    with_pass(owner(), |pass| {
+        *pass = Pass {
+            holder: pass.holder,
+            ..Default::default()
+        }
+    });
 }
-/// Drops `owner`'s pass on this thread. Its sticky gauges stay.
+/// Drops `owner`'s pass and holder on this thread. Its sticky gauges stay.
 fn retire(owner: Owner) {
     let _ = PASSES.try_with(|passes| {
         if let Ok(mut passes) = passes.try_borrow_mut() {
@@ -461,20 +504,33 @@ pub(in super::super) fn phase(name: &'static str) {
     if !in_pass(owner) {
         return;
     }
-    initialize_pass(owner);
-    record_memory(
-        owner,
-        name,
-        MemoryWindow {
-            current: crate::local_resource_diagnostics::state_v2_memory(),
-            ..Default::default()
-        },
-    );
+    let window = MemoryWindow {
+        current: crate::local_resource_diagnostics::state_v2_memory(),
+        ..Default::default()
+    };
+    record(owner, true, |pass| {
+        pass.stage_memory.insert(name, window);
+    });
 }
-fn record_memory(owner: Owner, name: &'static str, window: MemoryWindow) {
-    with_pass(owner, |pass| pass.stage_memory.insert(name, window));
+/// Folds `update` into `owner`'s held pass, then publishes. Without a
+/// holder the measurement prints alone and nothing is kept.
+fn record(owner: Owner, memory_sample: bool, update: impl FnOnce(&mut Pass)) {
+    let alone = with_pass(owner, |pass| {
+        if pass.holder == Holder::Off {
+            let mut alone = Pass::default();
+            update(&mut alone);
+            Some(alone)
+        } else {
+            update(pass);
+            None
+        }
+    });
     if let Ok(mut stats) = stats().lock() {
-        publish(owner, &mut stats[slot(owner)], true);
+        let sticky = &mut stats[slot(owner)];
+        match alone {
+            Some(alone) => print_row(owner, sticky, &alone, None, None),
+            None => publish(owner, sticky, memory_sample),
+        }
     }
 }
 
@@ -483,6 +539,9 @@ pub(in super::super) fn acquired(index: &ScanIndex) {
         return;
     }
     let first = with_pass(owner(), |pass| {
+        if pass.holder == Holder::Off {
+            return false;
+        }
         pass.active = true;
         !std::mem::replace(&mut pass.acquire_sampled, true)
     });
@@ -509,55 +568,81 @@ pub(in super::super) fn retained_pass_end(index: &ScanIndex) {
     else {
         return;
     };
-    initialize_pass(owner);
-    with_pass(owner, |pass| {
-        pass.retained_heap_bytes.insert("active_graph", observation)
+    record(owner, false, |pass| {
+        pass.retained_heap_bytes.insert("active_graph", observation);
     });
-    if let Ok(mut stats) = stats().lock() {
-        publish(owner, &mut stats[slot(owner)], false);
-    }
 }
 
-/// The one owner of a source's state-v2 pass on this thread. The prepare
-/// creates it, a returned frame carries it, and finish consumes the pass's
-/// plateau row once; every other exit (skip, error, refusal, unwind) drops
-/// it, which retires the pass. Nested loads run inside the same pass. The
-/// default owns nothing: work outside an owned pass joins whatever pass its
-/// source has on this thread.
+/// The one holder of a source's state-v2 pass on the thread that created
+/// it. An ordinary prepare creates it, a returned frame carries it, and
+/// finish consumes the pass's plateau row once; a continuation page creates
+/// its own on its worker and ends a completed page with one
+/// `continuation_page` row. Every other exit (skip, error, refusal, unwind)
+/// drops it, which retires the pass. Nested loads join the pass. The default
+/// holds nothing. A handle moved to another thread holds nothing there: its
+/// finish and drop leave that thread's records alone.
 #[derive(Debug, Default)]
-pub(crate) struct StateV2Pass(Option<SnapshotSource>);
+pub(crate) struct StateV2Pass(Option<(SnapshotSource, std::thread::ThreadId)>);
 impl StateV2Pass {
-    /// Begins owning `source`'s pass on this thread, retiring whatever an
-    /// earlier unowned load left there: a source has one frame at a time.
+    /// Begins holding `source`'s pass on this thread, replacing whatever an
+    /// earlier holder left there: a source has one frame at a time.
     pub(crate) fn own(source: SnapshotSource) -> Self {
-        retire(Some(source));
-        Self(Some(source))
+        with_pass(Some(source), |pass| {
+            *pass = Pass {
+                holder: Holder::Pass,
+                ..Default::default()
+            }
+        });
+        Self(Some((source, std::thread::current().id())))
     }
     /// Prints the finished pass's plateau row, then retires the pass.
     pub(crate) fn finish(mut self) {
-        if let Some(source) = self.0.take() {
-            plateau(source);
+        if let Some(source) = self.here() {
+            pass_end(source, PassEnd::Plateau);
         }
+    }
+    /// Prints a completed continuation page's row, then retires the pass.
+    pub(crate) fn finish_continuation_page(mut self) {
+        if let Some(source) = self.here() {
+            pass_end(source, PassEnd::ContinuationPage);
+        }
+    }
+    /// The held source, released, if this is the thread that holds it.
+    fn here(&mut self) -> Option<SnapshotSource> {
+        let (source, thread) = self.0.take()?;
+        (thread == std::thread::current().id()).then_some(source)
     }
 }
 impl Drop for StateV2Pass {
     fn drop(&mut self) {
-        if let Some(source) = self.0.take() {
+        if let Some(source) = self.here() {
             retire(Some(source));
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassEnd {
+    /// An ordinary pass's finish: `post_pass_plateau`, and its CPU joins
+    /// `cpu_per_pass_us`.
+    Plateau,
+    /// A completed, uncommitted continuation page: `continuation_page_end`.
+    ContinuationPage,
+}
 /// One full row per finished pass of `source` on state v2, with only that
 /// pass's values; the pass is retired, so it never prints a second one.
-fn plateau(source: SnapshotSource) {
+fn pass_end(source: SnapshotSource, end: PassEnd) {
     let owner = Some(source);
     let current = crate::local_resource_diagnostics::state_v2_memory();
     let mut ended = with_pass(owner, std::mem::take);
     if !ended.active {
         return;
     }
+    let (window, label) = match end {
+        PassEnd::Plateau => ("post_pass_plateau", None),
+        PassEnd::ContinuationPage => ("continuation_page_end", Some("continuation_page")),
+    };
     ended.stage_memory.insert(
-        "post_pass_plateau",
+        window,
         MemoryWindow {
             current,
             ..Default::default()
@@ -566,6 +651,7 @@ fn plateau(source: SnapshotSource) {
     let cpu = ended
         .cpu_start
         .take()
+        .filter(|_| end == PassEnd::Plateau)
         .zip(crate::local_resource_diagnostics::state_v2_cpu_us())
         .and_then(|(a, b)| b.checked_sub(a));
     let written = ended
@@ -578,16 +664,60 @@ fn plateau(source: SnapshotSource) {
         if let Some(cpu) = cpu {
             sticky.cpu_per_pass_us.observe(cpu);
         }
-        print_row(owner, sticky, &ended, written);
+        print_row(owner, sticky, &ended, written, label);
+    }
+}
+/// One bound load's measurement lifetime. Inside a held pass it joins that
+/// pass. Otherwise it holds its owner's record for the load: the load's
+/// windows, checkpoints, decodes and events fold into it, and its end prints
+/// them on one full row and leaves the record empty. Unwinding prints
+/// nothing.
+pub(super) struct Load {
+    owner: Owner,
+    alone: bool,
+}
+impl Load {
+    pub(super) fn begin() -> Self {
+        let owner = owner();
+        let alone = with_pass(owner, |pass| {
+            if pass.holder != Holder::Off {
+                return false;
+            }
+            *pass = Pass {
+                holder: Holder::Load,
+                started: true,
+                active: true,
+                ..Default::default()
+            };
+            true
+        });
+        Self { owner, alone }
+    }
+}
+impl Drop for Load {
+    fn drop(&mut self) {
+        if !self.alone {
+            return;
+        }
+        let ended = with_pass(self.owner, std::mem::take);
+        if std::thread::panicking() {
+            return;
+        }
+        if let Ok(mut stats) = stats().lock() {
+            print_row(self.owner, &mut stats[slot(self.owner)], &ended, None, None);
+        }
     }
 }
 /// Successful physical decodes, including repeated reads for checks/encoding.
-/// Thread-local per-owner counters never carry record keys and reset when
-/// the owner's pass starts or retires.
+/// Thread-local per-owner counters never carry record keys, count only under
+/// a holder, and reset when the owner's pass starts or retires.
 pub(super) fn decoded(rows: u64, headers: u64, chunks: u64) {
     #[cfg(all(test, unix))]
     crate::snapshots::resource_fixture::record_hydrated(rows);
     with_pass(owner(), |pass| {
+        if pass.holder == Holder::Off {
+            return;
+        }
         pass.decoded.rows = pass.decoded.rows.saturating_add(rows);
         pass.decoded.headers = pass.decoded.headers.saturating_add(headers);
         pass.decoded.chunks = pass.decoded.chunks.saturating_add(chunks);
@@ -616,12 +746,25 @@ struct MemoryWindow {
     #[serde(flatten)]
     disk: Option<crate::local_resource_diagnostics::DiskBytes>,
 }
+impl MemoryWindow {
+    /// A save, hydrate or stage window from its probe's one observation.
+    fn observed(observed: crate::local_resource_diagnostics::StateV2Observation) -> Self {
+        Self {
+            current: observed.end,
+            peak: observed.peak,
+            cpu_us: observed.cpu_us,
+            wall_us: Some(observed.wall_us),
+            disk: observed.disk,
+            ..Default::default()
+        }
+    }
+}
 /// RAII stage window of the owner it began under; fixed label, two bounded
 /// shared samplers, no identifiers.
 pub(in super::super) struct Window {
     name: &'static str,
     owner: Owner,
-    probe: crate::local_resource_diagnostics::StateV2Probe,
+    probe: Option<crate::local_resource_diagnostics::StateV2Probe>,
 }
 impl Window {
     pub(in super::super) fn begin(name: &'static str) -> Option<Self> {
@@ -629,41 +772,24 @@ impl Window {
         if !in_pass(owner) {
             return None;
         }
-        initialize_pass(owner);
         Some(Self {
             name,
             owner,
-            probe: crate::local_resource_diagnostics::StateV2Probe::begin(),
+            probe: Some(crate::local_resource_diagnostics::StateV2Probe::begin()),
         })
     }
 }
 impl Drop for Window {
     fn drop(&mut self) {
-        let (cpu, _, _) = self.probe.finish();
-        let (current, peak) = self.probe.memory();
-        record_memory(
-            self.owner,
-            self.name,
-            MemoryWindow {
-                current,
-                peak,
-                cpu_us: cpu,
-                wall_us: Some(self.probe.wall_us()),
-                disk: self.probe.disk(),
-                ..Default::default()
-            },
-        );
+        let Some(probe) = self.probe.take() else {
+            return;
+        };
+        let window = MemoryWindow::observed(probe.finish());
+        let name = self.name;
+        record(self.owner, true, |pass| {
+            pass.stage_memory.insert(name, window);
+        });
     }
-}
-/// A pass that became active without `pass_start` drops the windows its
-/// owner kept from earlier work, once.
-fn initialize_pass(owner: Owner) {
-    with_pass(owner, |pass| {
-        if !std::mem::replace(&mut pass.initialized, true) {
-            pass.stage_memory.clear();
-            pass.retained_heap_bytes.clear();
-        }
-    });
 }
 
 pub(in super::super) fn acquire_window(index: &ScanIndex) -> Option<Window> {
@@ -737,15 +863,23 @@ mod ops_tests {
         PASSES.with(|passes| *passes.borrow_mut() = previous);
         result
     }
+    /// Holds and activates `owner`'s pass, as a prepare's frame would.
     fn activate(owner: Owner) {
-        with_pass(owner, |pass| pass.active = true);
+        with_pass(owner, |pass| {
+            pass.holder = Holder::Pass;
+            pass.active = true;
+        });
     }
-    /// `owner` has no pass, totals or windows left on this thread.
+    /// An ordinary pass end for `source`.
+    fn plateau(source: SnapshotSource) {
+        pass_end(source, PassEnd::Plateau);
+    }
+    /// `owner` has no holder, pass, totals or windows left on this thread.
     fn pass_is_clear(owner: Owner) -> bool {
         with_pass(owner, |pass| {
-            !pass.active
+            pass.holder == Holder::Off
+                && !pass.active
                 && !pass.started
-                && !pass.initialized
                 && !pass.acquire_sampled
                 && pass.cpu_start.is_none()
                 && pass.written_start.is_none()
@@ -792,6 +926,7 @@ mod ops_tests {
         assert!(pass_is_clear(claude));
         THREAD_CHECKPOINTS.with(|checkpoints| assert!(checkpoints.borrow().is_empty()));
         for cold in [true, false] {
+            let _pass = StateV2Pass::own(SnapshotSource::ClaudeCode);
             pass_start();
             THREAD_CHECKPOINTS.with(|checkpoints| checkpoints.borrow_mut().clear());
             let loaded = if cold {
@@ -850,6 +985,7 @@ mod ops_tests {
         let path = parent.join("claude_code-test-scan-index.json");
         let _route = route(SnapshotSource::ClaudeCode);
         let index = super::super::money_test_support::publish(&ScanIndex::default(), &path);
+        let _pass = StateV2Pass::own(SnapshotSource::ClaudeCode);
         pass_start();
         phase("prepare");
         decoded(13, 0, 0);
@@ -950,6 +1086,7 @@ mod ops_tests {
                     publish(owner, &mut sticky, true);
                 }
                 for _ in 0..2 {
+                    let _pass = StateV2Pass::own(SnapshotSource::Pi);
                     pass_start();
                     plateau(SnapshotSource::Pi);
                     plateau(SnapshotSource::Pi); // A finished pass cannot emit a second end row.
@@ -976,6 +1113,7 @@ mod ops_tests {
         let records = with_fresh_passes(|| {
             let _route = route(SnapshotSource::Pi);
             capture(|| {
+                let _pass = StateV2Pass::own(SnapshotSource::Pi);
                 pass_start();
                 baseline(Path::new("/synthetic-missing-baseline/scan-index.json"));
                 plateau(SnapshotSource::Pi);
@@ -1094,12 +1232,7 @@ mod ops_tests {
         let claude = Some(SnapshotSource::ClaudeCode);
         let state = || {
             with_pass(claude, |pass| {
-                (
-                    pass.active,
-                    pass.cpu_start,
-                    pass.written_start,
-                    pass.initialized,
-                )
+                (pass.active, pass.cpu_start, pass.written_start)
             })
         };
         let (result, records, before, after) = with_fresh_passes(|| {
@@ -1109,7 +1242,6 @@ mod ops_tests {
                     active: true,
                     cpu_start: Some(7),
                     written_start: Some(13),
-                    initialized: true,
                     ..Default::default()
                 }
             });
@@ -1350,7 +1482,7 @@ mod ops_tests {
                     SnapshotSource::Codex,
                     SnapshotSource::Pi,
                 ] {
-                    StateV2Pass(Some(source)).finish();
+                    StateV2Pass(Some((source, std::thread::current().id()))).finish();
                 }
                 // The next pass finishes once.
                 let (index, owner) = prepare(SnapshotSource::ClaudeCode, false).unwrap();
@@ -1385,6 +1517,30 @@ mod ops_tests {
         drop(cold);
         assert_eq!(stage_memory::source(), None);
         let (loaded, loaded_rows) = capture(|| ScanIndex::load(session.path()).unwrap());
+        // The standalone load is measured alone: one full row with its
+        // hydrate window, decodes and `load_span`, and nothing left behind.
+        let full = v2_rows(&loaded_rows)
+            .into_iter()
+            .filter(|(_, counts)| counts["stage_memory"]["hydrate"].is_object())
+            .collect::<Vec<_>>();
+        assert_eq!(full.len(), 1, "{loaded_rows:?}");
+        let span = &full[0].1["latest"]["load_span"];
+        assert!(span["duration_ms"].is_u64() && span["generation"].is_u64());
+        assert!(full[0].1["decoded_per_pass"]["rows"].is_u64());
+        assert!(full[0].1.get("pass_end").is_none());
+        assert!(pass_is_clear(Some(SnapshotSource::Codex)));
+        // A later off-pass event on the same thread prints at once.
+        let (_, later) = capture(|| {
+            let _route = route(SnapshotSource::Codex);
+            event("hold", &"none");
+        });
+        let later = v2_rows(&later);
+        assert_eq!(later.len(), 1, "{later:?}");
+        assert_eq!(later[0].0, "codex");
+        assert_eq!(later[0].1["latest"]["hold"], "none");
+        assert!(later[0].1["stage_memory"]
+            .as_object()
+            .is_some_and(|windows| windows.is_empty()));
         super::super::poison_route_for_test(&loaded);
         let (refused, refused_rows) = capture(|| ScanIndex::load(session.path()));
         assert!(refused.is_err());
@@ -1403,9 +1559,113 @@ mod ops_tests {
                 .any(|(_, counts)| counts["latest"]["hold"].is_string()),
             "{refused_rows:?}"
         );
+        assert!(pass_is_clear(Some(SnapshotSource::Codex)));
         drop(loaded);
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// [behaviour] A continuation page on its own worker thread holds its own
+    /// pass: its store load, decodes and acquire window carry its source,
+    /// a completed page prints one `continuation_page` row (no plateau, no
+    /// `unknown` row), a refused page prints none, and each leaves the
+    /// worker clear for the next page.
+    #[test]
+    fn continuation_pages_report_on_their_own_pass() {
+        use crate::snapshots::scan_index_persistence::Source;
+        let root = crate::test_scratch::canonical_private_dir("continuation-v2-pass");
+        let (session, cold) = super::super::money_test_support::ColdSession::publish(
+            Source::Codex,
+            &ScanIndex::default(),
+            &root,
+        );
+        drop(cold);
+        let path = session.path().to_owned();
+        let codex = SnapshotSource::Codex;
+        // The worker's shape: a fresh thread, the page's route and pass from
+        // prepare through its last step.
+        let page = |complete: bool| {
+            let path = path.clone();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        capture(|| {
+                            let _route = route(codex);
+                            let pass = StateV2Pass::own(codex);
+                            let index = ScanIndex::load(&path).unwrap();
+                            decoded(4, 0, 0);
+                            drop(Window::begin("acquire"));
+                            if complete {
+                                pass.finish_continuation_page();
+                            } else {
+                                drop(pass);
+                            }
+                            drop(index);
+                            pass_is_clear(Some(codex))
+                        })
+                    })
+                    .join()
+                    .unwrap()
+            })
+        };
+        let (completed_clear, completed) = page(true);
+        let (refused_clear, refused) = page(false);
+        assert!(completed_clear && refused_clear);
+        for rows in [&completed, &refused] {
+            let rows = v2_rows(rows);
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter().all(|(source, _)| *source == "codex"),
+                "{rows:?}"
+            );
+        }
+        let ends = |records: &[serde_json::Value]| {
+            v2_rows(records)
+                .into_iter()
+                .filter(|(_, counts)| counts["pass_end"] == "continuation_page")
+                .map(|(_, counts)| counts.clone())
+                .collect::<Vec<_>>()
+        };
+        let end = ends(&completed);
+        assert_eq!(end.len(), 1, "{completed:?}");
+        assert!(end[0]["decoded_per_pass"]["rows"]
+            .as_u64()
+            .is_some_and(|rows| rows >= 4));
+        let windows = end[0]["stage_memory"].as_object().unwrap();
+        for window in ["hydrate", "acquire", "continuation_page_end"] {
+            assert!(windows.contains_key(window), "{window}: {windows:?}");
+        }
+        assert!(!windows.contains_key("post_pass_plateau"));
+        assert!(end[0].get("bytes_written_per_pass").is_some());
+        assert!(ends(&refused).is_empty());
+        assert!(plateau_rows(&completed).is_empty() && plateau_rows(&refused).is_empty());
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// [behaviour] A pass handle moved to another thread holds nothing
+    /// there: its finish and drop leave that thread's pass alone, and the
+    /// creating thread's pass is retired only by its own thread's holder.
+    #[test]
+    fn a_moved_pass_handle_leaves_other_threads_alone() {
+        let pi = Some(SnapshotSource::Pi);
+        with_fresh_passes(|| {
+            let moved = StateV2Pass::own(SnapshotSource::Pi);
+            activate(pi);
+            let (other_kept, _) = std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        activate(pi);
+                        let (_, rows) = capture(|| moved.finish());
+                        (!pass_is_clear(pi), rows)
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert!(other_kept);
+            // The creator's thread still holds its active pass.
+            assert!(with_pass(pi, |pass| pass.active));
+        });
     }
 
     /// [behaviour] Retained heap on the state_v2 row comes from the source's

@@ -759,8 +759,6 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
         frame: SourcePreparation,
         _remaining: Option<usize>,
     ) -> crate::source_rotation::Step<SourcePreparation, Self::Completed> {
-        // Steps of different sources interleave here: tag this one's events.
-        let _route = crate::local_resource_diagnostics::stage_memory::route(frame.source);
         match frame.step() {
             SourcePreparationStep::Pending(frame) => crate::source_rotation::Step::Pending(frame),
             SourcePreparationStep::Refused(frame, reason) => {
@@ -899,11 +897,8 @@ pub(crate) fn retained_with_withheld(
     }
 }
 
-pub(super) const SNAPSHOT_SOURCES: [SnapshotSource; 3] = [
-    SnapshotSource::Codex,
-    SnapshotSource::ClaudeCode,
-    SnapshotSource::Pi,
-];
+pub(super) const SNAPSHOT_SOURCES: [SnapshotSource; SnapshotSource::ALL.len()] =
+    SnapshotSource::ALL;
 
 pub(crate) fn enabled_snapshot_sources(device: &LocalDeviceBinding) -> Vec<SnapshotSource> {
     enabled_snapshot_sources_in(device, &default_support_dir())
@@ -1089,7 +1084,7 @@ pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
         let failures = turn.entry(marker).or_default();
         *failures = if resumed.is_ok() { 0 } else { *failures + 1 };
         if *failures > 3 {
-            crate::snapshots::state_v2::source_erasure_alarm(*failures);
+            crate::snapshots::state_v2::source_erasure_alarm(source, *failures);
         }
     }
 }

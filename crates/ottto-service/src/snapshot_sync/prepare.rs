@@ -396,7 +396,11 @@ pub(super) enum SourcePreparationStep {
 }
 
 impl SourcePreparation {
+    /// One collection step. Steps of different sources interleave on one
+    /// thread (the lane) and a continuation steps on its worker: each step's
+    /// events are tagged with its own source here, for every caller.
     pub(super) fn step(self) -> SourcePreparationStep {
+        let _route = crate::local_resource_diagnostics::stage_memory::route(self.source);
         let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(
             self.source == SnapshotSource::ClaudeCode,
         );
@@ -887,17 +891,10 @@ pub(super) fn prepare_sync_source_inner(
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
-    stage_memory::gauges([
-        (
-            Gauge::StatusHomes,
-            scan_agent_status_collection.codex_scan_homes.len() as u64,
-        ),
-        (
-            Gauge::StatusBindings,
-            scan_agent_status_collection.codex_home_bindings.len() as u64,
-        ),
-        (Gauge::ScanRoots, roots.len() as u64),
-    ]);
+    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
+    if source == SnapshotSource::Codex {
+        scan_agent_status_collection.record_codex_stage_fields();
+    }
     let mut encoded_attribution_key = activity_hint.session_attribution_hmac_key.take();
     let attribution_context = SessionAttributionContext::from_activity_hint(
         source,

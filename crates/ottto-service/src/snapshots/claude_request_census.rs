@@ -546,10 +546,10 @@ impl ClaudeRequestCensus {
 
     /// The census's retained-heap observation on the `state_v2` row.
     pub(crate) fn retained(&self) -> RetainedCensus {
+        let hashes = self.hash_total();
         RetainedCensus {
-            census_hashes: self.hash_total as u64,
-            census_occupancy_alarm: self.hash_total
-                >= CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE / 4 * 3,
+            census_hashes: hashes as u64,
+            census_occupancy_alarm: hashes >= CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE / 4 * 3,
         }
     }
 
@@ -558,7 +558,7 @@ impl ClaudeRequestCensus {
     pub(crate) fn record_stage_hashes(&self) {
         crate::local_resource_diagnostics::stage_memory::adapter_count(
             "claude_census_hashes",
-            self.hash_total as u64,
+            self.hash_total() as u64,
         );
     }
 

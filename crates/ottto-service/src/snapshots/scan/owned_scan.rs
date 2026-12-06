@@ -758,12 +758,7 @@ impl OwnedSourceScan {
                 },
             );
             metadata.scope_created_thread_census(index, roots);
-            metadata.record_stage_fields(
-                index
-                    .traversal
-                    .as_ref()
-                    .map_or(0, |traversal| traversal.codex_rollout_paths.len()),
-            );
+            metadata.record_stage_fields();
             metadata
         } else {
             CodexTitleMetadata::default()
@@ -1265,6 +1260,17 @@ impl OwnedSourceScan {
             page_selection(source.api_slug(), event, amount as u64);
         }
         stage_memory::gauge(Gauge::SelectedFiles, pending_paths.len() as u64);
+        if let Some(traversal) = index
+            .traversal
+            .as_ref()
+            .filter(|_| source == SnapshotSource::Codex)
+        {
+            // The Codex adapter's roster: the rollouts this selection chose from.
+            stage_memory::adapter_count(
+                "codex_rollout_paths",
+                traversal.codex_rollout_paths.len() as u64,
+            );
+        }
         index.resume_census_window_end = Some(census_window_end.clone());
         let mut census = ScanCensus {
             causes,
