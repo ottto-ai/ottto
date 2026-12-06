@@ -163,8 +163,7 @@ fn off_v1_growth_is_unknown_and_diagnostics_need_no_registry() {
                     crate::local_resource_diagnostics::source_prepare(
                         source.api_slug(),
                         || {
-                            let mut index =
-                                ScanIndex::load_attributed(&path, Some(source)).unwrap();
+                            let mut index = ScanIndex::load(&path).unwrap();
                             assert!(index.v2.is_none());
                             assert!(index.decode_holds.is_empty());
                             let before = fs::read(&path).unwrap();
@@ -541,11 +540,7 @@ mod hydrate_parity {
         publish(&f, &mapped);
         expected.generation = 1;
         let fence_bytes = fs::read(&f.path).unwrap();
-        let load = || {
-            ScanIndex::load_inner(&f.path, Some(s::SnapshotSource::ClaudeCode))
-                .unwrap()
-                .0
-        };
+        let load = || ScanIndex::load_inner(&f.path).unwrap().0;
         let actual = load();
         // Both production save modes enter this exact current-snapshot CAS.
         // Keep working edits/removals intact; compare normalized custody only.
@@ -559,7 +554,7 @@ mod hydrate_parity {
             let session = guard.as_mut().unwrap();
             let mut tx = session.db.begin(TxnMode::Read).unwrap();
             let generation = working.generation;
-            kinds_misc::merge_cas_at(&mut tx, &mut working, generation).unwrap();
+            kinds_misc::merge_cas_at(&mut tx, &working, generation).unwrap();
             kinds_files::merge_growth_cas(&mut tx, &mut working).unwrap();
             assert!(working.decode_holds.same_as(&actual.decode_holds));
             assert_eq!(
@@ -738,52 +733,137 @@ mod hydrate_parity {
         assert!(!actual.accepted_snapshot_fingerprints.contains("bad"));
         assert!(!actual.claude_history_gate_loaded);
     }
-    /// [format] v2 load rearms legacy terminal with the v1 pacing rule.
+    /// [format] Old refusal leaves open through strict native hydration and
+    /// raw-held repair. An ordinary save removes them without moving custody.
     #[test]
-    fn v2_load_rearms_legacy_terminal_with_the_v1_pacing_rule() {
-        let mut index = seed();
-        let fingerprint = "b".repeat(64);
-        let mut quarantine = s::snapshot_quarantine_record(s::SnapshotSource::ClaudeCode);
-        quarantine.disposition = s::SnapshotQuarantineDisposition::UnprovenTerminal;
-        quarantine.failed_reconstruction_count = s::MAX_SNAPSHOT_RECONSTRUCTION_FAILURES;
-        quarantine.retry_after_unix_seconds = 0;
-        quarantine.reconstruction_contract = 0;
-        index
-            .quarantined_snapshot_fingerprints
-            .insert(fingerprint.clone(), quarantine);
-        let f = Fixture::new();
-        let mut expected = index.clone();
-        let expected_record = expected
-            .quarantined_snapshot_fingerprints
-            .get_mut(&fingerprint)
-            .unwrap();
-        expected_record.contract_retry_claims = Some(0);
-        expected_record.reconstruction_contract = s::terminal_contract_retry::current_contract();
-        expected_record.failed_reconstruction_count = s::MAX_SNAPSHOT_RECONSTRUCTION_FAILURES - 1;
-        expected_record.disposition = s::SnapshotQuarantineDisposition::RetryPending;
-        publish(&f, &index);
-        let earliest = crate::snapshot_sync::quarantine_retry_after(&fingerprint);
-        let (mut actual, _) =
-            ScanIndex::load_inner(&f.path, Some(s::SnapshotSource::ClaudeCode)).unwrap();
-        let latest = crate::snapshot_sync::quarantine_retry_after(&fingerprint);
-        let record = &actual.quarantined_snapshot_fingerprints[&fingerprint];
-        assert_eq!(record.contract_retry_claims, Some(0));
-        assert!((earliest..=latest).contains(&record.retry_after_unix_seconds));
-        // Separate loads sample the wall clock independently. Compare the full
-        // graph after accounting solely for that clock sample, and prove the
-        // actual deadline against the shared jitter/pacing rule above.
-        expected.generation = 1;
-        expected
-            .quarantined_snapshot_fingerprints
-            .get_mut(&fingerprint)
-            .unwrap()
-            .retry_after_unix_seconds = 0;
-        actual
-            .quarantined_snapshot_fingerprints
-            .get_mut(&fingerprint)
-            .unwrap()
-            .retry_after_unix_seconds = 0;
-        assert_graph(&expected, &actual);
+    fn saved_refusal_rows_drop_retired_leaves_without_changing_custody() {
+        use s::e2_pipeline_scan_fixture::{attach_raw_for_test, released_quarantine_rows};
+        use serde_json::{json, Value};
+
+        let (released, expected) = released_quarantine_rows();
+        let kind = "refusal.snapshot";
+        let field = "quarantined_snapshot_fingerprints";
+        let account = "8".repeat(64);
+        let identity = json!({
+            "account_identifier_hash": "9".repeat(64),
+            "workspace_identifier_hash": "a".repeat(64),
+        });
+        for repair in [false, true] {
+            let f = Fixture::new();
+            let mut index = seed();
+            index.session_account_bindings.insert(
+                account.clone(),
+                serde_json::from_value(identity.clone()).unwrap(),
+            );
+            if repair {
+                for (fingerprint, record) in &released {
+                    let mut damaged = record.clone();
+                    // Force the raw-held repair arm while retaining its deadline.
+                    damaged["failed_reconstruction_count"] = Value::Null;
+                    attach_raw_for_test(&mut index, field, fingerprint, &damaged.to_string());
+                }
+                publish(&f, &index);
+            } else {
+                index.quarantined_snapshot_fingerprints =
+                    serde_json::from_value(serde_json::to_value(&expected).unwrap()).unwrap();
+                publish(&f, &index);
+                let index = ScanIndex::load(&f.path).unwrap();
+                with_session_db(&index, |db| {
+                    let mut tx = db.begin(TxnMode::Write).unwrap();
+                    for (fingerprint, record) in &released {
+                        mapper::put(&mut tx, &mapper::key(kind, fingerprint, 1).unwrap(), record)
+                            .unwrap();
+                    }
+                    assert_eq!(tx.commit(G, G + 1), DurableCommitOutcome::Committed(G + 1));
+                });
+                drop(index);
+                cold_close_for_test(&f.path).unwrap();
+            }
+            let assert_custody = |index: &ScanIndex| {
+                assert!(index.decode_holds.is_empty());
+                assert!(index.accepted_snapshot_fingerprint_recorded(&"a".repeat(64)));
+                assert_eq!(
+                    serde_json::to_value(&index.session_account_bindings[&account]).unwrap(),
+                    identity
+                );
+                assert_eq!(
+                    serde_json::to_value(&index.quarantined_snapshot_fingerprints).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+            };
+            let mut actual =
+                ScanIndex::load_for_snapshot_source(&f.path, s::SnapshotSource::ClaudeCode)
+                    .unwrap();
+            assert_custody(&actual);
+            assert_eq!(
+                actual.decode_holds.v2_provenance().1,
+                if repair { released.len() as u64 } else { 0 }
+            );
+            actual.save(&f.path).unwrap();
+            drop(actual);
+            cold_close_for_test(&f.path).unwrap();
+            let reopened = ScanIndex::load(&f.path).unwrap();
+            assert_custody(&reopened);
+            with_session_db(&reopened, |db| {
+                let mut tx = db.begin(TxnMode::Read).unwrap();
+                assert_eq!(
+                    mapper::read_map::<Value>(&mut tx, kind, None, None).unwrap(),
+                    expected
+                );
+                mapper::rows(&mut tx, &format!("raw_hold.{field}"), |_, _| {
+                    panic!("repaired raw member must be removed by the save")
+                })
+                .unwrap();
+            });
+        }
+
+        let legacy = released.values().next().unwrap().to_string();
+        let current = expected.values().next().unwrap().to_string();
+        for (member, key, injected, error) in [
+            (
+                &legacy,
+                r#""witness":{"#,
+                r#""witness":{"reconstruction_contract":1,"#,
+                "state_v2_ignored_field",
+            ),
+            (
+                &current,
+                r#""disposition":"#,
+                r#""disposition":"unproven_terminal","disposition":"#,
+                "duplicate field `disposition`",
+            ),
+            (
+                &legacy,
+                r#""disposition":"#,
+                r#""disposition":"unproven_terminal","disposition":"#,
+                "duplicate field `disposition`",
+            ),
+            (
+                &current,
+                r#""snapshot_schema_version":"#,
+                r#""snapshot_schema_version":6,"snapshot_schema_version":"#,
+                "duplicate field `snapshot_schema_version`",
+            ),
+            (
+                &legacy,
+                r#""snapshot_schema_version":"#,
+                r#""snapshot_schema_version":6,"snapshot_schema_version":"#,
+                "duplicate field `snapshot_schema_version`",
+            ),
+            (
+                &legacy,
+                r#""reconstruction_contract":"#,
+                r#""reconstruction_contract":1,"reconstruction_contract":"#,
+                "duplicate field `reconstruction_contract`",
+            ),
+        ] {
+            let damaged = member.replacen(key, injected, 1);
+            let raw = format!(r#"{{"legacy":{legacy},"member":{damaged}}}"#);
+            let refusal =
+                codec::strict_json::<BTreeMap<String, s::SnapshotQuarantineRecord>>(raw.as_bytes())
+                    .unwrap_err();
+            assert!(refusal.to_string().contains(error), "{refusal:#}");
+        }
     }
     /// [money] typed unbound authority rearms files.
     #[test]

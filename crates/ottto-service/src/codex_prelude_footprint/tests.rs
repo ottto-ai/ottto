@@ -1501,92 +1501,49 @@ fn uploader_selection_and_request_do_not_acquire_sources_after_eviction_or_feed_
     );
     fs::remove_file(&path).unwrap();
     assert!(!path.exists());
-    let ((chosen, bytes), acquired) = source_acquisitions(|| {
-        let chosen = select_candidates(
-            &feed,
-            &roots,
-            &support,
-            "dest",
-            Instant::now() + Duration::from_secs(60),
-        );
-        assert_eq!(chosen.len(), 1);
-        let bytes = request_json(&chosen[0].0, &dir, &dir).unwrap();
-        (chosen, bytes)
-    });
-    assert_eq!(chosen[0].0.first_input_tokens, Some(17));
-    assert!(!bytes.is_empty());
-    assert!(acquired.is_empty());
-}
+    let state_dir = support.join(STATE_DIR);
+    fs::create_dir(&state_dir).unwrap();
+    let stale_index = state_dir.join("index.json");
+    let stale_bytes = b"invalid legacy index";
+    let cache = upload_cache_path(&support, &sha256_hex(&[dir.to_str().unwrap()]));
+    let select_request_and_check_watermark = || {
+        let mut entry = UploadCacheEntry {
+            identity: "dest".into(),
+            request_sha256: String::new(),
+            posted_at: String::new(),
+            started_at: None,
+        };
+        write_json_atomic(&cache, &entry, JsonCacheKind::CodexPreludeFootprint);
+        let ((chosen, bytes), acquired) = source_acquisitions(|| {
+            let chosen = select_candidates(
+                &feed,
+                &roots,
+                &support,
+                "dest",
+                Instant::now() + Duration::from_secs(60),
+            );
+            assert_eq!(chosen.len(), 1);
+            let bytes = request_json(&chosen[0].0, &dir, &dir).unwrap();
+            (chosen, bytes)
+        });
+        assert_eq!(chosen[0].0.first_input_tokens, Some(17));
+        assert!(!bytes.is_empty());
+        assert!(acquired.is_empty());
+        entry.started_at = Some(chosen[0].0.started_at.unwrap());
+        write_json_atomic(&cache, &entry, JsonCacheKind::CodexPreludeFootprint);
+        let (chosen, acquired) = select(&feed);
+        assert!(acquired.is_empty());
+        (bytes, chosen.is_empty())
+    };
+    let baseline = select_request_and_check_watermark();
+    assert!(baseline.1);
+    fs::write(&stale_index, stale_bytes).unwrap();
+    assert_eq!(select_request_and_check_watermark(), baseline);
 
-#[test]
-fn obsolete_index_cleanup_counts_once_and_never_sweeps_a_directory() {
-    for (case, expected) in [
-        ("removed", [1, 0, 0]),
-        ("absent", [0, 1, 0]),
-        ("failed", [0, 0, 1]),
-    ] {
-        let support = ScratchDir::new("prelude-index-cleanup");
-        let state_dir = support.join(STATE_DIR);
-        fs::create_dir(&state_dir).unwrap();
-        fs::create_dir(support.join("context_footprint")).unwrap();
-        fs::write(support.join("context_footprint/disabled"), b"").unwrap();
-        let index = state_dir.join("index.json");
-        let sibling = state_dir.join("upload-cache.json");
-        fs::write(&sibling, b"preserve-upload-cache").unwrap();
-        match case {
-            "removed" => fs::write(&index, b"obsolete-not-decoded").unwrap(),
-            "failed" => {
-                fs::create_dir(&index).unwrap();
-                fs::write(index.join("canary"), b"never-sweep").unwrap();
-            }
-            _ => {}
-        }
-        let feed = CodexPreludeFeed::default();
-        assert_eq!(metric(&feed, "index_cleanup_removed"), 0);
-        assert_eq!(metric(&feed, "index_cleanup_absent"), 0);
-        assert_eq!(metric(&feed, "index_cleanup_failed"), 0);
-        // The disabled gate keeps this real uploader entry point away from
-        // credentials/network; cleanup runs before that gate.
-        harvest_once(&support, &support, &feed).unwrap();
-        assert_eq!(
-            [
-                metric(&feed, "index_cleanup_removed"),
-                metric(&feed, "index_cleanup_absent"),
-                metric(&feed, "index_cleanup_failed")
-            ],
-            expected
-        );
-        assert_eq!(index.exists(), case == "failed");
-        assert_eq!(index.is_dir(), case == "failed");
-        assert_eq!(
-            fs::read(index.join("canary")).ok(),
-            (case == "failed").then(|| b"never-sweep".to_vec())
-        );
-        assert_eq!(fs::read(&sibling).unwrap(), b"preserve-upload-cache");
-        assert!(!feed.metrics().contains("index.json"));
-        if case != "failed" {
-            fs::write(&index, b"later-file-stays").unwrap();
-        }
-        harvest_once(&support, &support, &feed).unwrap();
-        assert_eq!(
-            [
-                metric(&feed, "index_cleanup_removed"),
-                metric(&feed, "index_cleanup_absent"),
-                metric(&feed, "index_cleanup_failed")
-            ],
-            expected,
-            "one attempt per daemon feed"
-        );
-        assert_eq!(
-            fs::read(&index).ok(),
-            (case != "failed").then(|| b"later-file-stays".to_vec())
-        );
-        assert_eq!(fs::read(&sibling).unwrap(), b"preserve-upload-cache");
-        assert_eq!(
-            fs::read(index.join("canary")).ok(),
-            (case == "failed").then(|| b"never-sweep".to_vec())
-        );
-    }
+    fs::write(state_dir.join("disabled"), b"").unwrap();
+    let ((), acquired) = source_acquisitions(|| harvest_once(&dir, &support, &feed).unwrap());
+    assert!(acquired.is_empty());
+    assert_eq!(fs::read(&stale_index).unwrap(), stale_bytes);
 }
 
 #[test]

@@ -927,10 +927,7 @@ where
         for index in indices {
             let fp = fingerprint(&items[*index]);
             if progress.active_quarantine_retries.contains(fp)
-                && progress
-                    .quarantined_fingerprints
-                    .get(fp)
-                    .is_some_and(|record| record.contract_retry_claims.is_none())
+                && progress.quarantined_fingerprints.contains_key(fp)
             {
                 progress.pace_retry(fp);
                 retry_attempted = true;
@@ -1154,14 +1151,7 @@ where
         } else if conflicted.contains(item_fingerprint) {
             // An owed new answer rides the next selecting page; any other
             // conflict gets its mandatory probe within one hour.
-            // Terminal-contract re-arm: main's 6-12 h cadence, unchanged (separate timer).
-            let contract_rearm = progress
-                .quarantined_fingerprints
-                .get(item_fingerprint)
-                .is_some_and(|record| record.contract_retry_claims.is_some());
-            let retry_after = if contract_rearm {
-                quarantine_retry_after(item_fingerprint)
-            } else if answer_owed_now.contains(item_fingerprint) {
+            let retry_after = if answer_owed_now.contains(item_fingerprint) {
                 now
             } else {
                 conflict_probe_after(item_fingerprint, now)

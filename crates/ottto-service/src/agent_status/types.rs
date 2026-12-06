@@ -2,7 +2,6 @@
 //! Used by the agent-status facade and its provider collectors.
 //! Keeps existing data shapes, constants, and inherent operations together.
 
-use crate::agent_status::claude_oauth_usage_opaque_caller_key;
 use crate::agent_status::claude_oauth_usage_slot_caller_key;
 use crate::agent_status::looks_like_safe_model_id;
 use crate::agent_status::pi_route_classification;
@@ -65,8 +64,6 @@ pub(super) const CLAUDE_OAUTH_USAGE_CACHE_FILE: &str = "usage-cache.json";
 
 pub(super) const CLAUDE_OAUTH_USAGE_ACCOUNT_STATE_DIR: &str = "claude-oauth-usage/accounts";
 
-pub(super) const CLAUDE_OAUTH_USAGE_LEGACY_CACHE_FILE: &str = "claude-code-oauth-usage-cache.json";
-
 /// Display fallback only: how long a cached payload may still be rendered (as
 /// `Stale`) when the endpoint cannot be reached. Not a refresh cadence.
 pub(super) const CLAUDE_OAUTH_USAGE_CACHE_MAX_AGE_SECONDS: u64 = 24 * 60 * 60;
@@ -102,8 +99,6 @@ pub(crate) const CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE: &str =
     "claude-oauth-usage-network-disabled";
 
 pub(super) const CLAUDE_OAUTH_USAGE_BREAKER_FILE: &str = "breaker.json";
-
-pub(super) const CLAUDE_OAUTH_USAGE_LEGACY_BREAKER_FILE: &str = "claude-oauth-usage-breaker.json";
 
 pub(super) const CLAUDE_CONFIG_SLOT_COLLECTION_STATE_LOCK_FILE: &str =
     ".claude-config-slot-collection-state.lock";
@@ -141,8 +136,6 @@ pub(super) const CLAUDE_OAUTH_USAGE_AUTH_BACKOFF_BASE_SECONDS: u64 = 15 * 60;
 pub(super) static CLAUDE_OAUTH_COLLECTION_ATTEMPT_LOCKS: OnceLock<
     Mutex<BTreeMap<String, &'static Mutex<()>>>,
 > = OnceLock::new();
-
-pub(super) static CLAUDE_OAUTH_LEGACY_MIGRATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub(super) static CLAUDE_SLOT_COLLECTION_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -359,8 +352,6 @@ pub(super) struct ClaudeOAuthUsageCache {
 /// meter. Released v3 account-only caches cannot prove organization ownership
 /// and are discarded rather than relabeled.
 pub(super) const CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION: u16 = 4;
-
-pub(super) const CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION: u16 = 3;
 
 #[cfg(test)]
 pub(super) static CLAUDE_OAUTH_PROVIDER_CALLS: std::sync::atomic::AtomicUsize =
@@ -883,39 +874,7 @@ pub(super) const CLAUDE_OAUTH_USAGE_DEFAULT_CALLER_KEY: &str = "default";
 
 pub(super) const CLAUDE_OAUTH_USAGE_SLOT_CALLER_KEY_PREFIX: &str = "slot-sha256:";
 
-/// Raw-slot-id key form written only by an unreleased build; migrated on read.
-pub(super) const CLAUDE_OAUTH_USAGE_RAW_SLOT_CALLER_KEY_PREFIX: &str = "slot:";
-
 impl ClaudeOAuthUsageBreaker {
-    /// Rewrite any raw slot-id caller keys into their opaque form. Returns
-    /// whether anything changed, so the caller can persist the migration.
-    pub(super) fn migrate_raw_caller_keys(&mut self) -> bool {
-        let raw = |key: &str| key.starts_with(CLAUDE_OAUTH_USAGE_RAW_SLOT_CALLER_KEY_PREFIX);
-        let mut changed = false;
-        if self.auth_callers.keys().any(|key| raw(key)) {
-            let callers = std::mem::take(&mut self.auth_callers);
-            for (key, state) in callers {
-                let key = claude_oauth_usage_opaque_caller_key(&key);
-                match self.auth_callers.get(&key) {
-                    Some(existing)
-                        if existing.last_failure_at_epoch_seconds
-                            >= state.last_failure_at_epoch_seconds => {}
-                    _ => {
-                        self.auth_callers.insert(key, state);
-                    }
-                }
-            }
-            changed = true;
-        }
-        if let Some(record) = self.last_auth_failure.as_mut() {
-            if raw(&record.caller) {
-                record.caller = claude_oauth_usage_opaque_caller_key(&record.caller);
-                changed = true;
-            }
-        }
-        changed
-    }
-
     /// Nothing left but identity and history: the file can be removed.
     #[cfg(test)]
     pub(super) fn holds_no_state(&self) -> bool {
@@ -937,22 +896,17 @@ impl ClaudeOAuthUsageBreaker {
 /// rejections and their backoff are recorded per caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClaudeOAuthUsageCaller {
-    /// The default `~/.claude` login. May migrate the old root usage cache.
+    /// The default Claude Code login.
     Default,
     /// The default login for an account that a registered managed slot has
     /// proved it reads. The slot's credential is the single provider caller;
-    /// the default path serves the shared account cache only. May migrate the
-    /// old root usage cache.
+    /// the default path serves the shared account cache only.
     DefaultDeferredToSlot,
     /// A registered slot, by its local slot id.
     RegisteredSlot(String),
 }
 
 impl ClaudeOAuthUsageCaller {
-    pub(super) fn legacy_root_migration(&self) -> bool {
-        matches!(self, Self::Default | Self::DefaultDeferredToSlot)
-    }
-
     pub(super) fn may_call_provider(&self) -> bool {
         !matches!(self, Self::DefaultDeferredToSlot)
     }

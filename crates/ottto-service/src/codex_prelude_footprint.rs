@@ -1357,7 +1357,6 @@ fn upload_cache_path(support_dir: &Path, workspace_hash: &str) -> PathBuf {
 
 /// One pass, called from the Claude Code footprint thread after its cycle.
 pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeFeed) -> Result<()> {
-    feed.cleanup_index(support_dir);
     if local_harvest_disabled(support_dir) {
         return Ok(());
     }
