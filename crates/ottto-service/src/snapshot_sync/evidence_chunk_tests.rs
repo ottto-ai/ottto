@@ -2,6 +2,10 @@
 //! chunks, with the rows of one chunk resident at a time.
 use super::*;
 
+mod tests {
+    mod witness_upgrade_baseline;
+}
+
 impl StreamedChecks {
     /// One enrichment against both references: the whole-corpus fold, then
     /// the page as one evidence chunk (reads not compared: a scope root two
