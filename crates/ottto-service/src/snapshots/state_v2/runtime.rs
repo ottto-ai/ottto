@@ -431,6 +431,10 @@ fn load_with_custody(
             LoadOrigin::Loaded
         };
         if let Some((identity, db_path)) = pair {
+            // One hydrate window per load, from the verified route's entry
+            // through a warm attempt and any reopen after it. It starts or
+            // joins the held pass first, so the entry checkpoint folds in.
+            let _hydrate = telemetry::Stage::new(telemetry::Kind::Hydrate);
             telemetry::hydrate_checkpoint(telemetry::Checkpoint::RouteEntry, 0, None);
             load_started = Some(Instant::now());
             state.latched = true;
@@ -449,7 +453,6 @@ fn load_with_custody(
                         .filter(|stamp| session.identity == identity && session.stamp == *stamp)
                     {
                         // Reuse the connection, but hydrate the durable graph each pass.
-                        let _gauge = telemetry::Stage::new(telemetry::Kind::Hydrate);
                         // The image read must be the stamp this session holds:
                         // after a commit from elsewhere neither its baseline
                         // nor its lineage is adopted; reopen below.
@@ -472,7 +475,6 @@ fn load_with_custody(
                 state.save_digests = None;
                 state.current = None;
             }
-            let _gauge = telemetry::Stage::new(telemetry::Kind::Hydrate);
             let mut db = sqlite::Sqlite::open_gated(&db_path, &identity, |db| {
                 refuse_unsupported_versions(db, binding.source)
             })

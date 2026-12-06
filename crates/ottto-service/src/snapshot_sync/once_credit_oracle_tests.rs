@@ -718,6 +718,7 @@ impl OracleHome {
             (Vec::new(), Vec::new())
         };
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(source_kind(self.source))],
             source_health_snapshot: test_agent_status(source_kind(self.source)),
             codex_scan_homes,

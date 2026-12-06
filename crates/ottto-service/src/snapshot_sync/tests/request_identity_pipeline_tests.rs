@@ -162,6 +162,7 @@ fn identity_pipeline_cycle(
     let mut transport = crate::net_resilience::TransportCycleOutcome::default();
     let preparation = crate::agent_status_refresh::with_test_collection(
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
             source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
             codex_scan_homes: Vec::new(),
@@ -598,6 +599,7 @@ fn preparation_error_preserves_normalization_counts_on_scan_worker() {
     let (result, rows) = crate::local_resource_diagnostics::capture(|| {
         crate::agent_status_refresh::with_test_collection(
             AgentStatusCollection {
+                codex_status_counts: None,
                 snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
                 source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
                 codex_scan_homes: Vec::new(),

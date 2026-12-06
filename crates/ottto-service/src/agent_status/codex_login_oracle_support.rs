@@ -150,7 +150,12 @@ pub(crate) fn collection(homes: &[PathBuf]) -> AgentStatusCollection {
         })
         .collect();
     let source_health_snapshot = codex_source_health_snapshot(&candidates, captured_at, expires_at);
+    let codex_status_counts = Some(crate::agent_status::CodexStatusCounts {
+        homes: homes.len(),
+        bindings: codex_home_bindings.len(),
+    });
     AgentStatusCollection {
+        codex_status_counts,
         snapshots: vec![source_health_snapshot.clone()],
         source_health_snapshot,
         codex_scan_homes: homes.to_vec(),
