@@ -1532,6 +1532,46 @@ fn mutable_row_over_its_target_commits_and_alarms() {
         serde_json::to_vec(&row).unwrap()
     );
 }
+/// [behaviour] Reading one large row holds no extra full copy of it. A
+/// compressed row is expanded once, by the store's digest check, and that
+/// expansion is decoded; a plain row's stored bytes move into the decode. The
+/// peak is the exact decode's own working set: the row (then its canonical
+/// re-encode) and three JSON trees (guard input, value, restored), plus slack.
+#[test]
+fn large_row_read_keeps_no_extra_full_copy() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    const LEN: usize = 4 * 1024 * 1024;
+    let tmp = Scratch::new();
+    let mut db = tmp.live_store();
+    let row = serde_json::json!({ "members": {}, "occurrences": "x".repeat(LEN) });
+    let json = serde_json::to_vec(&row).unwrap();
+    let compressed = traversal("synthetic-compressed".into());
+    let plain = traversal("synthetic-plain".into());
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    mapper::put(&mut tx, &compressed, &row).unwrap();
+    put(&mut tx, &plain, &json);
+    assert_eq!(tx.commit(0, 1), DurableCommitOutcome::Committed(1));
+    let mut tx = db.begin(TxnMode::Read).unwrap();
+    for (key, frame) in [(compressed, true), (plain, false)] {
+        let header = tx.get(&key).unwrap().unwrap();
+        let stored = mapper::bytes(&mut tx, &header).unwrap();
+        assert_eq!(stored.starts_with(codec::MAGIC), frame);
+        drop(stored);
+        let (restored, stats) = crate::retry_allocation_probe::measure(|| {
+            mapper::read::<serde_json::Value>(&mut tx, &header, None).unwrap()
+        });
+        assert_eq!(restored, row);
+        let (peak, bound) = (stats.requested_peak, 4 * json.len() + json.len() / 2);
+        assert!(
+            peak <= bound,
+            "frame={frame}: read peak {peak} bytes for a {}-byte row ({:.2} rows), bound {bound}",
+            json.len(),
+            peak as f64 / json.len() as f64
+        );
+    }
+}
 /// [format] sqlite full at a row or chunk write rolls back the complete save.
 #[test]
 fn sqlite_full_at_row_or_chunk_write_rolls_back_the_complete_save() {
