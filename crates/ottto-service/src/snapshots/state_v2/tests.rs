@@ -1575,6 +1575,168 @@ fn large_row_read_keeps_no_extra_full_copy() {
     }
     assert!(over.is_empty(), "{}", over.join("; "));
 }
+/// Frozen copy of the stored-digest logic as shipped in 0.1.273, before reads
+/// reused its expansion (`codec::stored_digest` and `codec::expand`, verbatim
+/// but for paths), so the golden test also compares the new path with it.
+fn stored_digest_v0_1_273(key: &RowKey, version: u32, bytes: &[u8]) -> Result<[u8; 16]> {
+    use sha2::Digest;
+    let mut h = value_digest_start(version);
+    let opaque = matches!(key,RowKey::Record{kind,..} if kind.name().starts_with("raw_hold."))
+        || tail::owned(key);
+    if !matches!(key, RowKey::Meta(_)) && !opaque && bytes.starts_with(codec::MAGIC) {
+        h.update(expand_v0_1_273(bytes, value_cap(key))?);
+    } else {
+        h.update(bytes);
+    }
+    Ok(integrity(h))
+}
+fn expand_v0_1_273(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
+    let json = if bytes.starts_with(codec::MAGIC) {
+        codec::expand_frame(bytes, cap)?
+    } else {
+        anyhow::ensure!(bytes.len() as u64 <= cap, "state_v2_value_admission");
+        bytes.to_vec()
+    };
+    anyhow::ensure!(
+        matches!(
+            json.iter().copied().find(|b| !b.is_ascii_whitespace()),
+            Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
+        ),
+        "state_v2_value_codec"
+    );
+    Ok(json)
+}
+/// [format] Persisted value digests stay the golden bytes, per row type: a
+/// plain and a zstd record, a record an older writer stored with a retired
+/// leaf, a shared request set, a control and an opaque raw hold. Each literal
+/// was computed outside Rust as the first 16 bytes of SHA-256 over the value
+/// domain, the big-endian value version and the logical bytes (a frame's
+/// expansion; a raw hold's or control's stored bytes). The writer's header,
+/// the shipped logic and `verified_digest` all match it, and every row still
+/// reads as before, the retired leaf dropped.
+#[test]
+fn persisted_digests_match_golden_bytes() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    fn hex_bytes<const N: usize>(text: &str) -> [u8; N] {
+        assert_eq!(text.len(), 2 * N);
+        let mut out = [0; N];
+        for (n, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * n..2 * n + 2], 16).unwrap();
+        }
+        out
+    }
+    let tmp = Scratch::new();
+    let mut db = tmp.live_store();
+    let plain_value = serde_json::json!({ "count": 7, "name": "golden-plain" });
+    let frame_value = serde_json::json!({ "fill": "x".repeat(1024) });
+    let evidence = serde_json::json!({ "golden": "x".repeat(1024) });
+    let retired_bytes: &[u8] = br#"{"direction":{"policy":[true,false,false,false,false],"context":null,"previous_context":"a","last_change_mask":2}}"#;
+    let raw_bytes: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3];
+    let since: u64 = 1_788_256_800_000_000_000;
+    let plain = traversal("golden-plain".into());
+    let frame = traversal("golden-frame".into());
+    let retired = mapper::key("proof.upload_context", "", 0).unwrap();
+    let control = RowKey::Meta("job_template_since".into());
+    let raw = raw_hold("golden-raw".into());
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    mapper::put(&mut tx, &plain, &plain_value).unwrap();
+    mapper::put(&mut tx, &frame, &frame_value).unwrap();
+    // Only an older writer stored the retired leaf: its literal stored bytes.
+    put(&mut tx, &retired, retired_bytes);
+    let (set, _) = interning::resolve(&mut tx, "requests", &evidence).unwrap();
+    mapper::put(&mut tx, &control, &since).unwrap();
+    put(&mut tx, &raw, raw_bytes);
+    assert_eq!(tx.commit(0, 1), DurableCommitOutcome::Committed(1));
+    let set_key = RowKey::RequestSet(set);
+    let x = "x".repeat(1024);
+    // (row, stored as a frame, digest covers an expansion, logical bytes, digest)
+    let golden: [(&RowKey, bool, bool, Vec<u8>, &str); 6] = [
+        (
+            &plain,
+            false,
+            false,
+            br#"{"count":7,"name":"golden-plain"}"#.to_vec(),
+            "b34b3cd684a73939b08134ab94975ff8",
+        ),
+        (
+            &frame,
+            true,
+            true,
+            format!(r#"{{"fill":"{x}"}}"#).into_bytes(),
+            "9bf0c35b8388ba82f1195e85c67494e4",
+        ),
+        (
+            &retired,
+            false,
+            false,
+            retired_bytes.to_vec(),
+            "6314df7225d8abad77427199c7ac727f",
+        ),
+        (
+            &set_key,
+            true,
+            true,
+            format!(r#"["requests",{{"golden":"{x}"}}]"#).into_bytes(),
+            "b396670d5bae536829a3393640d8772c",
+        ),
+        (
+            &control,
+            false,
+            false,
+            b"1788256800000000000".to_vec(),
+            "59bba09c0f7a6cedfed796866c4df470",
+        ),
+        (
+            &raw,
+            true,
+            false,
+            raw_bytes.to_vec(),
+            "baf138ed27f475035d158ef494fa0265",
+        ),
+    ];
+    let mut tx = db.begin(TxnMode::Read).unwrap();
+    for (key, framed, expands, logical, digest) in &golden {
+        let want: [u8; 16] = hex_bytes(digest);
+        let header = tx.get(key).unwrap().unwrap();
+        let version = header.value_version;
+        let stored = mapper::bytes(&mut tx, &header).unwrap();
+        assert_eq!(stored.starts_with(codec::MAGIC), *framed, "{key:?}");
+        if !expands {
+            assert_eq!(&stored, logical, "{key:?}");
+        }
+        assert_eq!(header.digest, want, "{key:?}: header");
+        let shipped = stored_digest_v0_1_273(key, version, &stored).unwrap();
+        assert_eq!(shipped, want, "{key:?}: shipped logic");
+        let stored_digest = codec::stored_digest(key, version, &stored).unwrap();
+        assert_eq!(stored_digest, want, "{key:?}: stored_digest");
+        let (verified, expansion) = codec::verified_digest(key, version, &stored).unwrap();
+        assert_eq!(verified, want, "{key:?}: verified_digest");
+        assert_eq!(expansion.as_ref(), expands.then_some(logical), "{key:?}");
+    }
+    let header = tx.get(&plain).unwrap().unwrap();
+    let restored: serde_json::Value = mapper::read(&mut tx, &header, None).unwrap();
+    assert_eq!(restored, plain_value);
+    let header = tx.get(&frame).unwrap().unwrap();
+    let restored: serde_json::Value = mapper::read(&mut tx, &header, None).unwrap();
+    assert_eq!(restored, frame_value);
+    // The retired leaf is dropped; the seed still commits to the stored bytes.
+    let header = tx.get(&retired).unwrap().unwrap();
+    let mut seed = mapper::Digests::new();
+    let proof: crate::snapshots::upload_context_receipt::ProofState =
+        mapper::read(&mut tx, &header, Some(&mut seed)).unwrap();
+    assert_eq!(serde_json::to_string(&proof).unwrap(), "{}");
+    assert_eq!(
+        seed[&retired],
+        hex_bytes::<32>("e8d8e4a346ada6bfc7e0b9a49da0b7bd29459c657e6d36bd990716a287467d08")
+    );
+    assert_eq!(interning::read(&mut tx, "requests", set).unwrap(), evidence);
+    let header = tx.get(&control).unwrap().unwrap();
+    assert_eq!(mapper::read::<u64>(&mut tx, &header, None).unwrap(), since);
+    let header = tx.get(&raw).unwrap().unwrap();
+    assert_eq!(value(&mut tx, &header), raw_bytes);
+}
 /// [format] sqlite full at a row or chunk write rolls back the complete save.
 #[test]
 fn sqlite_full_at_row_or_chunk_write_rolls_back_the_complete_save() {
