@@ -1330,6 +1330,7 @@ class StatusFixtureCatalogTests(unittest.TestCase):
         self.assertEqual(tuple(n for n in registered if not n.startswith("claude_status_")), (
             "claude_bad_record_sibling", "claude_paused_suffix", "codex_bad_record_sibling",
             "claude_witnessed_family_growth", "claude_witness_legacy_owner_root",
+            "claude_listed_witness_placement",
             "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
             "claude_copy_decision_rows", "claude_mcp_session_start",
             "codex_gpt_6_2_long_context"))
