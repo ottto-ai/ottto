@@ -1607,13 +1607,13 @@ fn expand_v0_1_273(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
     Ok(json)
 }
 /// [format] Persisted value digests stay the golden bytes, per row type: a
-/// plain and a zstd record, a record an older writer stored with a retired
-/// leaf, a shared request set, a control and an opaque raw hold. Each literal
-/// was computed outside Rust as the first 16 bytes of SHA-256 over the value
-/// domain, the big-endian value version and the logical bytes (a frame's
-/// expansion; a raw hold's or control's stored bytes). The writer's header,
-/// the shipped logic and `verified_digest` all match it, and every row still
-/// reads as before, the retired leaf dropped.
+/// plain and a zstd record, a record with a retired leaf, a request set and a
+/// shared census row that references a set, a control, an opaque raw hold
+/// and a binary Tail head. The census and Tail literals come from the previous
+/// writer. Each digest covers the value domain, the big-endian version and
+/// the logical JSON or the opaque stored bytes. The writer's header, the
+/// shipped logic and `verified_digest` all match, and every row still reads
+/// as before, the retired leaf dropped.
 #[test]
 fn persisted_digests_match_golden_bytes() {
     if !crate::test_isolation::run_here() {
@@ -1640,6 +1640,20 @@ fn persisted_digests_match_golden_bytes() {
     let retired = mapper::key("proof.upload_context", "", 0).unwrap();
     let control = RowKey::Meta("job_template_since".into());
     let raw = raw_hold("golden-raw".into());
+    let shared = mapper::key("file.census", "golden-census", 1).unwrap();
+    let shared_fingerprint = "a".repeat(64);
+    let shared_value: crate::snapshots::claude_request_census::ClaudeRequestCensusRecord =
+        serde_json::from_value(serde_json::json!({
+            "b": "AAAAAAAAAAE=",
+            "fp": shared_fingerprint.as_str(),
+            "s": "exact",
+            "v": 1,
+            "w": 7,
+        }))
+        .unwrap();
+    let tail_name = "golden-tail";
+    let tail_key = mapper::key("tail.head", tail_name, 0).unwrap();
+    let tail_pattern = [0_u8, 0xff];
     let mut tx = db.begin(TxnMode::Write).unwrap();
     mapper::put(&mut tx, &plain, &plain_value).unwrap();
     mapper::put(&mut tx, &frame, &frame_value).unwrap();
@@ -1648,11 +1662,27 @@ fn persisted_digests_match_golden_bytes() {
     let (set, _) = interning::resolve(&mut tx, "requests", &evidence).unwrap();
     mapper::put(&mut tx, &control, &since).unwrap();
     put(&mut tx, &raw, raw_bytes);
+    mapper::put(&mut tx, &shared, &shared_value).unwrap();
+    let mut stage = tail::TailStage::default();
+    stage.stage(
+        tail_name,
+        tail::StagedFile {
+            revision: 1,
+            head: tail_pattern.repeat(512),
+            ..Default::default()
+        },
+    );
+    let mut rows = mapper::Rows {
+        tx: Some(&mut tx),
+        ..Default::default()
+    };
+    assert!(!tail::apply(&mut rows, Some(&stage), &[]).unwrap());
     assert_eq!(tx.commit(0, 1), DurableCommitOutcome::Committed(1));
     let set_key = RowKey::RequestSet(set);
     let x = "x".repeat(1024);
+    let shared_reference_id = 2;
     // (row, stored as a frame, digest covers an expansion, logical bytes, digest)
-    let golden: [(&RowKey, bool, bool, Vec<u8>, &str); 6] = [
+    let golden: [(&RowKey, bool, bool, Vec<u8>, &str); 8] = [
         (
             &plain,
             false,
@@ -1695,6 +1725,23 @@ fn persisted_digests_match_golden_bytes() {
             raw_bytes.to_vec(),
             "baf138ed27f475035d158ef494fa0265",
         ),
+        (
+            &shared,
+            false,
+            false,
+            format!(
+                r#"{{"b":{{"$request_set":{shared_reference_id}}},"fp":"{shared_fingerprint}","s":"exact","v":1,"w":7}}"#
+            )
+            .into_bytes(),
+            "5e3eac178423dce30f05b594595f9772",
+        ),
+        (
+            &tail_key,
+            true,
+            false,
+            crate::hex::decode("28b52ffd601f03a500005800000001000101000100ff0200fb73d5500017").unwrap(),
+            "75d6db79ccab23cff2af54cc5f8ef601",
+        ),
     ];
     let mut tx = db.begin(TxnMode::Read).unwrap();
     for (key, framed, expands, logical, digest) in &golden {
@@ -1736,6 +1783,18 @@ fn persisted_digests_match_golden_bytes() {
     assert_eq!(mapper::read::<u64>(&mut tx, &header, None).unwrap(), since);
     let header = tx.get(&raw).unwrap().unwrap();
     assert_eq!(value(&mut tx, &header), raw_bytes);
+    let header = tx.get(&shared).unwrap().unwrap();
+    let restored: crate::snapshots::claude_request_census::ClaudeRequestCensusRecord =
+        mapper::read(&mut tx, &header, None).unwrap();
+    assert_eq!(restored, shared_value);
+    let header = tx.get(&tail_key).unwrap().unwrap();
+    assert_eq!(header.value_version, 3);
+    let head = tail::load_head(&mut tx, tail_name.as_bytes(), 1, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.revision, 1);
+    assert!(!head.metadata_only);
+    assert_eq!(head.body, tail_pattern.repeat(512));
 }
 /// [format] sqlite full at a row or chunk write rolls back the complete save.
 #[test]
