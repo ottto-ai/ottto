@@ -100,7 +100,8 @@ fixed_set! {
         StoredRowBytes => "max_stored_row_bytes",
         /// State-v2 store: that row's bytes after the digest check's expansion.
         ExpandedRowBytes => "max_expanded_row_bytes",
-        /// State-v2 codec: the decoder context's size after a frame expansion.
+        /// State-v2 codec: the decoder context's size after an attempted
+        /// frame expansion, before its length and digest checks.
         DecoderContextBytes => "decoder_context_high_water_bytes",
         /// State-v2 progress: the reassembled upload ledger's bytes.
         LedgerBytes => "max_ledger_bytes",

@@ -176,15 +176,13 @@ fn print_row(
     written: Option<u64>,
     pass_end: Option<&'static str>,
 ) {
+    // A standalone load's row shows its own events, not the sticky map.
+    let own = pass.holder == Holder::Load;
     crate::local_resource_diagnostics::state_v2(
         owner,
         &Row {
             pass_end,
-            latest: if pass.holder == Holder::Load {
-                &pass.latest
-            } else {
-                &sticky.latest
-            },
+            latest: if own { &pass.latest } else { &sticky.latest },
             cpu_per_pass_us: &sticky.cpu_per_pass_us,
             save_dirty_rows: &sticky.save_dirty_rows,
             save_dirty_bytes: &sticky.save_dirty_bytes,
@@ -196,7 +194,10 @@ fn print_row(
             bytes_written_per_pass: written,
         },
     );
-    sticky.last_printed_latest = Some(sticky.latest.clone());
+    // Only a printed sticky map suppresses an unchanged one later.
+    if !own {
+        sticky.last_printed_latest = Some(sticky.latest.clone());
+    }
 }
 fn in_pass(owner: Owner) -> bool {
     with_pass(owner, |pass| pass.active)
@@ -496,9 +497,15 @@ impl Pass {
     }
 }
 /// Starts this thread's owner's pass, replacing only that owner's record and
-/// keeping its holder.
+/// keeping its holder and a standalone load's own events (a fresh
+/// publication reports some before its pass starts).
 pub(in super::super) fn pass_start() {
-    with_pass(owner(), |pass| *pass = Pass::started(pass.holder));
+    with_pass(owner(), |pass| {
+        *pass = Pass {
+            latest: std::mem::take(&mut pass.latest),
+            ..Pass::started(pass.holder)
+        }
+    });
 }
 /// Failed v2 hydration cannot carry a baseline into a later preparation.
 /// Only this owner's pass values are dropped; its holder stays. A
@@ -1679,9 +1686,15 @@ mod ops_tests {
     #[test]
     fn a_refused_standalone_load_prints_what_it_measured() {
         let codex = Some(SnapshotSource::Codex);
+        let earlier_span = serde_json::json!({"duration_ms": 1, "generation": 7});
         let (records, cleared) = with_fresh_passes(|| {
             let _route = route(SnapshotSource::Codex);
             let (_, records) = capture(|| {
+                {
+                    // An earlier load's span, now in the source's sticky map.
+                    let _earlier = Load::begin();
+                    event("load_span", &earlier_span);
+                }
                 let _load = Load::begin();
                 {
                     let _hydrate = Stage::new(Kind::Hydrate);
@@ -1694,8 +1707,9 @@ mod ops_tests {
             (records, pass_is_clear(codex))
         });
         let rows = v2_rows(&records);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        let (source, row) = rows[0];
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].1["latest"]["load_span"], earlier_span);
+        let (source, row) = rows[1];
         assert_eq!(source, "codex");
         assert!(row["stage_memory"]["hydrate"]["wall_us"].is_u64());
         assert!(row["stage_memory"]["hydrate_route_entry"]["current"].is_object());
@@ -1705,6 +1719,31 @@ mod ops_tests {
         );
         assert_eq!(row["latest"], serde_json::json!({"hold": "db_unavailable"}));
         assert!(cleared);
+    }
+
+    /// [behaviour] A fresh publication through a standalone load keeps the
+    /// events it reports before its pass starts (`orphan_removed`) on the
+    /// load's one row, with the route that follows.
+    #[test]
+    fn a_fresh_standalone_publication_keeps_its_events() {
+        let root = crate::test_scratch::canonical_private_dir("fresh-standalone-load");
+        let parent = root.join("snapshots/destinations").join("a".repeat(64));
+        std::fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("claude_code-test-scan-index.json");
+        let claude = Some(SnapshotSource::ClaudeCode);
+        let (records, cleared) = with_fresh_passes(|| {
+            let _route = route(SnapshotSource::ClaudeCode);
+            let (index, records) = capture(|| ScanIndex::load(&path).unwrap());
+            drop(index);
+            (records, pass_is_clear(claude))
+        });
+        let rows = v2_rows(&records);
+        let (source, row) = *rows.last().expect("the load's row");
+        assert_eq!(source, "claude_code");
+        assert!(row["latest"].get("orphan_removed").is_some(), "{row}");
+        assert_eq!(row["latest"]["route"], "v2");
+        assert!(cleared);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// [behaviour] A pass handle moved to another thread holds nothing
