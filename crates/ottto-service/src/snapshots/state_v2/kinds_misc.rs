@@ -198,11 +198,9 @@ pub(super) fn read_version_controls(tx: &mut dyn Transaction, index: &mut ScanIn
 
 pub(super) fn merge_cas_at(
     tx: &mut dyn Transaction,
-    working: &mut ScanIndex,
+    working: &ScanIndex,
     expected: u64,
 ) -> Result<()> {
-    use super::super::terminal_contract_retry;
-    use serde::de::{DeserializeSeed, MapAccess, Visitor};
     let generation: u64 = read_control("generation", tx)?;
     let mut custody = ScanIndex::default();
     read_version_controls(tx, &mut custody)?;
@@ -255,97 +253,41 @@ pub(super) fn merge_cas_at(
         }
         after = page.last().map(|h| h.key.clone());
     }
-    struct Claims<'a> {
-        target: &'a mut ScanIndex,
-        raw: &'a BTreeSet<String>,
-        merge: bool,
-    }
-    impl<'de> Visitor<'de> for Claims<'_> {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("quarantine map")
+    mapper::rows(tx, "refusal.snapshot", |tx, h| {
+        let RowKey::Record {
+            key_bytes,
+            position,
+            ..
+        } = &h.key
+        else {
+            bail!("state_v2_cas_key");
+        };
+        if *position == 0 {
+            return Ok(());
         }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-            while let Some((key, current)) =
-                map.next_entry::<String, super::super::SnapshotQuarantineRecord>()?
-            {
-                if self.raw.contains(&key) {
-                    continue;
-                }
-                let mut current_view = ScanIndex::default();
-                current_view
-                    .quarantined_snapshot_fingerprints
-                    .insert(key.clone(), current);
-                super::super::lenient_decode::post_decode_hydrated(
-                    &mut current_view,
-                    "cas",
-                    "claude_code",
-                )
-                .map_err(serde::de::Error::custom)?;
-                if self.merge {
-                    if let (Some(working), Some(current)) = (
-                        self.target.quarantined_snapshot_fingerprints.get_mut(&key),
-                        current_view.quarantined_snapshot_fingerprints.get(&key),
-                    ) {
-                        terminal_contract_retry::merge_claims(working, current);
-                    }
-                } else {
-                    super::super::lenient_decode::add_cas_provenance(self.target, &current_view);
-                }
-            }
-            Ok(())
+        let key = std::str::from_utf8(key_bytes)?;
+        let raw = mapper::bytes(tx, &h)?;
+        let json = codec::expand(&raw, value_cap(&h.key))?;
+        let current = serde_json::from_slice(&json)?;
+        if !raw_quarantines.contains(key) {
+            let mut current_view = ScanIndex::default();
+            current_view
+                .quarantined_snapshot_fingerprints
+                .insert(key.to_owned(), current);
+            super::super::lenient_decode::post_decode_hydrated(
+                &mut current_view,
+                "cas",
+                "claude_code",
+            )?;
+            super::super::lenient_decode::add_cas_provenance(&mut custody, &current_view);
         }
-    }
-    impl<'de> DeserializeSeed<'de> for Claims<'_> {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            de: D,
-        ) -> std::result::Result<(), D::Error> {
-            de.deserialize_map(self)
-        }
-    }
-    for merge in [false, true] {
-        if merge {
-            ensure!(
-                custody.decode_holds.same_as(&working.decode_holds)
-                    && custody.decode_repairs_match(working),
-                "current_index_requires_reload"
-            );
-            terminal_contract_retry::merge_maps(
-                &mut working.quarantined_snapshot_fingerprints,
-                &custody.quarantined_snapshot_fingerprints,
-            );
-        }
-        mapper::rows(tx, "refusal.snapshot", |tx, h| {
-            let RowKey::Record {
-                key_bytes,
-                position,
-                ..
-            } = &h.key
-            else {
-                bail!("state_v2_cas_key");
-            };
-            if *position == 0 {
-                return Ok(());
-            }
-            let key = std::str::from_utf8(key_bytes)?;
-            let raw = mapper::bytes(tx, &h)?;
-            let json = codec::expand(&raw, value_cap(&h.key))?;
-            let value: Box<serde_json::value::RawValue> = serde_json::from_slice(&json)?;
-            let singleton = BTreeMap::from([(key, value)]);
-            let json = serde_json::to_vec(&singleton)?;
-            let mut de = serde_json::Deserializer::from_slice(&json);
-            Claims {
-                target: if merge { &mut *working } else { &mut custody },
-                raw: &raw_quarantines,
-                merge,
-            }
-            .deserialize(&mut de)?;
-            de.end()?;
-            Ok(())
-        })?;
-    }
+        Ok(())
+    })?;
+    ensure!(
+        custody.decode_holds.same_as(&working.decode_holds)
+            && custody.decode_repairs_match(working),
+        "current_index_requires_reload"
+    );
     Ok(())
 }
 

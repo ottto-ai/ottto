@@ -309,10 +309,16 @@ silent, and the schema version changes with any counting rule.
 
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
-unchanged. Owed entities never grant an automatic rebuild or re-offer. Retries
-use retained bodies; transcripts are read again only for changed input. Unknown
-non-permanent reasons hold their entity without invalidating sibling ACKs.
-Eligible superseded quarantines that become current again resume their remaining ordinary retry budget, saved before source acquisition.
+unchanged. Owed entities never grant an automatic rebuild or re-offer. For
+stale-body debt, retries use retained bodies and the scanner reads transcripts
+again only when the input changes. Unknown non-permanent reasons hold their
+entity without invalidating sibling ACKs.
+Ordinary quarantine retries use the saved failure count, deadline and witness.
+Eligible superseded quarantines that become current again resume their remaining
+retry budget. Preparation saves progress before leasing an indexed owning file,
+and an exact ACK in progress supersedes older index retry debt.
+Older quarantine records open with their refusal evidence intact. An ordinary
+save omits the retired reconstruction version and acquisition budget.
 
 **Refusal custody.** A fresh permanent `accepted_log_stale_older_upload` refusal
 follows the existing dominated, terminal residue path and never becomes an

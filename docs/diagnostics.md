@@ -1586,6 +1586,11 @@ feeds its error state or an alert.
 
 ## Routine census scheduling observations
 
+The `snapshot terminal_census` status line reports the disposition of held
+bodies. The `terminal_contract_retry` and `terminal_contract_retry_exhausted`
+fields were removed from that line. Ordinary quarantine retry activity appears
+in the `quarantine_retry` and `quarantine_retry_body` diagnostics.
+
 Claude, Codex and Pi share these local scheduling observations.
 `bounded_traversal_transition` rows with `event: starting` or `event: retiring`
 include `recensus_armed` (boolean) and `context_fingerprint` (only the first

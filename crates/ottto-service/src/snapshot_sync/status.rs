@@ -322,7 +322,7 @@ impl SyncCounts {
             "snapshot terminal_census source={source} census_complete={} scanned_files={} \
              uploaded={} unproven_terminal={} unproven_terminal_attempt_count={} superseded_terminal={} \
              ownership_incomplete_files={} zero_snapshot_usage_evidence_files={} \
-             dropped_usage_records={} cooldown_conflict_deferred={} terminal_contract_retry={} terminal_contract_retry_exhausted={}",
+             dropped_usage_records={} cooldown_conflict_deferred={}",
             self.census_complete,
             self.scanned_file_count,
             self.uploaded_count,
@@ -333,8 +333,6 @@ impl SyncCounts {
             self.zero_snapshot_usage_evidence_count,
             self.dropped_usage_record_count,
             self.cooldown_conflict_deferred,
-            crate::snapshots::terminal_contract_retry::local_count(),
-            crate::snapshots::terminal_contract_retry::exhausted_count(),
         );
         if source == "codex" {
             line.push_str(&crate::snapshots::ownership_diagnostics::line(self.causes));

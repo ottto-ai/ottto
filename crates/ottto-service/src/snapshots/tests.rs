@@ -1574,8 +1574,6 @@ fn scan_index_save_drops_only_a_syntactically_valid_corrupt_activity_witness() {
 fn quarantine_deadline_never_becomes_authoritative_after_clock_rollback() {
     let original_now = 1_000_000;
     let record = SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(SnapshotSource::Codex),
         retry_after_unix_seconds: original_now
             + SNAPSHOT_QUARANTINE_RETRY_SECONDS.saturating_mul(2),
@@ -2268,9 +2266,6 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
         quarantined_snapshot_fingerprints: BTreeMap::from([(
             fingerprint,
             SnapshotQuarantineRecord {
-                contract_retry_claims: None,
-                reconstruction_contract:
-                    crate::snapshots::terminal_contract_retry::current_contract(),
                 witness: stale_witness,
                 retry_after_unix_seconds: u64::MAX,
                 upload_body_witness: None,
@@ -2728,8 +2723,6 @@ fn due_quarantine_retry_is_not_suppressed_as_a_semantic_noop() {
     index.quarantined_snapshot_fingerprints.insert(
         fingerprint.clone(),
         SnapshotQuarantineRecord {
-            contract_retry_claims: None,
-            reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
             witness: snapshot_quarantine_witness(SnapshotSource::Pi),
             retry_after_unix_seconds: 0,
             upload_body_witness: None,
@@ -22225,8 +22218,6 @@ fn reason_reoffer_lease_reparses_unchanged_file_but_never_bypasses_a_family_hold
     index.quarantined_snapshot_fingerprints.insert(
         "old-entity".into(),
         SnapshotQuarantineRecord {
-            contract_retry_claims: None,
-            reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
             witness: snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
             retry_after_unix_seconds: 0,
             upload_body_witness: Some("old-body".into()),
@@ -22303,8 +22294,6 @@ fn reason_reoffer_cooldown_defers_only_the_retained_exact_body_retry() {
         .insert("refused-entity".into(), Some("2026-10-14T10:00:00Z".into()));
     // The newer conflict on the exact refused body, its timer due.
     let conflict = SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
         retry_after_unix_seconds: 0,
         upload_body_witness: Some("refused-body".into()),

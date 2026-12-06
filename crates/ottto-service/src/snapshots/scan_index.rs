@@ -21,7 +21,7 @@ use super::discovery::traversal::terminal_unhealthy_retry_due;
 use super::*;
 use super::{
     claude_request_money, deserialize_lenient_claude_history_cutoff, deserialize_lenient_move_hold,
-    deserialize_lenient_true, terminal_contract_retry,
+    deserialize_lenient_true,
 };
 use serde_lenient::{deserialize_lenient_default, deserialize_unsettled_causes};
 
@@ -579,20 +579,6 @@ pub(super) const fn legacy_snapshot_item_wire_byte_limit() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotQuarantineRecord {
-    /// Reconstruction semantics last assessed; legacy records were assessed under v1.
-    #[serde(
-        default = "terminal_contract_retry::legacy_contract",
-        deserialize_with = "terminal_contract_retry::decode_contract"
-    )]
-    pub reconstruction_contract: u16,
-    /// Claimed source acquisitions for a contract-origin retry at this version.
-    /// None is an ordinary retry; Some(0) is a newly owed contract attempt.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "terminal_contract_retry::decode_claims"
-    )]
-    pub contract_retry_claims: Option<u16>,
     pub witness: SnapshotQuarantineWitness,
     pub retry_after_unix_seconds: u64,
     /// Optional exact hash-neutral body rejected under this contract. A body
@@ -667,8 +653,6 @@ pub fn snapshot_quarantine_record(source: SnapshotSource) -> SnapshotQuarantineR
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
     SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(source),
         retry_after_unix_seconds: now.saturating_add(SNAPSHOT_QUARANTINE_RETRY_SECONDS),
         upload_body_witness: None,
@@ -786,7 +770,7 @@ pub(super) fn claude_terminal_predates_e2(record: &ClaudeUsageAuthorityQuarantin
 crate::heap_layout_bound::fields!(ClaudeUsageAuthorityQuarantineRecord; contract, proven_witness_fingerprint, member_source_file_fingerprints, failed_reconstruction_count, disposition, retry_after_unix_seconds, proof_correction);
 crate::heap_layout_bound::fields!(ClaudeUsageFamilyWitness; evidence_fingerprint, member_request_id_fingerprints, member_occurrence_fingerprints, assigned_request_id_fingerprints, legacy_excluded_request_id_hashes, legacy_exclusion_evidence_fingerprint, legacy_owner_roots);
 crate::heap_layout_bound::fields!(SessionAccountBinding; account_identifier_hash, workspace_identifier_hash);
-crate::heap_layout_bound::fields!(SnapshotQuarantineRecord; reconstruction_contract, contract_retry_claims, witness, retry_after_unix_seconds, upload_body_witness, failed_reconstruction_count, disposition);
+crate::heap_layout_bound::fields!(SnapshotQuarantineRecord; witness, retry_after_unix_seconds, upload_body_witness, failed_reconstruction_count, disposition);
 crate::heap_layout_bound::fields!(SnapshotQuarantineWitness; contract, collector_version, parser_version, scan_identity_version, snapshot_schema_version, entity_ack_contract, item_wire_byte_limit);
 
 impl ScanIndex {

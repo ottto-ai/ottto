@@ -28,7 +28,7 @@ impl ScanIndex {
         source: SnapshotSource,
         custody: Option<bool>,
     ) -> Result<(Self, ScanIndexLoadOrigin)> {
-        let loaded = Self::load_inner_with_probe(path, Some(source), custody);
+        let loaded = Self::load_inner_with_probe(path, custody);
         scan_index_health::observe(source, &loaded);
         let (mut index, origin) = loaded?;
         let load_origin = ScanIndexLoadOrigin::from(&origin);
@@ -44,15 +44,7 @@ impl ScanIndex {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_attributed(path, None)
-    }
-
-    /// `source` only names the source kind in containment lines and alarms.
-    pub(in crate::snapshots) fn load_attributed(
-        path: &Path,
-        source: Option<SnapshotSource>,
-    ) -> Result<Self> {
-        let (mut index, _) = Self::load_inner_with_probe(path, source, None)?;
+        let (mut index, _) = Self::load_inner_with_probe(path, None)?;
         index.settle_loaded_index(path);
         index.note_first_index_load(path);
         Ok(index)
@@ -78,32 +70,16 @@ impl ScanIndex {
 
     /// A load with its original freshness classification.
     #[cfg(test)]
-    pub(in crate::snapshots) fn load_inner(
-        path: &Path,
-        source: Option<SnapshotSource>,
-    ) -> Result<(Self, LoadOrigin)> {
-        Self::load_inner_with_probe(path, source, None)
+    pub(in crate::snapshots) fn load_inner(path: &Path) -> Result<(Self, LoadOrigin)> {
+        Self::load_inner_with_probe(path, None)
     }
 
-    fn load_inner_with_probe(
-        path: &Path,
-        source: Option<SnapshotSource>,
-        custody: Option<bool>,
-    ) -> Result<(Self, LoadOrigin)> {
+    fn load_inner_with_probe(path: &Path, custody: Option<bool>) -> Result<(Self, LoadOrigin)> {
         let _lock = CheckpointLock::acquire_with_custody(path, false, custody)?;
-        if let Some((mut index, origin)) = state_v2::load_locked(path)? {
-            index.finish_decoded_load(source);
-            return Ok((index, origin));
+        if let Some(loaded) = state_v2::load_locked(path)? {
+            return Ok(loaded);
         }
 
         Ok((Self::default(), LoadOrigin::Missing))
-    }
-
-    fn finish_decoded_load(&mut self, source: Option<SnapshotSource>) {
-        let active_witness = source.map(snapshot_quarantine_witness);
-        terminal_contract_retry::rearm(
-            &mut self.quarantined_snapshot_fingerprints,
-            active_witness.as_ref(),
-        );
     }
 }
