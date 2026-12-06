@@ -187,15 +187,46 @@ if profile_check "$TMP_DIR/garbage-profile.plist" 2>/dev/null; then
   fail "the profile check must reject an undecodable profile"
 fi
 
-# The shell wrappers decode with `security cms -D` and read the signing leaf from
-# codesign; fixtures stand in for both, so no certificate is needed.
+# The release wrapper must refuse unauthenticated inputs even when their
+# payload is a valid profile. Exercise the native verifier with no fixtures.
+expect_authentication_failure() {
+  if ottto_macos_check_companion_profile "$1" 2>"$TMP_DIR/verify-profile.err"; then
+    fail "the profile wrapper must reject $2"
+  fi
+  grep -Fq "Apple CMS signature verification failed" "$TMP_DIR/verify-profile.err" ||
+    fail "the profile wrapper did not report a verification failure for $2"
+}
+expect_authentication_failure "$TMP_DIR/profile.plist" "an unsigned profile"
+/usr/bin/openssl req -new -x509 -newkey rsa:2048 -nodes -subj /CN=Profile-Fixture \
+  -keyout "$TMP_DIR/fixture.key" -out "$TMP_DIR/fixture.pem" >/dev/null 2>&1
+/usr/bin/openssl smime -sign -binary -nodetach -in "$TMP_DIR/profile.plist" \
+  -signer "$TMP_DIR/fixture.pem" -inkey "$TMP_DIR/fixture.key" -outform DER -out "$TMP_DIR/untrusted.cms"
+expect_authentication_failure "$TMP_DIR/untrusted.cms" "a profile from an untrusted signer"
+python3 -I - "$TMP_DIR/untrusted.cms" "$TMP_DIR/tampered.cms" <<'PYTHON'
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+data = source.read_bytes()
+old = b"<key>TeamIdentifier</key>"
+assert data.count(old) == 1
+target.write_bytes(data.replace(old, b"<key>TeamIdentifieX</key>"))
+PYTHON
+expect_authentication_failure "$TMP_DIR/tampered.cms" "a tampered profile"
+
+# Fixtures provide authenticated content and the app's extracted signing leaf.
 FAKE_BIN="$TMP_DIR/fake-bin"
 mkdir -p "$FAKE_BIN"
-cat >"$FAKE_BIN/security" <<'SECURITY'
+REAL_PROFILE_PYTHON="$(command -v python3)"
+export REAL_PROFILE_PYTHON
+cat >"$FAKE_BIN/python3" <<'PYTHON'
 #!/usr/bin/env bash
-[[ "${1:-}" == "cms" && "${2:-}" == "-D" ]] || exit 64
-cat "$FIXTURE_DECODED_PROFILE"
-SECURITY
+if [[ "${1:-}" == "-I" && "${2:-}" == */macos_companion_profile.py && "${3:-}" == "--verify-cms" ]]; then
+  cat "$FIXTURE_DECODED_PROFILE"
+  exit "${FIXTURE_VERIFY_STATUS:-0}"
+fi
+exec "$REAL_PROFILE_PYTHON" "$@"
+PYTHON
 cat >"$FAKE_BIN/codesign" <<'CODESIGN'
 #!/usr/bin/env bash
 # -d --extract-certificates=<prefix> <code> writes the leaf;
@@ -224,7 +255,7 @@ case "\${FIXTURE_SHASUM:-}" in
 esac
 exec "$REAL_SHASUM" "\$@"
 SHASUM
-chmod +x "$FAKE_BIN/security" "$FAKE_BIN/codesign" "$FAKE_BIN/shasum"
+chmod +x "$FAKE_BIN/python3" "$FAKE_BIN/codesign" "$FAKE_BIN/shasum"
 fake_app="$TMP_DIR/Fake.app"
 mkdir -p "$fake_app/Contents/Helpers"
 printf 'profile bytes' >"$fake_app/Contents/embedded.provisionprofile"

@@ -33,10 +33,11 @@ provisioning profile `Signing/OtttoCompanion_DeveloperID.provisionprofile` at
 `Contents/embedded.provisionprofile` before signing. Those restricted
 entitlements need the profile, and macOS refuses to launch an app whose profile
 does not authorize them, so the packager stops when either file is missing and
-never falls back to the ad-hoc plist. Before notarization it checks the exact
-entitlements, decodes the profile (`security cms -D`) and checks its App ID,
-team, macOS platform, Developer ID type, keychain group, a validity of more than
-365 days and that it lists the certificate that signed the app;
+never falls back to the ad-hoc plist. Before embedding, the packager verifies
+the CMS signature using macOS's Apple provisioning-profile trust policy and
+checks the App ID, team, platform, profile type, keychain group and validity.
+Before notarization it checks the signed entitlements and confirms the profile
+lists the certificate that signed the app.
 `syspolicy_check notary-submission` runs when it is available. After stapling,
 `macos_notarize.sh` runs `syspolicy_check distribution`, and the stable release
 gate repeats the signing and profile checks. The bundled CLI and service carry

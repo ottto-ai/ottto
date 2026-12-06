@@ -290,19 +290,12 @@ digest and counts, never a literal.
   every signature. A legal name that appears in the license files must be
   tagged `owner+signer:`, because the decoded disk has no per-file exception.
 - The Developer ID provisioning profile at
-  `Ottto.app/Contents/embedded.provisionprofile` names the signer in its team
-  name and in the subject of its certificate. `signer:` and `owner+signer:`
-  literals in the signed CMS bytes are omitted when the app's own signature
-  (which seals the profile) verifies to a pinned leaf and the decoded profile
-  lists that same leaf. A profile that lists only another pin (two pins during
-  a certificate rotation) does not qualify. In the fields decoded with
-  `security cms -D`, the omission applies only to the top-level `TeamName`
-  string and the matching certificate bytes in the top-level
-  `DeveloperCertificates` array. Other decoded fields use normal marker rules.
-  In the app ZIP, the extracted app must verify to the same leaf as the
-  checked tree. A profile that does not decode, or does not list the leaf,
-  blocks as `structure` or `signature`, and every other marker in it still
-  blocks.
+  `Ottto.app/Contents/embedded.provisionprofile` must pass Apple's macOS
+  provisioning-profile signature policy and list the verified app signing
+  certificate. The privacy gate permits signer literals only in the team
+  name and matching certificate fields, including the corresponding fields
+  of the DER profile. In the app ZIP, the extracted app must verify to the
+  same leaf as the checked tree.
 - The account's full name, when it equals a listed literal (NFC,
   case-folded), takes that literal's tag and omissions and is still searched
   in its own spelling. Every other machine string (user, home, host, runner,

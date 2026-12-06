@@ -807,19 +807,24 @@ git -C "$private_repo" reset -q --hard "$private_commit"
 # the Companion executable is signed, signs the app with the release plist and
 # checks the profile (App ID, team, all devices, keychain group, expiry, the
 # certificate that signed the app). A missing or wrong profile stops the build:
-# it never falls back to the ad-hoc plist. `security` and `syspolicy_check`
-# are fixtures; FIXTURE_DECODED_PROFILE is what `security cms -D` prints.
-cat > "$mock_bin/security" <<'SECURITY'
+# it never falls back to the ad-hoc plist. Fixture content stands in for
+# the Apple CMS verifier's output; the packager must also check its status.
+REAL_PROFILE_PYTHON="$(command -v python3)"
+export REAL_PROFILE_PYTHON
+cat > "$mock_bin/python3" <<'PYTHON'
 #!/usr/bin/env bash
-[[ "${1:-}" == "cms" && "${2:-}" == "-D" ]] || exit 64
-cat "$FIXTURE_DECODED_PROFILE"
-SECURITY
+if [[ "${1:-}" == "-I" && "${2:-}" == */macos_companion_profile.py && "${3:-}" == "--verify-cms" ]]; then
+  cat "$FIXTURE_DECODED_PROFILE"
+  exit "${FIXTURE_VERIFY_STATUS:-0}"
+fi
+exec "$REAL_PROFILE_PYTHON" "$@"
+PYTHON
 cat > "$mock_bin/syspolicy_check" <<'SYSPOLICY'
 #!/usr/bin/env bash
 printf 'syspolicy_check %s\n' "$*" >> "${ORDER_LOG:-/dev/null}"
 exit 0
 SYSPOLICY
-chmod +x "$mock_bin/security" "$mock_bin/syspolicy_check"
+chmod +x "$mock_bin/python3" "$mock_bin/syspolicy_check"
 # write_decoded_profile <file> <days valid> [<leaf bytes>]
 write_decoded_profile() {
   python3 -I - "$1" "$2" "${3:-fixture-leaf}" <<'PYTHON'
@@ -888,6 +893,8 @@ expect_signed_rejection signed-no-profile \
 mkdir -p "$app_root/Signing"
 printf 'fixture profile bytes\n' > "$app_root/Signing/OtttoCompanion_DeveloperID.provisionprofile"
 signed_commit="$(commit_app_fixture "add the Companion profile")"
+FIXTURE_VERIFY_STATUS=1 expect_signed_rejection signed-unverified-profile \
+  "Apple CMS signature verification failed" "$signed_commit"
 FIXTURE_DECODED_PROFILE="$short_profile" expect_signed_rejection signed-short-profile \
   "the profile expires within 365 days" "$signed_commit"
 rm "$app_root/Companion.release.entitlements.plist"

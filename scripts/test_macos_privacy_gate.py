@@ -95,21 +95,40 @@ def der(tag, content):
     return bytes([tag, 0x80 | len(size)]) + size + content
 
 
-def certificate(serial, issuer):
-    tbs = der(0x30, der(0xA0, der(0x02, b"\x02")) + der(0x02, serial) + der(0x30, b"") + issuer + der(0x30, b""))
+def certificate(serial, issuer, subject=b""):
+    tbs = der(0x30, der(0xA0, der(0x02, b"\x02")) + der(0x02, serial) + der(0x30, b"") + issuer
+              + der(0x30, der(0x0C, subject) if subject else b""))
     return der(0x30, tbs + der(0x30, b"") + der(0x03, b"\0"))
 
 
 ISSUER = der(0x30, der(0x31, der(0x30, der(0x06, b"\x55\x04\x03") + der(0x0C, b"Synthetic CA"))))
 
 
-def cms(signer_count=1, trailing=b""):
-    issuer = ISSUER
-    certs = certificate(b"\x07", issuer) + certificate(b"\x08", issuer)
-    signer = der(0x30, der(0x02, b"\x01") + der(0x30, issuer + der(0x02, b"\x08")) + der(0x30, b""))
-    signed = der(0x30, der(0x02, b"\x01") + der(0x31, b"") + der(0x30, der(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01"))
-                 + der(0xA0, certs) + der(0x31, signer * signer_count))
+def cms(signer_count=1, trailing=b"", payload=None, extra_certs=b"", unsigned_note=b""):
+    certs = certificate(b"\x07", ISSUER) + certificate(b"\x08", ISSUER) + extra_certs
+    signer = der(0x02, b"\x01") + der(0x30, ISSUER + der(0x02, b"\x08")) + der(0x30, b"")
+    if unsigned_note:
+        signer += der(0xA1, der(0x30, der(0x06, b"\x2a\x03") + der(0x31, der(0x0C, unsigned_note))))
+    signed_data = der(0x06, bytes.fromhex("2a864886f70d010701"))
+    if payload is not None:
+        signed_data += der(0xA0, der(0x04, payload))
+    signed = der(0x30, der(0x02, b"\x01") + der(0x31, b"") + der(0x30, signed_data)
+                 + der(0xA0, certs) + der(0x31, der(0x30, signer) * signer_count))
     return der(0x30, der(0x06, bytes.fromhex("2a864886f70d010702")) + der(0xA0, signed)) + trailing
+
+
+def der_profile(team, leaf, extra=()):
+    def field(key, value):
+        return der(0x30, der(0x0C, key.encode()) + value)
+
+    # Apple stores the certificate's digest in the inner profile.
+    fields = [
+        field("TeamName", der(0x0C, team.encode())),
+        field("DeveloperCertificates", der(0x30, der(0x04, hashlib.sha256(leaf).digest()))),
+        field("Entitlements", der(0x70, der(0x02, b"\x01") + der(0xB0, field("get-task-allow", der(0x01, b"\x00"))))),
+    ]
+    fields.extend(field(key, value) for key, value in extra)
+    return cms(payload=der(0x31, b"".join(sorted(fields))))
 
 
 class patched_env:
@@ -435,75 +454,106 @@ class Formats(unittest.TestCase):
             gate = self.scan_app_zip(data, app, verified)
             self.assertEqual(set(gate.findings), expected, gate.diagnostics)
 
-    # A Developer ID leaf's subject carries the signer name, so the marker sits inside its DER.
-    LEAF = b"0\x82synthetic leaf CN=Developer ID Application: " + SIGNER.encode()
+    LEAF = certificate(b"\x09", ISSUER, b"Developer ID Application: " + SIGNER.encode())
 
-    def profile_app(self):
+    def profile_app(self, certificates=None, team=SIGNER, fields=None, **cms_options):
         _top, app = self.app_tree()
-        with open(os.path.join(app, "Contents", "embedded.provisionprofile"), "wb") as handle:
-            handle.write(b"\x30\x80" + SIGNER.encode() + b"\x00\x00")
-        return app
+        profile = {"DeveloperCertificates": [self.LEAF] if certificates is None else certificates,
+                   "TeamName": team, **(fields or {})}
+        xml = plistlib.dumps(profile)
+        if cms_options.pop("team_comment", False):
+            xml = xml.replace(b"<string>" + SIGNER.encode(),
+                              b"<string><!-- " + SIGNER.encode() + b" -->" + SIGNER.encode())
+        with open(os.path.join(app, g.PROFILE_REL), "wb") as handle:
+            handle.write(cms(payload=xml, **cms_options))
+        return app, xml
 
     @staticmethod
-    def profile_gate(pins, app_leaf, certificates, team=SIGNER, decodes=True, lines=None, fields=None):
-        """A gate with a stubbed app signature and a synthetic decoded profile."""
+    def profile_gate(pins, app_leaf, xml, authentic=True, lines=None):
         gate = make_gate(*(lines or ("owner+signer:" + SIGNER, PRIVATE)), leaf_sha256=pins)
         gate.verified_signature = lambda *_a, **_k: app_leaf
-        decoded = plistlib.dumps({"DeveloperCertificates": certificates, "TeamName": team, **(fields or {})})
-        gate.profile_content = lambda _data: decoded if decodes else None
+        gate.profile_content = lambda _data: xml if authentic else None
         return gate
 
     def test_embedded_profile_omits_signer_only_with_a_verified_app_and_pinned_leaf(self):
-        """The Developer ID profile names the signer: its team name and the leaf certificate's
-        subject. Those are omitted only when the app's signature, which seals the profile,
-        verified and the profile lists that same leaf. Of the decoded certificates only that
-        leaf keeps the omission; every other marker, raw or decoded, still blocks."""
-        app = self.profile_app()
-        data = self.app_zip(app)
         leaf = hashlib.sha256(self.LEAF).hexdigest()
+        private_cert = certificate(b"\x09", ISSUER, SIGNER.encode() + PRIVATE.encode())
+        private_pin = hashlib.sha256(private_cert).hexdigest()
+        encoded_signer = "https://example.com/" + "".join("%%%02x" % b for b in SIGNER.encode())
         cases = (
-            (dict(), set()),
-            (dict(pins=["a" * 64], app_leaf="a" * 64), {"owner+signer", "signature"}),
-            (dict(app_leaf=None), {"owner+signer"}),
-            (dict(decodes=False), {"owner+signer", "signature", "structure"}),
-            (dict(team=PRIVATE), {"private"}),
-            (dict(certificates=[b"other " + SIGNER.encode(), self.LEAF]), {"owner+signer"}),
-            (dict(fields={"Name": SIGNER}), {"owner+signer"}),
-            (dict(fields={"ExtraData": b"other " + SIGNER.encode()}), {"owner+signer"}),
-            (dict(fields={"ExtraData": self.LEAF}), {"owner+signer"}),
-            (dict(fields={"DER-Encoded-Profile": self.LEAF}), {"owner+signer"}),
-            (dict(team=[SIGNER]), {"owner+signer"}),
-            (dict(fields={"Nested": {"TeamName": SIGNER}}), {"owner+signer"}),
-            (dict(fields={"Nested": {"DeveloperCertificates": [self.LEAF]}}), {"owner+signer"}),
-            (dict(fields={SIGNER: "value"}), {"owner+signer"}),
-            (dict(fields={"URL": "https://example.com/" + "".join("%%%02x" % b for b in SIGNER.encode())}),
-             {"owner+signer"}),
-            # The verified leaf keeps only the signer omission.
-            (dict(certificates=[b"other", self.LEAF + PRIVATE.encode()],
-                  app_leaf=hashlib.sha256(self.LEAF + PRIVATE.encode()).hexdigest(),
-                  pins=[hashlib.sha256(self.LEAF + PRIVATE.encode()).hexdigest()]), {"private"}),
+            ("allowed fields", {}, {}, set()),
+            ("different app leaf", {}, {"pins": ["a" * 64], "app_leaf": "a" * 64}, {"owner+signer", "signature"}),
+            ("unverified app", {}, {"app_leaf": None}, {"owner+signer"}),
+            ("unverified profile", {}, {"authentic": False}, {"owner+signer", "signature"}),
+            ("private team", {"team": PRIVATE}, {}, {"private"}),
+            ("other certificate", {"certificates": [b"other " + SIGNER.encode(), self.LEAF]}, {}, {"owner+signer"}),
+            ("unrelated text", {"fields": {"Name": SIGNER}}, {}, {"owner+signer"}),
+            ("unrelated data", {"fields": {"ExtraData": b"other " + SIGNER.encode()}}, {}, {"owner+signer"}),
+            ("unrelated leaf copy", {"fields": {"ExtraData": self.LEAF}}, {}, {"owner+signer"}),
+            ("wrong team type", {"team": [SIGNER]}, {}, {"owner+signer"}),
+            ("nested team", {"fields": {"Nested": {"TeamName": SIGNER}}}, {}, {"owner+signer"}),
+            ("nested certificate", {"fields": {"Nested": {"DeveloperCertificates": [self.LEAF]}}}, {}, {"owner+signer"}),
+            ("key", {"fields": {SIGNER: "value"}}, {}, {"owner+signer"}),
+            ("URL", {"fields": {"URL": encoded_signer}}, {}, {"owner+signer"}),
+            ("team URL", {"team": encoded_signer}, {}, {"owner+signer"}),
+            ("private certificate", {"certificates": [private_cert]},
+             {"app_leaf": private_pin, "pins": [private_pin]}, {"private"}),
         )
-        for case, expected in cases:
-            with self.subTest(case=case):
-                options = dict(pins=[leaf], app_leaf=leaf, certificates=[b"other", self.LEAF])
-                options.update(case)
+        for name, profile_options, gate_options, expected in cases:
+            with self.subTest(name=name):
+                app, xml = self.profile_app(**profile_options)
+                options = dict(pins=[leaf], app_leaf=leaf, xml=xml)
+                options.update(gate_options)
                 gate = self.profile_gate(**options)
-                self.scan_app_zip(data, app, gate=gate)
+                self.scan_app_zip(self.app_zip(app), app, gate=gate)
                 self.assertEqual(set(gate.findings), expected, gate.diagnostics)
 
+    def test_embedded_der_profile_scopes_signer_omission_to_team_and_leaf(self):
+        pin = hashlib.sha256(self.LEAF).hexdigest()
+        for extra, expected in (((), set()),
+                                ((("Name", der(0x0C, SIGNER.encode())),), {"owner+signer"}),
+                                ((("OtherData", der(0x04, self.LEAF)),), {"owner+signer"})):
+            with self.subTest(extra=bool(extra), field=extra[0][0] if extra else None):
+                inner = der_profile(SIGNER, self.LEAF, extra)
+                app, xml = self.profile_app(fields={"DER-Encoded-Profile": inner})
+                for compressed in (False, True):
+                    member = ("Ottto.app/" + g.PROFILE_REL, os.lstat(os.path.join(app, g.PROFILE_REL)).st_mode,
+                              read_bytes(os.path.join(app, g.PROFILE_REL)))
+                    archive = self.app_zip(app, [member] if compressed else [])
+                    gate = self.profile_gate([pin], pin, xml)
+                    self.scan_app_zip(archive, app, gate=gate)
+                    self.assertEqual(set(gate.findings), expected, gate.diagnostics)
+
+    def test_profile_cms_and_stored_zip_allow_only_verified_byte_ranges(self):
+        pin = hashlib.sha256(self.LEAF).hexdigest()
+        cases = (
+            ("exact leaf in the CMS certificate set", {"extra_certs": self.LEAF}, set()),
+            ("unrelated CMS signer info", {"unsigned_note": SIGNER.encode()}, {"owner+signer"}),
+            ("a different CMS certificate", {"extra_certs": certificate(b"\x0a", ISSUER, SIGNER.encode())},
+             {"owner+signer"}),
+            ("a comment in the XML value", {"team_comment": True}, {"owner+signer"}),
+            ("extra data in the ZIP member", {"trailing": SIGNER.encode()}, {"owner+signer", "structure"}),
+        )
+        for name, options, expected in cases:
+            with self.subTest(name=name):
+                app, xml = self.profile_app(**options)
+                gate = self.profile_gate([pin], pin, xml)
+                self.scan_app_zip(self.app_zip(app), app, gate=gate)
+                self.assertEqual(set(gate.findings), expected, gate.diagnostics)
+                if expected:
+                    self.assertGreaterEqual(gate.diagnostics.get(("app_zip", "owner+signer", "raw"), 0), 3)
+
     def test_embedded_profile_is_bound_to_the_app_leaf_not_any_pin(self):
-        """Two pins during a rotation: an app signed by one and a profile listing only the other
-        do not qualify, in the app tree and in the app ZIP."""
-        old, new = self.LEAF, self.LEAF + b" renewed"
+        old, new = self.LEAF, certificate(b"\x10", ISSUER, SIGNER.encode() + b" renewed")
         pins = [hashlib.sha256(old).hexdigest(), hashlib.sha256(new).hexdigest()]
-        app = self.profile_app()
+        app, xml = self.profile_app(certificates=[new])
         data = self.app_zip(app)
         for app_leaf, expected in ((pins[1], set()), (pins[0], {"owner+signer", "signature"})):
-            gate = self.profile_gate(pins, app_leaf, [new])
+            gate = self.profile_gate(pins, app_leaf, xml)
             self.scan_app_zip(data, app, gate=gate)
             self.assertEqual(set(gate.findings), expected, (app_leaf, gate.diagnostics))
             self.assertEqual(("app_zip", "signature", "profile_leaf") in gate.diagnostics, bool(expected))
-            tree = self.profile_gate(pins, app_leaf, [new])
+            tree = self.profile_gate(pins, app_leaf, xml)
             tree.sparkle = []
             tree.scan_app_tree(app, "app", True, False)
             found = {cls for (_role, cls, code) in tree.diagnostics if code != "macho_slots"}
@@ -511,18 +561,16 @@ class Formats(unittest.TestCase):
             self.assertEqual(("app", "signature", "profile_leaf") in tree.diagnostics, bool(expected))
 
     def test_app_zip_extracted_leaf_must_match_the_source_leaf(self):
-        app = self.profile_app()
+        app, xml = self.profile_app()
         data = self.app_zip(app)
         source_leaf = hashlib.sha256(self.LEAF).hexdigest()
         other_leaf = hashlib.sha256(self.LEAF + b" renewed").hexdigest()
         pins = [source_leaf, other_leaf]
-        clean = self.profile_gate(pins, source_leaf, [self.LEAF])
-        profile = read_bytes(os.path.join(app, g.PROFILE_REL))
-        self.assertEqual(clean.verified_profile(profile, "app_zip", source_leaf).leaf, source_leaf)
+        clean = self.profile_gate(pins, source_leaf, xml)
         self.scan_app_zip(data, app, gate=clean)
         self.assertEqual(clean.verdict(), "clean", clean.diagnostics)
 
-        gate = self.profile_gate(pins, source_leaf, [self.LEAF])
+        gate = self.profile_gate(pins, source_leaf, xml)
 
         def verify(path, _role, deep=False, arch=None):
             return other_leaf if deep and path != app else source_leaf

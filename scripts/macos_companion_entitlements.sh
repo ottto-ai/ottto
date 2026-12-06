@@ -115,7 +115,7 @@ ottto_macos_check_companion_release_entitlements() {
 }
 
 # ottto_macos_check_companion_profile <profile> [<signing leaf sha256>]
-# Decodes a Developer ID provisioning profile and checks that it authorizes the
+# Authenticates the Apple provisioning CMS and checks that it authorizes the
 # release entitlements: App ID, team, all devices, the keychain group, more
 # than a year left and, when given, the signing certificate. A second argument
 # that is not 64 lowercase hex digits (an empty one too) fails the check.
@@ -133,8 +133,9 @@ ottto_macos_check_companion_profile() {
     return 1
   fi
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ottto-profile.XXXXXX")" || return 1
-  if ! security cms -D -i "$profile" >"$work/profile.plist" 2>/dev/null || [[ ! -s "$work/profile.plist" ]]; then
-    echo "Companion provisioning profile could not be decoded with security cms -D" >&2
+  if ! python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --verify-cms <"$profile" >"$work/profile.plist" 2>/dev/null ||
+    [[ ! -s "$work/profile.plist" ]]; then
+    echo "Companion provisioning profile: Apple CMS signature verification failed" >&2
     rm -rf "$work"
     return 1
   fi
