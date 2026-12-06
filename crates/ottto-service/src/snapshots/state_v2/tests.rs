@@ -1554,6 +1554,7 @@ fn large_row_read_keeps_no_extra_full_copy() {
     put(&mut tx, &plain, &json);
     assert_eq!(tx.commit(0, 1), DurableCommitOutcome::Committed(1));
     let mut tx = db.begin(TxnMode::Read).unwrap();
+    let mut over = Vec::new();
     for (key, frame) in [(compressed, true), (plain, false)] {
         let header = tx.get(&key).unwrap().unwrap();
         let stored = mapper::bytes(&mut tx, &header).unwrap();
@@ -1564,13 +1565,15 @@ fn large_row_read_keeps_no_extra_full_copy() {
         });
         assert_eq!(restored, row);
         let (peak, bound) = (stats.requested_peak, 4 * json.len() + json.len() / 2);
-        assert!(
-            peak <= bound,
-            "frame={frame}: read peak {peak} bytes for a {}-byte row ({:.2} rows), bound {bound}",
-            json.len(),
-            peak as f64 / json.len() as f64
-        );
+        if peak > bound {
+            over.push(format!(
+                "frame={frame}: read peak {peak} bytes for a {}-byte row ({:.2} rows), bound {bound}",
+                json.len(),
+                peak as f64 / json.len() as f64
+            ));
+        }
     }
+    assert!(over.is_empty(), "{}", over.join("; "));
 }
 /// [format] sqlite full at a row or chunk write rolls back the complete save.
 #[test]
