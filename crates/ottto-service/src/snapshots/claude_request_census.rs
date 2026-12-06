@@ -1338,10 +1338,6 @@ pub(crate) fn record_claude_request_census(
     let Some(path_owner) = claude_index_path_family_member(parse.path) else {
         return;
     };
-    #[cfg(test)]
-    if records_disabled_for_test(parse.path) {
-        return;
-    }
     let was_held = index
         .claude_request_census
         .get(parse.index_key)
@@ -1700,31 +1696,6 @@ pub(crate) use tests::{
     ClaudeCensusMemberStatus,
 };
 
-/// Test-only control: scans of files under a registered root write no record,
-/// so a pipeline can run the same corpus with records off. Keyed by root, not
-/// a global switch, because tests run in parallel.
-#[cfg(test)]
-static RECORDS_DISABLED_ROOTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-pub(crate) fn disable_records_under_for_test(root: &Path) {
-    let mut roots = RECORDS_DISABLED_ROOTS.lock().expect("records control");
-    roots.push(root.to_path_buf());
-    if let Ok(canonical) = std::fs::canonicalize(root) {
-        roots.push(canonical);
-    }
-}
-
-#[cfg(test)]
-fn records_disabled_for_test(path: &Path) -> bool {
-    RECORDS_DISABLED_ROOTS
-        .lock()
-        .expect("records control")
-        .iter()
-        .any(|root| path.starts_with(root))
-}
-
 #[cfg(test)]
 impl ClaudeRequestCensusRecord {
     /// `request_hashes` must already be strictly ascending.
@@ -1841,85 +1812,6 @@ impl ScanIndex {
 
     pub(crate) fn claude_request_census_mut_for_test(&mut self) -> &mut ClaudeRequestCensus {
         &mut self.claude_request_census
-    }
-
-    pub(crate) fn seed_census_correction_for_test(&mut self, root: &str) {
-        let record = self
-            .claude_usage_authority_quarantine
-            .get_mut(root)
-            .expect("terminal authority");
-        record.contract = super::CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION.to_owned();
-        record.proof_correction = Some(super::ClaudeAuthorityProofCorrection {
-            proof_witness_fingerprint: record.proven_witness_fingerprint.clone(),
-            owed_member_ids: record
-                .member_source_file_fingerprints
-                .keys()
-                .cloned()
-                .collect(),
-        });
-    }
-
-    /// Every decision the census, fence, rearm, quarantine and settlement
-    /// paths persist, with paths made relative to `base` and source
-    /// fingerprints reduced to present/cleared, so two fixtures at different
-    /// temporary paths compare. The record map and shadow state are excluded:
-    /// they are the only state the census adds.
-    pub(crate) fn claude_census_decision_view_for_test(&self, base: &Path) -> serde_json::Value {
-        let canonical_base = std::fs::canonicalize(base).unwrap_or_default();
-        let relative = |key: &str| {
-            Path::new(key)
-                .strip_prefix(base)
-                .or_else(|_| Path::new(key).strip_prefix(&canonical_base))
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| key.to_owned())
-        };
-        let files = self
-            .files
-            .iter()
-            .map(|(key, entry)| {
-                (
-                    relative(key),
-                    serde_json::json!({
-                        "rearmed": entry.source_file_fingerprint.is_empty(),
-                        "snapshot": entry.last_snapshot_fingerprint,
-                        "body_witness": entry.last_upload_body_witness,
-                        "confirmed_empty": self.confirmed_empty_files.contains(key),
-                        "entities": self.file_snapshot_fingerprints.get(key),
-                        "sampled_tag": entry.has_sampled_tag(),
-                    }),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let quarantine = self
-            .claude_usage_authority_quarantine
-            .iter()
-            .map(|(root, record)| {
-                (
-                    root.clone(),
-                    serde_json::json!({
-                        "disposition": format!("{:?}", record.disposition),
-                        "failed": record.failed_reconstruction_count,
-                        "proof_correction": record.proof_correction,
-                        "members": record.member_source_file_fingerprints.keys().collect::<Vec<_>>(),
-                    }),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        serde_json::json!({
-            "files": files,
-            "witnesses": self.claude_usage_family_witnesses,
-            "quarantine": quarantine,
-            "deferred_holds": self
-                .claude_account_deferred_holds
-                .keys()
-                .map(|key| relative(key))
-                .collect::<Vec<_>>(),
-            "accepted": self.accepted_snapshot_fingerprints,
-            "activity": self.snapshot_activity_at,
-            "quarantined": self.quarantined_snapshot_fingerprints.keys().collect::<Vec<_>>(),
-            "bounded_sweep_unsettled": self.bounded_sweep_had_unsettled_upload,
-            "traversal_active": self.traversal.is_some(),
-        })
     }
 }
 

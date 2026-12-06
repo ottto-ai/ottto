@@ -94,17 +94,6 @@ pub(crate) struct ClaudeCutoffCorrectionCandidate {
 
 crate::heap_layout_bound::fields!(ClaudeCutoffCorrectionCandidate; index_key, root, member, proof, revision);
 
-#[cfg(test)]
-impl ClaudeProofCorrectionCandidate {
-    pub(crate) fn member_for_test(&self) -> &str {
-        &self.member
-    }
-
-    pub(crate) fn revision_for_test(&self) -> &str {
-        &self.revision
-    }
-}
-
 /// Content-free counts of unbound Claude authority records dropped on load or
 /// save, of the indexed family members re-armed with them, and of demotions
 /// that found no current witness and so formed no record.

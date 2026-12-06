@@ -127,8 +127,6 @@ mod admission_reoffer_window_tests;
 #[cfg(test)]
 mod claude_history_upgrade_tests;
 mod claude_reemission_exclusions;
-#[cfg(all(test, unix))]
-mod claude_terminal_e2_retry_tests;
 #[cfg(test)]
 mod contract5_cutover_tests;
 pub(crate) use upload::money_freshness;
@@ -458,10 +456,6 @@ mod lenient_decode;
 mod lenient_decode_tests;
 #[cfg(test)]
 pub(crate) use upload::terminal_contract_retry;
-
-#[cfg(test)]
-pub(crate) const MAX_CLAUDE_USAGE_AUTHORITY_FAILURES_FOR_TEST: u8 =
-    MAX_CLAUDE_USAGE_AUTHORITY_FAILURES;
 
 #[cfg(test)]
 pub(crate) use sources::claude::census::authority::ClaudeAuthorityRecordForTest;

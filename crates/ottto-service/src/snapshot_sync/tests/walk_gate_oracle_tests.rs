@@ -1449,9 +1449,8 @@ fn an_armed_source_beats_without_a_scan_start() {
     assert_eq!(start(source, "now"), Some("now"));
 }
 
-/// Settles a clean Claude home, then holds its root family in a standing
-/// UnprovenTerminal authority record bound to the present, unchanged
-/// transcript, and requests a listing so the next pass walks.
+/// Settle the source, then cold-open its historical terminal record and
+/// save the current graph before proceeding with the ordinary walk.
 fn hold_claude_family(home: &mut OracleHome, server: &OracleServer, recording: &Recording) {
     walk_idle::restart_for_test();
     settle(home, server, recording);
@@ -1461,21 +1460,28 @@ fn hold_claude_family(home: &mut OracleHome, server: &OracleServer, recording: &
     let revision = index.files[&key].source_file_fingerprint.clone();
     assert!(!revision.is_empty(), "the transcript is indexed");
     index.insert_unproven_terminal_claude_authority_for_test(IDENTITY_PIPELINE_ROOT, &revision);
-    index.save_fixture(&path).unwrap();
+    let (witness, authority) =
+        crate::snapshots::e2_pipeline_scan_fixture::claude_retired_family_json_for_test(
+            &index,
+            IDENTITY_PIPELINE_ROOT,
+        );
+    let saved = crate::snapshots::e2_pipeline_scan_fixture::assert_claude_retirement_for_test(
+        &path,
+        index,
+        &[
+            ("proof.usage", IDENTITY_PIPELINE_ROOT, &witness.unwrap()),
+            (
+                "refusal.authority",
+                IDENTITY_PIPELINE_ROOT,
+                &authority.unwrap(),
+            ),
+        ],
+    );
+    assert_eq!(saved.files[&key].source_file_fingerprint, revision);
     request_listing_all(ListingTrigger::Rescan);
 }
 
-fn claude_authority_terminal_members(home: &OracleHome) -> usize {
-    ScanIndex::load(&home.index_path())
-        .unwrap()
-        .claude_usage_authority_terminal_entity_count()
-}
-
-/// A standing Claude authority hold on a present member goes through the real
-/// finish fold: the walk discloses it as settled ownership loss and still
-/// arms, and the idle passes after it send no receipt.
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn claude_standing_authority_hold_arms_and_idles() {
@@ -1492,32 +1498,17 @@ fn claude_standing_authority_hold_arms_and_idles() {
         hold_claude_family(&mut home, &server, &recording);
         let walk = pass(&mut home, &server, &recording, STEP);
         assert!(walked(&walk), "the listing walks: {}", walk.gate);
-        assert_eq!(
-            claude_authority_terminal_members(&home),
-            1,
-            "the hold stands"
-        );
         let receipt = last_status(&server);
-        let incomplete = receipt["last_ownership_incomplete_file_count"].as_u64();
-        assert!(incomplete >= Some(1), "disclosed: {receipt}");
-        assert_eq!(
-            receipt["last_terminal_ownership_incomplete_file_count"].as_u64(),
-            incomplete,
-            "settled: {receipt}"
-        );
+        assert_eq!(receipt["last_terminal_ownership_incomplete_file_count"], 0);
         assert!(
             walk_idle::armed_for_test(source).is_some(),
-            "a standing hold is not walk loss: {receipt}"
+            "the source can idle after retirement: {receipt}"
         );
         idle_passes_keep_the_walk(&mut home, &server, &recording, "w17");
-        assert_eq!(claude_authority_terminal_members(&home), 1);
     });
 }
 
-/// Control: the same standing hold plus a transcript whose positive usage
-/// yields no entity (this walk's own loss) never arms; each pass reports.
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn claude_standing_authority_hold_with_walk_loss_never_arms() {
@@ -1564,10 +1555,7 @@ fn claude_standing_authority_hold_with_walk_loss_never_arms() {
             .map(|field| receipt[*field].as_u64().unwrap())
             .sum();
             assert!(walk_loss > 0, "this walk's loss: {receipt}");
-            assert!(
-                receipt["last_ownership_incomplete_file_count"].as_u64() >= Some(1),
-                "the hold is still disclosed: {receipt}"
-            );
+            assert_eq!(receipt["last_terminal_ownership_incomplete_file_count"], 0);
         }
     });
 }
@@ -1786,9 +1774,8 @@ fn restart_while_armed_walks_once_then_idles() {
     assert_eq!(placed, requested_placed);
 }
 
-/// A standing terminal hold is on disk, so a process start keeps it: the
-/// first walk after it discloses the same settled loss as the walk before,
-/// and still arms.
+/// A process restart over a graph that retired its former authority hold
+/// walks and arms with the same loss counts as the preceding walk.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
@@ -1814,10 +1801,9 @@ fn standing_hold_arms_on_the_first_walk_after_a_restart() {
         assert!(walked(&held), "the listing walks: {}", held.gate);
         assert!(walk_idle::armed_for_test(source).is_some(), "armed before");
         let held_sent = status_count(&server) - sent;
-        assert_eq!(held_sent, 1, "the held walk's one receipt");
+        assert_eq!(held_sent, 1, "the walk reports once");
         let before = loss(&last_status(&server));
-        assert!(before[0].as_u64() >= Some(1), "disclosed: {before:?}");
-        assert_eq!(before[1], before[0], "settled: {before:?}");
+        assert_eq!(before, [json!(0), json!(0)]);
         process_start(&mut home);
         let sent = status_count(&server);
         let after = pass(&mut home, &server, &recording, STEP);
@@ -1829,13 +1815,12 @@ fn standing_hold_arms_on_the_first_walk_after_a_restart() {
         );
         let receipt = last_status(&server);
         assert_eq!(receipt["report_kind"], "scan_status", "{receipt}");
-        assert_eq!(loss(&receipt), before, "the same settled loss: {receipt}");
+        assert_eq!(loss(&receipt), before, "the same loss counts: {receipt}");
         assert!(
             walk_idle::armed_for_test(source).is_some(),
-            "a standing hold is not walk loss after a restart either"
+            "the successfully restarted source can idle"
         );
         idle_passes_keep_the_walk(&mut home, &server, &recording, "w21");
-        assert_eq!(claude_authority_terminal_members(&home), 1);
     });
 }
 

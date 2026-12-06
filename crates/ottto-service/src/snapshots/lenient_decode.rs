@@ -192,14 +192,6 @@ impl Holds {
             .filter_map(|raw| raw.owner().map(repair_key))
             .collect();
     }
-    #[cfg(test)]
-    pub(super) fn provenance_receipt(&self) -> (usize, u64, u128) {
-        (
-            std::mem::size_of::<RepairProvenance>(),
-            self.1.count,
-            self.1.sum,
-        )
-    }
     pub(super) fn contains(&self, field: &str, key: &str) -> bool {
         self.0.get(field).is_some_and(|map| map.contains_key(key))
     }

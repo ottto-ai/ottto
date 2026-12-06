@@ -2295,7 +2295,6 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
 }
 
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn claude_authority_quarantine_is_durable_and_retries_on_change_or_deadline() {
     let root_session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let root = temp_dir("claude-authority-quarantine-retry");
@@ -2353,107 +2352,17 @@ fn claude_authority_quarantine_is_durable_and_retries_on_change_or_deadline() {
         },
     );
 
-    assert_eq!(
-        index.candidate_decision(&candidate),
-        CandidateDecision::Skip
-    );
-    index.activate_effective_upload_body_witness_revision(1);
-    assert_eq!(
-        index.candidate_decision(&candidate),
-        CandidateDecision::Skip,
-        "held family retry gate takes precedence over projection adoption"
-    );
     let index_path = root.join("scan-index.json");
-    index
-        .save_fixture(&index_path)
-        .expect("persist authority quarantine");
-    let mut loaded = ScanIndex::load(&index_path).expect("reload authority quarantine");
-    loaded.activate_effective_upload_body_witness_revision(1);
-    assert_eq!(
-        loaded.candidate_decision(&candidate),
-        CandidateDecision::Skip
+    let saved = e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
+        &index_path,
+        &index,
+        root_session_id,
     );
-
-    for terminal in [false, true] {
-        let mut held = loaded.clone();
-        if terminal {
-            let record = held
-                .claude_usage_authority_quarantine
-                .get_mut(root_session_id)
-                .unwrap();
-            record.failed_reconstruction_count = MAX_CLAUDE_USAGE_AUTHORITY_FAILURES;
-            record.disposition = ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal;
-            record.retry_after_unix_seconds = 0;
-        }
-        let original = held.files[&local_index_key(&transcript)]
-            .source_file_fingerprint
-            .clone();
-        for tick in 0..2 {
-            // Isolate two fresh-generation boundaries; actual census/usage
-            // fixtures below separately exercise queue completion.
-            held.traversal = None;
-            ensure_bounded_traversal(
-                SnapshotSource::ClaudeCode,
-                std::slice::from_ref(&root),
-                &mut held,
-                &format!("2026-08-20T10:0{tick}:00Z"),
-                BACKFILL_WINDOW_DAYS,
-            );
-            assert_eq!(
-                held.files[&local_index_key(&transcript)].source_file_fingerprint,
-                original
-            );
-            assert_eq!(
-                held.candidate_decision(&candidate),
-                CandidateDecision::Skip,
-                "fresh census must preserve authority quarantine retry/terminal gates"
-            );
-        }
-    }
-    let mut malformed = loaded.clone();
-    malformed
-        .claude_usage_authority_quarantine
-        .get_mut(root_session_id)
-        .unwrap()
-        .proven_witness_fingerprint = "f".repeat(64);
+    let key = local_index_key(&transcript);
     assert_eq!(
-        malformed.candidate_decision(&candidate),
-        CandidateDecision::Parse,
-        "an unbound stale authority proof does not hold its family"
+        saved.files[&key].source_file_fingerprint,
+        candidate.source_file_fingerprint
     );
-
-    let mut changed = candidate.clone();
-    changed.source_file_fingerprint = "d".repeat(64);
-    assert_eq!(
-        loaded.candidate_decision(&changed),
-        CandidateDecision::Parse
-    );
-    loaded
-        .claude_usage_authority_quarantine
-        .get_mut(root_session_id)
-        .expect("loaded authority quarantine")
-        .retry_after_unix_seconds = 0;
-    assert_eq!(
-        loaded.candidate_decision(&candidate),
-        CandidateDecision::Parse
-    );
-    let terminal = loaded
-        .claude_usage_authority_quarantine
-        .get_mut(root_session_id)
-        .expect("loaded authority quarantine");
-    terminal.failed_reconstruction_count = MAX_CLAUDE_USAGE_AUTHORITY_FAILURES;
-    terminal.disposition = ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal;
-    assert_eq!(
-        loaded.candidate_decision(&candidate),
-        CandidateDecision::Skip,
-        "terminal loss does not retry unchanged evidence forever"
-    );
-    assert_eq!(
-        loaded.candidate_decision(&changed),
-        CandidateDecision::Parse,
-        "terminal loss still retries immediately after family evolution"
-    );
-
     let _ = fs::remove_dir_all(root);
 }
 
@@ -2494,151 +2403,6 @@ fn claude_authority_preflight_identity_fence_is_family_scoped() {
         claude_authority_preflight_fingerprint(&index, &healthy),
         None,
         "an unrelated live session may advance before its authoritative parse open"
-    );
-
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
-fn claude_authority_family_evolution_reparses_every_quarantined_sibling() {
-    let root_session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    let root = temp_dir("claude-authority-family-evolution");
-    let write_member = |agent_id: Option<&str>| {
-        let path = match agent_id {
-            Some(agent_id) => root
-                .join(root_session_id)
-                .join("subagents")
-                .join(format!("agent-{agent_id}.jsonl")),
-            None => root.join(format!("{root_session_id}.jsonl")),
-        };
-        fs::create_dir_all(path.parent().expect("member parent")).expect("create family directory");
-        let request_id = agent_id.unwrap_or("root");
-        fs::write(
-            &path,
-            format!(
-                "{}\n",
-                json!({
-                    "timestamp": "2026-08-23T18:20:00Z",
-                    "type": "assistant",
-                    "sessionId": root_session_id,
-                    "agentId": agent_id,
-                    "isSidechain": agent_id.is_some(),
-                    "requestId": format!("request-{request_id}"),
-                    "message": {
-                        "id": format!("message-{request_id}"),
-                        "model": "claude-haiku-4-5",
-                        "usage": {"input_tokens": 10, "output_tokens": 1}
-                    }
-                })
-            ),
-        )
-        .expect("write family member");
-        path
-    };
-    write_member(None);
-    let revised_member = write_member(Some("0000000000000001"));
-    write_member(Some("0000000000000002"));
-
-    let mut index = ScanIndex::default();
-    let initial = scan_source_roots(
-        SnapshotSource::ClaudeCode,
-        std::slice::from_ref(&root),
-        &mut index,
-        "2026-08-23T18:30:00Z",
-        BACKFILL_WINDOW_DAYS,
-    )
-    .expect("index initial family");
-    assert_eq!(initial.scanned_file_count, 3);
-    let members = index
-        .files
-        .iter()
-        .filter_map(|(index_key, entry)| {
-            let (family_root, member) = claude_index_path_family_member(Path::new(index_key))?;
-            (family_root == root_session_id)
-                .then(|| (member, entry.source_file_fingerprint.clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(members.len(), 3);
-    let witness = ClaudeUsageFamilyWitness {
-        evidence_fingerprint: "provider-evidence".to_string(),
-        member_request_id_fingerprints: members
-            .keys()
-            .map(|member| (member.clone(), "requests".to_string()))
-            .collect(),
-        member_occurrence_fingerprints: members
-            .keys()
-            .map(|member| (member.clone(), "occurrences".to_string()))
-            .collect(),
-        assigned_request_id_fingerprints: members
-            .keys()
-            .map(|member| (member.clone(), "assigned".to_string()))
-            .collect(),
-        legacy_excluded_request_id_hashes: BTreeMap::new(),
-        legacy_exclusion_evidence_fingerprint: None,
-        legacy_owner_roots: BTreeSet::new(),
-    };
-    let witness_fingerprint = claude_usage_family_witness_fingerprint(&witness);
-    index
-        .claude_usage_family_witnesses
-        .insert(root_session_id.to_string(), witness);
-    index.claude_usage_authority_quarantine.insert(
-        root_session_id.to_string(),
-        ClaudeUsageAuthorityQuarantineRecord {
-            proof_correction: None,
-            contract: CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION.to_string(),
-            proven_witness_fingerprint: witness_fingerprint,
-            member_source_file_fingerprints: members,
-            failed_reconstruction_count: 1,
-            disposition: ClaudeUsageAuthorityQuarantineDisposition::RetryPending,
-            retry_after_unix_seconds: u64::MAX,
-        },
-    );
-
-    let unchanged = scan_source_roots(
-        SnapshotSource::ClaudeCode,
-        std::slice::from_ref(&root),
-        &mut index,
-        "2026-08-23T18:31:00Z",
-        BACKFILL_WINDOW_DAYS,
-    )
-    .expect("scan unchanged quarantined family");
-    assert_eq!(unchanged.scanned_file_count, 0);
-
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&revised_member)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, b"{}\n"))
-        .expect("revise one family member");
-    let revised = scan_source_roots_before_policy(
-        SnapshotSource::ClaudeCode,
-        std::slice::from_ref(&root),
-        &mut index,
-        "2026-08-23T18:31:30Z",
-        BACKFILL_WINDOW_DAYS,
-    )
-    .expect("scan revised quarantined family");
-    assert_eq!(revised.scanned_file_count, 3);
-    assert_eq!(
-        revised.snapshots.len(),
-        3,
-        "one revision change reparses the changed member and every unchanged sibling"
-    );
-
-    write_member(Some("0000000000000003"));
-    let evolved = scan_source_roots_before_policy(
-        SnapshotSource::ClaudeCode,
-        std::slice::from_ref(&root),
-        &mut index,
-        "2026-08-23T18:32:00Z",
-        BACKFILL_WINDOW_DAYS,
-    )
-    .expect("scan expanded quarantined family");
-    assert_eq!(evolved.scanned_file_count, 4);
-    assert_eq!(
-        evolved.snapshots.len(),
-        4,
-        "one membership change reparses the new member and every unchanged sibling"
     );
 
     let _ = fs::remove_dir_all(root);

@@ -449,7 +449,6 @@ fn joined_native_owner_drives_launch_demand_and_preserves_exact_settlement() {
 }
 
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn held_claude_launcher_revision_keeps_retry_cadence_after_restart() {
     let home = Home::new();
     let root = home.0.join(".claude/projects");
@@ -530,14 +529,24 @@ fn held_claude_launcher_revision_keeps_retry_cadence_after_restart() {
                 },
             },
         );
-        let held: ScanIndex = serde_json::from_value(serde_json::to_value(held).unwrap()).unwrap();
-        let (_, quiet, _) = run(&home, SnapshotSource::ClaudeCode, &root, held, &cache);
-        assert_eq!(quiet.disappeared_file_count, 0);
-        assert_eq!(
-            quiet.scanned_file_count, 0,
-            "unchanged held launcher context keeps retry cadence"
+        let live = serde_json::to_value(&index).unwrap();
+        let mut pre_change = live.clone();
+        pre_change["claude_usage_family_witnesses"] =
+            serde_json::to_value(&held.claude_usage_family_witnesses).unwrap();
+        pre_change["claude_usage_authority_quarantine"] =
+            serde_json::to_value(&held.claude_usage_authority_quarantine).unwrap();
+        let decoded: ScanIndex = serde_json::from_value(pre_change).unwrap();
+        assert!(decoded.claude_usage_family_witnesses.is_empty());
+        assert!(decoded.claude_usage_authority_quarantine.is_empty());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), live);
+        let path = home.0.join("launcher-upgrade-index.json");
+        let saved = e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
+            &path, &held, WORKER,
         );
-        assert!(quiet.snapshots.is_empty());
+        assert_eq!(
+            saved.files.values().next().unwrap().source_file_fingerprint,
+            revision
+        );
     }
 }
 

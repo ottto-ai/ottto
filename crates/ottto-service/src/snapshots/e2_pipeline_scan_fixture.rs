@@ -223,6 +223,91 @@ pub(crate) fn replace_index_for_test(index: &ScanIndex, path: &Path) -> ScanInde
     seed_index_at_generation(index, path, index.generation.max(1))
 }
 
+/// Read a synthetic older Claude graph, save it normally, and check its
+/// physical rows again after a second cold open.
+pub(crate) fn assert_claude_retirement_for_test(
+    path: &Path,
+    baseline: ScanIndex,
+    rows: &[(&str, &str, &str)],
+) -> ScanIndex {
+    assert!(!rows.is_empty());
+    let baseline_generation = baseline.generation;
+    let expected = serde_json::to_value(&baseline).unwrap();
+    let holds = baseline.decode_holds.clone();
+    for &(kind, member, raw) in rows {
+        if let Some(field) = kind.strip_prefix("raw_hold.") {
+            state_v2::seed_retired_raw_hold_for_test(&baseline, field, member, raw);
+        } else {
+            state_v2::seed_published_rows_for_test(&baseline, kind, &[(member, raw)]);
+        }
+        state_v2::money_test_support::assert_retired_claude_row(&baseline, kind, member, true);
+    }
+    let check = |index: &ScanIndex, advances: usize| {
+        assert_eq!(index.generation, baseline_generation + advances as u64);
+        assert!(index.claude_usage_family_witnesses.is_empty());
+        assert!(index.claude_usage_authority_quarantine.is_empty());
+        assert!(index.decode_holds.same_as(&holds));
+        assert_eq!(index.decode_holds.v2_provenance(), holds.v2_provenance());
+        let mut expected = expected.clone();
+        expected["generation"] = serde_json::json!(index.generation);
+        assert_eq!(serde_json::to_value(index).unwrap(), expected);
+    };
+    drop(baseline);
+    state_v2::cold_close_for_test(path).unwrap();
+    let mut loaded = ScanIndex::load_for_snapshot_source(path, SnapshotSource::ClaudeCode).unwrap();
+    check(&loaded, rows.len());
+    loaded.save(path).unwrap();
+    drop(loaded);
+    state_v2::cold_close_for_test(path).unwrap();
+    let saved = ScanIndex::load_for_snapshot_source(path, SnapshotSource::ClaudeCode).unwrap();
+    check(&saved, rows.len() + 1);
+    for &(kind, member, _) in rows {
+        state_v2::money_test_support::assert_retired_claude_row(&saved, kind, member, false);
+    }
+    saved
+}
+
+pub(crate) fn legacy_claude_witness_digest_for_test(value: serde_json::Value) -> String {
+    let witness = serde_json::from_value(value).unwrap();
+    claude_usage_family_witness_fingerprint(&witness)
+}
+
+/// Encode just the legacy family rows that ScanIndex now omits.
+pub(crate) fn claude_retired_family_json_for_test(
+    index: &ScanIndex,
+    family: &str,
+) -> (Option<String>, Option<String>) {
+    (
+        index
+            .claude_usage_family_witnesses
+            .get(family)
+            .map(|row| serde_json::to_string(row).unwrap()),
+        index
+            .claude_usage_authority_quarantine
+            .get(family)
+            .map(|row| serde_json::to_string(row).unwrap()),
+    )
+}
+
+/// Publish the live fixture, then inject the old typed rows that the current
+/// writer omits.
+pub(crate) fn roundtrip_retired_claude_family_for_test(
+    path: &Path,
+    seed: &ScanIndex,
+    family: &str,
+) -> ScanIndex {
+    let (witness, authority) = claude_retired_family_json_for_test(seed, family);
+    let rows = [
+        ("proof.usage", witness.as_deref()),
+        ("refusal.authority", authority.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(kind, raw)| raw.map(|raw| (kind, family, raw)))
+    .collect::<Vec<_>>();
+    let baseline = replace_index_for_test(seed, path);
+    assert_claude_retirement_for_test(path, baseline, &rows)
+}
+
 /// Publish `index` as `replace_index_for_test` does, without loading it, so
 /// the caller's one load is the only one its counters and containment lines
 /// see (an old saved file was written, then loaded once).

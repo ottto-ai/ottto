@@ -1721,16 +1721,20 @@ fn terminal_retry_eligibility_dominates_followup_debt_and_nonmember_rereads() {
             false,
             WALK_NOW
         ));
-        let mut index: ScanIndex = serde_json::from_value(value).unwrap();
-        index.insert_retry_pending_claude_authority_for_test("family");
-        let mut value = serde_json::to_value(index).unwrap();
-        value["claude_usage_authority_quarantine"]["family"]["retry_after_unix_seconds"] =
+        let current: ScanIndex = serde_json::from_value(value.clone()).unwrap();
+        let deferred =
+            current.runnable_walk_or_followup(&scan, &Default::default(), false, true, WALK_NOW);
+        assert!(!deferred, "deferred terminal retry {source:?}");
+        // An earlier store carried a due retry-pending authority record. The
+        // reader no longer loads it, so it cannot make the deferred walk runnable.
+        let mut earlier_store = value;
+        earlier_store["claude_usage_authority_quarantine"]["family"]["retry_after_unix_seconds"] =
             serde_json::json!(now);
-        let index: ScanIndex = serde_json::from_value(value).unwrap();
+        let index: ScanIndex = serde_json::from_value(earlier_store).unwrap();
         assert_eq!(
             index.runnable_walk_or_followup(&scan, &Default::default(), false, true, WALK_NOW),
-            source == SnapshotSource::ClaudeCode,
-            "family override {source:?}"
+            deferred,
+            "retired family record {source:?}"
         );
     }
 }

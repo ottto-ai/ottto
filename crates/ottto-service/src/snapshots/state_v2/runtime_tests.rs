@@ -467,6 +467,61 @@ mod hydrate_parity {
         );
         index
     }
+
+    #[test]
+    #[ignore = "run by the previous-release carry harness"]
+    fn write_rollback_open_fixture() {
+        use s::e2_pipeline_scan_fixture::{
+            assert_claude_retirement_for_test, claude_retired_family_json_for_test,
+        };
+
+        let root = PathBuf::from(std::env::var_os("OTTTO_ROLLBACK_OPEN_DIR").unwrap());
+        let parent = root
+            .join("support/snapshots/destinations")
+            .join("a".repeat(64));
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("claude_code-test-scan-index.json");
+        let mut index =
+            ScanIndex::load_for_snapshot_source(&path, s::SnapshotSource::ClaudeCode).unwrap();
+
+        let mut seeded = seed();
+        seeded.insert_retry_pending_claude_authority_for_test("family");
+        let (witness, authority) = claude_retired_family_json_for_test(&seeded, "family");
+        index.files = seeded.files;
+        index.accepted_snapshot_fingerprints = seeded.accepted_snapshot_fingerprints;
+        index.save(&path).unwrap();
+
+        let file_stamps: BTreeMap<_, _> = index
+            .files
+            .iter()
+            .map(|(key, entry)| (key, &entry.source_file_fingerprint))
+            .collect();
+        assert!(!file_stamps.is_empty());
+        assert!(file_stamps.values().all(|stamp| !stamp.is_empty()));
+        assert!(!index.accepted_snapshot_fingerprints.is_empty());
+        let manifest = serde_json::json!({
+            "file_stamps": file_stamps,
+            "accepted_snapshot_fingerprints": &*index.accepted_snapshot_fingerprints,
+        });
+
+        let saved = assert_claude_retirement_for_test(
+            &path,
+            index,
+            &[
+                ("proof.usage", "family", witness.as_deref().unwrap()),
+                ("refusal.authority", "family", authority.as_deref().unwrap()),
+            ],
+        );
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        drop(saved);
+        cold_close_for_test(&path).unwrap();
+        println!("ROLLBACK_OPEN_FIXTURE_WRITTEN");
+    }
+
     fn raw_slot(bytes: &[u8], field: &str, key: &str) -> String {
         let root: BTreeMap<String, &RawValue> = serde_json::from_slice(bytes).unwrap();
         let records: BTreeMap<String, &RawValue> = serde_json::from_str(root[field].get()).unwrap();

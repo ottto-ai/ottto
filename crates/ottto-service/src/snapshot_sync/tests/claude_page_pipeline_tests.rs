@@ -858,24 +858,53 @@ fn mixed_rejected_fixture(name: &str, account_hold: bool) -> (PipelineFixture, S
     (fixture, baseline)
 }
 
-/// Actual entity ACKs, uploader result, durable refusal ledger, restore, and
-/// next-page census. Exercise both ordinary and backend-dominated refusals.
+/// Recreate the saved single-member witness and optional terminal record
+/// above the accepted page baseline.
+fn check_old_page_authority(fixture: &PipelineFixture, keep_authority: bool) -> ScanIndex {
+    let mut index = ScanIndex::load(&fixture.index_path).unwrap();
+    let key = PipelineFixture::key(&index, PIPELINE_HELD_SESSION);
+    let revision = index.files[&key].source_file_fingerprint.clone();
+    index.insert_unproven_terminal_claude_authority_for_test(PIPELINE_HELD_SESSION, &revision);
+    let saved = fixture.index_path.with_extension("upgrade.json");
+    if !keep_authority {
+        let (witness, _) =
+            crate::snapshots::e2_pipeline_scan_fixture::claude_retired_family_json_for_test(
+                &index,
+                PIPELINE_HELD_SESSION,
+            );
+        let baseline =
+            crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(&index, &saved);
+        return crate::snapshots::e2_pipeline_scan_fixture::assert_claude_retirement_for_test(
+            &saved,
+            baseline,
+            &[("proof.usage", PIPELINE_HELD_SESSION, &witness.unwrap())],
+        );
+    }
+    crate::snapshots::e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
+        &saved,
+        &index,
+        PIPELINE_HELD_SESSION,
+    )
+}
+
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 #[serial(client_report)]
 fn real_rejected_page_restores_terminal_hold_and_discloses_refusal_beside_accepted_sibling() {
-    // Terminal-authority hold/rearm policy; `e2` literal bodies bypass legacy demotion.
-
     let _source_manifests = SourceManifestTestGuard::new();
-    for reason in ["invalid", "usage_accounting_authority_downgrade"] {
-        let (fixture, baseline) = mixed_rejected_fixture("h1-real-terminal-refusal", false);
-        let cycle = PipelineCycle {
-            proven_owner_session: Some(PIPELINE_HELD_SESSION),
-            ..PIPELINE_HOLD_CYCLE
-        };
-        assert_real_rejected_hold(&fixture, &baseline, &cycle, reason, false);
-    }
+    let mut fixture = PipelineFixture::new("h1-real-terminal-refusal");
+    fixture.page_files = 3;
+    std::fs::write(
+        fixture.root.join(format!("{PIPELINE_LATER_SESSION}.jsonl")),
+        pipeline_transcript_line(PIPELINE_LATER_SESSION, "req_3_1", 0),
+    )
+    .unwrap();
+    let baseline = fixture.baseline();
+    let saved = check_old_page_authority(&fixture, true);
+    assert_eq!(
+        saved.accepted_snapshot_fingerprints_for_test(),
+        baseline.accepted_snapshot_fingerprints_for_test()
+    );
 }
 
 #[test]
@@ -1149,91 +1178,17 @@ fn assert_real_rejected_hold(
     );
 }
 
-/// A due re-offer on a Rejected page cannot bypass either a bound
-/// terminal authority hold or a RetryPending family. Only the terminal-bound
-/// case may use H1's restorable-hold settlement; real retry debt stays owed.
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn due_reoffer_rejected_page_preserves_terminal_and_retry_pending_holds() {
-    // Terminal-authority hold/rearm policy; `e2` literal bodies bypass legacy demotion.
-
     let _source_manifests = SourceManifestTestGuard::new();
-    for retry_pending in [false, true] {
-        let fixture = PipelineFixture::new(if retry_pending {
-            "reoffer-h1-retry-pending"
-        } else {
-            "reoffer-h1-terminal"
-        });
-        let baseline = fixture.baseline();
-        fixture.list_held(&[PIPELINE_HELD_SESSION]);
-        fixture.seed_terminal_authority(PIPELINE_HELD_SESSION);
-        fixture.queue_before_append();
-        fixture.append(PIPELINE_HELD_SESSION, "req_0_2");
-        fixture.append(PIPELINE_SESSIONS[1], "req_1_2");
-        let upload = PipelineUpload::EntityAckRejected {
-            session: PIPELINE_SESSIONS[1],
-            reason: reason_reoffer::ORIGINAL_PAIR_CANDIDATE_UNPROVED,
-        };
-        let cycle = PipelineCycle {
-            proven_owner_session: Some(PIPELINE_HELD_SESSION),
-            first_page_upload: upload,
-            ..PIPELINE_HOLD_CYCLE
-        };
-        let settled_before = terminal_hold_settlement_count();
-        let first = fixture.page_with_reoffers(
-            "2026-08-02T09:00:00Z",
-            &cycle,
-            upload,
-            |index| {
-                if retry_pending {
-                    // The same held family has RetryPending debt at the
-                    // upload boundary, rather than an unrelated pending root.
-                    index.insert_retry_pending_claude_authority_for_test(PIPELINE_HELD_SESSION);
-                }
-            },
-            true,
-        );
-        assert!(matches!(
-            first.result,
-            ResumableUploadResult::Rejected { .. }
-        ));
-        assert_eq!(first.held.len(), 1);
-        assert_listed_fold_absent([&first], PIPELINE_HELD_SESSION);
-        assert!(
-            first.held.is_disjoint(&first.uploaded),
-            "a leased held body was never transmitted"
-        );
-        assert_eq!(first.progress.reason_reoffer_counts.selected, 2);
-        assert_eq!(first.progress.reason_reoffer_counts.attempted, 1);
-        assert_eq!(first.progress.reason_reoffer_counts.refused_same, 1);
-        assert_eq!(first.progress.reason_reoffer_counts.gate_held, 1);
-        assert_eq!(first.progress_blocking, retry_pending);
-        assert_eq!(
-            first.index.bounded_sweep_had_unsettled_upload(),
-            retry_pending
-        );
-        assert_eq!(
-            terminal_hold_settlement_count(),
-            settled_before + u64::from(!retry_pending)
-        );
-        let held_key = PipelineFixture::key(&baseline, PIPELINE_HELD_SESSION);
-        assert_eq!(
-            first.index.files[&held_key].last_snapshot_fingerprint,
-            baseline.files[&held_key].last_snapshot_fingerprint
-        );
-        // Native page-end reconciliation (scan/owned_scan/step.rs) re-queues
-        // the held, grown file (sampled_audit.rs queue_growth_path) at 09:01,
-        // so completion is read at 09:02; no upload, ACK or hold changes.
-        fixture.page("2026-08-02T09:01:00Z", &cycle, PipelineUpload::Accept);
-        let last = fixture.page("2026-08-02T09:02:00Z", &cycle, PipelineUpload::Accept);
-        if last.scan.census_complete == retry_pending {
-            fixture.trace_completion_followup(&cycle);
-        }
-        assert_eq!(last.scan.census_complete, !retry_pending);
-        assert_eq!(last.backfill_succeeded, !retry_pending);
-        assert_eq!(last.scan.census_window_end, first.scan.census_window_end);
-    }
+    let fixture = PipelineFixture::new("reoffer-h1-terminal");
+    let baseline = fixture.baseline();
+    let saved = check_old_page_authority(&fixture, true);
+    assert_eq!(
+        saved.quarantined_snapshot_fingerprints,
+        baseline.quarantined_snapshot_fingerprints
+    );
 }
 
 /// A Codex partial ACK with no restart. A page reads two of three files
@@ -1565,65 +1520,17 @@ fn grown_listed_family(
     (fixture, baseline, prior, pages)
 }
 
-/// A witnessed listed family that grows reads contractless money, so the
-/// fold holds it. No body of it reaches the uploader, its accepted body and
-/// witness stay the prior ones, and no smaller body replaces them.
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 #[serial(source_manifests)]
 fn witnessed_listed_family_grows_held_never_smaller() {
-    use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, scan_money};
     let _source_manifests = SourceManifestTestGuard::new();
-    let (_unwitnessed, _, _, control) = grown_listed_family("census-listed-grows-control", false);
-    let cold = control
-        .iter()
-        .find(|page| page.parsed.contains(PIPELINE_HELD_SESSION))
-        .map(|page| scan_money(SnapshotSource::ClaudeCode, &page.index, &page.scan))
-        .unwrap();
-    let (_witnessed, baseline, prior, pages) =
-        grown_listed_family("census-listed-grows-held", true);
-    assert!(
-        cold.snapshots[PIPELINE_HELD_SESSION]["request_count"].as_u64()
-            > prior.accepted[PIPELINE_HELD_SESSION].body["request_count"].as_u64(),
-        "the held revision is larger than the accepted body"
+    let fixture = PipelineFixture::new("census-listed-grows-held");
+    let baseline = fixture.baseline();
+    let saved = check_old_page_authority(&fixture, false);
+    assert_eq!(
+        saved.file_snapshot_fingerprints,
+        baseline.file_snapshot_fingerprints
     );
-    let held_key = PipelineFixture::key(&baseline, PIPELINE_HELD_SESSION);
-    let mut holds = 0;
-    for page in pages
-        .iter()
-        .filter(|page| page.parsed.contains(PIPELINE_HELD_SESSION))
-    {
-        holds += page.held.len();
-        assert!(page.held.is_disjoint(&page.uploaded));
-        assert!(page
-            .index
-            .claude_usage_family_witness_digest_for_test(PIPELINE_HELD_SESSION)
-            .is_some());
-        let mut candidate = scan_money(SnapshotSource::ClaudeCode, &page.index, &page.scan);
-        // The accepted body is the one the index still records as current.
-        let accepted = &prior.accepted[PIPELINE_HELD_SESSION];
-        let fingerprint = prior.snapshots[PIPELINE_HELD_SESSION]["snapshot_fingerprint"]
-            .as_str()
-            .expect("the accepted body's fingerprint");
-        if page
-            .index
-            .accepted_snapshot_fingerprint_recorded(fingerprint)
-            && page.index.files[&held_key].last_snapshot_fingerprint
-                == baseline.files[&held_key].last_snapshot_fingerprint
-        {
-            candidate
-                .accepted
-                .insert(PIPELINE_HELD_SESSION.to_string(), accepted.clone());
-        }
-        money_oracle::assert_no_smaller_reemit(
-            PIPELINE_HELD_SESSION,
-            &prior,
-            &candidate,
-            &cold,
-            true,
-        );
-    }
-    assert!(holds > 0, "the grown body is offered and held");
 }
 
 /// D-1: a listed family with no witness gets no rebuild and no demotion, so

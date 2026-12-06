@@ -230,7 +230,6 @@ fn lenient_native_retry_and_terminal_scalar_repairs() {
 }
 
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
     for terminal in [false, true] {
         let scratch = crate::test_scratch::ScratchDir::new("lenient-authority");
@@ -252,71 +251,38 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
                 owed_member_ids: BTreeSet::from(["family".into()]),
             });
         }
-        let mut value = serde_json::to_value(&index).unwrap();
-        value["claude_usage_authority_quarantine"]["family"]["failed_reconstruction_count"] =
-            serde_json::json!(300);
-        value["claude_usage_authority_quarantine"]["family"]["retry_after_unix_seconds"] =
-            serde_json::json!(u64::MAX);
-        let mut seed = index.clone();
-        seed.claude_usage_authority_quarantine.remove("family");
-        e2_pipeline_scan_fixture::attach_raw_for_test(
-            &mut seed,
-            "claude_usage_authority_quarantine",
-            "family",
-            &value["claude_usage_authority_quarantine"]["family"].to_string(),
-        );
-        let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
-        assert!(loaded.decode_holds.is_empty());
-        let record = &loaded.claude_usage_authority_quarantine["family"];
-        assert_eq!(
-            record.failed_reconstruction_count,
-            if terminal {
-                MAX_CLAUDE_USAGE_AUTHORITY_FAILURES
-            } else {
-                MAX_CLAUDE_USAGE_AUTHORITY_FAILURES - 1
+        let witness = serde_json::to_value(&index.claude_usage_family_witnesses["family"]).unwrap();
+        let mut authority =
+            serde_json::to_value(&index.claude_usage_authority_quarantine["family"]).unwrap();
+        authority["failed_reconstruction_count"] = json!(300);
+        authority["retry_after_unix_seconds"] = json!(u64::MAX);
+        for damage_witness in [false, true] {
+            let mut witness = witness.clone();
+            if damage_witness {
+                witness["legacy_owner_roots"] = json!([17]);
             }
-        );
-        assert_eq!(record.retry_after_unix_seconds, 0);
-        assert_eq!(
-            record.proof_correction,
-            index.claude_usage_authority_quarantine["family"].proof_correction
-        );
-        loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-        loaded.save(&path).unwrap();
-        // Losing a family witness must also freeze its intact correction debt.
-        let mut value = serde_json::to_value(&loaded).unwrap();
-        value["claude_usage_family_witnesses"]["family"]["legacy_owner_roots"] =
-            serde_json::json!([17]);
-        let bytes = serde_json::to_vec(&value).unwrap();
-        let original = raw_slot(&bytes, "claude_usage_authority_quarantine", "family");
-        loaded.claude_usage_authority_quarantine.remove("family");
-        loaded.claude_usage_family_witnesses.remove("family");
-        e2_pipeline_scan_fixture::attach_raw_for_test(
-            &mut loaded,
-            "claude_usage_authority_quarantine",
-            "family",
-            &original,
-        );
-        e2_pipeline_scan_fixture::attach_raw_for_test(
-            &mut loaded,
-            "claude_usage_family_witnesses",
-            "family",
-            &raw_slot(&bytes, "claude_usage_family_witnesses", "family"),
-        );
-        let mut held = e2_pipeline_scan_fixture::replace_index_for_test(&loaded, &path);
-        assert!(held.decode_holds_family("family"));
-        held.drop_unbound_claude_authority_records("test");
-        held = e2_pipeline_scan_fixture::seed_index_for_test(&held, &path);
-        held.save(&path).unwrap();
-        assert_eq!(
-            raw_slot(
-                &serde_json::to_vec(&ScanIndex::load(&path).unwrap()).unwrap(),
-                "claude_usage_authority_quarantine",
-                "family"
-            ),
-            original
-        );
-        assert_sibling(&held);
+            let kind = if damage_witness {
+                "raw_hold.claude_usage_family_witnesses"
+            } else {
+                "proof.usage"
+            };
+            let baseline = e2_pipeline_scan_fixture::replace_index_for_test(&index, &path);
+            let saved = e2_pipeline_scan_fixture::assert_claude_retirement_for_test(
+                &path,
+                baseline,
+                &[
+                    (kind, "family", &witness.to_string()),
+                    (
+                        "raw_hold.claude_usage_authority_quarantine",
+                        "family",
+                        &authority.to_string(),
+                    ),
+                ],
+            );
+            assert!(!saved.decode_holds_family("family"));
+            assert!(saved.decode_holds.is_empty());
+            assert_sibling(&saved);
+        }
     }
 }
 
@@ -502,49 +468,40 @@ fn held_entity_finalization_keeps_file_membership_and_never_confirms_empty() {
 }
 
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn unbound_type_repair_freezes_siblings_without_retaining_repair_keys() {
     let scratch = crate::test_scratch::ScratchDir::new("lenient-fixed-provenance-hold");
-    let path = scratch.as_ref().join("index.json");
+    let path = scratch.join("index.json");
     let mut seed = fixture();
     seed.insert_retry_pending_claude_authority_for_test("family");
-    let mut value = serde_json::to_value(&seed).unwrap();
-    value["claude_usage_family_witnesses"]["family"]["legacy_owner_roots"] =
-        serde_json::json!(["different-owner"]);
-    value["claude_usage_authority_quarantine"]["family"]["failed_reconstruction_count"] =
-        serde_json::json!(300);
-    let bytes = serde_json::to_vec(&value).unwrap();
-    let authority = raw_slot(&bytes, "claude_usage_authority_quarantine", "family");
-    let witness = raw_slot(&bytes, "claude_usage_family_witnesses", "family");
-    seed.claude_usage_authority_quarantine.remove("family");
-    seed.claude_usage_family_witnesses.remove("family");
-    e2_pipeline_scan_fixture::attach_raw_for_test(
-        &mut seed,
-        "claude_usage_authority_quarantine",
-        "family",
-        &authority,
+    let mut witness = serde_json::to_value(&seed.claude_usage_family_witnesses["family"]).unwrap();
+    witness["legacy_owner_roots"] = json!(["different-owner"]);
+    let mut authority =
+        serde_json::to_value(&seed.claude_usage_authority_quarantine["family"]).unwrap();
+    authority["failed_reconstruction_count"] = json!(300);
+    let held = "/synthetic/family/subagents/agent-sibling.jsonl";
+    let live = r#"{"size_bytes":[true], "opaque":"future"}"#;
+    e2_pipeline_scan_fixture::attach_raw_for_test(&mut seed, "files", held, live);
+    seed.decode_holds.v2_finish((41, 1));
+    let baseline = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
+    let saved = e2_pipeline_scan_fixture::assert_claude_retirement_for_test(
+        &path,
+        baseline,
+        &[
+            (
+                "raw_hold.claude_usage_family_witnesses",
+                "family",
+                &witness.to_string(),
+            ),
+            (
+                "raw_hold.claude_usage_authority_quarantine",
+                "family",
+                &authority.to_string(),
+            ),
+        ],
     );
-    e2_pipeline_scan_fixture::attach_raw_for_test(
-        &mut seed,
-        "claude_usage_family_witnesses",
-        "family",
-        &witness,
-    );
-    let mut loaded = e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path);
-    assert!(loaded.decode_holds_family("family"));
-    assert!(loaded.claude_usage_authority_quarantine.is_empty());
-    assert_eq!(loaded.decode_holds.provenance_receipt().1, 0);
-    loaded = e2_pipeline_scan_fixture::seed_index_for_test(&loaded, &path);
-    loaded.save(&path).unwrap();
-    let saved = serde_json::to_vec(&ScanIndex::load(&path).unwrap()).unwrap();
-    assert_eq!(
-        raw_slot(&saved, "claude_usage_authority_quarantine", "family"),
-        authority
-    );
-    assert_eq!(
-        raw_slot(&saved, "claude_usage_family_witnesses", "family"),
-        witness
-    );
+    assert!(saved.decode_holds_file(held));
+    assert_eq!(saved.decode_holds.v2_provenance(), (41, 1));
+    assert_sibling(&saved);
 }
 
 #[test]

@@ -849,7 +849,6 @@ fn receipt_requires_exact_ack_or_accepted_noop_after_selected_save() {
 }
 
 #[test]
-#[ignore = "Exercises retired Claude usage witness or correction persistence"]
 fn proof_revision_reparse_and_restart_preserve_body_custody() {
     for change in ["proof", "revision"] {
         let (fixture, mut index) = corrected_body_fixture("exact_ack");
@@ -864,9 +863,13 @@ fn proof_revision_reparse_and_restart_preserve_body_custody() {
             let key = local_index_key(&fixture.dir.join(format!("{}.jsonl", fixture.parent)));
             index.files.get_mut(&key).unwrap().source_file_fingerprint = "f".repeat(64);
         }
-        let path = fixture.dir.join("correction-selected.json");
-        index.save_fixture(&path).unwrap();
-        let restarted = ScanIndex::load(&path).unwrap();
+        let path = fixture.dir.join("correction-upgrade.json");
+        let restarted =
+            crate::snapshots::e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
+                &path,
+                &index,
+                &fixture.parent,
+            );
         assert_eq!(restarted.accepted_snapshot_fingerprints, accepted);
     }
 }
