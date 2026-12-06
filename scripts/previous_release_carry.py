@@ -26,6 +26,10 @@ Each source's probe runs even when the other fails, and the job reports
 every failing source. The target then resumes those checkpoints and, for
 Codex, finds every sealed start unchanged.
 
+With --rollback-open, run only the target's ignored rollback fixture writer
+and the previous release's native Claude load on a copy of that fixture.
+This requires a target that implements the fixture writer.
+
 The previous release is a commit of this repository, given by full SHA; its
 signed build is macOS-only, so this builds the same commit's source.
 """
@@ -913,6 +917,8 @@ LOAD_LOCKED_WITH_CUSTODY = "load_locked(&path, false, published(&path).unwrap())
 LOAD_LOCKED_PATH_ONLY = "load_locked(&path)"
 FIXTURE = "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
 RUNTIME = "crates/ottto-service/src/snapshots/state_v2/runtime.rs"
+SNAPSHOTS = "crates/ottto-service/src/snapshots.rs"
+SOURCE_LOAD = "crates/ottto-service/src/snapshots/scan_index/load.rs"
 BEGIN_PASS_FORMS = (
     (re.compile(r"\bfn begin_pass\(\s*&self,\s*\w+: SnapshotSource,\s*\w+: &Path,"
                 r"\s*\w+: &Path,?\s*\)"), BEGIN_PASS_WITH_INDEX),
@@ -924,6 +930,69 @@ LOAD_LOCKED_FORMS = (
      LOAD_LOCKED_WITH_CUSTODY),
     (re.compile(r"\bfn load_locked\(\s*\w+: &Path,?\s*\)"), LOAD_LOCKED_PATH_ONLY),
 )
+SOURCE_LOAD_FORMS = (
+    (re.compile(r"\bfn load_for_snapshot_source_with_origin\(\s*\w+: &Path,"
+                r"\s*\w+: SnapshotSource,\s*\w+: &Path,?\s*\)"),
+     '\n            ScanIndex::load_for_snapshot_source_with_origin(&path, source, &root.join("support"))'),
+    (re.compile(r"\bfn load_for_snapshot_source_with_origin\(\s*\w+: &Path,"
+                r"\s*\w+: SnapshotSource,?\s*\)"),
+     " ScanIndex::load_for_snapshot_source_with_origin(&path, source)"),
+)
+
+ROLLBACK_OPEN_WRITER = (
+    "snapshots::state_v2::runtime::tests::hydrate_parity::write_rollback_open_fixture"
+)
+ROLLBACK_OPEN_INDEX = (Path("support/snapshots/destinations") / ("a" * 64)
+                       / "claude_code-test-scan-index.json")
+ROLLBACK_OPEN_TEST = "snapshots::previous_release_rollback_open::opens_purged_claude_store"
+ROLLBACK_OPEN_PROBE = r'''
+#[cfg(test)]
+mod previous_release_rollback_open {
+    use super::{ScanIndex, ScanIndexLoadOrigin, SnapshotSource};
+    use serde::Deserialize;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::{fs, path::PathBuf};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Manifest {
+        file_stamps: BTreeMap<String, String>,
+        accepted_snapshot_fingerprints: BTreeSet<String>,
+    }
+
+    #[test]
+    fn opens_purged_claude_store() {
+        let root = PathBuf::from(std::env::var_os("OTTTO_ROLLBACK_OPEN_DIR").unwrap());
+        let path = root.join("__INDEX_PATH__");
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        assert!(!manifest.file_stamps.is_empty());
+        assert!(manifest.file_stamps.values().all(|stamp| !stamp.is_empty()));
+        assert!(!manifest.accepted_snapshot_fingerprints.is_empty());
+        let source = SnapshotSource::ClaudeCode;
+        let loaded =__LOAD__;
+        let (index, origin) = loaded.unwrap_or_else(|error| {
+            panic!("previous release refused the purged Claude store: {error:#}")
+        });
+        assert_eq!(origin, ScanIndexLoadOrigin::Loaded);
+        assert!(index.v2().persistence_v2.is_some());
+        assert!(index.decode_holds.is_empty());
+        assert!(index.claude_usage_family_witnesses.is_empty());
+        assert!(index.claude_usage_authority_quarantine.is_empty());
+        let file_stamps: BTreeMap<_, _> = index
+            .files
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.source_file_fingerprint.clone()))
+            .collect();
+        assert_eq!(file_stamps, manifest.file_stamps);
+        assert_eq!(
+            &*index.accepted_snapshot_fingerprints,
+            &manifest.accepted_snapshot_fingerprints
+        );
+        println!("\nROLLBACK_OPEN previous=__PREVIOUS__ refusals=0");
+    }
+}
+'''
 
 
 # Rust raw, plain and byte string literals, char literals, line and doc
@@ -987,6 +1056,14 @@ def per_file_probe(old):
     return probe.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
 
 
+def rollback_open_probe(old, previous):
+    load = api_call(old, SOURCE_LOAD, SOURCE_LOAD_FORMS,
+                    "ScanIndex::load_for_snapshot_source_with_origin")
+    return (ROLLBACK_OPEN_PROBE.replace("__LOAD__", load)
+            .replace("__INDEX_PATH__", ROLLBACK_OPEN_INDEX.as_posix())
+            .replace("__PREVIOUS__", previous))
+
+
 CAPABILITY = re.compile(r"\(\s*(\d+),")
 LAYOUT = re.compile(r"\(\s*(\d+|[A-Z_]+_LAYOUT),")
 
@@ -999,11 +1076,13 @@ def run(args, **kwargs):
     return result
 
 
-def cargo_test(tree, name, env, markers, count=1, ignored=False):
+def cargo_test(tree, name, env, markers, count=1, ignored=False, exact=False):
     args = ["cargo", "test", "-p", "ottto-service", "--lib", "--locked", name,
             "--", "--nocapture", "--test-threads=1"]
     if ignored:
         args.append("--ignored")
+    if exact:
+        args.append("--exact")
     result = run(args, cwd=tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(result.stdout, flush=True)
     if not re.search(rf"test result: ok\. {count} passed; 0 failed;", result.stdout):
@@ -1039,11 +1118,66 @@ def channel(tree):
     return found.group(1)
 
 
+def archive_previous(repo, root, previous):
+    if subprocess.run(["git", "cat-file", "-e", previous + "^{commit}"],
+                      cwd=repo).returncode:
+        run(["git", "fetch", "--no-tags", "origin", previous], cwd=repo)
+    old = root / "old"
+    old.mkdir()
+    archive = root / "old.tar"
+    run(["git", "archive", "--format=tar", "--output=" + str(archive), previous], cwd=repo)
+    run(["tar", "-xf", str(archive), "-C", str(old)])
+    archive.unlink()
+    return old
+
+
+def previous_test_env(repo, old, old_target, env):
+    old_channel = channel(old)
+    if old_channel != channel(repo):
+        run(["rustup", "toolchain", "install", old_channel, "--profile", "minimal"])
+    return dict(env, CARGO_TARGET_DIR=str(old_target), RUSTUP_TOOLCHAIN=old_channel)
+
+
+def rollback_open(repo, root, previous):
+    fixture = root / "rollback-store"
+    fixture.mkdir(mode=0o700)
+    print(f"rollback open: target fixture writer {ROLLBACK_OPEN_WRITER}", flush=True)
+    try:
+        cargo_test(repo, ROLLBACK_OPEN_WRITER,
+                   dict(os.environ, OTTTO_ROLLBACK_OPEN_DIR=str(fixture)),
+                   ["ROLLBACK_OPEN_FIXTURE_WRITTEN"], ignored=True, exact=True)
+    except RuntimeError as error:
+        raise RuntimeError("--rollback-open requires the target to provide and run the ignored "
+                           f"fixture writer {ROLLBACK_OPEN_WRITER}: {error}") from error
+    index_path = fixture / ROLLBACK_OPEN_INDEX
+    for path in (index_path, index_path.with_name(index_path.name + ".v2.sqlite"),
+                 fixture / "manifest.json"):
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError(f"rollback fixture writer did not leave {path.relative_to(fixture)}")
+
+    # Keep the whole published store and its binding together. The old load
+    # may write or recover state in the copy.
+    copied = root / "rollback-copy"
+    shutil.copytree(fixture, copied)
+    old = archive_previous(repo, root, previous)
+    snapshots = old / SNAPSHOTS
+    snapshots.write_text(snapshots.read_text() + rollback_open_probe(old, previous))
+    old_env = previous_test_env(repo, old, root / "old-target",
+                                dict(os.environ, OTTTO_ROLLBACK_OPEN_DIR=str(copied)))
+    print(f"rollback open: previous {previous} probe {ROLLBACK_OPEN_TEST}", flush=True)
+    output = cargo_test(old, ROLLBACK_OPEN_TEST, old_env, [], exact=True)
+    receipt = f"ROLLBACK_OPEN previous={previous} refusals=0"
+    if output.splitlines().count(receipt) != 1:
+        raise RuntimeError(f"rollback open: expected one receipt line: {receipt}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous", required=True,
                         help="full SHA of the previous release's source commit")
     parser.add_argument("--tree", default=".", help="the target tree (default: cwd)")
+    parser.add_argument("--rollback-open", action="store_true",
+                        help="only verify that the previous release opens the target's purged Claude store")
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_OS") != "Linux":
         raise SystemExit("CI Linux only; do not execute on a developer machine")
@@ -1053,6 +1187,10 @@ def main():
     temp = os.environ.get("TMPDIR") or os.environ["RUNNER_TEMP"]
     with tempfile.TemporaryDirectory(prefix="previous-release-carry-", dir=temp) as tmp:
         root = Path(tmp).resolve()
+        if args.rollback_open:
+            print("rollback open: running the fixture and open probe only", flush=True)
+            rollback_open(repo, root, args.previous)
+            return
         progress = root / "progress"
         telemetry = root / "telemetry"
         per_file = root / "per-file"
@@ -1064,16 +1202,7 @@ def main():
                    OTTTO_CODEX_PER_FILE_CARRY_DIR=str(codex_per_file))
 
         # The previous release's source, with only the probes appended.
-        if subprocess.run(["git", "cat-file", "-e", args.previous + "^{commit}"],
-                          cwd=repo).returncode:
-            run(["git", "fetch", "--no-tags", "origin", args.previous], cwd=repo)
-        old = root / "old"
-        old.mkdir()
-        archive = root / "old.tar"
-        run(["git", "archive", "--format=tar", "--output=" + str(archive), args.previous],
-            cwd=repo)
-        run(["tar", "-xf", str(archive), "-C", str(old)])
-        archive.unlink()
+        old = archive_previous(repo, root, args.previous)
         new_barriers, old_barriers = barriers(repo), barriers(old)
         print(f"writer capability, catalogue layout: previous={old_barriers} "
               f"target={new_barriers}", flush=True)
@@ -1108,11 +1237,8 @@ def main():
         print(f"per-file hold decision: the previous release's {classifier}", flush=True)
         print(f"per-file begin_pass: {begin_pass_call(old)}", flush=True)
         tail_source.write_text(tail_source.read_text() + probe)
-        old_channel = channel(old)
-        if old_channel != channel(repo):
-            run(["rustup", "toolchain", "install", old_channel, "--profile", "minimal"])
         old_target = root / "old-target"
-        old_env = dict(env, CARGO_TARGET_DIR=str(old_target), RUSTUP_TOOLCHAIN=old_channel)
+        old_env = previous_test_env(repo, old, old_target, env)
         failed = []
         for label, test, marker, dir_var in PER_FILE_LEGS:
             try:

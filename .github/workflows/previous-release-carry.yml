@@ -24,6 +24,10 @@ on:
         description: Full SHA of the previous release's source commit
         required: false
         default: 6aa2d047a7eaa3f9b199000f89d0bb00713f502d
+      rollback_open:
+        description: Require the previous release to open a purged Claude store from the target
+        type: boolean
+        default: false
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -87,8 +91,14 @@ jobs:
           linux-test-env: "true"
 
       - name: Carry check
+        env:
+          ROLLBACK_OPEN: ${{ inputs.rollback_open }}
         run: |
           set -euo pipefail
           echo "target: $(git rev-parse HEAD)"
           echo "previous: $PREVIOUS"
-          python3 harness/scripts/previous_release_carry.py --previous "$PREVIOUS" --tree .
+          args=()
+          if [[ "$ROLLBACK_OPEN" == true ]]; then
+            args+=(--rollback-open)
+          fi
+          python3 harness/scripts/previous_release_carry.py --previous "$PREVIOUS" --tree . "${args[@]}"

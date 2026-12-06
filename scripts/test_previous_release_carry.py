@@ -5,14 +5,17 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from previous_release_carry import (BEGIN_PASS_SOURCE_ONLY, BEGIN_PASS_WITH_INDEX,
                                     FACT_PAGES_OWN_DECISION, FACT_PAGES_READ,
                                     HEAD_DEBT_PARTS, HELD_DEBT_ROW_KINDS,
                                     LOAD_LOCKED_PATH_ONLY, LOAD_LOCKED_WITH_CUSTODY,
-                                    REVISION_FRAGMENT_OWNER, check_per_file_report,
+                                    REVISION_FRAGMENT_OWNER, ROLLBACK_OPEN_INDEX,
+                                    ROLLBACK_OPEN_TEST, ROLLBACK_OPEN_WRITER, SNAPSHOTS,
+                                    SOURCE_LOAD, check_per_file_report,
                                     code_only, decode_head, per_file_probe,
-                                    progress_probe)
+                                    progress_probe, rollback_open, rollback_open_probe)
 
 FILE = "/synthetic/projects/rich.jsonl"
 FILE_KEY = FILE.encode().hex()
@@ -412,6 +415,70 @@ def runtime(old, text):
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+class RollbackOpen(unittest.TestCase):
+    previous = "a" * 40
+    load_signature = ("pub(crate) fn load_for_snapshot_source_with_origin(\n"
+                      "    path: &Path,\n    source: SnapshotSource,\n")
+    receipt = f"ROLLBACK_OPEN previous={previous} refusals=0"
+
+    def test_probe_binds_both_release_signatures(self):
+        for support in ("", "    support_dir: &Path,\n"):
+            with self.subTest(support=support), tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                write(old, SOURCE_LOAD, self.load_signature + support
+                      + ") -> Result<(Self, ScanIndexLoadOrigin)> {")
+                probe = rollback_open_probe(old, self.previous)
+                self.assertEqual('&root.join("support")' in probe, bool(support))
+                self.assertIn(ROLLBACK_OPEN_INDEX.as_posix(), probe)
+                self.assertIn(self.receipt, probe)
+
+    @patch("previous_release_carry.cargo_test", side_effect=RuntimeError("0 tests"))
+    @patch("previous_release_carry.archive_previous")
+    def test_missing_writer_fails_before_archiving(self, archive, cargo):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "target to provide and run the ignored"):
+                rollback_open(root, root, self.previous)
+        self.assertEqual(cargo.call_args.args[1], ROLLBACK_OPEN_WRITER)
+        self.assertEqual(cargo.call_args.kwargs, {"ignored": True, "exact": True})
+        archive.assert_not_called()
+
+    def test_probe_gets_copy_and_must_emit_exact_receipt(self):
+        for output in (self.receipt + "\n", "prefix " + self.receipt + "\n"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                old = root / "old"
+                write(old, SOURCE_LOAD, self.load_signature + ") {}")
+                write(old, SNAPSHOTS, "// previous snapshot module\n")
+                contents = {ROLLBACK_OPEN_INDEX: "fence",
+                            Path(str(ROLLBACK_OPEN_INDEX) + ".v2.sqlite"): "db",
+                            Path("manifest.json"): "manifest"}
+
+                def cargo(tree, name, env, markers, **options):
+                    fixture = Path(env["OTTTO_ROLLBACK_OPEN_DIR"])
+                    if name == ROLLBACK_OPEN_WRITER:
+                        self.assertEqual(tree, root)
+                        for path, content in contents.items():
+                            write(fixture, path, content)
+                    else:
+                        self.assertEqual((tree, name), (old, ROLLBACK_OPEN_TEST))
+                        self.assertTrue(options["exact"])
+                        self.assertEqual(fixture, root / "rollback-copy")
+                        for path, content in contents.items():
+                            self.assertEqual((fixture / path).read_text(), content)
+                        self.assertIn(self.receipt, (old / SNAPSHOTS).read_text())
+                    return output
+
+                with (patch("previous_release_carry.cargo_test", side_effect=cargo),
+                      patch("previous_release_carry.archive_previous", return_value=old),
+                      patch("previous_release_carry.channel", return_value="stable")):
+                    if output.startswith("prefix"):
+                        with self.assertRaisesRegex(RuntimeError, "expected one receipt line"):
+                            rollback_open(root, root, self.previous)
+                    else:
+                        rollback_open(root, root, self.previous)
 
 
 class Contract(unittest.TestCase):
