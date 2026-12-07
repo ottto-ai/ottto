@@ -8,7 +8,7 @@ use super::super::claude::{tests::lines, Claude};
 use super::super::seam::tests::{route, Route};
 use super::tests::{counted, loaded};
 use super::*;
-use crate::durable_tail_codec::{Durable, Enc, Shape};
+use crate::durable_tail_codec::{Durable, Enc, HDigest, Shape};
 use crate::snapshots::session_start::SessionStartState;
 use crate::snapshots::sources::claude::context_file_birth::retired_writer_bytes_for_test;
 use sha2::{Digest, Sha256};
@@ -387,8 +387,7 @@ fn pi_layout() -> String {
 
 /// SHA-256 of `pi_layout()`. A change here is a layout change: decide whether
 /// old heads still decode, or bump `Pi::REDUCTION_REVISION`, then update this pin.
-const PI_LAYOUT_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+const PI_LAYOUT_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// [money] Any drift of the stored Pi head or page layout fails here.
 #[test]
