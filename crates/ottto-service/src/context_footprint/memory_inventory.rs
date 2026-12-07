@@ -33,7 +33,6 @@ use ottto_protocol::{ClaudeConfigSlotCollectionStateV1, ClaudeConfigSlotOwnershi
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -48,12 +47,14 @@ const SCAN_CEILING: Duration = Duration::from_secs(6 * 60 * 60);
 const REPOST_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Recent working folders resolved to a repository per pass.
 const MAX_BINDING_CWDS: usize = 32;
-/// Wall time for repository lookups per pass (each git child also has the
-/// footprint's own timeout); later cwds wait for the next pass.
+/// Wall time after which no new cwd is resolved in a pass; later cwds wait
+/// for the next pass. The cwd in flight finishes: at most five git children
+/// with the footprint's 2 s timeout each, so a pass binds in at most ~20 s.
 const BINDING_BUDGET: Duration = Duration::from_secs(10);
 /// A slot's account hashes are sent only while its owner proof is this recent.
 const OWNER_PROOF_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const RECORD_MAX_BYTES: u64 = 256 * 1024;
+const OWNER_PROOFS_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MANAGED_SETTINGS: &str = "/Library/Application Support/ClaudeCode/managed-settings.json";
 const STORE_ID_DOMAIN: &str = "agent-memory-store-v1";
 const STORE_SALT_DOMAIN: &[u8] = b"ottto-agent-memory-store-salt-v1\0";
@@ -141,19 +142,17 @@ fn run(
     let destination = sha256_hex(&[pass.identity]);
     let moved = record.checked_destination != destination;
     let tightened = record.checked_names_on && !names_on;
-    if !moved && !tightened && recent(record.checked_at.as_deref(), SCAN_CEILING, now) {
+    if !moved && !tightened && within_ceiling(record.checked_at.as_deref(), now) {
         return Outcome::status("ceiling");
     }
     if !(pass.eligible)() {
         return Outcome::status("paused");
     }
-    let Ok(specs) = roots() else {
-        return Outcome::status("registry_unavailable");
-    };
-    // The pass counts against the ceiling before it scans, whatever follows
-    // (a restart, an unchanged body, a refusal). With names off, no folder
-    // name is kept from here on. No record, no pass: an unwritable state
-    // folder must not turn every harvest into a scan and upload.
+    // The pass counts against the ceiling before it reads anything, whatever
+    // follows (a restart, an unavailable registry, an unchanged body, a
+    // refusal). With names off, no folder name is kept from here on. No
+    // record, no pass: an unwritable state folder must not turn every
+    // harvest into a scan and upload.
     record.checked_at = Some(rfc3339(now));
     record.checked_destination = destination.clone();
     record.checked_names_on = names_on;
@@ -165,6 +164,9 @@ fn run(
     if !record.save(&record_path) {
         return Outcome::status("record_unwritable");
     }
+    let Ok(specs) = roots() else {
+        return Outcome::status("registry_unavailable");
+    };
 
     let started = Instant::now();
     let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings);
@@ -259,6 +261,10 @@ fn run(
 
 fn post(pass: &Pass<'_>, payload: &[u8]) -> Result<&'static str> {
     let relay_token = (pass.mint_relay_token)()?;
+    // The mint is a network call: the local switches may have changed.
+    if !(pass.eligible)() {
+        return Ok("paused");
+    }
     let response = crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         pass.client
             .upload_agent_memory_inventory(&relay_token, payload)
@@ -279,7 +285,14 @@ fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
     let status = FileClaudeConfigSlotSettingsStore::default()
         .load_bounded()
         .map_err(|_| anyhow!("Claude slot registry unavailable"))?;
-    let status = crate::agent_status::annotate_claude_accounts_status(status);
+    // Owner proofs come from agent status's file; one that is not a small
+    // regular file is not read (no account hashes are sent).
+    let status = if crate::agent_status::claude_slot_collection_state_within(OWNER_PROOFS_MAX_BYTES)
+    {
+        crate::agent_status::annotate_claude_accounts_status(status)
+    } else {
+        status
+    };
     let now = SystemTime::now();
     let default = std::iter::once((&status.default_slot, RootKind::Default));
     let registered = status
@@ -382,12 +395,18 @@ fn bind_from_cwds(
         else {
             continue;
         };
-        for spec in specs {
+        for (spec, root) in specs.iter().zip(&scan.roots) {
+            // Only roots whose stores were admitted; a skipped root's links
+            // are not followed again.
+            if root.skipped.is_some() {
+                continue;
+            }
             let candidate = spec.dir.join("projects").join(&folder).join("memory");
             let Some(&position) = candidate
                 .canonicalize()
                 .ok()
                 .and_then(|dir| positions.get(dir.as_path()))
+                .filter(|&&position| scan.stores[position].root_ids.contains(&spec.root_id))
             else {
                 continue;
             };
@@ -549,7 +568,7 @@ fn build_body(
         &mut body,
         BODY_BUDGET_BYTES,
         |position: usize, take: &mut dyn FnMut(wire::NoteRow) -> bool| {
-            names_on && scan::for_each_note(&dirs[position], &LIMITS, take)
+            names_on.then(|| scan::for_each_note(&dirs[position], &LIMITS, take))
         },
     )?;
     Ok(body)
@@ -625,8 +644,9 @@ impl Record {
     fn load(path: &Path) -> Self {
         let read = || -> Option<Self> {
             let mut bytes = Vec::new();
-            fs::File::open(path)
-                .ok()?
+            scan::open_regular(path, false)
+                .ok()
+                .flatten()?
                 .take(RECORD_MAX_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .ok()?;
@@ -656,6 +676,15 @@ impl Record {
         write_json_atomic(path, self, JsonCacheKind::ContextFootprint);
         Self::load(path) == *self
     }
+}
+
+/// The last pass is within the ceiling, either way: a clock set back by less
+/// than the ceiling does not allow an early pass (a larger jump does, once).
+fn within_ceiling(at: Option<&str>, now: SystemTime) -> bool {
+    let Some(at) = at.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()) else {
+        return false;
+    };
+    (OffsetDateTime::from(now) - at).unsigned_abs() < SCAN_CEILING
 }
 
 fn recent(at: Option<&str>, window: Duration, now: SystemTime) -> bool {

@@ -159,13 +159,7 @@ fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> 
     let Ok(home_relative) = home_relative(&canonical, home) else {
         return Err((SkipReason::UnsupportedPath, outside_home));
     };
-    let directory = File::open(&canonical).map_err(|error| (io_reason(&error), outside_home))?;
-    if !directory.metadata().is_ok_and(|metadata| metadata.is_dir()) {
-        return Err((SkipReason::UnsupportedPath, outside_home));
-    }
-    if !volume_is_local(&directory) {
-        return Err((SkipReason::NotLocal, outside_home));
-    }
+    local_dir(&canonical).map_err(|reason| (reason, outside_home))?;
     Ok(OpenedRoot {
         canonical,
         home_relative,
@@ -189,10 +183,26 @@ fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
     if !plain_text(&path) || path.chars().count() > PATH_CHARS {
         return Err(());
     }
-    let named = path
-        .split(['/', ' '])
-        .any(|part| email_shaped(part) || credential_prefix(part));
+    let named = relative.components().any(|part| {
+        let part = part.as_os_str().to_str().unwrap_or_default();
+        part.split(' ').any(|word| {
+            email_shaped(word)
+                || credential_prefix(word)
+                || (opaque_token(word) && !slot_folder(word))
+        })
+    }) || safe_text(&path, PATH_CHARS).as_deref() != Some(path.as_str());
     Ok((!named).then_some(path))
+}
+
+/// An Ottto account slot folder name (`claude_slot_` and 32 hex), which the
+/// opaque-token check would otherwise withhold.
+fn slot_folder(word: &str) -> bool {
+    word.strip_prefix("claude_slot_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn io_reason(error: &std::io::Error) -> SkipReason {
@@ -209,12 +219,30 @@ fn vanished(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOTDIR)
 }
 
-fn volume_is_local(directory: &File) -> bool {
+/// Opens `dir` as a folder without blocking (a non-folder fails the open)
+/// and checks it is on a local volume.
+fn local_dir(dir: &Path) -> Result<(), SkipReason> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ENOTDIR) => SkipReason::UnsupportedPath,
+            _ => io_reason(&error),
+        })?;
+    if !volume_is_local(&directory) {
+        return Err(SkipReason::NotLocal);
+    }
+    Ok(())
+}
+
+fn volume_is_local(file: &File) -> bool {
     use std::os::fd::AsRawFd;
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: `stat` is a valid out pointer for one `statfs` and the
     // descriptor is open for the call.
-    if unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return false;
     }
     // SAFETY: `fstatfs` returned 0, so it filled `stat`.
@@ -238,8 +266,9 @@ enum Found {
 
 /// Lists `projects/*/memory` under one root, in name order. A listing or
 /// read error, a listing bound, a store outside both the root and home, a
-/// store on a non-local volume, or more than `room` new stores skips the
-/// root whole, so its counts are never partial.
+/// folder on a non-local volume, or more than `room` new stores skips the
+/// root whole, so its counts are never partial. `MEMORY.md` is read only
+/// for an admitted store.
 fn read_root(
     root: &Path,
     home: &Path,
@@ -248,11 +277,12 @@ fn read_root(
     limits: &Limits,
 ) -> Result<Vec<Found>, SkipReason> {
     let projects = root.join("projects");
-    let entries = match fs::read_dir(&projects) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io_reason(&error)),
-    };
+    match local_dir(&projects) {
+        Ok(()) => {}
+        Err(SkipReason::Missing) => return Ok(Vec::new()),
+        Err(reason) => return Err(reason),
+    }
+    let entries = fs::read_dir(&projects).map_err(|error| io_reason(&error))?;
     let mut names: Vec<OsString> = Vec::new();
     for entry in entries {
         if names.len() >= limits.entries_per_folder {
@@ -284,36 +314,46 @@ fn read_root(
             found.push(Found::Known(position));
             continue;
         }
-        if !canonical.starts_with(root) {
-            if !canonical.starts_with(home) {
-                return Err(SkipReason::UnsupportedPath);
-            }
-            let directory = File::open(&canonical).map_err(|error| io_reason(&error))?;
-            if !volume_is_local(&directory) {
-                return Err(SkipReason::NotLocal);
-            }
+        if !canonical.starts_with(root) && !canonical.starts_with(home) {
+            return Err(SkipReason::UnsupportedPath);
         }
-        let Some(store) = read_store(&canonical, limits)? else {
+        match local_dir(&canonical) {
+            Ok(()) => {}
+            Err(SkipReason::Missing) => continue,
+            Err(reason) => return Err(reason),
+        }
+        let Some((mut store, index)) = read_store(&canonical, limits)? else {
             continue;
         };
         new_stores += 1;
         if new_stores > room {
             return Err(SkipReason::TooManyStores);
         }
+        if let Some((bytes, modified)) = index {
+            store.index = index_counts(&canonical, bytes)?;
+            store.index_day = modified.map(utc_day);
+        }
         found.push(Found::New(store));
     }
     Ok(found)
 }
 
+/// `MEMORY.md`'s size and modification time.
+type IndexFile = (u64, Option<SystemTime>);
+
 /// One store's counts: regular `*.md` files only (a linked note is neither
-/// counted nor opened) and `MEMORY.md` counts; no note name is kept.
-fn read_store(memory: &Path, limits: &Limits) -> Result<Option<ScannedStore>, SkipReason> {
+/// counted nor opened); no note name is kept. Also `MEMORY.md`'s size and
+/// time, if it is a regular file.
+fn read_store(
+    memory: &Path,
+    limits: &Limits,
+) -> Result<Option<(ScannedStore, Option<IndexFile>)>, SkipReason> {
     let entries = match fs::read_dir(memory) {
         Ok(entries) => entries,
         Err(error) if vanished(&error) => return Ok(None),
         Err(error) => return Err(io_reason(&error)),
     };
-    let mut index: Option<(u64, Option<SystemTime>)> = None;
+    let mut index: Option<IndexFile> = None;
     let mut note_count = 0u64;
     let mut total_bytes = 0u64;
     let mut listed = 0usize;
@@ -347,38 +387,78 @@ fn read_store(memory: &Path, limits: &Limits) -> Result<Option<ScannedStore>, Sk
     if note_count == 0 && index.is_none() {
         return Ok(None);
     }
-    let (index_row, _) = read_index(memory, index.map(|(bytes, _)| bytes), false);
-    Ok(Some(ScannedStore {
+    let store = ScannedStore {
         canonical_dir: memory.to_path_buf(),
         root_ids: Vec::new(),
         note_count,
         total_bytes,
-        index_day: index.and_then(|(_, modified)| modified).map(utc_day),
-        index: index_row,
-    }))
+        index: IndexRow::default(),
+        index_day: None,
+    };
+    Ok(Some((store, index)))
 }
 
+/// `MEMORY.md` counts. A cloud placeholder or a file over the measure's size
+/// is counted by size only and never opened; a read refused or failed skips
+/// the root.
+fn index_counts(memory: &Path, size: u64) -> Result<IndexRow, SkipReason> {
+    let mut row = IndexRow {
+        present: true,
+        bytes: Some(size),
+        ..IndexRow::default()
+    };
+    if size > MAX_FILE_BYTES as u64 {
+        return Ok(row);
+    }
+    let file = match open_regular(&memory.join(INDEX_FILE), false) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(row),
+        Err(error) if vanished(&error) => return Ok(row),
+        Err(error) => return Err(io_reason(&error)),
+    };
+    let mut text = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|error| io_reason(&error))?;
+    if let Some(counts) = measure_bytes(&text, true, None) {
+        row.bytes = counts.file_bytes;
+        row.lines = counts.file_lines;
+        row.chars_utf16 = counts.file_chars;
+        row.loaded_lines = counts.loaded_lines;
+        row.truncated_by_limit = counts.truncated_by_limit;
+        row.limit_rule = Some(LIMIT_RULE);
+    }
+    Ok(row)
+}
+
+/// One listed note; ordered by name so a bounded heap keeps the first ones.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Listed {
     name: String,
     bytes: u64,
     modified: Option<SystemTime>,
 }
 
-/// Names on: offers `take` one row per listable note of the store at
-/// `memory`, in file name order, at most [`MAX_NOTE_ROWS_PER_STORE`]; a
+/// Names on: offers `take` one row per listable note of the admitted store
+/// at `memory`, in file name order, at most [`MAX_NOTE_ROWS_PER_STORE`]; a
 /// note's head is read only when its row is offered, and the walk stops when
-/// `take` returns false. Returns true when a counted note was left out for
-/// its file name or the row cap (the store is then `notes_truncated`).
+/// `take` returns false. The folder must still be the admitted real, local
+/// folder. Only the first names in order are kept while listing. Returns
+/// true when a counted note was left out for its file name, the row cap or a
+/// listing problem (the store is then `notes_truncated`).
 pub(super) fn for_each_note(
     memory: &Path,
     limits: &Limits,
     take: &mut dyn FnMut(NoteRow) -> bool,
 ) -> bool {
+    if memory.canonicalize().ok().as_deref() != Some(memory) || local_dir(memory).is_err() {
+        return true;
+    }
     let Ok(entries) = fs::read_dir(memory) else {
         return true;
     };
     let mut index_bytes = None;
-    let mut notes: Vec<Listed> = Vec::new();
+    let mut first: std::collections::BinaryHeap<Listed> = std::collections::BinaryHeap::new();
     let mut dropped = false;
     for (listed, entry) in entries.enumerate() {
         if listed >= limits.entries_per_folder {
@@ -402,21 +482,25 @@ pub(super) fn for_each_note(
             index_bytes = Some(metadata.len());
             continue;
         }
-        match file_name.to_str().filter(|name| safe_file_name(name)) {
-            Some(name) => notes.push(Listed {
-                name: name.to_string(),
-                bytes: metadata.len(),
-                modified: metadata.modified().ok(),
-            }),
-            None => dropped = true,
+        let Some(name) = file_name.to_str().filter(|name| safe_file_name(name)) else {
+            dropped = true;
+            continue;
+        };
+        if first.len() == MAX_NOTE_ROWS_PER_STORE {
+            dropped = true;
+            if first.peek().is_some_and(|last| last.name.as_str() < name) {
+                continue;
+            }
+            first.pop();
         }
+        first.push(Listed {
+            name: name.to_string(),
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
     }
-    notes.sort_by(|left, right| left.name.cmp(&right.name));
-    if notes.len() > MAX_NOTE_ROWS_PER_STORE {
-        notes.truncate(MAX_NOTE_ROWS_PER_STORE);
-        dropped = true;
-    }
-    let (_, linked) = read_index(memory, index_bytes, true);
+    let notes = first.into_sorted_vec();
+    let linked = linked_names(memory, index_bytes, &notes);
     let mut head = vec![0u8; limits.head_bytes];
     for note in notes {
         let frontmatter = read_head(&memory.join(&note.name), &mut head)
@@ -438,24 +522,15 @@ pub(super) fn for_each_note(
     dropped
 }
 
-/// `MEMORY.md` counts, and with `names` the `*.md` names it mentions. A cloud
-/// placeholder, a link or a file over the measure's size is counted by size
-/// only and never opened.
-fn read_index(memory: &Path, bytes: Option<u64>, names: bool) -> (IndexRow, BTreeSet<String>) {
+/// The listed notes whose names `MEMORY.md` mentions (link targets
+/// included); only those names are kept.
+fn linked_names(memory: &Path, index_bytes: Option<u64>, notes: &[Listed]) -> BTreeSet<String> {
     let mut linked = BTreeSet::new();
-    let Some(size) = bytes else {
-        return (IndexRow::default(), linked);
-    };
-    let mut row = IndexRow {
-        present: true,
-        bytes: Some(size),
-        ..IndexRow::default()
-    };
-    if size > MAX_FILE_BYTES as u64 {
-        return (row, linked);
+    if index_bytes.is_none_or(|size| size > MAX_FILE_BYTES as u64) {
+        return linked;
     }
-    let Some(file) = open_regular(&memory.join(INDEX_FILE), false) else {
-        return (row, linked);
+    let Ok(Some(file)) = open_regular(&memory.join(INDEX_FILE), false) else {
+        return linked;
     };
     let mut text = Vec::new();
     if file
@@ -463,59 +538,51 @@ fn read_index(memory: &Path, bytes: Option<u64>, names: bool) -> (IndexRow, BTre
         .read_to_end(&mut text)
         .is_err()
     {
-        return (row, linked);
+        return linked;
     }
-    if let Some(counts) = measure_bytes(&text, true, None) {
-        row.bytes = counts.file_bytes;
-        row.lines = counts.file_lines;
-        row.chars_utf16 = counts.file_chars;
-        row.loaded_lines = counts.loaded_lines;
-        row.truncated_by_limit = counts.truncated_by_limit;
-        row.limit_rule = Some(LIMIT_RULE);
+    let listed: BTreeSet<&str> = notes.iter().map(|note| note.name.as_str()).collect();
+    let is_name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    for token in String::from_utf8_lossy(&text).split(|c: char| !is_name_char(c)) {
+        let token = token.trim_start_matches('.');
+        if token.ends_with(".md") && listed.contains(token) {
+            linked.insert(token.to_string());
+        }
     }
-    if names {
-        linked = mentioned_markdown_files(&String::from_utf8_lossy(&text));
-    }
-    (row, linked)
+    linked
 }
 
-/// Opens a regular, downloaded file without blocking: the type and cloud
-/// placeholder flag are checked before the open (opening a placeholder can
-/// download it) and again on the open file (a FIFO or device swapped in is
-/// refused). `follow` false refuses a link.
-fn open_regular(path: &Path, follow: bool) -> Option<File> {
+/// Opens a regular, downloaded file on a local volume without blocking: the
+/// type and cloud placeholder flag are checked before the open (opening a
+/// placeholder can download it) and again on the open file (a FIFO or device
+/// swapped in is refused). `follow` false refuses a link. Ok(None) for a file
+/// left out on purpose; Err for a failed or refused read.
+pub(super) fn open_regular(path: &Path, follow: bool) -> std::io::Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
     let before = if follow {
         fs::metadata(path)
     } else {
         fs::symlink_metadata(path)
-    }
-    .ok()?;
+    }?;
     if !before.is_file() || dataless(&before) {
-        return None;
+        return Ok(None);
     }
     let no_follow = if follow { 0 } else { libc::O_NOFOLLOW };
-    let file = fs::OpenOptions::new()
+    let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | no_follow)
         .open(path)
-        .ok()?;
-    let opened = file.metadata().ok()?;
-    (opened.is_file() && !dataless(&opened)).then_some(file)
-}
-
-/// Every `*.md` file name the index text mentions (link targets included).
-fn mentioned_markdown_files(text: &str) -> BTreeSet<String> {
-    let is_name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-    text.split(|c: char| !is_name_char(c))
-        .filter(|token| token.len() > 3 && token.ends_with(".md"))
-        .map(|token| token.trim_start_matches('.').to_string())
-        .collect()
+    {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let opened = file.metadata()?;
+    Ok((opened.is_file() && !dataless(&opened) && volume_is_local(&file)).then_some(file))
 }
 
 /// The head's length, and whether it holds the whole file.
 fn read_head(path: &Path, buffer: &mut [u8]) -> Option<(usize, bool)> {
-    let mut file = open_regular(path, false)?;
+    let mut file = open_regular(path, false).ok().flatten()?;
     let mut filled = 0;
     while filled < buffer.len() {
         match file.read(&mut buffer[filled..]) {
@@ -581,6 +648,9 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
         let Some((key, value)) = line.split_once(':') else {
             return Frontmatter::default();
         };
+        if !(value.is_empty() || value.starts_with([' ', '\t'])) {
+            return Frontmatter::default();
+        }
         if key.is_empty()
             || !key
                 .bytes()
@@ -615,45 +685,60 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
 }
 
 /// A complete single-line YAML scalar without its quotes or trailing
-/// comment. None for an empty value, a block scalar, a flow collection, an
-/// anchor, alias or tag, an unterminated quote, or a double-quoted escape
-/// other than `\"` and `\\`.
+/// comment. None for an empty or comment-only value, a block scalar, a flow
+/// collection, an anchor, alias or tag, a plain value holding `: `, an
+/// unterminated quote, text after a closing quote other than a comment, or
+/// a double-quoted escape other than `\"` and `\\`.
 fn scalar(raw: &str) -> Option<String> {
     let value = raw.trim();
     let first = value.chars().next()?;
     if matches!(
         first,
-        '|' | '>' | '[' | '{' | '&' | '*' | '!' | '%' | '@' | '`'
+        '#' | '|' | '>' | '[' | '{' | '&' | '*' | '!' | '%' | '@' | '`'
     ) {
         return None;
     }
+    let after_quote = |rest: &str| {
+        let rest = rest.trim_start();
+        rest.is_empty() || rest.starts_with('#')
+    };
     if first == '"' {
-        let inner = value.strip_prefix('"')?.strip_suffix('"')?;
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
+        let mut out = String::new();
+        let mut chars = value[1..].char_indices();
+        while let Some((at, c)) = chars.next() {
             match c {
                 '\\' => match chars.next()? {
-                    escaped @ ('"' | '\\') => out.push(escaped),
+                    (_, escaped @ ('"' | '\\')) => out.push(escaped),
                     _ => return None,
                 },
-                '"' => return None,
+                '"' => return after_quote(&value[1 + at + 1..]).then_some(out),
                 c => out.push(c),
             }
         }
-        return Some(out);
+        return None;
     }
     if first == '\'' {
-        let inner = value.strip_prefix('\'')?.strip_suffix('\'')?;
-        if inner.replace("''", "").contains('\'') {
-            return None;
+        let mut out = String::new();
+        let mut chars = value[1..].char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            if c != '\'' {
+                out.push(c);
+            } else if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return after_quote(&value[1 + at + 1..]).then_some(out);
+            }
         }
-        return Some(inner.replace("''", "'"));
+        return None;
     }
     let value = match value.find(" #") {
         Some(comment) => value[..comment].trim_end(),
         None => value,
     };
+    if value.contains(": ") || value.ends_with(':') {
+        return None;
+    }
     (!value.is_empty()).then(|| value.to_string())
 }
 
@@ -677,16 +762,27 @@ fn safe_file_name(name: &str) -> bool {
 }
 
 /// Whether a word of `value` looks like a path (`~/`, `/a/b`, `C:\`), a URL,
-/// an email address or a credential.
+/// an email address or a credential. Words split on spaces and punctuation
+/// that commonly joins a key to a value (`=`, `:`, `|`, brackets).
 pub(super) fn sensitive_text(value: &str) -> bool {
     value
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '<' | '>'))
-        .map(|word| {
-            word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '.' | ':'))
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '<' | '>' | '=' | '|' | '{' | '}' | '*' | '`'
+                )
         })
+        .map(|word| word.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '.' | ':')))
         .filter(|word| !word.is_empty())
         .any(|word| {
-            path_shaped(word) || email_shaped(word) || credential_prefix(word) || opaque_token(word)
+            word.contains("://")
+                || std::iter::once(word)
+                    .chain(word.split(':').skip(1))
+                    .any(path_shaped)
+                || email_shaped(word)
+                || credential_prefix(word)
+                || opaque_token(word)
         })
 }
 
@@ -699,12 +795,7 @@ fn path_shaped(word: &str) -> bool {
     let rooted = word
         .strip_prefix('/')
         .is_some_and(|rest| rest.split('/').filter(|part| !part.is_empty()).count() >= 2);
-    drive
-        || rooted
-        || word.starts_with("~/")
-        || word.starts_with("~\\")
-        || word.starts_with("\\\\")
-        || word.contains("://")
+    drive || rooted || word.starts_with("~/") || word.starts_with("~\\") || word.starts_with("\\\\")
 }
 
 fn email_shaped(word: &str) -> bool {
@@ -712,9 +803,9 @@ fn email_shaped(word: &str) -> bool {
         return false;
     };
     !local.is_empty()
-        && domain
-            .split_once('.')
-            .is_some_and(|(host, top)| !host.is_empty() && !top.is_empty())
+        && domain.rsplit_once('.').is_some_and(|(host, top)| {
+            !host.is_empty() && top.len() >= 2 && top.bytes().all(|b| b.is_ascii_alphabetic())
+        })
 }
 
 /// Known credential shapes: provider key prefixes, AWS access key ids, JWTs
@@ -771,12 +862,38 @@ fn opaque_token(word: &str) -> bool {
             .any(|part| part.len() > 16 && part.bytes().any(|b| b.is_ascii_digit()))
 }
 
+/// No control, format (zero-width, bidi), private-use or separator
+/// character other than the ASCII space: what the receiver treats as
+/// printable.
 pub(super) fn plain_text(value: &str) -> bool {
     !value.chars().any(|c| {
         c.is_control()
             || matches!(
                 c,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                '\u{00A0}'
+                    | '\u{00AD}'
+                    | '\u{0600}'..='\u{0605}'
+                    | '\u{061C}'
+                    | '\u{06DD}'
+                    | '\u{070F}'
+                    | '\u{08E2}'
+                    | '\u{1680}'
+                    | '\u{180E}'
+                    | '\u{2000}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202F}'
+                    | '\u{205F}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206F}'
+                    | '\u{3000}'
+                    | '\u{E000}'..='\u{F8FF}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{110BD}'
+                    | '\u{110CD}'
+                    | '\u{1BCA0}'..='\u{1BCA3}'
+                    | '\u{1D173}'..='\u{1D17A}'
+                    | '\u{E0001}'
+                    | '\u{E0020}'..='\u{E007F}'
+                    | '\u{F0000}'..='\u{10FFFF}'
             )
     })
 }
@@ -813,7 +930,7 @@ fn auto_memory_setting(path: &Path) -> Result<Option<bool>, ()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     }
-    let file = open_regular(path, true).ok_or(())?;
+    let file = open_regular(path, true).ok().flatten().ok_or(())?;
     let mut bytes = Vec::new();
     file.take(SETTINGS_MAX_BYTES + 1)
         .read_to_end(&mut bytes)

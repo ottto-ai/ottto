@@ -7,6 +7,7 @@ use super::*;
 use crate::snapshot_client::{config_upload_backend, decode_activity_hint};
 use crate::test_scratch;
 use serde_json::{json, Value};
+use std::fs;
 
 const NAMES_ON_FIXTURE: &str = include_str!(
     "../../../../../fixtures/context-footprint/agent-memory-inventory-v1-names-on.json"
@@ -455,7 +456,7 @@ fn note_rows_respect_the_row_cap_and_the_body_budget() {
                 break;
             }
         }
-        false
+        Some(false)
     })
     .unwrap();
     assert_eq!(offered[2], 0, "no row is produced once the budget is full");
@@ -478,14 +479,39 @@ fn note_rows_respect_the_row_cap_and_the_body_budget() {
         for row in rows.iter().cloned() {
             take(row);
         }
-        false
+        Some(false)
     })
     .unwrap();
     assert!(
         !small.stores[0].notes_truncated,
         "a store that fits is not flagged"
     );
-    assert!(fill_notes(&mut fixture_body(true), 100, |_, _| false).is_err());
+    assert!(fill_notes(&mut fixture_body(true), 100, |_, _| None).is_err());
+
+    // A listing that moved since the count: never more rows than notes, and
+    // fewer rows than notes is truncated.
+    let mut moved = fixture_body(true);
+    moved.stores = vec![
+        empty_store("01".repeat(8), 1),
+        empty_store("02".repeat(8), 2),
+    ];
+    let mut calls = 0;
+    fill_notes(&mut moved, BODY_BUDGET_BYTES, |_, take| {
+        calls += 1;
+        let offered = if calls == 1 { 2 } else { 1 };
+        for name in ["a.md", "b.md"].iter().take(offered) {
+            take(row(name.to_string(), 10));
+        }
+        Some(false)
+    })
+    .unwrap();
+    assert_eq!(moved.stores[0].notes.len(), 1);
+    assert!(!moved.stores[0].notes_truncated);
+    assert_eq!(moved.stores[1].notes.len(), 1);
+    assert!(moved.stores[1].notes_truncated);
+    let mut withheld = fixture_body(false);
+    fill_notes(&mut withheld, BODY_BUDGET_BYTES, |_, _| None).unwrap();
+    assert!(withheld.stores.iter().all(|store| !store.notes_truncated));
 }
 
 fn hint(names: bool, contract: bool) -> ActivityHintResponse {
@@ -638,6 +664,11 @@ fn uploads_on_change_at_most_every_six_hours_and_reposts_weekly() {
         "uploaded",
         "weekly re-post"
     );
+    assert_eq!(
+        once(t1 + 8 * 24 * HOUR - HOUR, false).0.status,
+        "ceiling",
+        "a clock set back does not allow an early pass"
+    );
 }
 
 /// [behaviour] A refused (`older_scan`) or failed upload holds the ceiling
@@ -684,6 +715,43 @@ fn a_pause_during_the_pass_sends_nothing() {
     let (outcome, _) = pass_with(&tree, &on, &specs, BTreeMap::new(), now, None, &first_only);
     assert_eq!(outcome.status, "paused");
     assert_eq!(checks.get(), 2, "checked again before the upload");
+}
+
+/// [behaviour] A pause while the relay token is minted stops the upload.
+#[test]
+fn a_pause_while_the_token_is_minted_sends_nothing() {
+    let tree = Tree::new("pause-mint");
+    populated(&tree);
+    let specs: Vec<RootSpec> = vec![spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let client = SnapshotApiClient::new("http://127.0.0.1:9".to_string());
+    let checks = std::cell::Cell::new(0);
+    let eligible = || {
+        checks.set(checks.get() + 1);
+        checks.get() < 3
+    };
+    let mint = || -> Result<String> { Ok("synthetic-relay".to_string()) };
+    let pass = Pass {
+        client: &client,
+        mint_relay_token: &mint,
+        eligible: &eligible,
+        support_dir: &tree.support,
+        identity: "synthetic-destination",
+        home: &tree.home,
+        machine_id: "machine-a",
+        device_secret: SECRET,
+        hint: &on,
+        policy: SnapshotUploadPolicy::from_hint(&on),
+    };
+    let outcome = run(
+        &pass,
+        || Ok(specs),
+        BTreeMap::new,
+        SystemTime::now(),
+        &tree.base.join("managed.json"),
+    );
+    assert_eq!(outcome.status, "paused");
+    assert_eq!(checks.get(), 3);
 }
 
 /// [behaviour] Without a record that lands, no pass scans or uploads.
@@ -1086,7 +1154,13 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
         "under /private/var/db",
         r"C:\Users\me",
         "ask jane.doe@customer.example",
-        "board at https://grafana.internal/d/abc",
+        "board at https://grafana.example.com/d/abc",
+        "dir=/Volumes/Clients/acme",
+        "HOME=~/work/acme-client",
+        "at:/opt/acme/keys",
+        "{/srv/acme/data}",
+        r"at=C:\Users\me",
+        "config=/private/var/example",
         "staging key sk-ant-api03-abcdefghijklmnop",
         "token ghp_abcdefghijklmnopqrstuvwxyz0123",
         "AKIAABCDEFGHIJKLMNOP",
@@ -1103,6 +1177,8 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
         "call /context before asking",
         "feedback_2026-12-07_landing-review",
         "asia-pacific-region rollout",
+        "pin lodash@1.2.3 for now",
+        "meeting at 10:30",
     ] {
         assert!(!sensitive_text(plain), "{plain}");
         assert_eq!(checked(plain, 200).as_deref(), Some(plain));
@@ -1145,6 +1221,28 @@ fn frontmatter_must_be_a_closed_simple_mapping() {
         parse("---\nname: \"a\\nb\"\ndescription: \"open\n---\n", true),
         Frontmatter::default(),
         "a bad escape or an open quote sends nothing"
+    );
+    assert_eq!(
+        parse(
+            "---\nname: #draft\ndescription: \"short\" # note\ntype: 'user' # why\n---\n",
+            true
+        ),
+        Frontmatter {
+            name: None,
+            description: Some("short".to_string()),
+            note_type: Some(NoteType::User),
+        },
+        "a comment-only value is null; a comment after a quote is dropped"
+    );
+    assert_eq!(
+        parse("---\nname:glued\n---\n", true),
+        Frontmatter::default(),
+        "no space after the colon is not a mapping entry"
+    );
+    assert_eq!(
+        parse("---\nname: Note: keep this\n---\n", true).name,
+        None,
+        "a plain value holding a mapping separator is not sent"
     );
     assert_eq!(
         parse(

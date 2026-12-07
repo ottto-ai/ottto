@@ -660,6 +660,15 @@ pub(in crate::agent_status) fn projected_claude_anchor_health(
     }
 }
 
+/// Whether the persisted owner proofs are absent or a regular file of at
+/// most `max_bytes`: callers outside agent status read them only then.
+pub(crate) fn claude_slot_collection_state_within(max_bytes: u64) -> bool {
+    match fs::symlink_metadata(claude_slot_collection_state_path()) {
+        Ok(metadata) => metadata.is_file() && metadata.len() <= max_bytes,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) fn annotate_claude_accounts_status(
     mut status: ClaudeAccountsStatusV1,
 ) -> ClaudeAccountsStatusV1 {

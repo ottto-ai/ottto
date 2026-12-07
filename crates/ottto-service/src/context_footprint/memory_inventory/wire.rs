@@ -167,15 +167,16 @@ pub(super) struct NoteRow {
 
 /// Adds note rows in a fixed order (stores in body order, each store's rows
 /// as `list` offers them) until the next row would push the serialized body
-/// past `budget` or a store holds [`MAX_NOTE_ROWS_PER_STORE`] rows; `list(i,
-/// take)` offers `body.stores[i]`'s rows and returns true when it left some
-/// out. Rows are produced only while they fit, so nothing past the budget is
-/// read. Every store left with unlisted notes is marked `notes_truncated`.
-/// Fails only when the summaries alone exceed the budget.
+/// past `budget`, or a store holds [`MAX_NOTE_ROWS_PER_STORE`] rows or as
+/// many rows as its `note_count`. `list(i, take)` offers `body.stores[i]`'s
+/// rows: None when it lists none by design (names off), else whether it left
+/// some out. Rows are produced only while they fit, so nothing past the
+/// budget is read. A listed store with fewer rows than notes is marked
+/// `notes_truncated`. Fails only when the summaries alone exceed the budget.
 pub(super) fn fill_notes(
     body: &mut Inventory,
     budget: usize,
-    mut list: impl FnMut(usize, &mut dyn FnMut(NoteRow) -> bool) -> bool,
+    mut list: impl FnMut(usize, &mut dyn FnMut(NoteRow) -> bool) -> Option<bool>,
 ) -> Result<()> {
     let mut size = encoded_len(body)?;
     if size > budget {
@@ -185,29 +186,30 @@ pub(super) fn fill_notes(
     }
     let mut full = false;
     for (position, store) in body.stores.iter_mut().enumerate() {
-        if full {
-            store.notes_truncated |= store.note_count > 0;
-            continue;
+        let cap =
+            MAX_NOTE_ROWS_PER_STORE.min(usize::try_from(store.note_count).unwrap_or(usize::MAX));
+        let listed = if full {
+            Some(false)
+        } else {
+            list(position, &mut |row| {
+                if store.notes.len() >= cap {
+                    return false;
+                }
+                let added = encoded_len(&row)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(usize::from(!store.notes.is_empty()));
+                if size.saturating_add(added) > budget {
+                    full = true;
+                    return false;
+                }
+                size += added;
+                store.notes.push(row);
+                true
+            })
+        };
+        if let Some(left_out) = listed {
+            store.notes_truncated = left_out || (store.notes.len() as u64) < store.note_count;
         }
-        let mut stopped = false;
-        let left_out = list(position, &mut |row| {
-            if store.notes.len() >= MAX_NOTE_ROWS_PER_STORE {
-                stopped = true;
-                return false;
-            }
-            let added = encoded_len(&row)
-                .unwrap_or(usize::MAX)
-                .saturating_add(usize::from(!store.notes.is_empty()));
-            if size.saturating_add(added) > budget {
-                full = true;
-                stopped = true;
-                return false;
-            }
-            size += added;
-            store.notes.push(row);
-            true
-        });
-        store.notes_truncated |= left_out || stopped;
     }
     Ok(())
 }

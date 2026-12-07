@@ -310,7 +310,6 @@ use claude::selection::strip_slot_owned_plan_observations;
 use claude::selection::ClaudePausedUsageAccount;
 pub(crate) use claude::selection::CLAUDE_OTTTO_SIGNED_IN;
 pub(crate) use claude::selection::CLAUDE_USAGE_CHECKS_PAUSED_DIAGNOSTIC_CODE;
-pub(crate) use claude::slot_state::annotate_claude_accounts_status;
 use claude::slot_state::bounded_claude_collection_timestamp;
 #[cfg(test)]
 use claude::slot_state::claude_anchor_target_id;
@@ -332,6 +331,9 @@ use claude::slot_state::read_persisted_claude_slot_collection_state;
 use claude::slot_state::record_claude_anchor_transitions;
 #[cfg(test)]
 use claude::slot_state::write_persisted_claude_slot_collection_state;
+pub(crate) use claude::slot_state::{
+    annotate_claude_accounts_status, claude_slot_collection_state_within,
+};
 use claude::slot_status::apply_claude_quota_access_state;
 use claude::slot_status::apply_claude_slot_approval_notice;
 use claude::slot_status::claude_config_slot_for_descriptor;
