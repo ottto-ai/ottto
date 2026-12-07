@@ -535,7 +535,9 @@ and **switching accounts** stop collection and keep local data: scan indexes and
 durable state in `snapshots`, caches, context composition state, backfill state and
 upload receipts all stay. Turning a source back on resumes from that kept state and
 continues forward: data uploaded before the source was turned off stays on the
-server, so nothing already sent is sent again.
+server, so nothing already sent is sent again. One exception: turning Claude off
+(or a grant that no longer names it) deletes the Claude Code memory inventory
+record at once.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

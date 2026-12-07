@@ -74,16 +74,16 @@ pub(super) struct ScannedStore {
     pub(super) index: IndexRow,
     /// Index modification day, sent only with names on.
     pub(super) index_day: Option<String>,
+    /// When the store's count began: the note listing leaves out files
+    /// created after it, so a note added between the count and the listing
+    /// changes nothing.
+    pub(super) counted_at: SystemTime,
 }
 
 pub(super) struct Scan {
     /// One per spec, in spec order.
     pub(super) roots: Vec<ScannedRoot>,
     pub(super) stores: Vec<ScannedStore>,
-    /// When the count began: the note listing leaves out files created
-    /// after it, so a note added between the count and the listing changes
-    /// nothing.
-    pub(super) started: SystemTime,
 }
 
 /// Scans `specs` in order. A root whose new stores would pass the store cap
@@ -100,7 +100,6 @@ pub(super) fn scan(
     managed_settings: &Path,
     names_on: bool,
 ) -> Scan {
-    let started = SystemTime::now();
     let managed = auto_memory_setting(managed_settings);
     let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let mut stores: Vec<ScannedStore> = Vec::new();
@@ -150,11 +149,7 @@ pub(super) fn scan(
         }
         roots.push(root);
     }
-    Scan {
-        roots,
-        stores,
-        started,
-    }
+    Scan { roots, stores }
 }
 
 struct OpenedRoot {
@@ -193,7 +188,11 @@ fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
     } else {
         format!("~/{text}")
     };
-    if !plain_text(&path) || path.chars().count() > PATH_CHARS {
+    // The receiver's rule: no `..` segment, `\` counting as a separator.
+    if !plain_text(&path)
+        || path.chars().count() > PATH_CHARS
+        || path.split(['/', '\\']).any(|segment| segment == "..")
+    {
         return Err(());
     }
     let named = relative.components().any(|part| {
@@ -323,12 +322,14 @@ fn read_root(
         if !seen.insert(canonical.clone()) {
             continue;
         }
+        // Containment is this root's own rule, also for a store another
+        // root already admitted.
+        if !canonical.starts_with(root) && !canonical.starts_with(home) {
+            return Err(SkipReason::UnsupportedPath);
+        }
         if let Some(&position) = known.get(&canonical) {
             found.push(Found::Known(position));
             continue;
-        }
-        if !canonical.starts_with(root) && !canonical.starts_with(home) {
-            return Err(SkipReason::UnsupportedPath);
         }
         match local_dir(&canonical) {
             Ok(()) => {}
@@ -344,7 +345,7 @@ fn read_root(
         }
         if let Some((bytes, modified)) = index {
             store.index = index_counts(&canonical, bytes)?;
-            store.index_day = modified.map(utc_day);
+            store.index_day = modified.and_then(utc_day);
         }
         found.push(Found::New(store));
     }
@@ -361,6 +362,7 @@ fn read_store(
     memory: &Path,
     limits: &Limits,
 ) -> Result<Option<(ScannedStore, Option<IndexFile>)>, SkipReason> {
+    let counted_at = SystemTime::now();
     let entries = match fs::read_dir(memory) {
         Ok(entries) => entries,
         Err(error) if vanished(&error) => return Ok(None),
@@ -407,6 +409,7 @@ fn read_store(
         total_bytes,
         index: IndexRow::default(),
         index_day: None,
+        counted_at,
     };
     Ok(Some((store, index)))
 }
@@ -468,6 +471,7 @@ pub(super) fn for_each_note(
     if memory.canonicalize().ok().as_deref() != Some(memory) || local_dir(memory).is_err() {
         return true;
     }
+    let listed_at = SystemTime::now();
     let Ok(entries) = fs::read_dir(memory) else {
         return true;
     };
@@ -496,8 +500,12 @@ pub(super) fn for_each_note(
             index_bytes = Some(metadata.len());
             continue;
         }
-        // Created after the count: not one of the counted notes.
-        if metadata.created().is_ok_and(|born| born > counted_from) {
+        // Created after the count began: not one of the counted notes. A
+        // birth time past the listing (a clock change) is not evidence.
+        if metadata
+            .created()
+            .is_ok_and(|born| born > counted_from && born <= listed_at)
+        {
             continue;
         }
         let Some(name) = file_name.to_str().filter(|name| safe_file_name(name)) else {
@@ -531,7 +539,7 @@ pub(super) fn for_each_note(
             description: frontmatter.description,
             note_type: frontmatter.note_type,
             bytes: note.bytes,
-            modified_day: note.modified.map(utc_day),
+            modified_day: note.modified.and_then(utc_day),
         };
         if !take(row) {
             break;
@@ -816,14 +824,27 @@ fn path_shaped(word: &str) -> bool {
     drive || rooted || word.starts_with("~/") || word.starts_with("~\\") || word.starts_with("\\\\")
 }
 
-fn email_shaped(word: &str) -> bool {
-    let Some((local, domain)) = word.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && domain.rsplit_once('.').is_some_and(|(host, top)| {
-            !host.is_empty() && top.len() >= 2 && top.bytes().all(|b| b.is_ascii_alphabetic())
-        })
+/// An address anywhere in `text`, whatever surrounds it (`[a@b.com]`,
+/// `a@b.com/notes`): the run of address characters on each side of an `@`.
+/// A numeric top-level part (`lodash@1.2.3`) is not an address.
+fn email_shaped(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices('@').any(|(at, _)| {
+        let local = bytes[..at]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(b))
+            .count();
+        let domain_len = bytes[at + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || b".-".contains(b))
+            .count();
+        let domain = text[at + 1..at + 1 + domain_len].trim_end_matches('.');
+        local > 0
+            && domain.rsplit_once('.').is_some_and(|(host, top)| {
+                !host.is_empty() && top.len() >= 2 && top.bytes().all(|b| b.is_ascii_alphabetic())
+            })
+    })
 }
 
 /// Known credential shapes: provider key prefixes, AWS access key ids, JWTs
@@ -892,14 +913,19 @@ pub(super) fn plain_text(value: &str) -> bool {
     })
 }
 
-fn utc_day(time: SystemTime) -> String {
-    let date = OffsetDateTime::from(time).date();
-    format!(
+/// None for a time the calendar cannot hold (a corrupt timestamp).
+fn utc_day(time: SystemTime) -> Option<String> {
+    let date = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => OffsetDateTime::UNIX_EPOCH.checked_add(after.try_into().ok()?),
+        Err(before) => OffsetDateTime::UNIX_EPOCH.checked_sub(before.duration().try_into().ok()?),
+    }?
+    .date();
+    Some(format!(
         "{:04}-{:02}-{:02}",
         date.year(),
         u8::from(date.month()),
         date.day()
-    )
+    ))
 }
 
 #[cfg(target_os = "macos")]

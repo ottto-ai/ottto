@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// The upload record, in the footprint state folder.
-pub(crate) const RECORD_FILE: &str = "memory_inventory.json";
+const RECORD_FILE: &str = "memory_inventory.json";
 /// At most one scan per 6 hours, whatever its outcome; a new destination or
 /// turning names off gets one pass at once.
 const SCAN_CEILING: Duration = Duration::from_secs(6 * 60 * 60);
@@ -520,7 +520,6 @@ fn build_body(
     machine_id: &str,
     scanned_at: &str,
 ) -> Result<Inventory> {
-    let scan_started = scan.started;
     let shown = |path: &Option<String>| path.clone().filter(|_| names_on);
     let config_roots = specs
         .iter()
@@ -555,7 +554,7 @@ fn build_body(
             .count(),
         skipped,
     };
-    let mut stores: Vec<(StoreRow, PathBuf)> = scan
+    let mut stores: Vec<(StoreRow, (PathBuf, SystemTime))> = scan
         .stores
         .into_iter()
         .zip(keys)
@@ -578,12 +577,11 @@ fn build_body(
                 notes_truncated: false,
                 notes_withheld: (!names_on).then_some(store.note_count),
             };
-            (row, store.canonical_dir)
+            (row, (store.canonical_dir, store.counted_at))
         })
         .collect();
     stores.sort_by(|left, right| left.0.store_id.cmp(&right.0.store_id));
-    let (stores, dirs): (Vec<StoreRow>, Vec<PathBuf>) = stores.into_iter().unzip();
-    let counted_from = scan_started;
+    let (stores, dirs): (Vec<StoreRow>, Vec<(PathBuf, SystemTime)>) = stores.into_iter().unzip();
     let mut body = Inventory {
         schema: SCHEMA,
         scanned_at: scanned_at.to_string(),
@@ -600,7 +598,10 @@ fn build_body(
         &mut body,
         BODY_BUDGET_BYTES,
         |position: usize, take: &mut dyn FnMut(wire::NoteRow) -> bool| {
-            names_on.then(|| scan::for_each_note(&dirs[position], &LIMITS, counted_from, take))
+            names_on.then(|| {
+                let (dir, counted_at) = &dirs[position];
+                scan::for_each_note(dir, &LIMITS, *counted_at, take)
+            })
         },
     )?;
     Ok(body)

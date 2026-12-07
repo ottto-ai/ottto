@@ -873,6 +873,14 @@ fn a_note_added_after_the_count_changes_nothing() {
     {
         assert_eq!(serde_json::to_string(&after).unwrap(), before);
     }
+
+    // Counted per store: a note that exists when its store is counted is
+    // listed, whenever the scan began.
+    let fresh = body_of(&tree, &specs, true);
+    assert!(fresh.stores[0]
+        .notes
+        .iter()
+        .any(|row| row.file == "aaa_added.md"));
 }
 
 /// [contract] With names on, a root inside home whose path cannot be sent is
@@ -907,6 +915,69 @@ fn a_root_whose_path_cannot_be_sent_is_skipped_not_the_upload() {
     let off = body_of(&tree, &specs, false);
     assert_eq!(off.coverage.skipped, Vec::new());
     assert_eq!(off.stores.len(), 2);
+
+    // Any spelling around the address, and a segment the receiver reads as
+    // `..`, are skipped the same way.
+    for folder in ["[someone@example.com]", "profiles\\..\\x"] {
+        let root = tree.home.join(folder);
+        let memory = tree.store(&root, "-x-other");
+        note(&memory, "b.md", "name: b");
+        let specs = [
+            spec("default", RootKind::Default, &tree.default_root()),
+            spec(SLOT_B, RootKind::CustomEnv, &root),
+        ];
+        let body = body_of(&tree, &specs, true);
+        assert_eq!(
+            body.coverage.skipped,
+            vec![Skipped {
+                root_id: SLOT_B.to_string(),
+                path: None,
+                reason: SkipReason::UnsupportedPath,
+            }],
+            "{folder}"
+        );
+        assert_eq!(body.config_roots[1].path, None);
+        assert_eq!(body_of(&tree, &specs, false).coverage.skipped, Vec::new());
+    }
+}
+
+/// [privacy] Containment is each root's own rule: a store outside home that
+/// one root holds is not admitted through another root's link, whichever
+/// root is read first.
+#[test]
+fn a_shared_store_outside_home_needs_each_roots_containment() {
+    let tree = Tree::new("shared-outside");
+    let external = tree.outside.join("claude-config");
+    let memory = tree.store(&external, "-x-repo");
+    note(&memory, "a.md", "name: a");
+    let inside = tree.home.join("inside");
+    let project = inside.join("projects").join("-x-repo");
+    fs::create_dir_all(&project).unwrap();
+    std::os::unix::fs::symlink(&memory, project.join("memory")).unwrap();
+    for order in [[SLOT_A, SLOT_B], [SLOT_B, SLOT_A]] {
+        let specs: Vec<RootSpec> = order
+            .iter()
+            .map(|id| {
+                if *id == SLOT_A {
+                    spec(id, RootKind::CustomEnv, &external)
+                } else {
+                    spec(id, RootKind::OtttoSlot, &inside)
+                }
+            })
+            .collect();
+        let body = body_of(&tree, &specs, true);
+        assert_eq!(body.stores.len(), 1, "{order:?}");
+        assert_eq!(body.stores[0].root_ids, vec![SLOT_A.to_string()]);
+        assert_eq!(
+            body.coverage.skipped,
+            vec![Skipped {
+                root_id: SLOT_B.to_string(),
+                path: Some("~/inside".to_string()),
+                reason: SkipReason::UnsupportedPath,
+            }],
+            "{order:?}"
+        );
+    }
 }
 
 /// [privacy] Removing the Claude source erases the record at once;
@@ -954,6 +1025,29 @@ fn removing_the_claude_source_erases_the_record_now() {
     assert_eq!(outcome.status, "uploaded");
     assert_eq!(checks.get(), 4);
     assert!(!record.exists());
+
+    // A record left while paused (a stop between marker and erasure) goes
+    // at the periodic source turn; the source stays paused.
+    fs::write(&record, "{}").unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&tree.support);
+    assert!(!record.exists());
+    assert!(crate::snapshot_sync::source_paused(
+        &tree.support,
+        SnapshotSource::ClaudeCode
+    ));
+
+    // An erasure that fails never keeps the relay open: the marker lands,
+    // the relay is revoked, then the failure is returned.
+    fs::create_dir_all(record.join("blocked")).unwrap();
+    let revokes = crate::otlp_relay::legacy::count_revokes(|| {
+        assert!(crate::snapshot_sync::disable_snapshot_source(
+            &tree.support,
+            SnapshotSource::ClaudeCode
+        )
+        .is_err());
+    });
+    assert_eq!(revokes, 1);
+    fs::remove_dir_all(&record).unwrap();
 }
 
 /// [privacy] Forgetting an account or slot has nothing to prune now: the
@@ -1409,6 +1503,8 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
         "under /private/var/db",
         r"C:\Users\me",
         "ask jane.doe@customer.example",
+        "write to jane.doe@customer.example/notes",
+        "owner [jane@customer.example]",
         "board at https://grafana.example.com/d/abc",
         "dir=/Volumes/Clients/acme",
         "HOME=~/work/acme-client",
@@ -1433,6 +1529,7 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
         "feedback_2026-12-07_landing-review",
         "asia-pacific-region rollout",
         "pin lodash@1.2.3 for now",
+        "mention @someone in review",
         "meeting at 10:30",
     ] {
         assert!(!sensitive_text(plain), "{plain}");

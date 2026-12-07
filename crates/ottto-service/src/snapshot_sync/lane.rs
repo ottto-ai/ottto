@@ -945,7 +945,8 @@ pub(super) fn source_erasure_turn() -> std::sync::MutexGuard<'static, BTreeMap<P
 }
 
 /// Any content but `reconnect` means paused (`pending`; `done` from older
-/// builds). Nothing local is erased while a source is off.
+/// builds). Nothing local is erased while a source is off, except Claude's
+/// memory inventory record.
 pub(super) fn source_marker_path(support_dir: &Path, source: SnapshotSource) -> PathBuf {
     snapshot_index_path(support_dir, source)
         .with_file_name(format!("{}.source-disabled", source.api_slug()))
@@ -969,10 +970,13 @@ pub(super) fn write_source_marker(path: &Path, state: &str) -> Result<()> {
     sync_progress_parent(path)
 }
 
-/// Stops collection now and keeps every local file. Claude's legacy relay
-/// closes after the marker is written and the guard is dropped.
+/// Stops collection now and keeps every local file but Claude's memory
+/// inventory record, which goes at once. Claude's legacy relay closes after
+/// the marker is written and the guard is dropped, whether or not the
+/// record's erasure succeeded (a failure is returned after it, and the
+/// periodic source turn retries the erasure while the source is paused).
 pub(crate) fn disable_snapshot_source(support_dir: &Path, source: SnapshotSource) -> Result<()> {
-    {
+    let erased = {
         let _turn = source_erasure_turn();
         write_source_marker(&source_marker_path(support_dir, source), "pending")?;
         reset_collection_health(source);
@@ -980,13 +984,15 @@ pub(crate) fn disable_snapshot_source(support_dir: &Path, source: SnapshotSource
             // A user-triggered erasure is immediate: the memory inventory
             // record goes now, in the same turn as the marker, so an
             // inventory pass saving under the turn sees one or the other.
-            crate::context_footprint::erase_memory_inventory_record(support_dir)?;
+            crate::context_footprint::erase_memory_inventory_record(support_dir)
+        } else {
+            Ok(())
         }
-    }
+    };
     if source == SnapshotSource::ClaudeCode {
         crate::otlp_relay::legacy::revoke_now();
     }
-    Ok(())
+    erased
 }
 
 /// Runs `f` in the source erasure turn: a source turned off during `f`
@@ -1082,7 +1088,15 @@ pub(crate) fn disable_sources_dropped_from_grant(
 pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
     for source in SNAPSHOT_SOURCES {
         let mut turn = source_erasure_turn();
-        if source_marker(support_dir, source).as_deref() != Some("reconnect") {
+        let state = source_marker(support_dir, source);
+        // A paused Claude source keeps no memory inventory record, also
+        // after a stop between the pause marker and its erasure.
+        if source == SnapshotSource::ClaudeCode
+            && state.as_deref().is_some_and(|s| s != "reconnect")
+        {
+            let _ = crate::context_footprint::erase_memory_inventory_record(support_dir);
+        }
+        if state.as_deref() != Some("reconnect") {
             continue;
         }
         let marker = source_marker_path(support_dir, source);
