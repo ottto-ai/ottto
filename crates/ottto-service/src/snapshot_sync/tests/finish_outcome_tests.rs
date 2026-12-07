@@ -608,3 +608,190 @@ fn success_receipt_send_failure_fails_the_pass_and_leaves_the_walk_gate_unarmed(
         assert_eq!(scan_statuses(&server).len(), receipts + 2, "and reports");
     });
 }
+
+pub(super) fn exact_ack(item: &Value) -> Value {
+    let exclusive = item["usage_accounting_contract"] == "session_exclusive_reported_usage:v1";
+    let version = item
+        .get("session_account_evidence")
+        .is_some()
+        .then_some(if exclusive { 8u64 } else { 7u64 });
+    json!({"source_session_id":item["source_session_id"],
+        "snapshot_fingerprint":item["snapshot_fingerprint"],"occurrence_count":1,
+        "body_witness_version":version,
+        "body_witness_digest":version.map(|_| finish_wire_body_witness(item))})
+}
+
+use transition::line_restart;
+
+fn captured_offer(
+    cycle: &Cycle,
+    source: SnapshotSource,
+    server: &OracleServer,
+) -> (transition::RouteResult, Value) {
+    assert!(cycle.finish.is_ok(), "{:?}", cycle.finish);
+    assert_eq!(cycle.dropped_usage, 0);
+    assert_eq!(cycle.gate["ownership_incomplete_file_count"], 0);
+    assert_eq!(cycle.batches.len(), 1);
+    assert_eq!(cycle.finalized.len(), 1);
+    assert_durable(cycle);
+    let mut route = emitted_route(cycle, source, server);
+    if source == SnapshotSource::Codex {
+        route.codex_evidence = transition::codex_evidence_of_items(&cycle.index, &cycle.finalized);
+    }
+    // Keep the original physical fingerprint in this same-file comparison.
+    let [batch] = cycle.acknowledged.as_slice() else {
+        panic!("one credited batch")
+    };
+    let [item] = batch.as_slice() else {
+        panic!("one credited offer")
+    };
+    let session = item["source_session_id"].as_str().unwrap();
+    let accepted = route.accepted.get_mut(session).unwrap();
+    accepted
+        .body
+        .clone_from(&server.placement.lock().unwrap()[session]);
+    let refs = std::mem::take(server.ack_refs.lock().unwrap().as_mut().unwrap());
+    let [reference]: [Value; 1] = refs.try_into().expect("one actual ACK reference");
+    (route, reference)
+}
+
+fn settled(cycle: &Cycle, body: &transition::Accepted) -> bool {
+    let fingerprint = body.body["snapshot_fingerprint"].as_str().unwrap();
+    let pair = BTreeMap::from([(fingerprint.to_owned(), body.witness.clone())]);
+    cycle.progress.accepted_body_witnesses.get(fingerprint) == Some(&body.witness)
+        || cycle
+            .index
+            .adopted_upload_progress_acks(&pair)
+            .contains(fingerprint)
+}
+
+fn finish_append(
+    home: &mut OracleHome,
+    server: &OracleServer,
+    recording: &Recording,
+    prior: &Cycle,
+) -> transition::RouteResult {
+    let grown = home.cycle(server, recording);
+    let (route, reference) = captured_offer(&grown, home.source, server);
+    line_restart::assert_offer(&route, &reference, true);
+    let body = &route.accepted[line_restart::SESSION];
+    assert_ne!(
+        body.body["snapshot_fingerprint"],
+        prior.finalized[0].snapshot_fingerprint
+    );
+    assert!(
+        !settled(prior, body),
+        "the saved prefix ACK leaves the append owed"
+    );
+    assert!(settled(&grown, body));
+    let placed = server.placement.lock().unwrap().clone();
+    home.cold_restart();
+    let quiet = home.cycle(server, recording);
+    assert!(quiet.finish.is_ok(), "{:?}", quiet.finish);
+    assert!(quiet.finalized.is_empty());
+    assert!(quiet.acknowledged.is_empty());
+    assert!(settled(&quiet, body));
+    assert_eq!(*server.placement.lock().unwrap(), placed);
+    let mut quiet_route = emitted_route(&quiet, home.source, server);
+    quiet_route.mode = transition::Mode::Restart;
+    transition::money_oracle::assert_quiet_restart_with_anchor_window(
+        &quiet_route,
+        quiet.quiet_anchor_window,
+    );
+    route
+}
+
+impl line_restart::Transcript {
+    pub(crate) fn assert_restart(self) {
+        let Self {
+            source,
+            prefix,
+            suffix,
+        } = self;
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        *server.ack_refs.lock().unwrap() = Some(Vec::new());
+        let mut home = OracleHome::new(source, &server);
+        let path = if source == SnapshotSource::Codex {
+            home.transcript()
+                .with_file_name(format!("rollout-{}.jsonl", line_restart::SESSION))
+        } else {
+            home.transcript()
+        };
+        if source == SnapshotSource::ClaudeCode {
+            // Both projections own the responses after this file birth at 06:00 UTC.
+            home.births
+                .insert(index_key(&path), (NOW - 14400) * 1_000_000_000);
+        }
+        write_rows_at(&path, &prefix);
+        let prior = home.cycle(&server, &recording);
+        let (continued_a, reference) = captured_offer(&prior, source, &server);
+        line_restart::assert_offer(&continued_a, &reference, false);
+        home.cold_restart();
+
+        // Independent destination ledgers read the same physical object. Both
+        // commit the prefix before the single append that both readers observe.
+        let full = {
+            let recording = Recording::start();
+            let server = OracleServer::new(source, recording.handle());
+            *server.ack_refs.lock().unwrap() = Some(Vec::new());
+            let mut control = OracleHome::new(source, &server);
+            control.fixture.home.clone_from(&home.fixture.home);
+            control.births.clone_from(&home.births);
+            let _secrets = EnvVarGuard::set_path(
+                OTTTO_SECRET_FALLBACK_DIR_ENV,
+                &home.fixture.base.join("oracle-secrets"),
+            );
+            let prior = control.cycle(&server, &recording);
+            let (full_a, reference) = captured_offer(&prior, source, &server);
+            line_restart::assert_offer(&full_a, &reference, false);
+            line_restart::assert_same_offer(&full_a, &continued_a);
+            control.cold_restart();
+            let saved = ScanIndex::load(&control.index_path()).unwrap();
+            crate::snapshots::e2_pipeline_scan_fixture::forget_continuations_for_test(
+                &control.daemon.transcript_cache,
+                &saved,
+            );
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(line_restart::jsonl(&suffix).as_bytes())
+                .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 1800))
+                .unwrap();
+            drop(file);
+            finish_append(&mut control, &server, &recording, &prior)
+        };
+        let mut continued = finish_append(&mut home, &server, &recording, &prior);
+        continued.mode = transition::Mode::DiskRestore;
+        line_restart::assert_modes(
+            &full,
+            &continued,
+            line_restart::jsonl(&prefix).len() as u64,
+            line_restart::jsonl(&suffix).len() as u64,
+        );
+        line_restart::assert_same_offer(&full, &continued);
+    }
+
+    pub(crate) fn assert_replacement(source: SnapshotSource, inflated: &[Value], rows: &[Value]) {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        *server.ack_refs.lock().unwrap() = Some(Vec::new());
+        let mut home = OracleHome::new(source, &server);
+        home.write_rows(inflated);
+        let prior = home.cycle(&server, &recording);
+        let (before, _) = captured_offer(&prior, source, &server);
+        home.cold_restart();
+        home.write_rows(rows);
+        let corrected = home.cycle(&server, &recording);
+        let (after, _) = captured_offer(&corrected, source, &server);
+        let zero = &after.accepted[line_restart::SESSION];
+        line_restart::assert_pi_replacement(
+            &before.accepted[line_restart::SESSION].body,
+            &zero.body,
+        );
+        assert!(!settled(&prior, zero));
+        assert!(settled(&corrected, zero));
+    }
+}

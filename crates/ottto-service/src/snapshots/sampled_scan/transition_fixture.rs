@@ -1631,9 +1631,8 @@ pub(crate) mod native_cold {
         source: SnapshotSource,
         path: &Path,
         file: std::fs::File,
-        apply: fn(&serde_json::Value, &mut SnapshotAccumulator),
     ) -> OwnedJsonlParser {
-        OwnedJsonlParser::new(file, path, source, apply, None).unwrap()
+        OwnedJsonlParser::open_plain(file, path, source, None).unwrap()
     }
     pub(in crate::snapshots) fn finish_record(
         parser: &mut OwnedJsonlParser,
@@ -1662,4 +1661,249 @@ pub(crate) fn codex_legacy_transition_seed(
 ) {
     use super::super::tail_source::historical_codex::{self, Frozen};
     historical_codex::seed(index, path, root, Frozen::StickyLegacy);
+}
+
+/// Newline-complete cuts shared by the native PRE and transport fixtures.
+pub(crate) mod line_restart {
+    use super::*;
+    use serial_test::serial;
+
+    pub(crate) const SESSION: &str = "1338a80a-f36e-4cbc-a5bb-50fc66430ba5";
+    const HOUR: &str = "2026-11-01T07:00:00Z";
+
+    pub(crate) struct Transcript {
+        pub(crate) source: SnapshotSource,
+        pub(crate) prefix: Vec<Value>,
+        pub(crate) suffix: Vec<Value>,
+    }
+
+    impl Transcript {
+        pub(crate) fn new(source: SnapshotSource) -> Self {
+            let (prefix, suffix) = match source {
+                SnapshotSource::ClaudeCode => {
+                    let response = |input, at| {
+                        json!({"type":"assistant","version":"2.1.309",
+                    "sessionId":SESSION,"requestId":"req_progress","timestamp":at,
+                    "message":{"id":"msg_progress","model":"claude-haiku-4-5",
+                    "usage":{"input_tokens":input,"output_tokens":1}}})
+                    };
+                    (
+                        vec![response(10, "2026-11-01T07:01:00Z")],
+                        vec![response(30, "2026-11-01T07:02:00Z")],
+                    )
+                }
+                SnapshotSource::Codex => {
+                    let event = |kind, turn, at| {
+                        json!({"timestamp":at,"type":"event_msg",
+                    "payload":{"type":kind,"turn_id":turn}})
+                    };
+                    let context = |turn, at| {
+                        json!({"timestamp":at,"type":"turn_context",
+                    "payload":{"turn_id":turn,"model":"gpt-5.2"}})
+                    };
+                    let usage = |n| {
+                        json!({"input_tokens":n,"cached_input_tokens":0,
+                    "output_tokens":0,"reasoning_output_tokens":0,"total_tokens":n})
+                    };
+                    let count = |last, total, at| {
+                        json!({"timestamp":at,
+                    "type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.2",
+                    "last_token_usage":usage(last),"total_token_usage":usage(total)}}})
+                    };
+                    (
+                        vec![
+                            json!({"timestamp":HOUR,"type":"session_meta","payload":{"id":SESSION,
+                    "creator_user_id":"fixture-user","creator_account_id":"fixture-workspace"}}),
+                            event("task_started", "seed", "2026-11-01T07:00:01Z"),
+                            context("seed", "2026-11-01T07:00:02Z"),
+                            count(10, 10, "2026-11-01T07:01:00Z"),
+                            event("task_complete", "seed", "2026-11-01T07:02:00Z"),
+                            event("task_started", "pending", "2026-11-01T07:03:00Z"),
+                            context("pending", "2026-11-01T07:03:01Z"),
+                            count(20, 30, "2026-11-01T07:04:00Z"),
+                        ],
+                        vec![event("task_complete", "pending", "2026-11-01T08:01:00Z")],
+                    )
+                }
+                SnapshotSource::Pi => {
+                    let turn = |response, input, at| {
+                        json!({"type":"message",
+                    "timestamp":"2026-11-01T09:01:00Z","message":{"role":"assistant",
+                    "provider":"openai","model":"gpt-5","responseId":response,
+                    "timestamp":at,"usage":{"input":input,"output":1}}})
+                    };
+                    let mut copy = turn("copy", 99, "2026-11-01T06:59:00Z");
+                    copy["timestamp"] = json!("2026-11-01T06:59:00Z");
+                    let owned = turn("first", 10, "2026-11-01T07:02:00Z");
+                    let mut mate = owned.clone();
+                    mate["type"] = json!("message_end");
+                    (
+                        vec![
+                            json!({"type":"session","id":SESSION,"timestamp":HOUR,
+                    "parentSession":"/synthetic/parent.jsonl"}),
+                            copy,
+                            owned,
+                        ],
+                        vec![mate, turn("second", 20, "2026-11-01T08:02:00Z")],
+                    )
+                }
+            };
+            Self {
+                source,
+                prefix,
+                suffix,
+            }
+        }
+    }
+
+    pub(crate) fn jsonl(rows: &[Value]) -> String {
+        rows.iter().map(|row| row.to_string() + "\n").collect()
+    }
+
+    pub(crate) fn assert_offer(route: &RouteResult, reference: &Value, grown: bool) {
+        let body = &route.accepted[SESSION].body;
+        assert_eq!(route.accepted.len(), 1);
+        assert_eq!(body["source_session_id"], SESSION);
+        assert_eq!(reference["source_session_id"], SESSION);
+        assert_eq!(
+            reference["snapshot_fingerprint"],
+            body["snapshot_fingerprint"]
+        );
+        assert_eq!(reference["occurrence_count"], 1);
+
+        let (model, output, requests) = match route.source {
+            SnapshotSource::ClaudeCode => {
+                let version =
+                    if body["usage_accounting_contract"] == "session_exclusive_reported_usage:v1" {
+                        8
+                    } else {
+                        7
+                    };
+                assert_eq!(reference["body_witness_version"], version);
+                assert_eq!(
+                    body["session_account_evidence"]["identity_disposition"],
+                    "missing"
+                );
+                ("claude-haiku-4-5", 1, 1)
+            }
+            SnapshotSource::Codex => {
+                // Both offers declare just the same creator pair and creation time.
+                const CREATOR_DIGEST: &str =
+                    "353280bea73410e963ae3b4830ce1c2626918cf525fcb4133c27e75012530be0";
+                assert_eq!(reference["body_witness_version"], 8);
+                assert_eq!(reference["body_witness_digest"], CREATOR_DIGEST);
+                assert_eq!(
+                    body["session_account_evidence"]["evidence_source"],
+                    "codex_creator_header:v1"
+                );
+                ("gpt-5.2", 0, if grown { 2 } else { 1 })
+            }
+            SnapshotSource::Pi => {
+                assert!(body.get("session_account_evidence").is_none());
+                assert!(reference["body_witness_version"].is_null());
+                assert!(reference["body_witness_digest"].is_null());
+                (
+                    "gpt-5",
+                    if grown { 2 } else { 1 },
+                    if grown { 2 } else { 1 },
+                )
+            }
+        };
+        if route.source != SnapshotSource::Pi {
+            assert_eq!(
+                reference["body_witness_digest"].as_str(),
+                Some(route.accepted[SESSION].witness.as_str())
+            );
+        }
+        let input = if grown { 30 } else { 10 };
+        assert_eq!(body["input_tokens"], input);
+        assert_eq!(body["output_tokens"], output);
+        assert_eq!(body["request_count"], requests);
+        let buckets = body["usage_buckets"].as_array().unwrap();
+        let expected = match (route.source, grown) {
+            (SnapshotSource::Pi, true) => vec![(HOUR, 10, 1), ("2026-11-01T08:00:00Z", 20, 1)],
+            _ => vec![(HOUR, input, requests)],
+        };
+        assert_eq!(buckets.len(), expected.len());
+        for (bucket, (hour, tokens, count)) in buckets.iter().zip(expected) {
+            assert_eq!(bucket["bucket_start"], hour);
+            let [row] = bucket["model_usage"].as_array().unwrap().as_slice() else {
+                panic!("one model per hour")
+            };
+            assert_eq!(row["model"], model);
+            assert_eq!(row["input_tokens"], tokens);
+            assert_eq!(row["request_count"], count);
+            if route.source == SnapshotSource::ClaudeCode {
+                assert!(row["account_identifier_hash"].is_null());
+            }
+        }
+    }
+
+    pub(crate) fn assert_same_offer(full: &RouteResult, continued: &RouteResult) {
+        assert_eq!(full.batches, continued.batches, "raw HTTP request bodies");
+        assert_eq!(full.accepted, continued.accepted);
+        money_oracle::assert_equivalent(full, continued);
+    }
+
+    pub(crate) fn assert_modes(
+        full: &RouteResult,
+        continued: &RouteResult,
+        prefix: u64,
+        suffix: u64,
+    ) {
+        assert!(full.modes.0 >= 1 && full.modes.1 == 0, "{:?}", full.modes);
+        assert!(
+            continued.modes.1 >= 1 && continued.modes.0 == 0,
+            "{:?}",
+            continued.modes
+        );
+        assert_eq!(full.io.consumed, prefix + suffix);
+        assert_eq!(continued.io.consumed, suffix);
+    }
+
+    pub(crate) fn assert_pi_replacement(prior: &Value, replacement: &Value) {
+        for (body, input, output, requests) in [(prior, 99, 1, 1), (replacement, 0, 0, 0)] {
+            assert_eq!(body["source_session_id"], SESSION);
+            assert_eq!(body["input_tokens"], input);
+            assert_eq!(body["output_tokens"], output);
+            assert_eq!(body["request_count"], requests);
+        }
+        assert_ne!(
+            prior["snapshot_fingerprint"],
+            replacement["snapshot_fingerprint"]
+        );
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn line_restart_claude_progressive() {
+        Transcript::new(SnapshotSource::ClaudeCode).assert_restart();
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn line_restart_codex_ui_close() {
+        Transcript::new(SnapshotSource::Codex).assert_restart();
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn line_restart_pi_fork_pair() {
+        Transcript::new(SnapshotSource::Pi).assert_restart();
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn pi_copied_only_fork_replaces_accepted_usage() {
+        let source = SnapshotSource::Pi;
+        let mut rows = Transcript::new(source).prefix;
+        rows.truncate(2);
+        let mut inflated = rows.clone();
+        inflated[0].as_object_mut().unwrap().remove("parentSession");
+        Transcript::assert_replacement(source, &inflated, &rows);
+    }
 }
