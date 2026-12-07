@@ -543,6 +543,16 @@ pub(crate) use tests::codex_archive_tests::{
 };
 
 #[cfg(test)]
+pub(crate) fn scan_index_path_for_test(source: SnapshotSource) -> PathBuf {
+    snapshot_index_path(Path::new("fixture"), source)
+}
+
+#[cfg(test)]
+pub(crate) fn source_kind_for_test(source: SnapshotSource) -> SourceKind {
+    source_kind(source)
+}
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
