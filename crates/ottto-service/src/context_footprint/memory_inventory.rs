@@ -4,11 +4,12 @@
 //! filtered body when it differs from the last accepted one (or weekly).
 //!
 //! It adds no thread, timer, uploader or state store: the thread, its cadence,
-//! the kill switches, the org opt-out, the Claude relay token, the source
-//! backoff and the names policy are the footprint harvest's. Its one file,
-//! [`RECORD_FILE`] in the footprint state folder, holds the last accepted
-//! body's digest and times and each store's last repository binding, keyed by
-//! a device-salted store id. Nothing stays resident between passes.
+//! the kill switches, the org opt-out, the Claude relay token and the names
+//! policy are the footprint harvest's. Its one file, [`RECORD_FILE`] in the
+//! footprint state folder, holds when the last pass ran and for which
+//! destination and names setting, the last accepted body's digest and time,
+//! and each store's last repository binding, keyed by a device-salted store
+//! id. Nothing stays resident between passes.
 
 mod scan;
 #[cfg(test)]
@@ -20,7 +21,7 @@ use self::wire::{
     Coverage, IndexRow, Inventory, RepositoryRow, RootKind, RootRow, Skipped, StoreRow,
     BODY_BUDGET_BYTES, SCHEMA,
 };
-use super::{repository_main_checkout, safe_text, sha256_hex, CwdProjection, STATE_DIR};
+use super::{repository_main_checkout, sha256_hex, CwdProjection, STATE_DIR};
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{
     ActivityHintResponse, RelayTokenAuthorizationRejected, SnapshotApiClient, UploadRefused,
@@ -40,12 +41,18 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// The upload record, in the footprint state folder.
 pub(crate) const RECORD_FILE: &str = "memory_inventory.json";
-/// At most one upload attempt per 6 hours (Ron, 2026-12-05).
-const UPLOAD_CEILING: Duration = Duration::from_secs(6 * 60 * 60);
+/// At most one scan per 6 hours, whatever its outcome; a new destination or
+/// turning names off gets one pass at once.
+const SCAN_CEILING: Duration = Duration::from_secs(6 * 60 * 60);
 /// An unchanged body is re-posted weekly, as the footprint witnesses are.
 const REPOST_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Recent working folders resolved to a repository per pass.
 const MAX_BINDING_CWDS: usize = 32;
+/// Wall time for repository lookups per pass (each git child also has the
+/// footprint's own timeout); later cwds wait for the next pass.
+const BINDING_BUDGET: Duration = Duration::from_secs(10);
+/// A slot's account hashes are sent only while its owner proof is this recent.
+const OWNER_PROOF_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const RECORD_MAX_BYTES: u64 = 256 * 1024;
 const MANAGED_SETTINGS: &str = "/Library/Application Support/ClaudeCode/managed-settings.json";
 const STORE_ID_DOMAIN: &str = "agent-memory-store-v1";
@@ -55,6 +62,9 @@ const STORE_SALT_DOMAIN: &[u8] = b"ottto-agent-memory-store-salt-v1\0";
 pub(super) struct Pass<'a> {
     pub(super) client: &'a SnapshotApiClient,
     pub(super) mint_relay_token: &'a dyn Fn() -> Result<String>,
+    /// The local switches (kill switch, Claude source on), read again right
+    /// before the scan and before the upload.
+    pub(super) eligible: &'a dyn Fn() -> bool,
     pub(super) support_dir: &'a Path,
     pub(super) identity: &'a str,
     pub(super) home: &'a Path,
@@ -129,17 +139,35 @@ fn run(
     let record_path = record_path(pass.support_dir);
     let mut record = Record::load(&record_path);
     let destination = sha256_hex(&[pass.identity]);
-    let same_destination = record.destination == destination;
-    let tightened = record.names_on && !names_on;
-    if same_destination && !tightened && record.within(UPLOAD_CEILING, now) {
+    let moved = record.checked_destination != destination;
+    let tightened = record.checked_names_on && !names_on;
+    if !moved && !tightened && recent(record.checked_at.as_deref(), SCAN_CEILING, now) {
         return Outcome::status("ceiling");
+    }
+    if !(pass.eligible)() {
+        return Outcome::status("paused");
     }
     let Ok(specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
+    // The pass counts against the ceiling before it scans, whatever follows
+    // (a restart, an unchanged body, a refusal). With names off, no folder
+    // name is kept from here on. No record, no pass: an unwritable state
+    // folder must not turn every harvest into a scan and upload.
+    record.checked_at = Some(rfc3339(now));
+    record.checked_destination = destination.clone();
+    record.checked_names_on = names_on;
+    if !names_on {
+        for binding in record.bindings.values_mut() {
+            binding.display_name = None;
+        }
+    }
+    if !record.save(&record_path) {
+        return Outcome::status("record_unwritable");
+    }
 
     let started = Instant::now();
-    let scan = scan::scan(&specs, pass.home, names_on, &LIMITS, managed_settings);
+    let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings);
     let scan_ms = started.elapsed().as_millis();
     let started = Instant::now();
     let salt = store_salt(pass.device_secret);
@@ -167,7 +195,8 @@ fn run(
         ..Outcome::default()
     };
     let scanned_at = rfc3339(now);
-    let body = match build_body(
+    let ledger = ledger(&keys, &bindings, names_on);
+    let mut body = match build_body(
         &specs,
         scan,
         &keys,
@@ -179,31 +208,36 @@ fn run(
         Ok(body) => body,
         Err(_) => return Outcome::status("budget_exceeded"),
     };
-    let (Ok(digest), Ok(payload)) = (wire::digest(&body), serde_json::to_value(&body)) else {
+    let Ok(digest) = wire::digest(&mut body) else {
         return Outcome::status("encode_failed");
     };
-    outcome.body_bytes = wire::encoded_len(&body).unwrap_or(0);
-    if same_destination && record.body_sha256 == digest && record.posted_within(REPOST_AFTER, now) {
+    if record.destination == destination
+        && record.body_sha256 == digest
+        && recent(record.posted_at.as_deref(), REPOST_AFTER, now)
+    {
         return outcome;
     }
-
-    record.attempted_at = Some(rfc3339(now));
-    record.save(&record_path);
+    let Ok(payload) = wire::encode(&body) else {
+        return Outcome::status("encode_failed");
+    };
+    drop(body);
+    outcome.body_bytes = payload.len();
+    if !(pass.eligible)() {
+        outcome.status = "paused";
+        return outcome;
+    }
     outcome.status = match post(pass, &payload) {
-        Ok(status) => {
-            if matches!(status, "uploaded" | "older_scan") {
-                record = Record {
-                    destination,
-                    body_sha256: digest,
-                    posted_at: Some(scanned_at.clone()),
-                    attempted_at: Some(scanned_at),
-                    names_on,
-                    bindings: ledger(&keys, &bindings, names_on),
-                };
-                record.save(&record_path);
-            }
-            status
+        // Only an accepted body settles the digest: after `older_scan` the
+        // next pass (6 hours on) offers the current body again.
+        Ok("uploaded") => {
+            record.destination = destination;
+            record.body_sha256 = digest;
+            record.posted_at = Some(scanned_at);
+            record.bindings = ledger;
+            record.save(&record_path);
+            "uploaded"
         }
+        Ok(status) => status,
         Err(error) if error.is::<UploadRefused>() => "source_disabled",
         Err(error)
             if error
@@ -223,7 +257,7 @@ fn run(
     outcome
 }
 
-fn post(pass: &Pass<'_>, payload: &serde_json::Value) -> Result<&'static str> {
+fn post(pass: &Pass<'_>, payload: &[u8]) -> Result<&'static str> {
     let relay_token = (pass.mint_relay_token)()?;
     let response = crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         pass.client
@@ -239,12 +273,14 @@ fn post(pass: &Pass<'_>, payload: &serde_json::Value) -> Result<&'static str> {
 }
 
 /// The default config folder and every registered Claude slot, from the slot
-/// registry; account hashes only while the slot's owner proof is fresh.
+/// registry (bounded read); a slot's account hashes only while its owner
+/// proof is fresh and recent, each a SHA-256 hex.
 fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
     let status = FileClaudeConfigSlotSettingsStore::default()
-        .load()
+        .load_bounded()
         .map_err(|_| anyhow!("Claude slot registry unavailable"))?;
     let status = crate::agent_status::annotate_claude_accounts_status(status);
+    let now = SystemTime::now();
     let default = std::iter::once((&status.default_slot, RootKind::Default));
     let registered = status
         .managed_slots
@@ -261,15 +297,14 @@ fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
         .chain(registered)
         .filter(|(slot, _)| root_id_shape(&slot.slot_id))
         .map(|(slot, kind)| {
-            let proven = slot.collection.state == ClaudeConfigSlotCollectionStateV1::Fresh;
-            let hashes = proven
-                .then(|| {
-                    Some((
-                        slot.collection.account_identifier_hash.clone()?,
-                        slot.collection.organization_identifier_hash.clone()?,
-                    ))
-                })
-                .flatten();
+            let collection = &slot.collection;
+            let proven = collection.state == ClaudeConfigSlotCollectionStateV1::Fresh
+                && recent(collection.observed_at.as_deref(), OWNER_PROOF_MAX_AGE, now);
+            let hash = |value: &Option<String>| {
+                value
+                    .clone()
+                    .filter(|value| proven && sha256_hex_shape(value))
+            };
             RootSpec {
                 root_id: slot.slot_id.clone(),
                 kind,
@@ -277,11 +312,18 @@ fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
                     .config_dir
                     .as_ref()
                     .map_or_else(|| home.join(".claude"), PathBuf::from),
-                account_identifier_hash: hashes.as_ref().map(|(account, _)| account.clone()),
-                organization_identifier_hash: hashes.map(|(_, organization)| organization),
+                account_identifier_hash: hash(&collection.account_identifier_hash),
+                organization_identifier_hash: hash(&collection.organization_identifier_hash),
             }
         })
         .collect())
+}
+
+fn sha256_hex_shape(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn root_id_shape(id: &str) -> bool {
@@ -302,9 +344,9 @@ struct Binding {
 
 /// Current cwd evidence: store position → its repository, or None when two
 /// repositories resolve to one store. Resolves at most [`MAX_BINDING_CWDS`]
-/// recent cwds, newest first, through the snapshot path's repository identity
-/// cache, and finds each repository's main checkout once (two `git rev-parse`
-/// children with the footprint's timeout).
+/// recent cwds, newest first, within [`BINDING_BUDGET`], through the snapshot
+/// path's repository identity cache, and finds each repository's main
+/// checkout once (two `git rev-parse` children with the footprint's timeout).
 fn bind_from_cwds(
     cwds: BTreeMap<String, SystemTime>,
     specs: &[RootSpec],
@@ -317,10 +359,17 @@ fn bind_from_cwds(
     let mut repositories = BTreeSet::new();
     let mut lookups = 0;
     let mut evidence: BTreeMap<usize, Option<Binding>> = BTreeMap::new();
+    let started = Instant::now();
     for (cwd, _) in ordered {
+        if started.elapsed() > BINDING_BUDGET {
+            break;
+        }
         let workspace = Path::new(&cwd);
         let identity = crate::snapshots::repository_identity_cached(workspace);
-        let Some(repository_hash) = identity.repository_hash else {
+        let Some(repository_hash) = identity
+            .repository_hash
+            .filter(|hash| sha256_hex_shape(hash))
+        else {
             continue;
         };
         if !repositories.insert(repository_hash.clone()) {
@@ -381,7 +430,7 @@ fn merge_bindings(
                 display_name: binding
                     .display_name
                     .filter(|_| names_on)
-                    .and_then(|name| safe_text(&name, 200)),
+                    .and_then(|name| scan::checked(&name, 200)),
                 ..binding
             })
         })
@@ -425,7 +474,7 @@ fn build_body(
             root_id: spec.root_id.clone(),
             kind: spec.kind,
             path: shown(&root.home_relative),
-            outside_home: root.home_relative.is_none(),
+            outside_home: root.outside_home,
             account_identifier_hash: spec.account_identifier_hash.clone(),
             organization_identifier_hash: spec.organization_identifier_hash.clone(),
             auto_memory: root.auto_memory,
@@ -451,7 +500,7 @@ fn build_body(
             .count(),
         skipped,
     };
-    let mut stores: Vec<(StoreRow, Vec<wire::NoteRow>)> = scan
+    let mut stores: Vec<(StoreRow, PathBuf)> = scan
         .stores
         .into_iter()
         .zip(keys)
@@ -476,14 +525,14 @@ fn build_body(
                     ..store.index
                 },
                 notes: Vec::new(),
-                notes_truncated: store.rows_dropped,
+                notes_truncated: false,
                 notes_withheld: (!names_on).then_some(store.note_count),
             };
-            (row, store.notes)
+            (row, store.canonical_dir)
         })
         .collect();
     stores.sort_by(|left, right| left.0.store_id.cmp(&right.0.store_id));
-    let (stores, rows): (Vec<StoreRow>, Vec<Vec<wire::NoteRow>>) = stores.into_iter().unzip();
+    let (stores, dirs): (Vec<StoreRow>, Vec<PathBuf>) = stores.into_iter().unzip();
     let mut body = Inventory {
         schema: SCHEMA,
         scanned_at: scanned_at.to_string(),
@@ -494,7 +543,15 @@ fn build_body(
         config_roots,
         stores,
     };
-    wire::fill_notes(&mut body, rows, BODY_BUDGET_BYTES)?;
+    // Names off opens no note file; names on reads note heads only while
+    // their rows still fit the budget.
+    wire::fill_notes(
+        &mut body,
+        BODY_BUDGET_BYTES,
+        |position: usize, take: &mut dyn FnMut(wire::NoteRow) -> bool| {
+            names_on && scan::for_each_note(&dirs[position], &LIMITS, take)
+        },
+    )?;
     Ok(body)
 }
 
@@ -534,10 +591,19 @@ fn record_path(support_dir: &Path) -> PathBuf {
 
 /// The upload record. Hashes and ids only, except a repository's folder name
 /// kept while names are on (it is what the upload shows). At most one entry
-/// per uploaded store (≤ 200). A missing or unreadable record reads as empty:
-/// the next pass scans and uploads once.
-#[derive(Default, Serialize, Deserialize)]
+/// per uploaded store (≤ 200). A missing, oversized or malformed record reads
+/// as empty: the next pass scans and uploads once.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 struct Record {
+    /// The last pass that scanned: when, for which destination and names
+    /// setting.
+    #[serde(default)]
+    checked_at: Option<String>,
+    #[serde(default)]
+    checked_destination: String,
+    #[serde(default)]
+    checked_names_on: bool,
+    /// The last accepted upload.
     #[serde(default)]
     destination: String,
     #[serde(default)]
@@ -545,14 +611,10 @@ struct Record {
     #[serde(default)]
     posted_at: Option<String>,
     #[serde(default)]
-    attempted_at: Option<String>,
-    #[serde(default)]
-    names_on: bool,
-    #[serde(default)]
     bindings: BTreeMap<String, LedgerBinding>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct LedgerBinding {
     repository_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,30 +634,27 @@ impl Record {
                 return None;
             }
             let record: Self = serde_json::from_slice(&bytes).ok()?;
-            let valid = record.bindings.len() <= LIMITS.stores
+            let digest = |value: &str| value.is_empty() || sha256_hex_shape(value);
+            let valid = digest(&record.checked_destination)
+                && digest(&record.destination)
+                && digest(&record.body_sha256)
+                && record.bindings.len() <= LIMITS.stores
                 && record.bindings.iter().all(|(key, binding)| {
                     key.len() == 16
-                        && key.bytes().all(|b| b.is_ascii_hexdigit())
-                        && !binding.repository_hash.is_empty()
-                        && binding.repository_hash.len() <= 128
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        && sha256_hex_shape(&binding.repository_hash)
                 });
             valid.then_some(record)
         };
         read().unwrap_or_default()
     }
 
-    fn save(&self, path: &Path) {
+    /// Writes the record and reads it back: false when it did not land.
+    fn save(&self, path: &Path) -> bool {
         write_json_atomic(path, self, JsonCacheKind::ContextFootprint);
-    }
-
-    fn within(&self, window: Duration, now: SystemTime) -> bool {
-        [&self.posted_at, &self.attempted_at]
-            .into_iter()
-            .any(|at| recent(at.as_deref(), window, now))
-    }
-
-    fn posted_within(&self, window: Duration, now: SystemTime) -> bool {
-        recent(self.posted_at.as_deref(), window, now)
+        Self::load(path) == *self
     }
 }
 

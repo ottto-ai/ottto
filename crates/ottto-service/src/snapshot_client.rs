@@ -2906,15 +2906,14 @@ impl SnapshotApiClient {
     }
 
     /// Upload one `agent_memory_inventory.v1` body (Claude relay token).
-    pub fn upload_agent_memory_inventory(
-        &self,
-        relay_token: &str,
-        request: &Value,
-    ) -> Result<Value> {
+    /// `body` is the already encoded JSON request (the collector sizes and
+    /// digests it once).
+    pub fn upload_agent_memory_inventory(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
         let sent = relay_sent(
             relay_token,
             self.relay_token_post("/api/v1/agent-memory/inventory", relay_token)
-                .send_json(request),
+                .set("Content-Type", "application/json")
+                .send_bytes(body),
         );
         relay_token_upload_response(sent, "memory inventory")
     }

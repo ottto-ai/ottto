@@ -1,4 +1,7 @@
-use super::scan::{claude_project_folder, RootSpec, LIMITS};
+use super::scan::{
+    checked, claude_project_folder, parse_frontmatter, sensitive_text, Frontmatter, Limits,
+    RootSpec, LIMITS,
+};
 use super::wire::*;
 use super::*;
 use crate::snapshot_client::{config_upload_backend, decode_activity_hint};
@@ -207,13 +210,7 @@ fn note(memory: &Path, file: &str, frontmatter: &str) {
 }
 
 fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
-    let scan = scan::scan(
-        specs,
-        &tree.home,
-        names_on,
-        &LIMITS,
-        &tree.base.join("managed.json"),
-    );
+    let scan = scan::scan(specs, &tree.home, &LIMITS, &tree.base.join("managed.json"));
     let salt = store_salt(SECRET);
     let keys: Vec<String> = scan
         .stores
@@ -369,7 +366,8 @@ fn outside_home_root_sends_a_null_path() {
 }
 
 /// [behaviour] An unreadable root and a missing root are listed in
-/// `coverage.skipped` and send no stores; the readable root still does.
+/// `coverage.skipped` and send no stores; the readable root still does. A
+/// missing root sends no path (its real location is unproven).
 #[test]
 fn unreadable_and_missing_roots_are_skipped_with_a_reason() {
     use std::os::unix::fs::PermissionsExt;
@@ -399,7 +397,7 @@ fn unreadable_and_missing_roots_are_skipped_with_a_reason() {
             },
             Skipped {
                 root_id: SLOT_B.to_string(),
-                path: Some("~/gone".to_string()),
+                path: None,
                 reason: SkipReason::Missing,
             },
         ]
@@ -449,7 +447,18 @@ fn note_rows_respect_the_row_cap_and_the_body_budget() {
                 .collect()
         })
         .collect();
-    fill_notes(&mut body, rows, BODY_BUDGET_BYTES).unwrap();
+    let mut offered = [0usize; 3];
+    fill_notes(&mut body, BODY_BUDGET_BYTES, |position, take| {
+        for row in rows[position].iter().cloned() {
+            offered[position] += 1;
+            if !take(row) {
+                break;
+            }
+        }
+        false
+    })
+    .unwrap();
+    assert_eq!(offered[2], 0, "no row is produced once the budget is full");
     let size = encoded_len(&body).unwrap();
     assert!(size <= BODY_BUDGET_BYTES, "{size}");
     assert!(size > BODY_BUDGET_BYTES - 1_000, "the budget is filled");
@@ -464,16 +473,19 @@ fn note_rows_respect_the_row_cap_and_the_body_budget() {
 
     let mut small = fixture_body(true);
     small.stores = vec![empty_store("00".repeat(8), 2)];
-    let rows = vec![vec![
-        row("a.md".to_string(), 10),
-        row("b.md".to_string(), 10),
-    ]];
-    fill_notes(&mut small, rows, BODY_BUDGET_BYTES).unwrap();
+    let rows = [row("a.md".to_string(), 10), row("b.md".to_string(), 10)];
+    fill_notes(&mut small, BODY_BUDGET_BYTES, |_, take| {
+        for row in rows.iter().cloned() {
+            take(row);
+        }
+        false
+    })
+    .unwrap();
     assert!(
         !small.stores[0].notes_truncated,
         "a store that fits is not flagged"
     );
-    assert!(fill_notes(&mut fixture_body(true), Vec::new(), 100).is_err());
+    assert!(fill_notes(&mut fixture_body(true), 100, |_, _| false).is_err());
 }
 
 fn hint(names: bool, contract: bool) -> ActivityHintResponse {
@@ -498,31 +510,50 @@ fn pass_once(
     now: SystemTime,
     accept: bool,
 ) -> (Outcome, Option<Value>) {
-    let specs: Vec<RootSpec> = specs
-        .iter()
-        .map(|root| RootSpec {
-            root_id: root.root_id.clone(),
-            kind: root.kind,
-            dir: root.dir.clone(),
-            account_identifier_hash: root.account_identifier_hash.clone(),
-            organization_identifier_hash: root.organization_identifier_hash.clone(),
-        })
-        .collect();
-    let (client, server) = if accept {
-        let (client, server) = config_upload_backend(ACCEPTED);
-        (client, Some(server))
-    } else {
-        (
+    pass_with(
+        tree,
+        hint,
+        specs,
+        cwds,
+        now,
+        accept.then_some(ACCEPTED),
+        &|| true,
+    )
+}
+
+/// One `run`; `response` is the stub receiver's one answer (None: any
+/// upload panics); `eligible` stands for the local switches.
+fn pass_with(
+    tree: &Tree,
+    hint: &ActivityHintResponse,
+    specs: &[RootSpec],
+    cwds: BTreeMap<String, SystemTime>,
+    now: SystemTime,
+    response: Option<&'static str>,
+    eligible: &dyn Fn() -> bool,
+) -> (Outcome, Option<Value>) {
+    let specs: Vec<RootSpec> = specs.iter().map(copy_spec).collect();
+    let (client, server) = match response {
+        Some(body) => {
+            let (client, server) = config_upload_backend(body);
+            (client, Some(server))
+        }
+        None => (
             SnapshotApiClient::new("http://127.0.0.1:9".to_string()),
             None,
-        )
+        ),
     };
     let mint_ok = || -> Result<String> { Ok("synthetic-relay".to_string()) };
     let mint_never = || -> Result<String> { panic!("no upload expected") };
-    let mint: &dyn Fn() -> Result<String> = if accept { &mint_ok } else { &mint_never };
+    let mint: &dyn Fn() -> Result<String> = if server.is_some() {
+        &mint_ok
+    } else {
+        &mint_never
+    };
     let pass = Pass {
         client: &client,
         mint_relay_token: mint,
+        eligible,
         support_dir: &tree.support,
         identity: "synthetic-destination",
         home: &tree.home,
@@ -538,16 +569,28 @@ fn pass_once(
         now,
         &tree.base.join("managed.json"),
     );
-    let request = server.map(|server| {
-        let request = server.join().unwrap();
-        assert!(request.starts_with("POST /api/v1/agent-memory/inventory "));
-        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
-        serde_json::from_str(body).unwrap()
-    });
+    let request = server.map(|server| request_body(server.join().unwrap()));
     (outcome, request)
 }
 
+fn copy_spec(root: &RootSpec) -> RootSpec {
+    RootSpec {
+        root_id: root.root_id.clone(),
+        kind: root.kind,
+        dir: root.dir.clone(),
+        account_identifier_hash: root.account_identifier_hash.clone(),
+        organization_identifier_hash: root.organization_identifier_hash.clone(),
+    }
+}
+
+fn request_body(request: String) -> Value {
+    assert!(request.starts_with("POST /api/v1/agent-memory/inventory "));
+    let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+    serde_json::from_str(body).unwrap()
+}
+
 const HOUR: Duration = Duration::from_secs(60 * 60);
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// [behaviour] Uploads on change at most every 6 hours, never when nothing
 /// changed, and re-posts an unchanged body after 7 days.
@@ -570,9 +613,14 @@ fn uploads_on_change_at_most_every_six_hours_and_reposts_weekly() {
         "ceiling"
     );
     assert_eq!(once(t0 + 7 * HOUR, false).0.status, "unchanged");
+    assert_eq!(
+        once(t0 + 7 * HOUR + 30 * MINUTE, false).0.status,
+        "ceiling",
+        "an unchanged scan also holds the ceiling (30-minute retries, restarts)"
+    );
 
     note(&memory, "project_new.md", "name: new");
-    let t1 = t0 + 7 * HOUR + Duration::from_secs(60);
+    let t1 = t0 + 13 * HOUR + MINUTE;
     let (outcome, request) = once(t1, true);
     assert_eq!(outcome.status, "uploaded");
     assert_eq!(request.unwrap()["stores"][0]["note_count"], 6);
@@ -590,6 +638,72 @@ fn uploads_on_change_at_most_every_six_hours_and_reposts_weekly() {
         "uploaded",
         "weekly re-post"
     );
+}
+
+/// [behaviour] A refused (`older_scan`) or failed upload holds the ceiling
+/// but settles nothing: the next pass offers the body again.
+#[test]
+fn refusals_hold_the_ceiling_without_settling_the_body() {
+    let tree = Tree::new("refused");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let older = r#"{"accepted":false,"reason":"older_scan"}"#;
+    let with =
+        |now, response| pass_with(&tree, &on, &specs, BTreeMap::new(), now, response, &|| true).0;
+    assert_eq!(with(t0, Some(older)).status, "older_scan");
+    let record = Record::load(&record_path(&tree.support));
+    assert!(record.body_sha256.is_empty() && record.posted_at.is_none());
+    assert_eq!(with(t0 + MINUTE, None).status, "ceiling");
+    let refused = r#"{"accepted":false,"reason":"invalid"}"#;
+    assert_eq!(with(t0 + 7 * HOUR, Some(refused)).status, "not_accepted");
+    assert_eq!(with(t0 + 7 * HOUR + MINUTE, None).status, "ceiling");
+    assert_eq!(with(t0 + 14 * HOUR, Some(ACCEPTED)).status, "uploaded");
+    assert_eq!(with(t0 + 21 * HOUR, None).status, "unchanged");
+}
+
+/// [behaviour] Turning a local switch off during the pass stops it: before
+/// the scan nothing is read or written; before the upload nothing is sent.
+#[test]
+fn a_pause_during_the_pass_sends_nothing() {
+    let tree = Tree::new("pause");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, _) = pass_with(&tree, &on, &specs, BTreeMap::new(), now, None, &|| false);
+    assert_eq!(outcome.status, "paused");
+    assert!(!record_path(&tree.support).exists());
+
+    let checks = std::cell::Cell::new(0);
+    let first_only = || {
+        checks.set(checks.get() + 1);
+        checks.get() == 1
+    };
+    let (outcome, _) = pass_with(&tree, &on, &specs, BTreeMap::new(), now, None, &first_only);
+    assert_eq!(outcome.status, "paused");
+    assert_eq!(checks.get(), 2, "checked again before the upload");
+}
+
+/// [behaviour] Without a record that lands, no pass scans or uploads.
+#[test]
+fn an_unwritable_state_folder_skips_the_pass() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = Tree::new("unwritable");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    fs::set_permissions(&tree.support, fs::Permissions::from_mode(0o500)).unwrap();
+    let (outcome, _) = pass_once(
+        &tree,
+        &hint(true, true),
+        &specs,
+        BTreeMap::new(),
+        SystemTime::now(),
+        false,
+    );
+    fs::set_permissions(&tree.support, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(outcome.status, "record_unwritable");
 }
 
 /// [behaviour] The hint gate: without the exact contract nothing is scanned,
@@ -612,7 +726,7 @@ fn no_contract_in_the_hint_sends_nothing() {
 }
 
 /// [behaviour] A corrupt or missing record only costs one scan and upload;
-/// turning names off is sent at the next pass despite the ceiling.
+/// turning names off is sent at the next pass despite the ceiling, once.
 #[test]
 fn corrupt_record_rescans_once_and_names_off_skips_the_ceiling() {
     let tree = Tree::new("record");
@@ -643,18 +757,32 @@ fn corrupt_record_rescans_once_and_names_off_skips_the_ceiling() {
     );
     assert_eq!(outcome.status, "uploaded");
     assert_eq!(request.unwrap()["names_withheld"], true);
+    assert_eq!(
+        pass_once(
+            &tree,
+            &hint(false, true),
+            &specs,
+            BTreeMap::new(),
+            later + MINUTE,
+            false
+        )
+        .0
+        .status,
+        "ceiling",
+        "one immediate pass only"
+    );
 
     let mut oversized = Record::default();
     for n in 0..=LIMITS.stores {
         oversized.bindings.insert(
             format!("{n:016x}"),
             LedgerBinding {
-                repository_hash: "r".repeat(64),
+                repository_hash: "a".repeat(64),
                 display_name: None,
             },
         );
     }
-    oversized.save(&path);
+    assert!(!oversized.save(&path), "a record over the cap never lands");
     assert!(
         Record::load(&path).bindings.is_empty(),
         "over the cap reads as empty"
@@ -675,7 +803,8 @@ fn run_git(repo: &Path, args: &[&str]) {
 
 /// [behaviour] A store binds to its repository from recent cwd evidence; the
 /// record keeps the binding through a restart (no cwds) so nothing is
-/// re-sent, and forgetting the folder drops its stores and record entries.
+/// re-sent; names off keeps the hash only; forgetting the folder drops its
+/// stores and record entries.
 #[test]
 fn bindings_survive_a_restart_and_forgotten_roots_are_pruned() {
     let tree = Tree::new("binding");
@@ -721,6 +850,26 @@ fn bindings_survive_a_restart_and_forgotten_roots_are_pruned() {
         "the kept binding keeps the body"
     );
 
+    // Names off: the store keeps its repository hash, and no folder name is
+    // sent or kept.
+    let (outcome, request) = pass_once(
+        &tree,
+        &hint(false, true),
+        &specs,
+        BTreeMap::new(),
+        restarted + MINUTE,
+        true,
+    );
+    assert_eq!(outcome.status, "uploaded");
+    let repository = &request.unwrap()["stores"][0]["repository"];
+    assert_eq!(repository["workspace_hash"], expected);
+    assert!(repository.get("display_name").is_none());
+    let kept = Record::load(&record_path(&tree.support));
+    assert!(kept
+        .bindings
+        .values()
+        .all(|binding| binding.display_name.is_none()));
+
     let forgotten = restarted + 7 * HOUR;
     let (outcome, request) = pass_once(&tree, &on, &specs[..1], BTreeMap::new(), forgotten, true);
     assert_eq!(outcome.status, "uploaded");
@@ -742,8 +891,10 @@ fn project_folder_names_follow_claude_code() {
     );
 }
 
-/// [behaviour] Resident memory: a pass over a large tree peaks well under
-/// 4 MiB of heap on its thread and keeps nothing once it returns.
+/// [behaviour] Resident memory: a whole pass (record, scan, binding, body,
+/// upload) over a tree that fills the body budget and crosses the store cap
+/// peaks well under 4 MiB of heap on its thread and keeps nothing once it
+/// returns; note heads are read only for rows that fit.
 #[test]
 fn a_large_scan_is_bounded_and_keeps_nothing() {
     let tree = Tree::new("memory");
@@ -761,19 +912,249 @@ fn a_large_scan_is_bounded_and_keeps_nothing() {
             );
         }
     }
-    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let crowded = tree.home.join("crowded");
+    for store in 0..LIMITS.stores {
+        note(
+            &tree.store(&crowded, &format!("-x-many-{store:03}")),
+            "a.md",
+            "name: a",
+        );
+    }
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::CustomEnv, &crowded),
+    ];
+    let on = hint(true, true);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     // Process-wide statics the text checks build once are not the pass's.
     drop(body_of(&tree, &specs, true));
-    let (size, stats) = crate::retry_allocation_probe::measure(|| {
-        let body = body_of(&tree, &specs, true);
-        assert!(body.stores.iter().all(|store| store.notes_truncated));
-        encoded_len(&body).unwrap()
+    let (client, server) = config_upload_backend(ACCEPTED);
+    let mint = || -> Result<String> { Ok("synthetic-relay".to_string()) };
+    let pass = Pass {
+        client: &client,
+        mint_relay_token: &mint,
+        eligible: &|| true,
+        support_dir: &tree.support,
+        identity: "synthetic-destination",
+        home: &tree.home,
+        machine_id: "machine-a",
+        device_secret: SECRET,
+        hint: &on,
+        policy: SnapshotUploadPolicy::from_hint(&on),
+    };
+    let managed = tree.base.join("managed.json");
+    let (outcome, stats) = crate::retry_allocation_probe::measure(|| {
+        let specs: Vec<RootSpec> = specs.iter().map(copy_spec).collect();
+        run(&pass, || Ok(specs), BTreeMap::new, now, &managed)
     });
-    assert!(size <= BODY_BUDGET_BYTES);
+    assert_eq!(outcome.status, "uploaded");
+    let body = request_body(server.join().unwrap());
+    assert!(serde_json::to_vec(&body).unwrap().len() <= BODY_BUDGET_BYTES);
+    assert_eq!(body["coverage"]["skipped"][0]["reason"], "too_many_stores");
+    assert_eq!(body["stores"].as_array().unwrap().len(), 2);
+    let listed: usize = body["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|store| {
+            assert_eq!(store["notes_truncated"], true);
+            store["notes"].as_array().unwrap().len()
+        })
+        .sum();
+    assert!(
+        listed < 2 * MAX_NOTE_ROWS_PER_STORE,
+        "the budget stops the rows"
+    );
     assert!(
         stats.requested_peak < 4 * 1024 * 1024,
         "peak {}",
         stats.requested_peak
     );
     assert!(stats.requested_live <= 0, "live {}", stats.requested_live);
+}
+
+/// [contract] A body scanned from a synthetic tree has the fixture's shape:
+/// one store shared by two roots through a linked folder, a linked note
+/// neither counted nor listed, and a store linked outside home skipping its
+/// root.
+#[test]
+fn a_scanned_tree_matches_the_contract_shape() {
+    use std::os::unix::fs::symlink;
+    let tree = Tree::new("shape");
+    let memory = populated(&tree);
+    symlink(tree.base.join("managed.json"), memory.join("linked.md")).unwrap();
+    fs::write(tree.base.join("managed.json"), "{}").unwrap();
+    let slot = tree.home.join("slot");
+    fs::create_dir_all(slot.join("projects").join("-home-me-repo")).unwrap();
+    symlink(
+        &memory,
+        slot.join("projects").join("-home-me-repo").join("memory"),
+    )
+    .unwrap();
+    let escaped = tree.home.join("escaped");
+    let outside = tree.outside.join("memory");
+    fs::create_dir_all(&outside).unwrap();
+    note(&outside, "a.md", "name: a");
+    fs::create_dir_all(escaped.join("projects").join("-x")).unwrap();
+    symlink(&outside, escaped.join("projects").join("-x").join("memory")).unwrap();
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_B, RootKind::CustomEnv, &slot),
+        spec(SLOT_A, RootKind::OtttoSlot, &escaped),
+    ];
+    let body = body_of(&tree, &specs, true);
+    assert_eq!(body.stores.len(), 1);
+    let store = &body.stores[0];
+    assert_eq!(
+        store.root_ids,
+        vec!["default".to_string(), SLOT_B.to_string()]
+    );
+    assert_eq!(store.note_count, 5, "the linked note is not counted");
+    assert!(store.notes.iter().all(|row| row.file != "linked.md"));
+    assert_eq!(
+        body.coverage.skipped,
+        vec![Skipped {
+            root_id: SLOT_A.to_string(),
+            path: Some("~/escaped".to_string()),
+            reason: SkipReason::UnsupportedPath,
+        }]
+    );
+    let keys = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let scanned = serde_json::to_value(&body).unwrap();
+    let fixture: Value = serde_json::from_str(NAMES_ON_FIXTURE).unwrap();
+    assert_eq!(keys(&scanned), keys(&fixture));
+    assert_eq!(keys(&scanned["coverage"]), keys(&fixture["coverage"]));
+    assert_eq!(
+        keys(&scanned["config_roots"][0]),
+        keys(&fixture["config_roots"][0])
+    );
+    let mut store_keys = keys(&scanned["stores"][0]);
+    store_keys.push("repository".to_string());
+    store_keys.sort();
+    assert_eq!(store_keys, keys(&fixture["stores"][0]));
+    assert_eq!(
+        keys(&scanned["stores"][0]["index"]),
+        keys(&fixture["stores"][0]["index"])
+    );
+}
+
+/// [behaviour] Store and listing bounds skip the root that crosses them
+/// whole; which stores are kept does not depend on listing order.
+#[test]
+fn store_and_listing_bounds_skip_the_crossing_root() {
+    let tree = Tree::new("bounds");
+    let first = tree.home.join("first");
+    let second = tree.home.join("second");
+    for name in ["-c", "-a", "-b"] {
+        note(&tree.store(&first, name), "a.md", "name: a");
+    }
+    note(&tree.store(&second, "-d"), "a.md", "name: a");
+    let specs = [
+        spec("default", RootKind::Default, &first),
+        spec(SLOT_A, RootKind::CustomEnv, &second),
+    ];
+    let small = Limits {
+        entries_per_folder: 10,
+        stores: 3,
+        head_bytes: 64,
+    };
+    let managed = tree.base.join("managed.json");
+    let scanned = scan::scan(&specs, &tree.home, &small, &managed);
+    assert_eq!(scanned.stores.len(), 3);
+    assert_eq!(scanned.roots[1].skipped, Some(SkipReason::TooManyStores));
+    let tiny = Limits {
+        entries_per_folder: 2,
+        ..small
+    };
+    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed);
+    assert_eq!(scanned.roots[0].skipped, Some(SkipReason::TooManyEntries));
+    assert_eq!(scanned.roots[1].skipped, None);
+    assert_eq!(scanned.stores.len(), 1);
+}
+
+/// [privacy] Free text with a path, URL, email address or credential is
+/// dropped whole; ordinary text is kept.
+#[test]
+fn free_text_drops_paths_urls_emails_and_credentials() {
+    for sensitive in [
+        "creds in ~/work/acme-client/.env",
+        "see /Volumes/Clients/acme",
+        "under /private/var/db",
+        r"C:\Users\me",
+        "ask jane.doe@customer.example",
+        "board at https://grafana.internal/d/abc",
+        "staging key sk-ant-api03-abcdefghijklmnop",
+        "token ghp_abcdefghijklmnopqrstuvwxyz0123",
+        "AKIAABCDEFGHIJKLMNOP",
+        "xoxb-1234567890-abcdefghijkl",
+        "id 3f1e2d4c5b6a79880716253443526170819a8b7c",
+    ] {
+        assert!(sensitive_text(sensitive), "{sensitive}");
+        assert_eq!(checked(sensitive, 200), None, "{sensitive}");
+    }
+    for plain in [
+        "Prefer short answers",
+        "use and/or when unsure",
+        "release notes for v0.1.276 (2026-12-07)",
+        "call /context before asking",
+        "feedback_2026-12-07_landing-review",
+        "asia-pacific-region rollout",
+    ] {
+        assert!(!sensitive_text(plain), "{plain}");
+        assert_eq!(checked(plain, 200).as_deref(), Some(plain));
+    }
+}
+
+/// [privacy] Only a closed, simple frontmatter mapping is read: prose
+/// between two rules, a block cut by the head and a bad escape send nothing.
+#[test]
+fn frontmatter_must_be_a_closed_simple_mapping() {
+    let parse = |text: &str, whole| parse_frontmatter(text.as_bytes(), whole);
+    let good = parse(
+        "---\nname: style # temp\ndescription: 'it''s short'\nmetadata:\n  type: feedback\n---\nbody\n",
+        true,
+    );
+    assert_eq!(
+        good,
+        Frontmatter {
+            name: Some("style".to_string()),
+            description: Some("it's short".to_string()),
+            note_type: Some(NoteType::Feedback),
+        }
+    );
+    assert_eq!(
+        parse("---\nSome prose here.\nname: leaked line\n---\n", true),
+        Frontmatter::default(),
+        "prose between rules is not frontmatter"
+    );
+    assert_eq!(
+        parse("---\nname: cut\n---", false),
+        Frontmatter::default(),
+        "a closing line the head cut is not a close"
+    );
+    assert_eq!(
+        parse("---\nname: whole\n---", true).name.as_deref(),
+        Some("whole"),
+        "the end of the file closes it"
+    );
+    assert_eq!(
+        parse("---\nname: \"a\\nb\"\ndescription: \"open\n---\n", true),
+        Frontmatter::default(),
+        "a bad escape or an open quote sends nothing"
+    );
+    assert_eq!(
+        parse(
+            "---\nname: wraps\n  onto two lines\ntype: user\n---\n",
+            true
+        ),
+        Frontmatter {
+            note_type: Some(NoteType::User),
+            ..Frontmatter::default()
+        },
+        "a continued value is not single-line"
+    );
 }

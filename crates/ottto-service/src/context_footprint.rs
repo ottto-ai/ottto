@@ -426,10 +426,18 @@ fn harvest_source(
                 projection,
             );
             // The auto memory inventory needs a fresh hint (its contract gate).
+            // The local switches may have changed during the probes.
+            let eligible = || {
+                !local_harvest_disabled(support_dir)
+                    && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
+                        .into_iter()
+                        .any(|source| matches!(source, SnapshotSource::ClaudeCode))
+            };
             let memory = memory_inventory::harvest(
                 &memory_inventory::Pass {
                     client,
                     mint_relay_token: &mint,
+                    eligible: &eligible,
                     support_dir,
                     identity: &identity,
                     home,

@@ -431,21 +431,23 @@ asks for it and the context read above is not turned off, at most every six
 hours the daemon lists the auto memory folders (`projects/*/memory`) in
 `~/.claude` and in every Claude account folder registered with Ottto. It reads
 file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
-is on, the first 4 KiB of each note for its frontmatter `name`, `description`
+is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
 and `type`. It never starts `claude` and never reads sign-in files. Per config
 folder it uploads its home-relative path (none outside your home folder), its
 auto memory setting and the hashed account identifiers Ottto already verified
 for it; per memory folder, the note count, total size, `MEMORY.md` counts, a
 repository hash when a recent session shows which repository the folder belongs
-to and, while Readable labels is on, the repository folder name and each note's
+to and, while Readable labels is explicitly on, the repository folder name and each note's
 file name, name (up to 128 characters), description (up to 200), type, size and
 day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
 off it sends counts, hashes and a folder id salted per Mac only. Note text,
 project folder names and memory folder paths never leave the Mac, and a value
-that looks like a path or a token is not sent. It uploads when the result
+that looks like a path, a link, an email address or a credential is not sent. A
+memory folder reached through a link is read only inside your home folder and
+on a local disk, and linked note files are not read. It uploads when the result
 changes and an unchanged result at most weekly.
-`<support>/context_footprint/memory_inventory.json` keeps the last upload's
-digest and times and each memory folder's last repository hash (and folder name
+`<support>/context_footprint/memory_inventory.json` keeps when the last scan ran,
+the last upload's digest and time and each memory folder's last repository hash (and folder name
 while Readable labels is on); uninstall deletes it. The context read's
 opt-outs above turn this off too.
 

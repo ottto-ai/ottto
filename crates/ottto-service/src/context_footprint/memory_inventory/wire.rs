@@ -6,7 +6,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
-/// One serialized budget per upload (Ron, 2026-12-05).
+/// One serialized budget per upload.
 pub(super) const BODY_BUDGET_BYTES: usize = 1024 * 1024;
 /// The receiver's bound on listed notes per store; `note_count` stays exact.
 pub(super) const MAX_NOTE_ROWS_PER_STORE: usize = 2_000;
@@ -166,14 +166,16 @@ pub(super) struct NoteRow {
 }
 
 /// Adds note rows in a fixed order (stores in body order, each store's rows
-/// as given) until the next row would push the serialized body past `budget`
-/// or a store holds [`MAX_NOTE_ROWS_PER_STORE`] rows. Every store left with
-/// unlisted rows is marked `notes_truncated`. `rows[i]` belongs to
-/// `body.stores[i]`. Fails only when the summaries alone exceed the budget.
+/// as `list` offers them) until the next row would push the serialized body
+/// past `budget` or a store holds [`MAX_NOTE_ROWS_PER_STORE`] rows; `list(i,
+/// take)` offers `body.stores[i]`'s rows and returns true when it left some
+/// out. Rows are produced only while they fit, so nothing past the budget is
+/// read. Every store left with unlisted notes is marked `notes_truncated`.
+/// Fails only when the summaries alone exceed the budget.
 pub(super) fn fill_notes(
     body: &mut Inventory,
-    rows: Vec<Vec<NoteRow>>,
     budget: usize,
+    mut list: impl FnMut(usize, &mut dyn FnMut(NoteRow) -> bool) -> bool,
 ) -> Result<()> {
     let mut size = encoded_len(body)?;
     if size > budget {
@@ -182,21 +184,30 @@ pub(super) fn fill_notes(
         ));
     }
     let mut full = false;
-    for (store, candidates) in body.stores.iter_mut().zip(rows) {
-        for row in candidates {
-            if full || store.notes.len() >= MAX_NOTE_ROWS_PER_STORE {
-                store.notes_truncated = true;
-                break;
+    for (position, store) in body.stores.iter_mut().enumerate() {
+        if full {
+            store.notes_truncated |= store.note_count > 0;
+            continue;
+        }
+        let mut stopped = false;
+        let left_out = list(position, &mut |row| {
+            if store.notes.len() >= MAX_NOTE_ROWS_PER_STORE {
+                stopped = true;
+                return false;
             }
-            let added = encoded_len(&row)? + usize::from(!store.notes.is_empty());
-            if size + added > budget {
+            let added = encoded_len(&row)
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::from(!store.notes.is_empty()));
+            if size.saturating_add(added) > budget {
                 full = true;
-                store.notes_truncated = true;
-                break;
+                stopped = true;
+                return false;
             }
             size += added;
             store.notes.push(row);
-        }
+            true
+        });
+        store.notes_truncated |= left_out || stopped;
     }
     Ok(())
 }
@@ -221,14 +232,32 @@ impl std::io::Write for ByteCounter {
 }
 
 /// SHA-256 of the body as sent, without `scanned_at`: an unchanged scan has
-/// an unchanged digest.
-pub(super) fn digest(body: &Inventory) -> Result<String> {
-    let mut value =
-        serde_json::to_value(body).map_err(|error| anyhow!("encode memory inventory: {error}"))?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("scanned_at");
+/// an unchanged digest. Streamed: no second copy of the body is built.
+pub(super) fn digest(body: &mut Inventory) -> Result<String> {
+    let scanned_at = std::mem::take(&mut body.scanned_at);
+    let mut hasher = HashWriter(Sha256::new());
+    let written = serde_json::to_writer(&mut hasher, &*body);
+    body.scanned_at = scanned_at;
+    written.map_err(|error| anyhow!("encode memory inventory: {error}"))?;
+    Ok(format!("{:x}", hasher.0.finalize()))
+}
+
+/// The body as sent, in one exactly sized buffer.
+pub(super) fn encode(body: &Inventory) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(encoded_len(body)?);
+    serde_json::to_writer(&mut bytes, body)
+        .map_err(|error| anyhow!("encode memory inventory: {error}"))?;
+    Ok(bytes)
+}
+
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
     }
-    let bytes =
-        serde_json::to_vec(&value).map_err(|error| anyhow!("encode memory inventory: {error}"))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
