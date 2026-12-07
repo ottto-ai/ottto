@@ -719,7 +719,7 @@ fn finish_append(
     assert!(settled(&grown, body));
     let placed = server.placement.lock().unwrap().clone();
     drop(grown);
-    home.cold_restart();
+    home.restart();
     let quiet = home.cycle(server, recording);
     assert!(quiet.finish.is_ok(), "{:?}", quiet.finish);
     assert!(quiet.finalized.is_empty());
@@ -766,6 +766,8 @@ impl line_restart::Transcript {
 
         // Independent destination ledgers read the same physical object. Both
         // commit the prefix before the single append that both readers observe.
+        // The control then forgets its graph and continuation, keeping its
+        // ledger, so it reads prefix and append with one Full.
         let full = {
             let recording = Recording::start();
             let server = OracleServer::new(source, recording.handle());
@@ -781,14 +783,8 @@ impl line_restart::Transcript {
             let (full_a, reference) = captured_offer(&prior, source, &server);
             line_restart::assert_offer(&full_a, &reference, false);
             line_restart::assert_same_offer(&full_a, &continued_a);
+            control.restore_pre_cycle_index(&prior);
             let prior = Settles::of(prior);
-            control.cold_restart();
-            let saved = ScanIndex::load(&control.index_path()).unwrap();
-            crate::snapshots::e2_pipeline_scan_fixture::forget_continuations_for_test(
-                &control.daemon.transcript_cache,
-                &saved,
-            );
-            drop(saved);
             let mut file = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&path)
