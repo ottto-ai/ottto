@@ -2,7 +2,7 @@
 //! `freshness_alarm` is each source's persisted per-file debt (`freshness_debt`) under
 //! `debt`, aggregated at each root walk's end, so it survives restarts.
 use crate::snapshots::upload::freshness_debt::{Report, Walk};
-use crate::snapshots::SnapshotSource;
+use crate::snapshots::{PerSource, SnapshotSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(in crate::snapshots) const ALARM_AFTER: u64 = 6 * 60 * 60;
@@ -24,7 +24,7 @@ impl WalkFold {
     };
 
     pub(in crate::snapshots) fn resume(source: SnapshotSource) -> Self {
-        with_walks(|walks| std::mem::replace(&mut walks.folds[source as usize], Self::EMPTY))
+        with_walks(|walks| std::mem::replace(&mut walks.folds[source.slot()], Self::EMPTY))
     }
 
     /// An authority-terminal file with debt has real unuploaded growth that no
@@ -45,13 +45,13 @@ impl WalkFold {
         if walk_ended {
             let roster = self.debt.complete_roster().map(std::sync::Arc::new);
             with_walks(|walks| {
-                walks.last[source as usize] = debt;
-                walks.backlog_ran[source as usize] = false;
-                walks.roster[source as usize] = roster;
+                walks.last[source.slot()] = debt;
+                walks.backlog_ran[source.slot()] = false;
+                walks.roster[source.slot()] = roster;
             });
             emit(source, &self, "walk", debt.as_ref());
         } else {
-            with_walks(|walks| walks.folds[source as usize] = self);
+            with_walks(|walks| walks.folds[source.slot()] = self);
         }
     }
 }
@@ -62,17 +62,17 @@ impl WalkFold {
 /// `usage_identical` is not walk state: it lives for the process, one note
 /// per entity (see `note_usage_identical`).
 struct Walks {
-    folds: [WalkFold; 3],
-    last: [Option<Report>; 3],
-    roster: [Option<std::sync::Arc<BTreeSet<String>>>; 3],
-    backlog_ran: [bool; 3],
+    folds: PerSource<WalkFold>,
+    last: PerSource<Option<Report>>,
+    roster: PerSource<Option<std::sync::Arc<BTreeSet<String>>>>,
+    backlog_ran: PerSource<bool>,
     usage_identical: BTreeMap<String, UsageIdentical>,
 }
 const NO_WALKS: Walks = Walks {
-    folds: [WalkFold::EMPTY; 3],
-    last: [None; 3],
-    roster: [None, None, None],
-    backlog_ran: [false; 3],
+    folds: [WalkFold::EMPTY; SnapshotSource::COUNT],
+    last: [None; SnapshotSource::COUNT],
+    roster: [const { None }; SnapshotSource::COUNT],
+    backlog_ran: [false; SnapshotSource::COUNT],
     usage_identical: BTreeMap::new(),
 };
 
@@ -133,8 +133,8 @@ pub(in crate::snapshots) fn index_current_since_start(
     source: SnapshotSource,
 ) -> Option<(std::sync::Arc<BTreeSet<String>>, bool)> {
     with_walks(|walks| {
-        let roster = walks.roster[source as usize].clone()?;
-        let backlog = !std::mem::replace(&mut walks.backlog_ran[source as usize], true);
+        let roster = walks.roster[source.slot()].clone()?;
+        let backlog = !std::mem::replace(&mut walks.backlog_ran[source.slot()], true);
         Some((roster, backlog))
     })
 }
@@ -192,7 +192,7 @@ fn emit(source: SnapshotSource, fold: &WalkFold, basis: &'static str, debt: Opti
 /// A failed pass may never reach the walk: its debt is this process's last
 /// walk aggregate, re-aged now; with none yet it is unknown, never fresh.
 pub(crate) fn report_failed_pass(source: SnapshotSource) {
-    let debt = with_walks(|walks| walks.last[source as usize]).unwrap_or(Report::UNAVAILABLE);
+    let debt = with_walks(|walks| walks.last[source.slot()]).unwrap_or(Report::UNAVAILABLE);
     emit(source, &WalkFold::EMPTY, "last_walk", Some(&debt));
 }
 

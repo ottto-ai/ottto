@@ -1,10 +1,11 @@
 //! Exact refusal revisions and counts-only owed observations.
 use super::*;
+use crate::snapshots::PerSource;
 use crate::upload_receipts::RejectedUsageReason;
 
 // Process/source lifetime: upload progress is reloaded on every preparation.
-pub(super) static HELD_PROBE_REARMED: [std::sync::atomic::AtomicBool; 3] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+pub(super) static HELD_PROBE_REARMED: PerSource<std::sync::atomic::AtomicBool> =
+    [const { std::sync::atomic::AtomicBool::new(false) }; SnapshotSource::COUNT];
 pub(super) fn rearm_held_probe_once(
     source: SnapshotSource,
     progress: &SnapshotUploadProgress,

@@ -33,7 +33,7 @@ const NO_COUNTS: Counts = Counts {
     max_line_buffer_bytes: 0,
 };
 thread_local! {
-    static PAGES: Cell<[Counts; 3]> = const { Cell::new([NO_COUNTS; 3]) };
+    static PAGES: Cell<PerSource<Counts>> = const { Cell::new([NO_COUNTS; SnapshotSource::COUNT]) };
     static SOURCE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 

@@ -137,7 +137,7 @@ fn source_collection_latches_the_effective_shed_deadline_at_the_setter() {
     }
     use ottto_protocol::SourceCollectionState::ServerBackoff;
     crate::scan_clock::with_clock(0, || {
-        for source in SNAPSHOT_SOURCES {
+        for source in SnapshotSource::ALL {
             let wall = "2026-11-15T10:00:00Z";
             defer_source_uploads(source, Duration::from_secs(600));
             assert!(

@@ -1074,7 +1074,7 @@ impl SnapshotBatchResponse {
         &mut self,
         request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
     ) {
-        let Some(source) = crate::snapshots::snapshot_source_from_api_slug(&request.source) else {
+        let Some(source) = SnapshotSource::from_api_slug(&request.source) else {
             return;
         };
         for reference in &self.conflict_entities {

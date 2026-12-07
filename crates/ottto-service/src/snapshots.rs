@@ -211,8 +211,6 @@ pub(crate) use sources::codex::mcp_version as codex_version;
 pub(crate) mod discovery_growth;
 #[cfg(test)]
 mod discovery_growth_tests;
-#[cfg(unix)]
-pub(crate) use scan::durable_sources;
 #[cfg(test)]
 pub(crate) mod e2_pipeline_scan_fixture;
 #[cfg(test)]
@@ -370,10 +368,11 @@ pub(crate) use wire::content_hash::{
     SNAPSHOT_BODY_WITNESS_ENVELOPE_TOOL_VERSION,
 };
 pub(crate) use wire::{
-    declares_usage_decrease_hold_ack, CLAUDE_ACCOUNT_WITHHELD_INCOMPLETE_REQUEST_EVIDENCE,
-    CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS, CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS,
-    MAX_SEMANTIC_ENVELOPE_BYTES, MAX_SESSION_ARTIFACT_VALUE_CHARS, MAX_SNAPSHOT_BATCH_WIRE_BYTES,
-    MAX_SNAPSHOT_ITEM_WIRE_BYTES, MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
+    declares_usage_decrease_hold_ack, PerSource,
+    CLAUDE_ACCOUNT_WITHHELD_INCOMPLETE_REQUEST_EVIDENCE, CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS,
+    CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS, MAX_SEMANTIC_ENVELOPE_BYTES,
+    MAX_SESSION_ARTIFACT_VALUE_CHARS, MAX_SNAPSHOT_BATCH_WIRE_BYTES, MAX_SNAPSHOT_ITEM_WIRE_BYTES,
+    MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
     SNAPSHOT_REVISION_V2_CONTRACT_VERSION, SNAPSHOT_SEMANTIC_CONTRACT_VERSION,
 };
 use wire::{
@@ -437,7 +436,6 @@ pub use upload::finalize::{
 };
 pub(crate) use upload::finalize::{
     prepare_codex_recovery_diagnostics, record_lineage_parentless_while_incomplete,
-    snapshot_source_from_api_slug,
 };
 
 #[cfg(test)]

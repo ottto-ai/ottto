@@ -326,7 +326,7 @@ pub(super) fn first_import_alone(
         )
     };
     importing(source)
-        && super::lane::SNAPSHOT_SOURCES
+        && SnapshotSource::ALL
             .into_iter()
             .filter(|other| *other != source && super::lane::source_granted(device, *other))
             .all(|other| !importing(other))

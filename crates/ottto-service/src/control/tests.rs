@@ -5242,11 +5242,11 @@ fn forget_installation_clears_identity_and_credentials_and_keeps_collected_state
     fs::create_dir_all(support_root.join("snapshots/destinations/old")).unwrap();
     seed_private_literal_canary(&support_root.join("snapshots"));
     for destination in ["old", "other"] {
-        for source in crate::snapshots::durable_sources::SOURCES {
+        for source in crate::snapshots::SnapshotSource::CLAUDE_FIRST {
             let index = support_root
                 .join("snapshots/destinations")
                 .join(destination)
-                .join(format!("{}-scan-index.json", source.snapshot.api_slug()));
+                .join(format!("{}-scan-index.json", source.api_slug()));
             let dir = crate::snapshots::state_v2::retired_record_dir(&index);
             fs::create_dir_all(&dir).unwrap();
             // Whole-tree forget cannot depend on inventory or body decoding.
@@ -5336,8 +5336,7 @@ fn forget_installation_clears_identity_and_credentials_and_keeps_collected_state
         support_root.join("mcp_inventory/disabled"),
         support_root.join("context_composition/disabled"),
     ];
-    for source in crate::snapshots::durable_sources::SOURCES {
-        let source = source.snapshot;
+    for source in crate::snapshots::SnapshotSource::CLAUDE_FIRST {
         kept.push(crate::active_sessions::active_session_cache_path(
             &support_root,
             source,

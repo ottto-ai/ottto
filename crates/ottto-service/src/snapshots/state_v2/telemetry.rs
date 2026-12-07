@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 /// A record's owner: a source, or `None` for work no source owns.
 type Owner = Option<SnapshotSource>;
 /// One record per source, then one for unowned work.
-const OWNERS: usize = SnapshotSource::ALL.len() + 1;
+const OWNERS: usize = SnapshotSource::COUNT + 1;
 fn slot(owner: Owner) -> usize {
     owner.map_or(OWNERS - 1, SnapshotSource::slot)
 }
@@ -592,9 +592,8 @@ pub(in super::super) fn retained_pass_end(index: &ScanIndex) {
     };
     let _route = runtime.routed();
     let owner = owner();
-    let Some(observation) = owner
-        .and_then(crate::snapshots::durable_sources::DurableSource::from_snapshot)
-        .and_then(|source| (source.properties().retained_heap)(index))
+    let Some(observation) =
+        owner.and_then(|source| crate::snapshots::tail_source::retained_heap(source, index))
     else {
         return;
     };
@@ -1780,13 +1779,7 @@ mod ops_tests {
             ClaudeRequestCensusRecord, ClaudeRequestCensusShape,
             CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE as BASE,
         };
-        use crate::snapshots::durable_sources::DurableSource;
-        let retained = |source: SnapshotSource, index: &ScanIndex| {
-            (DurableSource::from_snapshot(source)
-                .unwrap()
-                .properties()
-                .retained_heap)(index)
-        };
+        use crate::snapshots::tail_source::retained_heap as retained;
         for (hashes, alarm) in [(BASE / 4 * 3 - 1, false), (BASE / 4 * 3, true)] {
             let mut index = ScanIndex::default();
             index.claude_request_census.insert_for_test(
