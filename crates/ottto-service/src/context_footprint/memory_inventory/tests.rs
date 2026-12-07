@@ -1349,8 +1349,15 @@ fn a_large_scan_is_bounded_and_keeps_nothing() {
     ];
     let on = hint(true, true);
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    // Process-wide statics the text checks build once are not the pass's.
+    // Process-wide statics the text checks build once are not the pass's,
+    // nor those the run path builds once (record writes, the upload client,
+    // the source erasure turn): one small pass on another tree first.
     drop(body_of(&tree, &specs, true));
+    let warm = Tree::new("memory-warm");
+    populated(&warm);
+    let warm_specs = [spec("default", RootKind::Default, &warm.default_root())];
+    let (warmed, _) = pass_once(&warm, &on, &warm_specs, BTreeMap::new(), now, true);
+    assert_eq!(warmed.status, "uploaded");
     let (client, server) = config_upload_backend(ACCEPTED);
     let mint = || -> Result<String> { Ok("synthetic-relay".to_string()) };
     let pass = Pass {
