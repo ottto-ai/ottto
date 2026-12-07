@@ -732,6 +732,18 @@ fn finish_append(
         &quiet_route,
         quiet.quiet_anchor_window,
     );
+    // A cold reopen may re-read a header, but it never posts again.
+    drop(quiet);
+    home.cold_restart();
+    let cold = home.cycle(server, recording);
+    assert!(cold.finish.is_ok(), "{:?}", cold.finish);
+    assert!(cold.batches.is_empty(), "a cold reopen re-posts nothing");
+    assert!(cold.finalized.is_empty());
+    assert!(cold.acknowledged.is_empty());
+    assert!(settled(&cold, body));
+    assert_eq!(*server.placement.lock().unwrap(), placed);
+    assert_eq!(cold.consumed, 0, "cold reload reads no parser bytes");
+    drop(cold);
     route
 }
 
