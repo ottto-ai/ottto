@@ -38,6 +38,7 @@ pub(crate) use self::lane::source_paused;
 use self::lane::validate_snapshot_destination;
 #[cfg(test)]
 use self::lane::validate_snapshot_scan_authority;
+pub(crate) use self::lane::with_source_erasure_turn;
 #[cfg(test)]
 pub(crate) use self::lane::with_state_v2_progress_lock;
 pub(crate) use self::lane::with_state_v2_progress_owner;

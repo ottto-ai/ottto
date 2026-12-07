@@ -15,11 +15,11 @@ const NAMES_ON_FIXTURE: &str = include_str!(
 const NAMES_OFF_FIXTURE: &str = include_str!(
     "../../../../../fixtures/context-footprint/agent-memory-inventory-v1-names-off.json"
 );
-/// The same digests are pinned by the receiver's copy of these fixtures.
+/// The receiver's fixtures, byte for byte; it pins the same digests.
 const NAMES_ON_FIXTURE_SHA256: &str =
-    "1394266d29f4c639c70b7d767f37d864ac22ea8de5157cdf25e4a40ebd5bb56e";
+    "a827fab49d69f2c87d7aa87fffa8136dd7c8f17ca088a91279aeefce0fdfb987";
 const NAMES_OFF_FIXTURE_SHA256: &str =
-    "1d1591f214ecf89d48f14fa750e526d5ab2f61dfd3bf336d34319053859b3867";
+    "cbb7f9bbc6dc7e4ac7a357b5e8456de1026322d78d22dbc64c72a91196027716";
 const SLOT_A: &str = "claude_slot_0123456789abcdef0123456789abcdef";
 const SLOT_B: &str = "claude_slot_fedcba9876543210fedcba9876543210";
 const SECRET: &str = "synthetic-device-secret";
@@ -73,8 +73,16 @@ fn fixture_body(names_on: bool) -> Inventory {
                 kind: RootKind::Default,
                 path: path("~/.claude"),
                 outside_home: false,
-                account_identifier_hash: Some("acct-hash-fixture-0001".to_string()),
-                organization_identifier_hash: Some("org-hash-fixture-0001".to_string()),
+                account_identifier_hash: billing_identity_hash(
+                    "anthropic",
+                    "account",
+                    "fixture-account",
+                ),
+                organization_identifier_hash: billing_identity_hash(
+                    "anthropic",
+                    "organization",
+                    "fixture-organization",
+                ),
                 auto_memory: AutoMemory {
                     enabled: Some(true),
                     source: Some(AutoMemorySource::Default),
@@ -211,7 +219,13 @@ fn note(memory: &Path, file: &str, frontmatter: &str) {
 }
 
 fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
-    let scan = scan::scan(specs, &tree.home, &LIMITS, &tree.base.join("managed.json"));
+    let scan = scan::scan(
+        specs,
+        &tree.home,
+        &LIMITS,
+        &tree.base.join("managed.json"),
+        names_on,
+    );
     let salt = store_salt(SECRET);
     let keys: Vec<String> = scan
         .stores
@@ -330,10 +344,8 @@ fn names_off_sends_counts_and_a_salted_store_id_only() {
     let store = &body.stores[0];
     let salted = salted_store_id(&store_salt(SECRET), &memory.canonicalize().unwrap());
     assert_eq!(store.store_id, salted);
-    assert_ne!(
-        store.store_id,
-        public_store_id(&memory.canonicalize().unwrap())
-    );
+    // The same salted id with names on.
+    assert_eq!(body_of(&tree, &specs, true).stores[0].store_id, salted);
     assert_eq!(store.notes, Vec::new());
     assert_eq!(store.notes_withheld, Some(5));
     assert_eq!(store.note_count, 5);
@@ -774,23 +786,266 @@ fn an_unwritable_state_folder_skips_the_pass() {
     assert_eq!(outcome.status, "record_unwritable");
 }
 
-/// [behaviour] The hint gate: without the exact contract nothing is scanned,
-/// written or sent.
+/// [behaviour] The hint gate: with the hint field absent, unset, empty or
+/// naming another contract, nothing is scanned, written or sent.
 #[test]
 fn no_contract_in_the_hint_sends_nothing() {
     let tree = Tree::new("gate");
     populated(&tree);
     let specs = [spec("default", RootKind::Default, &tree.default_root())];
-    let (outcome, _) = pass_once(
+    let absent = {
+        let mut value = json!({
+            "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
+            "record_count_15m": 0, "record_count_24h": 0,
+            "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
+            "recommended_scan_after": "2026-12-07T00:05:00Z",
+            "session_titles_enabled": true, "workspace_labels_enabled": true,
+        });
+        decode_activity_hint(value.take()).unwrap()
+    };
+    let with = |contract: Value| {
+        decode_activity_hint(json!({
+            "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
+            "record_count_15m": 0, "record_count_24h": 0,
+            "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
+            "recommended_scan_after": "2026-12-07T00:05:00Z",
+            "session_titles_enabled": true, "workspace_labels_enabled": true,
+            "agent_memory_inventory_contract": contract,
+        }))
+        .unwrap()
+    };
+    for gate in [
+        absent,
+        hint(true, false),
+        with(json!("")),
+        with(json!("agent_memory_inventory.v2")),
+    ] {
+        let (outcome, _) = pass_once(
+            &tree,
+            &gate,
+            &specs,
+            BTreeMap::new(),
+            SystemTime::now(),
+            false,
+        );
+        assert_eq!(outcome.status, "contract_off");
+        assert!(!record_path(&tree.support).exists());
+    }
+}
+
+/// [contract] A note added between the count and the listing changes
+/// nothing: the listing leaves out files created after the count began, and
+/// rows never exceed the count.
+#[test]
+fn a_note_added_after_the_count_changes_nothing() {
+    let tree = Tree::new("count-race");
+    let memory = populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let before = serde_json::to_string(&body_of(&tree, &specs, true)).unwrap();
+
+    let managed = tree.base.join("managed.json");
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    // Past the file system's timestamp granularity.
+    std::thread::sleep(Duration::from_millis(50));
+    note(&memory, "aaa_added.md", "name: added");
+    let keys: Vec<String> = scanned
+        .stores
+        .iter()
+        .map(|store| salted_store_id(&store_salt(SECRET), &store.canonical_dir))
+        .collect();
+    let bindings = vec![None; keys.len()];
+    let after = build_body(
+        &specs,
+        scanned,
+        &keys,
+        &bindings,
+        true,
+        "machine-a",
+        "2026-12-07T10:00:00Z",
+    )
+    .unwrap();
+    let store = &after.stores[0];
+    assert!(store.notes.len() as u64 <= store.note_count);
+    if fs::metadata(memory.join("aaa_added.md"))
+        .unwrap()
+        .created()
+        .is_ok()
+    {
+        assert_eq!(serde_json::to_string(&after).unwrap(), before);
+    }
+}
+
+/// [contract] With names on, a root inside home whose path cannot be sent is
+/// skipped (`unsupported_path`, no stores, no path) and the rest of the Mac's
+/// inventory is still uploaded; with names off the same root is scanned.
+#[test]
+fn a_root_whose_path_cannot_be_sent_is_skipped_not_the_upload() {
+    let tree = Tree::new("bad-root");
+    populated(&tree);
+    let named = tree.home.join("someone@example.com");
+    let memory = tree.store(&named, "-x-named");
+    note(&memory, "a.md", "name: a");
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::CustomEnv, &named),
+    ];
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, request) = pass_once(&tree, &hint(true, true), &specs, BTreeMap::new(), t0, true);
+    assert_eq!(outcome.status, "uploaded");
+    let request = request.unwrap();
+    assert_eq!(
+        request["coverage"]["skipped"],
+        json!([{"root_id": SLOT_A, "path": null, "reason": "unsupported_path"}])
+    );
+    assert_eq!(request["coverage"]["config_roots_scanned"], 1);
+    assert_eq!(request["config_roots"][1]["path"], Value::Null);
+    assert_eq!(request["config_roots"][1]["outside_home"], false);
+    assert_eq!(request["stores"].as_array().unwrap().len(), 1);
+    assert_eq!(request["stores"][0]["root_ids"], json!(["default"]));
+    assert!(!request.to_string().contains("someone"));
+
+    let off = body_of(&tree, &specs, false);
+    assert_eq!(off.coverage.skipped, Vec::new());
+    assert_eq!(off.stores.len(), 2);
+}
+
+/// [privacy] Removing the Claude source erases the record at once;
+/// turning Codex off keeps it. A source removed during an upload is not
+/// written back.
+#[test]
+fn removing_the_claude_source_erases_the_record_now() {
+    let tree = Tree::new("erase");
+    populated(&tree);
+    fs::create_dir_all(tree.support.join("snapshots")).unwrap();
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, _) = pass_once(&tree, &on, &specs, BTreeMap::new(), t0, true);
+    assert_eq!(outcome.status, "uploaded");
+    let record = record_path(&tree.support);
+    assert!(record.exists());
+
+    crate::snapshot_sync::disable_snapshot_source(&tree.support, SnapshotSource::Codex).unwrap();
+    assert!(record.exists(), "another source keeps it");
+    crate::snapshot_sync::disable_snapshot_source(&tree.support, SnapshotSource::ClaudeCode)
+        .unwrap();
+    assert!(!record.exists(), "erased at once");
+    erase_record(&tree.support).unwrap();
+
+    // Erased while the body is uploaded: the settled record is not saved.
+    let checks = std::cell::Cell::new(0);
+    let erased_during_upload = || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 4 {
+            erase_record(&tree.support).unwrap();
+            return false;
+        }
+        true
+    };
+    let (outcome, _) = pass_with(
         &tree,
-        &hint(true, false),
+        &on,
         &specs,
         BTreeMap::new(),
-        SystemTime::now(),
-        false,
+        t0 + 7 * HOUR,
+        Some(ACCEPTED),
+        &erased_during_upload,
     );
-    assert_eq!(outcome.status, "contract_off");
-    assert!(!record_path(&tree.support).exists());
+    assert_eq!(outcome.status, "uploaded");
+    assert_eq!(checks.get(), 4);
+    assert!(!record.exists());
+}
+
+/// [privacy] Forgetting an account or slot has nothing to prune now: the
+/// record holds no root id, account or organization hash, path or folder
+/// name, only device-salted store ids and repository bindings. Uninstall
+/// removes it with the support folder.
+#[test]
+fn the_record_holds_nothing_account_derived() {
+    let tree = Tree::new("record-contents");
+    let slot = tree
+        .home
+        .join("Library/Application Support/Ottto/claude-accounts")
+        .join(SLOT_A);
+    let memory = tree.store(&slot, "-x-repo");
+    note(&memory, "a.md", "name: a");
+    let account = billing_identity_hash("anthropic", "account", "fixture-account").unwrap();
+    let organization =
+        billing_identity_hash("anthropic", "organization", "fixture-organization").unwrap();
+    let mut owned = spec(SLOT_A, RootKind::OtttoSlot, &slot);
+    owned.account_identifier_hash = Some(account.clone());
+    owned.organization_identifier_hash = Some(organization.clone());
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, request) = pass_once(
+        &tree,
+        &hint(true, true),
+        &[owned],
+        BTreeMap::new(),
+        t0,
+        true,
+    );
+    assert_eq!(outcome.status, "uploaded");
+    assert_eq!(
+        request.unwrap()["config_roots"][0]["account_identifier_hash"],
+        account
+    );
+    let record = record_path(&tree.support);
+    let text = fs::read_to_string(&record).unwrap();
+    for absent in [
+        SLOT_A,
+        "claude_slot_",
+        account.as_str(),
+        organization.as_str(),
+        tree.base.to_str().unwrap(),
+        "-x-repo",
+    ] {
+        assert!(!text.contains(absent), "{absent}");
+    }
+    assert!(
+        record.starts_with(&tree.support),
+        "uninstall removes the support folder"
+    );
+}
+
+/// [contract] A root's owner pair comes from its own `.claude.json`
+/// `oauthAccount`, hashed with `billing_identity_hash`: both UUIDs or no
+/// pair, never the email.
+#[test]
+fn the_owner_pair_comes_from_the_roots_claude_json() {
+    let tree = Tree::new("owner");
+    let config = tree.base.join("owner.json");
+    let write = |value: Value| fs::write(&config, value.to_string()).unwrap();
+    write(json!({
+        "numStartups": 3,
+        "projects": {"/x": {"history": []}},
+        "oauthAccount": {
+            "accountUuid": "fixture-account",
+            "organizationUuid": "fixture-organization",
+            "emailAddress": "someone@example.com",
+        },
+    }));
+    let pair = owner_pair(&config).unwrap();
+    assert_eq!(
+        pair,
+        (
+            "a4b6b3887fc76aded1849837a7b0e6b08457d0f6cada2b8c635676ca744f39b7".to_string(),
+            "1937ceed5d6d12de2dfacb0d2ff3348363b58c14b4416fb0a123f8aad7a49890".to_string(),
+        )
+    );
+    write(json!({"oauthAccount": {"accountUuid": "fixture-account"}}));
+    assert_eq!(owner_pair(&config), None);
+    write(json!({"oauthAccount": {"organizationUuid": "fixture-organization"}}));
+    assert_eq!(owner_pair(&config), None);
+    write(json!({"oauthAccount": {"emailAddress": "someone@example.com"}}));
+    assert_eq!(owner_pair(&config), None);
+    write(json!({"oauthAccount": {"accountUuid": " ", "organizationUuid": "o"}}));
+    assert_eq!(owner_pair(&config), None);
+    fs::write(&config, "{not json").unwrap();
+    assert_eq!(owner_pair(&config), None);
+    assert_eq!(owner_pair(&tree.base.join("absent.json")), None);
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    assert_eq!(owner_pair(&config), None);
 }
 
 /// [behaviour] A corrupt or missing record only costs one scan and upload;
@@ -1131,14 +1386,14 @@ fn store_and_listing_bounds_skip_the_crossing_root() {
         head_bytes: 64,
     };
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &small, &managed);
+    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true);
     assert_eq!(scanned.stores.len(), 3);
     assert_eq!(scanned.roots[1].skipped, Some(SkipReason::TooManyStores));
     let tiny = Limits {
         entries_per_folder: 2,
         ..small
     };
-    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed);
+    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true);
     assert_eq!(scanned.roots[0].skipped, Some(SkipReason::TooManyEntries));
     assert_eq!(scanned.roots[1].skipped, None);
     assert_eq!(scanned.stores.len(), 1);

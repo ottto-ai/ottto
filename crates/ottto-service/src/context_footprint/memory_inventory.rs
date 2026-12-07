@@ -28,8 +28,9 @@ use crate::snapshot_client::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use anyhow::{anyhow, Result};
+use ottto_core::claude_account::{billing_identity_hash, CLAUDE_CLI_CONFIG_FILE_NAME};
 use ottto_core::{compiled_release_version, FileClaudeConfigSlotSettingsStore};
-use ottto_protocol::{ClaudeConfigSlotCollectionStateV1, ClaudeConfigSlotOwnership};
+use ottto_protocol::ClaudeConfigSlotOwnership;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,12 +52,10 @@ const MAX_BINDING_CWDS: usize = 32;
 /// for the next pass. The cwd in flight finishes: at most five git children
 /// with the footprint's 2 s timeout each, so a pass binds in at most ~20 s.
 const BINDING_BUDGET: Duration = Duration::from_secs(10);
-/// A slot's account hashes are sent only while its owner proof is this recent.
-const OWNER_PROOF_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const RECORD_MAX_BYTES: u64 = 256 * 1024;
-const OWNER_PROOFS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Claude Code's own config, which also holds its project history.
+const OWNER_CONFIG_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MANAGED_SETTINGS: &str = "/Library/Application Support/ClaudeCode/managed-settings.json";
-const STORE_ID_DOMAIN: &str = "agent-memory-store-v1";
 const STORE_SALT_DOMAIN: &[u8] = b"ottto-agent-memory-store-salt-v1\0";
 
 /// One footprint pass's inputs the arm reuses.
@@ -145,31 +144,35 @@ fn run(
     if !moved && !tightened && within_ceiling(record.checked_at.as_deref(), now) {
         return Outcome::status("ceiling");
     }
-    if !(pass.eligible)() {
-        return Outcome::status("paused");
-    }
     // The pass counts against the ceiling before it reads anything, whatever
     // follows (a restart, an unavailable registry, an unchanged body, a
     // refusal). With names off, no folder name is kept from here on. No
     // record, no pass: an unwritable state folder must not turn every
-    // harvest into a scan and upload.
-    record.checked_at = Some(rfc3339(now));
-    record.checked_destination = destination.clone();
-    record.checked_names_on = names_on;
-    if !names_on {
-        for binding in record.bindings.values_mut() {
-            binding.display_name = None;
+    // harvest into a scan and upload. Checked and saved in the source
+    // erasure turn, so removing the Claude source never leaves a record.
+    let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
+        if !(pass.eligible)() {
+            return Some("paused");
         }
-    }
-    if !record.save(&record_path) {
-        return Outcome::status("record_unwritable");
+        record.checked_at = Some(rfc3339(now));
+        record.checked_destination = destination.clone();
+        record.checked_names_on = names_on;
+        if !names_on {
+            for binding in record.bindings.values_mut() {
+                binding.display_name = None;
+            }
+        }
+        (!record.save(&record_path)).then_some("record_unwritable")
+    });
+    if let Some(status) = refused {
+        return Outcome::status(status);
     }
     let Ok(specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
 
     let started = Instant::now();
-    let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings);
+    let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings, names_on);
     let scan_ms = started.elapsed().as_millis();
     let started = Instant::now();
     let salt = store_salt(pass.device_secret);
@@ -236,7 +239,13 @@ fn run(
             record.body_sha256 = digest;
             record.posted_at = Some(scanned_at);
             record.bindings = ledger;
-            record.save(&record_path);
+            // A source removed during the upload erased the record; do not
+            // write it back.
+            crate::snapshot_sync::with_source_erasure_turn(|| {
+                if (pass.eligible)() {
+                    record.save(&record_path);
+                }
+            });
             "uploaded"
         }
         Ok(status) => status,
@@ -279,21 +288,12 @@ fn post(pass: &Pass<'_>, payload: &[u8]) -> Result<&'static str> {
 }
 
 /// The default config folder and every registered Claude slot, from the slot
-/// registry (bounded read); a slot's account hashes only while its owner
-/// proof is fresh and recent, each a SHA-256 hex.
+/// registry (bounded read), each with its owner pair from its own
+/// `.claude.json`.
 fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
     let status = FileClaudeConfigSlotSettingsStore::default()
         .load_bounded()
         .map_err(|_| anyhow!("Claude slot registry unavailable"))?;
-    // Owner proofs come from agent status's file; one that is not a small
-    // regular file is not read (no account hashes are sent).
-    let status = if crate::agent_status::claude_slot_collection_state_within(OWNER_PROOFS_MAX_BYTES)
-    {
-        crate::agent_status::annotate_claude_accounts_status(status)
-    } else {
-        status
-    };
-    let now = SystemTime::now();
     let default = std::iter::once((&status.default_slot, RootKind::Default));
     let registered = status
         .managed_slots
@@ -310,26 +310,61 @@ fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
         .chain(registered)
         .filter(|(slot, _)| root_id_shape(&slot.slot_id))
         .map(|(slot, kind)| {
-            let collection = &slot.collection;
-            let proven = collection.state == ClaudeConfigSlotCollectionStateV1::Fresh
-                && recent(collection.observed_at.as_deref(), OWNER_PROOF_MAX_AGE, now);
-            let hash = |value: &Option<String>| {
-                value
-                    .clone()
-                    .filter(|value| proven && sha256_hex_shape(value))
+            let (dir, config) = match slot.config_dir.as_ref() {
+                Some(dir) => (
+                    PathBuf::from(dir),
+                    PathBuf::from(dir).join(CLAUDE_CLI_CONFIG_FILE_NAME),
+                ),
+                None => (home.join(".claude"), home.join(CLAUDE_CLI_CONFIG_FILE_NAME)),
             };
+            let pair = owner_pair(&config);
             RootSpec {
                 root_id: slot.slot_id.clone(),
                 kind,
-                dir: slot
-                    .config_dir
-                    .as_ref()
-                    .map_or_else(|| home.join(".claude"), PathBuf::from),
-                account_identifier_hash: hash(&collection.account_identifier_hash),
-                organization_identifier_hash: hash(&collection.organization_identifier_hash),
+                dir,
+                account_identifier_hash: pair.as_ref().map(|(account, _)| account.clone()),
+                organization_identifier_hash: pair.map(|(_, organization)| organization),
             }
         })
         .collect())
+}
+
+/// The root's current owner: `oauthAccount.accountUuid` and
+/// `organizationUuid` from its `.claude.json` (`CLAUDE_CONFIG_DIR/.claude.json`
+/// for a custom root, `~/.claude.json` for the default one), hashed with
+/// [`billing_identity_hash`]. Both or neither: a config naming only one, or
+/// only an email, sends no pair. The file is read as a stream (only
+/// `oauthAccount` is kept), local, regular and at most
+/// [`OWNER_CONFIG_MAX_BYTES`].
+fn owner_pair(config: &Path) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(rename = "oauthAccount")]
+        oauth_account: Option<OauthAccount>,
+    }
+    #[derive(Deserialize)]
+    struct OauthAccount {
+        #[serde(rename = "accountUuid")]
+        account_uuid: Option<String>,
+        #[serde(rename = "organizationUuid")]
+        organization_uuid: Option<String>,
+    }
+    let file = scan::open_regular(config, true).ok().flatten()?;
+    if file.metadata().ok()?.len() > OWNER_CONFIG_MAX_BYTES {
+        return None;
+    }
+    let reader = std::io::BufReader::new(file.take(OWNER_CONFIG_MAX_BYTES));
+    let account = serde_json::from_reader::<_, Config>(reader)
+        .ok()?
+        .oauth_account?;
+    let hash = |kind, value: Option<String>| {
+        billing_identity_hash("anthropic", kind, value.as_deref()?)
+            .filter(|hash| sha256_hex_shape(hash))
+    };
+    Some((
+        hash("account", account.account_uuid)?,
+        hash("organization", account.organization_uuid)?,
+    ))
 }
 
 fn sha256_hex_shape(value: &str) -> bool {
@@ -485,6 +520,7 @@ fn build_body(
     machine_id: &str,
     scanned_at: &str,
 ) -> Result<Inventory> {
+    let scan_started = scan.started;
     let shown = |path: &Option<String>| path.clone().filter(|_| names_on);
     let config_roots = specs
         .iter()
@@ -525,13 +561,8 @@ fn build_body(
         .zip(keys)
         .zip(bindings)
         .map(|((store, key), binding)| {
-            let store_id = if names_on {
-                public_store_id(&store.canonical_dir)
-            } else {
-                key.clone()
-            };
             let row = StoreRow {
-                store_id,
+                store_id: key.clone(),
                 root_ids: store.root_ids,
                 repository: binding.as_ref().map(|binding| RepositoryRow {
                     workspace_hash: binding.repository_hash.clone(),
@@ -552,6 +583,7 @@ fn build_body(
         .collect();
     stores.sort_by(|left, right| left.0.store_id.cmp(&right.0.store_id));
     let (stores, dirs): (Vec<StoreRow>, Vec<PathBuf>) = stores.into_iter().unzip();
+    let counted_from = scan_started;
     let mut body = Inventory {
         schema: SCHEMA,
         scanned_at: scanned_at.to_string(),
@@ -568,15 +600,10 @@ fn build_body(
         &mut body,
         BODY_BUDGET_BYTES,
         |position: usize, take: &mut dyn FnMut(wire::NoteRow) -> bool| {
-            names_on.then(|| scan::for_each_note(&dirs[position], &LIMITS, take))
+            names_on.then(|| scan::for_each_note(&dirs[position], &LIMITS, counted_from, take))
         },
     )?;
     Ok(body)
-}
-
-/// Names-on store id: 16 hex of the unsalted folder hash.
-fn public_store_id(dir: &Path) -> String {
-    sha256_hex(&[STORE_ID_DOMAIN, dir.to_string_lossy().as_ref()])[..16].to_string()
 }
 
 /// Derived from the device secret, which never leaves the Mac; nothing new
@@ -588,7 +615,9 @@ fn store_salt(device_secret: &str) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// Names-off store id and the record's key: 16 hex, stable per Mac.
+/// The store id (names on and off) and the record's key: 16 hex, stable per
+/// Mac. Salted so the id of a folder path, which names the user, cannot be
+/// recomputed off the Mac.
 fn salted_store_id(salt: &[u8; 32], dir: &Path) -> String {
     let mut digest = Sha256::new();
     digest.update(salt);
@@ -602,6 +631,16 @@ fn rfc3339(time: SystemTime) -> String {
         .unwrap_or_else(|_| OffsetDateTime::from(time))
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+/// Removing the Claude source erases the record at once (user-triggered
+/// erasures are immediate). Uninstall deletes it with the support folder.
+pub(crate) fn erase_record(support_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(record_path(support_dir)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow!("erase memory inventory record: {}", error.kind())),
+    }
 }
 
 fn record_path(support_dir: &Path) -> PathBuf {

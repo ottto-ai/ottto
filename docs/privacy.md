@@ -432,16 +432,18 @@ hours the daemon lists the auto memory folders (`projects/*/memory`) in
 `~/.claude` and in every Claude account folder registered with Ottto. It reads
 file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
 is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
-and `type`. It never starts `claude` and never reads sign-in files. Per config
-folder it uploads, while Readable labels is explicitly on, its home-relative
-path (none outside your home folder or when the folder cannot be found), its
-auto memory setting and the hashed account identifiers Ottto already verified
-for it; per memory folder, the note count, total size, `MEMORY.md` counts, a
+and `type`. It never starts `claude` and never reads sign-in tokens; from each
+config folder's `.claude.json` it keeps only the account and organization ids,
+and sends them only as a pair of one-way hashes (never the email address). Per
+config folder it uploads, while Readable labels is explicitly on, its
+home-relative path (none outside your home folder; a folder inside it whose path
+cannot be sent is skipped, with no memory folders), its auto memory setting and
+that hash pair; per memory folder, a folder id salted per Mac, the note count, total size, `MEMORY.md` counts, a
 repository hash when a recent session shows which repository the folder belongs
 to and, while Readable labels is explicitly on, the repository folder name and each note's
 file name, name (up to 128 characters), description (up to 200), type, size and
 day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
-off it sends counts, hashes and a folder id salted per Mac only. Note text,
+off it sends counts, hashes and the salted folder id only. Note text,
 project folder names and memory folder paths never leave the Mac, and a value
 that looks like a path, a link, an email address or a credential is not sent. A
 memory folder reached through a link is read only inside its config folder or
@@ -450,8 +452,10 @@ note files are not read. It uploads when the result
 changes and an unchanged result at most weekly.
 `<support>/context_footprint/memory_inventory.json` keeps when the last scan ran,
 the last upload's digest and time and each memory folder's last repository hash (and folder name
-while Readable labels is on); uninstall deletes it. The context read's
-opt-outs above turn this off too.
+while Readable labels is on), keyed by the salted folder id; it holds no
+account, config folder or path. Turning Claude off for this Mac deletes it at
+once, and uninstall deletes it. The context read's opt-outs above turn this off
+too.
 
 Codex daily usage totals: this reader is off until you turn on **Compare with
 OpenAI's reported usage** in Ottto's web Settings > Data & privacy and this Mac

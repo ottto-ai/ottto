@@ -21,8 +21,8 @@
       "kind": "default",
       "path": null,
       "outside_home": false,
-      "account_identifier_hash": "acct-hash-fixture-0001",
-      "organization_identifier_hash": "org-hash-fixture-0001",
+      "account_identifier_hash": "a4b6b3887fc76aded1849837a7b0e6b08457d0f6cada2b8c635676ca744f39b7",
+      "organization_identifier_hash": "1937ceed5d6d12de2dfacb0d2ff3348363b58c14b4416fb0a123f8aad7a49890",
       "auto_memory": {
         "enabled": true,
         "source": "default"

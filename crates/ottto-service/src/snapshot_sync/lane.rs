@@ -976,11 +976,25 @@ pub(crate) fn disable_snapshot_source(support_dir: &Path, source: SnapshotSource
         let _turn = source_erasure_turn();
         write_source_marker(&source_marker_path(support_dir, source), "pending")?;
         reset_collection_health(source);
+        if source == SnapshotSource::ClaudeCode {
+            // A user-triggered erasure is immediate: the memory inventory
+            // record goes now, in the same turn as the marker, so an
+            // inventory pass saving under the turn sees one or the other.
+            crate::context_footprint::erase_memory_inventory_record(support_dir)?;
+        }
     }
     if source == SnapshotSource::ClaudeCode {
         crate::otlp_relay::legacy::revoke_now();
     }
     Ok(())
+}
+
+/// Runs `f` in the source erasure turn: a source turned off during `f`
+/// waits for it, so a check-then-write inside `f` cannot outlive the
+/// erasure.
+pub(crate) fn with_source_erasure_turn<T>(f: impl FnOnce() -> T) -> T {
+    let _turn = source_erasure_turn();
+    f()
 }
 
 /// Applies the web's per-source OFF/ON from a heartbeat reply. Revisions are

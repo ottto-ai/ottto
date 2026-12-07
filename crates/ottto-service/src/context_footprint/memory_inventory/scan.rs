@@ -80,19 +80,27 @@ pub(super) struct Scan {
     /// One per spec, in spec order.
     pub(super) roots: Vec<ScannedRoot>,
     pub(super) stores: Vec<ScannedStore>,
+    /// When the count began: the note listing leaves out files created
+    /// after it, so a note added between the count and the listing changes
+    /// nothing.
+    pub(super) started: SystemTime,
 }
 
 /// Scans `specs` in order. A root whose new stores would pass the store cap
 /// is skipped whole (`too_many_stores`); folders are read in name order, so
 /// which stores are sent does not depend on listing order. `managed_settings`
 /// is Claude Code's managed settings file (a parameter so tests need no
-/// system path).
+/// system path). With names on, a root inside home whose path cannot be sent
+/// (unrenderable, or a part names the user) is skipped (`unsupported_path`):
+/// its stores are absent, the rest of the Mac's inventory is sent.
 pub(super) fn scan(
     specs: &[RootSpec],
     home: &Path,
     limits: &Limits,
     managed_settings: &Path,
+    names_on: bool,
 ) -> Scan {
+    let started = SystemTime::now();
     let managed = auto_memory_setting(managed_settings);
     let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let mut stores: Vec<ScannedStore> = Vec::new();
@@ -106,6 +114,9 @@ pub(super) fn scan(
             skipped: None,
         };
         match open_root(&spec.dir, &home) {
+            Ok(opened) if names_on && !opened.outside_home && opened.home_relative.is_none() => {
+                root.skipped = Some(SkipReason::UnsupportedPath);
+            }
             Ok(opened) => {
                 root.home_relative = opened.home_relative;
                 root.outside_home = opened.outside_home;
@@ -139,7 +150,11 @@ pub(super) fn scan(
         }
         roots.push(root);
     }
-    Scan { roots, stores }
+    Scan {
+        roots,
+        stores,
+        started,
+    }
 }
 
 struct OpenedRoot {
@@ -148,17 +163,15 @@ struct OpenedRoot {
     outside_home: bool,
 }
 
-/// The real folder and its home-relative path, or why it is skipped (and
-/// whether it is outside home). A folder that cannot be resolved sends no
-/// path: its containment is unproven.
+/// The real folder and its home-relative path (None outside home or when it
+/// cannot be sent), or why it is skipped (and whether it is outside home). A
+/// folder that cannot be resolved sends no path: its containment is unproven.
 fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> {
     let canonical = dir
         .canonicalize()
         .map_err(|error| (io_reason(&error), !dir.starts_with(home)))?;
     let outside_home = !canonical.starts_with(home);
-    let Ok(home_relative) = home_relative(&canonical, home) else {
-        return Err((SkipReason::UnsupportedPath, outside_home));
-    };
+    let home_relative = home_relative(&canonical, home).ok().flatten();
     local_dir(&canonical).map_err(|reason| (reason, outside_home))?;
     Ok(OpenedRoot {
         canonical,
@@ -449,6 +462,7 @@ struct Listed {
 pub(super) fn for_each_note(
     memory: &Path,
     limits: &Limits,
+    counted_from: SystemTime,
     take: &mut dyn FnMut(NoteRow) -> bool,
 ) -> bool {
     if memory.canonicalize().ok().as_deref() != Some(memory) || local_dir(memory).is_err() {
@@ -480,6 +494,10 @@ pub(super) fn for_each_note(
         }
         if raw == INDEX_FILE.as_bytes() {
             index_bytes = Some(metadata.len());
+            continue;
+        }
+        // Created after the count: not one of the counted notes.
+        if metadata.created().is_ok_and(|born| born > counted_from) {
             continue;
         }
         let Some(name) = file_name.to_str().filter(|name| safe_file_name(name)) else {
@@ -862,38 +880,14 @@ fn opaque_token(word: &str) -> bool {
             .any(|part| part.len() > 16 && part.bytes().any(|b| b.is_ascii_digit()))
 }
 
-/// No control, format (zero-width, bidi), private-use or separator
-/// character other than the ASCII space: what the receiver treats as
-/// printable.
+/// No control (Unicode Cc) or bidi control character, the receiver's rule.
+/// Other format characters (the zero-width joiner inside an emoji) pass.
 pub(super) fn plain_text(value: &str) -> bool {
     !value.chars().any(|c| {
         c.is_control()
             || matches!(
                 c,
-                '\u{00A0}'
-                    | '\u{00AD}'
-                    | '\u{0600}'..='\u{0605}'
-                    | '\u{061C}'
-                    | '\u{06DD}'
-                    | '\u{070F}'
-                    | '\u{08E2}'
-                    | '\u{1680}'
-                    | '\u{180E}'
-                    | '\u{2000}'..='\u{200F}'
-                    | '\u{2028}'..='\u{202F}'
-                    | '\u{205F}'..='\u{2064}'
-                    | '\u{2066}'..='\u{206F}'
-                    | '\u{3000}'
-                    | '\u{E000}'..='\u{F8FF}'
-                    | '\u{FEFF}'
-                    | '\u{FFF9}'..='\u{FFFB}'
-                    | '\u{110BD}'
-                    | '\u{110CD}'
-                    | '\u{1BCA0}'..='\u{1BCA3}'
-                    | '\u{1D173}'..='\u{1D17A}'
-                    | '\u{E0001}'
-                    | '\u{E0020}'..='\u{E007F}'
-                    | '\u{F0000}'..='\u{10FFFF}'
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
             )
     })
 }

@@ -8,8 +8,7 @@
 //! statusLine `context_window`.
 
 mod memory_inventory;
-#[cfg(test)]
-pub(crate) use memory_inventory::RECORD_FILE as MEMORY_INVENTORY_RECORD_FILE;
+pub(crate) use memory_inventory::erase_record as erase_memory_inventory_record;
 
 use crate::command_env::SpawnEnv;
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
