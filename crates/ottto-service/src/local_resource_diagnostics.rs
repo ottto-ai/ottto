@@ -3715,6 +3715,208 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_sources_keep_diagnostic_row_order_and_attribution() {
+        use crate::snapshots::{PriorHistory, ScanIndex};
+        use change_reason::{AdminCause, Token};
+
+        let (headers, records) = capture(|| {
+            use UnselectedReason::{Age, FirstReadAge, WithheldAbsenceAmbiguous};
+
+            for (source, skips, history, due) in [
+                (
+                    "codex",
+                    vec![FirstReadAge, FirstReadAge],
+                    PriorHistory::Moved,
+                    "due_codex",
+                ),
+                ("pi", vec![Age, Age, Age], PriorHistory::None, "due_pi"),
+                (
+                    "claude_code",
+                    vec![WithheldAbsenceAmbiguous],
+                    PriorHistory::Here,
+                    "due_claude",
+                ),
+            ] {
+                let count = skips.len() as u64;
+                source_prepare(
+                    source,
+                    || {
+                        prepare_due(PrepareDue {
+                            due,
+                            destination_switch: false,
+                            power: "ac",
+                        })
+                    },
+                    |_| false,
+                );
+                let slot = source_slot(source).unwrap();
+                with_passes(|passes| {
+                    passes.lock().unwrap()[slot].as_mut().unwrap().2[0] = Some(200 + count);
+                });
+
+                for reason in skips {
+                    line_delivery_unselected(source, reason);
+                }
+                jsonl::page(source, || {
+                    jsonl::line(10 * count as usize);
+                    jsonl::line_buffer(40 * count as usize);
+                });
+                change_reason::index_loaded(source, true, Some(history));
+                let admin_key = format!("{source}-admin");
+                change_reason::selected(
+                    source,
+                    admin_key.clone(),
+                    Token::AdminOther,
+                    AdminCause::Memo,
+                );
+                change_reason::admin_read(source, &admin_key, None, 100 * count);
+
+                let key = format!("{source}-new");
+                change_reason::selected(
+                    source,
+                    key.clone(),
+                    change_reason::new_file_token(source),
+                    AdminCause::Other,
+                );
+                let mut index = ScanIndex::default();
+                index.file_snapshot_fingerprints.insert(
+                    key,
+                    ["one", "two", "three"]
+                        .into_iter()
+                        .take(count as usize)
+                        .map(str::to_owned)
+                        .collect(),
+                );
+                change_reason::propagate(source, &index);
+                for fingerprint in ["one", "two", "three"].into_iter().take(count as usize) {
+                    change_reason::attempted(source, fingerprint, None, None, 7);
+                }
+            }
+
+            assert!(pass_state().1);
+            ["pi", "claude_code", "codex"].map(|source| {
+                let header = change_reason::request_header(source, ["one", "two", "three"]);
+                Probe::page().collection(
+                    source,
+                    CollectionCounts {
+                        scanned_files: 0,
+                        semantic_noops: 0,
+                        sampled_acquisition: None,
+                        full_causes: Default::default(),
+                    },
+                );
+                source_finish(source, false, || Ok(())).unwrap();
+                header
+            })
+        });
+        assert_eq!(
+            headers,
+            [
+                "append=3",
+                "source_reset=1,unattributed=2",
+                "destination_bootstrap=2,unattributed=1"
+            ]
+        );
+
+        let rows = records
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row["stage"].as_str(),
+                    Some(
+                        "source_prepare"
+                            | "native_collection_page"
+                            | "native_change_reasons"
+                            | "native_collection_jsonl_lines"
+                            | "source_finish"
+                    )
+                )
+            })
+            .collect::<Vec<_>>();
+        let order = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["stage"].as_str().unwrap(),
+                    row["source"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                ("source_prepare", "codex"),
+                ("source_prepare", "pi"),
+                ("source_prepare", "claude_code"),
+                ("native_collection_page", "pi"),
+                ("native_change_reasons", "pi"),
+                ("native_collection_jsonl_lines", "pi"),
+                ("source_finish", "pi"),
+                ("native_collection_page", "claude_code"),
+                ("native_change_reasons", "claude_code"),
+                ("native_collection_jsonl_lines", "claude_code"),
+                ("source_finish", "claude_code"),
+                ("native_collection_page", "codex"),
+                ("native_change_reasons", "codex"),
+                ("native_collection_jsonl_lines", "codex"),
+                ("source_finish", "codex"),
+            ]
+        );
+        for (row, due) in rows[..3].iter().zip(["due_codex", "due_pi", "due_claude"]) {
+            assert_eq!(row["counts"][due], 1);
+        }
+        for (rows, (unselected, token, entities, admin_bytes, line, buffer, pass_start)) in
+            rows[3..].chunks_exact(4).zip([
+                (
+                    serde_json::json!({"age": 3}),
+                    "append",
+                    3,
+                    300,
+                    30,
+                    120,
+                    203,
+                ),
+                (
+                    serde_json::json!({"withheld_absence_ambiguous": 1}),
+                    "source_reset",
+                    1,
+                    100,
+                    10,
+                    40,
+                    201,
+                ),
+                (
+                    serde_json::json!({"first_read_age": 2}),
+                    "destination_bootstrap",
+                    2,
+                    200,
+                    20,
+                    80,
+                    202,
+                ),
+            ])
+        {
+            assert_eq!(rows[0]["counts"]["line_delivery_unselected"], unselected);
+            let changes = &rows[1]["counts"]["change_reasons"];
+            assert_eq!(changes["upload"].as_object().unwrap().len(), 1);
+            assert_eq!(changes["upload"][token]["entities"], entities);
+            assert_eq!(
+                changes["admin_other_read"],
+                serde_json::json!({"memo.no_plan": {"files": 1, "native_bytes": admin_bytes}})
+            );
+            assert_eq!(
+                rows[2]["counts"],
+                serde_json::json!({"max_line_bytes": line, "max_line_buffer_bytes": buffer})
+            );
+            assert_eq!(
+                rows[3]["counts"]["pass"]["malloc_in_use_bytes_start"],
+                pass_start
+            );
+        }
+        assert!(!pass_state().1);
+    }
+
+    #[test]
     fn page_window_row_carries_stage_footprint_fields_for_all_native_sources() {
         let collection = || CollectionCounts {
             scanned_files: 0,
