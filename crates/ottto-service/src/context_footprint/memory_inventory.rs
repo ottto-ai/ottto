@@ -319,7 +319,7 @@ fn bind_from_cwds(
     let mut evidence: BTreeMap<usize, Option<Binding>> = BTreeMap::new();
     for (cwd, _) in ordered {
         let workspace = Path::new(&cwd);
-        let identity = crate::snapshots::cached_repository_identity(workspace);
+        let identity = crate::snapshots::repository_identity_cached(workspace);
         let Some(repository_hash) = identity.repository_hash else {
             continue;
         };

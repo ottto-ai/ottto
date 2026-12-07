@@ -1581,7 +1581,7 @@ mod scan;
 
 /// A workspace's repository identity through the snapshot path's bounded
 /// cache (labels on), for the memory inventory's store binding.
-pub(crate) fn cached_repository_identity(
+pub(crate) fn repository_identity_cached(
     workspace: &Path,
 ) -> crate::context_footprint::RepositoryIdentity {
     scan::accumulator::cached_repository_identity(workspace)

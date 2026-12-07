@@ -691,7 +691,7 @@ fn bindings_survive_a_restart_and_forgotten_roots_are_pruned() {
         spec("default", RootKind::Default, &tree.default_root()),
         spec(SLOT_A, RootKind::OtttoSlot, &slot),
     ];
-    let identity = crate::snapshots::cached_repository_identity(&repo);
+    let identity = crate::snapshots::repository_identity_cached(&repo);
     let expected = identity.repository_hash.clone().unwrap();
     let on = hint(true, true);
     let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
