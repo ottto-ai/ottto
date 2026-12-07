@@ -774,6 +774,7 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
     }
     fn finish(&mut self, mut completed: Self::Completed, remaining: Option<usize>) -> Result<()> {
         let source = completed.0.source;
+        let _route = crate::local_resource_diagnostics::stage_memory::route(source);
         // Read before the scan is consumed; kept only if the finish succeeds.
         let continuation_ticket = (source == SnapshotSource::Codex
             && completed.2.continuation_ticket().is_some())
@@ -801,11 +802,14 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
                 self.daemon.codex_versions.clone(),
             ))
         });
-        let v2_active = crate::snapshots::state_v2_growth_retention_active(&completed.1);
+        // A state-v2 pass's owner leaves the frame to consume its plateau
+        // once, at finish; otherwise the dropped frame retires it.
+        let v2 = crate::snapshots::state_v2_growth_retention_active(&completed.1)
+            .then(|| std::mem::take(&mut completed.0.state_v2_pass));
         let exposure = completed.1.refusal_exposure;
         let finished = crate::local_resource_diagnostics::source_finish_with_refusals(
             source.api_slug(),
-            v2_active,
+            v2,
             exposure,
             || self.finish_completed(completed),
         );
@@ -893,11 +897,8 @@ pub(crate) fn retained_with_withheld(
     }
 }
 
-pub(super) const SNAPSHOT_SOURCES: [SnapshotSource; 3] = [
-    SnapshotSource::Codex,
-    SnapshotSource::ClaudeCode,
-    SnapshotSource::Pi,
-];
+pub(super) const SNAPSHOT_SOURCES: [SnapshotSource; SnapshotSource::ALL.len()] =
+    SnapshotSource::ALL;
 
 pub(crate) fn enabled_snapshot_sources(device: &LocalDeviceBinding) -> Vec<SnapshotSource> {
     enabled_snapshot_sources_in(device, &default_support_dir())
@@ -1083,7 +1084,7 @@ pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
         let failures = turn.entry(marker).or_default();
         *failures = if resumed.is_ok() { 0 } else { *failures + 1 };
         if *failures > 3 {
-            crate::snapshots::state_v2::source_erasure_alarm(*failures);
+            crate::snapshots::state_v2::source_erasure_alarm(source, *failures);
         }
     }
 }

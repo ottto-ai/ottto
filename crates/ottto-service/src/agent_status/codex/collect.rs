@@ -237,7 +237,12 @@ pub(in crate::agent_status) fn collect_codex_status_snapshots(
 
     let (snapshots, setup_snapshot_index, source_health_snapshot) =
         codex_status_selection(&candidates, &captured_at, &expires_at);
+    let codex_status_counts = Some(crate::agent_status::CodexStatusCounts {
+        homes: codex_scan_homes.len(),
+        bindings: codex_home_bindings.len(),
+    });
     AgentStatusCollection {
+        codex_status_counts,
         snapshots,
         source_health_snapshot,
         codex_scan_homes,

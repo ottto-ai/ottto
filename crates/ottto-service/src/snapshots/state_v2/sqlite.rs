@@ -1209,6 +1209,7 @@ fn verified_value(conn: &Connection, h: &Header) -> Result<(Vec<u8>, Option<Vec<
             control_checksum(name, h.value_version, &bytes) == h.row_checksum,
             "state_v2_control_checksum"
         );
+        super::telemetry::row_read(bytes.len(), None);
         return Ok((bytes, None));
     }
     // Every Header is verified when it is read or built; the value stays bound
@@ -1272,6 +1273,7 @@ fn verified_value(conn: &Connection, h: &Header) -> Result<(Vec<u8>, Option<Vec<
     let Some((_, expanded)) = verified.filter(|(digest, _)| *digest == h.digest) else {
         bail!("state_v2_value_digest")
     };
+    super::telemetry::row_read(stored.len(), expanded.as_ref().map(Vec::len));
     Ok((stored, expanded))
 }
 

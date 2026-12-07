@@ -245,6 +245,12 @@ pub(in crate::snapshots) fn load_tail_pages(
     include: impl Fn(Collection) -> bool,
     mut visit: impl FnMut(Collection, u64, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
+    // The read and its report after the transaction are the route's.
+    let _route = index
+        .v2()
+        .persistence_v2
+        .as_ref()
+        .map(|runtime| runtime.routed());
     let started = Instant::now();
     let mut bytes = 0u64;
     read_txn_at(index, |tx, stamp| {
@@ -325,6 +331,7 @@ pub(super) fn discard_at_exit(path: &Path) {
 /// only a confirmed G+1 promotes it, so stale siblings at G then refuse.
 fn exit_commit(path: &Path, runtime: &std::sync::Weak<Runtime>) -> Result<()> {
     let runtime = runtime.upgrade().ok_or(Hold::ReloadRequired)?;
+    let _route = runtime.routed();
     let _owner = super::super::super::CheckpointLock::acquire(path)?;
     let expected = runtime
         .session
