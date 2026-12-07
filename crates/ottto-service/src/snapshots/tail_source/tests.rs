@@ -25,11 +25,11 @@ fn legacy_first_prompt_fact_does_not_supply_job_state() {
 use crate::snapshots::sampled_scan::transition_fixture::line_restart;
 
 const PRE_DIGEST_CLAUDE_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "fa0c0b1fb5ae81b176e246e85450c5e8414a151c1dad3d53aad2e1179ec92975";
 const PRE_DIGEST_CODEX_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "b87cc0d5c69f93adf3600e651dc9ca90dddfb4127c4a660cc527e3ade7acdd2a";
 const PRE_DIGEST_PI_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "3b0ffb67fa93c0a076f5166ad3083017a161987e5601d0219ed43c01adbc5009";
 
 fn finish_rows(
     source: SnapshotSource,

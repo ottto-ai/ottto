@@ -1789,7 +1789,7 @@ pub(crate) mod line_restart {
             SnapshotSource::Codex => {
                 // Both offers declare just the same creator pair and creation time.
                 const CREATOR_DIGEST: &str =
-                    "353280bea73410e963ae3b4830ce1c2626918cf525fcb4133c27e75012530be0";
+                    "b0ebe1d9e0f8e84936c63241e81374bb1c3a232c8acde43b068d44277fba8c55";
                 assert_eq!(reference["body_witness_version"], 8);
                 assert_eq!(reference["body_witness_digest"], CREATOR_DIGEST);
                 assert_eq!(

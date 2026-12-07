@@ -655,6 +655,42 @@ fn captured_offer(
     (route, reference)
 }
 
+/// What an earlier cycle could settle, kept as owned values so the cycle and
+/// its index handle are dropped before a cold close. Settling needs the
+/// fingerprint in the ledger or among the index's file members.
+struct Settles {
+    fingerprint: String,
+    known: std::collections::BTreeSet<String>,
+}
+
+impl Settles {
+    fn of(cycle: Cycle) -> Self {
+        let known = cycle
+            .progress
+            .accepted_body_witnesses
+            .keys()
+            .cloned()
+            .chain(
+                cycle
+                    .index
+                    .file_snapshot_fingerprints
+                    .values()
+                    .flat_map(|members| members.iter().cloned()),
+            )
+            .collect();
+        Self {
+            fingerprint: cycle.finalized[0].snapshot_fingerprint.clone(),
+            known,
+        }
+    }
+
+    fn misses(&self, body: &transition::Accepted) -> bool {
+        !self
+            .known
+            .contains(body.body["snapshot_fingerprint"].as_str().unwrap())
+    }
+}
+
 fn settled(cycle: &Cycle, body: &transition::Accepted) -> bool {
     let fingerprint = body.body["snapshot_fingerprint"].as_str().unwrap();
     let pair = BTreeMap::from([(fingerprint.to_owned(), body.witness.clone())]);
@@ -669,22 +705,20 @@ fn finish_append(
     home: &mut OracleHome,
     server: &OracleServer,
     recording: &Recording,
-    prior: &Cycle,
+    prior: &Settles,
 ) -> transition::RouteResult {
     let grown = home.cycle(server, recording);
     let (route, reference) = captured_offer(&grown, home.source, server);
     line_restart::assert_offer(&route, &reference, true);
     let body = &route.accepted[line_restart::SESSION];
-    assert_ne!(
-        body.body["snapshot_fingerprint"],
-        prior.finalized[0].snapshot_fingerprint
-    );
+    assert_ne!(body.body["snapshot_fingerprint"], prior.fingerprint);
     assert!(
-        !settled(prior, body),
+        prior.misses(body),
         "the saved prefix ACK leaves the append owed"
     );
     assert!(settled(&grown, body));
     let placed = server.placement.lock().unwrap().clone();
+    drop(grown);
     home.cold_restart();
     let quiet = home.cycle(server, recording);
     assert!(quiet.finish.is_ok(), "{:?}", quiet.finish);
@@ -727,6 +761,7 @@ impl line_restart::Transcript {
         let prior = home.cycle(&server, &recording);
         let (continued_a, reference) = captured_offer(&prior, source, &server);
         line_restart::assert_offer(&continued_a, &reference, false);
+        let prior = Settles::of(prior);
         home.cold_restart();
 
         // Independent destination ledgers read the same physical object. Both
@@ -746,12 +781,14 @@ impl line_restart::Transcript {
             let (full_a, reference) = captured_offer(&prior, source, &server);
             line_restart::assert_offer(&full_a, &reference, false);
             line_restart::assert_same_offer(&full_a, &continued_a);
+            let prior = Settles::of(prior);
             control.cold_restart();
             let saved = ScanIndex::load(&control.index_path()).unwrap();
             crate::snapshots::e2_pipeline_scan_fixture::forget_continuations_for_test(
                 &control.daemon.transcript_cache,
                 &saved,
             );
+            drop(saved);
             let mut file = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&path)
@@ -782,6 +819,7 @@ impl line_restart::Transcript {
         home.write_rows(inflated);
         let prior = home.cycle(&server, &recording);
         let (before, _) = captured_offer(&prior, source, &server);
+        let prior = Settles::of(prior);
         home.cold_restart();
         home.write_rows(rows);
         let corrected = home.cycle(&server, &recording);
@@ -791,7 +829,7 @@ impl line_restart::Transcript {
             &before.accepted[line_restart::SESSION].body,
             &zero.body,
         );
-        assert!(!settled(&prior, zero));
+        assert!(prior.misses(zero));
         assert!(settled(&corrected, zero));
     }
 }
