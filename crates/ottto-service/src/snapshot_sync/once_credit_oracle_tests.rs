@@ -430,8 +430,7 @@ impl Cadence {
     fn due(&self) {
         let slug = self.source.api_slug();
         let mut cadences = source_cadences().lock().unwrap();
-        // A fresh cadence is due. The collection pulse it carries is not
-        // cadence, so it survives.
+        // A fresh cadence is due. The collection pulse it carries is not cadence, so it survives.
         if let Some(pulse) = cadences.remove(slug).and_then(|cadence| cadence.collection) {
             let config = crate::adaptive_collector::CadenceConfig::cost_first(
                 crate::snapshot_sync::SNAPSHOT_SYNC_INTERVAL,
