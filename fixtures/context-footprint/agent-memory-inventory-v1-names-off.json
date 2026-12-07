@@ -1,0 +1,79 @@
+{
+  "schema": "agent_memory_inventory.v1",
+  "scanned_at": "2026-12-07T10:00:00Z",
+  "collector_version": "0.1.277",
+  "machine_id": "machine-fixture",
+  "names_withheld": true,
+  "coverage": {
+    "config_roots_found": 3,
+    "config_roots_scanned": 2,
+    "skipped": [
+      {
+        "root_id": "claude_slot_0123456789abcdef0123456789abcdef",
+        "path": null,
+        "reason": "not_permitted"
+      }
+    ]
+  },
+  "config_roots": [
+    {
+      "root_id": "default",
+      "kind": "default",
+      "path": null,
+      "outside_home": false,
+      "account_identifier_hash": "acct-hash-fixture-0001",
+      "organization_identifier_hash": "org-hash-fixture-0001",
+      "auto_memory": {
+        "enabled": true,
+        "source": "default"
+      }
+    },
+    {
+      "root_id": "claude_slot_0123456789abcdef0123456789abcdef",
+      "kind": "ottto_slot",
+      "path": null,
+      "outside_home": true,
+      "account_identifier_hash": null,
+      "organization_identifier_hash": null,
+      "auto_memory": {}
+    },
+    {
+      "root_id": "claude_slot_fedcba9876543210fedcba9876543210",
+      "kind": "custom_env",
+      "path": null,
+      "outside_home": false,
+      "account_identifier_hash": null,
+      "organization_identifier_hash": null,
+      "auto_memory": {
+        "enabled": false,
+        "source": "user_settings"
+      }
+    }
+  ],
+  "stores": [
+    {
+      "store_id": "0f1e2d3c4b5a6978",
+      "root_ids": [
+        "default",
+        "claude_slot_fedcba9876543210fedcba9876543210"
+      ],
+      "repository": {
+        "workspace_hash": "3f1e2d4c5b6a79880716253443526170819a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"
+      },
+      "note_count": 3,
+      "total_bytes": 1332,
+      "index": {
+        "present": true,
+        "bytes": 120,
+        "lines": 3,
+        "chars_utf16": 118,
+        "loaded_lines": 3,
+        "truncated_by_limit": false,
+        "limit_rule": "context-footprint-measure.v1"
+      },
+      "notes": [],
+      "notes_truncated": false,
+      "notes_withheld": 3
+    }
+  ]
+}

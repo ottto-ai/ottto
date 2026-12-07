@@ -792,6 +792,10 @@ pub struct ActivityHintResponse {
     /// Codex footprint measurements require a current server opt-in.
     #[serde(default)]
     pub codex_skill_list_contract: Option<String>,
+    /// Exact `agent_memory_inventory.v1` once the receiver takes the daemon's
+    /// body; missing/null/unknown sends no memory inventory.
+    #[serde(default)]
+    pub agent_memory_inventory_contract: Option<String>,
     #[serde(default)]
     pub session_attribution_enabled: bool,
     /// Additive server capability for bounded private labels on opaque
@@ -2899,6 +2903,20 @@ impl SnapshotApiClient {
                 .send_json(request),
         );
         relay_token_upload_response(sent, "context footprint")
+    }
+
+    /// Upload one `agent_memory_inventory.v1` body (Claude relay token).
+    pub fn upload_agent_memory_inventory(
+        &self,
+        relay_token: &str,
+        request: &Value,
+    ) -> Result<Value> {
+        let sent = relay_sent(
+            relay_token,
+            self.relay_token_post("/api/v1/agent-memory/inventory", relay_token)
+                .send_json(request),
+        );
+        relay_token_upload_response(sent, "memory inventory")
     }
 
     /// A POST with the source-scoped relay token; see

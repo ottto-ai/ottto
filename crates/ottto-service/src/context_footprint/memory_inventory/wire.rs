@@ -1,0 +1,234 @@
+//! The `agent_memory_inventory.v1` upload body, its fixed-order 1 MiB budget
+//! fill and the digest the upload record compares.
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
+/// One serialized budget per upload (Ron, 2026-12-05).
+pub(super) const BODY_BUDGET_BYTES: usize = 1024 * 1024;
+/// The receiver's bound on listed notes per store; `note_count` stays exact.
+pub(super) const MAX_NOTE_ROWS_PER_STORE: usize = 2_000;
+/// `MEMORY.md` counts come from the measure `/context` uploads use.
+pub(super) const LIMIT_RULE: &str = "context-footprint-measure.v1";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct Inventory {
+    pub(super) schema: &'static str,
+    pub(super) scanned_at: String,
+    pub(super) collector_version: String,
+    pub(super) machine_id: String,
+    pub(super) names_withheld: bool,
+    pub(super) coverage: Coverage,
+    pub(super) config_roots: Vec<RootRow>,
+    pub(super) stores: Vec<StoreRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct Coverage {
+    pub(super) config_roots_found: usize,
+    pub(super) config_roots_scanned: usize,
+    pub(super) skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct Skipped {
+    pub(super) root_id: String,
+    /// Home-relative while names are on; null outside home or with names off.
+    pub(super) path: Option<String>,
+    pub(super) reason: SkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SkipReason {
+    Unreadable,
+    NotPermitted,
+    NotLocal,
+    Missing,
+    TooManyEntries,
+    TooManyStores,
+    UnsupportedPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RootKind {
+    Default,
+    OtttoSlot,
+    CustomEnv,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct RootRow {
+    pub(super) root_id: String,
+    pub(super) kind: RootKind,
+    pub(super) path: Option<String>,
+    pub(super) outside_home: bool,
+    pub(super) account_identifier_hash: Option<String>,
+    pub(super) organization_identifier_hash: Option<String>,
+    pub(super) auto_memory: AutoMemory,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(super) struct AutoMemory {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<AutoMemorySource>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AutoMemorySource {
+    Default,
+    UserSettings,
+    Managed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct StoreRow {
+    pub(super) store_id: String,
+    pub(super) root_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) repository: Option<RepositoryRow>,
+    pub(super) note_count: u64,
+    pub(super) total_bytes: u64,
+    pub(super) index: IndexRow,
+    pub(super) notes: Vec<NoteRow>,
+    pub(super) notes_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) notes_withheld: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct RepositoryRow {
+    /// The git common-dir `repository_hash` footprint and session uploads carry.
+    pub(super) workspace_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct IndexRow {
+    pub(super) present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) chars_utf16: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) loaded_lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) truncated_by_limit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) limit_rule: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) modified_day: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NoteType {
+    User,
+    Feedback,
+    Project,
+    Reference,
+}
+
+impl NoteType {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "feedback" => Some(Self::Feedback),
+            "project" => Some(Self::Project),
+            "reference" => Some(Self::Reference),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct NoteRow {
+    pub(super) file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub(super) note_type: Option<NoteType>,
+    pub(super) bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) modified_day: Option<String>,
+    pub(super) linked_from_index: bool,
+}
+
+/// Adds note rows in a fixed order (stores in body order, each store's rows
+/// as given) until the next row would push the serialized body past `budget`
+/// or a store holds [`MAX_NOTE_ROWS_PER_STORE`] rows. Every store left with
+/// unlisted rows is marked `notes_truncated`. `rows[i]` belongs to
+/// `body.stores[i]`. Fails only when the summaries alone exceed the budget.
+pub(super) fn fill_notes(
+    body: &mut Inventory,
+    rows: Vec<Vec<NoteRow>>,
+    budget: usize,
+) -> Result<()> {
+    let mut size = encoded_len(body)?;
+    if size > budget {
+        return Err(anyhow!(
+            "memory inventory summaries exceed the upload budget"
+        ));
+    }
+    let mut full = false;
+    for (store, candidates) in body.stores.iter_mut().zip(rows) {
+        for row in candidates {
+            if full || store.notes.len() >= MAX_NOTE_ROWS_PER_STORE {
+                store.notes_truncated = true;
+                break;
+            }
+            let added = encoded_len(&row)? + usize::from(!store.notes.is_empty());
+            if size + added > budget {
+                full = true;
+                store.notes_truncated = true;
+                break;
+            }
+            size += added;
+            store.notes.push(row);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encoded_len(value: &impl Serialize) -> Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|error| anyhow!("encode memory inventory: {error}"))?;
+    Ok(counter.0)
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// SHA-256 of the body as sent, without `scanned_at`: an unchanged scan has
+/// an unchanged digest.
+pub(super) fn digest(body: &Inventory) -> Result<String> {
+    let mut value =
+        serde_json::to_value(body).map_err(|error| anyhow!("encode memory inventory: {error}"))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("scanned_at");
+    }
+    let bytes =
+        serde_json::to_vec(&value).map_err(|error| anyhow!("encode memory inventory: {error}"))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}

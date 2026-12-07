@@ -7,6 +7,10 @@
 //! `AgentContextStatus`/`context_live`, which reflects active session load from
 //! statusLine `context_window`.
 
+mod memory_inventory;
+#[cfg(test)]
+pub(crate) use memory_inventory::RECORD_FILE as MEMORY_INVENTORY_RECORD_FILE;
+
 use crate::command_env::SpawnEnv;
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
 use crate::instruction_inventory::{
@@ -409,17 +413,35 @@ fn harvest_source(
                 return Ok(ContextHarvestOutcome::default());
             }
             let _ = fs::remove_file(&marker);
-            return harvest_recent_workspaces(
+            let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
+            let harvested = harvest_recent_workspaces(
                 client,
                 &mint,
                 support_dir,
                 &identity,
                 home,
                 machine_id,
-                FootprintRules::for_pass(support_dir, &identity, Some(&hint)),
+                rules,
                 inventory_paths(Some(&hint)),
                 projection,
             );
+            // The auto memory inventory needs a fresh hint (its contract gate).
+            let memory = memory_inventory::harvest(
+                &memory_inventory::Pass {
+                    client,
+                    mint_relay_token: &mint,
+                    support_dir,
+                    identity: &identity,
+                    home,
+                    machine_id,
+                    device_secret,
+                    hint: &hint,
+                    policy: rules.policy,
+                },
+                projection,
+            );
+            eprintln!("memory_inventory_metrics {memory}");
+            return harvested;
         }
         Err(_) if read_marker(&marker).as_deref() == Some(identity.as_str()) => {
             return Ok(ContextHarvestOutcome::default())

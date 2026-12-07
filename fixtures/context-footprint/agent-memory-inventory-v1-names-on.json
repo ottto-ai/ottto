@@ -1,0 +1,96 @@
+{
+  "schema": "agent_memory_inventory.v1",
+  "scanned_at": "2026-12-07T10:00:00Z",
+  "collector_version": "0.1.277",
+  "machine_id": "machine-fixture",
+  "names_withheld": false,
+  "coverage": {
+    "config_roots_found": 3,
+    "config_roots_scanned": 2,
+    "skipped": [
+      {
+        "root_id": "claude_slot_0123456789abcdef0123456789abcdef",
+        "path": null,
+        "reason": "not_permitted"
+      }
+    ]
+  },
+  "config_roots": [
+    {
+      "root_id": "default",
+      "kind": "default",
+      "path": "~/.claude",
+      "outside_home": false,
+      "account_identifier_hash": "acct-hash-fixture-0001",
+      "organization_identifier_hash": "org-hash-fixture-0001",
+      "auto_memory": {
+        "enabled": true,
+        "source": "default"
+      }
+    },
+    {
+      "root_id": "claude_slot_0123456789abcdef0123456789abcdef",
+      "kind": "ottto_slot",
+      "path": null,
+      "outside_home": true,
+      "account_identifier_hash": null,
+      "organization_identifier_hash": null,
+      "auto_memory": {}
+    },
+    {
+      "root_id": "claude_slot_fedcba9876543210fedcba9876543210",
+      "kind": "custom_env",
+      "path": "~/Library/Application Support/Ottto/claude-accounts/claude_slot_fedcba9876543210fedcba9876543210",
+      "outside_home": false,
+      "account_identifier_hash": null,
+      "organization_identifier_hash": null,
+      "auto_memory": {
+        "enabled": false,
+        "source": "user_settings"
+      }
+    }
+  ],
+  "stores": [
+    {
+      "store_id": "a1b2c3d4e5f6a7b8",
+      "root_ids": [
+        "default",
+        "claude_slot_fedcba9876543210fedcba9876543210"
+      ],
+      "repository": {
+        "workspace_hash": "3f1e2d4c5b6a79880716253443526170819a8b7c6d5e4f3a2b1c0d9e8f7a6b5c",
+        "display_name": "example-repo"
+      },
+      "note_count": 3,
+      "total_bytes": 1332,
+      "index": {
+        "present": true,
+        "bytes": 120,
+        "lines": 3,
+        "chars_utf16": 118,
+        "loaded_lines": 3,
+        "truncated_by_limit": false,
+        "limit_rule": "context-footprint-measure.v1",
+        "modified_day": "2026-11-27"
+      },
+      "notes": [
+        {
+          "file": "feedback_style.md",
+          "name": "style",
+          "description": "Prefer short answers",
+          "type": "feedback",
+          "bytes": 812,
+          "modified_day": "2026-11-25",
+          "linked_from_index": true
+        },
+        {
+          "file": "project_notes.md",
+          "bytes": 400,
+          "modified_day": "2026-11-20",
+          "linked_from_index": false
+        }
+      ],
+      "notes_truncated": true
+    }
+  ]
+}

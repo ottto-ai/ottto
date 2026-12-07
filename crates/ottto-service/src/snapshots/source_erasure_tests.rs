@@ -140,6 +140,14 @@ impl Fixture {
             );
             kept.push(self.support.join(dir).join("org_disabled"));
         }
+        if source == SnapshotSource::ClaudeCode {
+            // The memory inventory's upload record follows the footprint witnesses.
+            witnesses.push(
+                self.support
+                    .join(crate::context_footprint::STATE_DIR)
+                    .join(crate::context_footprint::MEMORY_INVENTORY_RECORD_FILE),
+            );
+        }
         for path in witnesses.iter().chain(&kept) {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, CANARY).unwrap();
