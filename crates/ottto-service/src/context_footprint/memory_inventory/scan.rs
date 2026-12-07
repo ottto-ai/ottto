@@ -134,7 +134,7 @@ pub(super) fn scan(
                                 Found::New(mut store) => {
                                     store.root_ids = vec![spec.root_id.clone()];
                                     known.insert(store.canonical_dir.clone(), stores.len());
-                                    stores.push(store);
+                                    stores.push(*store);
                                 }
                             }
                         }
@@ -273,7 +273,7 @@ fn volume_is_local(file: &File) -> bool {
 
 enum Found {
     Known(usize),
-    New(ScannedStore),
+    New(Box<ScannedStore>),
 }
 
 /// Lists `projects/*/memory` under one root, in name order. A listing or
@@ -347,7 +347,7 @@ fn read_root(
             store.index = index_counts(&canonical, bytes)?;
             store.index_day = modified.and_then(utc_day);
         }
-        found.push(Found::New(store));
+        found.push(Found::New(Box::new(store)));
     }
     Ok(found)
 }
