@@ -23,8 +23,8 @@
 //     copy-derived invalidation, tracking confirmation, quarantine prune,
 //     manifest window, cache-head debt, re-offer deadline, reprojected
 //     refusal, held quarantine retry, telemetry-only binding). Earlier saves
-//     stand; nothing sent; error. Not pinned here: plain error propagation
-//     before any upload.
+//     stand; nothing sent; error. `claude_finish_publishes_copy_invalidation_before_upload`
+//     pins the copy-derived invalidation save.
 //  5. Recovery-only pass whose local checkpoint fails. Nothing sent; error.
 //     Not pinned here, as row 6.
 //  6. Recovery-only pass whose local checkpoint succeeds. Saves the index
@@ -607,4 +607,574 @@ fn success_receipt_send_failure_fails_the_pass_and_leaves_the_walk_gate_unarmed(
         assert_eq!(next.gate["census_complete"], true, "walks: {}", next.gate);
         assert_eq!(scan_statuses(&server).len(), receipts + 2, "and reports");
     });
+}
+
+const COPY: &str = "2338a80a-f36e-4cbc-a5bb-50fc66430ba5";
+const ABSENT: &str = "6338a80a-f36e-4cbc-a5bb-50fc66430ba5";
+const COPY_CLOCK: &str = "2026-08-02T10:00:00Z";
+const FLOOR: &str = "2026-08-02T06:00:00Z";
+const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
+const FINISH_FOLD_RECEIPT_SHA256: &str =
+    "2732182cc6c50c2c96f19ab68763fdcf1599b18d7847b94da3bdec4ae5cdf066";
+
+fn copy_turn(session: &str, id: &str, at: &str, writer: &str) -> Value {
+    json!({"type":"assistant", "sessionId":session, "version":writer,
+        "timestamp":at, "requestId":id, "message":{"id":format!("msg-{id}"),
+            "model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10,
+                "cache_read_input_tokens":3,"cache_creation_input_tokens":7,
+                "cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":2}}}})
+}
+
+fn copy_transcript_rows(session: &str) -> Vec<Value> {
+    let a = copy_turn(session, "a", "2026-08-02T07:00:10Z", "2.1.222");
+    if session == IDENTITY_PIPELINE_ROOT {
+        return vec![a];
+    }
+    let org = |uuid: &str| {
+        json!({"type":"attachment","sessionId":session,
+        "attachment":{"type":"credential_org","organizationUuid":uuid}})
+    };
+    vec![
+        org(IDENTITY_PIPELINE_ORG),
+        a,
+        copy_turn(session, "c", "2026-08-02T07:03:10Z", "2.1.229"),
+        json!({"type":"attachment","sessionId":session,"attachment":{
+            "type":"session_context","context":{"userEmail":""}}}),
+        org(ORG_B),
+        copy_turn(session, "own", "2026-08-02T08:10:00Z", "2.1.229"),
+    ]
+}
+
+fn copy_clock(at: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(at, &Rfc3339).unwrap()
+}
+
+fn install_transcript(path: &Path, session: &str, modified: std::time::SystemTime) {
+    write_rows_at(path, &copy_transcript_rows(session));
+    // Discovery consults the real census clock before the observation clock is installed.
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+fn observe_copy_reads<T>(f: impl FnOnce() -> T) -> (T, Value) {
+    let before = crate::claude_local_otel::evidence_read_counts_for_test();
+    let (result, io) = crate::snapshots::OwnedSourceScan::observe_oracle_io(f);
+    let after = crate::claude_local_otel::evidence_read_counts_for_test();
+    (
+        result,
+        json!({"consumed":io.consumed, "anchors":io.anchor_reads,
+        "cheap_checks":io.cheap_checks, "other":io.other_reads, "parse":io.parse_activity,
+        "api_calls":after.0 - before.0, "trace_calls":after.1 - before.1}),
+    )
+}
+
+/// Two completed reads, each with its own progress owner.
+fn stored_copy(index: &Path, name: &str) -> (Value, Value, u64) {
+    let point = crate::snapshots::state_v2::identity_rows_for_test::<Value>(index)
+        .unwrap()
+        .remove(name)
+        .expect("stored COPY point");
+    let read = crate::snapshot_sync::with_state_v2_progress_owner(index, None, |owner, _| {
+        crate::snapshots::read_progress_rows(index, owner)
+    })
+    .unwrap();
+    (point, read.ledger.unwrap(), read.rows.generation())
+}
+
+fn seed_copy(home: &AckFinishHome, prep: &mut SourcePreparation) -> (String, Value) {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../snapshots/fixtures/claude_released_copy_prefix.json"
+    ))
+    .unwrap();
+    let body = &fixture["identity.copy"];
+    for (n, org, count) in [(0, IDENTITY_PIPELINE_ORG, 2), (1, ORG_B, 1)] {
+        let row = &body["usage_buckets"][n]["model_usage"][0];
+        let evidence = row["evidence_ref"].as_u64().unwrap() as usize;
+        let hash = ottto_core::billing_identity_hash("anthropic", "organization", org).unwrap();
+        assert_eq!(
+            (
+                row["request_count"].as_u64(),
+                body["request_evidence"][evidence]["provider_workspace_hash"].as_str()
+            ),
+            (Some(count), Some(hash.as_str()))
+        );
+    }
+    let context = prep.attribution_context.as_ref();
+    assert!(context.is_some());
+    let p = &mut prep.upload_progress;
+    assert!(p.rows.is_some());
+    p.accepted_identity_buckets.bind_context(context);
+    p.load_identity([COPY]).unwrap();
+    let name = p.accepted_identity_buckets.row_name(COPY).unwrap();
+    p.accepted_identity_buckets.record(body);
+    p.save(&prep.upload_progress_path).unwrap();
+    assert!(p.accepted_identity_buckets.get(COPY).is_none());
+    let (point, ledger, generation) = stored_copy(&prep.index_path, &name);
+    let accepted = &point["accepted"];
+    let epoch = p.accepted_identity_buckets.epoch().unwrap();
+    assert!(!epoch.is_empty());
+    assert_eq!(
+        [
+            &accepted["key_epoch"],
+            &ledger["accepted_identity_scope"]["key_epoch"]
+        ],
+        [&json!(epoch); 2]
+    );
+    assert_eq!(point["progress_generation"], generation);
+    assert!(
+        generation
+            >= ledger["accepted_identity_scope"]["discard_before"]
+                .as_u64()
+                .unwrap()
+    );
+    let mut cold = reload_progress(home, &prep.index_path, &prep.upload_progress_path);
+    cold.accepted_identity_buckets.bind_context(context);
+    cold.load_identity([COPY]).unwrap();
+    assert_eq!(
+        serde_json::to_value(cold.accepted_identity_buckets.get(COPY).unwrap()).unwrap(),
+        *accepted
+    );
+    let starts = [1_785_654_000_i64, 1_785_657_600];
+    assert_eq!(accepted["starts"], json!(starts));
+    let shares = accepted["shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 2);
+    for (share, start) in shares.iter().zip(starts) {
+        assert_eq!(share["bucket"], start);
+        assert!(share["authority"].is_string());
+    }
+    assert_ne!(shares[0]["authority"], shares[1]["authority"]);
+    (name, point)
+}
+
+fn copy_index_proof(index: &Path, copy: &Path) -> Value {
+    let saved = ScanIndex::load(index).unwrap();
+    let key = index_key(copy);
+    json!({"file_receipt":saved.files.get(&key).and_then(|entry| entry.upload_context_receipt.as_ref()),
+        "file_entities":saved.file_snapshot_fingerprints.get(&key),
+        "accepted":saved.accepted_snapshot_fingerprints_for_test(), "proof":saved.upload_context_proof})
+}
+
+fn take_copy_batches(server: &AckScriptedServer) -> (Vec<Vec<u8>>, Vec<Value>) {
+    let mut locked = server.observer.lock().unwrap();
+    let observer = locked.as_mut().unwrap();
+    (
+        std::mem::take(&mut observer.requests),
+        std::mem::take(&mut observer.replies),
+    )
+}
+
+fn assert_no_copy_batches(server: &AckScriptedServer) -> Value {
+    let (posts, replies) = take_copy_batches(server);
+    assert_eq!(
+        (posts.len(), replies.len()),
+        (0, 0),
+        "no batch, reply refs or accepted credit"
+    );
+    json!({"posts":posts.len(),"replies":replies})
+}
+
+/// Read the durable point and notices on the receiver thread while the sender
+/// still awaits its first batch reply.
+fn observe_before_copy_ack(
+    server: &AckScriptedServer,
+    index: PathBuf,
+    name: String,
+    support: PathBuf,
+) -> std::sync::mpsc::Receiver<(Value, Value, BTreeSet<String>)> {
+    let (send, recv) = std::sync::mpsc::channel();
+    server.observer.lock().unwrap().as_mut().unwrap().before_ack = Some(Box::new(move || {
+        let (point, ledger, _) = stored_copy(&index, &name);
+        let pending = crate::claude_local_otel::telemetry_notices::pending(&support).unwrap();
+        send.send((point, ledger["telemetry_only"].clone(), pending))
+            .unwrap();
+    }));
+    recv
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyPass {
+    RestartAfterFault,
+    Control,
+    Telemetry,
+}
+
+/// A normal transcript earns its file receipt in the base context. The entity
+/// stamp uses the cycle's resumed-prefix context. Both are runtime inputs and
+/// must be captured before reloading the selected index.
+fn file_receipt<'a>(
+    saved: &'a ScanIndex,
+    file: &Path,
+    base_context: &str,
+) -> &'a crate::snapshots::upload_context_receipt::Receipt {
+    let entry = &saved.files[&index_key(file)];
+    let receipt = entry.upload_context_receipt.as_ref().expect("settled file");
+    assert_eq!(receipt.context_fingerprint, base_context);
+    assert_eq!(
+        receipt.replay_generation,
+        crate::snapshots::upload_context_receipt::RECEIPT_REPLAY_EPOCH
+    );
+    assert_eq!(receipt.source_witness, entry.source_file_fingerprint);
+    assert_eq!(
+        entry.last_upload_body_witness.as_ref(),
+        Some(&receipt.body_witness)
+    );
+    receipt
+}
+
+fn settled_copy(
+    index: &Path,
+    copy: &Path,
+    item: &SnapshotItem,
+    base_context: &str,
+    mode_context: &str,
+) -> Value {
+    let saved = ScanIndex::load(index).unwrap();
+    let fp = &item.snapshot_fingerprint;
+    let witness = snapshot_upload_body_witness(item);
+    let accepted = saved.accepted_snapshot_fingerprint_recorded(fp);
+    assert!(accepted);
+    let proof = serde_json::to_value(&saved.upload_context_proof).unwrap();
+    let stamp = &proof["entity_stamps"][fp.as_str()];
+    assert_eq!(stamp["context_fingerprint"], mode_context);
+    assert_eq!(stamp["body_witness"], witness);
+    let (slot, rows) = crate::snapshots::upload_context_receipt::SlotRows::capture(item);
+    assert_eq!(
+        saved.upload_context_proof.request_contributions.get(&slot),
+        Some(&rows)
+    );
+    assert_eq!(rows.body_witness, witness);
+    let receipt = file_receipt(&saved, copy, base_context);
+    assert_eq!(
+        saved.file_snapshot_fingerprints[&index_key(copy)],
+        BTreeSet::from([fp.clone()])
+    );
+    assert_eq!(
+        item.source_file_fingerprint.as_ref(),
+        Some(&receipt.source_witness)
+    );
+    assert_eq!(
+        receipt.body_witness,
+        crate::snapshots::snapshot_file_upload_body_set_hex([&witness])
+    );
+    json!({"stamp":stamp["body_witness"], "contribution":rows.body_witness,
+           "file_body_set":receipt.body_witness, "accepted":accepted})
+}
+
+fn assert_corrected_copy_rows(body: &Value) {
+    let buckets = body["usage_buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2);
+    for (bucket, start) in buckets
+        .iter()
+        .zip(["2026-08-02T07:00:00Z", "2026-08-02T08:00:00Z"])
+    {
+        assert_eq!(bucket["bucket_start"], start);
+        assert_eq!(bucket["model_usage"].as_array().unwrap().len(), 1);
+        let row = &bucket["model_usage"][0];
+        assert_eq!(
+            ["request_count", "input_tokens", "output_tokens"]
+                .map(|field| row[field].as_u64().unwrap()),
+            [1, 10, 10]
+        );
+        assert!(row.get("identity_parts").is_none());
+    }
+    assert!(buckets[0]["model_usage"][0].get("evidence_ref").is_none());
+    let b = buckets[1]["model_usage"][0]["evidence_ref"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(
+        body["request_evidence"][b]["provider_workspace_hash"],
+        ottto_core::billing_identity_hash("anthropic", "organization", ORG_B).unwrap()
+    );
+}
+
+fn copy_finish_arm(arm: CopyPass, modified: std::time::SystemTime) -> Value {
+    use crate::claude_local_otel::telemetry_notices;
+    use crate::snapshot_watcher::{request_listing_all, ListingTrigger};
+    use crate::snapshots::claude_request_identity::take_identity_counts;
+    use crate::snapshots::state_v2;
+    use base64::Engine as _;
+
+    let server = AckScriptedServer::new();
+    let hint = json!({"server_time":COPY_CLOCK, "session_attribution_enabled":true,
+        "session_attribution_hmac_key_version":crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
+        "session_attribution_hmac_key":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42;32])});
+    *server.observer.lock().unwrap() = Some(AckBatchObserver {
+        hint_fields: hint.as_object().unwrap().clone(),
+        ..Default::default()
+    });
+    let mut home = AckFinishHome::new(&server);
+    home.observation_time = Some(COPY_CLOCK);
+    let root = home
+        .fixture
+        .home
+        .join(".claude/projects/-synthetic-repo")
+        .join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let copy = root.with_file_name(format!("{COPY}.jsonl"));
+    let snapshots = home.support.join("snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    std::fs::write(
+        snapshots.join("claude_code-reemission-exclusions.txt"),
+        "# no excluded sessions\n",
+    )
+    .unwrap();
+    install_transcript(&root, IDENTITY_PIPELINE_ROOT, modified);
+    let births = [
+        (&root, "2026-08-02T07:00:00Z"),
+        (&copy, "2026-08-02T07:03:00Z"),
+    ]
+    .map(|(path, at)| {
+        (
+            index_key(path),
+            u64::try_from(copy_clock(at).unix_timestamp_nanos()).unwrap(),
+        )
+    })
+    .into_iter()
+    .collect();
+    crate::snapshots::OwnedSourceScan::with_oracle_births(births, || {
+        let (prep, index, scan) = home.prepare_raw();
+        let index_path = prep.index_path.clone();
+        let root_context = index.copy_prefix_base_upload_context.clone().unwrap();
+        home.finish(prep, index, scan).unwrap();
+        let (_, root_replies) = take_copy_batches(&server);
+        assert_eq!(root_replies.len(), 1);
+        assert_eq!(
+            root_replies[0]["accepted_entities"][0]["source_session_id"],
+            IDENTITY_PIPELINE_ROOT
+        );
+        file_receipt(&ScanIndex::load(&index_path).unwrap(), &root, &root_context);
+        if arm == CopyPass::Telemetry {
+            let mut observer = server.observer.lock().unwrap();
+            let fields = &mut observer.as_mut().unwrap().hint_fields;
+            fields.insert("snapshot_head_cas_enabled".into(), true.into());
+            fields.insert(
+                "claude_otel_only_sessions_contract".into(),
+                "claude_otel_only_sessions:v1".into(),
+            );
+            fields.insert("claude_otel_only_pairing_floor".into(), FLOOR.into());
+        }
+        install_transcript(&copy, COPY, modified);
+        request_listing_all(ListingTrigger::Rescan);
+        let ((mut prep, mut index, mut scan), prepare_reads) =
+            observe_copy_reads(|| home.prepare_raw());
+        assert!(scan
+            .snapshots
+            .iter()
+            .any(|item| item.source_session_id == COPY));
+        let (name, seeded) = seed_copy(&home, &mut prep);
+        let mut fault = Value::Null;
+        let mut quiet = Value::Null;
+        let receipts = receipt_count(&server);
+        if arm == CopyPass::RestartAfterFault {
+            let durable = stored_copy(&index_path, &name);
+            let proof = copy_index_proof(&index_path, &copy);
+            state_v2::take_progress_pages_for_test();
+            take_identity_counts();
+            state_v2::fail_next_progress_commit_for_test(&index, None);
+            let (result, reads) = observe_copy_reads(|| home.finish(prep, index, scan));
+            let invalidated = serde_json::to_value(take_identity_counts()).unwrap()["identity_cap"]
+                ["copy_derived_proof_invalidated"]
+                .clone();
+            let pages = state_v2::take_progress_pages_for_test();
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "snapshot upload progress page was not published");
+            assert_eq!(
+                (pages.not_published, pages.committed, pages.reload),
+                (1, 0, 0)
+            );
+            assert_eq!(invalidated, 1);
+            let traffic = assert_no_copy_batches(&server);
+            let fault_receipts = receipt_count(&server) - receipts;
+            assert_eq!(fault_receipts, 0);
+            let after_fault = stored_copy(&index_path, &name);
+            assert_eq!(after_fault, durable);
+            assert_eq!(copy_index_proof(&index_path, &copy), proof);
+            home.daemon = test_daemon("otm_test");
+            state_v2::cold_close_for_test(&index_path).unwrap();
+            crate::snapshots::clear_remembered_tripwire_for_test();
+            request_listing_all(ListingTrigger::Start);
+            let (retry, retry_reads) = observe_copy_reads(|| home.prepare_raw());
+            (prep, index, scan) = retry;
+            fault = json!({"error":error, "invalidated":invalidated, "not_published":pages.not_published,
+                "committed":pages.committed, "reload":pages.reload, "traffic":traffic,
+                "receipts":fault_receipts, "preserved_shares":after_fault.0["accepted"]["shares"],
+                "finish_reads":reads, "retry_prepare_reads":retry_reads});
+        }
+        assert!(prep.attribution_context.is_some());
+        assert!(!prep.cache_observations_enabled);
+        assert!(scan
+            .snapshots
+            .iter()
+            .any(|item| item.source_session_id == COPY));
+        if arm == CopyPass::Telemetry {
+            assert!(prep.upload_progress.telemetry_only.is_none());
+            telemetry_notices::configure(&home.support, true).unwrap();
+            for session in [COPY, ABSENT] {
+                telemetry_notices::appended_for_test(&home.support, session);
+            }
+            assert_eq!(
+                telemetry_notices::pending(&home.support).unwrap(),
+                BTreeSet::from([COPY.to_owned(), ABSENT.to_owned()])
+            );
+        }
+        let sample = observe_before_copy_ack(
+            &server,
+            index_path.clone(),
+            name.clone(),
+            home.support.clone(),
+        );
+        let capture = FinalizedCapture::start();
+        let base_context = index.copy_prefix_base_upload_context.clone().unwrap();
+        let progress = prep.upload_progress.clone();
+        let policy = prep.upload_policy;
+        let (result, finish_reads) = observe_copy_reads(|| home.finish(prep, index, scan));
+        result.unwrap();
+        let mut items = capture.take();
+        drop(capture);
+        let (point, ledger, pending) = sample
+            .try_recv()
+            .expect("first batch sampled before its ACK");
+        assert!(
+            point["progress_generation"].as_u64().unwrap()
+                > seeded["progress_generation"].as_u64().unwrap()
+        );
+        assert_eq!(point["accepted"]["starts"], seeded["accepted"]["starts"]);
+        assert_eq!(
+            point["accepted"]["shares"],
+            json!([seeded["accepted"]["shares"][1]])
+        );
+        assert!(pending.is_empty());
+        if arm == CopyPass::Telemetry {
+            assert_eq!(
+                ledger["floor"],
+                json!(copy_clock(FLOOR).unix_timestamp_nanos())
+            );
+            assert_eq!(ledger["candidates"], json!({(ABSENT):{}}));
+        } else {
+            assert!(ledger.is_null());
+        }
+        let (posts, replies) = take_copy_batches(&server);
+        assert_eq!((posts.len(), replies.len(), items.len()), (1, 1, 1));
+        let item = &mut items[0];
+        prepare_snapshot_cache_for_upload(item, &progress, false);
+        assert_eq!(
+            (
+                item.source_session_id.as_str(),
+                item.request_identity_refusals
+            ),
+            (COPY, 0)
+        );
+        let fp = &item.snapshot_fingerprint;
+        let witness = snapshot_upload_body_witness(item);
+        let version = crate::snapshot_client::snapshot_ack_body_witness_version(item).unwrap();
+        let reply = &replies[0];
+        assert_eq!(reply["accepted"], 1);
+        assert_eq!(
+            reply["accepted_entities"],
+            json!([{"source_session_id":COPY,
+            "snapshot_fingerprint":fp,"occurrence_count":1,"body_witness_version":version,
+            "body_witness_digest":version.map(|_| &witness)}])
+        );
+        for field in [
+            "unchanged_entities",
+            "rejected_entities",
+            "conflict_entities",
+        ] {
+            assert_eq!(reply[field], json!([]));
+        }
+        assert_eq!(receipt_count(&server), receipts + 1);
+        let status = last_receipt(&server);
+        assert_eq!(
+            (&status["last_uploaded_count"], &status["last_error_code"]),
+            (&json!(1), &Value::Null)
+        );
+        let custody = settled_copy(
+            &index_path,
+            &copy,
+            item,
+            &base_context,
+            progress.context_resend.active.as_deref().unwrap(),
+        );
+        let route = transition::RouteResult::emitted_under(
+            transition::Mode::Ram,
+            SnapshotSource::ClaudeCode,
+            posts,
+            &items,
+            policy,
+        );
+        let body = &route.snapshots[COPY];
+        assert_corrected_copy_rows(body);
+        if arm == CopyPass::RestartAfterFault {
+            let proof = copy_index_proof(&index_path, &copy);
+            let (settled, _, _) = stored_copy(&index_path, &name);
+            let quiet_start = receipt_count(&server);
+            let ((prep, index, scan), reads) = observe_copy_reads(|| home.prepare_raw());
+            let (result, finish) = observe_copy_reads(|| home.finish(prep, index, scan));
+            result.unwrap();
+            let traffic = assert_no_copy_batches(&server);
+            assert_eq!(copy_index_proof(&index_path, &copy), proof);
+            assert_eq!(stored_copy(&index_path, &name).0, settled);
+            let uploaded: u64 = server.statuses.lock().unwrap()[quiet_start..]
+                .iter()
+                .map(|status| status["last_uploaded_count"].as_u64().unwrap())
+                .sum();
+            assert_eq!(uploaded, 0);
+            quiet = json!({"traffic":traffic, "uploaded":uploaded, "prepare_reads":reads, "finish_reads":finish});
+        }
+        json!({"item":body, "reply":reply, "uploaded":status["last_uploaded_count"], "custody":custody,
+            "before_ack":{"starts":point["accepted"]["starts"],"shares":point["accepted"]["shares"],
+                "telemetry_floor":ledger["floor"],"candidates":ledger["candidates"],"pending":pending},
+            "prepare_reads":prepare_reads, "finish_reads":finish_reads, "fault":fault, "quiet":quiet})
+    })
+}
+
+/// [money] A failed invalidation keeps both accepted shares. The next batch
+/// can store the corrected copy only after the first share is durably gone.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+#[serial(source_upload_deadlines)]
+fn claude_finish_publishes_copy_invalidation_before_upload() {
+    let modified = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let mut arms = [
+        CopyPass::RestartAfterFault,
+        CopyPass::Control,
+        CopyPass::Telemetry,
+    ]
+    .map(|arm| {
+        crate::snapshot_watcher::with_own_pending(|| {
+            crate::snapshots::with_remembered_tripwire_restored_for_test(|| {
+                crate::snapshots::with_max_gated_claude_revision(3, || {
+                    with_scan_clock(copy_clock(COPY_CLOCK).unix_timestamp() as u64, || {
+                        copy_finish_arm(arm, modified)
+                    })
+                })
+            })
+        })
+    });
+    for other in &arms[1..] {
+        assert_eq!(arms[0]["item"], other["item"]);
+        assert_eq!(arms[0]["reply"], other["reply"]);
+    }
+    for phase in ["prepare_reads", "finish_reads"] {
+        assert_eq!(arms[0][phase], arms[1][phase], "unadvertised {phase}");
+    }
+    // All three ordered uploads matched. Keep one copy of the normalized wire
+    // item alongside each arm's independent transport, storage and read results.
+    let items = arms
+        .each_mut()
+        .map(|arm| arm.as_object_mut().unwrap().remove("item").unwrap());
+    let [retry, control, telemetry] = arms;
+    let receipt = json!({"item":items[0],"retry":retry,"control":control,"telemetry":telemetry});
+    let receipt =
+        String::from_utf8(crate::canonical_json::canonicalize(&receipt).unwrap()).unwrap();
+    println!("{receipt}");
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(receipt.as_bytes())),
+        FINISH_FOLD_RECEIPT_SHA256,
+        "{receipt}"
+    );
 }
