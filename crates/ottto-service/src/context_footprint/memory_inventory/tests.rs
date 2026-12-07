@@ -20,6 +20,12 @@ const NAMES_ON_FIXTURE_SHA256: &str =
     "a827fab49d69f2c87d7aa87fffa8136dd7c8f17ca088a91279aeefce0fdfb987";
 const NAMES_OFF_FIXTURE_SHA256: &str =
     "cbb7f9bbc6dc7e4ac7a357b5e8456de1026322d78d22dbc64c72a91196027716";
+/// The receiver's shared text-rule cases, byte for byte; it pins the same
+/// digest.
+const PLAIN_TEXT_CASES: &str =
+    include_str!("../../../../../fixtures/context-footprint/plain-text-cases.v1.json");
+const PLAIN_TEXT_CASES_SHA256: &str =
+    "4288192199e1ca27c77aa5382a3a7f7ccaa46b3b43b483320aec720f4a9f8511";
 const SLOT_A: &str = "claude_slot_0123456789abcdef0123456789abcdef";
 const SLOT_B: &str = "claude_slot_fedcba9876543210fedcba9876543210";
 const SECRET: &str = "synthetic-device-secret";
@@ -1534,6 +1540,32 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
     ] {
         assert!(!sensitive_text(plain), "{plain}");
         assert_eq!(checked(plain, 200).as_deref(), Some(plain));
+    }
+}
+
+/// [contract] The text rule keeps or drops exactly the receiver's shared
+/// cases, so no text is refused on one side only. Free text then passes the
+/// privacy checks (paths, addresses, credentials), which these cases do not
+/// trip, and Unicode whitespace is folded to one space: a no-break space or a
+/// line separator is sent as a space (the receiver would keep it).
+#[test]
+fn the_text_rule_matches_the_receivers_shared_cases() {
+    assert_eq!(
+        sha256_text(PLAIN_TEXT_CASES),
+        PLAIN_TEXT_CASES_SHA256,
+        "cases edited without the pin"
+    );
+    let cases: Value = serde_json::from_str(PLAIN_TEXT_CASES).unwrap();
+    assert_eq!(cases["schema"], "ottto.plain_text_cases.v1");
+    let cases = cases["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let text = case["text"].as_str().unwrap();
+        let plain = case["plain"].as_bool().unwrap();
+        let why = case["why"].as_str().unwrap();
+        assert_eq!(scan::plain_text(text), plain, "{why}");
+        let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(checked(text, 200), plain.then_some(folded), "{why}");
     }
 }
 
