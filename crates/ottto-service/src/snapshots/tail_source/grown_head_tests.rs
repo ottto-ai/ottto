@@ -387,7 +387,7 @@ fn pi_layout() -> String {
 
 /// SHA-256 of `pi_layout()`. A change here is a layout change: decide whether
 /// old heads still decode, or bump `Pi::REDUCTION_REVISION`, then update this pin.
-const PI_LAYOUT_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const PI_LAYOUT_SHA256: &str = "34a50da0e0e15fab8dec00e409c52abed3e7b1a8e4419779d44ee65a73064319";
 
 /// [money] Any drift of the stored Pi head or page layout fails here.
 #[test]
