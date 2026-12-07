@@ -312,7 +312,7 @@ fn bind_from_cwds(
 ) -> (BTreeMap<usize, Option<Binding>>, usize) {
     let positions = scan::store_positions(scan);
     let mut ordered: Vec<(String, SystemTime)> = cwds.into_iter().collect();
-    ordered.sort_by(|left, right| right.1.cmp(&left.1));
+    ordered.sort_by_key(|(_, seen)| std::cmp::Reverse(*seen));
     ordered.truncate(MAX_BINDING_CWDS);
     let mut repositories = BTreeSet::new();
     let mut lookups = 0;
