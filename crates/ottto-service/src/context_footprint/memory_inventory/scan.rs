@@ -918,7 +918,8 @@ fn project_reference(word: &str) -> bool {
 /// `a@b.com/notes`): an `@` (or a full-width or small `＠`) right after a
 /// character an address can hold, then a domain. Any non-ASCII character
 /// counts as an address character (letters of any script, combining marks),
-/// as do ideographic and full-width dots, so internationalized addresses
+/// except punctuation, which ends a domain (`“a@b.de”—`); ideographic and
+/// full-width dots count as dots, so internationalized addresses
 /// (`ü@exämple.de`, `用户@例子.中国`) are addresses too. A top-level part
 /// with an ASCII digit or sign (`lodash@1.2.3`) is not an address, unless it
 /// is an ASCII-encoded (`xn--`) one.
@@ -926,6 +927,44 @@ fn email_shaped(text: &str) -> bool {
     let at_sign = |c: char| matches!(c, '@' | '\u{FF20}' | '\u{FE6B}');
     let dot = |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
     let wide = |c: char| !c.is_ascii() && !c.is_whitespace();
+    // Non-ASCII punctuation ends a domain (a closing `”`, a `—`); joiners
+    // (U+200C, U+200D) and combining marks do not.
+    let punctuation = |c: char| {
+        !c.is_alphanumeric()
+            && !matches!(c, '\u{200C}' | '\u{200D}')
+            && matches!(c,
+                '\u{00A0}'..='\u{00BF}'
+                | '\u{00D7}'
+                | '\u{00F7}'
+                | '\u{037E}'
+                | '\u{0387}'
+                | '\u{055A}'..='\u{055F}'
+                | '\u{0589}'
+                | '\u{05BE}'
+                | '\u{05C0}'
+                | '\u{05C3}'
+                | '\u{05F3}'
+                | '\u{05F4}'
+                | '\u{060C}'
+                | '\u{060D}'
+                | '\u{061B}'
+                | '\u{061F}'
+                | '\u{066A}'..='\u{066D}'
+                | '\u{06D4}'
+                | '\u{0964}'
+                | '\u{0965}'
+                | '\u{0E5A}'
+                | '\u{0E5B}'
+                | '\u{2000}'..='\u{206F}'
+                | '\u{2E00}'..='\u{2E7F}'
+                | '\u{3000}'..='\u{303F}'
+                | '\u{FE10}'..='\u{FE1F}'
+                | '\u{FE30}'..='\u{FE6F}'
+                | '\u{FF00}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}')
+    };
     let chars: Vec<char> = text.chars().collect();
     chars.iter().enumerate().any(|(at, &c)| {
         if !at_sign(c) {
@@ -938,14 +977,11 @@ fn email_shaped(text: &str) -> bool {
         let mut domain: Vec<char> = chars[at + 1..]
             .iter()
             .copied()
-            .take_while(|&c| c.is_alphanumeric() || dot(c) || wide(c) || c == '-')
+            .take_while(|&c| {
+                c.is_alphanumeric() || dot(c) || c == '-' || (wide(c) && !punctuation(c))
+            })
             .collect();
-        // Trailing dots and non-ASCII punctuation (a closing `”`) are not
-        // part of the domain.
-        while domain
-            .last()
-            .is_some_and(|&c| dot(c) || (wide(c) && !c.is_alphanumeric()))
-        {
+        while domain.last().is_some_and(|&c| dot(c)) {
             domain.pop();
         }
         let Some(last_dot) = domain.iter().rposition(|&c| dot(c)) else {

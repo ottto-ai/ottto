@@ -1909,21 +1909,28 @@ pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
 }
 
 /// The local switches may change during a footprint pass, and the device
-/// must still be the one the pass started with: no identity change (logout,
-/// registration, claim) is in progress, the device file is unchanged and
-/// the Claude source is on.
+/// must still be the one the pass started with: the device file is
+/// unchanged, the Claude source is on and no identity change (logout,
+/// registration, claim) is in progress.
 pub(crate) fn memory_inventory_may_run(device: &LocalDeviceBinding, support_dir: &Path) -> bool {
-    !crate::control::identity_mutation_in_progress()
-        && ottto_core::FileDeviceStore::default()
+    memory_inventory_admitted_after(|| {
+        ottto_core::FileDeviceStore::default()
             .load()
             .ok()
             .flatten()
             .as_ref()
             == Some(device)
-        && !local_harvest_disabled(support_dir)
-        && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
-            .into_iter()
-            .any(|source| matches!(source, SnapshotSource::ClaudeCode))
+            && !local_harvest_disabled(support_dir)
+            && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
+                .into_iter()
+                .any(|source| matches!(source, SnapshotSource::ClaudeCode))
+    })
+}
+
+/// `reads` first, then the identity reservation, so an identity change
+/// reserved while the files are read still refuses the pass.
+pub(crate) fn memory_inventory_admitted_after(reads: impl FnOnce() -> bool) -> bool {
+    reads() && !crate::control::identity_mutation_in_progress()
 }
 
 #[cfg(test)]

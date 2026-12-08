@@ -8866,6 +8866,16 @@ fn memory_inventory_waits_out_an_identity_change() {
     assert!(crate::context_footprint::memory_inventory_may_run(
         &device, &support
     ));
+    // A logout that reserves while the device file and source markers are
+    // read: the reservation is checked after them.
+    let mut reserved = None;
+    let admitted = crate::context_footprint::memory_inventory_admitted_after(|| {
+        let admitted_so_far = crate::context_footprint::memory_inventory_may_run(&device, &support);
+        reserved = Some(reserve_identity_mutation().unwrap());
+        admitted_so_far
+    });
+    assert!(!admitted, "reserved during the reads");
+    drop(reserved);
     let _ = std::fs::remove_dir_all(&root);
 }
 
