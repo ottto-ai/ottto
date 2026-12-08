@@ -13963,6 +13963,19 @@ fn claude_runtime_defaults_carry_auto_compact_settings() {
     assert_eq!(survived.auto_compact_enabled, Some(false));
     assert_eq!(survived.idle_compaction_enabled, Some(false));
     assert_eq!(survived.precompute_compaction_enabled, Some(true));
+    // On the wire an explicit `false` stays a JSON boolean.
+    let wire = serde_json::to_value(&survived).expect("serialize runtime defaults");
+    for (key, value) in [
+        ("auto_compact_enabled", false),
+        ("idle_compaction_enabled", false),
+        ("precompute_compaction_enabled", true),
+    ] {
+        assert_eq!(
+            wire.get(key),
+            Some(&serde_json::Value::Bool(value)),
+            "{key}"
+        );
+    }
     assert_eq!(
         survived
             .selector_sources
@@ -13970,6 +13983,41 @@ fn claude_runtime_defaults_carry_auto_compact_settings() {
             .map(String::as_str),
         Some("claude_code.settings.autoCompactWindow")
     );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Unset and non-boolean compaction switches are left off the wire entirely,
+/// never sent as `false` or `null`.
+#[test]
+fn claude_runtime_defaults_omit_unset_compaction_switches() {
+    let (root, paths) = claude_settings_fixture(
+        "compaction-switches-unset",
+        "{\"model\": \"claude-opus-5-5\", \"idleCompaction\": \"false\", \"autoCompactEnabled\": 0}\n",
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let mut snapshot = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-25T10:00:00Z".to_string(),
+        "2026-07-25T10:05:00Z".to_string(),
+    );
+    snapshot.runtime_defaults = Some(defaults);
+    let survived = snapshot
+        .redacted_for_backend()
+        .runtime_defaults
+        .expect("survives redaction");
+    let wire = serde_json::to_value(&survived).expect("serialize runtime defaults");
+    for key in [
+        "auto_compact_enabled",
+        "idle_compaction_enabled",
+        "precompute_compaction_enabled",
+    ] {
+        assert_eq!(wire.get(key), None, "{key}");
+    }
 
     let _ = std::fs::remove_dir_all(root);
 }

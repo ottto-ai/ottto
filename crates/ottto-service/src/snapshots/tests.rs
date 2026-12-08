@@ -7731,8 +7731,8 @@ fn codex_config_defaults_read_auto_compact_limit_and_context_window() {
         );
     }
 
-    // Non-positive or non-integer limits read as unset, and profiles do not
-    // carry the key in Codex, so a profile value is not read.
+    // Non-positive or non-integer limits read as unset, and a profile value is
+    // not read: only the top level is in scope.
     for raw in [
         "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = 0\n",
         "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = -1\n",

@@ -13,11 +13,12 @@ use crate::snapshots::{insert_selector_raw, SelectorCapture};
 /// values with their `codex.config.*` provenance so downstream layers can keep
 /// defaults separate from observed selector evidence.
 ///
-/// `auto_compact_tokens` is the top-level `model_auto_compact_token_limit`, the
-/// token count at which Codex compacts. `model_context_window`, which moves the
-/// limit Codex derives when none is set, rides in `selector_context` under its
-/// own key. Codex profiles do not carry either key, so only the top level is
-/// read; absent means Codex's own default for the model.
+/// `auto_compact_tokens` is the top-level `model_auto_compact_token_limit` as
+/// configured; Codex may still clamp it to the model's window. `model_context_window`,
+/// which moves the limit Codex derives when none is set, rides in
+/// `selector_context` under its own key. Only the top level of this file is
+/// read; profiles are outside this collector's scope. Absent means Codex's own
+/// default for the model.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CodexConfigDefaults {
     pub model: Option<String>,
