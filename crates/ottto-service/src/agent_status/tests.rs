@@ -13938,7 +13938,7 @@ fn claude_runtime_defaults_carry_config_file_provenance() {
 fn claude_runtime_defaults_carry_auto_compact_settings() {
     let (root, paths) = claude_settings_fixture(
         "auto-compact",
-        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"idleCompaction\": false, \"precomputeCompactionEnabled\": true, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
     );
 
     let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
@@ -13961,6 +13961,8 @@ fn claude_runtime_defaults_carry_auto_compact_settings() {
         std::collections::BTreeMap::from([("claude-opus-5-5".to_string(), 400_000)])
     );
     assert_eq!(survived.auto_compact_enabled, Some(false));
+    assert_eq!(survived.idle_compaction_enabled, Some(false));
+    assert_eq!(survived.precompute_compaction_enabled, Some(true));
     assert_eq!(
         survived
             .selector_sources

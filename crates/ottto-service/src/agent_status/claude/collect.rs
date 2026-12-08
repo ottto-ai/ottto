@@ -176,6 +176,8 @@ pub(in crate::agent_status) fn claude_runtime_defaults_from_paths(
                     auto_compact_tokens: defaults.auto_compact_tokens,
                     auto_compact_tokens_by_model: defaults.auto_compact_tokens_by_model,
                     auto_compact_enabled: defaults.auto_compact_enabled,
+                    idle_compaction_enabled: defaults.idle_compaction_enabled,
+                    precompute_compaction_enabled: defaults.precompute_compaction_enabled,
                     selector_context: defaults.selector_context,
                     selector_sources: defaults.selector_sources,
                 }),

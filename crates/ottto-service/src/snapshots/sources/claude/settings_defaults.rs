@@ -72,6 +72,11 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// them: Claude Code's own default window applies and auto-compact is on. A
 /// model whose winning window is `"auto"` (Claude Code's own window, saved when
 /// the user accepts it) is left out of the map, which holds numbers only.
+///
+/// `idle_compaction_enabled` is `idleCompaction` and
+/// `precompute_compaction_enabled` is `precomputeCompactionEnabled`. Like
+/// `auto_compact_enabled`, the highest file with a boolean wins, and each is
+/// absent when no file sets a boolean: Claude Code's default, on, applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeConfigDefaults {
     pub model: Option<String>,
@@ -85,6 +90,8 @@ pub(crate) struct ClaudeConfigDefaults {
     /// Canonical `modelSettings` key to its window in tokens.
     pub auto_compact_tokens_by_model: BTreeMap<String, u64>,
     pub auto_compact_enabled: Option<bool>,
+    pub idle_compaction_enabled: Option<bool>,
+    pub precompute_compaction_enabled: Option<bool>,
     pub selector_context: BTreeMap<String, String>,
     pub selector_sources: BTreeMap<String, String>,
 }
@@ -137,6 +144,8 @@ struct ClaudeSettingsRaw {
     /// One entry per readable file, lowest precedence first.
     auto_compact_scopes: Vec<ClaudeModelScope<ClaudeAutoCompactWindow>>,
     auto_compact_enabled: Option<(bool, String)>,
+    idle_compaction_enabled: Option<(bool, String)>,
+    precompute_compaction_enabled: Option<(bool, String)>,
 }
 
 /// One `autoCompactWindow` value: a token count, or (per model only) `"auto"`,
@@ -175,7 +184,8 @@ struct ClaudeModelScope<T> {
 /// Only specifically-named keys are ever read: `model`, `effortLevel`,
 /// `modelSettings.<model>.effortLevel`, `permissions.defaultMode`, `fastMode`/`fastModePerSessionOptIn`,
 /// `sandbox.enabled`/`sandbox.autoAllowBashIfSandboxed`, `autoCompactWindow`,
-/// `modelSettings.<model>.autoCompactWindow`, and `autoCompactEnabled`. `env`,
+/// `modelSettings.<model>.autoCompactWindow`, `autoCompactEnabled`,
+/// `idleCompaction`, and `precomputeCompactionEnabled`. `env`,
 /// `permissions.allow`/`ask`/`deny`, `apiKeyHelper`, `statusLine`,
 /// `sandbox.credentials`, and `sandbox.filesystem` are never read, so no path,
 /// environment value, token, or permission rule can ride along. Environment
@@ -303,6 +313,24 @@ pub(crate) fn load_claude_settings_defaults(
             &source,
         );
         defaults.auto_compact_enabled = Some(enabled);
+    }
+    if let Some((enabled, source)) = raw.idle_compaction_enabled.clone() {
+        insert(
+            &mut defaults,
+            "idle_compaction_enabled",
+            enabled.to_string(),
+            &source,
+        );
+        defaults.idle_compaction_enabled = Some(enabled);
+    }
+    if let Some((enabled, source)) = raw.precompute_compaction_enabled.clone() {
+        insert(
+            &mut defaults,
+            "precompute_compaction_enabled",
+            enabled.to_string(),
+            &source,
+        );
+        defaults.precompute_compaction_enabled = Some(enabled);
     }
 
     ClaudeConfigDefaultsOutcome::Configured(Box::new(defaults))
@@ -450,8 +478,8 @@ fn claude_model_settings_values<T>(
     by_model
 }
 
-/// Auto-compact keys from one settings file. Like Claude Code, an invalid window
-/// counts as unset.
+/// Auto-compact and compaction keys from one settings file. Like Claude Code,
+/// an invalid window counts as unset, and so does a non-boolean switch.
 fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, document: &Value) {
     raw.auto_compact_scopes.push(ClaudeModelScope {
         label: label.to_string(),
@@ -469,6 +497,16 @@ fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, doc
     });
     if let Some(enabled) = document.get("autoCompactEnabled").and_then(Value::as_bool) {
         raw.auto_compact_enabled = Some((enabled, format!("{label}.autoCompactEnabled")));
+    }
+    if let Some(enabled) = document.get("idleCompaction").and_then(Value::as_bool) {
+        raw.idle_compaction_enabled = Some((enabled, format!("{label}.idleCompaction")));
+    }
+    if let Some(enabled) = document
+        .get("precomputeCompactionEnabled")
+        .and_then(Value::as_bool)
+    {
+        raw.precompute_compaction_enabled =
+            Some((enabled, format!("{label}.precomputeCompactionEnabled")));
     }
 }
 

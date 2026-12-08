@@ -148,7 +148,9 @@ agent's own configuration files: Codex `config.toml`, and Claude Code's
 `settings.json`, `settings.local.json`, and macOS managed-policy settings. Only
 specifically named cost-relevant keys are read — model, reasoning effort level,
 service tier or fast mode, approval or permission mode, sandbox mode, the
-auto-compact window and switch, and Codex's model context window —
+auto-compact window and switch, Claude Code's idle and precomputed compaction
+switches (`idleCompaction`, `precomputeCompactionEnabled`), and Codex's model
+context window —
 together with a label naming which file supplied each
 value. Environment variables, environment blocks, credential helpers, status-line
 commands, permission allow/ask/deny rules, and sandbox filesystem or credential

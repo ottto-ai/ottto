@@ -7579,6 +7579,129 @@ fn claude_settings_defaults_read_auto_compact_window_and_switch() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// `idleCompaction` and `precomputeCompactionEnabled` are read like
+/// `autoCompactEnabled`: booleans only, the highest file with a boolean wins, and
+/// a chain without one omits the field rather than reporting `false`.
+#[test]
+fn claude_settings_defaults_read_idle_and_precompute_compaction_switches() {
+    let root = temp_dir("claude-settings-compaction-switches");
+    let claude_dir = root.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create .claude");
+    let managed = root.join("managed-settings.json");
+    let paths = claude_settings_chain(&claude_dir, &managed);
+    // Each switch with its `selector_context` value and `selector_sources` key.
+    let switches = |paths: &[(String, PathBuf)]| {
+        let ClaudeConfigDefaultsOutcome::Configured(defaults) = load_claude_defaults(paths) else {
+            panic!("expected configured Claude defaults");
+        };
+        let entry = |field: &str| {
+            (
+                defaults.selector_context.get(field).cloned(),
+                defaults.selector_sources.get(field).cloned(),
+            )
+        };
+        (
+            (
+                defaults.idle_compaction_enabled,
+                entry("idle_compaction_enabled"),
+            ),
+            (
+                defaults.precompute_compaction_enabled,
+                entry("precompute_compaction_enabled"),
+            ),
+        )
+    };
+    let unset: (Option<bool>, (Option<String>, Option<String>)) = (None, (None, None));
+    let set = |enabled: bool, source: &str| {
+        (
+            Some(enabled),
+            (Some(enabled.to_string()), Some(source.to_string())),
+        )
+    };
+
+    // Unset: both fields are omitted, with no selector entry.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"model\": \"claude-opus-5-5\"}\n",
+    )
+    .expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // Set true and set false are both reported, each with its settings key.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.settings.idleCompaction"),
+            set(false, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings.idleCompaction"),
+            set(true, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+
+    // A non-boolean value counts as unset: omitted, never `false`.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"idleCompaction\": \"false\", \"precomputeCompactionEnabled\": 0}\n",
+    )
+    .expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // A higher file's boolean wins per key; a key a higher file leaves out or
+    // sets to a non-boolean keeps the lower file's value.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write user settings");
+    fs::write(
+        claude_dir.join("settings.local.json"),
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write local settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings_local.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+    fs::write(
+        &managed,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": \"on\"}\n",
+    )
+    .expect("write managed settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.managed_settings.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn codex_config_defaults_read_auto_compact_limit_and_context_window() {
     let defaults = parse_codex_config_defaults(

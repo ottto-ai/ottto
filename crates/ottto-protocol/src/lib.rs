@@ -1285,6 +1285,15 @@ pub struct AgentRuntimeDefaults {
     /// Absent: not configured (the app's default is on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_enabled: Option<bool>,
+    /// Configured idle compaction switch (Claude Code `idleCompaction`).
+    /// Absent: not configured (the app's default is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compaction_enabled: Option<bool>,
+    /// Configured precomputed compaction switch (Claude Code
+    /// `precomputeCompactionEnabled`). Absent: not configured (the app's
+    /// default is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precompute_compaction_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub selector_context: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -7063,6 +7072,8 @@ mod tests {
                     ("/Users/example/.claude".to_string(), 500_000),
                 ]),
                 auto_compact_enabled: Some(true),
+                idle_compaction_enabled: Some(false),
+                precompute_compaction_enabled: Some(true),
                 ..Default::default()
             }),
         }
@@ -7176,6 +7187,8 @@ mod tests {
             BTreeMap::from([("claude-opus-5-5".to_string(), 400_000)])
         );
         assert_eq!(runtime_defaults.auto_compact_enabled, Some(true));
+        assert_eq!(runtime_defaults.idle_compaction_enabled, Some(false));
+        assert_eq!(runtime_defaults.precompute_compaction_enabled, Some(true));
     }
 
     fn status_display_fixture() -> AgentStatusSnapshot {
