@@ -16,3 +16,107 @@ pub(in crate::snapshots) mod sidecar;
 pub(crate) mod sqlite_read;
 #[cfg(test)]
 pub(in crate::snapshots) mod tests;
+
+/// The Codex source: a marker type, never a value.
+pub(in crate::snapshots) enum Codex {}
+
+mod native_lines {
+    use super::Codex;
+    use crate::snapshots::*;
+
+    impl Codex {
+        pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
+            let recognized = value
+                .pointer("/token_count/info/total_token_usage")
+                .is_some()
+                || value.pointer("/payload/info/total_token_usage").is_some()
+                || value.pointer("/payload/total_token_usage").is_some()
+                || value.pointer("/total_token_usage").is_some();
+            let dropped = recognized && codex_total_usage(value).is_none();
+            let positive = codex_total_usage(value)
+                .map(|usage| !usage.is_zero())
+                .unwrap_or(false);
+            UsageShape { dropped, positive }
+        }
+    }
+
+    impl NativeLines for Codex {
+        /// 2 appends the counted requests to the trailer. A revision-1 head reads
+        /// with them unknown, and they stay unknown as that file continues.
+        const REVISION: u32 = 2;
+
+        fn prepare_open(
+            acc: &mut SnapshotAccumulator,
+            held: &File,
+            path: &Path,
+            title: Option<&CodexTitleMetadata>,
+        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
+            acc.session_start.enable_mcp_roster();
+            if let Some(metadata) = title {
+                acc.seed_codex_sidecar_parent(path, &held.metadata()?, metadata);
+            }
+            Ok(None)
+        }
+
+        /// A complete row the start never sees (bad JSON or bytes) cannot be
+        /// ruled out as request-1 evidence.
+        fn bad_row(acc: &mut SnapshotAccumulator) {
+            let first_turn = acc.first_turn_context_tokens;
+            acc.session_start.note_codex_bad_row(first_turn);
+        }
+
+        /// Every line is this file's evidence: an inherited prefix is decided
+        /// at finish.
+        fn apply_line(
+            value: &Value,
+            acc: &mut SnapshotAccumulator,
+            evidence: &mut UsageEvidence<'_>,
+        ) {
+            evidence.observe(value, Self::usage_shape(value));
+            apply_codex_line(value, acc);
+        }
+
+        fn finish_facts(acc: &mut SnapshotAccumulator, mut input: FinishInputs<'_>) -> FinishFacts {
+            if let Some(metadata) = input.codex_title_metadata {
+                acc.apply_codex_title_metadata(input.path, metadata);
+            }
+            acc.apply_first_prompt_fallback();
+            input.add_final_drops(acc);
+            let report = input.report;
+            // A parentless created thread is proven only by its complete physical
+            // stream. Record an unread line before the ownership decision so the file
+            // is held as ownership-incomplete (the generic marking below is too late).
+            // A withheld final record is unread too: the prefix is not that stream.
+            if (!report.complete() || input.sealed_fragment)
+                && acc.codex_parentless_created_thread()
+            {
+                acc.codex_creator_evidence_conflicted = true;
+            }
+            // A closed archive whose whole exact stream is inherited parent prefix
+            // owns provably zero usage: confirmed-empty, and its inherited usage is
+            // no evidence. A plain file may still be live, so it keeps the hold.
+            let prefix_only_closed = codex_archive_path(input.path)
+                && report.complete()
+                && report.over_line_cap_count == 0
+                && !input.sealed_fragment
+                && acc.codex_ordinal_prefix_only(report.parsed_json_line_count);
+            // Keep the candidate retryable even when the ambiguous/incomplete
+            // rollout contains no recognized positive usage. Otherwise it could be
+            // indexed as confirmed-empty and fall through to inclusive SQLite state
+            // on the next scan generation.
+            let ownership_incomplete =
+                usize::from(!acc.codex_usage_accounting_complete() && !prefix_only_closed);
+            // An unread physical record could contain an earlier/copied/conflicting
+            // header. Preserve legacy partial usage behavior, but do not certify the
+            // optional original creator witness from an incomplete physical stream.
+            if !report.complete() {
+                acc.codex_creator_evidence_conflicted = true;
+            }
+            FinishFacts {
+                ownership_incomplete,
+                inherited_empty: prefix_only_closed,
+                pi_allow_zero: false,
+            }
+        }
+    }
+}

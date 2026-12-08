@@ -3,6 +3,7 @@
 //! parsed file it yields, the bounded physical-line reader beneath it, and the
 //! usage-shape checks it applies to each parsed line.
 
+use crate::snapshots::sources::with_codec;
 use crate::snapshots::*;
 
 #[cfg(test)]
@@ -260,41 +261,13 @@ pub(in crate::snapshots) struct OwnedJsonlParser {
     pub(in crate::snapshots) reader: BoundedJsonlReader<OpenedInput>,
     pub(in crate::snapshots) accumulator: SnapshotAccumulator,
     pub(in crate::snapshots) source: SnapshotSource,
-    apply_line: fn(&Value, &mut SnapshotAccumulator),
+    apply_line: LineFn,
     pub(in crate::snapshots) recognized_usage_drop_count: usize,
     pub(in crate::snapshots) positive_recognized_usage_count: usize,
     pub(in crate::snapshots) positive_usage_evidence: bool,
     /// Ledger birth from the same open-time read as `claude_file_birth`.
     pub(in crate::snapshots) claude_opened_birth: Option<claude_request_census::ClaudeRequestBirth>,
     pending: Option<Box<ParserPending>>,
-}
-#[cfg(test)]
-impl OwnedJsonlParser {
-    fn test_reducer(source: SnapshotSource) -> fn(&Value, &mut SnapshotAccumulator) {
-        match source {
-            SnapshotSource::ClaudeCode => apply_claude_code_line,
-            SnapshotSource::Codex => apply_codex_line,
-            SnapshotSource::Pi => apply_pi_line,
-        }
-    }
-
-    pub(in crate::snapshots) fn open_plain(
-        file: File,
-        path: &Path,
-        source: SnapshotSource,
-        title: Option<&CodexTitleMetadata>,
-    ) -> Result<Self> {
-        Self::new(file, path, source, Self::test_reducer(source), title)
-    }
-
-    pub(in crate::snapshots) fn open_input(
-        input: OpenedInput,
-        path: &Path,
-        source: SnapshotSource,
-        title: Option<&CodexTitleMetadata>,
-    ) -> Result<Self> {
-        Self::new_opened(input, path, source, Self::test_reducer(source), title)
-    }
 }
 impl OwnedJsonlParser {
     #[cfg(unix)]
@@ -305,32 +278,30 @@ impl OwnedJsonlParser {
     pub(in crate::snapshots) fn take_tail_base(&mut self) -> Option<tail_source::seam::TailBase> {
         self.pending.as_mut()?.tail_base.take()
     }
-    pub(in crate::snapshots) fn new(
+    pub(in crate::snapshots) fn open_plain(
         file: File,
         path: &Path,
         source: SnapshotSource,
-        apply_line: fn(&Value, &mut SnapshotAccumulator),
         codex_title_metadata: Option<&CodexTitleMetadata>,
     ) -> Result<Self> {
-        if source == SnapshotSource::Codex {
-            refuse_compressed_codex(Some(path), None, CodexZstCause::CompatibilityUnfunded)?;
-        }
-        Self::new_opened(
-            OpenedInput::plain(file),
-            path,
-            source,
-            apply_line,
-            codex_title_metadata,
-        )
+        Self::open_input(OpenedInput::plain(file), path, source, codex_title_metadata)
     }
     /// Every input kind reaches the same line parser through one opened
     /// object. Its File was opened and identified by the caller; a compressed
-    /// input arrives with its decoder credit already paid.
-    pub(in crate::snapshots) fn new_opened(
+    /// input arrives with its decoder credit already paid. The source's line
+    /// rules are chosen once here.
+    pub(in crate::snapshots) fn open_input(
+        input: OpenedInput,
+        path: &Path,
+        source: SnapshotSource,
+        codex_title_metadata: Option<&CodexTitleMetadata>,
+    ) -> Result<Self> {
+        with_codec!(source, S => Self::open_typed::<S>(input, path, source, codex_title_metadata))
+    }
+    fn open_typed<S: NativeLines>(
         reader: OpenedInput,
         path: &Path,
         source: SnapshotSource,
-        apply_line: fn(&Value, &mut SnapshotAccumulator),
         codex_title_metadata: Option<&CodexTitleMetadata>,
     ) -> Result<Self> {
         // Snapshot semantics come from provider-native session evidence. Mutable
@@ -338,33 +309,19 @@ impl OwnedJsonlParser {
         // today's defaults to cumulative historical usage would retroactively
         // rewrite old sessions and make a config edit a global replay trigger.
         let mut accumulator = SnapshotAccumulator::new(source);
-        if matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex) {
-            accumulator.session_start.enable_mcp_roster();
-        }
-        if source == SnapshotSource::Codex {
-            if let Some(metadata) = codex_title_metadata {
-                let file_metadata = match reader.get_ref().metadata() {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        reader.close();
-                        return Err(error).with_context(|| {
-                            format!("read opened JSONL metadata {}", path.display())
-                        });
-                    }
-                };
-                accumulator.seed_codex_sidecar_parent(path, &file_metadata, metadata);
+        let claude_opened_birth = match S::prepare_open(
+            &mut accumulator,
+            reader.get_ref(),
+            path,
+            codex_title_metadata,
+        ) {
+            Ok(birth) => birth,
+            Err(error) => {
+                reader.close();
+                return Err(error)
+                    .with_context(|| format!("read opened JSONL metadata {}", path.display()));
             }
-        }
-        let mut claude_opened_birth = None;
-        if source == SnapshotSource::ClaudeCode {
-            // Birth of the opened object itself; a later path lookup could
-            // describe a replacement file. One read, shared by the birth rule
-            // (this open only) and the ledger (first-seen birth).
-            let opened = reader.get_ref().metadata().ok();
-            accumulator.claude_file_birth = ClaudeFileBirth::observe(path, opened.as_ref());
-            claude_opened_birth = opened.as_ref().and_then(claude_opened_file_birth);
-        }
-
+        };
         let reader = BoundedJsonlReader::new(reader);
         Ok(Self {
             pending: None,
@@ -373,7 +330,7 @@ impl OwnedJsonlParser {
             reader,
             accumulator,
             source,
-            apply_line,
+            apply_line: S::apply_line,
             recognized_usage_drop_count: 0,
             positive_recognized_usage_count: 0,
             positive_usage_evidence: false,
@@ -406,13 +363,8 @@ impl OwnedJsonlParser {
         };
         let bad_before = bad(&self.reader.report);
         let step = self.with_line_sink(observe, |reader, sink| reader.step_lines(sink, on_line));
-        // A complete row the start never sees (bad JSON or bytes) cannot be
-        // ruled out as request-1 evidence.
-        if self.source == SnapshotSource::Codex && bad(&self.reader.report) > bad_before {
-            let first_turn = self.accumulator.first_turn_context_tokens;
-            self.accumulator
-                .session_start
-                .note_codex_bad_row(first_turn);
+        if bad(&self.reader.report) > bad_before {
+            with_codec!(self.source, S => S::bad_row(&mut self.accumulator));
         }
         Ok(matches!(step?, JsonlReaderStep::Complete(_)))
     }
@@ -490,32 +442,19 @@ impl OwnedJsonlParser {
         mut observe: impl FnMut(&Value),
         drive: impl FnOnce(&mut ParserReader, LineSink<'_>) -> T,
     ) -> T {
-        let source = self.source;
         let accumulator = &mut self.accumulator;
-        let recognized_usage_drop_count = &mut self.recognized_usage_drop_count;
-        let positive_recognized_usage_count = &mut self.positive_recognized_usage_count;
-        let positive_usage_evidence = &mut self.positive_usage_evidence;
+        let mut evidence = UsageEvidence {
+            recognized_usage_drop_count: &mut self.recognized_usage_drop_count,
+            positive_recognized_usage_count: &mut self.positive_recognized_usage_count,
+            positive_usage_evidence: &mut self.positive_usage_evidence,
+        };
         let apply_line = self.apply_line;
         let mut sink = |value: &Value| {
             observe(value);
             if let Some(replay) = accumulator.codex_tier_replay.as_mut() {
                 replay.observe(value);
             }
-            let inherited = (source == SnapshotSource::ClaudeCode
-                && claude_fork_line_provenance(value) == ClaudeForkLineProvenance::Inherited)
-                || (source == SnapshotSource::Pi
-                    && pi_usage_event(value)
-                    && accumulator.seen_pi_usage_keys.is_fork_copy(value));
-            if !inherited && recognized_usage_shape_was_dropped(source, value) {
-                *recognized_usage_drop_count += 1;
-            }
-            if !inherited && recognized_positive_usage_shape(source, value) {
-                *positive_recognized_usage_count += 1;
-            }
-            if !inherited {
-                *positive_usage_evidence |= json_has_positive_usage_evidence(value);
-            }
-            apply_line(value, accumulator);
+            apply_line(value, accumulator, &mut evidence);
         };
         drive(&mut self.reader, &mut sink)
     }
@@ -639,7 +578,6 @@ impl OwnedJsonlParser {
         let sealed_prefix = bounded.sealed_prefix;
         // A cursor read withheld an unterminated final record (N2).
         let sealed_fragment = bounded.sealed_fragment.is_some();
-        let mut ownership_incomplete_file_count = 0;
         let (observed_after_read, _observed_stat) =
             match opened_object_identity_and_stat(source, reader.get_mut()) {
                 Ok(observed) => observed,
@@ -711,72 +649,23 @@ impl OwnedJsonlParser {
                 ),
             ));
         }
-        if source == SnapshotSource::Codex {
-            if let Some(metadata) = codex_title_metadata {
-                accumulator.apply_codex_title_metadata(path, metadata);
-            }
-            accumulator.apply_first_prompt_fallback();
-        }
-        if source == SnapshotSource::ClaudeCode {
-            claude_request_money::e2::timed("claude.finalize", || {
-                accumulator.finalize_claude_responses_e2(money_context)
-            });
-            if let Some(metadata) = claude_title_metadata {
-                accumulator.apply_claude_title_metadata(path, metadata);
-            }
-            // A subagent transcript's "first user prompt" is the Task/Workflow
-            // prompt BODY the parent injected, not a human-authored title. Agent
-            // sessions are named from label material only (`agent_label` above);
-            // prompt content must never become their display name. The captured
-            // first-prompt MATERIAL still feeds attribution grouping unchanged.
-            if claude_subagent_identity(path).is_none() {
-                accumulator.apply_first_prompt_fallback();
-            }
-        }
-        if source == SnapshotSource::Pi {
-            accumulator.apply_first_prompt_fallback();
-            let conflicts = accumulator
-                .seen_pi_usage_keys
-                .usage_keys()
-                .values()
-                .filter(|state| state.has_cross_shape_conflict())
-                .count();
-            ownership_incomplete_file_count = usize::from(conflicts > 0);
-            recognized_usage_drop_count += conflicts;
-        }
+        // The source's finish rules, after PRE: they feed the verdict and the
+        // rendered items only, never the stored reduction.
+        let facts = with_codec!(source, S => S::finish_facts(
+            &mut accumulator,
+            FinishInputs {
+                path,
+                report: &report,
+                sealed_fragment,
+                positive_usage_evidence,
+                codex_title_metadata,
+                claude_title_metadata,
+                money_context,
+                recognized_usage_drop_count: &mut recognized_usage_drop_count,
+            },
+        ));
         let accumulator_dropped_usage_record_count =
             accumulator.dropped_usage_record_count as usize;
-        recognized_usage_drop_count =
-            recognized_usage_drop_count.saturating_add(accumulator_dropped_usage_record_count);
-        // A parentless created thread is proven only by its complete physical
-        // stream. Record an unread line before the ownership decision so the file
-        // is held as ownership-incomplete (the generic marking below is too late).
-        // A withheld final record is unread too: the prefix is not that stream.
-        if source == SnapshotSource::Codex
-            && (!report.complete() || sealed_fragment)
-            && accumulator.codex_parentless_created_thread()
-        {
-            accumulator.codex_creator_evidence_conflicted = true;
-        }
-        // A closed archive whose whole exact stream is inherited parent prefix
-        // owns provably zero usage: confirmed-empty, and its inherited usage is
-        // no evidence. A plain file may still be live, so it keeps the hold.
-        let codex_prefix_only_closed = source == SnapshotSource::Codex
-            && codex_archive_path(path)
-            && report.complete()
-            && report.over_line_cap_count == 0
-            && !sealed_fragment
-            && accumulator.codex_ordinal_prefix_only(report.parsed_json_line_count);
-        let codex_ownership_incomplete = source == SnapshotSource::Codex
-            && !accumulator.codex_usage_accounting_complete()
-            && !codex_prefix_only_closed;
-        if codex_ownership_incomplete {
-            // Keep the candidate retryable even when the ambiguous/incomplete
-            // rollout contains no recognized positive usage. Otherwise it could be
-            // indexed as confirmed-empty and fall through to inclusive SQLite state
-            // on the next scan generation.
-            ownership_incomplete_file_count = 1;
-        }
         let codex_parent_session_ref = accumulator.codex_parent_session_ref.clone();
         let source_session_id_seen = accumulator.source_session_id.is_some();
         let cause = if accumulator.codex_created_thread_native_only {
@@ -791,21 +680,6 @@ impl OwnedJsonlParser {
         if !report.complete() {
             accumulator.cache_requests_complete = false;
         }
-        // An unread physical record could contain an earlier/copied/conflicting
-        // header. Preserve legacy partial usage behavior, but do not certify the
-        // optional original creator witness from an incomplete physical stream.
-        if source == SnapshotSource::Codex && !report.complete() {
-            accumulator.codex_creator_evidence_conflicted = true;
-        }
-        if source == SnapshotSource::ClaudeCode
-            && (!report.complete() || recognized_usage_drop_count > 0)
-        {
-            if let Some(evidence) = &mut accumulator.claude_desktop_identity {
-                if evidence.identity_disposition == Some("complete") {
-                    evidence.identity_disposition = Some("missing");
-                }
-            }
-        }
         // A new Claude Code record type inside the boundary-to-summary chain
         // would surface here first, before counts double on the page.
         let claude_compaction_unlinked_parent_count = accumulator
@@ -817,15 +691,6 @@ impl OwnedJsonlParser {
                     && observation.pair_key.is_none()
             })
             .count();
-        // A fully read Pi fork whose positive usage was all copied must
-        // publish zero too: an earlier accepted revision can be inflated.
-        let (has_parent, header_nanos) = accumulator.seen_pi_usage_keys.fork_parts();
-        let emit_empty_pi_fork = has_parent
-            && header_nanos.is_some()
-            && report.complete()
-            && recognized_usage_drop_count == 0
-            && accumulator_dropped_usage_record_count == 0
-            && !positive_usage_evidence;
         let snapshots = claude_request_money::e2::timed("native.into_items", || {
             accumulator.into_items_with_repository_identity(
                 path,
@@ -833,7 +698,7 @@ impl OwnedJsonlParser {
                 source_file_fingerprint,
                 attribution_context,
                 repository_identity,
-                emit_empty_pi_fork,
+                facts.pi_allow_zero,
             )
         });
         // A syntactically valid, positive provider usage record that yields no
@@ -841,8 +706,8 @@ impl OwnedJsonlParser {
         // timestamp or an identity shape the accumulator cannot settle. Treat the
         // whole file as retryable instead of persisting it as confirmed-empty.
         let zero_snapshot_usage_evidence =
-            snapshots.is_empty() && positive_usage_evidence && !codex_prefix_only_closed;
-        if snapshots.is_empty() && !codex_prefix_only_closed {
+            snapshots.is_empty() && positive_usage_evidence && !facts.inherited_empty;
+        if snapshots.is_empty() && !facts.inherited_empty {
             recognized_usage_drop_count = recognized_usage_drop_count.saturating_add(
                 positive_recognized_usage_count
                     .saturating_sub(accumulator_dropped_usage_record_count),
@@ -855,7 +720,7 @@ impl OwnedJsonlParser {
             snapshots,
             report,
             recognized_usage_drop_count,
-            ownership_incomplete_file_count,
+            ownership_incomplete_file_count: facts.ownership_incomplete,
             cause,
             zero_snapshot_usage_evidence,
             dropped_usage_record_count: recognized_usage_drop_count as u64,
@@ -904,27 +769,6 @@ impl<'a> PreFinalization<'a> {
             positive_recognized_usage_count: scalars.1,
             positive_usage_evidence: scalars.2,
         }
-    }
-}
-
-/// `created()` of an opened file with its device and inode, or None when the
-/// file system cannot report it. Never a default (0, mtime or now).
-fn claude_opened_file_birth(
-    metadata: &fs::Metadata,
-) -> Option<claude_request_census::ClaudeRequestBirth> {
-    #[cfg(unix)]
-    {
-        let created = metadata.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        Some(claude_request_census::ClaudeRequestBirth {
-            unix_seconds: claude_birth_seconds(created.as_secs())?,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
     }
 }
 
@@ -988,52 +832,108 @@ crate::heap_layout_bound::fields!(ParsedJsonlFile; snapshots, report, recognized
     source_session_id_seen);
 crate::heap_layout_bound::fields!(OwnedJsonlParser; #[cfg(test)] source_read_probe, reader, accumulator, source, apply_line, recognized_usage_drop_count, positive_recognized_usage_count, positive_usage_evidence, claude_opened_birth; optional pending);
 
+#[cfg(test)]
 pub(in crate::snapshots) fn recognized_positive_usage_shape(
     source: SnapshotSource,
     value: &Value,
 ) -> bool {
-    match source {
-        SnapshotSource::Codex => codex_total_usage(value)
-            .map(|usage| !usage.is_zero())
-            .unwrap_or(false),
-        SnapshotSource::ClaudeCode => claude_code_delta_usage(value)
-            .map(|usage| !usage.is_zero())
-            .unwrap_or(false),
-        SnapshotSource::Pi => {
-            pi_usage_event(value)
-                && pi_message_usage(value)
-                    .map(|usage| !usage.is_zero())
-                    .unwrap_or(false)
-        }
-    }
+    with_codec!(source, S => S::usage_shape(value)).positive
 }
 
+#[cfg(test)]
 pub(in crate::snapshots) fn recognized_usage_shape_was_dropped(
     source: SnapshotSource,
     value: &Value,
 ) -> bool {
-    match source {
-        SnapshotSource::Codex => {
-            let recognized = value
-                .pointer("/token_count/info/total_token_usage")
-                .is_some()
-                || value.pointer("/payload/info/total_token_usage").is_some()
-                || value.pointer("/payload/total_token_usage").is_some()
-                || value.pointer("/total_token_usage").is_some();
-            recognized && codex_total_usage(value).is_none()
+    with_codec!(source, S => S::usage_shape(value)).dropped
+}
+
+/// The parser's one line callback: a source's `NativeLines::apply_line`.
+pub(in crate::snapshots) type LineFn = fn(&Value, &mut SnapshotAccumulator, &mut UsageEvidence<'_>);
+
+/// One source's native line rules, chosen once per file: what an open
+/// prepares, what a bad row notes, how a line is reduced and what usage
+/// evidence it is, and the source's finish facts.
+pub(in crate::snapshots) trait NativeLines {
+    /// The reduction revision these rules write (see
+    /// `TailSource::REDUCTION_REVISION`).
+    const REVISION: u32;
+    /// Seed the new accumulator from the held file; a metadata read error
+    /// fails the open. Returns the ledger birth of the opened object.
+    fn prepare_open(
+        acc: &mut SnapshotAccumulator,
+        held: &File,
+        path: &Path,
+        title: Option<&CodexTitleMetadata>,
+    ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>>;
+    /// A step read at least one bad (JSON or bytes) row.
+    fn bad_row(_acc: &mut SnapshotAccumulator) {}
+    /// Observe the line's usage evidence (unless it is a copy) and reduce it.
+    fn apply_line(value: &Value, acc: &mut SnapshotAccumulator, evidence: &mut UsageEvidence<'_>);
+    /// The source's finish rules, after the PRE seam.
+    fn finish_facts(acc: &mut SnapshotAccumulator, input: FinishInputs<'_>) -> FinishFacts;
+}
+
+/// A line's recognized usage shape, as its source reads it.
+pub(in crate::snapshots) struct UsageShape {
+    pub(in crate::snapshots) dropped: bool,
+    pub(in crate::snapshots) positive: bool,
+}
+
+/// The parser's usage-evidence counters, lent to one line.
+pub(in crate::snapshots) struct UsageEvidence<'a> {
+    recognized_usage_drop_count: &'a mut usize,
+    positive_recognized_usage_count: &'a mut usize,
+    positive_usage_evidence: &'a mut bool,
+}
+
+impl UsageEvidence<'_> {
+    /// Count one line this file owns.
+    pub(in crate::snapshots) fn observe(&mut self, value: &Value, shape: UsageShape) {
+        if shape.dropped {
+            *self.recognized_usage_drop_count += 1;
         }
-        SnapshotSource::ClaudeCode => {
-            let recognized = value.pointer("/message/usage").is_some()
-                || value.pointer("/usage").is_some()
-                || value.pointer("/payload/usage").is_some();
-            recognized && claude_code_delta_usage(value).is_none()
+        if shape.positive {
+            *self.positive_recognized_usage_count += 1;
         }
-        SnapshotSource::Pi => {
-            pi_usage_event(value)
-                && pi_usage_value(value).is_some()
-                && pi_message_usage(value).is_none()
-        }
+        *self.positive_usage_evidence |= json_has_positive_usage_evidence(value);
     }
+}
+
+/// What a source's finish rules read, borrowed from the driver.
+pub(in crate::snapshots) struct FinishInputs<'a> {
+    pub(in crate::snapshots) path: &'a Path,
+    pub(in crate::snapshots) report: &'a JsonlReadReport,
+    /// A cursor read withheld an unterminated final record.
+    pub(in crate::snapshots) sealed_fragment: bool,
+    pub(in crate::snapshots) positive_usage_evidence: bool,
+    pub(in crate::snapshots) codex_title_metadata: Option<&'a CodexTitleMetadata>,
+    pub(in crate::snapshots) claude_title_metadata: Option<&'a ClaudeTitleMetadata>,
+    pub(in crate::snapshots) money_context: Option<claude_request_money::e2::ReadContext<'a>>,
+    pub(in crate::snapshots) recognized_usage_drop_count: &'a mut usize,
+}
+
+impl FinishInputs<'_> {
+    /// Add the accumulator's own dropped records to the recognized drops, at
+    /// the source's phase; returns the total.
+    pub(in crate::snapshots) fn add_final_drops(&mut self, acc: &SnapshotAccumulator) -> usize {
+        *self.recognized_usage_drop_count = self
+            .recognized_usage_drop_count
+            .saturating_add(acc.dropped_usage_record_count as usize);
+        *self.recognized_usage_drop_count
+    }
+}
+
+/// A source's finish facts: verdict and render inputs only.
+#[derive(Default)]
+pub(in crate::snapshots) struct FinishFacts {
+    /// 1 when the file's usage ownership is not settled (held, retryable).
+    pub(in crate::snapshots) ownership_incomplete: usize,
+    /// The whole stream is inherited prefix: provably empty, and its
+    /// inherited usage is no evidence.
+    pub(in crate::snapshots) inherited_empty: bool,
+    /// A fully read fork whose usage was all copied publishes zero items.
+    pub(in crate::snapshots) pi_allow_zero: bool,
 }
 
 fn json_has_positive_usage_evidence(value: &Value) -> bool {
