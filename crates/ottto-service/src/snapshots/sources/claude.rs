@@ -83,6 +83,7 @@ mod native_lines {
                 acc.apply_first_prompt_fallback();
             }
             let recognized_usage_drop_count = input.add_final_drops(acc);
+            input.capture_common(acc);
             if !input.report.complete() || recognized_usage_drop_count > 0 {
                 if let Some(evidence) = &mut acc.claude_desktop_identity {
                     if evidence.identity_disposition == Some("complete") {

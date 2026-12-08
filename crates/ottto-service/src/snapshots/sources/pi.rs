@@ -864,6 +864,7 @@ mod native_lines {
             let ownership_incomplete = usize::from(conflicts > 0);
             *input.recognized_usage_drop_count += conflicts;
             let recognized_usage_drop_count = input.add_final_drops(acc);
+            input.capture_common(acc);
             // A fully read Pi fork whose positive usage was all copied must
             // publish zero too: an earlier accepted revision can be inflated.
             let (has_parent, header_nanos) = acc.seen_pi_usage_keys.fork_parts();

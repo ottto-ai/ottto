@@ -106,6 +106,7 @@ mod native_lines {
             // on the next scan generation.
             let ownership_incomplete =
                 usize::from(!acc.codex_usage_accounting_complete() && !prefix_only_closed);
+            input.capture_common(acc);
             // An unread physical record could contain an earlier/copied/conflicting
             // header. Preserve legacy partial usage behavior, but do not certify the
             // optional original creator witness from an incomplete physical stream.
