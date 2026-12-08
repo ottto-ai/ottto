@@ -360,6 +360,9 @@ fn owed_answer_marks_a_full_replacement_per_source() {
             let server = offering(source, hint, &recording);
             let mut home = OracleHome::new(source, &server);
             walk_gate_oracle_tests::install(&home);
+            // The server keeps each request, then sheds it without computing
+            // a body witness, which refuses a body that carries a cache patch.
+            *server.fallback.lock().unwrap() = Answer::Shed;
             let _patch = CachePatch::start();
             real_pass(&mut home, |preparation, index, items| {
                 let progress = &mut preparation.upload_progress;
