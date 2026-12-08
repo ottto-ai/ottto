@@ -304,13 +304,15 @@ fn a_token_across_a_span_edge_is_in_no_span() {
             Some((25, vec![8, 5]))
         );
         // With its line break, the docs line holds `.\n` too.
+        let with_break = docs.start..docs.end + 1;
         assert_eq!(
-            count_within(text, &[docs.start..docs.end + 1]),
+            count_within(text, std::slice::from_ref(&with_break)),
             Some((25, vec![9]))
         );
         // The `.` alone is no whole token.
+        let stop = docs.end - 1..docs.end;
         assert_eq!(
-            count_within(text, &[docs.end - 1..docs.end]),
+            count_within(text, std::slice::from_ref(&stop)),
             Some((25, vec![0]))
         );
         assert_eq!(count_within(text, &[]), Some((25, vec![])));

@@ -977,6 +977,27 @@ impl SnapshotSessionStart {
 }
 
 #[cfg(test)]
+impl SessionStartState {
+    /// Adds a Codex row with a namespace line of `chars` units and `tokens`.
+    pub(in crate::snapshots) fn push_codex_roster_row_for_test(
+        &mut self,
+        name: &str,
+        chars: u64,
+        tokens: Option<u64>,
+    ) {
+        let roster = self.mcp_roster.get_or_insert_with(Box::default);
+        roster.rows.rows.push(LocalRow {
+            name: name.to_owned(),
+            metrics: Metrics {
+                deferred_chars: Some(chars),
+                deferred_tokens: tokens,
+                ..Metrics::default()
+            },
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
