@@ -14022,6 +14022,121 @@ fn claude_runtime_defaults_omit_unset_compaction_switches() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `idleCompaction` and `precomputeCompactionEnabled` are read like
+/// `autoCompactEnabled`: booleans only, the highest file with a boolean wins, and
+/// a chain without one omits the field rather than reporting `false`.
+#[test]
+fn claude_runtime_defaults_read_idle_and_precompute_compaction_switches() {
+    let (root, paths) = claude_settings_fixture("compaction-switches", "");
+    // Each switch with its `selector_context` value and `selector_sources` key.
+    let switches = |paths: &[(String, PathBuf)]| {
+        let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", paths);
+        let defaults = capture.defaults.expect("runtime defaults present");
+        let entry = |field: &str| {
+            (
+                defaults.selector_context.get(field).cloned(),
+                defaults.selector_sources.get(field).cloned(),
+            )
+        };
+        (
+            (
+                defaults.idle_compaction_enabled,
+                entry("idle_compaction_enabled"),
+            ),
+            (
+                defaults.precompute_compaction_enabled,
+                entry("precompute_compaction_enabled"),
+            ),
+        )
+    };
+    let unset: (Option<bool>, (Option<String>, Option<String>)) = (None, (None, None));
+    let set = |enabled: bool, source: &str| {
+        (
+            Some(enabled),
+            (Some(enabled.to_string()), Some(source.to_string())),
+        )
+    };
+    let [user, local, managed] = [0, 1, 2].map(|index| paths[index].1.clone());
+
+    // Unset: both fields are omitted, with no selector entry.
+    std::fs::write(&user, "{\"model\": \"claude-opus-5-5\"}\n").expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // Set true and set false are both reported, each with its settings key.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.settings.idleCompaction"),
+            set(false, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings.idleCompaction"),
+            set(true, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+
+    // A non-boolean value counts as unset: omitted, never `false`.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": \"false\", \"precomputeCompactionEnabled\": 0}\n",
+    )
+    .expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // A higher file's boolean wins per key; a key a higher file leaves out or
+    // sets to a non-boolean keeps the lower file's value.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write user settings");
+    std::fs::write(
+        &local,
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write local settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings_local.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+    std::fs::write(
+        &managed,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": \"on\"}\n",
+    )
+    .expect("write managed settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.managed_settings.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Claude Code's legacy top-level `effortLevel` still maps straight through
 /// to `reasoning_effort` when no `modelSettings` entry applies. Current
 /// `/effort` saves per model; see the `modelSettings` tests in snapshots.
