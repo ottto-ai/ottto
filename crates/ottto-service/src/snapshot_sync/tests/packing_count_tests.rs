@@ -579,12 +579,14 @@ fn mcp_roster_gives_up_wire_space_before_chart_positions() {
         let mut item = with_counted_total(&counted_cap_body(true, room));
         item.session_start
             .get_or_insert_with(Default::default)
-            .start_mcp_servers = (0..128)
-            .map(|n| crate::snapshots::McpServerRow {
-                server: Some(format!("server-{n:03}{}", "x".repeat(118))),
-                ..Default::default()
-            })
-            .collect();
+            .start_mcp_servers = Some(
+            (0..128)
+                .map(|n| crate::snapshots::McpServerRow {
+                    server: Some(format!("server-{n:03}{}", "x".repeat(118))),
+                    ..Default::default()
+                })
+                .collect(),
+        );
         item.session_start
             .as_mut()
             .unwrap()
@@ -623,11 +625,12 @@ fn mcp_roster_gives_up_wire_space_before_chart_positions() {
             .as_ref()
             .unwrap()
             .start_mcp_servers
-            .len(),
+            .as_ref()
+            .map_or(0, Vec::len),
         128
     );
     assert!(shed.session_start.as_ref().is_none_or(|start| {
-        start.start_mcp_servers.is_empty() && start.start_mcp_servers_method.is_none()
+        start.start_mcp_servers.is_none() && start.start_mcp_servers_method.is_none()
     }));
     assert_eq!(shed.context_request_count, over.context_request_count);
     assert_eq!(shed.tool_usage, over.tool_usage);
@@ -665,16 +668,16 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
 
     // The "nothing left" check counts the token fields.
     let mut both = SnapshotSessionStart {
-        start_mcp_servers: rows(),
+        start_mcp_servers: Some(rows()),
         start_mcp_servers_method: Some("mcp_servers_v1"),
         start_tokens_unavailable: Some("request1_unproven"),
         ..Default::default()
     };
     assert!(!both.clear_mcp_servers(), "the token reason is left");
     assert_eq!(both.start_tokens_unavailable, Some("request1_unproven"));
-    assert!(both.start_mcp_servers.is_empty());
+    assert!(both.start_mcp_servers.is_none());
     let mut roster_only = SnapshotSessionStart {
-        start_mcp_servers: rows(),
+        start_mcp_servers: Some(rows()),
         start_mcp_servers_method: Some("mcp_servers_v1"),
         ..Default::default()
     };
@@ -684,14 +687,14 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     let has_roster = |item: &SnapshotItem| {
         item.session_start
             .as_ref()
-            .is_some_and(|start| !start.start_mcp_servers.is_empty())
+            .is_some_and(|start| start.has_mcp_server_rows())
     };
     // The cache fixture body with positions, a roster and (if `tokens`) a
     // token reason, padded so that `strip` of it is `target` wire bytes.
     let body = |tokens: bool, strip: fn(&mut SnapshotItem), target: usize| {
         let mut item = with_counted_total(&counted_cap_body(true, 4096));
         let start = item.session_start.get_or_insert_with(Default::default);
-        start.start_mcp_servers = rows();
+        start.start_mcp_servers = Some(rows());
         start.start_mcp_servers_method = Some("mcp_servers_v1");
         if tokens {
             start.start_tokens_unavailable = Some("request1_unproven");
@@ -837,7 +840,7 @@ fn item_cap_shedding_preserves_upload_and_refusal_boundaries() {
     sibling.session_display_name = None;
     sibling.context_request_count = Some(8);
     sibling.session_start = Some(Box::new(SnapshotSessionStart {
-        start_mcp_servers: roster.clone(),
+        start_mcp_servers: Some(roster.clone()),
         start_mcp_servers_method: Some("mcp_servers_v1"),
         start_tokens_method: Some("o200k_base_v1"),
         start_tokens_system: Some(100),
@@ -868,11 +871,7 @@ fn item_cap_shedding_preserves_upload_and_refusal_boundaries() {
         };
         item.context_request_count = has_positions.then_some(u64::MAX);
         item.session_start = Some(Box::new(SnapshotSessionStart {
-            start_mcp_servers: if has_roster {
-                roster.clone()
-            } else {
-                Vec::new()
-            },
+            start_mcp_servers: has_roster.then(|| roster.clone()),
             start_mcp_servers_method: has_roster.then_some("mcp_servers_v1"),
             start_tokens_unavailable: Some("request1_unproven"),
             ..Default::default()
@@ -1073,7 +1072,8 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     let roster = |item: &SnapshotItem| {
         item.session_start
             .as_ref()
-            .map_or(0, |start| start.start_mcp_servers.len())
+            .and_then(|start| start.start_mcp_servers.as_ref())
+            .map_or(0, Vec::len)
     };
     let sent = |policy| {
         let mut item = item.clone();

@@ -2005,6 +2005,8 @@ impl SessionStartState {
         counted_sizes: Option<[Option<u64>; 3]>,
     ) -> Option<SnapshotSessionStart> {
         let matching_incomplete = self.file_matching_incomplete();
+        // The roster's own opening bound for Codex (`observe_codex_line`).
+        let codex_opening_closed = self.codex_requests > 0 || self.codex_input_closed();
         let parts = if method == CODEX_PARTS_METHOD {
             self.codex_parts()
         } else {
@@ -2187,6 +2189,7 @@ impl SessionStartState {
             (start.mcp_roster_rows, start.mcp_roster_changed) = roster.into_rows(
                 start.start_chars_mcp_schemas.is_some(),
                 start.start_chars_mcp_instructions,
+                codex_opening_closed,
             );
         }
         start.into_measured()
@@ -2682,10 +2685,13 @@ pub struct SnapshotSessionStart {
     pub start_tokens_unavailable: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_config_fingerprint: Option<String>,
+    /// The roster method and its list travel together: present only when
+    /// the upload policy sent a list, which is empty when the complete
+    /// roster found no MCP server at start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) start_mcp_servers_method: Option<&'static str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) start_mcp_servers: Vec<McpServerRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) start_mcp_servers: Option<Vec<McpServerRow>>,
     #[serde(skip)]
     pub(crate) mcp_roster_rows: LocalRosterRows,
     #[serde(skip)]

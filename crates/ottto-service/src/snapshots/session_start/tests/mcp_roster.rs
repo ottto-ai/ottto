@@ -215,15 +215,15 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
         0
     );
 
-    // Measured from byte zero with no MCP: the empty roster sends neither field.
+    // Measured from byte zero with no MCP: the method beside an empty list.
     let mut empty = new_state();
     observe_system(&mut empty, "Unpartitioned system.");
     empty.observe_claude_line(&shape, 0, None);
     empty.observe_claude_line(&closing_request(), 0, None);
     let wire = finish(round_trip(&empty), true, false, true);
     assert_eq!(wire["start_chars_mcp_schemas"], 0);
-    assert!(wire.get("start_mcp_servers").is_none());
-    assert!(wire.get("start_mcp_servers_method").is_none());
+    assert_eq!(wire["start_mcp_servers_method"], "mcp_servers_v1");
+    assert_eq!(wire["start_mcp_servers"], json!([]));
 
     let mut old = round_trip(&SessionStartState::default());
     deferred(&mut old, 5, &["mcp__docs__late"]);
@@ -517,4 +517,146 @@ fn labels_off_keeps_the_scalar_and_roster_fact_bytes() {
         snapshot_upload_body_witness(&private)
     );
     assert_eq!(fact(), before);
+}
+
+/// The serialized session-start block after the upload policy.
+fn sent_bytes(state: SessionStartState, codex: bool, names: bool) -> String {
+    let method = if codex {
+        CODEX_PARTS_METHOD
+    } else {
+        "claude_wire_v1"
+    };
+    let mut start = state
+        .finish(true, None, method, None, None, None)
+        .unwrap_or_default();
+    start.apply_mcp_upload_policy(names);
+    serde_json::to_string(&start).unwrap()
+}
+
+const RECORDED_EMPTY: &str = r#""start_mcp_servers_method":"mcp_servers_v1","start_mcp_servers":[]}"#;
+
+fn no_roster_keys(bytes: &str) -> bool {
+    !bytes.contains("start_mcp_servers")
+}
+
+/// A Claude start whose request 1 was measured with no MCP tool.
+fn measured_claude_without_mcp(mut state: SessionStartState) -> SessionStartState {
+    observe_system(&mut state, "System");
+    state.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    state.observe_claude_line(&closing_request(), 0, None);
+    state
+}
+
+/// [behaviour] A roster that read the whole opening and found no MCP server
+/// sends the method beside an empty list, for Claude Code and Codex, also
+/// after a restart. Exact bytes: the two keys always travel together.
+#[test]
+fn complete_roster_without_servers_sends_method_and_empty_list() {
+    let claude = measured_claude_without_mcp(new_state());
+    let sent = sent_bytes(claude.clone(), false, true);
+    assert!(sent.ends_with(RECORDED_EMPTY), "{sent}");
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    let restarted = sent_bytes(round_trip(&claude), false, true);
+    assert!(restarted.ends_with(RECORDED_EMPTY), "{restarted}");
+
+    let mut codex = new_state();
+    world(&mut codex, true, json!({"shell":"Run a command."}));
+    close_codex(&mut codex);
+    let sent = sent_bytes(codex.clone(), true, true);
+    assert!(sent.ends_with(RECORDED_EMPTY), "{sent}");
+    let restarted = sent_bytes(round_trip(&codex), true, true);
+    assert!(restarted.ends_with(RECORDED_EMPTY), "{restarted}");
+    // A patch that removes the opening's last namespace leaves none.
+    let mut removed = new_state();
+    world(&mut removed, true, json!({"mcp__docs":"Docs."}));
+    world(&mut removed, false, json!({"mcp__docs":null}));
+    close_codex(&mut removed);
+    assert!(sent_bytes(removed, true, true).ends_with(RECORDED_EMPTY));
+}
+
+/// [behaviour] Without proof that the roster read the whole opening, an empty
+/// roster sends neither key: roster not enabled (an older build's file),
+/// opening not finished, tool list never read, saturated, or labels off.
+#[test]
+fn incomplete_or_hidden_empty_roster_sends_neither_key() {
+    // Not enabled: a file whose stored state predates the roster.
+    let old = measured_claude_without_mcp(round_trip(&SessionStartState::default()));
+    assert!(!old.has_mcp_roster());
+    let sent = sent_bytes(old, false, true);
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+
+    // Claude: request 1's shape logged but the request never closed.
+    let mut open = new_state();
+    observe_system(&mut open, "System");
+    open.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    assert!(no_roster_keys(&sent_bytes(open, false, true)));
+    // Claude: the opening ended, but no request shape was logged, so tools
+    // sent in full were never seen.
+    let mut unshaped = new_state();
+    observe_system(&mut unshaped, "System");
+    unshaped.observe_claude_line(&json!({"type":"user"}), 1, None);
+    assert!(no_roster_keys(&sent_bytes(unshaped, false, true)));
+
+    // Codex: the tool section was read but the opening is still open.
+    let mut codex_open = new_state();
+    world(&mut codex_open, true, json!({"shell":"Run a command."}));
+    assert!(no_roster_keys(&sent_bytes(codex_open, true, true)));
+    // Codex: the opening closed without a world-state tool section.
+    let mut unseen = new_state();
+    close_codex(&mut unseen);
+    assert!(no_roster_keys(&sent_bytes(unseen, true, true)));
+
+    // Saturated: 257 opening namespaces overflow the rows, then a full
+    // snapshot drops them all. Zero rows remain, but the roster overflowed.
+    let mut saturated = new_state();
+    let names = (0..=256)
+        .map(|n| (format!("mcp__n{n:03}"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    world(&mut saturated, true, Value::Object(names));
+    world(&mut saturated, true, json!({"shell":"Run a command."}));
+    close_codex(&mut saturated);
+    assert!(no_roster_keys(&sent_bytes(saturated, true, true)));
+
+    // Labels off: neither key; the rest of the block stays.
+    let claude = measured_claude_without_mcp(new_state());
+    let mut start = claude
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    assert!(!start.apply_mcp_upload_policy(false));
+    let sent = serde_json::to_string(&start).unwrap();
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+    // Labels off never leaves an empty block behind: it is dropped whole
+    // exactly when nothing else is left.
+    let mut codex = new_state();
+    world(&mut codex, true, json!({}));
+    close_codex(&mut codex);
+    let mut start = codex
+        .finish(true, None, CODEX_PARTS_METHOD, None, None, None)
+        .unwrap();
+    let dropped = start.apply_mcp_upload_policy(false);
+    assert_eq!(dropped, start == SnapshotSessionStart::default());
+    assert!(no_roster_keys(&serde_json::to_string(&start).unwrap()));
+}
+
+/// [regress] A roster with rows keeps today's bytes: the policy is applied
+/// once or twice, and the list still follows its method.
+#[test]
+fn roster_with_rows_keeps_its_bytes() {
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__docs__fetch"]);
+    let rows = r#""start_mcp_servers_method":"mcp_servers_v1","start_mcp_servers":[{"server":"docs","deferred_count":1,"deferred_chars":16}]}"#;
+    let sent = sent_bytes(state.clone(), false, true);
+    assert!(sent.ends_with(rows), "{sent}");
+    let mut start = state
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    start.apply_mcp_upload_policy(true);
+    start.apply_mcp_upload_policy(true);
+    assert_eq!(serde_json::to_string(&start).unwrap(), sent);
+    let mut measured = measured_claude_without_mcp(new_state());
+    deferred(&mut measured, 0, &["mcp__docs__fetch"]);
+    let sent = sent_bytes(measured, false, true);
+    assert!(sent.contains(r#""start_mcp_servers":[{"server":"docs""#), "{sent}");
 }

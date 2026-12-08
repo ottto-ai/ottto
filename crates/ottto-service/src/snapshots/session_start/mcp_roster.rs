@@ -118,6 +118,9 @@ impl LocalRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalRosterRows {
     rows: Vec<LocalRow>,
+    /// Set only by `into_rows`: the roster read the opening's whole tool list
+    /// and never saturated, so no rows means no MCP server at start.
+    complete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,7 +172,7 @@ crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturat
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
-crate::heap_layout_bound::fields!(LocalRosterRows; rows);
+crate::heap_layout_bound::fields!(LocalRosterRows; rows, complete);
 crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, late_count, instructions_chars });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
@@ -544,11 +547,15 @@ impl McpRoster {
 
     /// The local rows, and whether they differ from the stored fact this
     /// roster was decoded from. A roster read from byte zero has no stored
-    /// fact to compare, so it reports no change.
+    /// fact to compare, so it reports no change. The rows are complete when
+    /// the opening's whole tool list was read: request 1's measured shape
+    /// (Claude), or a world-state tool section once the Codex opening
+    /// closed (`codex_opening_closed`).
     pub(super) fn into_rows(
         self,
         full_measured: bool,
         instructions_total: Option<u64>,
+        codex_opening_closed: bool,
     ) -> (LocalRosterRows, bool) {
         let changed = !self.rows.rows.is_empty()
             && self
@@ -557,8 +564,11 @@ impl McpRoster {
         let Self {
             mut rows,
             names_saturated,
+            world_tools,
             ..
         } = self;
+        rows.complete =
+            !names_saturated && (full_measured || (world_tools && codex_opening_closed));
         let attributed = rows
             .rows
             .iter()
@@ -766,7 +776,10 @@ impl Durable for McpRoster {
             return Err(Corrupt);
         }
         let mut roster = Self {
-            rows: LocalRosterRows { rows },
+            rows: LocalRosterRows {
+                rows,
+                complete: false,
+            },
             hashes,
             staged,
             names_saturated: bool::take(d)?,
@@ -814,26 +827,37 @@ impl SessionStartState {
 
 impl SnapshotSessionStart {
     /// Returns true when policy removed the only contents of this block.
+    /// The method and the list travel together: rows, or an empty list when
+    /// the complete roster found no server.
     pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) -> bool {
         let local = std::mem::take(&mut self.mcp_roster_rows);
         if names_enabled {
-            if self.start_mcp_servers.is_empty() {
-                self.start_mcp_servers = local.into_wire();
+            if self.start_mcp_servers.is_none() {
+                let complete = local.complete;
+                let rows = local.into_wire();
+                self.start_mcp_servers = (complete || !rows.is_empty()).then_some(rows);
             }
             self.start_mcp_servers_method =
-                (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
+                self.start_mcp_servers.is_some().then_some(mcp_roster::METHOD);
             false
         } else {
-            let local_present = !local.is_empty();
+            let local_present = !local.is_empty() || local.complete;
             let wire_present =
-                self.start_mcp_servers_method.is_some() || !self.start_mcp_servers.is_empty();
+                self.start_mcp_servers_method.is_some() || self.start_mcp_servers.is_some();
             self.clear_mcp_servers() && (local_present || wire_present)
         }
     }
 
+    /// Whether this block carries server rows (an empty recorded list has none).
+    pub(crate) fn has_mcp_server_rows(&self) -> bool {
+        self.start_mcp_servers
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+    }
+
     /// Returns true when this block has no other contents left.
     pub(crate) fn clear_mcp_servers(&mut self) -> bool {
-        self.start_mcp_servers = Vec::new();
+        self.start_mcp_servers = None;
         self.start_mcp_servers_method = None;
         self.mcp_roster_changed = false;
         *self == Self::default()
@@ -875,7 +899,11 @@ mod tests {
             },
         });
         unnamed += 1;
-        let rows = LocalRosterRows { rows }.into_wire();
+        let rows = LocalRosterRows {
+            rows,
+            complete: false,
+        }
+        .into_wire();
         let body = serde_json::to_string(&rows).unwrap();
         for vector in fixture["vectors"]
             .as_array()
@@ -949,6 +977,7 @@ mod tests {
                     };
                     MAX_ROWS
                 ],
+                complete: false,
             },
             staged: Some(StagedShape {
                 rows: vec![
