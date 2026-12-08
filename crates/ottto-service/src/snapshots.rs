@@ -1160,7 +1160,7 @@ pub use scan::lines::parser::{
     parse_claude_code_jsonl_file, parse_codex_jsonl_file, parse_pi_jsonl_file,
 };
 use scan::lines::parser::{
-    FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines, OwnedJsonlParser,
+    FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines, OwnedJsonlParser,
     ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
 };
 

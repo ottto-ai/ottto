@@ -66,7 +66,10 @@ mod native_lines {
             apply_claude_code_line(value, acc);
         }
 
-        fn finish_facts(acc: &mut SnapshotAccumulator, mut input: FinishInputs<'_>) -> FinishFacts {
+        fn finish_facts(
+            acc: &mut SnapshotAccumulator,
+            mut input: FinishInputs<'_>,
+        ) -> (FinishFacts, FinishCapture) {
             let money_context = input.money_context.take();
             claude_request_money::e2::timed("claude.finalize", || {
                 acc.finalize_claude_responses_e2(money_context)
@@ -83,7 +86,7 @@ mod native_lines {
                 acc.apply_first_prompt_fallback();
             }
             let recognized_usage_drop_count = input.add_final_drops(acc);
-            input.capture_common(acc);
+            let capture = input.capture_common(acc);
             if !input.report.complete() || recognized_usage_drop_count > 0 {
                 if let Some(evidence) = &mut acc.claude_desktop_identity {
                     if evidence.identity_disposition == Some("complete") {
@@ -91,7 +94,7 @@ mod native_lines {
                     }
                 }
             }
-            FinishFacts::default()
+            (FinishFacts::default(), capture)
         }
     }
 

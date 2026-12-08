@@ -76,7 +76,10 @@ mod native_lines {
             apply_codex_line(value, acc);
         }
 
-        fn finish_facts(acc: &mut SnapshotAccumulator, mut input: FinishInputs<'_>) -> FinishFacts {
+        fn finish_facts(
+            acc: &mut SnapshotAccumulator,
+            mut input: FinishInputs<'_>,
+        ) -> (FinishFacts, FinishCapture) {
             if let Some(metadata) = input.codex_title_metadata {
                 acc.apply_codex_title_metadata(input.path, metadata);
             }
@@ -106,18 +109,19 @@ mod native_lines {
             // on the next scan generation.
             let ownership_incomplete =
                 usize::from(!acc.codex_usage_accounting_complete() && !prefix_only_closed);
-            input.capture_common(acc);
+            let capture = input.capture_common(acc);
             // An unread physical record could contain an earlier/copied/conflicting
             // header. Preserve legacy partial usage behavior, but do not certify the
             // optional original creator witness from an incomplete physical stream.
             if !report.complete() {
                 acc.codex_creator_evidence_conflicted = true;
             }
-            FinishFacts {
+            let facts = FinishFacts {
                 ownership_incomplete,
                 inherited_empty: prefix_only_closed,
                 pi_allow_zero: false,
-            }
+            };
+            (facts, capture)
         }
     }
 }

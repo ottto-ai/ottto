@@ -853,7 +853,10 @@ mod native_lines {
             apply_pi_line(value, acc);
         }
 
-        fn finish_facts(acc: &mut SnapshotAccumulator, mut input: FinishInputs<'_>) -> FinishFacts {
+        fn finish_facts(
+            acc: &mut SnapshotAccumulator,
+            mut input: FinishInputs<'_>,
+        ) -> (FinishFacts, FinishCapture) {
             acc.apply_first_prompt_fallback();
             let conflicts = acc
                 .seen_pi_usage_keys
@@ -864,7 +867,7 @@ mod native_lines {
             let ownership_incomplete = usize::from(conflicts > 0);
             *input.recognized_usage_drop_count += conflicts;
             let recognized_usage_drop_count = input.add_final_drops(acc);
-            input.capture_common(acc);
+            let capture = input.capture_common(acc);
             // A fully read Pi fork whose positive usage was all copied must
             // publish zero too: an earlier accepted revision can be inflated.
             let (has_parent, header_nanos) = acc.seen_pi_usage_keys.fork_parts();
@@ -874,11 +877,12 @@ mod native_lines {
                 && recognized_usage_drop_count == 0
                 && acc.dropped_usage_record_count == 0
                 && !input.positive_usage_evidence;
-            FinishFacts {
+            let facts = FinishFacts {
                 ownership_incomplete,
                 inherited_empty: false,
                 pi_allow_zero,
-            }
+            };
+            (facts, capture)
         }
     }
 }

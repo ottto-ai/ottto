@@ -651,8 +651,14 @@ impl OwnedJsonlParser {
         }
         // The source's finish rules, after PRE: they feed the verdict and the
         // rendered items only, never the stored reduction.
-        let mut capture = None;
-        let facts = with_codec!(source, S => S::finish_facts(
+        let (
+            facts,
+            FinishCapture {
+                codex_parent_session_ref,
+                source_session_id_seen,
+                cause,
+            },
+        ) = with_codec!(source, S => S::finish_facts(
             &mut accumulator,
             FinishInputs {
                 path,
@@ -663,17 +669,8 @@ impl OwnedJsonlParser {
                 claude_title_metadata,
                 money_context,
                 recognized_usage_drop_count: &mut recognized_usage_drop_count,
-                capture: &mut capture,
             },
         ));
-        let Some(FinishCapture {
-            codex_parent_session_ref,
-            source_session_id_seen,
-            cause,
-        }) = capture
-        else {
-            anyhow::bail!("native finish rules skipped the common capture");
-        };
         let accumulator_dropped_usage_record_count =
             accumulator.dropped_usage_record_count as usize;
         // A new Claude Code record type inside the boundary-to-summary chain
@@ -866,8 +863,12 @@ pub(in crate::snapshots) trait NativeLines {
     fn bad_row(_acc: &mut SnapshotAccumulator) {}
     /// Observe the line's usage evidence (unless it is a copy) and reduce it.
     fn apply_line(value: &Value, acc: &mut SnapshotAccumulator, evidence: &mut UsageEvidence<'_>);
-    /// The source's finish rules, after the PRE seam.
-    fn finish_facts(acc: &mut SnapshotAccumulator, input: FinishInputs<'_>) -> FinishFacts;
+    /// The source's finish rules, after the PRE seam, with the common
+    /// capture taken at the source's phase.
+    fn finish_facts(
+        acc: &mut SnapshotAccumulator,
+        input: FinishInputs<'_>,
+    ) -> (FinishFacts, FinishCapture);
 }
 
 /// A line's recognized usage shape, as its source reads it.
@@ -907,11 +908,12 @@ pub(in crate::snapshots) struct FinishInputs<'a> {
     pub(in crate::snapshots) claude_title_metadata: Option<&'a ClaudeTitleMetadata>,
     pub(in crate::snapshots) money_context: Option<claude_request_money::e2::ReadContext<'a>>,
     pub(in crate::snapshots) recognized_usage_drop_count: &'a mut usize,
-    capture: &'a mut Option<FinishCapture>,
 }
 
-/// The driver's common facts, captured at the source's phase.
-struct FinishCapture {
+/// The driver's common facts, captured at the source's phase. Only
+/// `FinishInputs::capture_common` builds one, and every source's finish
+/// rules must return it.
+pub(in crate::snapshots) struct FinishCapture {
     codex_parent_session_ref: Option<String>,
     source_session_id_seen: bool,
     cause: usize,
@@ -929,8 +931,11 @@ impl FinishInputs<'_> {
 
     /// Capture the common parent ref, seen id and cause, then clear cache
     /// completeness for an incomplete read, at the source's phase.
-    pub(in crate::snapshots) fn capture_common(&mut self, acc: &mut SnapshotAccumulator) {
-        *self.capture = Some(FinishCapture {
+    pub(in crate::snapshots) fn capture_common(
+        &self,
+        acc: &mut SnapshotAccumulator,
+    ) -> FinishCapture {
+        let capture = FinishCapture {
             codex_parent_session_ref: acc.codex_parent_session_ref.clone(),
             source_session_id_seen: acc.source_session_id.is_some(),
             cause: if acc.codex_created_thread_native_only {
@@ -938,7 +943,7 @@ impl FinishInputs<'_> {
             } else {
                 ownership::PARSER
             },
-        });
+        };
         // Missing physical request/boundary records cannot certify cache order or
         // complete coverage. Existing cache consumers withhold observations and
         // preserve accepted rows when this completeness bit is false. Usage loss
@@ -946,6 +951,7 @@ impl FinishInputs<'_> {
         if !self.report.complete() {
             acc.cache_requests_complete = false;
         }
+        capture
     }
 }
 
