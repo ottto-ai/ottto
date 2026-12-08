@@ -8839,6 +8839,36 @@ fn identity_mutation_reservation_clears_after_panic() {
     assert_eq!(IDENTITY_MUTATION_RESERVATION.load(Ordering::Acquire), 0);
 }
 
+/// [privacy] A memory inventory pass never runs during an identity change
+/// (logout, registration, claim): while one is reserved, the old device file
+/// does not admit it.
+#[test]
+#[serial]
+fn memory_inventory_waits_out_an_identity_change() {
+    let _guard = lock_backend_test_env();
+    let root = telemetry_key_store_root("inventory-identity");
+    let _support_guard = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &root);
+    let device = LocalDeviceBinding {
+        device_id: "device_inventory".to_string(),
+        machine_id: Some("machine_test".to_string()),
+        sources: vec!["claude_code".to_string()],
+    };
+    FileDeviceStore::default().save(&device).unwrap();
+    let support = ottto_core::default_support_dir();
+    assert!(crate::context_footprint::memory_inventory_may_run(
+        &device, &support
+    ));
+    let reservation = reserve_identity_mutation().unwrap();
+    assert!(!crate::context_footprint::memory_inventory_may_run(
+        &device, &support
+    ));
+    drop(reservation);
+    assert!(crate::context_footprint::memory_inventory_may_run(
+        &device, &support
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn provider_daily_reference_backend_grant(
     local: &crate::provider_daily_reference::DailyReferenceGrant,
     device_id: &str,

@@ -1104,18 +1104,20 @@ pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
         let mut turn = source_erasure_turn();
         let state = source_marker(support_dir, source);
         // A paused Claude source keeps no memory inventory record, also
-        // after a stop between the pause marker and its erasure.
-        if source == SnapshotSource::ClaudeCode
-            && state.as_deref().is_some_and(|s| s != "reconnect")
-        {
-            let _ = crate::context_footprint::erase_memory_inventory_record(support_dir);
-        }
+        // after a stop between the pause marker and its erasure. Turned on
+        // again, it resumes only once an erasure that failed at the pause is
+        // done: the marker stays while the record cannot be deleted.
+        let erased = if source == SnapshotSource::ClaudeCode && state.is_some() {
+            crate::context_footprint::erase_memory_inventory_record(support_dir)
+        } else {
+            Ok(())
+        };
         if state.as_deref() != Some("reconnect") {
             continue;
         }
         let marker = source_marker_path(support_dir, source);
-        let resumed = std::fs::remove_file(&marker)
-            .map_err(anyhow::Error::from)
+        let resumed = erased
+            .and_then(|()| std::fs::remove_file(&marker).map_err(anyhow::Error::from))
             .and_then(|()| {
                 // The source is eligible now, even if the later directory sync fails.
                 // A prepare hint in flight at pause may have re-armed its pulse.

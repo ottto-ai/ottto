@@ -855,26 +855,31 @@ fn safe_file_name(name: &str) -> bool {
 /// spaces and punctuation that commonly joins a key to a value (`=`, `:`,
 /// `|`, brackets).
 pub(super) fn sensitive_text(value: &str) -> bool {
-    value
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    ',' | ';' | '(' | ')' | '<' | '>' | '=' | '|' | '{' | '}' | '*' | '`'
-                )
-        })
-        .map(|word| word.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '.' | ':')))
-        .filter(|word| !word.is_empty())
-        .any(|word| {
-            word.contains("://")
-                || std::iter::once(word)
-                    .chain(word.split(':').skip(1))
-                    .any(path_shaped)
-                || project_reference(word)
-                || email_shaped(word)
-                || credential_prefix(word)
-                || opaque_token(word)
-        })
+    // Addresses are found in the whole value: a local part may end in a
+    // sign the word split below cuts at (`jane=@example.com`).
+    email_shaped(value)
+        || value
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | ';' | '(' | ')' | '<' | '>' | '=' | '|' | '{' | '}' | '*' | '`'
+                    )
+            })
+            .map(|word| {
+                word.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '.' | ':'))
+            })
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                word.contains("://")
+                    || std::iter::once(word)
+                        .chain(word.split(':').skip(1))
+                        .any(path_shaped)
+                    || project_reference(word)
+                    || email_shaped(word)
+                    || credential_prefix(word)
+                    || opaque_token(word)
+            })
 }
 
 fn path_shaped(word: &str) -> bool {
@@ -935,7 +940,12 @@ fn email_shaped(text: &str) -> bool {
             .copied()
             .take_while(|&c| c.is_alphanumeric() || dot(c) || wide(c) || c == '-')
             .collect();
-        while domain.last().is_some_and(|&c| dot(c)) {
+        // Trailing dots and non-ASCII punctuation (a closing `”`) are not
+        // part of the domain.
+        while domain
+            .last()
+            .is_some_and(|&c| dot(c) || (wide(c) && !c.is_alphanumeric()))
+        {
             domain.pop();
         }
         let Some(last_dot) = domain.iter().rposition(|&c| dot(c)) else {

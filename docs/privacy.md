@@ -459,7 +459,8 @@ when the result changes and an unchanged result at most weekly.
 the last upload's digest and time and each memory folder's last repository hash (and folder name
 while Readable labels is on) with the ids of the config folders that held it,
 keyed by the salted folder id; it holds no account, email address or path.
-Turning Claude off for this Mac deletes it at once; removing a Claude account
+Turning Claude off for this Mac deletes it at once (if that fails, Claude
+stays off until it is deleted, even when turned on again); removing a Claude account
 from Ottto drops that account folder's entries at once and stops a scan in
 progress from uploading it; logging out stops a scan in progress; uninstall
 deletes it. The context read's opt-outs above turn this off too.

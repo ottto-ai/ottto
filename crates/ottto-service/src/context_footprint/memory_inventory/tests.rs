@@ -2191,6 +2191,12 @@ fn names_on_drops_project_references_and_international_addresses() {
         ("j.md", "description: write to jose\u{301}@example.com"),
         ("k.md", "name: ask jane!@example.com"),
         ("l.md", "name: mail ana@exa\u{301}mple.org"),
+        ("m.md", "name: ask jane=@example.com"),
+        ("n.md", "name: ask jane*@example.com"),
+        (
+            "o.md",
+            "description: mail \u{201c}ana@b.xn--p1ai\u{201d} today",
+        ),
         (
             "z.md",
             "name: plain note\ndescription: Prefer short answers",
@@ -2230,6 +2236,14 @@ fn names_on_drops_project_references_and_international_addresses() {
         assert!(!text.contains(forbidden), "{forbidden}");
     }
     assert!(text.contains("plain note") && text.contains("Prefer short answers"));
+    for address in [
+        "ask jane=@example.com",
+        "ask jane*@example.com",
+        "mail \u{201c}ana@b.xn--p1ai\u{201d} today",
+        "mail \u{201c}ana@example.com\u{201d}",
+    ] {
+        assert!(sensitive_text(address), "{address}");
+    }
     for plain in [
         "keep projects tidy",
         "pin lodash@1.2.3 for now",
@@ -2355,10 +2369,9 @@ fn an_off_and_on_during_the_upload_keeps_the_record_erased() {
     );
     assert_eq!(outcome.status, "uploaded");
     assert!(request.is_some());
-    assert!(!crate::snapshot_sync::source_paused(
-        &tree.support,
-        SnapshotSource::ClaudeCode
-    ));
+    assert!(
+        crate::snapshot_sync::source_marker(&tree.support, SnapshotSource::ClaudeCode).is_none()
+    );
     assert!(!record_path(&tree.support).exists(), "not written back");
 }
 
@@ -2464,4 +2477,94 @@ fn a_prune_that_could_not_be_written_completes_at_the_next_pass() {
     assert_eq!(outcome.status, "not_accepted");
     assert!(Record::load(&path).bindings.is_empty());
     assert!(!fs::read_to_string(&path).unwrap().contains("example-repo"));
+}
+
+/// [privacy] The lifecycle is read after the last check's own file reads: a
+/// forget that lands during them (a folder with no owner pair, so the owner
+/// recheck passes) still stops the send.
+#[test]
+fn a_forget_during_the_last_check_sends_nothing() {
+    let tree = Tree::new("forget-check");
+    populated(&tree);
+    let slot = tree.home.join("slot");
+    note(&tree.store(&slot, "-x-repo"), "a.md", "name: a");
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::OtttoSlot, &slot),
+    ];
+    let checks = std::cell::Cell::new(0);
+    let forget_during_the_check = || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 3 {
+            forget_root(&tree.support, SLOT_A);
+        }
+        true
+    };
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, request) = pass_with(
+        &tree,
+        &hint(true, true),
+        &specs,
+        BTreeMap::new(),
+        t0,
+        Some(ACCEPTED),
+        &forget_during_the_check,
+    );
+    assert_eq!(checks.get(), 3, "the check after the mint");
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none(), "nothing sent");
+}
+
+/// [privacy] Claude turned off while its record cannot be deleted, then on
+/// again: it stays paused until the record is gone, then resumes.
+#[test]
+fn turning_claude_on_again_first_erases_a_record_a_failed_off_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = Tree::new("reconnect-erase");
+    populated(&tree);
+    fs::create_dir_all(tree.support.join("snapshots")).unwrap();
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, _) = pass_once(&tree, &hint(true, true), &specs, BTreeMap::new(), t0, true);
+    assert_eq!(outcome.status, "uploaded");
+    let record = record_path(&tree.support);
+    let folder = record.parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    let off =
+        crate::snapshot_sync::disable_snapshot_source(&tree.support, SnapshotSource::ClaudeCode);
+    assert!(off.is_err(), "the erasure failed");
+    crate::snapshot_sync::reconnect_snapshot_source(&tree.support, SnapshotSource::ClaudeCode)
+        .unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&tree.support);
+    let marker = || crate::snapshot_sync::source_marker(&tree.support, SnapshotSource::ClaudeCode);
+    assert_eq!(marker().as_deref(), Some("reconnect"), "still not resumed");
+    assert!(record.exists());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&tree.support);
+    assert!(!record.exists(), "erased first");
+    assert!(marker().is_none(), "then resumed");
+}
+
+/// [privacy] A forget whose record cannot be read deletes it: a rewrite
+/// counts only when the record reads back.
+#[test]
+fn a_forget_deletes_a_record_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = Tree::new("forget-unreadable");
+    let path = record_path(&tree.support);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut record = Record::default();
+    record.bindings.insert(
+        "0123456789abcdef".to_string(),
+        LedgerBinding {
+            repository_hash: "a".repeat(64),
+            display_name: Some("example-repo".to_string()),
+            roots: vec![SLOT_A.to_string()],
+        },
+    );
+    assert!(record.save(&path));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(Record::read(&path).is_none(), "unreadable");
+    forget_root(&tree.support, SLOT_A);
+    assert!(!path.exists(), "deleted, not left behind");
 }

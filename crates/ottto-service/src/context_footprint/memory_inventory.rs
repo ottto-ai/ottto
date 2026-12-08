@@ -66,8 +66,9 @@ const MAX_CONFIG_ROOTS: usize = 64;
 type OwnerPair = (String, String);
 
 /// Per support folder: a generation bumped when a Claude account is
-/// forgotten and at logout, and whether uninstall began (only process exit
-/// clears that). A pass started under an older generation, or once uninstall
+/// forgotten, at logout and whenever the record is erased (Claude turned
+/// off, dropped from the grant, or still paused at the periodic source
+/// turn), and whether uninstall began (only process exit clears that). A pass started under an older generation, or once uninstall
 /// began, mints, sends and writes nothing; it checks in the source erasure
 /// turn before every write and right before the mint and the send.
 static LIFECYCLE: Mutex<BTreeMap<PathBuf, (u64, bool)>> = Mutex::new(BTreeMap::new());
@@ -224,13 +225,16 @@ fn run(
         return Outcome::status("contract_off");
     }
     let generation = lifecycle(pass.support_dir).0;
-    // Logout, uninstall or a forgotten account since the pass began; then
-    // the local switches and the device.
+    // The local switches, the device and any identity change in progress;
+    // then logout, uninstall, a forgotten account or an erased record since
+    // the pass began, read after those file reads so a change landing during
+    // them still stops the pass.
     let stopped = || {
+        let eligible = (pass.eligible)();
         if lifecycle(pass.support_dir) != (generation, false) {
             return Some("stopped");
         }
-        (!(pass.eligible)()).then_some("paused")
+        (!eligible).then_some("paused")
     };
     let names_on = pass.hint.workspace_labels_explicit == Some(true) && pass.policy.names();
     let record_path = record_path(pass.support_dir);
@@ -945,7 +949,13 @@ struct LedgerBinding {
 }
 
 impl Record {
+    /// Missing, unreadable, oversized or invalid reads as empty.
     fn load(path: &Path) -> Self {
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// The record on disk, or None when it cannot be read or is invalid.
+    fn read(path: &Path) -> Option<Self> {
         let read = || -> Option<Self> {
             let mut bytes = Vec::new();
             scan::open_regular(path, false)
@@ -974,13 +984,15 @@ impl Record {
                 });
             valid.then_some(record)
         };
-        read().unwrap_or_default()
+        read()
     }
 
-    /// Writes the record and reads it back: false when it did not land.
+    /// Writes the record and reads it back: true only when that read
+    /// succeeds and returns this record, so a write that failed over a
+    /// record that cannot be read never counts as landed.
     fn save(&self, path: &Path) -> bool {
         write_json_atomic(path, self, JsonCacheKind::ContextFootprint);
-        Self::load(path) == *self
+        Self::read(path).as_ref() == Some(self)
     }
 }
 

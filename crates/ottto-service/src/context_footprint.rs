@@ -429,21 +429,7 @@ fn harvest_source(
                 projection,
             );
             // The auto memory inventory needs a fresh hint (its contract gate).
-            // The local switches may have changed during the probes, and the
-            // device must still be the one this pass started with (a logout
-            // or a new registration ends the pass).
-            let eligible = || {
-                ottto_core::FileDeviceStore::default()
-                    .load()
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    == Some(device)
-                    && !local_harvest_disabled(support_dir)
-                    && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
-                        .into_iter()
-                        .any(|source| matches!(source, SnapshotSource::ClaudeCode))
-            };
+            let eligible = || memory_inventory_may_run(device, support_dir);
             let memory = memory_inventory::harvest(
                 &memory_inventory::Pass {
                     client,
@@ -1920,6 +1906,24 @@ pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
             let lower = label.to_ascii_lowercase();
             !lower.contains(".claude") && !lower.contains(".codex") && !label.contains('\\')
         })
+}
+
+/// The local switches may change during a footprint pass, and the device
+/// must still be the one the pass started with: no identity change (logout,
+/// registration, claim) is in progress, the device file is unchanged and
+/// the Claude source is on.
+pub(crate) fn memory_inventory_may_run(device: &LocalDeviceBinding, support_dir: &Path) -> bool {
+    !crate::control::identity_mutation_in_progress()
+        && ottto_core::FileDeviceStore::default()
+            .load()
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(device)
+        && !local_harvest_disabled(support_dir)
+        && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
+            .into_iter()
+            .any(|source| matches!(source, SnapshotSource::ClaudeCode))
 }
 
 #[cfg(test)]
