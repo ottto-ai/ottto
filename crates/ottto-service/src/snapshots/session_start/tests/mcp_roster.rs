@@ -628,7 +628,10 @@ fn incomplete_or_hidden_empty_roster_sends_neither_key() {
     section.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
     section.observe_claude_line(&closing_request(), 0, None);
     let sent = sent_bytes(section, false, true);
-    assert!(!sent.contains(r#""start_chars_mcp_instructions":0"#), "{sent}");
+    assert!(
+        !sent.contains(r#""start_chars_mcp_instructions":0"#),
+        "{sent}"
+    );
     assert!(no_roster_keys(&sent), "{sent}");
 
     // Codex: the opening advertised a namespace, and the first tool section
