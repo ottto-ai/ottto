@@ -1484,13 +1484,7 @@ pub(in crate::snapshots) fn parse_ordinary_with_metadata(
 ) -> Result<Vec<SnapshotItem>> {
     let mut file = File::open(path)?;
     let opened = opened_object_identity(SnapshotSource::ClaudeCode, &mut file)?;
-    let mut parser = OwnedJsonlParser::new(
-        file,
-        path,
-        SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
-        None,
-    )?;
+    let mut parser = OwnedJsonlParser::open_plain(file, path, SnapshotSource::ClaudeCode, None)?;
     while !parser.step()? {}
     let index = ordinary_index(ScanIndex::default());
     parser

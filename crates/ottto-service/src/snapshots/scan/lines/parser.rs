@@ -67,7 +67,6 @@ fn parse_codex_jsonl_file_with_diagnostics(
         collected_at,
         source_file_fingerprint,
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(title_metadata),
         None,
         attribution_context,
@@ -138,7 +137,6 @@ fn parse_claude_code_jsonl_file_with_diagnostics(
         collected_at,
         source_file_fingerprint,
         SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
         None,
         Some(title_metadata),
         attribution_context,
@@ -156,7 +154,6 @@ pub fn parse_pi_jsonl_file(
         collected_at,
         source_file_fingerprint,
         SnapshotSource::Pi,
-        apply_pi_line,
         None,
         None,
         None,
@@ -171,16 +168,11 @@ struct ParsedSnapshotFile {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "test seam preserves file identity, window and parser inputs"
-)]
 fn parse_jsonl_file(
     path: &Path,
     collected_at: &str,
     source_file_fingerprint: String,
     source: SnapshotSource,
-    apply_line: fn(&Value, &mut SnapshotAccumulator),
     codex_title_metadata: Option<&CodexTitleMetadata>,
     claude_title_metadata: Option<&ClaudeTitleMetadata>,
     attribution_context: Option<&crate::session_attribution::SessionAttributionContext>,
@@ -195,7 +187,6 @@ fn parse_jsonl_file(
         collected_at,
         source_file_fingerprint,
         source,
-        apply_line,
         codex_title_metadata,
         claude_title_metadata,
         attribution_context,
@@ -276,6 +267,34 @@ pub(in crate::snapshots) struct OwnedJsonlParser {
     /// Ledger birth from the same open-time read as `claude_file_birth`.
     pub(in crate::snapshots) claude_opened_birth: Option<claude_request_census::ClaudeRequestBirth>,
     pending: Option<Box<ParserPending>>,
+}
+#[cfg(test)]
+impl OwnedJsonlParser {
+    fn test_reducer(source: SnapshotSource) -> fn(&Value, &mut SnapshotAccumulator) {
+        match source {
+            SnapshotSource::ClaudeCode => apply_claude_code_line,
+            SnapshotSource::Codex => apply_codex_line,
+            SnapshotSource::Pi => apply_pi_line,
+        }
+    }
+
+    pub(in crate::snapshots) fn open_plain(
+        file: File,
+        path: &Path,
+        source: SnapshotSource,
+        title: Option<&CodexTitleMetadata>,
+    ) -> Result<Self> {
+        Self::new(file, path, source, Self::test_reducer(source), title)
+    }
+
+    pub(in crate::snapshots) fn open_input(
+        input: OpenedInput,
+        path: &Path,
+        source: SnapshotSource,
+        title: Option<&CodexTitleMetadata>,
+    ) -> Result<Self> {
+        Self::new_opened(input, path, source, Self::test_reducer(source), title)
+    }
 }
 impl OwnedJsonlParser {
     #[cfg(unix)]
@@ -929,12 +948,11 @@ pub(in crate::snapshots) fn parse_opened_jsonl_file(
     collected_at: &str,
     source_file_fingerprint: String,
     source: SnapshotSource,
-    apply_line: fn(&Value, &mut SnapshotAccumulator),
     codex_title_metadata: Option<&CodexTitleMetadata>,
     claude_title_metadata: Option<&ClaudeTitleMetadata>,
     attribution_context: Option<&crate::session_attribution::SessionAttributionContext>,
 ) -> Result<ParsedJsonlFile> {
-    let mut parser = OwnedJsonlParser::new(file, path, source, apply_line, codex_title_metadata)?;
+    let mut parser = OwnedJsonlParser::open_plain(file, path, source, codex_title_metadata)?;
     while !parser
         .step()
         .with_context(|| format!("read JSONL {}", path.display()))?
