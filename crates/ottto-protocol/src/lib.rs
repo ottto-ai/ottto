@@ -1275,9 +1275,12 @@ pub struct AgentRuntimeDefaults {
     /// not configured, so the app's own default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_tokens: Option<u64>,
-    /// Auto-compact window saved per model (Claude Code `/autocompact`),
-    /// keyed by model. Wins over `auto_compact_tokens` for that model. A model
-    /// saved as `auto` (the app's own window) is not listed, so for it
+    /// Auto-compact window in effect for each model with a per-model setting
+    /// (Claude Code `modelSettings`, where `/autocompact` saves), keyed by
+    /// model. The value can come from a higher-precedence file's top-level
+    /// window; `selector_sources` names the files. Wins over
+    /// `auto_compact_tokens` for that model. A model whose window resolves to
+    /// `auto` (the app's own window) is not listed, so for it
     /// `auto_compact_tokens` is not authoritative.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_compact_tokens_by_model: BTreeMap<String, u64>,

@@ -70,8 +70,10 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// `value_for_key`). `auto_compact_enabled` is `autoCompactEnabled`, which
 /// Claude Code's `/config` toggle saves. All three are absent when no file sets
 /// them: Claude Code's own default window applies and auto-compact is on. A
-/// model whose winning window is `"auto"` (Claude Code's own window, saved when
-/// the user accepts it) is left out of the map, which holds numbers only.
+/// window of `"auto"` (Claude Code's own window, saved when the user accepts
+/// it) still answers for its file, so a lower file's number does not win: a
+/// top-level `"auto"` leaves `auto_compact_tokens` absent, and a model whose
+/// winning window is `"auto"` is left out of the map, which holds numbers only.
 ///
 /// `idle_compaction_enabled` is `idleCompaction` and
 /// `precompute_compaction_enabled` is `precomputeCompactionEnabled`. Like
@@ -148,8 +150,8 @@ struct ClaudeSettingsRaw {
     precompute_compaction_enabled: Option<(bool, String)>,
 }
 
-/// One `autoCompactWindow` value: a token count, or (per model only) `"auto"`,
-/// Claude Code's own window for the model.
+/// One `autoCompactWindow` value, top-level or per model: a token count, or
+/// `"auto"`, Claude Code's own window for the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaudeAutoCompactWindow {
     Tokens(u64),
@@ -279,13 +281,15 @@ pub(crate) fn load_claude_settings_defaults(
         defaults.sandbox_mode = Some(mode.to_string());
     }
     // The highest file's top-level window, which Claude Code applies to every
-    // model without a per-model window.
-    if let Some((tokens, label)) = raw.auto_compact_scopes.iter().rev().find_map(|scope| {
-        scope
-            .top_level
-            .and_then(ClaudeAutoCompactWindow::tokens)
-            .map(|tokens| (tokens, scope.label.as_str()))
-    }) {
+    // model without a per-model window. A top-level `"auto"` answers too, so
+    // nothing is reported and a lower file's number does not win.
+    if let Some((tokens, label)) = raw
+        .auto_compact_scopes
+        .iter()
+        .rev()
+        .find_map(|scope| scope.top_level.map(|window| (window, scope.label.as_str())))
+        .and_then(|(window, label)| window.tokens().map(|tokens| (tokens, label)))
+    {
         let source = format!("{label}.autoCompactWindow");
         insert(
             &mut defaults,
@@ -485,15 +489,12 @@ fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, doc
         label: label.to_string(),
         top_level: document
             .get("autoCompactWindow")
-            .and_then(claude_auto_compact_tokens)
-            .map(ClaudeAutoCompactWindow::Tokens),
-        by_model: claude_model_settings_values(document, "autoCompactWindow", |value| {
-            if value.as_str() == Some("auto") {
-                Some(ClaudeAutoCompactWindow::Auto)
-            } else {
-                claude_auto_compact_tokens(value).map(ClaudeAutoCompactWindow::Tokens)
-            }
-        }),
+            .and_then(claude_auto_compact_window),
+        by_model: claude_model_settings_values(
+            document,
+            "autoCompactWindow",
+            claude_auto_compact_window,
+        ),
     });
     if let Some(enabled) = document.get("autoCompactEnabled").and_then(Value::as_bool) {
         raw.auto_compact_enabled = Some((enabled, format!("{label}.autoCompactEnabled")));
@@ -510,12 +511,16 @@ fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, doc
     }
 }
 
-/// A window Claude Code accepts: an integer of at least
+/// A window Claude Code accepts: `"auto"`, or an integer of at least
 /// `MIN_CLAUDE_AUTO_COMPACT_WINDOW` tokens.
-fn claude_auto_compact_tokens(value: &Value) -> Option<u64> {
+fn claude_auto_compact_window(value: &Value) -> Option<ClaudeAutoCompactWindow> {
+    if value.as_str() == Some("auto") {
+        return Some(ClaudeAutoCompactWindow::Auto);
+    }
     value
         .as_u64()
         .filter(|tokens| *tokens >= MIN_CLAUDE_AUTO_COMPACT_WINDOW)
+        .map(ClaudeAutoCompactWindow::Tokens)
 }
 
 /// The value Claude Code applies to the model with canonical `modelSettings`
@@ -578,8 +583,9 @@ fn resolve_claude_effort(raw: &ClaudeSettingsRaw) -> Option<(String, String)> {
 /// mapped through `report` (`None` leaves the model out), plus a source naming
 /// each file and field (`modelSettings` or `top_level_field`) that supplied a
 /// reported value, lowest precedence first. Keys are canonical `modelSettings`
-/// keys, already display-safe. Past `MAX_CLAUDE_BY_MODEL_ENTRIES` the first keys
-/// in sort order are kept.
+/// keys, already display-safe. Past `MAX_CLAUDE_BY_MODEL_ENTRIES` reported
+/// values the first keys in sort order are kept; a model `report` leaves out
+/// does not use up a slot.
 fn claude_value_by_model<T, V>(
     scopes: &[ClaudeModelScope<T>],
     top_level_field: &str,
@@ -591,7 +597,10 @@ fn claude_value_by_model<T, V>(
         .collect();
     let mut by_model = BTreeMap::new();
     let mut supplied = BTreeSet::new();
-    for key in keys.into_iter().take(MAX_CLAUDE_BY_MODEL_ENTRIES) {
+    for key in keys {
+        if by_model.len() == MAX_CLAUDE_BY_MODEL_ENTRIES {
+            break;
+        }
         let Some((value, label, per_model)) = value_for_key(scopes, key) else {
             continue;
         };

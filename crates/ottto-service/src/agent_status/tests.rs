@@ -13987,6 +13987,101 @@ fn claude_runtime_defaults_carry_auto_compact_settings() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A higher file's top-level `"auto"` answers for that file: the lower file's
+/// top-level and per-model numbers do not win, so no window is uploaded.
+#[test]
+fn claude_runtime_defaults_top_level_auto_window_beats_lower_numbers() {
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact-top-level-auto",
+        "{\"autoCompactWindow\": 300000, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+    );
+    std::fs::write(&paths[1].1, "{\"autoCompactWindow\": \"auto\"}\n").expect("write local");
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert!(!defaults
+        .selector_sources
+        .contains_key("auto_compact_tokens"));
+    assert!(!defaults
+        .selector_sources
+        .contains_key("auto_compact_tokens_by_model"));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The 16-entry cap counts uploaded windows only: models whose window is
+/// `"auto"` sort first but do not use up slots.
+#[test]
+fn claude_runtime_defaults_auto_compact_cap_counts_reported_models() {
+    let models = (0..20)
+        .map(|index| format!("\"m{index:02}\": {{\"autoCompactWindow\": \"auto\"}}"))
+        .chain((0..20).map(|index| format!("\"z{index:02}\": {{\"autoCompactWindow\": 200000}}")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact-cap",
+        &format!("{{\"modelSettings\": {{{models}}}}}\n"),
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let keys = defaults
+        .auto_compact_tokens_by_model
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let expected = (0..16)
+        .map(|index| format!("z{index:02}"))
+        .collect::<Vec<_>>();
+    assert_eq!(keys, expected);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The Codex auto-compact limit reaches the upload with its source, and the
+/// context window travels in `selector_context` only.
+#[cfg(unix)]
+#[test]
+fn codex_runtime_defaults_carry_auto_compact_limit() {
+    let (root, home) = synthetic_codex_collector_home("runtime-defaults-auto-compact", 0o600);
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        "model_auto_compact_token_limit = 250000\nmodel_context_window = 400000\n",
+    )
+    .expect("write config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+        .expect("owner-only config");
+
+    let defaults = super::codex::collect::build_codex_runtime_defaults_at(
+        "2026-07-25T10:00:00Z",
+        &home,
+        CodexHomeTrust::ProviderDefault,
+    )
+    .expect("runtime defaults present");
+    assert_eq!(defaults.auto_compact_tokens, Some(250_000));
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert_eq!(defaults.auto_compact_enabled, None);
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("codex.config.model_auto_compact_token_limit")
+    );
+    assert_eq!(
+        defaults
+            .selector_context
+            .get("model_context_window")
+            .map(String::as_str),
+        Some("400000")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Unset and non-boolean compaction switches are left off the wire entirely,
 /// never sent as `false` or `null`.
 #[test]
