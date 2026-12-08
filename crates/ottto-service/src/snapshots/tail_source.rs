@@ -54,6 +54,22 @@ pub(in crate::snapshots) fn reduction_revision(source: SnapshotSource) -> u32 {
     with_codec!(source, S => S::REDUCTION_REVISION)
 }
 
+/// A retained reduction continues only under the counting rule this read's
+/// own evidence selects (off Codex both stay unset), then while its source's
+/// parse-time decisions hold. Each refusal carries its check's label.
+pub(in crate::snapshots) fn reuse_compatible(
+    source: SnapshotSource,
+    stored: &SnapshotAccumulator,
+    live: &SnapshotAccumulator,
+) -> Result<(), ReconstructCause> {
+    if !sources::codex::counting::version::reusable(stored, live) {
+        return Err(ReconstructCause::Incompatible(
+            codex::INCOMPATIBLE_COUNTING_VERSION,
+        ));
+    }
+    with_codec!(source, S => S::decisions_hold(stored))
+}
+
 pub(in crate::snapshots) fn retained_heap(
     source: SnapshotSource,
     index: &ScanIndex,
@@ -480,6 +496,11 @@ pub(in crate::snapshots) trait TailSource {
     /// Facts the decoded state must satisfy beyond its counts; none by
     /// default.
     fn facts(_acc: &SnapshotAccumulator) -> Result<(), ReconstructCause> {
+        Ok(())
+    }
+    /// The parse-time decisions the stored state was reduced under still
+    /// hold; none by default.
+    fn decisions_hold(_stored: &SnapshotAccumulator) -> Result<(), ReconstructCause> {
         Ok(())
     }
     /// The epoch of the key every keyed field this codec stores is made
