@@ -2,7 +2,9 @@
 //!
 //! This is a low-cadence, per-workspace collector for the static context
 //! footprint Claude Code reports from `/context`: category totals plus memory
-//! files, skills, custom agents, and a bounded sample of MCP tool token costs.
+//! files, skills, custom agents, and MCP tool token costs. Every MCP tool row
+//! the parser admits is kept, with no row limit; MCP servers load only in the
+//! one sampled workspace per cycle.
 //! It is intentionally separate from
 //! `AgentContextStatus`/`context_live`, which reflects active session load from
 //! statusLine `context_window`.
@@ -48,7 +50,6 @@ const GIT_STDOUT_MAX_BYTES: usize = 1024 * 1024;
 const CONTEXT_MAX_STALENESS_SECS: i64 = 7 * 24 * 60 * 60;
 const RECENT_WORKSPACE_WINDOW: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_WORKSPACES_PER_CYCLE: usize = 12;
-const MAX_MCP_TOOLS_PER_CAPTURE: usize = 500;
 // One MCP-enabled capture may use its full cold-start allowance while every
 // other workspace uses the existing strict allowance. Thirty seconds covers
 // bounded git identity checks and uploads without pretending all 12 commands
@@ -1096,7 +1097,7 @@ fn parse_context_markdown(markdown: &str) -> Result<ParsedContextFootprint> {
                     custom_agents.push(item);
                 }
             }
-            "mcp tools" if mcp_tools.len() < MAX_MCP_TOOLS_PER_CAPTURE => {
+            "mcp tools" => {
                 if let Some(item) = parse_mcp_tool_row(&cells) {
                     mcp_tools.push(item);
                 }
