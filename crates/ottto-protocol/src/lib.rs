@@ -1270,6 +1270,33 @@ pub struct AgentRuntimeDefaults {
     pub approval_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,
+    /// Configured auto-compact window in tokens (Claude Code
+    /// `autoCompactWindow`, Codex `model_auto_compact_token_limit`). Absent:
+    /// not configured, so the app's own default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_tokens: Option<u64>,
+    /// Auto-compact window in effect for each model with a per-model setting
+    /// (Claude Code `modelSettings`, where `/autocompact` saves), keyed by
+    /// model. The value can come from a higher-precedence file's top-level
+    /// window; `selector_sources` names the files. Wins over
+    /// `auto_compact_tokens` for that model. A model whose window resolves to
+    /// `auto` (the app's own window) is not listed, so for it
+    /// `auto_compact_tokens` is not authoritative.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_compact_tokens_by_model: BTreeMap<String, u64>,
+    /// Configured auto-compact switch (Claude Code `autoCompactEnabled`).
+    /// Absent: not configured (the app's default is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_enabled: Option<bool>,
+    /// Configured idle compaction switch (Claude Code `idleCompaction`).
+    /// Absent: not configured (the app's default is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compaction_enabled: Option<bool>,
+    /// Configured precomputed compaction switch (Claude Code
+    /// `precomputeCompactionEnabled`). Absent: not configured (the app's
+    /// default is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precompute_compaction_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub selector_context: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1447,6 +1474,11 @@ impl AgentStatusSnapshot {
                 std::mem::take(&mut defaults.reasoning_effort_by_model)
                     .into_iter()
                     .filter(|(key, value)| is_safe_backend_text(key) && is_safe_backend_text(value))
+                    .collect();
+            defaults.auto_compact_tokens_by_model =
+                std::mem::take(&mut defaults.auto_compact_tokens_by_model)
+                    .into_iter()
+                    .filter(|(key, _)| is_safe_backend_text(key))
                     .collect();
             defaults.selector_context = std::mem::take(&mut defaults.selector_context)
                 .into_iter()
@@ -7037,6 +7069,14 @@ mod tests {
                     ("claude-opus-5-5".to_string(), "medium".to_string()),
                     ("/Users/example/.claude".to_string(), "high".to_string()),
                 ]),
+                auto_compact_tokens: Some(300_000),
+                auto_compact_tokens_by_model: BTreeMap::from([
+                    ("claude-opus-5-5".to_string(), 400_000),
+                    ("/Users/example/.claude".to_string(), 500_000),
+                ]),
+                auto_compact_enabled: Some(true),
+                idle_compaction_enabled: Some(false),
+                precompute_compaction_enabled: Some(true),
                 ..Default::default()
             }),
         }
@@ -7143,6 +7183,15 @@ mod tests {
             runtime_defaults.reasoning_effort_by_model,
             BTreeMap::from([("claude-opus-5-5".to_string(), "medium".to_string())])
         );
+        // Auto-compact numbers pass through; a path-like model key is dropped.
+        assert_eq!(runtime_defaults.auto_compact_tokens, Some(300_000));
+        assert_eq!(
+            runtime_defaults.auto_compact_tokens_by_model,
+            BTreeMap::from([("claude-opus-5-5".to_string(), 400_000)])
+        );
+        assert_eq!(runtime_defaults.auto_compact_enabled, Some(true));
+        assert_eq!(runtime_defaults.idle_compaction_enabled, Some(false));
+        assert_eq!(runtime_defaults.precompute_compaction_enabled, Some(true));
     }
 
     fn status_display_fixture() -> AgentStatusSnapshot {

@@ -13932,6 +13932,306 @@ fn claude_runtime_defaults_carry_config_file_provenance() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The auto-compact window and switch reach the upload as numbers and
+/// booleans and survive the backend-facing guard.
+#[test]
+fn claude_runtime_defaults_carry_auto_compact_settings() {
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact",
+        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"idleCompaction\": false, \"precomputeCompactionEnabled\": true, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let mut snapshot = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-25T10:00:00Z".to_string(),
+        "2026-07-25T10:05:00Z".to_string(),
+    );
+    snapshot.runtime_defaults = Some(defaults);
+    let survived = snapshot
+        .redacted_for_backend()
+        .runtime_defaults
+        .expect("survives redaction");
+    assert_eq!(survived.auto_compact_tokens, Some(300_000));
+    assert_eq!(
+        survived.auto_compact_tokens_by_model,
+        std::collections::BTreeMap::from([("claude-opus-5-5".to_string(), 400_000)])
+    );
+    assert_eq!(survived.auto_compact_enabled, Some(false));
+    assert_eq!(survived.idle_compaction_enabled, Some(false));
+    assert_eq!(survived.precompute_compaction_enabled, Some(true));
+    // On the wire an explicit `false` stays a JSON boolean.
+    let wire = serde_json::to_value(&survived).expect("serialize runtime defaults");
+    for (key, value) in [
+        ("auto_compact_enabled", false),
+        ("idle_compaction_enabled", false),
+        ("precompute_compaction_enabled", true),
+    ] {
+        assert_eq!(
+            wire.get(key),
+            Some(&serde_json::Value::Bool(value)),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        survived
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactWindow")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A higher file's top-level `"auto"` answers for that file: the lower file's
+/// top-level and per-model numbers do not win, so no window is uploaded.
+#[test]
+fn claude_runtime_defaults_top_level_auto_window_beats_lower_numbers() {
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact-top-level-auto",
+        "{\"autoCompactWindow\": 300000, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+    );
+    std::fs::write(&paths[1].1, "{\"autoCompactWindow\": \"auto\"}\n").expect("write local");
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert!(!defaults
+        .selector_sources
+        .contains_key("auto_compact_tokens"));
+    assert!(!defaults
+        .selector_sources
+        .contains_key("auto_compact_tokens_by_model"));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The 16-entry cap counts uploaded windows only: models whose window is
+/// `"auto"` sort first but do not use up slots.
+#[test]
+fn claude_runtime_defaults_auto_compact_cap_counts_reported_models() {
+    let models = (0..20)
+        .map(|index| format!("\"m{index:02}\": {{\"autoCompactWindow\": \"auto\"}}"))
+        .chain((0..20).map(|index| format!("\"z{index:02}\": {{\"autoCompactWindow\": 200000}}")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact-cap",
+        &format!("{{\"modelSettings\": {{{models}}}}}\n"),
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let keys = defaults
+        .auto_compact_tokens_by_model
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let expected = (0..16)
+        .map(|index| format!("z{index:02}"))
+        .collect::<Vec<_>>();
+    assert_eq!(keys, expected);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The Codex auto-compact limit reaches the upload with its source, and the
+/// context window travels in `selector_context` only.
+#[cfg(unix)]
+#[test]
+fn codex_runtime_defaults_carry_auto_compact_limit() {
+    let (root, home) = synthetic_codex_collector_home("runtime-defaults-auto-compact", 0o600);
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        "model_auto_compact_token_limit = 250000\nmodel_context_window = 400000\n",
+    )
+    .expect("write config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+        .expect("owner-only config");
+
+    let defaults = super::codex::collect::build_codex_runtime_defaults_at(
+        "2026-07-25T10:00:00Z",
+        &home,
+        CodexHomeTrust::ProviderDefault,
+    )
+    .expect("runtime defaults present");
+    assert_eq!(defaults.auto_compact_tokens, Some(250_000));
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert_eq!(defaults.auto_compact_enabled, None);
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("codex.config.model_auto_compact_token_limit")
+    );
+    assert_eq!(
+        defaults
+            .selector_context
+            .get("model_context_window")
+            .map(String::as_str),
+        Some("400000")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Unset and non-boolean compaction switches are left off the wire entirely,
+/// never sent as `false` or `null`.
+#[test]
+fn claude_runtime_defaults_omit_unset_compaction_switches() {
+    let (root, paths) = claude_settings_fixture(
+        "compaction-switches-unset",
+        "{\"model\": \"claude-opus-5-5\", \"idleCompaction\": \"false\", \"autoCompactEnabled\": 0}\n",
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let mut snapshot = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-25T10:00:00Z".to_string(),
+        "2026-07-25T10:05:00Z".to_string(),
+    );
+    snapshot.runtime_defaults = Some(defaults);
+    let survived = snapshot
+        .redacted_for_backend()
+        .runtime_defaults
+        .expect("survives redaction");
+    let wire = serde_json::to_value(&survived).expect("serialize runtime defaults");
+    for key in [
+        "auto_compact_enabled",
+        "idle_compaction_enabled",
+        "precompute_compaction_enabled",
+    ] {
+        assert_eq!(wire.get(key), None, "{key}");
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `idleCompaction` and `precomputeCompactionEnabled` are read like
+/// `autoCompactEnabled`: booleans only, the highest file with a boolean wins, and
+/// a chain without one omits the field rather than reporting `false`.
+#[test]
+fn claude_runtime_defaults_read_idle_and_precompute_compaction_switches() {
+    let (root, paths) = claude_settings_fixture("compaction-switches", "");
+    // Each switch with its `selector_context` value and `selector_sources` key.
+    let switches = |paths: &[(String, PathBuf)]| {
+        let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", paths);
+        let defaults = capture.defaults.expect("runtime defaults present");
+        let entry = |field: &str| {
+            (
+                defaults.selector_context.get(field).cloned(),
+                defaults.selector_sources.get(field).cloned(),
+            )
+        };
+        (
+            (
+                defaults.idle_compaction_enabled,
+                entry("idle_compaction_enabled"),
+            ),
+            (
+                defaults.precompute_compaction_enabled,
+                entry("precompute_compaction_enabled"),
+            ),
+        )
+    };
+    let unset: (Option<bool>, (Option<String>, Option<String>)) = (None, (None, None));
+    let set = |enabled: bool, source: &str| {
+        (
+            Some(enabled),
+            (Some(enabled.to_string()), Some(source.to_string())),
+        )
+    };
+    let [user, local, managed] = [0, 1, 2].map(|index| paths[index].1.clone());
+
+    // Unset: both fields are omitted, with no selector entry.
+    std::fs::write(&user, "{\"model\": \"claude-opus-5-5\"}\n").expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // Set true and set false are both reported, each with its settings key.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.settings.idleCompaction"),
+            set(false, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings.idleCompaction"),
+            set(true, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+
+    // A non-boolean value counts as unset: omitted, never `false`.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": \"false\", \"precomputeCompactionEnabled\": 0}\n",
+    )
+    .expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // A higher file's boolean wins per key; a key a higher file leaves out or
+    // sets to a non-boolean keeps the lower file's value.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write user settings");
+    std::fs::write(
+        &local,
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write local settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings_local.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+    std::fs::write(
+        &managed,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": \"on\"}\n",
+    )
+    .expect("write managed settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.managed_settings.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Claude Code's legacy top-level `effortLevel` still maps straight through
 /// to `reasoning_effort` when no `modelSettings` entry applies. Current
 /// `/effort` saves per model; see the `modelSettings` tests in snapshots.
