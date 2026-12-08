@@ -7,6 +7,13 @@
 //! `AgentContextStatus`/`context_live`, which reflects active session load from
 //! statusLine `context_window`.
 
+mod memory_inventory;
+pub(crate) use memory_inventory::{
+    end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
+    fence_for_uninstall as fence_memory_inventory_for_uninstall,
+    forget_root as forget_memory_inventory_root,
+};
+
 use crate::command_env::SpawnEnv;
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
 use crate::instruction_inventory::{
@@ -409,17 +416,36 @@ fn harvest_source(
                 return Ok(ContextHarvestOutcome::default());
             }
             let _ = fs::remove_file(&marker);
-            return harvest_recent_workspaces(
+            let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
+            let harvested = harvest_recent_workspaces(
                 client,
                 &mint,
                 support_dir,
                 &identity,
                 home,
                 machine_id,
-                FootprintRules::for_pass(support_dir, &identity, Some(&hint)),
+                rules,
                 inventory_paths(Some(&hint)),
                 projection,
             );
+            // The auto memory inventory needs a fresh hint (its contract gate).
+            let eligible = || memory_inventory_may_run(device, support_dir);
+            let memory = memory_inventory::harvest(
+                &memory_inventory::Pass {
+                    client,
+                    mint_relay_token: &mint,
+                    eligible: &eligible,
+                    support_dir,
+                    identity: &identity,
+                    home,
+                    machine_id,
+                    hint: &hint,
+                    policy: rules.policy,
+                },
+                projection,
+            );
+            eprintln!("memory_inventory_metrics {memory}");
+            return harvested;
         }
         Err(_) if read_marker(&marker).as_deref() == Some(identity.as_str()) => {
             return Ok(ContextHarvestOutcome::default())
@@ -1880,6 +1906,31 @@ pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
             let lower = label.to_ascii_lowercase();
             !lower.contains(".claude") && !lower.contains(".codex") && !label.contains('\\')
         })
+}
+
+/// The local switches may change during a footprint pass, and the device
+/// must still be the one the pass started with: the device file is
+/// unchanged, the Claude source is on and no identity change (logout,
+/// registration, claim) is in progress.
+pub(crate) fn memory_inventory_may_run(device: &LocalDeviceBinding, support_dir: &Path) -> bool {
+    memory_inventory_admitted_after(|| {
+        ottto_core::FileDeviceStore::default()
+            .load()
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(device)
+            && !local_harvest_disabled(support_dir)
+            && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
+                .into_iter()
+                .any(|source| matches!(source, SnapshotSource::ClaudeCode))
+    })
+}
+
+/// `reads` first, then the identity reservation, so an identity change
+/// reserved while the files are read still refuses the pass.
+pub(crate) fn memory_inventory_admitted_after(reads: impl FnOnce() -> bool) -> bool {
+    reads() && !crate::control::identity_mutation_in_progress()
 }
 
 #[cfg(test)]

@@ -426,6 +426,46 @@ changes (an unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
+Claude Code auto memory folders: while Claude is on for this Mac, the server
+asks for it and the context read above is not turned off, at most every six
+hours the daemon lists the auto memory folders (`projects/*/memory`) in
+`~/.claude` and in every Claude account folder registered with Ottto. It reads
+file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
+is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
+and `type`. It never starts `claude` and never reads sign-in tokens. From each
+scanned config folder's own `.claude.json` (`~/.claude.json` for `~/.claude`,
+never through a link) it reads only the account and organization ids, and
+sends them as a pair of one-way hashes (never the email address) only when they
+match the account Ottto last verified as signed in to that folder; otherwise,
+for a skipped folder, or when either changes during the scan, it sends no pair.
+Per config folder it uploads, while Readable labels is explicitly on, its
+home-relative path (none outside your home folder; a folder inside it whose path
+cannot be sent is skipped, with no memory folders), its auto memory setting and
+that hash pair; per memory folder, a folder id salted with a random key that
+never leaves this Mac, the note count, total size, `MEMORY.md` counts, a
+repository hash when a recent session shows which repository the folder belongs
+to and, while Readable labels is explicitly on, the repository folder name and each note's
+file name, name (up to 128 characters), description (up to 200), type, size and
+day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
+off it sends counts, hashes and the salted folder id only. Note text,
+project folder names and memory folder paths never leave the Mac, and a value
+that looks like a path (including a `projects/<folder>` reference), a link, an
+email address (in any script) or a credential is not sent. A memory folder
+reached through a link is read only inside its config folder or your home
+folder, every folder and file read must be on a local disk, a folder replaced
+while it is read is skipped, and linked note files are not read. It uploads
+when the result changes and an unchanged result at most weekly.
+`<support>/context_footprint/memory_inventory.json` keeps when the last scan ran,
+the last upload's digest and time and each memory folder's last repository hash (and folder name
+while Readable labels is on) with the ids of the config folders that held it,
+keyed by the salted folder id; it holds no account, email address or path.
+Turning Claude off for this Mac deletes it at once (if that fails, Claude's
+snapshot and memory inventory uploads stay off until it is deleted, even
+when turned on again); removing a Claude account
+from Ottto drops that account folder's entries at once and stops a scan in
+progress from uploading it; logging out stops a scan in progress; uninstall
+deletes it. The context read's opt-outs above turn this off too.
+
 Codex daily usage totals: this reader is off until you turn on **Compare with
 OpenAI's reported usage** in Ottto's web Settings > Data & privacy and this Mac
 confirms it. Approval covers one Ottto user on this Mac and every Codex account
@@ -504,7 +544,9 @@ and **switching accounts** stop collection and keep local data: scan indexes and
 durable state in `snapshots`, caches, context composition state, backfill state and
 upload receipts all stay. Turning a source back on resumes from that kept state and
 continues forward: data uploaded before the source was turned off stays on the
-server, so nothing already sent is sent again.
+server, so nothing already sent is sent again. One exception: turning Claude off
+(or a grant that no longer names it) deletes the Claude Code memory inventory
+record at once.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.
