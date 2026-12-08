@@ -104,6 +104,47 @@ fn counts_equal_tiktoken_on_the_corpus() {
     }
 }
 
+/// Each span gets the tokens whose bytes lie wholly inside it, from the same
+/// pass as the total: tiktoken's own token boundaries on every line of the
+/// corpus, CRLF and empty lines included.
+#[cfg(target_os = "linux")]
+#[test]
+fn span_tokens_follow_tiktokens_token_boundaries() {
+    let bpe = reference();
+    let mut texts = corpus();
+    texts.push(DEFERRED_BLOCK.to_string());
+    for text in texts {
+        let spans: Vec<Range<usize>> = text
+            .lines()
+            .map(|line| {
+                let start = line.as_ptr() as usize - text.as_ptr() as usize;
+                start..start + line.len()
+            })
+            .collect();
+        let mut expected = vec![0; spans.len()];
+        let mut at = 0;
+        for token in bpe.encode_ordinary(&text) {
+            let end = at + bpe.decode_bytes(&[token]).unwrap().len();
+            if let Some(slot) = spans
+                .iter()
+                .position(|span| span.start <= at && end <= span.end)
+            {
+                expected[slot] += 1;
+            }
+            at = end;
+        }
+        let mut meter = Meter::build().unwrap();
+        let mut within = vec![0; spans.len()];
+        assert_eq!(
+            meter.count(&text, &spans, &mut within),
+            Ok(ours(&text)),
+            "text of {} bytes",
+            text.len()
+        );
+        assert_eq!(within, expected, "text of {} bytes", text.len());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn every_ascii_character_counts_like_tiktoken() {
@@ -234,6 +275,46 @@ fn a_lend_builds_once_and_drops_at_close() {
     let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
     assert_eq!(after[0] - before[0], 1, "one build for the page");
     assert_eq!(after[2] - before[2], 1, "one drop");
+}
+
+const DEFERRED_BLOCK: &str =
+    "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
+
+/// A span holds the tokens wholly inside it, and a token that crosses a
+/// span's edge (the docs line's `.\n`) is in the total and in no span. The
+/// total is the plain count's.
+#[test]
+fn a_token_across_a_span_edge_is_in_no_span() {
+    let text = DEFERRED_BLOCK;
+    let span = |line: &str| {
+        let start = text.find(line).unwrap();
+        start..start + line.len()
+    };
+    let docs = span("- mcp__docs: Read docs.");
+    let mail = span("- mcp__mail");
+    with_test_lend(|| {
+        assert_eq!(count(text), Some(25));
+        assert_eq!(
+            count_within(text, &[docs.clone(), mail.clone()]),
+            Some((25, vec![8, 5]))
+        );
+        // Adjacent spans: the token across their shared edge is in neither.
+        assert_eq!(
+            count_within(text, &[docs.clone(), docs.end..mail.end]),
+            Some((25, vec![8, 5]))
+        );
+        // With its line break, the docs line holds `.\n` too.
+        assert_eq!(
+            count_within(text, &[docs.start..docs.end + 1]),
+            Some((25, vec![9]))
+        );
+        // The `.` alone is no whole token.
+        assert_eq!(
+            count_within(text, &[docs.end - 1..docs.end]),
+            Some((25, vec![0]))
+        );
+        assert_eq!(count_within(text, &[]), Some((25, vec![])));
+    });
 }
 
 #[test]

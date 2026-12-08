@@ -1412,23 +1412,28 @@ impl SessionStartState {
         if self.frozen {
             return;
         }
-        self.feed_codex_prelude(row);
+        self.feed_codex_prelude(row, &mut Vec::new());
     }
 
     /// Feeds the one Codex prelude parser and folds the
-    /// configuration blocks it counts into the start fingerprint.
-    fn feed_codex_prelude(&mut self, row: &Value) {
+    /// configuration blocks it counts into the start fingerprint. Each
+    /// deferred block the start's token count measured goes to `counted`,
+    /// with the tokens of each of its namespace lines.
+    fn feed_codex_prelude<'v>(&mut self, row: &'v Value, counted: &mut Vec<(&'v str, Vec<u64>)>) {
         let parser = self.codex_prelude.get_or_insert_with(|| {
             Box::new(CodexPreludeParser::matching_only(MAX_CODEX_AGENTS_MD_BYTES))
         });
         let digest = &mut self.config_digest;
         let tokens = &mut self.codex_tokens;
+        let roster = self.mcp_roster.is_some();
         parser.observe_with(row, |kind, text| {
             if codex_part(kind).is_some_and(Part::is_config) {
                 fold_digest(&mut *digest, text.as_bytes());
             }
             if let CodexStartTokens::Open(open) = tokens {
-                count_codex_block(open, kind, text);
+                if let Some(lines) = count_codex_block(open, kind, text, roster) {
+                    counted.push((text, lines));
+                }
             }
         });
     }
@@ -1442,15 +1447,19 @@ impl SessionStartState {
     /// One owned Codex line.
     pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
         let opening = self.codex_requests == 0 && !self.codex_input_closed();
+        // The parser and the roster read nothing of each other's state: the
+        // parser goes first so the roster takes the line tokens its one count
+        // measured.
+        let mut counted = Vec::new();
+        // `session_meta` rows reach the parser before ownership.
+        if !self.frozen && str_at(value, "type") != Some("session_meta") {
+            self.feed_codex_prelude(value, &mut counted);
+        }
         if let Some(roster) = &mut self.mcp_roster {
-            roster.observe_codex(value, opening);
+            roster.observe_codex(value, opening, &counted);
         }
         if self.frozen {
             return;
-        }
-        // `session_meta` rows reach the parser before ownership.
-        if str_at(value, "type") != Some("session_meta") {
-            self.feed_codex_prelude(value);
         }
         let Some(payload) = value.get("payload") else {
             return;
@@ -2187,6 +2196,7 @@ impl SessionStartState {
             (start.mcp_roster_rows, start.mcp_roster_changed) = roster.into_rows(
                 start.start_chars_mcp_schemas.is_some(),
                 start.start_chars_mcp_instructions,
+                start.start_tokens_mcp_names,
             );
         }
         start.into_measured()
@@ -2272,13 +2282,24 @@ fn codex_token_part(kind: BlockKind) -> usize {
     }
 }
 
+/// The most namespace lines of one deferred block whose tokens are kept
+/// apart: a line past it sends no `deferred_tokens`.
+const MAX_COUNTED_NAMESPACE_LINES: usize = 4096;
+
 /// Counts one request-1 block the prelude parser lends (only while its
 /// input is open). A logged System copy is kept apart; System is chosen at
-/// the seal.
-fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text: &str) {
+/// the seal. A deferred block counted into the token group gives, when
+/// `lines` asks for them, the tokens of each of its namespace lines
+/// ([`mcp_roster::codex_deferred_lines`]) from the same count.
+fn count_codex_block(
+    open: &mut codex_tokens::Provisional,
+    kind: BlockKind,
+    text: &str,
+    lines: bool,
+) -> Option<Vec<u64>> {
     use codex_tokens::SYSTEM;
     if open.input_closed {
-        return;
+        return None;
     }
     let part = codex_token_part(kind);
     let block_units = units(text);
@@ -2308,18 +2329,34 @@ fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text
             units: block_units,
             tokens,
         });
-        return;
+        return None;
     }
     if !open.counting {
-        return;
+        return None;
     }
-    match crate::start_token_meter::count(text)
-        .and_then(|tokens| open.parts[part].checked_add(tokens))
+    let spans: Vec<_> = if lines && kind == BlockKind::DeferredTools {
+        mcp_roster::codex_deferred_lines(text)
+            .take(MAX_COUNTED_NAMESPACE_LINES)
+            .map(|(line, _)| {
+                // `line` is a subslice of `text`.
+                let start = line.as_ptr() as usize - text.as_ptr() as usize;
+                start..start + line.len()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    match crate::start_token_meter::count_within(text, &spans)
+        .and_then(|(tokens, within)| Some((open.parts[part].checked_add(tokens)?, within)))
     {
-        Some(total) => open.parts[part] = total,
+        Some((total, within)) => {
+            open.parts[part] = total;
+            (!spans.is_empty()).then_some(within)
+        }
         None => {
             open.meter_failed = true;
             open.counting = false;
+            None
         }
     }
 }

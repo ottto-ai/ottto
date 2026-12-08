@@ -1937,6 +1937,77 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     .unwrap_or_else(|| panic!("{name}: no session_start"))
 }
 
+/// [behaviour] Each Codex namespace row sends the tokens of its own line
+/// from the start's one count of the deferred block: a token across the
+/// line's end (`.\n`) is in the block's count and in no row's, a name with no
+/// line sends none, and a start sent without its token group sends none.
+#[test]
+fn codex_namespace_rows_send_their_line_tokens_from_the_block_count() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-row-tokens");
+    let block = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
+    let rows = |session: &str, originator: &str| {
+        let mut rows = counted_codex_rows(session, originator);
+        let opening = &mut rows[2]["payload"];
+        opening["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "input_text", "text": block}));
+        opening["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("tools.deferred_namespaces"));
+        rows[4]["payload"]["state"]["tools"] =
+            json!({"mcp__docs": "Read docs.", "mcp__mail": "", "mcp__world_only": ""});
+        rows
+    };
+    let servers = |start: Box<SnapshotSessionStart>| {
+        let mut start = *start;
+        start.apply_mcp_upload_policy(true);
+        serde_json::to_value(start).unwrap()["start_mcp_servers"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let row = |servers: &[Value], name: &str| {
+        servers
+            .iter()
+            .find(|row| row["server"] == name)
+            .unwrap()
+            .clone()
+    };
+    let counted = parse_codex_start(&dir, CODEX_SESSION, rows(CODEX_SESSION, "codex_exec"));
+    assert_eq!(counted.start_tokens_method, Some("o200k_base_v1"));
+    assert_eq!(counted.start_tokens_mcp_names, Some(25));
+    let sent = servers(counted);
+    assert_eq!(
+        row(&sent, "mcp__docs"),
+        json!({"server": "mcp__docs", "deferred_chars": 23, "deferred_tokens": 8})
+    );
+    assert_eq!(
+        row(&sent, "mcp__mail"),
+        json!({"server": "mcp__mail", "deferred_chars": 11, "deferred_tokens": 5})
+    );
+    assert_eq!(
+        row(&sent, "mcp__world_only"),
+        json!({"server": "mcp__world_only", "deferred_chars": 0})
+    );
+    let sum: u64 = sent
+        .iter()
+        .filter_map(|row| row["deferred_tokens"].as_u64())
+        .sum();
+    assert!(sum <= 25);
+    // Gated: the same rows, without tokens.
+    let desktop = "019e253c-7777-7000-9000-cccccccccccc";
+    let gated = parse_codex_start(&dir, desktop, rows(desktop, "Codex Desktop"));
+    assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
+    let sent = servers(gated);
+    assert_eq!(
+        row(&sent, "mcp__docs"),
+        json!({"server": "mcp__docs", "deferred_chars": 23})
+    );
+    assert!(sent.iter().all(|row| row.get("deferred_tokens").is_none()));
+}
+
 #[test]
 fn astra_starts_count_when_the_originator_is_supported() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-astra");
