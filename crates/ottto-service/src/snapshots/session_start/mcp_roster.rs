@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::ops::Range;
 
 const MAX_ROWS: usize = 256;
 const MAX_HASHES: usize = 4096;
@@ -139,6 +140,14 @@ impl LocalRow {
             && m.deferred_chars.is_none()
             && m.late_count.is_none()
     }
+}
+
+/// A namespace line a row's `deferred_chars` took on one transcript line:
+/// its deferred block, the line's byte range in that block, and the row.
+pub(super) struct NamespaceLine<'v> {
+    pub(super) block: &'v str,
+    pub(super) span: Range<usize>,
+    pub(super) row: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -494,21 +503,21 @@ impl McpRoster {
         }
     }
 
-    /// One Codex line. `counted` holds, for each request-1 deferred block of
-    /// this line the start's token count measured, the tokens of each of its
-    /// [`codex_deferred_lines`] in order.
-    pub(super) fn observe_codex(
+    /// One Codex line. Returns the namespace lines whose units a row's
+    /// `deferred_chars` took on this line, at most one per row, for the
+    /// start's token count to fill that row's `deferred_tokens`.
+    pub(super) fn observe_codex<'v>(
         &mut self,
-        value: &Value,
+        value: &'v Value,
         opening: bool,
-        counted: &[(&str, Vec<u64>)],
-    ) {
+    ) -> Vec<NamespaceLine<'v>> {
         use crate::codex_prelude_footprint::{
             classify_response_item, labeled_message, labeled_text, BlockKind, ResponseItem,
         };
 
+        let mut lines = Vec::new();
         let Some(payload) = value.get("payload") else {
-            return;
+            return lines;
         };
         match str_at(value, "type") {
             Some("world_state") => self.codex_world(payload, opening),
@@ -518,18 +527,14 @@ impl McpRoster {
                 if let Some((blocks, kinds)) = labeled_message(payload) {
                     for (block, kind) in blocks.iter().zip(kinds) {
                         if let Some((BlockKind::DeferredTools, text)) = labeled_text(block, kind) {
-                            // The same text the count saw, not an equal copy.
-                            let tokens = counted
-                                .iter()
-                                .find(|(seen, _)| std::ptr::eq(*seen, text))
-                                .map(|(_, lines)| lines.as_slice());
-                            self.codex_block(text, opening, tokens);
+                            self.codex_block(text, opening, &mut lines);
                         }
                     }
                 }
             }
             _ => {}
         }
+        lines
     }
 
     fn codex_world(&mut self, payload: &Value, opening: bool) {
@@ -575,52 +580,101 @@ impl McpRoster {
         }
     }
 
-    /// `tokens`: the measured tokens of each of the block's
-    /// [`codex_deferred_lines`], when the start's count measured this block.
-    fn codex_block(&mut self, text: &str, opening: bool, tokens: Option<&[u64]>) {
-        for (index, (line, name)) in codex_deferred_lines(text).enumerate() {
-            if !self.world_tools
-                || opening
-                    && self
-                        .rows
-                        .rows
-                        .iter()
-                        .any(|row| row.name == local_name(name).as_ref())
+    /// `lines` gets the line each row's `deferred_chars` takes here (a later
+    /// line of the same row replaces an earlier one).
+    fn codex_block<'v>(
+        &mut self,
+        text: &'v str,
+        opening: bool,
+        lines: &mut Vec<NamespaceLine<'v>>,
+    ) {
+        let mut removed = false;
+        for line in text.lines() {
+            if line.starts_with("Removed deferred tool namespaces:") {
+                removed = true;
+            } else if line.starts_with("Added deferred tool namespaces:")
+                || line.starts_with("Deferred tool namespaces:")
+                || line.starts_with("Deferred namespaces")
             {
-                let tokens = tokens.and_then(|tokens| tokens.get(index).copied());
-                self.codex_namespace(name, Some((units(line), tokens)), opening);
+                removed = false;
+            } else if !removed {
+                let Some(row) = line
+                    .strip_prefix("- ")
+                    .filter(|row| row.starts_with("mcp__"))
+                else {
+                    continue;
+                };
+                let name = row.split_once(':').map_or(row, |(name, _)| name).trim_end();
+                if !self.world_tools
+                    || opening
+                        && self
+                            .rows
+                            .rows
+                            .iter()
+                            .any(|row| row.name == local_name(name).as_ref())
+                {
+                    if let Some(index) = self.codex_namespace(name, Some(units(line)), opening) {
+                        // `line` is a subslice of `text`.
+                        let start = line.as_ptr() as usize - text.as_ptr() as usize;
+                        let line = NamespaceLine {
+                            block: text,
+                            span: start..start + line.len(),
+                            row: index,
+                        };
+                        match lines.iter_mut().find(|seen| seen.row == index) {
+                            Some(seen) => *seen = line,
+                            None => lines.push(line),
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// `line`: the namespace line's UTF-16 units and its measured tokens.
-    fn codex_namespace(&mut self, name: &str, line: Option<(u64, Option<u64>)>, opening: bool) {
+    /// The row whose `deferred_chars` took `chars`, a namespace line's
+    /// units: its `deferred_tokens` waits for the start's count of that line.
+    fn codex_namespace(&mut self, name: &str, chars: Option<u64>, opening: bool) -> Option<usize> {
         let name = local_name(name);
         let existing = self.rows.rows.iter().any(|row| row.name == name.as_ref());
         let world_tools = self.world_tools;
-        let Some(index) = self.row(&name, false) else {
-            return;
-        };
+        let index = self.row(&name, false)?;
         let metrics = &mut self.rows.rows[index].metrics;
-        if opening {
-            if metrics.deferred_chars.is_none() || world_tools {
-                // The tokens follow the line the chars count, or stay with
-                // the chars a line-less name keeps.
-                match line {
-                    Some((chars, tokens)) => {
-                        metrics.deferred_chars = Some(chars);
-                        metrics.deferred_tokens = tokens;
-                    }
-                    None => {
-                        if metrics.deferred_chars.is_none() {
-                            metrics.deferred_tokens = None;
-                        }
-                        metrics.deferred_chars.get_or_insert(0);
-                    }
-                }
+        if !opening {
+            if !existing {
+                metrics.late_count = Some(1);
             }
-        } else if !existing {
-            metrics.late_count = Some(1);
+            return None;
+        }
+        if metrics.deferred_chars.is_some() && !world_tools {
+            return None;
+        }
+        match chars {
+            Some(chars) => {
+                metrics.deferred_chars = Some(chars);
+                metrics.deferred_tokens = None;
+                Some(index)
+            }
+            // A name with no line keeps the line, and tokens, it had.
+            None => {
+                metrics.deferred_chars.get_or_insert(0);
+                None
+            }
+        }
+    }
+
+    /// The start's count of the namespace line a row's `deferred_chars` took.
+    pub(super) fn set_line_tokens(&mut self, row: usize, tokens: u64) {
+        let row = self.rows.rows.get_mut(row);
+        if let Some(row) = row.filter(|row| row.metrics.deferred_chars.unwrap_or(0) > 0) {
+            row.metrics.deferred_tokens = Some(tokens);
+        }
+    }
+
+    /// The start sealed without its token group: no row's tokens are sent,
+    /// so none are kept.
+    pub(super) fn clear_line_tokens(&mut self) {
+        for row in &mut self.rows.rows {
+            row.metrics.deferred_tokens = None;
         }
     }
 
@@ -692,34 +746,6 @@ impl McpRoster {
         }
         (rows, changed)
     }
-}
-
-/// The namespace lines of a Codex deferred block that name a server, outside
-/// a removed section, with each line's namespace name: the lines
-/// `deferred_chars` counts, in order.
-pub(super) fn codex_deferred_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    let mut removed = false;
-    text.lines().filter_map(move |line| {
-        if line.starts_with("Removed deferred tool namespaces:") {
-            removed = true;
-            return None;
-        }
-        if line.starts_with("Added deferred tool namespaces:")
-            || line.starts_with("Deferred tool namespaces:")
-            || line.starts_with("Deferred namespaces")
-        {
-            removed = false;
-            return None;
-        }
-        if removed {
-            return None;
-        }
-        let row = line
-            .strip_prefix("- ")
-            .filter(|row| row.starts_with("mcp__"))?;
-        let name = row.split_once(':').map_or(row, |(name, _)| name).trim_end();
-        Some((line, name))
-    })
 }
 
 fn is_named(name: &str) -> bool {
@@ -978,6 +1004,18 @@ impl SnapshotSessionStart {
 
 #[cfg(test)]
 impl SessionStartState {
+    /// Each roster row's name and `deferred_tokens`, as held.
+    pub(in crate::snapshots) fn mcp_row_tokens_for_test(&self) -> Vec<(String, Option<u64>)> {
+        self.mcp_roster.as_deref().map_or_else(Vec::new, |roster| {
+            roster
+                .rows
+                .rows
+                .iter()
+                .map(|row| (row.name.clone(), row.metrics.deferred_tokens))
+                .collect()
+        })
+    }
+
     /// Adds a Codex row with a namespace line of `chars` units and `tokens`.
     pub(in crate::snapshots) fn push_codex_roster_row_for_test(
         &mut self,

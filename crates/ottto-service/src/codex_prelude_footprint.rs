@@ -284,12 +284,11 @@ impl CodexPreludeParser {
     }
 
     /// [`Self::observe`], also lending each request-1 block counted in
-    /// `block_chars` to `on_block`. Nothing is copied for it: each block is a
-    /// borrow of `value`.
-    pub(crate) fn observe_with<'v>(
+    /// `block_chars` to `on_block`. Nothing is copied for it.
+    pub(crate) fn observe_with(
         &mut self,
-        value: &'v Value,
-        on_block: impl FnMut(BlockKind, &'v str),
+        value: &Value,
+        on_block: impl FnMut(BlockKind, &str),
     ) -> PreludeStep {
         self.observe_inner(value, on_block, usize::MAX, &mut false)
     }
@@ -300,10 +299,10 @@ impl CodexPreludeParser {
         (step, capped)
     }
 
-    fn observe_inner<'v>(
+    fn observe_inner(
         &mut self,
-        value: &'v Value,
-        on_block: impl FnMut(BlockKind, &'v str),
+        value: &Value,
+        on_block: impl FnMut(BlockKind, &str),
         skills_cap: usize,
         capped: &mut bool,
     ) -> PreludeStep {
@@ -507,10 +506,10 @@ pub(crate) fn labeled_text<'a>(block: &'a Value, label: &Value) -> Option<(Block
 /// not counted. AGENTS.md and the skills listing come from `world_state`.
 /// Until the model's first output the blocks also go to `block_chars`, but
 /// only from a message labeled one string per block.
-fn note_message<'v>(
+fn note_message(
     prelude: &mut CodexPrelude,
-    payload: &'v Value,
-    mut on_block: impl FnMut(BlockKind, &'v str),
+    payload: &Value,
+    mut on_block: impl FnMut(BlockKind, &str),
 ) {
     let request_1 = !prelude.input_closed;
     let Some((blocks, kinds)) = labeled_message(payload) else {

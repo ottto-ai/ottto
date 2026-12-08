@@ -439,6 +439,75 @@ fn codex_world_state_keeps_omitted_rows_and_applies_patches() {
     assert_eq!(rows.last().unwrap()["servers"], 128);
 }
 
+fn counting_codex_state() -> SessionStartState {
+    let mut state = new_state();
+    state.set_codex_tokens_for_test(CodexStartTokens::Open(codex_tokens::Provisional {
+        counting: true,
+        ..Default::default()
+    }));
+    state
+}
+
+fn row_tokens(state: &SessionStartState) -> Vec<(String, Option<u64>)> {
+    state.mcp_row_tokens_for_test()
+}
+
+fn named_tokens(rows: &[(&str, Option<u64>)]) -> Vec<(String, Option<u64>)> {
+    rows.iter()
+        .map(|(name, tokens)| ((*name).to_owned(), *tokens))
+        .collect()
+}
+
+/// [regress] The start's count of a deferred block fills only the lines the
+/// roster's rows took: a row keeps its own line's tokens however many
+/// repeated lines precede it, and a repeat takes no tokens.
+#[test]
+fn a_row_after_many_repeated_lines_keeps_its_line_tokens() {
+    let mut state = counting_codex_state();
+    let block = format!(
+        "<tools>\nDeferred tool namespaces:\n{}- mcp__mail\n</tools>",
+        "- mcp__docs: Read docs.\n".repeat(5000)
+    );
+    crate::start_token_meter::with_test_lend(|| codex_block(&mut state, &block));
+    assert_eq!(
+        row_tokens(&state),
+        named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))])
+    );
+}
+
+/// [regress] Row tokens wait in the roster (a version 2 fact) while the
+/// start is open, and survive a restart there. A start that seals without
+/// its token group keeps none, so its roster fact is version 1 again.
+#[test]
+fn a_start_sealed_without_its_group_keeps_no_row_tokens() {
+    let mut state = counting_codex_state();
+    crate::start_token_meter::with_test_lend(|| {
+        codex_block(
+            &mut state,
+            "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>",
+        )
+    });
+    let counted = named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))]);
+    assert_eq!(row_tokens(&state), counted);
+    assert!(state.has_mcp_roster_tokens());
+    assert_eq!(row_tokens(&round_trip(&state)), counted);
+    let CodexStartTokens::Open(mut open) = state.codex_tokens_for_test() else {
+        panic!("open");
+    };
+    open.pairing.fenced = true;
+    state.set_codex_tokens_for_test(CodexStartTokens::Open(open));
+    state.seal_codex_tokens(None);
+    assert!(matches!(
+        state.codex_tokens_for_test(),
+        CodexStartTokens::Sealed(_)
+    ));
+    assert!(!state.has_mcp_roster_tokens());
+    assert_eq!(
+        row_tokens(&state),
+        named_tokens(&[("mcp__docs", None), ("mcp__mail", None)])
+    );
+}
+
 fn codex_block(state: &mut SessionStartState, body: &str) {
     state.observe_codex_line(
         &json!({"type":"response_item","payload":{"type":"message",
