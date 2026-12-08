@@ -804,6 +804,10 @@ fn configure_claude_context_command(command: &mut Command, include_mcp_servers: 
         command.arg("--strict-mcp-config");
     }
     if include_mcp_servers {
+        // Print mode no longer waits for MCP servers by default, and `/context`
+        // is local: it would render before any server connected and report no
+        // MCP tools. The sampled run waits for them, bounded by its timeout.
+        command.env("MCP_CONNECTION_NONBLOCKING", "0");
         CONTEXT_MCP_COMMAND_TIMEOUT
     } else {
         CONTEXT_COMMAND_TIMEOUT

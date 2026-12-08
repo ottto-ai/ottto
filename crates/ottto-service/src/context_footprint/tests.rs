@@ -76,6 +76,26 @@ fn probe_context(fixture: &ProbeFixture, timeout: Duration) -> Result<String> {
     capture_claude_context(command, &ottto_core::ClaudeConfigDirSlot::Default, timeout)
 }
 
+#[test]
+fn only_the_sampled_mcp_run_waits_for_mcp_servers() {
+    for sampled in [false, true] {
+        let mut command = Command::new("claude");
+        let timeout = configure_claude_context_command(&mut command, sampled);
+        let nonblocking: Vec<_> = command
+            .get_envs()
+            .filter(|(key, _)| *key == "MCP_CONNECTION_NONBLOCKING")
+            .map(|(_, value)| value.map(|value| value.to_owned()))
+            .collect();
+        if sampled {
+            assert_eq!(nonblocking, [Some(std::ffi::OsString::from("0"))]);
+            assert_eq!(timeout, CONTEXT_MCP_COMMAND_TIMEOUT);
+        } else {
+            assert!(nonblocking.is_empty());
+            assert_eq!(timeout, CONTEXT_COMMAND_TIMEOUT);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
