@@ -366,7 +366,9 @@ Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. A Codex row also carries `deferred_tokens`: the
 tokens of the start's one count of its request-1 deferred block that lie wholly
 inside the row's namespace line (the line `deferred_chars` counts), sent only
-beside `start_tokens_mcp_names`; a token across a line edge is in no row. Under item-size pressure an oversize item
+beside `start_tokens_mcp_names`; a token across a line edge is in no row. A
+Full re-read whose meter fails and that re-sends the stored group sends no row
+tokens: they come only from a count of the block on that read. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
@@ -566,7 +568,7 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   varint per row holding its Codex `deferred_tokens` (0 none, else tokens + 1), written only
   while a row holds them (an open Codex start whose deferred block was counted, or one sealed
   with its token group; a start sealed with a reason drops them). Rollback floor for version 2:
-  the first build that adds row tokens; an older build holds a file whose roster fact is
+  0.1.278 (the first build that writes and reads it); an older build holds a file whose roster fact is
   version 2 like any newer fact, and continues from its checkpoint after upgrading again. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
