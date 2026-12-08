@@ -789,7 +789,7 @@ fn prepare_consume_rechecks_settings_binding_folder_and_retry() {
         assert_eq!(registry.consume(&id, &secret).block.unwrap().reason, reason);
         fs::write(&cli, &original_cli).unwrap();
         let _ = fs::remove_file(home.join(".claude/settings.json"));
-        write_login(&home);
+        write_login(home);
         fs::write(
             home.join(".claude.json"),
             r#"{"oauthAccount":{"accountUuid":"account-one","organizationUuid":"org-one"}}"#,
