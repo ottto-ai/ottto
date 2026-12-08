@@ -1944,7 +1944,8 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
 #[test]
 fn codex_namespace_rows_send_their_line_tokens_from_the_block_count() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-row-tokens");
-    let block = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
+    let block =
+        "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
     let rows = |session: &str, originator: &str| {
         let mut rows = counted_codex_rows(session, originator);
         let opening = &mut rows[2]["payload"];

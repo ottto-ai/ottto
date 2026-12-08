@@ -555,7 +555,10 @@ fn the_last_line_of_a_world_state_row_gives_its_tokens() {
     assert_eq!(row_tokens(&state), named_tokens(&[("mcp__docs", tokens)]));
     close_codex(&mut state);
     let wire = finish(state, true, true, true);
-    assert_eq!(named(&wire, "mcp__docs")["deferred_chars"], units("- mcp__docs"));
+    assert_eq!(
+        named(&wire, "mcp__docs")["deferred_chars"],
+        units("- mcp__docs")
+    );
 }
 
 fn codex_block(state: &mut SessionStartState, body: &str) {
