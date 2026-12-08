@@ -607,11 +607,13 @@ impl Default for Hooks<'_> {
         Self {
             cwds: Box::new(no_cwds),
             verified: &no_owners,
-            during_mint: &|| {},
-            during_upload: Box::new(|| {}),
+            during_mint: &nothing,
+            during_upload: Box::new(nothing),
         }
     }
 }
+
+fn nothing() {}
 
 fn no_cwds() -> BTreeMap<String, SystemTime> {
     BTreeMap::new()
@@ -1352,7 +1354,8 @@ fn an_owner_change_during_the_pass_sends_no_pair() {
     );
     let (outcome, request) = pass(t0 + 7 * HOUR, &changing(2));
     assert_eq!(outcome.status, "uploaded");
-    let root = &request.unwrap()["config_roots"][0];
+    let request = request.unwrap();
+    let root = &request["config_roots"][0];
     assert_eq!(root["account_identifier_hash"], Value::Null);
     assert_eq!(root["organization_identifier_hash"], Value::Null);
     let (outcome, request) = pass(t0 + 14 * HOUR, &changing(3));
@@ -1394,7 +1397,7 @@ fn forgetting_an_account_prunes_the_record_now_and_stops_the_pass() {
 
     // Forgotten mid-pass (after the pass read the registry), with a change
     // to send: no mint, no upload, no write; the binding is gone at once.
-    let forget = || {
+    let forget = || -> BTreeMap<String, SystemTime> {
         note(&memory, "b.md", "name: b");
         forget_root(&tree.support, SLOT_A);
         let pruned = Record::load(&record_path(&tree.support));
@@ -1460,7 +1463,7 @@ fn a_pass_stopped_by_uninstall_never_recreates_the_support_folder() {
         &on,
         &specs,
         Hooks {
-            cwds: Box::new(|| {
+            cwds: Box::new(|| -> BTreeMap<String, SystemTime> {
                 uninstall(&tree.support);
                 BTreeMap::new()
             }),
@@ -1531,7 +1534,7 @@ fn a_logout_during_the_pass_sends_nothing() {
         &on,
         &specs,
         Hooks {
-            cwds: Box::new(|| {
+            cwds: Box::new(|| -> BTreeMap<String, SystemTime> {
                 end_passes(&tree.support);
                 BTreeMap::new()
             }),
@@ -1671,6 +1674,7 @@ fn corrupt_record_rescans_once_and_names_off_skips_the_ceiling() {
             LedgerBinding {
                 repository_hash: "a".repeat(64),
                 display_name: None,
+                roots: vec!["default".to_string()],
             },
         );
     }
