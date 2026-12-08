@@ -2198,6 +2198,8 @@ fn names_on_drops_project_references_and_international_addresses() {
             "description: mail \u{201c}ana@b.xn--p1ai\u{201d} today",
         ),
         ("p.md", "description: mail ana@intranet.q\u{301}"),
+        ("r.md", "name: write to ana@col\u{b7}legi.cat"),
+        ("s.md", "name: mail ana@b.xn--p1ai\u{276f} now"),
         (
             "q.md",
             "name: mail \u{201c}ana@b.xn--p1ai\u{201d}\u{2014}today",
@@ -2236,6 +2238,7 @@ fn names_on_drops_project_references_and_international_addresses() {
         "пример",
         "xn--p1ai",
         "intranet",
+        "legi",
         "@",
         "＠",
     ] {
@@ -2250,6 +2253,8 @@ fn names_on_drops_project_references_and_international_addresses() {
         "mail ana@intranet.q\u{301}",
         "mail \u{201c}ana@b.xn--p1ai\u{201d}\u{2014}today",
         "write to \u{ab}ana@example.org\u{bb}, then",
+        "write to ana@col\u{b7}legi.cat",
+        "mail ana@b.xn--p1ai\u{276f} now",
     ] {
         assert!(sensitive_text(address), "{address}");
     }
