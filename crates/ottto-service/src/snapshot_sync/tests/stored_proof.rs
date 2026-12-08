@@ -112,6 +112,7 @@ fn covered_status_follows_each_surviving_claude_row_only_on_upload() {
             setup_snapshot_index: Some(0),
             codex_scan_homes: vec![],
             codex_home_bindings: vec![],
+            codex_status_counts: None,
         },
         || {
             crate::agent_status_refresh::setup_snapshot(
