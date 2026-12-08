@@ -533,7 +533,8 @@ fn sent_bytes(state: SessionStartState, codex: bool, names: bool) -> String {
     serde_json::to_string(&start).unwrap()
 }
 
-const RECORDED_EMPTY: &str = r#""start_mcp_servers_method":"mcp_servers_v1","start_mcp_servers":[]}"#;
+const RECORDED_EMPTY: &str =
+    r#""start_mcp_servers_method":"mcp_servers_v1","start_mcp_servers":[]}"#;
 
 fn no_roster_keys(bytes: &str) -> bool {
     !bytes.contains("start_mcp_servers")
@@ -658,5 +659,8 @@ fn roster_with_rows_keeps_its_bytes() {
     let mut measured = measured_claude_without_mcp(new_state());
     deferred(&mut measured, 0, &["mcp__docs__fetch"]);
     let sent = sent_bytes(measured, false, true);
-    assert!(sent.contains(r#""start_mcp_servers":[{"server":"docs""#), "{sent}");
+    assert!(
+        sent.contains(r#""start_mcp_servers":[{"server":"docs""#),
+        "{sent}"
+    );
 }

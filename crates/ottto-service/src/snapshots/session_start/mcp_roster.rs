@@ -837,8 +837,10 @@ impl SnapshotSessionStart {
                 let rows = local.into_wire();
                 self.start_mcp_servers = (complete || !rows.is_empty()).then_some(rows);
             }
-            self.start_mcp_servers_method =
-                self.start_mcp_servers.is_some().then_some(mcp_roster::METHOD);
+            self.start_mcp_servers_method = self
+                .start_mcp_servers
+                .is_some()
+                .then_some(mcp_roster::METHOD);
             false
         } else {
             let local_present = !local.is_empty() || local.complete;
