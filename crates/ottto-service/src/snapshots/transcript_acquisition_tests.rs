@@ -1433,12 +1433,70 @@ fn sampled_native_logs_priority_decision_rereads_in_full() {
         .get_or_insert_with(Default::default)
         .insert("this-turn".into(), true);
     let (mut parser, _, scope) = native_parser(&fixture, SnapshotSource::Codex);
-    assert!(matches!(
+    assert_eq!(
         parser
             .prepare_acquisition(old.map(Box::new), &scope, 101)
             .unwrap(),
-        ReadMode::Full(_)
-    ));
+        ReadMode::Full(crate::transcript_acquisition::FullReason::StateMissing)
+    );
+}
+/// [money] A retained reduction continues only under this read's counting
+/// rule and, for Codex, a stored priority witness. One changed input on a
+/// sealed unchanged file re-reads it in full, and a fresh Codex read starts
+/// its witness empty.
+#[test]
+fn sampled_native_reuse_checks_reread_unchanged_file_in_full() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    /// Makes the stored reduction differ from this read in one input.
+    type Differ = fn(&mut SnapshotAccumulator);
+    let rows: [(&str, SnapshotSource, Differ); 3] = [
+        ("codex witness absent", SnapshotSource::Codex, |stored| {
+            stored.codex_observed_priority_turns = None;
+        }),
+        ("codex counting absent", SnapshotSource::Codex, |stored| {
+            stored.codex_counting = None;
+        }),
+        (
+            "claude counting present",
+            SnapshotSource::ClaudeCode,
+            |stored| {
+                stored.codex_counting =
+                    SnapshotAccumulator::new(SnapshotSource::Codex).codex_counting;
+            },
+        ),
+    ];
+    for (row, source, differ) in rows {
+        let fixture = Fixture::new(source);
+        fixture.append(&usage(source, 100, 0, "fixture-model"));
+        let (old, _, _, _) = acquire(&fixture, source, None, 100);
+        let (mut parser, _, scope) = native_parser(&fixture, source);
+        assert_eq!(
+            parser
+                .prepare_acquisition(old.map(Box::new), &scope, 101)
+                .unwrap(),
+            ReadMode::Unchanged,
+            "{row}: control"
+        );
+        let (mut old, _, _, _) = acquire(&fixture, source, None, 100);
+        differ(old.as_mut().unwrap().state.accumulator_for_test());
+        let (mut parser, _, scope) = native_parser(&fixture, source);
+        assert_eq!(
+            parser
+                .prepare_acquisition(old.map(Box::new), &scope, 101)
+                .unwrap(),
+            ReadMode::Full(crate::transcript_acquisition::FullReason::StateMissing),
+            "{row}"
+        );
+        if source == SnapshotSource::Codex {
+            assert_eq!(
+                parser.accumulator.codex_observed_priority_turns,
+                Some(BTreeMap::new()),
+                "{row}: fresh witness"
+            );
+        }
+    }
 }
 
 #[test]
