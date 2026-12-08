@@ -1201,7 +1201,7 @@ fn released_census_records_survive_decode_and_save() {
             assert_eq!(
                 events
                     .iter()
-                    .filter(|row| row["stage"] == "claude_state_v2"
+                    .filter(|row| row["stage"] == "state_v2"
                         && row["counts"]["latest"]["old_state_ignored"] == 1)
                     .count(),
                 1

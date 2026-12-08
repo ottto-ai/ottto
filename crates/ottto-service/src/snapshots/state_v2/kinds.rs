@@ -226,7 +226,7 @@ pub(super) fn hydrate_txn(
             }
         }
     }
-    super::telemetry::hydrate_checkpoint("hydrate_after_catalogue", 0, None);
+    super::telemetry::hydrate_checkpoint(super::telemetry::Checkpoint::AfterCatalogue, 0, None);
     let mut index = ScanIndex::default();
     let mut cx = KindCx {
         binding: Some(binding),
@@ -236,11 +236,11 @@ pub(super) fn hydrate_txn(
         ..Default::default()
     };
     kinds_misc::hydrate_txn(tx, &mut index, &mut cx)?;
-    super::telemetry::hydrate_checkpoint("hydrate_after_misc", 0, None);
+    super::telemetry::hydrate_checkpoint(super::telemetry::Checkpoint::AfterMisc, 0, None);
     kinds_files::hydrate_txn(tx, &mut index, &mut cx)?;
-    super::telemetry::hydrate_checkpoint("hydrate_after_files", 0, None);
+    super::telemetry::hydrate_checkpoint(super::telemetry::Checkpoint::AfterFiles, 0, None);
     kinds_accounts::hydrate_txn(tx, &mut index, &mut cx)?;
-    super::telemetry::hydrate_checkpoint("hydrate_after_accounts", 0, None);
+    super::telemetry::hydrate_checkpoint(super::telemetry::Checkpoint::AfterAccounts, 0, None);
     kinds_census::hydrate_txn(tx, &mut index, &mut cx)?;
     cx.valid = true;
     Ok((index, cx))

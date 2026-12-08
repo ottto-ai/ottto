@@ -302,6 +302,7 @@ fn permanent_finish_pipeline(outcome: FinishOutcome) {
     let daemon = test_daemon("otm_test");
     let mut transport = crate::net_resilience::TransportCycleOutcome::default();
     let collection = || AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
         source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
         codex_scan_homes: Vec::new(),
@@ -682,6 +683,7 @@ fn permanent_finish_dominated_refusal_with_pending_newer_body_is_not_success() {
     let daemon = test_daemon("otm_test");
     let mut transport = crate::net_resilience::TransportCycleOutcome::default();
     let collection = || AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
         source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
         codex_scan_homes: Vec::new(),
@@ -1157,6 +1159,7 @@ impl AckFinishHome {
 
     fn collection() -> AgentStatusCollection {
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
             source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
             codex_scan_homes: Vec::new(),

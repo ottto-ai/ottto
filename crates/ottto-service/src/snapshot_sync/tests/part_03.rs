@@ -1605,6 +1605,7 @@ fn empty_agent_status_upload_is_a_noop_and_reconciliation_keeps_default_owner() 
         "custom-organization-hash",
     ));
     let collection = AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![custom_upload],
         source_health_snapshot: default_health,
         codex_scan_homes: Vec::new(),

@@ -73,6 +73,7 @@ pub(super) fn single_agent_status_collection(
     snapshot: AgentStatusSnapshot,
 ) -> AgentStatusCollection {
     AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![snapshot.clone()],
         source_health_snapshot: snapshot,
         codex_scan_homes: Vec::new(),

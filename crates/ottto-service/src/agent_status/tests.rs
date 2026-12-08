@@ -2682,6 +2682,7 @@ fn a_signed_in_raw_only_codex_row_keeps_is_current_when_filled() {
             "2026-08-23T00:15:00Z",
         );
         let collection = AgentStatusCollection {
+            codex_status_counts: None,
             snapshots,
             source_health_snapshot,
             codex_scan_homes: Vec::new(),
@@ -14723,6 +14724,7 @@ fn claude_status_lane_wakes_for_a_reset_read_behind_the_spacing_gate() {
     );
     snapshot.quota_windows = vec![window.clone()];
     let collection = AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![snapshot.clone()],
         source_health_snapshot: snapshot,
         codex_scan_homes: Vec::new(),
@@ -16939,6 +16941,7 @@ fn setup_scan_sends_the_default_logins_selected_row_or_nothing() {
         |snapshots: Vec<AgentStatusSnapshot>,
          source_health_snapshot: AgentStatusSnapshot,
          setup_snapshot_index: Option<usize>| AgentStatusCollection {
+            codex_status_counts: None,
             snapshots,
             source_health_snapshot,
             codex_scan_homes: Vec::new(),

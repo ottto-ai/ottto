@@ -411,6 +411,25 @@ pub(crate) struct AgentStatusCollection {
     /// source's default login, recorded where the collector selects it. The
     /// setup scan sends that row; process-local, never serialized.
     pub setup_snapshot_index: Option<usize>,
+    /// The Codex collector's own local counts for the open prepare scope;
+    /// `None` from a collector that has none.
+    pub codex_status_counts: Option<CodexStatusCounts>,
+}
+
+/// The homes the Codex status collection reported for scanning and their
+/// home bindings, supplied with its collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexStatusCounts {
+    pub(crate) homes: usize,
+    pub(crate) bindings: usize,
+}
+impl CodexStatusCounts {
+    /// The Codex adapter's status fields of the open prepare scope.
+    pub(crate) fn record_stage_fields(self) {
+        use crate::local_resource_diagnostics::stage_memory::adapter_count;
+        adapter_count("codex_status_homes", self.homes as u64);
+        adapter_count("codex_status_bindings", self.bindings as u64);
+    }
 }
 
 impl AgentStatusCollection {
