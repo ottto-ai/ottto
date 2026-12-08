@@ -483,7 +483,7 @@ fn worst_case_inputs_stay_within_the_cpu_ceiling() {
     let mut meter = Meter::build().expect("the meter builds");
     for (name, text, ceiling) in inputs {
         let started = thread_cpu();
-        let counted = meter.count(&text).ok();
+        let counted = meter.count(&text, &[], &mut []).ok();
         let took = thread_cpu() - started;
         eprintln!(
             "start_token_meter {name}: {} bytes, {:?} tokens, {:?} cpu",

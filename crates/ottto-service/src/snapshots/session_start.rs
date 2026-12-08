@@ -2307,10 +2307,10 @@ fn count_codex_block(
     if part == SYSTEM {
         let digest = codex_system_digest(text);
         match open.logged {
-            Some(logged) if logged.digest == digest => return,
+            Some(logged) if logged.digest == digest => return None,
             Some(_) => {
                 open.logged_copies = u8::MAX;
-                return;
+                return None;
             }
             None => {}
         }
