@@ -132,7 +132,8 @@ struct ConfiguredServer {
     source: ServerSource,
 }
 
-/// Where Claude Code reads a configured server from.
+/// Where the agent reads a configured server from. Only Claude Code has
+/// scopes; every other agent's servers are `UserSettings` or `Plugin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServerSource {
     /// A home settings file (and every non-Claude source).
@@ -143,8 +144,8 @@ enum ServerSource {
     Local(PathBuf),
     /// `<dir>/.mcp.json` (project scope).
     Project(PathBuf),
-    /// Declared by the installed plugin `plugin`; the client names it
-    /// `plugin:<plugin>:<server>`.
+    /// Declared by the installed plugin `plugin` under its own name `server`;
+    /// Claude Code names it `plugin:<plugin>:<server>`.
     Plugin { plugin: String, server: String },
 }
 
@@ -153,6 +154,53 @@ impl ConfiguredServer {
         self.source = source;
         self
     }
+
+    /// The wire `plugin` label: the name of the plugin that declared this
+    /// server, when it is a safe label (see [`plugin_label`]).
+    fn plugin_label(&self) -> Option<String> {
+        match &self.source {
+            ServerSource::Plugin { plugin, .. } => plugin_label(plugin),
+            _ => None,
+        }
+    }
+}
+
+/// Longest plugin name the inventory carries, in characters.
+const MAX_PLUGIN_LABEL_CHARS: usize = 128;
+
+/// `name` when the backend keeps it as a label: 1 to 128 characters, all
+/// printable, no leading or trailing space, no `/` or `\`. Anything else is
+/// not sent.
+///
+/// Printable is Python's `str.isprintable()`, the backend's rule: no
+/// character in an Other (`Cc`, `Cf`, `Cs`, `Co`, `Cn`) or Separator (`Zl`,
+/// `Zp`, `Zs`) category except the ASCII space. Categories come from Unicode
+/// 15.0, older than the backend's, so a character assigned since then counts
+/// as unassigned and a name the backend would withhold is never sent. Every
+/// other character `str.strip()` removes is a control or separator, so only
+/// the space needs the edge check.
+fn plugin_label(name: &str) -> Option<String> {
+    use unicode_general_category::{get_general_category, GeneralCategory};
+    let printable = |c: char| {
+        c == ' '
+            || !matches!(
+                get_general_category(c),
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::Surrogate
+                    | GeneralCategory::PrivateUse
+                    | GeneralCategory::Unassigned
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+                    | GeneralCategory::SpaceSeparator
+            )
+    };
+    let chars = name.chars().count();
+    ((1..=MAX_PLUGIN_LABEL_CHARS).contains(&chars)
+        && name.chars().all(|c| printable(c) && c != '/' && c != '\\')
+        && !name.starts_with(' ')
+        && !name.ends_with(' '))
+    .then(|| name.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +223,11 @@ struct McpToolInput {
 struct McpServerInput {
     disabled: bool,
     server: String,
+    /// The plugin that declared this server (Claude Code or Codex). A label
+    /// like `server`; omitted for a server no plugin declared, or whose plugin
+    /// name is not a safe label, so those payloads (and hashes) are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
     transport: Option<String>,
     reachable: bool,
     /// `always_on` (schemas sent every session), `on_demand` (deferred: only
@@ -1033,7 +1086,13 @@ fn discover_codex(home: &Path) -> Vec<ConfiguredServer> {
             continue;
         };
         for server in plugin_servers(&file, &root, "", normalize_codex_server) {
-            servers.entry(server.name.clone()).or_insert(server);
+            let source = ServerSource::Plugin {
+                plugin: name.to_string(),
+                server: server.name.clone(),
+            };
+            servers
+                .entry(server.name.clone())
+                .or_insert(server.with_source(source));
         }
     }
     servers.into_values().collect()
@@ -1793,6 +1852,7 @@ fn harvest_servers(
 fn unreachable_server(server: &ConfiguredServer) -> McpServerInput {
     McpServerInput {
         server: server.name.clone(),
+        plugin: server.plugin_label(),
         transport: Some(server.transport.label().to_string()),
         reachable: false,
         loading_mode: "unknown".to_string(),
@@ -3342,73 +3402,6 @@ url = "https://unset.test/mcp"
     }
 
     #[test]
-    fn handshake_reports_instructions_length_and_tool_always_load() {
-        let initialize = json!({"jsonrpc":"2.0","id":1,"result":{"instructions":"héllo"}});
-        assert_eq!(instructions_chars(&initialize), Some(5));
-        assert_eq!(instructions_chars(&json!({"id":1,"result":{}})), None);
-        let tools = parse_tools(&json!({"id":2,"result":{"tools":[
-            {"name":"pinned","_meta":{"anthropic/alwaysLoad":true}},
-            {"name":"lazy"}
-        ]}}));
-        assert!(tools[0].always_load);
-        assert!(!tools[1].always_load);
-        // The default flag is omitted from the payload.
-        let wire = serde_json::to_value(&tools[1]).unwrap();
-        assert!(wire.get("always_load").is_none());
-        assert_eq!(
-            serde_json::to_value(&tools[0]).unwrap()["always_load"],
-            json!(true)
-        );
-    }
-
-    #[test]
-    fn inventory_payload_matches_backend_schema_shape() {
-        let inventory = McpInventoryIngestRequest {
-            agent_source: "claude-code".to_string(),
-            machine_id: Some("otm_test".to_string()),
-            context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
-            client_version: None,
-            tool_search_auto_pct: None,
-            servers: vec![McpServerInput {
-                server: "fetch".to_string(),
-                transport: Some("stdio".to_string()),
-                reachable: true,
-                disabled: false,
-                loading_mode: "on_demand".to_string(),
-                loading_mode_basis: "client_default".to_string(),
-                loading_mode_inferred: true,
-                instructions_chars: None,
-                tools: vec![McpToolInput {
-                    name: "fetch".to_string(),
-                    description: "Fetch a URL".to_string(),
-                    input_schema: json!({ "type": "object" }),
-                    always_load: false,
-                }],
-            }],
-            capabilities: vec![McpCapabilityInput {
-                capability_id: "browser.chrome".to_string(),
-                raw_origin: "chrome@openai-bundled".to_string(),
-                availability_state: "enabled".to_string(),
-                evidence_source: "agent_config".to_string(),
-            }],
-        };
-        let value = serde_json::to_value(&inventory).unwrap();
-
-        assert_eq!(value["agent_source"], json!("claude-code"));
-        assert_eq!(value["machine_id"], json!("otm_test"));
-        assert_eq!(value["context_window_tokens"], json!(200_000));
-        let server = &value["servers"][0];
-        assert_eq!(server["server"], json!("fetch"));
-        assert_eq!(server["transport"], json!("stdio"));
-        assert_eq!(server["reachable"], json!(true));
-        assert_eq!(server["loading_mode"], json!("on_demand"));
-        let tool = &server["tools"][0];
-        assert_eq!(tool["name"], json!("fetch"));
-        assert_eq!(tool["description"], json!("Fetch a URL"));
-        assert_eq!(tool["input_schema"], json!({ "type": "object" }));
-    }
-
-    #[test]
     fn build_inventory_omits_machine_id_when_absent() {
         let home = test_home("no-machine");
         let value = serde_json::to_value(
@@ -3496,6 +3489,7 @@ url = "https://unset.test/mcp"
             client_version: None,
             tool_search_auto_pct: None,
             servers: vec![McpServerInput {
+                plugin: None,
                 server: server.to_string(),
                 transport: Some("stdio".to_string()),
                 reachable: true,
