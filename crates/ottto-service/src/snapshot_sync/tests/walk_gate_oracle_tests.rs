@@ -15,7 +15,7 @@ fn roots(home: &OracleHome) -> Vec<PathBuf> {
     home.source.default_roots(&home.fixture.home)
 }
 
-fn install(home: &OracleHome) {
+pub(super) fn install(home: &OracleHome) {
     match home.source {
         SnapshotSource::ClaudeCode => {}
         SnapshotSource::Codex => install_created_thread(home, false, IDENTITY_PIPELINE_ROOT, false),
