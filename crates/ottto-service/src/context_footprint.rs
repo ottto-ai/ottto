@@ -8,7 +8,11 @@
 //! statusLine `context_window`.
 
 mod memory_inventory;
-pub(crate) use memory_inventory::erase_record as erase_memory_inventory_record;
+pub(crate) use memory_inventory::{
+    end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
+    fence_for_uninstall as fence_memory_inventory_for_uninstall,
+    forget_root as forget_memory_inventory_root,
+};
 
 use crate::command_env::SpawnEnv;
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
@@ -425,9 +429,17 @@ fn harvest_source(
                 projection,
             );
             // The auto memory inventory needs a fresh hint (its contract gate).
-            // The local switches may have changed during the probes.
+            // The local switches may have changed during the probes, and the
+            // device must still be the one this pass started with (a logout
+            // or a new registration ends the pass).
             let eligible = || {
-                !local_harvest_disabled(support_dir)
+                ottto_core::FileDeviceStore::default()
+                    .load()
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(device)
+                    && !local_harvest_disabled(support_dir)
                     && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
                         .into_iter()
                         .any(|source| matches!(source, SnapshotSource::ClaudeCode))
@@ -441,7 +453,6 @@ fn harvest_source(
                     identity: &identity,
                     home,
                     machine_id,
-                    device_secret,
                     hint: &hint,
                     policy: rules.policy,
                 },

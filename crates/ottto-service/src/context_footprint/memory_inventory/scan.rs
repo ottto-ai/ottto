@@ -6,10 +6,12 @@
 //! network; note text is never kept.
 //!
 //! A memory folder reached through a symbolic link is read only when its real
-//! folder is inside the config folder or home, and one outside the config
-//! folder must be on a local volume. Note files and `MEMORY.md` are never
-//! read through a link; every file is opened non-blocking and must be a
-//! regular, downloaded file.
+//! folder is inside the config folder or home, and every folder must be on a
+//! local volume (checked on the opened folder before its path is resolved).
+//! Each admitted folder is remembered by device and inode: a later listing
+//! or read finds the same folder there or skips the root as unreadable. Note
+//! files and `MEMORY.md` are never read through a link; every file is opened
+//! non-blocking and must be a regular, downloaded file.
 
 use super::wire::{
     AutoMemory, AutoMemorySource, IndexRow, NoteRow, NoteType, RootKind, SkipReason, LIMIT_RULE,
@@ -51,11 +53,17 @@ pub(super) struct RootSpec {
     pub(super) root_id: String,
     pub(super) kind: RootKind,
     pub(super) dir: PathBuf,
-    pub(super) account_identifier_hash: Option<String>,
-    pub(super) organization_identifier_hash: Option<String>,
+    /// Claude Code's default folder keeps its config file in home
+    /// (`~/.claude.json`); any other keeps it inside the folder.
+    pub(super) config_in_home: bool,
 }
 
+/// A folder's device and inode, as admitted.
+pub(super) type DirId = (u64, u64);
+
 pub(super) struct ScannedRoot {
+    /// The admitted real folder; None when it was not admitted.
+    pub(super) canonical: Option<PathBuf>,
     /// Home-relative path of the real folder; None outside home, when the
     /// folder could not be resolved, or when the path fails the text check.
     pub(super) home_relative: Option<String>,
@@ -68,6 +76,9 @@ pub(super) struct ScannedRoot {
 /// One populated memory folder: counts only, no note names.
 pub(super) struct ScannedStore {
     pub(super) canonical_dir: PathBuf,
+    /// The folder as admitted; the note listing reads it only while the
+    /// path still holds this folder.
+    pub(super) dir_id: DirId,
     pub(super) root_ids: Vec<String>,
     pub(super) note_count: u64,
     pub(super) total_bytes: u64,
@@ -107,6 +118,7 @@ pub(super) fn scan(
     let mut roots = Vec::with_capacity(specs.len());
     for spec in specs {
         let mut root = ScannedRoot {
+            canonical: None,
             home_relative: None,
             outside_home: false,
             auto_memory: AutoMemory::default(),
@@ -121,8 +133,16 @@ pub(super) fn scan(
                 root.outside_home = opened.outside_home;
                 root.auto_memory = auto_memory(&opened.canonical, managed);
                 let room = limits.stores.saturating_sub(stores.len());
-                match read_root(&opened.canonical, &home, &known, room, limits) {
+                // The root must still be the folder admitted once it is read.
+                let read =
+                    read_root(&opened.canonical, &home, &known, room, limits).and_then(|found| {
+                        same_dir(&opened.canonical, opened.id)
+                            .then_some(found)
+                            .ok_or(SkipReason::Unreadable)
+                    });
+                match read {
                     Ok(found) => {
+                        root.canonical = Some(opened.canonical.clone());
                         for store in found {
                             match store {
                                 Found::Known(position) => {
@@ -154,6 +174,7 @@ pub(super) fn scan(
 
 struct OpenedRoot {
     canonical: PathBuf,
+    id: DirId,
     home_relative: Option<String>,
     outside_home: bool,
 }
@@ -162,14 +183,29 @@ struct OpenedRoot {
 /// cannot be sent), or why it is skipped (and whether it is outside home). A
 /// folder that cannot be resolved sends no path: its containment is unproven.
 fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> {
+    // The volume first, on the opened folder; only then is the path resolved
+    // (for a refused folder, only to tell whether it is outside home, and
+    // never for one on another volume).
+    let id = local_dir(dir).map_err(|reason| {
+        let outside_home = match reason {
+            SkipReason::NotLocal => !dir.starts_with(home),
+            _ => dir
+                .canonicalize()
+                .map_or(!dir.starts_with(home), |real| !real.starts_with(home)),
+        };
+        (reason, outside_home)
+    })?;
     let canonical = dir
         .canonicalize()
         .map_err(|error| (io_reason(&error), !dir.starts_with(home)))?;
     let outside_home = !canonical.starts_with(home);
+    if !same_dir(&canonical, id) {
+        return Err((SkipReason::Unreadable, outside_home));
+    }
     let home_relative = home_relative(&canonical, home).ok().flatten();
-    local_dir(&canonical).map_err(|reason| (reason, outside_home))?;
     Ok(OpenedRoot {
         canonical,
+        id,
         home_relative,
         outside_home,
     })
@@ -231,10 +267,10 @@ fn vanished(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOTDIR)
 }
 
-/// Opens `dir` as a folder without blocking (a non-folder fails the open)
-/// and checks it is on a local volume.
-fn local_dir(dir: &Path) -> Result<(), SkipReason> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// Opens `dir` as a folder without blocking (a non-folder fails the open),
+/// checks it is on a local volume and returns its device and inode.
+fn local_dir(dir: &Path) -> Result<DirId, SkipReason> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let directory = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
@@ -246,7 +282,14 @@ fn local_dir(dir: &Path) -> Result<(), SkipReason> {
     if !volume_is_local(&directory) {
         return Err(SkipReason::NotLocal);
     }
-    Ok(())
+    let metadata = directory.metadata().map_err(|error| io_reason(&error))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Whether `dir` still opens as the admitted folder (same device and inode,
+/// still local). A folder swapped in after admission fails.
+pub(super) fn same_dir(dir: &Path, admitted: DirId) -> bool {
+    local_dir(dir).is_ok_and(|id| id == admitted)
 }
 
 fn volume_is_local(file: &File) -> bool {
@@ -289,11 +332,11 @@ fn read_root(
     limits: &Limits,
 ) -> Result<Vec<Found>, SkipReason> {
     let projects = root.join("projects");
-    match local_dir(&projects) {
-        Ok(()) => {}
+    let projects_id = match local_dir(&projects) {
+        Ok(id) => id,
         Err(SkipReason::Missing) => return Ok(Vec::new()),
         Err(reason) => return Err(reason),
-    }
+    };
     let entries = fs::read_dir(&projects).map_err(|error| io_reason(&error))?;
     let mut names: Vec<OsString> = Vec::new();
     for entry in entries {
@@ -302,18 +345,22 @@ fn read_root(
         }
         names.push(entry.map_err(|error| io_reason(&error))?.file_name());
     }
+    if !same_dir(&projects, projects_id) {
+        return Err(SkipReason::Unreadable);
+    }
     names.sort();
     let mut found = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut new_stores = 0usize;
     for name in names {
         let memory = projects.join(name).join("memory");
-        match fs::metadata(&memory) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => continue,
-            Err(error) if vanished(&error) => continue,
-            Err(error) => return Err(io_reason(&error)),
-        }
+        // The volume first, on the opened folder (a file or nothing there is
+        // not a store); only then is the path resolved.
+        let id = match local_dir(&memory) {
+            Ok(id) => id,
+            Err(SkipReason::Missing | SkipReason::UnsupportedPath) => continue,
+            Err(reason) => return Err(reason),
+        };
         let canonical = match memory.canonicalize() {
             Ok(canonical) => canonical,
             Err(error) if vanished(&error) => continue,
@@ -327,16 +374,15 @@ fn read_root(
         if !canonical.starts_with(root) && !canonical.starts_with(home) {
             return Err(SkipReason::UnsupportedPath);
         }
+        // The resolved path must hold the folder checked above.
+        if !same_dir(&canonical, id) {
+            return Err(SkipReason::Unreadable);
+        }
         if let Some(&position) = known.get(&canonical) {
             found.push(Found::Known(position));
             continue;
         }
-        match local_dir(&canonical) {
-            Ok(()) => {}
-            Err(SkipReason::Missing) => continue,
-            Err(reason) => return Err(reason),
-        }
-        let Some((mut store, index)) = read_store(&canonical, limits)? else {
+        let Some((mut store, index)) = read_store(&canonical, id, limits)? else {
             continue;
         };
         new_stores += 1;
@@ -346,6 +392,9 @@ fn read_root(
         if let Some((bytes, modified)) = index {
             store.index = index_counts(&canonical, bytes)?;
             store.index_day = modified.and_then(utc_day);
+        }
+        if !same_dir(&canonical, id) {
+            return Err(SkipReason::Unreadable);
         }
         found.push(Found::New(Box::new(store)));
     }
@@ -360,6 +409,7 @@ type IndexFile = (u64, Option<SystemTime>);
 /// time, if it is a regular file.
 fn read_store(
     memory: &Path,
+    dir_id: DirId,
     limits: &Limits,
 ) -> Result<Option<(ScannedStore, Option<IndexFile>)>, SkipReason> {
     let counted_at = SystemTime::now();
@@ -404,6 +454,7 @@ fn read_store(
     }
     let store = ScannedStore {
         canonical_dir: memory.to_path_buf(),
+        dir_id,
         root_ids: Vec::new(),
         note_count,
         total_bytes,
@@ -458,17 +509,20 @@ struct Listed {
 /// Names on: offers `take` one row per listable note of the admitted store
 /// at `memory`, in file name order, at most [`MAX_NOTE_ROWS_PER_STORE`]; a
 /// note's head is read only when its row is offered, and the walk stops when
-/// `take` returns false. The folder must still be the admitted real, local
-/// folder. Only the first names in order are kept while listing. Returns
-/// true when a counted note was left out for its file name, the row cap or a
-/// listing problem (the store is then `notes_truncated`).
+/// `take` returns false. The path must still hold the admitted folder
+/// (`dir_id`), before the listing, after it and before each note is read;
+/// otherwise no further row is offered. Only the first names in order are
+/// kept while listing. Returns true when a counted note was left out for its
+/// file name, the row cap or a listing problem (the store is then
+/// `notes_truncated`).
 pub(super) fn for_each_note(
     memory: &Path,
+    dir_id: DirId,
     limits: &Limits,
     counted_from: SystemTime,
     take: &mut dyn FnMut(NoteRow) -> bool,
 ) -> bool {
-    if memory.canonicalize().ok().as_deref() != Some(memory) || local_dir(memory).is_err() {
+    if !same_dir(memory, dir_id) {
         return true;
     }
     let listed_at = SystemTime::now();
@@ -529,6 +583,9 @@ pub(super) fn for_each_note(
     let linked = linked_names(memory, index_bytes, &notes);
     let mut head = vec![0u8; limits.head_bytes];
     for note in notes {
+        if !same_dir(memory, dir_id) {
+            return true;
+        }
         let frontmatter = read_head(&memory.join(&note.name), &mut head)
             .map(|(len, whole)| parse_frontmatter(&head[..len], whole))
             .unwrap_or_default();
@@ -787,9 +844,11 @@ fn safe_file_name(name: &str) -> bool {
         && checked(name, FILE_NAME_BYTES).as_deref() == Some(name)
 }
 
-/// Whether a word of `value` looks like a path (`~/`, `/a/b`, `C:\`), a URL,
-/// an email address or a credential. Words split on spaces and punctuation
-/// that commonly joins a key to a value (`=`, `:`, `|`, brackets).
+/// Whether a word of `value` looks like a path (`~/`, `/a/b`, `C:\`, a
+/// Claude Code `projects/<folder>` reference), a URL, an email address (also
+/// with non-ASCII parts or a full-width `＠`) or a credential. Words split on
+/// spaces and punctuation that commonly joins a key to a value (`=`, `:`,
+/// `|`, brackets).
 pub(super) fn sensitive_text(value: &str) -> bool {
     value
         .split(|c: char| {
@@ -806,6 +865,7 @@ pub(super) fn sensitive_text(value: &str) -> bool {
                 || std::iter::once(word)
                     .chain(word.split(':').skip(1))
                     .any(path_shaped)
+                || project_reference(word)
                 || email_shaped(word)
                 || credential_prefix(word)
                 || opaque_token(word)
@@ -824,26 +884,56 @@ fn path_shaped(word: &str) -> bool {
     drive || rooted || word.starts_with("~/") || word.starts_with("~\\") || word.starts_with("\\\\")
 }
 
+/// A relative reference into Claude Code's project folders
+/// (`projects/<folder>`, any separator), whose folder name spells a
+/// project's full path.
+fn project_reference(word: &str) -> bool {
+    let parts: Vec<&str> = word.split(['/', '\\']).collect();
+    parts
+        .windows(2)
+        .any(|pair| pair[0].eq_ignore_ascii_case("projects") && !pair[1].is_empty())
+}
+
 /// An address anywhere in `text`, whatever surrounds it (`[a@b.com]`,
-/// `a@b.com/notes`): the run of address characters on each side of an `@`.
-/// A numeric top-level part (`lodash@1.2.3`) is not an address.
+/// `a@b.com/notes`): the run of address characters on each side of an `@`
+/// (or a full-width or small `＠`). Letters and digits of any script count,
+/// as do ideographic and full-width dots, so internationalized addresses
+/// (`ü@exämple.de`, `用户@例子.中国`) are addresses too. A top-level part
+/// that is not letters (`lodash@1.2.3`) is not an address, unless it is an
+/// ASCII-encoded (`xn--`) one.
 fn email_shaped(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    text.match_indices('@').any(|(at, _)| {
-        let local = bytes[..at]
+    let at_sign = |c: char| matches!(c, '@' | '\u{FF20}' | '\u{FE6B}');
+    let dot = |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(at, &c)| {
+        if !at_sign(c) {
+            return false;
+        }
+        let local = chars[..at]
             .iter()
             .rev()
-            .take_while(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(b))
+            .take_while(|&&c| c.is_alphanumeric() || dot(c) || "_%+-".contains(c))
             .count();
-        let domain_len = bytes[at + 1..]
+        let mut domain: Vec<char> = chars[at + 1..]
             .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || b".-".contains(b))
-            .count();
-        let domain = text[at + 1..at + 1 + domain_len].trim_end_matches('.');
+            .copied()
+            .take_while(|&c| c.is_alphanumeric() || dot(c) || c == '-')
+            .collect();
+        while domain.last().is_some_and(|&c| dot(c)) {
+            domain.pop();
+        }
+        let Some(last_dot) = domain.iter().rposition(|&c| dot(c)) else {
+            return false;
+        };
+        let top: String = domain[last_dot + 1..].iter().collect();
+        let encoded = top.len() > 4
+            && top
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+            && top.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
         local > 0
-            && domain.rsplit_once('.').is_some_and(|(host, top)| {
-                !host.is_empty() && top.len() >= 2 && top.bytes().all(|b| b.is_ascii_alphabetic())
-            })
+            && last_dot > 0
+            && ((top.chars().count() >= 2 && top.chars().all(char::is_alphabetic)) || encoded)
     })
 }
 

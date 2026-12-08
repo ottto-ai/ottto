@@ -28,7 +28,8 @@ const PLAIN_TEXT_CASES_SHA256: &str =
     "4288192199e1ca27c77aa5382a3a7f7ccaa46b3b43b483320aec720f4a9f8511";
 const SLOT_A: &str = "claude_slot_0123456789abcdef0123456789abcdef";
 const SLOT_B: &str = "claude_slot_fedcba9876543210fedcba9876543210";
-const SECRET: &str = "synthetic-device-secret";
+/// Stands for the Mac's local salt in tests that build a body directly.
+const LOCAL_SALT: [u8; 32] = [0x5a; 32];
 const ACCEPTED: &str = r#"{"accepted":true,"stores":1,"notes":1}"#;
 
 fn sha256_text(text: &str) -> String {
@@ -211,8 +212,7 @@ fn spec(root_id: &str, kind: RootKind, dir: &Path) -> RootSpec {
         root_id: root_id.to_string(),
         kind,
         dir: dir.to_path_buf(),
-        account_identifier_hash: None,
-        organization_identifier_hash: None,
+        config_in_home: kind == RootKind::Default,
     }
 }
 
@@ -232,18 +232,20 @@ fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
         &tree.base.join("managed.json"),
         names_on,
     );
-    let salt = store_salt(SECRET);
+    let salt = store_salt(&LOCAL_SALT);
     let keys: Vec<String> = scan
         .stores
         .iter()
         .map(|store| salted_store_id(&salt, &store.canonical_dir))
         .collect();
     let bindings = vec![None; keys.len()];
+    let pairs = vec![None; specs.len()];
     build_body(
         specs,
         scan,
         &keys,
         &bindings,
+        &pairs,
         names_on,
         "machine-a",
         "2026-12-07T10:00:00Z",
@@ -348,7 +350,7 @@ fn names_off_sends_counts_and_a_salted_store_id_only() {
     assert_eq!(body.config_roots[0].path, None);
     assert!(!body.config_roots[0].outside_home);
     let store = &body.stores[0];
-    let salted = salted_store_id(&store_salt(SECRET), &memory.canonicalize().unwrap());
+    let salted = salted_store_id(&store_salt(&LOCAL_SALT), &memory.canonicalize().unwrap());
     assert_eq!(store.store_id, salted);
     // The same salted id with names on.
     assert_eq!(body_of(&tree, &specs, true).stores[0].store_id, salted);
@@ -576,18 +578,74 @@ fn pass_with(
     response: Option<&'static str>,
     eligible: &dyn Fn() -> bool,
 ) -> (Outcome, Option<Value>) {
+    pass_hooked(
+        tree,
+        hint,
+        specs,
+        Hooks {
+            cwds: Box::new(|| cwds),
+            ..Hooks::default()
+        },
+        now,
+        response,
+        eligible,
+    )
+}
+
+/// What a test injects into one `run`: the recent cwds (called mid-pass,
+/// after the first record write), the verified owners, a step run while the
+/// relay token is minted, and one the receiver runs before it answers.
+struct Hooks<'a> {
+    cwds: Box<dyn FnOnce() -> BTreeMap<String, SystemTime> + 'a>,
+    verified: &'a dyn Fn() -> BTreeMap<String, OwnerPair>,
+    during_mint: &'a dyn Fn(),
+    during_upload: Box<dyn FnOnce() + Send>,
+}
+
+impl Default for Hooks<'_> {
+    fn default() -> Self {
+        Self {
+            cwds: Box::new(no_cwds),
+            verified: &no_owners,
+            during_mint: &|| {},
+            during_upload: Box::new(|| {}),
+        }
+    }
+}
+
+fn no_cwds() -> BTreeMap<String, SystemTime> {
+    BTreeMap::new()
+}
+
+fn no_owners() -> BTreeMap<String, OwnerPair> {
+    BTreeMap::new()
+}
+
+fn pass_hooked(
+    tree: &Tree,
+    hint: &ActivityHintResponse,
+    specs: &[RootSpec],
+    hooks: Hooks<'_>,
+    now: SystemTime,
+    response: Option<&'static str>,
+    eligible: &dyn Fn() -> bool,
+) -> (Outcome, Option<Value>) {
     let specs: Vec<RootSpec> = specs.iter().map(copy_spec).collect();
     let (client, server) = match response {
         Some(body) => {
-            let (client, server) = config_upload_backend(body);
-            (client, Some(server))
+            let (client, address, server) = stub_receiver(body, hooks.during_upload);
+            (client, Some((address, server)))
         }
         None => (
             SnapshotApiClient::new("http://127.0.0.1:9".to_string()),
             None,
         ),
     };
-    let mint_ok = || -> Result<String> { Ok("synthetic-relay".to_string()) };
+    let during_mint = hooks.during_mint;
+    let mint_ok = || -> Result<String> {
+        during_mint();
+        Ok("synthetic-relay".to_string())
+    };
     let mint_never = || -> Result<String> { panic!("no upload expected") };
     let mint: &dyn Fn() -> Result<String> = if server.is_some() {
         &mint_ok
@@ -602,19 +660,76 @@ fn pass_with(
         identity: "synthetic-destination",
         home: &tree.home,
         machine_id: "machine-a",
-        device_secret: SECRET,
         hint,
         policy: SnapshotUploadPolicy::from_hint(hint),
     };
     let outcome = run(
         &pass,
         || Ok(specs),
-        || cwds,
+        hooks.cwds,
+        hooks.verified,
         now,
         &tree.base.join("managed.json"),
     );
-    let request = server.map(|server| request_body(server.join().unwrap()));
-    (outcome, request)
+    // A stub the pass never called is released by an empty connection.
+    let request = server.and_then(|(address, server)| {
+        drop(std::net::TcpStream::connect(address));
+        server.join().unwrap()
+    });
+    (outcome, request.map(request_body))
+}
+
+/// A receiver that answers one upload with `body`, after `before_answer`;
+/// its thread returns the request, or None for a connection that sent
+/// nothing.
+fn stub_receiver(
+    body: &'static str,
+    before_answer: Box<dyn FnOnce() + Send>,
+) -> (
+    SnapshotApiClient,
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Option<String>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = SnapshotApiClient::new(format!("http://{address}"));
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let complete = |request: &[u8]| {
+            let end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")?;
+            let length = String::from_utf8_lossy(&request[..end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            (request.len() >= end + 4 + length).then_some(())
+        };
+        while complete(&request).is_none() {
+            let read = stream.read(&mut buffer).ok()?;
+            if read == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        before_answer();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .ok()?;
+        Some(String::from_utf8_lossy(&request).into_owned())
+    });
+    (client, address, server)
 }
 
 fn copy_spec(root: &RootSpec) -> RootSpec {
@@ -622,8 +737,7 @@ fn copy_spec(root: &RootSpec) -> RootSpec {
         root_id: root.root_id.clone(),
         kind: root.kind,
         dir: root.dir.clone(),
-        account_identifier_hash: root.account_identifier_hash.clone(),
-        organization_identifier_hash: root.organization_identifier_hash.clone(),
+        config_in_home: root.config_in_home,
     }
 }
 
@@ -757,7 +871,6 @@ fn a_pause_while_the_token_is_minted_sends_nothing() {
         identity: "synthetic-destination",
         home: &tree.home,
         machine_id: "machine-a",
-        device_secret: SECRET,
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
     };
@@ -765,6 +878,7 @@ fn a_pause_while_the_token_is_minted_sends_nothing() {
         &pass,
         || Ok(specs),
         BTreeMap::new,
+        &no_owners,
         SystemTime::now(),
         &tree.base.join("managed.json"),
     );
@@ -857,7 +971,7 @@ fn a_note_added_after_the_count_changes_nothing() {
     let keys: Vec<String> = scanned
         .stores
         .iter()
-        .map(|store| salted_store_id(&store_salt(SECRET), &store.canonical_dir))
+        .map(|store| salted_store_id(&store_salt(&LOCAL_SALT), &store.canonical_dir))
         .collect();
     let bindings = vec![None; keys.len()];
     let after = build_body(
@@ -865,6 +979,7 @@ fn a_note_added_after_the_count_changes_nothing() {
         scanned,
         &keys,
         &bindings,
+        &[None],
         true,
         "machine-a",
         "2026-12-07T10:00:00Z",
@@ -1056,10 +1171,9 @@ fn removing_the_claude_source_erases_the_record_now() {
     fs::remove_dir_all(&record).unwrap();
 }
 
-/// [privacy] Forgetting an account or slot has nothing to prune now: the
-/// record holds no root id, account or organization hash, path or folder
-/// name, only device-salted store ids and repository bindings. Uninstall
-/// removes it with the support folder.
+/// [privacy] The record holds no account or organization hash, path or
+/// folder name: device-salted store ids, repository bindings and the config
+/// folder ids that held them. Uninstall removes it with the support folder.
 #[test]
 fn the_record_holds_nothing_account_derived() {
     let tree = Tree::new("record-contents");
@@ -1069,20 +1183,21 @@ fn the_record_holds_nothing_account_derived() {
         .join(SLOT_A);
     let memory = tree.store(&slot, "-x-repo");
     note(&memory, "a.md", "name: a");
-    let account = billing_identity_hash("anthropic", "account", "fixture-account").unwrap();
-    let organization =
-        billing_identity_hash("anthropic", "organization", "fixture-organization").unwrap();
-    let mut owned = spec(SLOT_A, RootKind::OtttoSlot, &slot);
-    owned.account_identifier_hash = Some(account.clone());
-    owned.organization_identifier_hash = Some(organization.clone());
+    owner_config_file(&slot, "fixture-account");
+    let (account, organization) = owner("fixture-account");
+    let verified = || BTreeMap::from([(SLOT_A.to_string(), owner("fixture-account"))]);
     let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    let (outcome, request) = pass_once(
+    let (outcome, request) = pass_hooked(
         &tree,
         &hint(true, true),
-        &[owned],
-        BTreeMap::new(),
+        &[spec(SLOT_A, RootKind::OtttoSlot, &slot)],
+        Hooks {
+            verified: &verified,
+            ..Hooks::default()
+        },
         t0,
-        true,
+        Some(ACCEPTED),
+        &|| true,
     );
     assert_eq!(outcome.status, "uploaded");
     assert_eq!(
@@ -1092,8 +1207,6 @@ fn the_record_holds_nothing_account_derived() {
     let record = record_path(&tree.support);
     let text = fs::read_to_string(&record).unwrap();
     for absent in [
-        SLOT_A,
-        "claude_slot_",
         account.as_str(),
         organization.as_str(),
         tree.base.to_str().unwrap(),
@@ -1107,9 +1220,352 @@ fn the_record_holds_nothing_account_derived() {
     );
 }
 
-/// [contract] A root's owner pair comes from its own `.claude.json`
-/// `oauthAccount`, hashed with `billing_identity_hash`: both UUIDs or no
-/// pair, never the email.
+fn owner(account: &str) -> OwnerPair {
+    (
+        billing_identity_hash("anthropic", "account", account).unwrap(),
+        billing_identity_hash("anthropic", "organization", "fixture-organization").unwrap(),
+    )
+}
+
+fn owner_config_file(dir: &Path, account: &str) {
+    fs::write(
+        dir.join(".claude.json"),
+        json!({"oauthAccount": {
+            "accountUuid": account,
+            "organizationUuid": "fixture-organization",
+            "emailAddress": "someone@example.com",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// [privacy] A pair is sent only for an admitted folder whose own config
+/// file names the owner the daemon verified for that folder: not on a
+/// mismatch, without a verified owner, through a linked config file, or for
+/// a skipped folder. The default folder's config file is `~/.claude.json`.
+#[test]
+fn the_owner_pair_needs_the_verified_owner_in_the_folders_own_config() {
+    use std::os::unix::fs::symlink;
+    let tree = Tree::new("owner-proof");
+    let slot = tree.home.join("slot");
+    note(&tree.store(&slot, "-x-repo"), "a.md", "name: a");
+    note(
+        &tree.store(&tree.default_root(), "-x-home"),
+        "a.md",
+        "name: a",
+    );
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::OtttoSlot, &slot),
+        spec(SLOT_B, RootKind::CustomEnv, &tree.home.join("gone")),
+    ];
+    let managed = tree.base.join("managed.json");
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let home = tree.home.canonicalize().unwrap();
+    let configs: Vec<Option<PathBuf>> = specs
+        .iter()
+        .zip(&scanned.roots)
+        .map(|(spec, root)| owner_config(spec, root, &home))
+        .collect();
+    assert_eq!(configs[0], Some(home.join(".claude.json")));
+    assert_eq!(configs[2], None, "a skipped folder has no config file");
+    let all = |account: &str| {
+        [SLOT_A, SLOT_B, "default"]
+            .into_iter()
+            .map(|id| (id.to_string(), owner(account)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    owner_config_file(&tree.home, "fixture-account");
+    owner_config_file(&slot, "fixture-account");
+    let proven = Some(owner("fixture-account"));
+    assert_eq!(
+        proven_pairs(&specs, &configs, &all("fixture-account")),
+        vec![proven.clone(), proven, None]
+    );
+    assert_eq!(
+        proven_pairs(&specs, &configs, &all("other-account")),
+        vec![None, None, None],
+        "the config names another owner than the verified one"
+    );
+    assert_eq!(
+        proven_pairs(&specs, &configs, &BTreeMap::new()),
+        vec![None, None, None],
+        "no verified owner"
+    );
+    owner_config_file(&tree.outside, "fixture-account");
+    fs::remove_file(slot.join(".claude.json")).unwrap();
+    symlink(tree.outside.join(".claude.json"), slot.join(".claude.json")).unwrap();
+    assert_eq!(
+        proven_pairs(&specs, &configs, &all("fixture-account"))[1],
+        None,
+        "a linked config file is not read"
+    );
+}
+
+/// [privacy] A proof that changes during the pass leaves the pair out of
+/// the body (never another pair); one that changes while the token is
+/// minted stops the upload.
+#[test]
+fn an_owner_change_during_the_pass_sends_no_pair() {
+    let tree = Tree::new("owner-change");
+    let slot = tree.home.join("slot");
+    note(&tree.store(&slot, "-x-repo"), "a.md", "name: a");
+    owner_config_file(&slot, "fixture-account");
+    let specs = [spec(SLOT_A, RootKind::OtttoSlot, &slot)];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    // The verified owner from the `from`th read on is another account.
+    let calls = std::cell::Cell::new(0);
+    let calls = &calls;
+    let changing = |from: usize| {
+        calls.set(0);
+        move || {
+            calls.set(calls.get() + 1);
+            let account = if calls.get() >= from {
+                "other-account"
+            } else {
+                "fixture-account"
+            };
+            BTreeMap::from([(SLOT_A.to_string(), owner(account))])
+        }
+    };
+    let pass = |now, verified: &dyn Fn() -> BTreeMap<String, OwnerPair>| {
+        pass_hooked(
+            &tree,
+            &on,
+            &specs,
+            Hooks {
+                verified,
+                ..Hooks::default()
+            },
+            now,
+            Some(ACCEPTED),
+            &|| true,
+        )
+    };
+    let (outcome, request) = pass(t0, &changing(usize::MAX));
+    assert_eq!(outcome.status, "uploaded");
+    assert_eq!(
+        request.unwrap()["config_roots"][0]["account_identifier_hash"],
+        owner("fixture-account").0
+    );
+    let (outcome, request) = pass(t0 + 7 * HOUR, &changing(2));
+    assert_eq!(outcome.status, "uploaded");
+    let root = &request.unwrap()["config_roots"][0];
+    assert_eq!(root["account_identifier_hash"], Value::Null);
+    assert_eq!(root["organization_identifier_hash"], Value::Null);
+    let (outcome, request) = pass(t0 + 14 * HOUR, &changing(3));
+    assert_eq!(outcome.status, "owner_changed");
+    assert!(request.is_none(), "nothing sent");
+}
+
+/// [privacy] Forgetting an account while a pass runs: that pass sends and
+/// writes nothing, the record drops the folder's store binding (and the
+/// last body's digest) at once, and it stays dropped when the next upload
+/// is refused.
+#[test]
+fn forgetting_an_account_prunes_the_record_now_and_stops_the_pass() {
+    let tree = Tree::new("forget");
+    let repo = tree.home.join("work").join("example-repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    let main = repository_main_checkout(&repo).unwrap();
+    let folder = claude_project_folder(&main).unwrap();
+    let slot = tree.home.join("slot");
+    let memory = tree.store(&slot, &folder);
+    note(&memory, "a.md", "name: a");
+    populated(&tree);
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::OtttoSlot, &slot),
+    ];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let cwds = BTreeMap::from([(repo.to_string_lossy().to_string(), t0)]);
+    let (outcome, _) = pass_once(&tree, &on, &specs, cwds, t0, true);
+    assert_eq!(outcome.status, "uploaded");
+    let record = Record::load(&record_path(&tree.support));
+    assert_eq!(record.bindings.len(), 1);
+    assert!(record
+        .bindings
+        .values()
+        .all(|binding| binding.roots == vec![SLOT_A.to_string()]));
+
+    // Forgotten mid-pass (after the pass read the registry), with a change
+    // to send: no mint, no upload, no write; the binding is gone at once.
+    let forget = || {
+        note(&memory, "b.md", "name: b");
+        forget_root(&tree.support, SLOT_A);
+        let pruned = Record::load(&record_path(&tree.support));
+        assert!(pruned.bindings.is_empty(), "pruned at once");
+        assert!(pruned.body_sha256.is_empty());
+        BTreeMap::new()
+    };
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            cwds: Box::new(forget),
+            ..Hooks::default()
+        },
+        t0 + 7 * HOUR,
+        None,
+        &|| true,
+    );
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none());
+    assert!(Record::load(&record_path(&tree.support))
+        .bindings
+        .is_empty());
+
+    // The registry no longer lists it; the next upload is refused and the
+    // record still holds nothing of it.
+    let refused = r#"{"accepted":false,"reason":"invalid"}"#;
+    let (outcome, request) = pass_with(
+        &tree,
+        &on,
+        &specs[..1],
+        BTreeMap::new(),
+        t0 + 14 * HOUR,
+        Some(refused),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "not_accepted");
+    assert!(!request.unwrap().to_string().contains(SLOT_A));
+    let record = Record::load(&record_path(&tree.support));
+    assert!(record.bindings.is_empty());
+    assert!(record.body_sha256.is_empty());
+}
+
+/// [privacy] Uninstall during a pass: from the fence on, the pass mints,
+/// sends and writes nothing, so it never recreates the support folder,
+/// whether the fence lands mid-scan, while the token is minted or during
+/// the upload (the accepted record is not written).
+#[test]
+fn a_pass_stopped_by_uninstall_never_recreates_the_support_folder() {
+    let uninstall = |support: &Path| {
+        fence_for_uninstall(support);
+        fs::remove_dir_all(support).unwrap();
+    };
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let on = hint(true, true);
+
+    let tree = Tree::new("uninstall-scan");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            cwds: Box::new(|| {
+                uninstall(&tree.support);
+                BTreeMap::new()
+            }),
+            ..Hooks::default()
+        },
+        t0,
+        None,
+        &|| true,
+    );
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none());
+    assert!(!tree.support.exists());
+    let (outcome, _) = pass_once(&tree, &on, &specs, BTreeMap::new(), t0 + 7 * HOUR, false);
+    assert_eq!(outcome.status, "stopped", "for the rest of the process");
+    assert!(!tree.support.exists());
+
+    let tree = Tree::new("uninstall-mint");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            during_mint: &|| uninstall(&tree.support),
+            ..Hooks::default()
+        },
+        t0,
+        Some(ACCEPTED),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none(), "nothing sent");
+    assert!(!tree.support.exists());
+
+    let tree = Tree::new("uninstall-upload");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let support = tree.support.clone();
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            during_upload: Box::new(move || uninstall(&support)),
+            ..Hooks::default()
+        },
+        t0,
+        Some(ACCEPTED),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "uploaded");
+    assert!(request.is_some());
+    assert!(!tree.support.exists(), "the record is not written back");
+}
+
+/// [privacy] A logout during a pass ends it: nothing is minted or sent
+/// after it and the record is not settled; the next pass runs as usual.
+#[test]
+fn a_logout_during_the_pass_sends_nothing() {
+    let tree = Tree::new("logout");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            cwds: Box::new(|| {
+                end_passes(&tree.support);
+                BTreeMap::new()
+            }),
+            ..Hooks::default()
+        },
+        t0,
+        None,
+        &|| true,
+    );
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none(), "no mint, no upload");
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            during_mint: &|| end_passes(&tree.support),
+            ..Hooks::default()
+        },
+        t0 + 7 * HOUR,
+        Some(ACCEPTED),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none(), "nothing sent");
+    let record = Record::load(&record_path(&tree.support));
+    assert!(record.body_sha256.is_empty() && record.posted_at.is_none());
+    let (outcome, _) = pass_once(&tree, &on, &specs, BTreeMap::new(), t0 + 14 * HOUR, true);
+    assert_eq!(outcome.status, "uploaded");
+}
+
+/// [contract] A config file's owner pair is its `oauthAccount`, hashed with
+/// `billing_identity_hash`: both UUIDs or no pair, never the email, and
+/// never through a link.
 #[test]
 fn the_owner_pair_comes_from_the_roots_claude_json() {
     let tree = Tree::new("owner");
@@ -1146,6 +1602,19 @@ fn the_owner_pair_comes_from_the_roots_claude_json() {
     fs::remove_file(&config).unwrap();
     fs::create_dir(&config).unwrap();
     assert_eq!(owner_pair(&config), None);
+    let linked = tree.base.join("linked.json");
+    let target = tree.base.join("target.json");
+    fs::write(
+        &target,
+        json!({"oauthAccount": {
+            "accountUuid": "fixture-account",
+            "organizationUuid": "fixture-organization",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    assert_eq!(owner_pair(&linked), None, "never through a link");
 }
 
 /// [behaviour] A corrupt or missing record only costs one scan and upload;
@@ -1368,14 +1837,20 @@ fn a_large_scan_is_bounded_and_keeps_nothing() {
         identity: "synthetic-destination",
         home: &tree.home,
         machine_id: "machine-a",
-        device_secret: SECRET,
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
     };
     let managed = tree.base.join("managed.json");
     let (outcome, stats) = crate::retry_allocation_probe::measure(|| {
         let specs: Vec<RootSpec> = specs.iter().map(copy_spec).collect();
-        run(&pass, || Ok(specs), BTreeMap::new, now, &managed)
+        run(
+            &pass,
+            || Ok(specs),
+            BTreeMap::new,
+            &no_owners,
+            now,
+            &managed,
+        )
     });
     assert_eq!(outcome.status, "uploaded");
     let body = request_body(server.join().unwrap());
@@ -1646,4 +2121,159 @@ fn frontmatter_must_be_a_closed_simple_mapping() {
         },
         "a continued value is not single-line"
     );
+}
+
+/// [privacy] A memory folder swapped after it was admitted is not read: the
+/// note listing finds another folder at the path and lists nothing (the
+/// store is cut), and the swapped-in notes never reach the body.
+#[test]
+fn a_folder_swapped_after_admission_is_not_listed() {
+    let tree = Tree::new("swap");
+    let memory = populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let managed = tree.base.join("managed.json");
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let admitted = scanned.stores[0].dir_id;
+    let real = memory.canonicalize().unwrap();
+    assert!(scan::same_dir(&real, admitted));
+    fs::rename(&memory, tree.base.join("moved")).unwrap();
+    fs::create_dir(&memory).unwrap();
+    note(&memory, "project_swapped.md", "name: swapped in");
+    assert!(!scan::same_dir(&real, admitted));
+    let keys: Vec<String> = scanned
+        .stores
+        .iter()
+        .map(|store| salted_store_id(&store_salt(&LOCAL_SALT), &store.canonical_dir))
+        .collect();
+    let bindings = vec![None; keys.len()];
+    let body = build_body(
+        &specs,
+        scanned,
+        &keys,
+        &bindings,
+        &[None],
+        true,
+        "machine-a",
+        "2026-12-07T10:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(body.stores[0].notes, Vec::new());
+    assert!(body.stores[0].notes_truncated);
+    assert!(!serde_json::to_string(&body).unwrap().contains("swapped"));
+}
+
+/// [privacy] Names on: a note name or description that names a Claude
+/// project folder (`projects/<folder>`) or holds an address with non-ASCII
+/// parts, a full-width `＠` or an encoded top-level part is not sent; the
+/// serialized body holds none of it, and ordinary values still pass.
+#[test]
+fn names_on_drops_project_references_and_international_addresses() {
+    let tree = Tree::new("names-text");
+    let memory = tree.store(&tree.default_root(), "-home-me-repo");
+    let values = [
+        ("a.md", "name: see projects/-Users-me-private-repo/memory"),
+        (
+            "b.md",
+            "description: notes in .claude\\projects\\-home-me-repo",
+        ),
+        ("c.md", "name: ask ü@exämple.de"),
+        ("d.md", "description: 用户@例子.中国 owns this"),
+        ("e.md", "name: mail jane＠example．com"),
+        ("f.md", "description: write to ivan@пример.рф"),
+        ("g.md", "name: send to a@b.xn--p1ai"),
+        (
+            "h.md",
+            "name: plain note\ndescription: Prefer short answers",
+        ),
+    ];
+    for (file, frontmatter) in values {
+        note(&memory, file, frontmatter);
+    }
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let body = body_of(&tree, &specs, true);
+    let notes = &body.stores[0].notes;
+    assert_eq!(notes.len(), values.len(), "every file is listed");
+    for row in &notes[..7] {
+        assert_eq!(
+            (&row.name, &row.description),
+            (&None, &None),
+            "{}",
+            row.file
+        );
+    }
+    let text = serde_json::to_string(&body).unwrap();
+    for forbidden in [
+        "projects/",
+        "projects\\\\",
+        "-Users-me",
+        "-home-me",
+        "exämple",
+        "例子",
+        "example．com",
+        "пример",
+        "xn--p1ai",
+        "@",
+        "＠",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden}");
+    }
+    assert!(text.contains("plain note") && text.contains("Prefer short answers"));
+    for plain in [
+        "keep projects tidy",
+        "pin lodash@1.2.3 for now",
+        "mention @someone in review",
+    ] {
+        assert_eq!(checked(plain, 200).as_deref(), Some(plain), "{plain}");
+    }
+}
+
+/// [contract] At most the receiver's 64 config folders are sent, each id
+/// once (the first kept); the rest are left out of the body.
+#[test]
+fn config_folders_are_unique_and_within_the_receivers_bound() {
+    let dir = |n: usize| PathBuf::from(format!("/nonexistent/{n}"));
+    let id = |n: usize| format!("claude_slot_{n:032x}");
+    let mut specs: Vec<RootSpec> = (0..70)
+        .map(|n| spec(&id(n), RootKind::CustomEnv, &dir(n)))
+        .collect();
+    specs.insert(1, spec(&id(0), RootKind::CustomEnv, &dir(999)));
+    let kept = within_receiver_bounds(specs);
+    assert_eq!(kept.len(), MAX_CONFIG_ROOTS);
+    let ids: BTreeSet<&str> = kept.iter().map(|spec| spec.root_id.as_str()).collect();
+    assert_eq!(ids.len(), MAX_CONFIG_ROOTS);
+    assert_eq!(kept[0].dir, dir(0));
+    assert_eq!(kept[1].root_id, id(1));
+}
+
+/// [behaviour] A grant that drops Claude and Pi pauses both even when the
+/// memory inventory record cannot be erased; the periodic source turn
+/// erases it once it can.
+#[test]
+fn a_failed_record_erasure_does_not_stop_a_grant_drop() {
+    use ottto_core::LocalDeviceBinding;
+    let tree = Tree::new("grant-drop");
+    fs::create_dir_all(tree.support.join("snapshots")).unwrap();
+    let record = record_path(&tree.support);
+    fs::create_dir_all(record.join("blocked")).unwrap();
+    let device = |sources: &[&str]| LocalDeviceBinding {
+        device_id: "device-a".to_string(),
+        machine_id: None,
+        sources: sources.iter().map(|source| source.to_string()).collect(),
+    };
+    crate::snapshot_sync::disable_sources_dropped_from_grant(
+        &tree.support,
+        &device(&["claude_code", "pi"]),
+        &device(&[]),
+    )
+    .unwrap();
+    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Pi] {
+        assert!(
+            crate::snapshot_sync::source_paused(&tree.support, source),
+            "{source:?}"
+        );
+    }
+    fs::remove_dir_all(&record).unwrap();
+    fs::write(&record, "{}").unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&tree.support);
+    assert!(!record.exists());
 }

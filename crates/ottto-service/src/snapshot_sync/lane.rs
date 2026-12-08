@@ -976,6 +976,12 @@ pub(super) fn write_source_marker(path: &Path, state: &str) -> Result<()> {
 /// record's erasure succeeded (a failure is returned after it, and the
 /// periodic source turn retries the erasure while the source is paused).
 pub(crate) fn disable_snapshot_source(support_dir: &Path, source: SnapshotSource) -> Result<()> {
+    pause_source(support_dir, source)?
+}
+
+/// [`disable_snapshot_source`]: Err when the marker did not land, else the
+/// record erasure's result.
+fn pause_source(support_dir: &Path, source: SnapshotSource) -> Result<Result<()>> {
     let erased = {
         let _turn = source_erasure_turn();
         write_source_marker(&source_marker_path(support_dir, source), "pending")?;
@@ -992,7 +998,7 @@ pub(crate) fn disable_snapshot_source(support_dir: &Path, source: SnapshotSource
     if source == SnapshotSource::ClaudeCode {
         crate::otlp_relay::legacy::revoke_now();
     }
-    erased
+    Ok(erased)
 }
 
 /// Runs `f` in the source erasure turn: a source turned off during `f`
@@ -1067,7 +1073,10 @@ pub(crate) fn reconnect_snapshot_source(support_dir: &Path, source: SnapshotSour
     }
 }
 
-/// A credential generation that drops a source pauses it like an explicit disable.
+/// A credential generation that drops a source pauses it like an explicit
+/// disable. Only a marker that did not land fails it: a memory inventory
+/// record that could not be erased neither stops the other sources nor the
+/// promotion; the periodic source turn erases it while the source is paused.
 pub(crate) fn disable_sources_dropped_from_grant(
     support_dir: &Path,
     current: &LocalDeviceBinding,
@@ -1076,7 +1085,12 @@ pub(crate) fn disable_sources_dropped_from_grant(
     SNAPSHOT_SOURCES
         .into_iter()
         .filter(|source| source_granted(current, *source) && !source_granted(next, *source))
-        .try_for_each(|source| disable_snapshot_source(support_dir, source))
+        .try_for_each(|source| {
+            if pause_source(support_dir, source)?.is_err() {
+                eprintln!("memory inventory record erasure deferred to the periodic source turn");
+            }
+            Ok(())
+        })
 }
 
 /// One attempt per re-enabled source, under the cycle lock. Only the marker
