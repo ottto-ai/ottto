@@ -103,26 +103,42 @@ pub(crate) fn fence_for_uninstall(support_dir: &Path) {
 
 /// Forgetting a Claude account: a pass started with the old roster sends and
 /// writes nothing, and the record drops that config folder now (its stores'
-/// bindings when no other folder holds them, and the last body's digest).
-/// A record that cannot be rewritten is deleted. Missing, nothing happens.
+/// bindings when no other folder holds them, and the last body's digest);
+/// the next harvest scans and sends the smaller body despite the ceiling. A
+/// record that cannot be rewritten is deleted; if that fails too, the next
+/// pass drops every folder the registry no longer lists. Missing, or once
+/// uninstall began, nothing is written.
 pub(crate) fn forget_root(support_dir: &Path, root_id: &str) {
     crate::snapshot_sync::with_source_erasure_turn(|| {
         advance_lifecycle(support_dir, false);
         let path = record_path(support_dir);
-        if std::fs::symlink_metadata(&path).is_err() {
+        let absent = matches!(
+            std::fs::symlink_metadata(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if absent || lifecycle(support_dir).1 {
             return;
         }
         let mut record = Record::load(&path);
-        record.bindings.retain(|_, binding| {
-            binding.roots.retain(|root| root != root_id);
-            !binding.roots.is_empty()
-        });
+        prune_roots(&mut record, |root| root != root_id);
         record.body_sha256.clear();
         record.posted_at = None;
-        if !record.save(&path) {
-            let _ = erase_record(support_dir);
+        record.checked_at = None;
+        if !record.save(&path) && erase_record(support_dir).is_err() {
+            eprintln!("memory inventory record prune deferred to the next pass");
         }
     });
+}
+
+/// Keeps only the config folder ids `keep` accepts in each binding, and only
+/// bindings some kept folder still holds. True when anything was dropped.
+fn prune_roots(record: &mut Record, keep: impl Fn(&str) -> bool) -> bool {
+    let before = record.bindings.clone();
+    record.bindings.retain(|_, binding| {
+        binding.roots.retain(|root| keep(root));
+        !binding.roots.is_empty()
+    });
+    record.bindings != before
 }
 
 /// One footprint pass's inputs the arm reuses.
@@ -264,6 +280,22 @@ fn run(
         return Outcome::status("registry_unavailable");
     };
     let specs = within_receiver_bounds(specs);
+    // A folder the registry no longer lists (forgotten while its prune could
+    // not be written, or before a stop) leaves the record now, whatever the
+    // upload's outcome.
+    let registered: BTreeSet<&str> = specs.iter().map(|spec| spec.root_id.as_str()).collect();
+    if prune_roots(&mut record, |root| registered.contains(root)) {
+        let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
+            if let Some(status) = stopped() {
+                return Some(status);
+            }
+            record.body_sha256.clear();
+            (!record.save(&record_path)).then_some("record_unwritable")
+        });
+        if let Some(status) = refused {
+            return Outcome::status(status);
+        }
+    }
 
     let started = Instant::now();
     let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings, names_on);
@@ -404,13 +436,14 @@ fn post(
     owners_unchanged: &dyn Fn() -> bool,
 ) -> Result<&'static str> {
     let relay_token = (pass.mint_relay_token)()?;
-    // The mint is a network call: the lifecycle, the local switches, the
-    // device or an owner may have changed.
-    if let Some(status) = stopped() {
-        return Ok(status);
-    }
+    // The mint is a network call: an owner, the lifecycle, the local
+    // switches or the device may have changed. The lifecycle is checked
+    // last, right before the request starts.
     if !owners_unchanged() {
         return Ok("owner_changed");
+    }
+    if let Some(status) = stopped() {
+        return Ok(status);
     }
     let response = crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         pass.client
@@ -860,7 +893,10 @@ fn rfc3339(time: SystemTime) -> String {
 
 /// Removing the Claude source erases the record at once (user-triggered
 /// erasures are immediate). Uninstall deletes it with the support folder.
+/// Called in the source erasure turn: a pass started before the erasure
+/// never writes the record back, even after the source is turned on again.
 pub(crate) fn erase_record(support_dir: &Path) -> Result<()> {
+    advance_lifecycle(support_dir, false);
     match std::fs::remove_file(record_path(support_dir)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

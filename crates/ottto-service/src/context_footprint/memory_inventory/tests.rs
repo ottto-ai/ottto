@@ -2186,8 +2186,13 @@ fn names_on_drops_project_references_and_international_addresses() {
         ("e.md", "name: mail jane＠example．com"),
         ("f.md", "description: write to ivan@пример.рф"),
         ("g.md", "name: send to a@b.xn--p1ai"),
+        ("h.md", "description: see ref:projects/-Users-example-repo"),
+        ("i.md", "name: from -Users-alice-work-acme"),
+        ("j.md", "description: write to jose\u{301}@example.com"),
+        ("k.md", "name: ask jane!@example.com"),
+        ("l.md", "name: mail ana@exa\u{301}mple.org"),
         (
-            "h.md",
+            "z.md",
             "name: plain note\ndescription: Prefer short answers",
         ),
     ];
@@ -2198,7 +2203,7 @@ fn names_on_drops_project_references_and_international_addresses() {
     let body = body_of(&tree, &specs, true);
     let notes = &body.stores[0].notes;
     assert_eq!(notes.len(), values.len(), "every file is listed");
-    for row in &notes[..7] {
+    for row in &notes[..values.len() - 1] {
         assert_eq!(
             (&row.name, &row.description),
             (&None, &None),
@@ -2210,8 +2215,10 @@ fn names_on_drops_project_references_and_international_addresses() {
     for forbidden in [
         "projects/",
         "projects\\\\",
-        "-Users-me",
+        "-Users-",
         "-home-me",
+        "ref:",
+        "jane",
         "exämple",
         "例子",
         "example．com",
@@ -2227,6 +2234,7 @@ fn names_on_drops_project_references_and_international_addresses() {
         "keep projects tidy",
         "pin lodash@1.2.3 for now",
         "mention @someone in review",
+        "pass --home-dir here",
     ] {
         assert_eq!(checked(plain, 200).as_deref(), Some(plain), "{plain}");
     }
@@ -2281,4 +2289,179 @@ fn a_failed_record_erasure_does_not_stop_a_grant_drop() {
     fs::write(&record, "{}").unwrap();
     crate::snapshot_sync::resume_reconnected_sources(&tree.support);
     assert!(!record.exists());
+}
+
+/// [privacy] The lifecycle is the last check before the request starts: a
+/// logout while the owners are read again after the mint sends nothing.
+#[test]
+fn a_logout_during_the_owner_recheck_sends_nothing() {
+    let tree = Tree::new("logout-recheck");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let calls = std::cell::Cell::new(0);
+    let verified = || -> BTreeMap<String, OwnerPair> {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            end_passes(&tree.support);
+        }
+        BTreeMap::new()
+    };
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &hint(true, true),
+        &specs,
+        Hooks {
+            verified: &verified,
+            ..Hooks::default()
+        },
+        t0,
+        Some(ACCEPTED),
+        &|| true,
+    );
+    assert_eq!(calls.get(), 3, "read again after the mint");
+    assert_eq!(outcome.status, "stopped");
+    assert!(request.is_none(), "nothing sent");
+}
+
+/// [privacy] Turning Claude off and on again while a pass uploads: the
+/// erased record is not written back by that pass.
+#[test]
+fn an_off_and_on_during_the_upload_keeps_the_record_erased() {
+    let tree = Tree::new("off-on");
+    populated(&tree);
+    fs::create_dir_all(tree.support.join("snapshots")).unwrap();
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let support = tree.support.clone();
+    let off_and_on = move || {
+        crate::snapshot_sync::disable_snapshot_source(&support, SnapshotSource::ClaudeCode)
+            .unwrap();
+        crate::snapshot_sync::reconnect_snapshot_source(&support, SnapshotSource::ClaudeCode)
+            .unwrap();
+        crate::snapshot_sync::resume_reconnected_sources(&support);
+    };
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &hint(true, true),
+        &specs,
+        Hooks {
+            during_upload: Box::new(off_and_on),
+            ..Hooks::default()
+        },
+        t0,
+        Some(ACCEPTED),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "uploaded");
+    assert!(request.is_some());
+    assert!(!crate::snapshot_sync::source_paused(
+        &tree.support,
+        SnapshotSource::ClaudeCode
+    ));
+    assert!(!record_path(&tree.support).exists(), "not written back");
+}
+
+/// [privacy] Forgetting an account while its body is uploaded: that upload
+/// does not settle the record, and the next harvest sends the body without
+/// the folder despite the 6 h ceiling.
+#[test]
+fn forgetting_an_account_during_the_upload_resends_without_it() {
+    let tree = Tree::new("forget-upload");
+    populated(&tree);
+    let slot = tree.home.join("slot");
+    note(&tree.store(&slot, "-x-repo"), "a.md", "name: a");
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::OtttoSlot, &slot),
+    ];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let support = tree.support.clone();
+    let (outcome, request) = pass_hooked(
+        &tree,
+        &on,
+        &specs,
+        Hooks {
+            during_upload: Box::new(move || forget_root(&support, SLOT_A)),
+            ..Hooks::default()
+        },
+        t0,
+        Some(ACCEPTED),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "uploaded");
+    assert!(request.unwrap().to_string().contains(SLOT_A));
+    let record = Record::load(&record_path(&tree.support));
+    assert!(record.body_sha256.is_empty() && record.checked_at.is_none());
+    let (outcome, request) = pass_once(&tree, &on, &specs[..1], BTreeMap::new(), t0 + MINUTE, true);
+    assert_eq!(outcome.status, "uploaded", "despite the ceiling");
+    assert!(!request.unwrap().to_string().contains(SLOT_A));
+}
+
+/// [privacy] Once uninstall began, forgetting an account writes nothing, so
+/// it never recreates the support folder the uninstall removes.
+#[test]
+fn forgetting_an_account_after_uninstall_began_writes_nothing() {
+    let tree = Tree::new("forget-uninstall");
+    populated(&tree);
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, _) = pass_once(&tree, &hint(true, true), &specs, BTreeMap::new(), t0, true);
+    assert_eq!(outcome.status, "uploaded");
+    let path = record_path(&tree.support);
+    let before = fs::read(&path).unwrap();
+    assert!(!Record::load(&path).body_sha256.is_empty());
+    fence_for_uninstall(&tree.support);
+    forget_root(&tree.support, SLOT_A);
+    assert_eq!(fs::read(&path).unwrap(), before, "not rewritten");
+    fs::remove_dir_all(&tree.support).unwrap();
+    forget_root(&tree.support, SLOT_A);
+    assert!(!tree.support.exists());
+}
+
+/// [privacy] A forget whose record can be neither rewritten nor deleted is
+/// completed by the next pass, which drops every folder the registry no
+/// longer lists before it uploads, even when the upload is refused.
+#[test]
+fn a_prune_that_could_not_be_written_completes_at_the_next_pass() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = Tree::new("forget-blocked");
+    populated(&tree);
+    let path = record_path(&tree.support);
+    let folder = path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&folder).unwrap();
+    let mut record = Record::default();
+    record.bindings.insert(
+        "0123456789abcdef".to_string(),
+        LedgerBinding {
+            repository_hash: "a".repeat(64),
+            display_name: Some("example-repo".to_string()),
+            roots: vec![SLOT_A.to_string()],
+        },
+    );
+    assert!(record.save(&path));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    forget_root(&tree.support, SLOT_A);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        Record::load(&path).bindings.len(),
+        1,
+        "neither rewritten nor deleted"
+    );
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let refused = r#"{"accepted":false,"reason":"invalid"}"#;
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let (outcome, _) = pass_with(
+        &tree,
+        &hint(true, true),
+        &specs,
+        BTreeMap::new(),
+        t0,
+        Some(refused),
+        &|| true,
+    );
+    assert_eq!(outcome.status, "not_accepted");
+    assert!(Record::load(&path).bindings.is_empty());
+    assert!(!fs::read_to_string(&path).unwrap().contains("example-repo"));
 }

@@ -398,6 +398,11 @@ fn read_root(
         }
         found.push(Found::New(Box::new(store)));
     }
+    // The listed names were read through this folder: it must still be the
+    // one listed, or the stores may come from another tree.
+    if !same_dir(&projects, projects_id) {
+        return Err(SkipReason::Unreadable);
+    }
     Ok(found)
 }
 
@@ -884,40 +889,51 @@ fn path_shaped(word: &str) -> bool {
     drive || rooted || word.starts_with("~/") || word.starts_with("~\\") || word.starts_with("\\\\")
 }
 
-/// A relative reference into Claude Code's project folders
-/// (`projects/<folder>`, any separator), whose folder name spells a
-/// project's full path.
+/// A reference to Claude Code's project folders: `projects/<folder>` (any
+/// separator, also after a `key:`), or a bare project folder name
+/// (`-Users-<name>-...`, `-home-<name>-...`), which spells a project's full
+/// path.
 fn project_reference(word: &str) -> bool {
-    let parts: Vec<&str> = word.split(['/', '\\']).collect();
-    parts
-        .windows(2)
-        .any(|pair| pair[0].eq_ignore_ascii_case("projects") && !pair[1].is_empty())
+    let parts: Vec<&str> = word.split(['/', '\\', ':']).collect();
+    let folder = |part: &str| {
+        let mut segments = part.strip_prefix('-').unwrap_or_default().split('-');
+        segments.next().is_some_and(|top| {
+            ["Users", "home", "Volumes", "private", "root"]
+                .iter()
+                .any(|known| top.eq_ignore_ascii_case(known))
+        }) && segments.next().is_some_and(|next| !next.is_empty())
+    };
+    parts.iter().any(|part| folder(part))
+        || parts
+            .windows(2)
+            .any(|pair| pair[0].eq_ignore_ascii_case("projects") && !pair[1].is_empty())
 }
 
 /// An address anywhere in `text`, whatever surrounds it (`[a@b.com]`,
-/// `a@b.com/notes`): the run of address characters on each side of an `@`
-/// (or a full-width or small `＠`). Letters and digits of any script count,
+/// `a@b.com/notes`): an `@` (or a full-width or small `＠`) right after a
+/// character an address can hold, then a domain. Any non-ASCII character
+/// counts as an address character (letters of any script, combining marks),
 /// as do ideographic and full-width dots, so internationalized addresses
 /// (`ü@exämple.de`, `用户@例子.中国`) are addresses too. A top-level part
-/// that is not letters (`lodash@1.2.3`) is not an address, unless it is an
-/// ASCII-encoded (`xn--`) one.
+/// with an ASCII digit or sign (`lodash@1.2.3`) is not an address, unless it
+/// is an ASCII-encoded (`xn--`) one.
 fn email_shaped(text: &str) -> bool {
     let at_sign = |c: char| matches!(c, '@' | '\u{FF20}' | '\u{FE6B}');
     let dot = |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+    let wide = |c: char| !c.is_ascii() && !c.is_whitespace();
     let chars: Vec<char> = text.chars().collect();
     chars.iter().enumerate().any(|(at, &c)| {
         if !at_sign(c) {
             return false;
         }
-        let local = chars[..at]
-            .iter()
-            .rev()
-            .take_while(|&&c| c.is_alphanumeric() || dot(c) || "_%+-".contains(c))
-            .count();
+        // RFC 5322 allows these signs in the local part.
+        let local = chars[..at].last().is_some_and(|&c| {
+            c.is_alphanumeric() || dot(c) || wide(c) || "!#$%&'*+-/=?^_`{|}~".contains(c)
+        });
         let mut domain: Vec<char> = chars[at + 1..]
             .iter()
             .copied()
-            .take_while(|&c| c.is_alphanumeric() || dot(c) || c == '-')
+            .take_while(|&c| c.is_alphanumeric() || dot(c) || wide(c) || c == '-')
             .collect();
         while domain.last().is_some_and(|&c| dot(c)) {
             domain.pop();
@@ -931,9 +947,10 @@ fn email_shaped(text: &str) -> bool {
                 .get(..4)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
             && top.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        local > 0
+        local
             && last_dot > 0
-            && ((top.chars().count() >= 2 && top.chars().all(char::is_alphabetic)) || encoded)
+            && ((top.chars().count() >= 2 && top.chars().all(|c| c.is_alphabetic() || wide(c)))
+                || encoded)
     })
 }
 
