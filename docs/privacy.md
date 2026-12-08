@@ -386,8 +386,8 @@ MCP server configured for Claude Code and Codex (including servers from
 enabled plugins) at startup and then every six hours, asks it for its tool list, and uploads
 the result with the machine id, the agent's version and its tool-search
 setting. For each server it sends the configured server name, for a
-server a plugin declared that plugin's name (a label like the server name, never
-a path), its transport, whether it answered, whether it is disabled, how the agent loads its
+server a plugin declared that plugin's name (a label like the server name, sent
+only when it is a short printable name and never a path), its transport, whether it answered, whether it is disabled, how the agent loads its
 tools, and the character length of the server's instructions (never their
 text). For each tool it sends the tool's name, its **description** and its
 **input schema** as the server reported them, not redacted or shortened. For

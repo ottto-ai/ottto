@@ -170,16 +170,30 @@ const MAX_PLUGIN_LABEL_CHARS: usize = 128;
 
 /// `name` when the backend keeps it as a label: 1 to 128 characters, all
 /// printable, no leading or trailing space, no `/` or `\`. Anything else is
-/// not sent. Printable here is ASCII graphic characters and space, plus
-/// non-ASCII letters and digits: a subset of what the backend accepts, so a
-/// name it would withhold never leaves the machine.
+/// not sent.
+///
+/// Printable is Python's `str.isprintable()`, the backend's rule: no
+/// character in an Other (`Cc`, `Cf`, `Cs`, `Co`, `Cn`) or Separator (`Zl`,
+/// `Zp`, `Zs`) category except the ASCII space. Categories come from Unicode
+/// 15.0, older than the backend's, so a character assigned since then counts
+/// as unassigned and a name the backend would withhold is never sent. Every
+/// other character `str.strip()` removes is a control or separator, so only
+/// the space needs the edge check.
 fn plugin_label(name: &str) -> Option<String> {
+    use unicode_general_category::{get_general_category, GeneralCategory};
     let printable = |c: char| {
-        if c.is_ascii() {
-            c.is_ascii_graphic() || c == ' '
-        } else {
-            c.is_alphanumeric()
-        }
+        c == ' '
+            || !matches!(
+                get_general_category(c),
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::Surrogate
+                    | GeneralCategory::PrivateUse
+                    | GeneralCategory::Unassigned
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+                    | GeneralCategory::SpaceSeparator
+            )
     };
     let chars = name.chars().count();
     ((1..=MAX_PLUGIN_LABEL_CHARS).contains(&chars)
