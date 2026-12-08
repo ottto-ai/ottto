@@ -41,6 +41,10 @@ fn claude_plugin_servers_need_install_and_enablement() {
         &servers[0].transport,
         Transport::Stdio { command, .. } if Path::new(command) == root.join("bin").join("server")
     ));
+    assert_eq!(
+        unreachable_server(&servers[0]).plugin.as_deref(),
+        Some("ask")
+    );
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -101,6 +105,242 @@ enabled = true
     ));
     let root = declared.canonicalize().expect("canonical root");
     assert_eq!(servers["tools"].config_dir.as_deref(), Some(root.as_path()));
+    // The plugin's server carries the plugin name from `[plugins]`; the
+    // explicit server that shadows a plugin copy carries none.
+    let tools = serde_json::to_value(unreachable_server(&servers["tools"])).unwrap();
+    assert_eq!(tools["plugin"], json!("tools"));
+    let shared = serde_json::to_value(unreachable_server(&servers["shared"])).unwrap();
+    assert!(shared.get("plugin").is_none());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn plugin_label_sends_only_names_the_backend_keeps() {
+    let long = "p".repeat(MAX_PLUGIN_LABEL_CHARS);
+    let long_accented = "é".repeat(MAX_PLUGIN_LABEL_CHARS);
+    let too_long = "p".repeat(MAX_PLUGIN_LABEL_CHARS + 1);
+    let kept: [&str; 5] = [
+        "review-kit",
+        "Review Kit@claude-plugins",
+        "outil-révision",
+        &long,
+        &long_accented,
+    ];
+    for name in kept {
+        assert_eq!(plugin_label(name).as_deref(), Some(name), "{name:?}");
+    }
+    let withheld: [&str; 14] = [
+        "",
+        &too_long,
+        " kit",
+        "kit ",
+        "kit\t",
+        "\u{a0}kit",
+        "a/b",
+        "a\\b",
+        "plugins/cache/m/kit",
+        "line\nbreak",
+        "bell\u{7}",
+        "del\u{7f}",
+        "zero\u{200b}width",
+        "bidi\u{202e}",
+    ];
+    for name in withheld {
+        assert_eq!(plugin_label(name), None, "{name:?}");
+    }
+}
+
+/// A plugin whose name is not a safe label still contributes its server; only
+/// the `plugin` key is left out.
+#[test]
+fn unsafe_plugin_name_is_left_out_of_the_server_row() {
+    let home = test_home("claude-plugin-unsafe-name");
+    let root = home.join("plugin");
+    write_json(
+        &root.join(".mcp.json"),
+        json!({"mcpServers": {"srv": {"command": "/usr/bin/true"}}}),
+    );
+    write_json(
+        &home
+            .join(".claude")
+            .join("plugins")
+            .join("installed_plugins.json"),
+        json!({"plugins": {"a\\b@m": [{"installPath": root}]}}),
+    );
+    write_json(
+        &home.join(".claude").join("settings.json"),
+        json!({"enabledPlugins": {"a\\b@m": true}}),
+    );
+
+    let servers = discover_claude_code(&home);
+
+    assert_eq!(servers.len(), 1);
+    assert!(matches!(&servers[0].source, ServerSource::Plugin { plugin, .. } if plugin == "a\\b"));
+    let row = serde_json::to_value(unreachable_server(&servers[0])).unwrap();
+    assert_eq!(row["server"], json!("plugin_a\\b_srv"));
+    assert!(row.get("plugin").is_none());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// The upload carries `plugin` exactly where the backend's acceptance fixture
+/// does: set on a plugin's server, absent on any other.
+#[test]
+fn plugin_field_matches_the_backend_fixture() {
+    let fixture: Value = serde_json::from_str(
+        r#"{"agent_source":"claude-code","machine_id":"m1","captured_at":"2026-12-08T10:00:00Z","client_version":"2.1.0","servers":[
+ {"server":"plugin_review-kit_lint","plugin":"review-kit","transport":"stdio","reachable":true,"loading_mode":"on_demand","loading_mode_basis":"client_default","loading_mode_inferred":true,"disabled":false,"tools":[{"name":"lint","description":"Lint a file","input_schema":{"type":"object"}}]},
+ {"server":"context7","transport":"stdio","reachable":true,"loading_mode":"on_demand","loading_mode_basis":"client_default","loading_mode_inferred":true,"disabled":false,"tools":[{"name":"query","description":"Query docs","input_schema":{"type":"object"}}]}
+]}"#,
+    )
+    .unwrap();
+    let server = |name: &str, source: ServerSource, tool: &str, description: &str| {
+        let configured = ConfiguredServer {
+            name: name.to_string(),
+            transport: Transport::Stdio {
+                command: "srv".to_string(),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+            disabled: false,
+            always_load: false,
+            config_dir: None,
+            source,
+        };
+        McpServerInput {
+            reachable: true,
+            loading_mode: "on_demand".to_string(),
+            loading_mode_basis: "client_default".to_string(),
+            loading_mode_inferred: true,
+            tools: vec![McpToolInput {
+                name: tool.to_string(),
+                description: description.to_string(),
+                input_schema: json!({"type": "object"}),
+                always_load: false,
+            }],
+            ..unreachable_server(&configured)
+        }
+    };
+    let inventory = McpInventoryIngestRequest {
+        agent_source: "claude-code".to_string(),
+        machine_id: Some("m1".to_string()),
+        context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+        client_version: Some("2.1.0".to_string()),
+        tool_search_auto_pct: None,
+        servers: vec![
+            server(
+                "plugin_review-kit_lint",
+                ServerSource::Plugin {
+                    plugin: "review-kit".to_string(),
+                    server: "lint".to_string(),
+                },
+                "lint",
+                "Lint a file",
+            ),
+            server("context7", ServerSource::User, "query", "Query docs"),
+        ],
+        capabilities: Vec::new(),
+    };
+
+    let value = serde_json::to_value(&inventory).unwrap();
+
+    assert_eq!(value["servers"], fixture["servers"]);
+    for key in ["agent_source", "machine_id", "client_version"] {
+        assert_eq!(value[key], fixture[key], "{key}");
+    }
+}
+
+/// A server no plugin declared serializes exactly as it did before the
+/// `plugin` field existed, so its upload body and inventory hash are unchanged.
+#[test]
+fn non_plugin_inventory_bytes_are_unchanged() {
+    assert_eq!(
+        serde_json::to_string(&sample_inventory("fetch", "fetch")).unwrap(),
+        concat!(
+            r#"{"agent_source":"claude-code","machine_id":"otm_test","context_window_tokens":200000,"#,
+            r#""servers":[{"disabled":false,"server":"fetch","transport":"stdio","reachable":true,"#,
+            r#""loading_mode":"on_demand","loading_mode_basis":"client_default","#,
+            r#""loading_mode_inferred":true,"tools":[{"name":"fetch","description":"","#,
+            r#""input_schema":{"type":"object"}}]}]}"#,
+        )
+    );
+}
+
+/// Add an installed, enabled Claude Code plugin `kit` whose one server is the
+/// mock MCP server of [`mock_cc_home`].
+fn add_mock_plugin(home: &Path) {
+    let root = home.join("kit");
+    write_json(
+        &root.join(".mcp.json"),
+        json!({"mcpServers": {"srv": {"command": home.join("mock_mcp.sh")}}}),
+    );
+    write_json(
+        &home
+            .join(".claude")
+            .join("plugins")
+            .join("installed_plugins.json"),
+        json!({"plugins": {"kit@m": [{"installPath": root}]}}),
+    );
+    write_json(
+        &home.join(".claude").join("settings.json"),
+        json!({"enabledPlugins": {"kit@m": true}}),
+    );
+}
+
+/// The plugin name is a label like the server name: uploaded with it while
+/// Readable labels are on, and never collected while they are off.
+#[test]
+fn plugin_name_follows_the_server_name_label_policy() {
+    use std::sync::{Arc, Mutex};
+
+    let (home, support_dir) = mock_cc_home("plugin-label-on");
+    add_mock_plugin(&home);
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (base, server) = mock_backend(captured.clone(), 3, HintMode::Enabled);
+    let client = SnapshotApiClient::new(base.clone());
+    run_harvest(
+        &client,
+        &cc_device("device_test"),
+        &base,
+        &home,
+        &support_dir,
+    )
+    .expect("labels-on harvest");
+    server.join().expect("server thread");
+    let requests = captured.lock().unwrap().clone();
+    let post = requests
+        .iter()
+        .find(|r| r.contains("POST /api/v1/mcp/inventory"))
+        .expect("an inventory POST");
+    let body: Value = serde_json::from_str(&post[post.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let rows: BTreeMap<&str, &Value> = body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["server"].as_str().unwrap(), row))
+        .collect();
+    assert_eq!(rows["plugin_kit_srv"]["plugin"], json!("kit"));
+    assert_eq!(rows["plugin_kit_srv"]["reachable"], json!(true));
+    assert!(rows["echo-srv"].get("plugin").is_none());
+    let _ = fs::remove_dir_all(&home);
+
+    let (home, support_dir) = mock_cc_home("plugin-label-off");
+    add_mock_plugin(&home);
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (base, server) = mock_backend(captured.clone(), 2, HintMode::NamesOff);
+    let client = SnapshotApiClient::new(base.clone());
+    run_harvest(
+        &client,
+        &cc_device("device_test"),
+        &base,
+        &home,
+        &support_dir,
+    )
+    .expect("labels-off harvest");
+    server.join().expect("server thread");
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(inventory_post_count(&requests), 0);
+    assert!(requests.iter().all(|r| !r.contains("kit")));
     let _ = fs::remove_dir_all(&home);
 }
 

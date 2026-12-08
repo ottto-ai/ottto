@@ -132,7 +132,8 @@ struct ConfiguredServer {
     source: ServerSource,
 }
 
-/// Where Claude Code reads a configured server from.
+/// Where the agent reads a configured server from. Only Claude Code has
+/// scopes; every other agent's servers are `UserSettings` or `Plugin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServerSource {
     /// A home settings file (and every non-Claude source).
@@ -143,8 +144,8 @@ enum ServerSource {
     Local(PathBuf),
     /// `<dir>/.mcp.json` (project scope).
     Project(PathBuf),
-    /// Declared by the installed plugin `plugin`; the client names it
-    /// `plugin:<plugin>:<server>`.
+    /// Declared by the installed plugin `plugin` under its own name `server`;
+    /// Claude Code names it `plugin:<plugin>:<server>`.
     Plugin { plugin: String, server: String },
 }
 
@@ -153,6 +154,39 @@ impl ConfiguredServer {
         self.source = source;
         self
     }
+
+    /// The wire `plugin` label: the name of the plugin that declared this
+    /// server, when it is a safe label (see [`plugin_label`]).
+    fn plugin_label(&self) -> Option<String> {
+        match &self.source {
+            ServerSource::Plugin { plugin, .. } => plugin_label(plugin),
+            _ => None,
+        }
+    }
+}
+
+/// Longest plugin name the inventory carries, in characters.
+const MAX_PLUGIN_LABEL_CHARS: usize = 128;
+
+/// `name` when the backend keeps it as a label: 1 to 128 characters, all
+/// printable, no leading or trailing space, no `/` or `\`. Anything else is
+/// not sent. Printable here is ASCII graphic characters and space, plus
+/// non-ASCII letters and digits: a subset of what the backend accepts, so a
+/// name it would withhold never leaves the machine.
+fn plugin_label(name: &str) -> Option<String> {
+    let printable = |c: char| {
+        if c.is_ascii() {
+            c.is_ascii_graphic() || c == ' '
+        } else {
+            c.is_alphanumeric()
+        }
+    };
+    let chars = name.chars().count();
+    ((1..=MAX_PLUGIN_LABEL_CHARS).contains(&chars)
+        && name.chars().all(|c| printable(c) && c != '/' && c != '\\')
+        && !name.starts_with(' ')
+        && !name.ends_with(' '))
+    .then(|| name.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +209,11 @@ struct McpToolInput {
 struct McpServerInput {
     disabled: bool,
     server: String,
+    /// The plugin that declared this server (Claude Code or Codex). A label
+    /// like `server`; omitted for a server no plugin declared, or whose plugin
+    /// name is not a safe label, so those payloads (and hashes) are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
     transport: Option<String>,
     reachable: bool,
     /// `always_on` (schemas sent every session), `on_demand` (deferred: only
@@ -1033,7 +1072,13 @@ fn discover_codex(home: &Path) -> Vec<ConfiguredServer> {
             continue;
         };
         for server in plugin_servers(&file, &root, "", normalize_codex_server) {
-            servers.entry(server.name.clone()).or_insert(server);
+            let source = ServerSource::Plugin {
+                plugin: name.to_string(),
+                server: server.name.clone(),
+            };
+            servers
+                .entry(server.name.clone())
+                .or_insert(server.with_source(source));
         }
     }
     servers.into_values().collect()
@@ -1793,6 +1838,7 @@ fn harvest_servers(
 fn unreachable_server(server: &ConfiguredServer) -> McpServerInput {
     McpServerInput {
         server: server.name.clone(),
+        plugin: server.plugin_label(),
         transport: Some(server.transport.label().to_string()),
         reachable: false,
         loading_mode: "unknown".to_string(),
@@ -3370,6 +3416,7 @@ url = "https://unset.test/mcp"
             client_version: None,
             tool_search_auto_pct: None,
             servers: vec![McpServerInput {
+                plugin: None,
                 server: "fetch".to_string(),
                 transport: Some("stdio".to_string()),
                 reachable: true,
@@ -3496,6 +3543,7 @@ url = "https://unset.test/mcp"
             client_version: None,
             tool_search_auto_pct: None,
             servers: vec![McpServerInput {
+                plugin: None,
                 server: server.to_string(),
                 transport: Some("stdio".to_string()),
                 reachable: true,
