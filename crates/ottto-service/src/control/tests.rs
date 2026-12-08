@@ -5006,6 +5006,55 @@ fn request_base_must_match_the_saved_binding() {
     assert!(require_request_base_matches_binding(Some("https://staging.invalid"), None).is_ok());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[serial]
+fn xpc_mach_handoff_dispatches_setup_and_terminal_with_the_existing_account_policy() {
+    let _lock = lock_backend_test_env();
+    let (backend, server) = scripted_json_backend(vec![(
+        401,
+        r#"{"detail":"Setup run not found for this device"}"#,
+    )]);
+    let (root, _guards, daemon, _) = connected_binding_fixture("verified-app-handoff", backend);
+    let exchange = |command| crate::xpc_mach::test_exchange(&daemon, command);
+    let connected = exchange(LocalControlCommand::Setup {
+        sources: vec![],
+        claim_code: None,
+        setup_run_id: None,
+        api_base_url: None,
+    });
+    assert!(connected.ok, "{:?}", connected.error);
+    let payload = connected.payload.unwrap();
+    assert_eq!(payload["already_connected"], true);
+    assert_eq!(payload["status"], "completed");
+    assert_eq!(server.join().unwrap().len(), 1);
+    // The saved synthetic binding rejects a different backend before any network call.
+    let setup = exchange(LocalControlCommand::Setup {
+        sources: vec![],
+        claim_code: Some("fixture-code".into()),
+        setup_run_id: Some("fixture-run".into()),
+        api_base_url: Some("https://different.invalid".into()),
+    });
+    let error = setup.error.unwrap();
+    assert_eq!(error.code, CliErrorCode::InvalidRequest);
+    assert!(error.message.contains("saved connection"));
+    // A malformed account hash returns a typed mismatch before reading real provider accounts.
+    let launch = exchange(LocalControlCommand::SessionLaunchPrepare {
+        schema_version: 1,
+        provider: ottto_protocol::SessionLaunchProviderV1::Codex,
+        slot_id: "fixture".into(),
+        expected_account_identifier_hash: "fixture".into(),
+        expected_organization_identifier_hash: None,
+        folder: Default::default(),
+        terminal: None,
+    });
+    assert!(launch.ok, "{:?}", launch.error);
+    let payload = launch.payload.unwrap();
+    assert_eq!(payload["outcome"], "blocked");
+    assert_eq!(payload["block"]["reason"], "account_mismatch");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 #[serial]
 fn setup_on_connected_daemon_is_noop_until_ottto_ends_the_run() {
@@ -5699,9 +5748,13 @@ fn modern_registration_prepare_and_confirm_use_the_additive_contract() {
         install_session_id: "install-session-wire".to_string(),
         install_session_token: "install-token-wire".to_string(),
     };
-    let (prepared, _prior, request_authority) =
-        prepare_telemetry_device_registration(&api_base_url, &install_session, &test_machine())
-            .expect("prepare registration");
+    let (prepared, _prior, request_authority) = prepare_telemetry_device_registration(
+        &api_base_url,
+        &install_session,
+        &test_machine(),
+        None,
+    )
+    .expect("prepare registration");
     let mut pending = pending_device_credential_from_preparation(
         &api_base_url,
         &prepared,
@@ -7125,7 +7178,7 @@ fn history_choice_registration_prepare_400_preserves_old_binding() {
         install_session_id: "install-existing".into(),
         install_session_token: "synthetic-install-token".into(),
     };
-    let error = prepare_telemetry_device_registration(&base, &session, &test_machine())
+    let error = prepare_telemetry_device_registration(&base, &session, &test_machine(), None)
         .err()
         .expect("history refusal");
     assert!(registration_history_choice_required(&error));
@@ -17314,3 +17367,5 @@ fn doctor_names_a_second_install_variant() {
     assert_eq!(conflict["system_service"], json!(true));
     let _ = fs::remove_dir_all(&root);
 }
+
+mod app_action_cancellation;

@@ -581,13 +581,7 @@ fn fresh_identity_switch_and_needs_login_are_refused_without_spawning() {
     unsafe { std::env::remove_var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR") };
 }
 
-#[test]
-fn prepare_consume_rechecks_settings_binding_folder_and_retry() {
-    if !crate::test_isolation::run_here() {
-        return;
-    }
-    let scratch = crate::test_scratch::ScratchDir::new("launch-roundtrip");
-    let root = scratch.as_ref();
+fn prepare_fixture(root: &Path) -> (PathBuf, LaunchUser, PathBuf, String, String) {
     let support = root.join("support");
     let home = root.join("home");
     let project = root.join("project");
@@ -621,6 +615,56 @@ fn prepare_consume_rechecks_settings_binding_folder_and_retry() {
         home: home.clone(),
         name: "synthetic".into(),
     };
+    (support, user, project, account, organization)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn xpc_mach_terminal_prepare_returns_a_launcher_in_the_selected_fixture_state() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let scratch = crate::test_scratch::ScratchDir::new("app-handoff-ready");
+    let (support, user, project, account, organization) = prepare_fixture(scratch.as_ref());
+    // No account, executable, or project outside the fixture participates.
+    unsafe {
+        std::env::set_var("HOME", &user.home);
+    }
+    symlink(test_executable(), scratch.as_ref().join("bin/ottto")).unwrap();
+    let daemon = crate::xpc_mach::fixture_daemon();
+    daemon.session_launch.lock().unwrap().fixture_user = Some(user);
+    let command = ottto_protocol::LocalControlCommand::SessionLaunchPrepare {
+        schema_version: 1,
+        provider: Provider::ClaudeCode,
+        slot_id: "default".into(),
+        expected_account_identifier_hash: account,
+        expected_organization_identifier_hash: Some(organization),
+        folder: SessionLaunchFolderV1 {
+            path: Some(project.to_str().unwrap().into()),
+            recent_id: None,
+        },
+        terminal: None,
+    };
+    let response = crate::xpc_mach::test_exchange(&daemon, command);
+    assert!(response.ok, "{:?}", response.error);
+    let prepared: SessionLaunchPrepareResultV1 =
+        serde_json::from_value(response.payload.unwrap()).unwrap();
+    assert_eq!(prepared.outcome, Some(Outcome::Ready));
+    let launcher = PathBuf::from(prepared.launcher_path.unwrap());
+    assert!(launcher.starts_with(support) && launcher.is_file());
+}
+
+#[test]
+fn prepare_consume_rechecks_settings_binding_folder_and_retry() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let scratch = crate::test_scratch::ScratchDir::new("launch-roundtrip");
+    let root = scratch.as_ref();
+    let (support, user, project, account, organization) = prepare_fixture(root);
+    let home = &user.home;
+    let bin = root.join("bin");
+    let cli = bin.join("claude");
     let prepare = |registry: &mut Registry| {
         registry
             .prepare_for_user(

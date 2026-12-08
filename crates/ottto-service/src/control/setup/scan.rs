@@ -62,6 +62,7 @@ use crate::control::PROTOCOL_VERSION;
 use crate::control::SETUP_SCAN;
 use crate::control::SETUP_SCAN_RESULT_HTTP_TIMEOUT;
 
+#[cfg(test)]
 pub(in crate::control) fn setup_run(
     daemon: &LocalDaemon,
     authorization: &RequestAuthorization,
@@ -70,9 +71,30 @@ pub(in crate::control) fn setup_run(
     setup_run_id: Option<String>,
     api_base_url: Option<String>,
 ) -> Result<serde_json::Value, LocalApiError> {
+    setup_run_with_work(
+        daemon,
+        authorization,
+        sources,
+        claim_code,
+        setup_run_id,
+        api_base_url,
+        None,
+    )
+}
+
+pub(in crate::control) fn setup_run_with_work(
+    daemon: &LocalDaemon,
+    authorization: &RequestAuthorization,
+    sources: Vec<SourceKind>,
+    claim_code: Option<String>,
+    setup_run_id: Option<String>,
+    api_base_url: Option<String>,
+    work: Option<&dyn crate::control::app_work::AppWork>,
+) -> Result<serde_json::Value, LocalApiError> {
     require_authorized_local_client(daemon, authorization)?;
     let api_base_url = api_base_url.filter(|value| !value.trim().is_empty());
-    let _attempt = SETUP_SCAN.lock().unwrap_or_else(|p| p.into_inner());
+    let _attempt = crate::control::app_work::lock_before_work(&SETUP_SCAN, work)?
+        .unwrap_or_else(|p| p.into_inner());
     let status = status_for(daemon, authorization)?;
     let mut connection = daemon.connection_for_authorized_client()?;
     // Any saved binding pins the backend, before anything is retried or sent.
@@ -82,6 +104,7 @@ pub(in crate::control) fn setup_run(
             .as_ref()
             .map(|binding| binding.api_base_url.as_str()),
     )?;
+    crate::control::app_work::check(work)?;
     crate::snapshot_sync::reset_relay_authorization_backoff();
     let api_base_url = validated_api_base_url(api_base_url.as_deref().or_else(|| {
         connection
@@ -118,6 +141,7 @@ pub(in crate::control) fn setup_run(
             // keeps the prior device proof, and `NeedsUserAction` sends the
             // caller to a fresh browser claim. The ended run is never revived;
             // any other failure keeps the binding and the no-op answer.
+            crate::control::app_work::check(work)?;
             match refresh_setup_run_token_via_device_secret(&binding.api_base_url, binding) {
                 Ok(refreshed) => setup_run_id = Some(refreshed.connection.setup_run_id),
                 Err(error) if terminal_refresh_rejection(&error).is_some() => {
@@ -150,6 +174,7 @@ pub(in crate::control) fn setup_run(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
+        crate::control::app_work::check(work)?;
         let attached = attach_setup_run_by_claim_code(&api_base_url, code, &status.machine)?;
         let binding = LocalConnectionBinding {
             setup_run_id: attached.setup_run_id.clone(),
@@ -182,6 +207,7 @@ pub(in crate::control) fn setup_run(
         connection,
     };
 
+    crate::control::app_work::check(work)?;
     scan_setup_run_with_action_count(
         daemon,
         &api_base_url,
@@ -191,6 +217,7 @@ pub(in crate::control) fn setup_run(
         claim_code_provided,
         None,
         &mut 0,
+        work,
     )
 }
 
@@ -207,6 +234,7 @@ pub(in crate::control) fn scan_setup_run_with_action_count(
     claim_code_provided: bool,
     expected_device: Option<&str>,
     actions_processed: &mut usize,
+    work: Option<&dyn crate::control::app_work::AppWork>,
 ) -> Result<serde_json::Value, LocalApiError> {
     let scan = build_local_scan(machine, sources);
     if let Some(expected) = expected_device {
@@ -215,7 +243,7 @@ pub(in crate::control) fn scan_setup_run_with_action_count(
             return Err(LocalApiError::SetupRunConnectionMismatch);
         }
     }
-    let mut detail = match publish_scan_result(api_base_url, credentials, &scan) {
+    let mut detail = match publish_scan_result(api_base_url, credentials, &scan, work) {
         Ok(detail) => detail,
         Err(error) if is_terminal_setup_run_scan_error(&error) => {
             clear_setup_run_connection_if_current(
@@ -233,6 +261,7 @@ pub(in crate::control) fn scan_setup_run_with_action_count(
         credentials,
         machine,
         actions_processed,
+        work,
     )?;
     if let Some(last) = action_results.last() {
         if let Some(refreshed) = &last.detail {
@@ -460,22 +489,28 @@ fn publish_scan_result(
     api_base_url: &str,
     credentials: &mut SetupRunCredentials,
     scan: &SetupScanPayload,
+    work: Option<&dyn crate::control::app_work::AppWork>,
 ) -> Result<SetupRunDetailApiResponse, LocalApiError> {
-    setup_run_request_with_refresh_mut(api_base_url, credentials, |active, token| {
-        let url = api_url_with_base(
-            api_base_url,
-            &format!(
-                "/api/v1/setup-runs/{}/local-client/scan-result",
-                active.setup_run_id
-            ),
-        );
-        backend_post_json_with_timeout(
-            &url,
-            scan,
-            &[("X-Ottto-Setup-Run-Token", token)],
-            SETUP_SCAN_RESULT_HTTP_TIMEOUT,
-        )
-    })
+    super::claims::credentials::setup_run_request_with_app_work(
+        api_base_url,
+        credentials,
+        work,
+        |active, token| {
+            let url = api_url_with_base(
+                api_base_url,
+                &format!(
+                    "/api/v1/setup-runs/{}/local-client/scan-result",
+                    active.setup_run_id
+                ),
+            );
+            backend_post_json_with_timeout(
+                &url,
+                scan,
+                &[("X-Ottto-Setup-Run-Token", token)],
+                SETUP_SCAN_RESULT_HTTP_TIMEOUT,
+            )
+        },
+    )
 }
 
 fn save_setup_answer(

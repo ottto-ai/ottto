@@ -450,6 +450,11 @@ const SNAPSHOT_QUARANTINE_RETRY_LIMIT_PER_CYCLE: usize = SNAPSHOT_BATCH_LIMIT;
 static ONE_SHOT_SYNC_IN_FLIGHT: OnceLock<Mutex<bool>> = OnceLock::new();
 static SNAPSHOT_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(test)]
+pub(crate) fn claim_one_shot_sync_slot_for_test() -> bool {
+    lane::claim_one_shot_sync_slot()
+}
+
+#[cfg(test)]
 pub(crate) fn status_test_scan_lock() -> std::sync::MutexGuard<'static, ()> {
     SNAPSHOT_SYNC_LOCK
         .get_or_init(|| Mutex::new(()))
