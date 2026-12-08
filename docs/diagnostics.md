@@ -60,11 +60,59 @@ appear in this section. Approved upload uses the existing disclosure and consent
 
 ## Local Resource Measurements
 
-The state-v2 store, Claude's scan-index store, uses stage `claude_state_v2` in
-this same local sink. Only Claude's daemon loads and already active Claude custody
-enable the resource probes; Codex and Pi keep their existing measurements.
+The state-v2 store, the scan-index store of every source it serves, uses stage
+`state_v2` in this same local sink. A row's `source` is the source whose prepare
+is running on that thread; outside a prepare it is the source of the store route,
+collection step or finish then running, and `unknown` when none is; the
+source-erasure failure alarm names the source it failed for. Rows written
+before this stage name used stage `claude_state_v2` with source `claude_code`
+whatever source they came from; their fields are unchanged, so a historical
+query reads both stage names. Each source's finish of a state-v2 pass prints the
+post-pass plateau row below once, under that source.
 
-While a Claude pass runs on the scanning thread, each event below (`save_span`,
+Every value belongs to the source that owned the work when it was recorded, and
+a row carries only its own source's values, so rows compare across sources.
+`latest`, `cpu_per_pass_us`, `save_dirty_rows`, `save_dirty_bytes` and
+`rss_bytes` are kept per source for the process lifetime (`unknown` work has its
+own); `rss_bytes` is the process RSS read at that source's store stages. The
+pass values (`stage_memory`, `retained_heap_bytes`, `decoded_per_pass`,
+`tail_per_pass`) belong to the source's pass on its thread: passes of different
+sources may interleave there without mixing. The plateau row carries the pass's
+totals and `bytes_written_per_pass`; any other full row in a pass carries the
+pass's running totals and a null `bytes_written_per_pass`. A pass that ends
+without a finish (no work, a failed load, a refused collection step or an
+unwind) is dropped whole and prints no plateau row. Rows before this ownership
+reported one process-wide record under every source, with the last plateau's
+per-pass values on every later full row; the keys are unchanged.
+
+Pass values collect only under a live holder on the thread: an ordinary
+prepare's pass (carried by its frame to finish), a continuation page's own pass
+on its worker, or one standalone store load. A load inside a held pass joins
+it. A standalone load (outside any prepare, collection step or continuation
+page) folds its hydrate window, checkpoints, decodes, Tail totals and events
+into one full row printed when the load ends, refused or not, with a null
+`bytes_written_per_pass` and no `pass_end`. That row's `latest` holds only the
+load's own events (`load_span` with `duration_ms` and `generation`, `hold`,
+...), never an earlier operation's; the events also update the source's sticky
+`latest`. It leaves nothing behind, so a later off-pass event prints at once.
+Each load has one `hydrate` window, from its verified route's entry through a
+warm attempt and any reopen after it.
+Other work outside a holder prints its own row and keeps nothing: decodes there
+are not counted. A completed, uncommitted continuation page prints one full row
+with `pass_end: "continuation_page"`, its window `continuation_page_end` in
+place of `post_pass_plateau`, and its CPU kept out of `cpu_per_pass_us`. A
+page is accepted only when it produced no snapshots before EOF; a refused,
+failed, unexpected or unwound page omits this row and its pass totals (one-key
+`latest` event rows may still print as it runs). Every key of that row:
+`pass_end`, `latest`, `cpu_per_pass_us`, `save_dirty_rows`, `save_dirty_bytes`,
+`rss_bytes`, `stage_memory` (with `continuation_page_end`),
+`retained_heap_bytes`, `decoded_per_pass`, `tail_per_pass`,
+`bytes_written_per_pass`. Its stage is `state_v2` and its source the page's
+(`codex`). Before this holder, rows from a continuation page or a standalone
+load came out as one-key rows or under `unknown`, and their decodes and windows
+joined the next row of that source on the thread.
+
+While a pass runs on the scanning thread, each event below (`save_span`,
 `hold`, `growth_claim_refused`, ...) prints its own row with only the changed
 field, `{"latest": {"<name>": <value>}}`, so every save and hold stays countable.
 Tail loads (`tail_load_tx_ms`) and stage reports (`tail_stage`) are the
@@ -83,11 +131,11 @@ memory, CPU and page-fault measurements regardless of `latest` equality.
 
 | Field | Measurement |
 | --- | --- |
-| `stage_memory.{prepare,acquire,select,save,finish,post_pass_plateau}.current.{rss_bytes,phys_footprint_bytes}` | Current process RSS and macOS physical footprint at the named boundary; never lifetime `ru_maxrss`. Prepare and plateau are endpoint observations. Acquire samples the first acquisition step; select, save and finish also report sampled `peak` memory in the same shape. Hydrate has an additional window. Save and hydrate also report `cpu_us` (process CPU, concurrent work included; absent when unavailable) and `wall_us` across the stage. Windowed stages also report `disk_read_bytes` and `disk_written_bytes`: process disk bytes across the stage, macOS only, concurrent work included, absent when unavailable. |
-| `retained_heap_bytes.active_graph.{census_hashes,census_occupancy_alarm}` | Request hashes the Claude census holds, and whether they reach 75% of 2,097,152. An alarm only: nothing is capped. |
+| `stage_memory.{prepare,acquire,save,finish,post_pass_plateau}.current.{rss_bytes,phys_footprint_bytes}` | Current process RSS and macOS physical footprint at the named boundary; never lifetime `ru_maxrss`. Prepare and plateau are endpoint observations. Acquire samples the first acquisition step; save and finish also report sampled `peak` memory in the same shape. Older rows also carry a `select` window; selection is now the `select` stage of `source_prepare` (below), for every source. Hydrate has an additional window. Save and hydrate also report `cpu_us` (process CPU, concurrent work included; absent when unavailable) and `wall_us` across the stage. Windowed stages also report `disk_read_bytes` and `disk_written_bytes`: process disk bytes across the stage, macOS only, concurrent work included, absent when unavailable. |
+| `retained_heap_bytes.active_graph.{census_hashes,census_occupancy_alarm}` | Claude rows only, from the Claude adapter at pass end: request hashes the census holds, and whether they reach 75% of 2,097,152. An alarm only: nothing is capped. Other sources keep no retained-heap observation. |
 | `cpu_per_pass_us.{p50,p95,max}` | Process CPU delta from prepare through finish returning; p50/p95 use the latest 128 samples, max is the observed lifetime maximum. Concurrent daemon work may contribute. |
 | `rss_bytes.{steady,peak}` | Current endpoint and sampled process RSS peak around save/hydrate. |
-| `decoded_per_pass.{rows,headers,chunks}` | Successful physical value/header/chunk decodes since prepare, including repeated reads for validation or encoding. A failed value may still contribute validated chunks. Reset at each prepare, published at the completed pass boundary. |
+| `decoded_per_pass.{rows,headers,chunks}` | Successful physical value/header/chunk decodes since prepare, including repeated reads for validation or encoding. A failed value may still contribute validated chunks. Reset when the source's pass starts or ends, published at the completed pass boundary. |
 | `tail_per_pass.{loads,load_bytes_sum,load_ms_sum,load_ms_max,stage_reports,stage_files_max,stage_bytes_max}` | Completed Tail read transactions since the pass started, their summed decoded reduction-page bytes (excluding heads and revisions), summed and largest wall time in whole milliseconds, and the number of staged-buffer reports with their largest `files` and `bytes`. Reset at each pass end, published at the completed pass boundary. `latest.tail_load_tx_ms` and `latest.tail_stage{files,bytes,peak_bytes}` keep the last values. Outside a pass each load or stage still prints the full snapshot at once. |
 | `cache_hit`, `cache_miss` | Optional connection cache-hit/miss counts since the previous maintenance sample (`SQLITE_DBSTATUS_CACHE_HIT` / `CACHE_MISS`, reset after reading); null when unavailable. The first sample covers the connection lifetime so far. The cache target is 8 MiB per connection; these counts measure the read tradeoff. A write transaction prints one maintenance-stats row, after its commit: the write-begin maintenance still does its work but neither prints nor resets these counts, so each printed row counts every hit and miss since the previous printed row. A write that fails before commit prints no maintenance row. |
 | `cache_used_bytes` | SQLite `SQLITE_DBSTATUS_CACHE_USED` current connection bytes, refreshed at maintenance boundaries. |
@@ -463,7 +511,69 @@ one power key (`power_allowed`, `power_battery`, `power_refused` or
 `power_unknown`). `destination_switch` is 1 when the source first saw this
 upload destination while its first import there was still owed, and so asked
 for a paced scan. A prepare stopped earlier, by a backend backoff or a policy
-stop, reports no counts.
+stop, reports no due counts.
+
+`source_prepare` also attributes the prepare's memory to fixed sub-stages, for
+every source, from one stage-memory scope per prepare. `stage_memory` holds one
+entry per stage the prepare reached; a stage it never reached is absent. The
+top-level stages run in order: `rpc_status` (relay token, activity hint, status,
+policy and cadence gate, roots and upload context), `hydrate` (custody check and
+scan-index load), `progress` (upload-progress load), `claims` (recovery, claims
+and their saves), `index_clone` (the committed index clone alone) and
+`scan_setup` (scan construction until the frame returns). Two nested stages stay
+separate entries and name the top-level stage they ran in as `within`:
+`storage_hydrate` (one state-v2 store hydrate, normally within `hydrate`) and
+`select` (the selector building the first page, within `scan_setup`). When a
+route has no progress rows yet, its first progress import and commit are the
+top-level `progress_import` stage, after `progress` ends; `progress` itself is
+the progress lock and read. A top-level stage that started while another was
+still open would name that one as `within`; the ordinary prepare never does.
+Each entry carries `start_footprint_bytes`, `peak_footprint_bytes` and
+`end_footprint_bytes` (the same primary footprint and 50 ms sampler as the stage
+row), `footprint_samples`, `wall_us`, `intervals` and `coverage_pct`. Coverage is
+an estimate on the shared 50 ms cadence: each periodic sample counts as one 50
+ms tick, capped at its interval's own wall time, as a percent of the stage's
+wall time. Ticks are shared by every open stage, so a stage shorter than 50 ms
+may still catch one tick (and its peak) or catch none (coverage 0, peak from its
+endpoints only). A stage reached more than once keeps its first start and
+`within`, the highest peak, its last end and summed wall time and coverage.
+Without a free sampler slot an entry has wall time only. `storage_hydrate`
+shares the store hydrate's own sampler slot and readings. Nested and top-level
+windows overlap: never sum them. Scopes do not nest: storage work inside a
+prepare records into the stage the prepare has open.
+
+`stage_checkpoints` holds the state-v2 hydrate checkpoints
+(`hydrate_route_entry` through `hydrate_exit`) reached in the prepare: `at_us`
+since the prepare began, the current `footprint_bytes`, the top-level stage it
+fell `within`, and `count`, the first reading kept; the reading is the same one
+the hydrate's `state_v2` checkpoint row reports. `stage_gauges` holds the
+largest value of each shared gauge seen in the prepare, each recorded where its
+unit is known: `max_stored_row_bytes` and `max_expanded_row_bytes` (a verified
+state-v2 row's stored bytes, control rows included, and its bytes after the
+digest check's expansion, or the stored bytes when that check expanded none),
+`decoder_context_high_water_bytes` (the zstd decoder context's size after an
+attempted frame expansion, before its length and digest checks; measured only
+inside a prepare), `max_ledger_bytes` (the reassembled
+upload ledger), `scan_roots` (the scan roots the prepare resolved),
+`indexed_files` (files in the index at the clone) and `selected_files` (files
+the selector chose; absent when the walk stayed idle).
+`stage_adapter` holds a source adapter's own fields, named by that adapter (at
+most eight per prepare): `claude_census_hashes` (Claude); and for Codex
+`codex_status_homes` and `codex_status_bindings` (the homes and home bindings
+the Codex status collection reported, supplied with that collection, cached or
+fresh; absent for collections without them), `codex_sidecar_retained_heap_bytes`
+(sidecar facts kept across passes; absent when a kept home's heap is unknown),
+`codex_sidecar_reload_heap_bytes` (sidecar facts this prepare read from disk,
+every reloaded home and a cold fallback load included; absent when any reloaded
+home's heap is unknown, as on builds whose layout is not measured),
+`codex_sidecar_reload_cause` (why kept facts were not reused; absent when they
+were) and `codex_rollout_paths` (the rollout roster the selection chose from).
+Unreleased builds of this row carried `stage_gauges.status_homes` and
+`stage_gauges.status_bindings` for every source (zero for Claude and Pi) and
+measured `codex_rollout_paths` before the roster refresh. Counts keep their largest value, a cause its last. The scope is
+thread-local and fixed-size; it is closed when the prepare returns, fails or
+unwinds, so nothing carries into another source's prepare. An unwound prepare
+prints no row.
 
 `process_rest_heap` is one row per ordinary sync cycle, written by the sync
 loop after the cycle and never inside a pass. It reports what the process holds
@@ -484,8 +594,8 @@ names the map behind a rising rest footprint.
 `observation.malloc_allocated_bytes`, from one allocator-zone statistics call
 at prepare start on macOS; absent when unavailable.
 `source_prepare` wraps synchronous source preparation (including index load
-and baseline construction); it emits an empty counts object on normal return,
-including errors or no-frame returns. Like `source_finish`, it emits no record
+and baseline construction); it emits a counts object on normal return,
+including errors or no-frame returns, empty when no due counts or stages apply. Like `source_finish`, it emits no record
 on panic. Both stages, for Claude Code, Codex and Pi, include
 `stage_peak_footprint_bytes`, `stage_start_footprint_bytes`,
 `stage_end_footprint_bytes` and `footprint_samples` when available. One shared
@@ -2596,13 +2706,13 @@ Upstream authority-key allocation loss remains fail-closed: inherited partitions
 are not reclassified as request proof by budget recovery or a uniform starting-account
 retry. Only an intact current grouping can enter the cap allocator.
 
-The Claude state-v2 route reports current bounded states through the
+The state-v2 route reports current bounded states through the
 existing local resource diagnostics sink, including `growth_claim_refused` labels.
 It keeps CPU/RSS, WAL, erasure inventory
 and baseline-age/escalation gauges. It does not maintain a second cumulative event
 or label counter registry. Hydration and saves create no rolling backup copies.
 Each save reports `save_dirty_rows` and `save_dirty_bytes` distributions (`p50`, `p95`, `max`)
-on the `claude_state_v2` row. Samples include refused attempts; percentiles use
+on the `state_v2` row. Samples include refused attempts; percentiles use
 the last 128 samples and maximum is process-lifetime. Charges include old/new
 values, chunks, metadata, tombstones, reference updates and restart staging.
 `save_kinds` splits each committed save's charges by kind: record kind name

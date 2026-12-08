@@ -6,6 +6,7 @@ mod step;
 #[cfg(test)]
 mod trace_projection;
 
+use crate::local_resource_diagnostics::stage_memory::{self, Gauge};
 use crate::snapshots::discovery::traversal::scan_traversal_context_fingerprint;
 use crate::snapshots::*;
 
@@ -726,9 +727,8 @@ impl OwnedSourceScan {
             crate::local_resource_diagnostics::jsonl::Scope::begin(source.api_slug());
         #[cfg(test)]
         let file_limit = trace_projection::requested_file_limit(file_limit);
-        let _select_window = state_v2::state_v2_growth_retention_active(&owned_index)
-            .then(|| state_v2::telemetry::Window::begin("select"))
-            .flatten();
+        // Every source: a prepare's nested selector stage.
+        let _select = stage_memory::interval(stage_memory::Stage::Select);
         let file_limit = state_v2::collection_page_limit(&owned_index, file_limit);
 
         // Every source: a non-Claude page emits only its retained-cache events.
@@ -744,6 +744,7 @@ impl OwnedSourceScan {
             index
                 .withheld_memo
                 .retain_held(&index.claude_account_deferred_holds);
+            index.claude_request_census.record_stage_hashes();
         }
         index.activate_quarantine_witness(source);
         let backfill_window_days = effective_backfill_window_days(requested_backfill_window_days);
@@ -757,6 +758,7 @@ impl OwnedSourceScan {
                 },
             );
             metadata.scope_created_thread_census(index, roots);
+            metadata.record_stage_fields();
             metadata
         } else {
             CodexTitleMetadata::default()
@@ -1129,6 +1131,11 @@ impl OwnedSourceScan {
         }
         let page_file_limit_hit = file_limit > 0 && pending_paths.len() >= file_limit;
         if source == SnapshotSource::Codex {
+            // The Codex adapter's roster: the rollouts this selection chose from.
+            stage_memory::adapter_count(
+                "codex_rollout_paths",
+                traversal.codex_rollout_paths.len() as u64,
+            );
             // The same selection, read census members first. The
             // reserved census member and every other first read are charged
             // to the page's singleton budget before any re-read (a watcher
@@ -1257,6 +1264,7 @@ impl OwnedSourceScan {
         ] {
             page_selection(source.api_slug(), event, amount as u64);
         }
+        stage_memory::gauge(Gauge::SelectedFiles, pending_paths.len() as u64);
         index.resume_census_window_end = Some(census_window_end.clone());
         let mut census = ScanCensus {
             causes,

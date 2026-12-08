@@ -1,6 +1,6 @@
 //! Verify that the saved-row fixtures exercise the old reader and evidence fold.
 use super::super::super::money_equivalence_tests::witness_upgrade_fixtures::{
-    growth_store, legacy_store, GROWTH_ROWS, LEGACY_OWNER, LEGACY_ROWS,
+    growth_store, legacy_store, listed_corpus, GROWTH_ROWS, LEGACY_OWNER, LEGACY_ROWS, LISTED_ROWS,
 };
 use super::super::super::*;
 use crate::claude_local_otel::{
@@ -25,6 +25,33 @@ fn assert_hydrated_witnesses(index: &ScanIndex, rows: &[(&str, &str)]) {
             serde_json::from_str::<Value>(json).unwrap()
         );
     }
+}
+
+#[test]
+fn listed_witness_matches_transcript_and_sidecars() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    with_e2(|| {
+        let c = listed_corpus("listed-witness-baseline");
+        let page = c.raw(
+            &E2ScanFixture::default(),
+            ScanIndex::default(),
+            100,
+            false,
+            &[],
+        );
+        assert!(!e2::family_applies(&page.index, ROOT, None));
+        let mut computed = ScanIndex::default();
+        assert!(
+            computed.install_stored_claude_family_witness_from_support_for_test(
+                ROOT,
+                &page.scan.snapshots,
+                &c.support,
+            )
+        );
+        assert_hydrated_witnesses(&computed, LISTED_ROWS);
+    });
 }
 
 #[test]

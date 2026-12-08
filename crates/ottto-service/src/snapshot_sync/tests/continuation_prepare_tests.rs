@@ -139,6 +139,7 @@ impl ContinuationFixture {
             receipt_window_days: 30,
             cache_observations_enabled: false,
             scan_agent_status_collection: Some(std::sync::Arc::new(AgentStatusCollection {
+                codex_status_counts: None,
                 snapshots: vec![status.clone()],
                 source_health_snapshot: status,
                 codex_scan_homes: vec![],
@@ -168,6 +169,7 @@ impl ContinuationFixture {
             backfill_state: Default::default(),
             backfill_pending: false,
             scan: None,
+            state_v2_pass: Default::default(),
             walk_idle_pass: None,
         }
     }
@@ -240,6 +242,7 @@ pub(super) fn continuation_realistic_preparation_for_test() -> SourcePreparation
     let mut preparation = fixture.preparation(true);
     let status = test_agent_status(SourceKind::Codex);
     preparation.scan_agent_status_collection = Some(std::sync::Arc::new(AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![status.clone(); 1_000],
         source_health_snapshot: status,
         codex_scan_homes: (0..5)

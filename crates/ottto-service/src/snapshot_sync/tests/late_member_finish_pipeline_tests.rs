@@ -181,6 +181,7 @@ impl LateMemberPipeline {
         before_finish: impl FnOnce(&ScanIndex, &SourceScanResult),
     ) -> (Vec<serde_json::Value>, PathBuf) {
         let collection = || AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
             source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
             codex_scan_homes: Vec::new(),

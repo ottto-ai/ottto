@@ -2,6 +2,7 @@
 use super::*;
 use anyhow::{ensure, Context};
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 pub(super) const MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
@@ -85,17 +86,36 @@ pub(super) fn expand_frame(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
         decoder.window_log_max(cap.next_power_of_two().ilog2().clamp(10, 26))?;
         let mut out = Vec::new();
         decoder.take(cap + 1).read_to_end(&mut out)?;
+        super::telemetry::decoder_context(|| context.sizeof());
         ensure!(out.len() as u64 <= cap, "state_v2_value_admission");
         Ok(out)
     })
 }
 pub(super) fn expand(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
+    Ok(expand_borrowed(bytes, cap)?.into_owned())
+}
+/// `expand`, borrowing a plain value instead of copying it.
+fn expand_borrowed(bytes: &[u8], cap: u64) -> Result<Cow<'_, [u8]>> {
     let json = if bytes.starts_with(MAGIC) {
-        expand_frame(bytes, cap)?
+        Cow::Owned(expand_frame(bytes, cap)?)
     } else {
         ensure!(bytes.len() as u64 <= cap, "state_v2_value_admission");
-        bytes.to_vec()
+        Cow::Borrowed(bytes)
     };
+    json_start(&json)?;
+    Ok(json)
+}
+/// `expand`, consuming the stored bytes: a plain value moves, and a frame's
+/// stored bytes are released as soon as it is expanded.
+pub(super) fn expand_owned(bytes: Vec<u8>, cap: u64) -> Result<Vec<u8>> {
+    if bytes.starts_with(MAGIC) {
+        return expand(&bytes, cap);
+    }
+    ensure!(bytes.len() as u64 <= cap, "state_v2_value_admission");
+    json_start(&bytes)?;
+    Ok(bytes)
+}
+fn json_start(json: &[u8]) -> Result<()> {
     ensure!(
         matches!(
             json.iter().copied().find(|b| !b.is_ascii_whitespace()),
@@ -103,7 +123,7 @@ pub(super) fn expand(bytes: &[u8], cap: u64) -> Result<Vec<u8>> {
         ),
         "state_v2_value_codec"
     );
-    Ok(json)
+    Ok(())
 }
 pub(super) fn digest(json: &[u8]) -> [u8; 16] {
     use sha2::Digest;
@@ -114,31 +134,53 @@ pub(super) fn digest(json: &[u8]) -> [u8; 16] {
 /// Physical storage also holds opaque raw holds and binary Tail values; only
 /// other rows' zstd frames expand.
 pub(super) fn stored_digest(key: &RowKey, version: u32, bytes: &[u8]) -> Result<[u8; 16]> {
+    Ok(verified_digest(key, version, bytes)?.0)
+}
+/// `stored_digest`, also returning the expansion it hashed, if any: exactly
+/// `expand(bytes, value_cap(key))`, so a reader can decode it without a
+/// second expansion.
+pub(super) fn verified_digest(
+    key: &RowKey,
+    version: u32,
+    bytes: &[u8],
+) -> Result<([u8; 16], Option<Vec<u8>>)> {
     use sha2::Digest;
     let mut h = value_digest_start(version);
     let opaque = matches!(key,RowKey::Record{kind,..} if kind.name().starts_with("raw_hold."))
         || tail::owned(key);
-    if !matches!(key, RowKey::Meta(_)) && !opaque && bytes.starts_with(MAGIC) {
-        h.update(expand(bytes, value_cap(key))?);
+    let expanded = if !matches!(key, RowKey::Meta(_)) && !opaque && bytes.starts_with(MAGIC) {
+        let json = expand(bytes, value_cap(key))?;
+        h.update(&json);
+        Some(json)
     } else {
         h.update(bytes);
-    }
-    Ok(integrity(h))
+        None
+    };
+    Ok((integrity(h), expanded))
 }
 pub(super) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8], cap: u64) -> Result<T> {
-    Ok(exact_json(&expand(bytes, cap)?)?.0)
+    Ok(exact_json(expand_borrowed(bytes, cap)?)?.0)
 }
 /// `strict_json` plus value equality, sharing one parse of each side. Also
 /// returns the value's compact serialization, which the equality check proved.
-pub(super) fn exact_json<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<(T, Vec<u8>)> {
-    let (value, observed, original, retired) = guarded::<T>(json)?;
-    let canonical = serde_json::to_vec(&value)?;
+/// An owned input is released before that re-encode, unless a dropped retired
+/// leaf makes it the returned seed.
+pub(super) fn exact_json<T: DeserializeOwned + Serialize>(
+    json: Cow<'_, [u8]>,
+) -> Result<(T, Vec<u8>)> {
+    let (value, observed, original, retired) = guarded::<T>(&json)?;
+    let len = json.len();
+    // A dropped retired leaf leaves the stored row unlike the value; commit the
+    // seed to the stored bytes so the next save rewrites the row without it.
+    let seed = retired.then_some(json);
+    // Same bytes as `serde_json::to_vec`. Sized from the input, which a
+    // canonical value rarely exceeds, so it does not grow by doubling.
+    let mut canonical = Vec::with_capacity(len);
+    serde_json::to_writer(&mut canonical, &value)?;
     let restored: serde_json::Value = serde_json::from_slice(&canonical)?;
     key_coverage(&original, &restored, &observed, &mut Vec::new())?;
     ensure!(original == restored, "state_v2_noncanonical_value");
-    // A dropped retired leaf leaves the stored row unlike the value; commit the
-    // seed to the stored bytes so the next save rewrites the row without it.
-    Ok((value, if retired { json.to_vec() } else { canonical }))
+    Ok((value, seed.map_or(canonical, Cow::into_owned)))
 }
 /// Existing v1 deserializers include opaque RawValue and flatten boundaries.
 /// Validate the consumed key coverage too, so those boundaries cannot hide an
@@ -409,6 +451,23 @@ mod tests {
         let mut window = MAGIC.to_vec();
         window.extend_from_slice(&[0, 0x80, 11, 0, 0, 0]);
         assert!(expand_frame(&window, CAP).is_err());
+        // The same window with a declared content size (1024 bytes, one RLE
+        // block): output room for the whole frame must not skip the window
+        // check, so it refuses with zstd's window error too.
+        let mut known = MAGIC.to_vec();
+        known.extend_from_slice(&[0x80, 0x80, 0, 4, 0, 0, 3, 0x20, 0, 0]);
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&known)
+                .ok()
+                .flatten(),
+            Some(1024)
+        );
+        for frame in [&window, &known] {
+            assert!(expand_frame(frame, CAP)
+                .unwrap_err()
+                .to_string()
+                .contains("Frame requires too much memory for decoding"));
+        }
         assert_eq!(
             expand_frame(&encoded, CAP).unwrap(),
             raw,
@@ -429,7 +488,8 @@ mod tests {
         }
         assert!(strict_json::<Parent>(br#"{"child":{"count":0,"owed":true}}"#).is_err());
         assert!(strict_json::<Parent>(br#"{"child":{"count":0}}"#).is_ok());
-        let error = exact_json::<Parent>(br#"{"child":{"count":0,"owed":true}}"#).err();
+        let error =
+            exact_json::<Parent>(Cow::Borrowed(br#"{"child":{"count":0,"owed":true}}"#)).err();
         assert!(error
             .unwrap()
             .to_string()
@@ -441,7 +501,7 @@ mod tests {
             maybe: Option<u64>,
         }
         assert!(strict_json::<Sparse>(br#"{"maybe":null}"#).is_ok());
-        let error = exact_json::<Sparse>(br#"{"maybe":null}"#).err();
+        let error = exact_json::<Sparse>(Cow::Borrowed(br#"{"maybe":null}"#)).err();
         assert_eq!(error.unwrap().to_string(), "state_v2_noncanonical_value");
         assert!(strict_json::<ScanIndex>(
             br#"{"schema_version":2,"files":{},"claude_request_census":{"~lost":{}}}"#
@@ -469,14 +529,14 @@ mod tests {
         row["counts"]["listing_owed_pace_evicted"] = 3.into();
         row["counts"]["caps"] = serde_json::json!({"inventory_hold_keys_discarded": 4});
         let old = serde_json::to_vec(&row).unwrap();
-        let (loaded, seed) = exact_json::<Option<Checkpoint>>(&old).unwrap();
+        let (loaded, seed) = exact_json::<Option<Checkpoint>>(Cow::Borrowed(&old)).unwrap();
         let reencoded = serde_json::to_vec(&loaded).unwrap();
         assert_eq!(reencoded, serde_json::to_vec(&current).unwrap());
         assert_eq!(seed, old);
         assert!(strict_json::<Option<Checkpoint>>(&old).is_ok());
         row["counts"]["caps"]["price_trace_row_limit_hits"] = 5.into();
         let old = serde_json::to_vec(&row).unwrap();
-        let (loaded, _) = exact_json::<Option<Checkpoint>>(&old).unwrap();
+        let (loaded, _) = exact_json::<Option<Checkpoint>>(Cow::Borrowed(&old)).unwrap();
         let caps = &serde_json::to_value(&loaded).unwrap()["counts"]["caps"];
         assert_eq!(caps, &serde_json::json!({"price_trace_row_limit_hits": 5}));
     }
@@ -491,14 +551,14 @@ mod tests {
         let mut row = serde_json::to_value(&current).unwrap();
         row["evidence_owed"] = true.into();
         let old = serde_json::to_vec(&row).unwrap();
-        let (loaded, seed) = exact_json::<Row>(&old).unwrap();
+        let (loaded, seed) = exact_json::<Row>(Cow::Borrowed(&old)).unwrap();
         assert_eq!(
             serde_json::to_vec(&loaded).unwrap(),
             serde_json::to_vec(&current).unwrap()
         );
         assert_eq!(seed, old);
         row["future_unknown"] = 1.into();
-        assert!(exact_json::<Row>(&serde_json::to_vec(&row).unwrap()).is_err());
+        assert!(exact_json::<Row>(Cow::Borrowed(&serde_json::to_vec(&row).unwrap())).is_err());
     }
     /// [format] An identity row the removed retained-identity arm stored with
     /// `accepted.proved` and `accepted.missing` loads without them and seeds
@@ -513,19 +573,19 @@ mod tests {
             r#"{{"progress_generation":7,"accepted":{{"key_epoch":"{}","starts":[1788256800],"shares":[],"incomplete":false}}}}"#,
             "a".repeat(64)
         );
-        let (loaded, canonical) = exact_json::<Row>(current.as_bytes()).unwrap();
+        let (loaded, canonical) = exact_json::<Row>(Cow::Borrowed(current.as_bytes())).unwrap();
         assert_eq!(canonical, current.as_bytes());
         assert_eq!(serde_json::to_vec(&loaded).unwrap(), current.as_bytes());
         let mut row: serde_json::Value = serde_json::from_str(&current).unwrap();
         row["accepted"]["proved"] = format!("v2:{}", "A".repeat(100)).into();
         row["accepted"]["missing"] = serde_json::json!([1_788_256_800_i64]);
         let old = serde_json::to_vec(&row).unwrap();
-        let (loaded, seed) = exact_json::<Row>(&old).unwrap();
+        let (loaded, seed) = exact_json::<Row>(Cow::Borrowed(&old)).unwrap();
         assert_eq!(serde_json::to_vec(&loaded).unwrap(), current.as_bytes());
         assert_eq!(seed, old);
         assert!(strict_json::<Row>(&old).is_ok());
         row["accepted"]["future_unknown"] = 1.into();
-        assert!(exact_json::<Row>(&serde_json::to_vec(&row).unwrap()).is_err());
+        assert!(exact_json::<Row>(Cow::Borrowed(&serde_json::to_vec(&row).unwrap())).is_err());
     }
     /// [behaviour] Rows an older build wrote with the residue blocked ids the
     /// Codex state-only fallback kept load, re-encode without them (an emptied
@@ -539,7 +599,7 @@ mod tests {
         let mut row = serde_json::to_value(&current).unwrap();
         row["residue"] = serde_json::json!({"blocked_session_ids": ["session-a"]});
         let old = serde_json::to_vec(&row).unwrap();
-        let (loaded, seed) = exact_json::<Option<Checkpoint>>(&old).unwrap();
+        let (loaded, seed) = exact_json::<Option<Checkpoint>>(Cow::Borrowed(&old)).unwrap();
         assert_eq!(
             serde_json::to_vec(&loaded).unwrap(),
             serde_json::to_vec(&current).unwrap()
@@ -552,12 +612,12 @@ mod tests {
         let mut row = serde_json::to_value(&witness).unwrap();
         row["codex_state_only_blocked_session_ids"] = serde_json::json!(["session-a"]);
         let old = serde_json::to_vec(&row).unwrap();
-        let (loaded, seed) = exact_json::<Option<Witness>>(&old).unwrap();
+        let (loaded, seed) = exact_json::<Option<Witness>>(Cow::Borrowed(&old)).unwrap();
         assert_eq!(loaded, witness);
         assert_eq!(seed, old);
         row["future_unknown"] = 1.into();
         let old = serde_json::to_vec(&row).unwrap();
-        assert!(exact_json::<Option<Witness>>(&old).is_err());
+        assert!(exact_json::<Option<Witness>>(Cow::Borrowed(&old)).is_err());
     }
     /// [format] guard keeps u128 and intentional zero presence.
     #[test]

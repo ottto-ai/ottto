@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod handoff;
+#[cfg(target_os = "macos")]
 use crate::control::{handle_request_json_with_peer, LocalClientPeer};
 use crate::LocalDaemon;
 #[cfg(target_os = "macos")]
@@ -20,6 +22,10 @@ unsafe extern "C" {
         mach_service: *const c_char,
         handler: extern "C" fn(*const c_char, libc::pid_t, libc::uid_t, *mut c_void) -> *mut c_char,
         context: *mut c_void,
+        app_requirement: *const c_char,
+        scope: *const c_char,
+        check_path: extern "C" fn(*const c_char) -> bool,
+        process: extern "C" fn(*const c_char, usize, *mut c_void, *mut c_void) -> *mut c_char,
     ) -> c_int;
 }
 
@@ -109,10 +115,30 @@ extern "C" fn signer_connection_closed(connection_id: u64, _context: *mut c_void
 }
 
 #[cfg(target_os = "macos")]
-pub fn serve_xpc_mach_service(mach_service: &str, daemon: LocalDaemon) -> Result<()> {
+pub fn serve_xpc_mach_service(
+    mach_service: &str,
+    daemon: LocalDaemon,
+    locked_state: &crate::locked_state_dir::LockedStateDir,
+) -> Result<()> {
     let mach_service = CString::new(mach_service).context("Mach service name contains NUL")?;
     let context = Box::into_raw(Box::new(daemon)) as *mut c_void;
-    let rc = unsafe { ottto_xpc_serve(mach_service.as_ptr(), handle_xpc_request, context) };
+    let requirement = crate::control::cloud_connect::signer_peer_requirement()
+        .ok()
+        .and_then(|text| CString::new(text).ok());
+    let scope = handoff::scope(locked_state.dir()).and_then(|text| CString::new(text).ok());
+    let rc = unsafe {
+        ottto_xpc_serve(
+            mach_service.as_ptr(),
+            handle_xpc_request,
+            context,
+            requirement
+                .as_ref()
+                .map_or(std::ptr::null(), |s| s.as_ptr()),
+            scope.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            handoff::check_path,
+            handoff::process,
+        )
+    };
 
     // dispatch_main() never returns during normal service operation. If the C shim
     // does return, reclaim the daemon context and report the failure.
@@ -271,7 +297,7 @@ mod tests {
         assert_eq!(response.error.expect("error").message, "XPC request failed");
     }
 
-    fn daemon() -> LocalDaemon {
+    pub(crate) fn daemon() -> LocalDaemon {
         LocalDaemon::new(
             MachineIdentity {
                 machine_id: "machine_test".to_string(),
@@ -288,4 +314,14 @@ mod tests {
             "2026-05-05T09:20:00Z",
         )
     }
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use tests::daemon as fixture_daemon;
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn test_exchange(
+    daemon: &LocalDaemon,
+    command: ottto_protocol::LocalControlCommand,
+) -> ottto_protocol::LocalControlResponse {
+    handoff::test_exchange(daemon, command)
 }

@@ -24,6 +24,17 @@ pub(in super::super::super) const GROWTH_ROWS: &[(&str, &str)] = &[
     ),
 ];
 
+// The same r1 evidence, with the native occurrence pinned for exclusive placement.
+pub(in super::super::super) const LISTED_ROWS: &[(&str, &str)] = &[(
+    ROOT,
+    r#"{
+        "evidence_fingerprint": "f907f9a3f9b6cd520a18276277cc836a9053ce50f10b99b80238e73c621cb594",
+        "member_request_id_fingerprints": {"1338a80a-f36e-4cbc-a5bb-50fc66430ba5": "5f7bb1c960ae51a50e8c5355a0941f130386339dc9cf9d4685d6405a0af53a1d"},
+        "member_occurrence_fingerprints": {"1338a80a-f36e-4cbc-a5bb-50fc66430ba5": "d6b1e53de24584a130a443976299214cdced2a1b31c1803f8584d615335f5aa7"},
+        "assigned_request_id_fingerprints": {"1338a80a-f36e-4cbc-a5bb-50fc66430ba5": "5f7bb1c960ae51a50e8c5355a0941f130386339dc9cf9d4685d6405a0af53a1d"}
+    }"#,
+)];
+
 // The root kept r2 for itself and excluded r1, which the sidecar-only
 // owner assigned to its own root. The mapper interns the excluded hash set.
 pub(in super::super::super) const LEGACY_ROWS: &[(&str, &str)] = &[(
@@ -66,12 +77,35 @@ pub(in super::super::super) fn legacy_store(name: &str) -> (Corpus, E2ScanFixtur
         &[api_for(LEGACY_OWNER, "r1", 10, 100)],
         &[trace_for(LEGACY_OWNER, "r1", "")],
     );
+    cold_store(c, LEGACY_ROWS)
+}
+
+pub(in super::super::super) fn listed_corpus(name: &str) -> Corpus {
+    let (c, _) = claude_corpus(name);
+    crate::snapshots::e2_pipeline_scan_fixture::write_exclusions(&c.support, &[ROOT]);
+    c.evidence(&[api("r1", 10, 100)], &[trace("r1", "")]);
+    c
+}
+
+fn cold_store(c: Corpus, rows: &[(&str, &str)]) -> (Corpus, E2ScanFixture, ScanIndex) {
     let mut disk = Disk::new(&c);
     let prior = ScanIndex::load(disk.path(SnapshotSource::ClaudeCode)).unwrap();
-    seed_published_rows_for_test(&prior, "proof.usage", LEGACY_ROWS);
+    seed_published_rows_for_test(&prior, "proof.usage", rows);
     let prior = cold_restart(prior);
     let restart = disk.owner(SnapshotSource::ClaudeCode);
     (c, restart, prior)
+}
+
+fn single_page_upload(c: &Corpus, restart: &E2ScanFixture, prior: ScanIndex) -> ReceiptBody {
+    save_inputs(c);
+    let mut page = c.raw(restart, prior, 100, true, &[]);
+    page.enrich(c);
+    page.finish();
+    let items = page.scan.snapshots;
+    let (result, wire, _) = upload(&items, &mut e2_progress(), ack);
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert!(!wire.is_empty());
+    ReceiptBody::new(canonical(&wire), SnapshotSource::ClaudeCode, items)
 }
 
 #[test]
@@ -109,23 +143,49 @@ fn claude_witness_legacy_owner_root() {
     }
     with_e2(|| {
         let (c, restart, prior) = legacy_store(name);
-        save_inputs(&c);
-        let mut page = c.raw(&restart, prior, 100, true, &[]);
-        page.enrich(&c);
-        page.finish();
-        assert!(page.scan.snapshots.iter().any(|item| {
+        let body = single_page_upload(&c, &restart, prior);
+        assert!(body.items.iter().any(|item| {
             item.source_session_id == ROOT && item.request_count > 0 && item.input_tokens > 0
         }));
-        let (result, wire, _) = upload(&page.scan.snapshots, &mut e2_progress(), ack);
-        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-        assert!(!wire.is_empty());
-        receipt(
-            name,
-            &[ReceiptBody::new(
-                canonical(&wire),
-                SnapshotSource::ClaudeCode,
-                page.scan.snapshots,
-            )],
+        receipt(name, &[body]);
+    });
+}
+
+#[test]
+fn claude_listed_witness_placement() {
+    let name = "claude_listed_witness_placement";
+    if !supported(name) {
+        return;
+    }
+    with_e2(|| {
+        let (c, restart, prior) = cold_store(listed_corpus(name), LISTED_ROWS);
+        let body = single_page_upload(&c, &restart, prior);
+        let [item] = body.items.as_slice() else {
+            panic!("expected exactly one ROOT snapshot");
+        };
+        assert_eq!(item.source_session_id, ROOT);
+        assert_eq!(
+            item.usage_accounting_contract.as_deref(),
+            Some("session_exclusive_reported_usage:v1")
         );
+        assert_eq!(
+            item.cost
+                .as_ref()
+                .and_then(|cost| cost.total_cost_usd.as_deref()),
+            Some("0.0001")
+        );
+        assert_eq!(
+            (item.request_count, item.input_tokens, item.output_tokens),
+            (1, 10, 10)
+        );
+        assert_eq!(
+            (
+                item.cache_read_tokens,
+                item.cache_creation_5m_tokens,
+                item.cache_creation_1h_tokens
+            ),
+            (3, 5, 2)
+        );
+        receipt(name, &[body]);
     });
 }

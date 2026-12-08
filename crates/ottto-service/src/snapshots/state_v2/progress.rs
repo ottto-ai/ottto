@@ -181,6 +181,7 @@ fn read_ledger_rows<L: DeserializeOwned>(
         "state_v2_progress_ledger_chunks"
     );
     let text: String = chunks.into_values().collect();
+    telemetry::ledger_read(text.len());
     Ok(Some(serde_json::from_str(&text)?))
 }
 

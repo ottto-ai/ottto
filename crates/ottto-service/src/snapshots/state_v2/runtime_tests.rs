@@ -2648,7 +2648,7 @@ fn malformed_accepted_request_rows_refuse_the_native_store() {
             "fingerprint": "a".repeat(64), "body_witness": "b".repeat(64),
             "rows": [[location, hashes]],
         });
-        assert!(codec::exact_json::<SlotRows>(&serde_json::to_vec(&raw).unwrap()).is_err());
+        assert!(codec::exact_json::<SlotRows>(serde_json::to_vec(&raw).unwrap().into()).is_err());
     }
     let f = Fixture::new();
     f.published();

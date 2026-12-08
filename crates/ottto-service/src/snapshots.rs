@@ -1579,6 +1579,14 @@ use session_facts::display_title::{
 
 mod scan;
 
+/// A workspace's repository identity through the snapshot path's bounded
+/// cache (labels on), for the memory inventory's store binding.
+pub(crate) fn repository_identity_cached(
+    workspace: &Path,
+) -> crate::context_footprint::RepositoryIdentity {
+    scan::accumulator::cached_repository_identity(workspace)
+}
+
 /// Rest-heap diagnostics: cached repository identities, or None while busy.
 pub(crate) fn repository_identity_entries() -> Option<usize> {
     scan::accumulator::repository_identity_entries()
@@ -2342,9 +2350,8 @@ pub(crate) fn state_v2_prepare_observed() {
 pub(crate) fn state_v2_finish_window() -> Option<impl Drop> {
     state_v2::telemetry::Window::begin("finish")
 }
-pub(crate) fn state_v2_post_pass_observed() {
-    state_v2::telemetry::plateau();
-}
+/// The one owner of a source's state-v2 pass on this thread.
+pub(crate) use state_v2::telemetry::StateV2Pass;
 
 pub(crate) fn state_v2_custody_published(path: &Path) -> Result<bool> {
     state_v2::published(path)

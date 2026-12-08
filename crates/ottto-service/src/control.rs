@@ -189,12 +189,15 @@ use toml_edit::DocumentMut;
 use toml_edit::Item;
 
 mod accounts;
+pub(crate) mod app_work;
 mod auth;
 mod backend_http;
 pub mod cloud_connect;
 mod diagnostics;
 mod managed_config;
 mod peer;
+#[cfg(target_os = "macos")]
+pub(crate) use peer::trusted_companion_location;
 mod policy;
 mod protocol;
 mod setup;
@@ -731,6 +734,7 @@ use setup::claims::releasable_on_switch;
 use setup::claims::remember_revocation_receipt;
 use setup::claims::reoffer_registration_browser_claim;
 use setup::claims::require_identity_mutation_reservation;
+#[cfg(test)]
 use setup::claims::reserve_identity_mutation;
 #[cfg(test)]
 use setup::claims::reset_local_account_files;
@@ -795,6 +799,7 @@ use setup::scan::scan_setup_run_with_action_count;
 use setup::scan::scan_source;
 use setup::scan::set_source_marker;
 use setup::scan::setup_answer;
+#[cfg(test)]
 use setup::scan::setup_run;
 use setup::scan::setup_run_binding_matches;
 use setup::scan::source_collection;
@@ -975,6 +980,48 @@ pub fn handle_request_with_peer(
     request: LocalControlRequest,
     peer: Option<LocalClientPeer>,
 ) -> LocalControlResponse {
+    dispatch_control_request(daemon, request, None, |request| {
+        request_authorization(request, peer.as_ref())
+    })
+}
+
+/// Dispatch a verified app operation through the ordinary per-command policy.
+#[cfg(target_os = "macos")]
+pub(crate) fn handle_app_handoff(
+    daemon: &LocalDaemon,
+    request: LocalControlRequest,
+    work: &dyn app_work::AppWork,
+) -> LocalControlResponse {
+    if request.client_kind != Some(LocalClientKind::CompanionApp)
+        || request.token.is_some()
+        || !matches!(
+            request.command,
+            LocalControlCommand::Setup { .. } | LocalControlCommand::SessionLaunchPrepare { .. }
+        )
+    {
+        return LocalControlResponse {
+            request_id: request.request_id,
+            ok: false,
+            payload: None,
+            error: Some(CliError {
+                code: CliErrorCode::PermissionDenied,
+                message: "Operation unavailable on this connection".into(),
+                retryable: false,
+                details: Default::default(),
+            }),
+        };
+    }
+    dispatch_control_request(daemon, request, Some(work), |_| {
+        RequestAuthorization::TrustedCompanionApp
+    })
+}
+
+fn dispatch_control_request(
+    daemon: &LocalDaemon,
+    request: LocalControlRequest,
+    work: Option<&dyn app_work::AppWork>,
+    authorize: impl FnOnce(&LocalControlRequest) -> RequestAuthorization,
+) -> LocalControlResponse {
     let request_id = request.request_id.clone();
     if let Err(message) =
         validate_local_control_protocol_version(request.protocol_version, &request.command)
@@ -991,7 +1038,7 @@ pub fn handle_request_with_peer(
             }),
         };
     }
-    let authorization = request_authorization(&request, peer.as_ref());
+    let authorization = authorize(&request);
     let cli_session_exec = request.client_kind == Some(LocalClientKind::Cli);
     let admitted = policy::admit(
         &policy::policy(&request.command),
@@ -1003,12 +1050,13 @@ pub fn handle_request_with_peer(
         let client_install_owner = request
             .client_install_owner
             .unwrap_or(InstallOwner::Unknown);
-        handle_command(
+        handle_command_with_work(
             daemon,
             authorization,
             request.command,
             client_install_owner,
             cli_session_exec,
+            work,
         )
     }) {
         Ok(payload) => LocalControlResponse {
@@ -1076,12 +1124,31 @@ fn require_session_launch_schema(version: u16) -> Result<(), LocalApiError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn handle_command(
     daemon: &LocalDaemon,
     authorization: RequestAuthorization,
     command: LocalControlCommand,
     client_install_owner: InstallOwner,
     cli_session_exec: bool,
+) -> Result<serde_json::Value, LocalApiError> {
+    handle_command_with_work(
+        daemon,
+        authorization,
+        command,
+        client_install_owner,
+        cli_session_exec,
+        None,
+    )
+}
+
+fn handle_command_with_work(
+    daemon: &LocalDaemon,
+    authorization: RequestAuthorization,
+    command: LocalControlCommand,
+    client_install_owner: InstallOwner,
+    cli_session_exec: bool,
+    work: Option<&dyn app_work::AppWork>,
 ) -> Result<serde_json::Value, LocalApiError> {
     #[cfg(test)]
     crate::test_effects::record(
@@ -1116,17 +1183,20 @@ fn handle_command(
             require_authorized_local_client(daemon, &authorization)?;
             require_session_launch_schema(schema_version)?;
             to_value(
-                daemon.session_launch.lock().or_state_poisoned()?.prepare(
-                    provider,
-                    &slot_id,
-                    &expected_account_identifier_hash,
-                    expected_organization_identifier_hash
-                        .as_deref()
-                        .unwrap_or(""),
-                    folder,
-                    preferred_ottto_cli_path(),
-                    &default_support_dir(),
-                ),
+                app_work::lock_before_work(&daemon.session_launch, work)?
+                    .or_state_poisoned()?
+                    .prepare(
+                        provider,
+                        &slot_id,
+                        &expected_account_identifier_hash,
+                        expected_organization_identifier_hash
+                            .as_deref()
+                            .unwrap_or(""),
+                        folder,
+                        preferred_ottto_cli_path(),
+                        &default_support_dir(),
+                        work,
+                    ),
             )
         }
         LocalControlCommand::SessionLaunchConsume {
@@ -1673,13 +1743,14 @@ fn handle_command(
             claim_code,
             setup_run_id,
             api_base_url,
-        } => setup_run(
+        } => setup::scan::setup_run_with_work(
             daemon,
             &authorization,
             sources,
             claim_code,
             setup_run_id,
             api_base_url,
+            work,
         ),
         LocalControlCommand::SetupAnswer {
             source,
@@ -1752,6 +1823,9 @@ fn handle_command(
             )
             .or_state_poisoned()?;
             crate::claude_local_otel::disable_appends_for_uninstall().or_state_poisoned()?;
+            // No memory inventory pass writes again, so none recreates the
+            // support folder removed below.
+            crate::context_footprint::fence_memory_inventory_for_uninstall(&default_support_dir());
             let mut result = execute_local_uninstall(&home, UninstallExecutionOptions::DAEMON);
             sweep_telemetry_keys_for_uninstall(&mut result);
             match &authorization {

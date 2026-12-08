@@ -1299,31 +1299,49 @@ fn page_on_worker(
     let Some(inputs) = page.inputs.as_mut() else {
         return WorkerEnd::Deferred;
     };
-    match run_continuation_scan(
+    let scan = run_continuation_scan(
         home,
         support_dir,
         cache,
         inputs,
         ordinary_equivalent,
         deadline,
-    ) {
-        Err(error) => WorkerEnd::Failed(error),
-        Ok(ContinuationScan::Refused(reason)) => WorkerEnd::Refused(reason.label()),
-        Ok(ContinuationScan::StepRefused) => WorkerEnd::Deferred,
-        Ok(ContinuationScan::Uncommitted { snapshots, .. }) if snapshots != 0 => {
-            WorkerEnd::Unexpected
-        }
-        Ok(ContinuationScan::Uncommitted {
-            ticket: Some(cursor),
-            ..
-        }) => {
+    );
+    match accepted_page(scan) {
+        Err(end) => end,
+        Ok(Some(cursor)) => {
             page.cursor = cursor;
             WorkerEnd::Paused(page)
         }
-        Ok(ContinuationScan::Uncommitted { ticket: None, .. }) => WorkerEnd::Stopped,
+        Ok(None) => WorkerEnd::Stopped,
     }
 }
 
+/// Classifies a page's scan. Only an accepted page (no snapshots before
+/// EOF) finishes its state-v2 pass with the completion row, and returns its
+/// next cursor if it paused; every other end drops the pass unreported.
+fn accepted_page(
+    scan: Result<ContinuationScan>,
+) -> std::result::Result<Option<crate::snapshots::CodexCursorTicket>, WorkerEnd> {
+    match scan {
+        Err(error) => Err(WorkerEnd::Failed(error)),
+        Ok(ContinuationScan::Refused(reason)) => Err(WorkerEnd::Refused(reason.label())),
+        Ok(ContinuationScan::StepRefused) => Err(WorkerEnd::Deferred),
+        Ok(ContinuationScan::Uncommitted { snapshots, .. }) if snapshots != 0 => {
+            Err(WorkerEnd::Unexpected)
+        }
+        Ok(ContinuationScan::Uncommitted {
+            ticket, state_v2, ..
+        }) => {
+            state_v2.finish_continuation_page();
+            Ok(ticket)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/continuation_page_pass.rs"]
+mod page_pass_tests;
 #[cfg(test)]
 #[path = "tests/continuation_tests.rs"]
 mod tests;
@@ -1502,6 +1520,9 @@ pub(super) fn continuation_upload_claim_needed(
     )
 }
 
+/// The one source a continuation page collects.
+const CONTINUATION_SOURCE: SnapshotSource = SnapshotSource::Codex;
+
 /// How a continuation page's scan ended, on the worker.
 pub(super) enum ContinuationScan {
     /// Refused before any transcript read: nothing was stepped or saved.
@@ -1510,10 +1531,12 @@ pub(super) enum ContinuationScan {
     StepRefused,
     /// Completed without committing its job. `ticket` is the byte-budget
     /// pause's new ticket; `snapshots` how many snapshots the page produced
-    /// (zero on every valid non-EOF end). Nothing was saved.
+    /// (zero on every valid non-EOF end). Nothing was saved. `state_v2` is
+    /// the page's pass, finished only if the page is accepted.
     Uncommitted {
         ticket: Option<crate::snapshots::CodexCursorTicket>,
         snapshots: usize,
+        state_v2: crate::snapshots::StateV2Pass,
     },
 }
 
@@ -1547,6 +1570,11 @@ pub(super) fn run_continuation_scan(
             ContinuationRefusal::EvidenceChanged,
         ));
     }
+    // The page's measurements are its source's, from prepare through its
+    // last step, in the page's own pass on this worker. Only an accepted
+    // page reports them (`accepted_page`); any other end drops them.
+    let _route = crate::local_resource_diagnostics::stage_memory::route(CONTINUATION_SOURCE);
+    let state_v2 = crate::snapshots::StateV2Pass::own(CONTINUATION_SOURCE);
     let mut preparation = match prepare_continuation_source(
         home,
         support_dir,
@@ -1582,6 +1610,7 @@ pub(super) fn run_continuation_scan(
                 return Ok(ContinuationScan::Uncommitted {
                     ticket: scan.continuation_ticket().cloned(),
                     snapshots: scan.snapshots.len(),
+                    state_v2,
                 });
             }
         }
@@ -1604,7 +1633,7 @@ pub(super) fn prepare_continuation_source(
     ordinary_equivalent: Option<Duration>,
     deadline: Instant,
 ) -> Result<std::result::Result<SourcePreparation, ContinuationRefusal>> {
-    let source = SnapshotSource::Codex;
+    let source = CONTINUATION_SOURCE;
     let scan_started_at = current_rfc3339();
     let checkpoint_namespace = inputs
         .attribution_context
@@ -1729,5 +1758,6 @@ pub(super) fn prepare_continuation_source(
         backfill_state,
         backfill_pending: false,
         scan: Some(scan),
+        state_v2_pass: Default::default(),
     }))
 }
