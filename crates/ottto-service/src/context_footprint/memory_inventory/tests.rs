@@ -1395,10 +1395,11 @@ fn forgetting_an_account_prunes_the_record_now_and_stops_the_pass() {
         .values()
         .all(|binding| binding.roots == vec![SLOT_A.to_string()]));
 
-    // Forgotten mid-pass (after the pass read the registry), with a change
-    // to send: no mint, no upload, no write; the binding is gone at once.
+    // Forgotten mid-pass (after the pass read the registry and scanned),
+    // with a change to send: no mint, no upload, no write; the binding is
+    // gone at once.
+    note(&memory, "b.md", "name: b");
     let forget = || -> BTreeMap<String, SystemTime> {
-        note(&memory, "b.md", "name: b");
         forget_root(&tree.support, SLOT_A);
         let pruned = Record::load(&record_path(&tree.support));
         assert!(pruned.bindings.is_empty(), "pruned at once");
