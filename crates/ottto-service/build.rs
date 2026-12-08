@@ -4,6 +4,8 @@ mod o200k_table;
 mod table_format;
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/xpc_control_channel.m");
+    println!("cargo:rerun-if-changed=src/xpc_control_channel.h");
     let compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let version = std::process::Command::new(compiler)
         .arg("--version")
@@ -59,6 +61,7 @@ fn main() {
             .flag("-fobjc-arc")
             .compile("ottto_legacy_service_shim");
         cc::Build::new()
+            .file("src/xpc_control_channel.m")
             .file("src/power_shim.m")
             .flag("-fobjc-arc")
             .compile("ottto_power_shim");

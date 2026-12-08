@@ -97,7 +97,14 @@ impl Drop for IdentityMutationReservation {
 
 pub(in crate::control) fn reserve_identity_mutation(
 ) -> Result<IdentityMutationReservation, LocalApiError> {
+    reserve_identity_mutation_for_app_work(None)
+}
+
+pub(super) fn reserve_identity_mutation_for_app_work(
+    work: Option<&dyn crate::control::app_work::AppWork>,
+) -> Result<IdentityMutationReservation, LocalApiError> {
     let _identity_lifecycle_lock = lock_setup_run_binding();
+    crate::control::app_work::check(work)?;
     reserve_identity_mutation_locked()
 }
 
