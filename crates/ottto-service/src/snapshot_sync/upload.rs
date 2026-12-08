@@ -1294,7 +1294,7 @@ pub(crate) fn preflight_snapshot_request<R>(
         |item| {
             item.session_start
                 .as_ref()
-                .is_some_and(|start| start.has_mcp_server_rows())
+                .is_some_and(|start| start.start_mcp_servers.is_some())
         },
         |item| {
             if item

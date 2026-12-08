@@ -2005,8 +2005,6 @@ impl SessionStartState {
         counted_sizes: Option<[Option<u64>; 3]>,
     ) -> Option<SnapshotSessionStart> {
         let matching_incomplete = self.file_matching_incomplete();
-        // The roster's own opening bound for Codex (`observe_codex_line`).
-        let codex_opening_closed = self.codex_requests > 0 || self.codex_input_closed();
         let parts = if method == CODEX_PARTS_METHOD {
             self.codex_parts()
         } else {
@@ -2189,7 +2187,7 @@ impl SessionStartState {
             (start.mcp_roster_rows, start.mcp_roster_changed) = roster.into_rows(
                 start.start_chars_mcp_schemas.is_some(),
                 start.start_chars_mcp_instructions,
-                codex_opening_closed,
+                start.start_chars_mcp_names,
             );
         }
         start.into_measured()

@@ -118,8 +118,9 @@ impl LocalRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalRosterRows {
     rows: Vec<LocalRow>,
-    /// Set only by `into_rows`: the roster read the opening's whole tool list
-    /// and never saturated, so no rows means no MCP server at start.
+    /// Set only by `into_rows`: request 1 was measured with no MCP content,
+    /// the roster read its tool list and never saturated, so no rows means
+    /// no MCP server at start.
     complete: bool,
 }
 
@@ -548,14 +549,14 @@ impl McpRoster {
     /// The local rows, and whether they differ from the stored fact this
     /// roster was decoded from. A roster read from byte zero has no stored
     /// fact to compare, so it reports no change. The rows are complete when
-    /// the opening's whole tool list was read: request 1's measured shape
-    /// (Claude), or a world-state tool section once the Codex opening
-    /// closed (`codex_opening_closed`).
+    /// request 1's measured parts hold no MCP names or instructions and the
+    /// roster read its tool list: the measured shape (Claude) or a
+    /// world-state tool section (Codex).
     pub(super) fn into_rows(
         self,
         full_measured: bool,
         instructions_total: Option<u64>,
-        codex_opening_closed: bool,
+        names_total: Option<u64>,
     ) -> (LocalRosterRows, bool) {
         let changed = !self.rows.rows.is_empty()
             && self
@@ -567,8 +568,10 @@ impl McpRoster {
             world_tools,
             ..
         } = self;
-        rows.complete =
-            !names_saturated && (full_measured || (world_tools && codex_opening_closed));
+        rows.complete = !names_saturated
+            && names_total == Some(0)
+            && instructions_total == Some(0)
+            && (full_measured || world_tools);
         let attributed = rows
             .rows
             .iter()
@@ -848,13 +851,6 @@ impl SnapshotSessionStart {
                 self.start_mcp_servers_method.is_some() || self.start_mcp_servers.is_some();
             self.clear_mcp_servers() && (local_present || wire_present)
         }
-    }
-
-    /// Whether this block carries server rows (an empty recorded list has none).
-    pub(crate) fn has_mcp_server_rows(&self) -> bool {
-        self.start_mcp_servers
-            .as_ref()
-            .is_some_and(|rows| !rows.is_empty())
     }
 
     /// Returns true when this block has no other contents left.

@@ -364,10 +364,11 @@ The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
 when Readable labels is off. The method and the list travel together. An empty
-list means the roster read the opening's whole tool list (request 1's measured
-shape for Claude Code, a world-state tool section once the Codex opening
-closed), never overflowed, and found no MCP server. Otherwise an empty roster
-sends neither key. Under item-size pressure an oversize item
+list means request 1 was measured with no MCP tool names or instructions, the
+roster read its tool list (the measured request shape for Claude Code, a
+world-state tool section for Codex), never overflowed, and found no MCP server.
+Otherwise an empty roster sends neither key. Item-size shedding drops the empty
+pair like any roster. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and

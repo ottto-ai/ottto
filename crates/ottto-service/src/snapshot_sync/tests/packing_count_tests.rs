@@ -687,7 +687,7 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     let has_roster = |item: &SnapshotItem| {
         item.session_start
             .as_ref()
-            .is_some_and(|start| start.has_mcp_server_rows())
+            .is_some_and(|start| start.start_mcp_servers.is_some())
     };
     // The cache fixture body with positions, a roster and (if `tokens`) a
     // token reason, padded so that `strip` of it is `target` wire bytes.
@@ -761,6 +761,23 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     let (sent, rosters) = shed(&item);
     let (sent, positions) = sent.unwrap();
     assert!(!has_roster(&sent));
+    assert_eq!(start_token_reason(&sent), Some("request1_unproven"));
+    assert!(has_counted_request_positions(&sent));
+    assert_eq!((positions, rosters), (0, 1));
+    unchanged(&sent, &item);
+
+    // A recorded-empty roster (the method beside `[]`) sheds the same way.
+    let mut item = body(true, no_roster, cap);
+    item.session_start
+        .as_deref_mut()
+        .unwrap()
+        .start_mcp_servers = Some(Vec::new());
+    assert!(size(&item) > cap, "the empty pair crosses the cap");
+    let (sent, rosters) = shed(&item);
+    let (sent, positions) = sent.unwrap();
+    assert!(sent.session_start.as_ref().is_some_and(|start| {
+        start.start_mcp_servers.is_none() && start.start_mcp_servers_method.is_none()
+    }));
     assert_eq!(start_token_reason(&sent), Some("request1_unproven"));
     assert!(has_counted_request_positions(&sent));
     assert_eq!((positions, rosters), (0, 1));

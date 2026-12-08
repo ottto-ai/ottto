@@ -575,9 +575,10 @@ fn complete_roster_without_servers_sends_method_and_empty_list() {
     assert!(sent_bytes(removed, true, true).ends_with(RECORDED_EMPTY));
 }
 
-/// [behaviour] Without proof that the roster read the whole opening, an empty
+/// [behaviour] Without proof that request 1 held no MCP content, an empty
 /// roster sends neither key: roster not enabled (an older build's file),
-/// opening not finished, tool list never read, saturated, or labels off.
+/// request 1 not measured, MCP names or instructions the roster has no row
+/// for, tool list never read, saturated, or labels off.
 #[test]
 fn incomplete_or_hidden_empty_roster_sends_neither_key() {
     // Not enabled: a file whose stored state predates the roster.
@@ -599,6 +600,47 @@ fn incomplete_or_hidden_empty_roster_sends_neither_key() {
     unshaped.observe_claude_line(&json!({"type":"user"}), 1, None);
     assert!(no_roster_keys(&sent_bytes(unshaped, false, true)));
 
+    // Claude: request 1 measured with an MCP tool addition or an MCP
+    // instruction section, but no roster row for it.
+    let mut addition = new_state();
+    observe_system(&mut addition, "System");
+    addition.observe_claude_line(
+        &json!({"type":"api-request-blob","hash":"adds","message":{"role":"user",
+            "content":[{"type":"tool_addition","tool":{"name":"mcp__docs__fetch"}}]}}),
+        0,
+        None,
+    );
+    addition.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    addition.observe_claude_line(
+        &json!({"type":"api-request", "shapeHash":"opening", "tail":["system","adds"]}),
+        0,
+        None,
+    );
+    let sent = sent_bytes(addition, false, true);
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    assert!(!sent.contains(r#""start_chars_mcp_names":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+    let mut section = new_state();
+    observe_system(
+        &mut section,
+        "# MCP Server Instructions\n\n## docs\nUse the search tool.",
+    );
+    section.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    section.observe_claude_line(&closing_request(), 0, None);
+    let sent = sent_bytes(section, false, true);
+    assert!(!sent.contains(r#""start_chars_mcp_instructions":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+
+    // Codex: the opening advertised a namespace, and the first tool section
+    // arrived after the opening without it.
+    let mut late = new_state();
+    codex_block(
+        &mut late,
+        "<tools>\nDeferred tool namespaces:\n- mcp__docs: Docs.\n</tools>",
+    );
+    close_codex(&mut late);
+    world(&mut late, true, json!({"shell":"Run a command."}));
+    assert!(no_roster_keys(&sent_bytes(late, true, true)));
     // Codex: the tool section was read but the opening is still open.
     let mut codex_open = new_state();
     world(&mut codex_open, true, json!({"shell":"Run a command."}));
@@ -628,17 +670,18 @@ fn incomplete_or_hidden_empty_roster_sends_neither_key() {
     let sent = serde_json::to_string(&start).unwrap();
     assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
     assert!(no_roster_keys(&sent), "{sent}");
-    // Labels off never leaves an empty block behind: it is dropped whole
-    // exactly when nothing else is left.
+    // A complete roster always sits beside measured parts, so labels off
+    // keeps the block and only drops the pair.
     let mut codex = new_state();
     world(&mut codex, true, json!({}));
     close_codex(&mut codex);
     let mut start = codex
         .finish(true, None, CODEX_PARTS_METHOD, None, None, None)
         .unwrap();
-    let dropped = start.apply_mcp_upload_policy(false);
-    assert_eq!(dropped, start == SnapshotSessionStart::default());
-    assert!(no_roster_keys(&serde_json::to_string(&start).unwrap()));
+    assert!(!start.apply_mcp_upload_policy(false));
+    let sent = serde_json::to_string(&start).unwrap();
+    assert!(sent.contains(r#""start_chars_mcp_names":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
 }
 
 /// [regress] A roster with rows keeps today's bytes: the policy is applied
