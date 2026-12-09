@@ -82,7 +82,6 @@ pub(in crate::snapshots) fn lines(turns: usize) -> Vec<String> {
 fn parse(lines: &[String]) -> (CachedJsonlReduction, DurableCertificate) {
     parse_lines(
         SnapshotSource::Codex,
-        apply_codex_line,
         lines,
         &format!("rollout-2026-10-18T10-00-00-{SESSION}.jsonl"),
     )
