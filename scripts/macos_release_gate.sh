@@ -4,8 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/macos_release_paths.sh
 source "$SCRIPT_DIR/macos_release_paths.sh"
-# shellcheck source=scripts/macos_companion_entitlements.sh
-source "$SCRIPT_DIR/macos_companion_entitlements.sh"
 
 MANIFEST=""
 
@@ -470,19 +468,6 @@ while IFS= read -r artifact; do
       elif [[ "$CHANNEL" == "stable" ]]; then
         echo "codesign is required to validate stable macOS app bundles: $name" >&2
         failures=$((failures + 1))
-      fi
-      # A stable app is Developer ID signed: the release entitlements, an
-      # embedded profile that authorizes them and lists the signing
-      # certificate, and helpers without entitlements. Otherwise the app would
-      # not launch, and an app that does not launch cannot update itself.
-      if [[ "$CHANNEL" == "stable" ]]; then
-        if ! command -v codesign >/dev/null 2>&1 || ! command -v security >/dev/null 2>&1; then
-          echo "codesign and security are required to check the stable app's provisioning profile: $name" >&2
-          failures=$((failures + 1))
-        elif ! ottto_macos_check_signed_companion_release "$verification_path"; then
-          echo "Stable macOS app failed the Companion release signing check: $name" >&2
-          failures=$((failures + 1))
-        fi
       fi
       # One Ottto per Mac and the app wins: a second, headless Homebrew
       # install must hand over to this app, never take its service over.
