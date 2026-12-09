@@ -535,14 +535,6 @@ while IFS= read -r artifact; do
     echo "Gatekeeper assessment failed for $name" >&2
     exit 1
   fi
-  # The checks macOS runs before it launches the stapled app, including the
-  # embedded provisioning profile. A profile it rejects would stop every
-  # updated copy from launching, so this runs before the manifest says notarized.
-  if [[ "$kind" == "macos_app" ]] && command -v syspolicy_check >/dev/null 2>&1 &&
-    ! syspolicy_check distribution "$verification_path" >/dev/null 2>&1; then
-    echo "syspolicy_check distribution refused $name" >&2
-    exit 1
-  fi
   sha256="$(sha256_file "$path")"
   jq \
     --argjson index "$index" \

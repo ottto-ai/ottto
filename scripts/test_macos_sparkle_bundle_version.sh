@@ -54,7 +54,6 @@ mkdir -p \
 cp "$ROOT/scripts/macos_package.sh" "$repo/scripts/macos_package.sh"
 cp "$ROOT/scripts/macos_bundle_url_scheme.sh" "$repo/scripts/macos_bundle_url_scheme.sh"
 cp "$ROOT/scripts/macos_companion_entitlements.sh" "$repo/scripts/macos_companion_entitlements.sh"
-cp "$ROOT/scripts/macos_companion_profile.py" "$repo/scripts/macos_companion_profile.py"
 cp "$ROOT/scripts/macos_sparkle_bundle_version.sh" "$repo/scripts/macos_sparkle_bundle_version.sh"
 cp "$ROOT/scripts/macos_app_binary.sh" "$repo/scripts/macos_app_binary.sh"
 cp "$ROOT/scripts/macos_license_notices.sh" "$repo/scripts/macos_license_notices.sh"
@@ -222,7 +221,6 @@ set -euo pipefail
 entitlements=""
 display="false"
 target=""
-certificates=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -d) display="true"; shift ;;
@@ -230,25 +228,16 @@ while [[ $# -gt 0 ]]; do
       if [[ "$display" != "true" ]]; then entitlements="$2"; fi
       shift 2
       ;;
-    --extract-certificates=*) certificates="${1#*=}"; shift ;;
     --sign|--options) shift 2 ;;
     *) target="$1"; shift ;;
   esac
 done
 record="$target.fixture-entitlements"
-if [[ "$display" == "true" && -n "$certificates" ]]; then
-  # The signing leaf: FIXTURE_LEAF stands in for the certificate's DER bytes.
-  printf '%s' "${FIXTURE_LEAF:-fixture-leaf}" > "${certificates}0"
-  exit 0
-fi
 if [[ "$display" == "true" ]]; then
   if [[ -f "$record" ]]; then cat "$record"; fi
   exit 0
 fi
 printf 'codesign %s\n' "$target" >> "${ORDER_LOG:-/dev/null}"
-if [[ "$target" == */Contents/MacOS/Ottto && -f "${target%/MacOS/Ottto}/embedded.provisionprofile" ]]; then
-  printf 'profile-present %s\n' "$target" >> "${ORDER_LOG:-/dev/null}"
-fi
 if [[ "$target" == */Ottto.app ]]; then
   for notice in LICENSE NOTICE LICENSE-THIRD-PARTY.html LICENSE-Sparkle.txt; do
     if [[ ! -s "$target/Contents/Resources/$notice" ]]; then
@@ -808,155 +797,6 @@ write_sparkle_pin "1111111111111111111111111111111111111111"
 other_pin_commit="$(commit_app_fixture "change the Sparkle revision")"
 expect_sparkle_rejection other-sparkle-pin "the vendored Sparkle license is for" \
   --app-root "$app_root" --app-source-commit "$other_pin_commit"
-git -C "$private_repo" reset -q --hard "$private_commit"
-
-# [behaviour] Developer ID signing embeds the committed Companion profile before
-# the Companion executable is signed, signs the app with the release plist and
-# checks the profile (App ID, team, all devices, keychain group, expiry, the
-# certificate that signed the app). A missing or wrong profile stops the build:
-# it never falls back to the ad-hoc plist. Fixture content stands in for
-# the Apple CMS verifier's output; the packager must also check its status.
-REAL_PROFILE_PYTHON="$(command -v python3)"
-export REAL_PROFILE_PYTHON
-cat > "$mock_bin/python3" <<'PYTHON'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-I" && "${2:-}" == */macos_companion_profile.py && "${3:-}" == "--verify-cms" ]]; then
-  cat "$FIXTURE_DECODED_PROFILE"
-  exit "${FIXTURE_VERIFY_STATUS:-0}"
-fi
-exec "$REAL_PROFILE_PYTHON" "$@"
-PYTHON
-cat > "$mock_bin/syspolicy_check" <<'SYSPOLICY'
-#!/usr/bin/env bash
-printf 'syspolicy_check %s\n' "$*" >> "${ORDER_LOG:-/dev/null}"
-exit 0
-SYSPOLICY
-chmod +x "$mock_bin/python3" "$mock_bin/syspolicy_check"
-# write_decoded_profile <file> <days valid> [<leaf bytes>]
-write_decoded_profile() {
-  python3 -I - "$1" "$2" "${3:-fixture-leaf}" <<'PYTHON'
-import datetime, plistlib, sys
-path, days, leaf = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
-now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
-profile = {
-    "AppIDName": "Fixture",
-    "ApplicationIdentifierPrefix": ["YRNP9UD7WY"],
-    "CreationDate": now,
-    "DeveloperCertificates": [b"another-certificate", leaf],
-    "Entitlements": {
-        "com.apple.application-identifier": "YRNP9UD7WY.net.ottto.Companion",
-        "com.apple.developer.team-identifier": "YRNP9UD7WY",
-        "keychain-access-groups": ["YRNP9UD7WY.*"],
-    },
-    "ExpirationDate": now + datetime.timedelta(days=days),
-    "Name": "Fixture profile",
-    "Platform": ["OSX"],
-    "ProvisionsAllDevices": True,
-    "TeamIdentifier": ["YRNP9UD7WY"],
-    "TeamName": "Fixture Team",
-    "Version": 1,
-}
-with open(path, "wb") as handle:
-    plistlib.dump(profile, handle)
-PYTHON
-}
-good_profile="$TMP_DIR/decoded-profile.plist"
-short_profile="$TMP_DIR/decoded-short-profile.plist"
-write_decoded_profile "$good_profile" 6000
-write_decoded_profile "$short_profile" 200
-git -C "$private_repo" reset -q --hard "$private_commit"
-cat > "$app_root/Companion.release.entitlements.plist" <<'ENTITLEMENTS'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>com.apple.security.automation.apple-events</key>
-  <true/>
-  <key>com.apple.application-identifier</key>
-  <string>YRNP9UD7WY.net.ottto.Companion</string>
-  <key>com.apple.developer.team-identifier</key>
-  <string>YRNP9UD7WY</string>
-  <key>keychain-access-groups</key>
-  <array>
-    <string>YRNP9UD7WY.net.ottto.Companion.cloud</string>
-  </array>
-</dict>
-</plist>
-ENTITLEMENTS
-no_profile_commit="$(commit_app_fixture "release plist without a profile")"
-# expect_signed_rejection <label> <expected message> <commit>: refused before any code is signed.
-expect_signed_rejection() {
-  : > "$ORDER_LOG"
-  FIXTURE_DECODED_PROFILE="${FIXTURE_DECODED_PROFILE:-$good_profile}" package_build_expect_failure "$1" "$2" \
-    --app-root "$app_root" --app-source-commit "$3" --sign-identity "Fixture Developer ID"
-  if grep -q '^codesign ' "$ORDER_LOG"; then
-    echo "Packaging signed code before rejecting $1" >&2
-    exit 1
-  fi
-}
-expect_signed_rejection signed-no-profile \
-  "Developer ID signing needs the Companion provisioning profile Signing/OtttoCompanion_DeveloperID.provisionprofile" \
-  "$no_profile_commit"
-mkdir -p "$app_root/Signing"
-printf 'fixture profile bytes\n' > "$app_root/Signing/OtttoCompanion_DeveloperID.provisionprofile"
-signed_commit="$(commit_app_fixture "add the Companion profile")"
-FIXTURE_VERIFY_STATUS=1 expect_signed_rejection signed-unverified-profile \
-  "Apple CMS signature verification failed" "$signed_commit"
-FIXTURE_DECODED_PROFILE="$short_profile" expect_signed_rejection signed-short-profile \
-  "the profile expires within 365 days" "$signed_commit"
-rm "$app_root/Companion.release.entitlements.plist"
-no_release_plist_commit="$(commit_app_fixture "profile without the release plist")"
-expect_signed_rejection signed-no-release-plist \
-  "Developer ID signing needs Companion.release.entitlements.plist" "$no_release_plist_commit"
-git -C "$private_repo" reset -q --hard "$signed_commit"
-: > "$ORDER_LOG"
-FIXTURE_DECODED_PROFILE="$good_profile" release_env bash "$repo/scripts/macos_package.sh" \
-  --app-root "$app_root" --app-source-commit "$signed_commit" \
-  --version "0.1.92-rc3" --channel stable-candidate --release-notes "Signed fixture" \
-  --sign-identity "Fixture Developer ID" \
-  --output-dir "$TMP_DIR/signed-output" >"$TMP_DIR/signed.out" 2>&1 || {
-    cat "$TMP_DIR/signed.out" >&2
-    echo "Developer ID packaging fixture failed" >&2
-    exit 1
-  }
-signed_app="$TMP_DIR/signed-output/Ottto.app"
-cmp -s "$app_root/Signing/OtttoCompanion_DeveloperID.provisionprofile" "$signed_app/Contents/embedded.provisionprofile" || {
-  echo "The signed app must embed the committed Companion profile" >&2
-  exit 1
-}
-grep -Fxq "profile-present $signed_app/Contents/MacOS/Ottto" "$ORDER_LOG" || {
-  echo "The profile must be in place before the Companion executable is signed" >&2
-  exit 1
-}
-cmp -s "$app_root/Companion.release.entitlements.plist" "$signed_app.fixture-entitlements" || {
-  echo "Developer ID signing must use the release entitlements plist" >&2
-  exit 1
-}
-for helper in "$signed_app/Contents/Helpers/ottto" "$signed_app/Contents/Helpers/ottto-service"; do
-  if [[ -e "$helper.fixture-entitlements" ]]; then
-    echo "Helpers must stay without entitlements in a Developer ID build" >&2
-    exit 1
-  fi
-done
-grep -Fxq "syspolicy_check notary-submission $signed_app" "$ORDER_LOG" || {
-  echo "The signed app must pass syspolicy_check notary-submission before notarization" >&2
-  exit 1
-}
-# [behaviour] A profile that does not list the certificate that signed the app
-# stops the build after signing, before notarization.
-: > "$ORDER_LOG"
-FIXTURE_LEAF="another-leaf" FIXTURE_DECODED_PROFILE="$good_profile" \
-  package_build_expect_failure signed-other-leaf "the signing certificate is not listed in the profile" \
-    --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
-if grep -q '^syspolicy_check ' "$ORDER_LOG" || [[ -e "$TMP_DIR/signed-other-leaf-output/release-manifest.json" ]]; then
-  echo "A profile without the signing certificate must stop packaging" >&2
-  exit 1
-fi
-# [behaviour] Ad-hoc builds of the same source keep the Apple Events-only plist and no profile.
-if [[ -e "$output_dir/Ottto.app/Contents/embedded.provisionprofile" ]]; then
-  echo "An ad-hoc build must not embed a provisioning profile" >&2
-  exit 1
-fi
 git -C "$private_repo" reset -q --hard "$private_commit"
 
 # [behaviour] Migration: an app that still declares .copy("Resources") packages

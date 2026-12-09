@@ -24,27 +24,6 @@ archives) needs the Mac app's source, which isn't in this repository, so it is
 maintainer-only. Developer ID-signed release artifacts also need signing
 credentials. Contributors build and test the runtime crates with Cargo.
 
-The Mac app's main executable is signed with one of two committed entitlement
-files. Ad-hoc and preview builds use `Companion.entitlements.plist`, which may
-grant Apple Events only. A Developer ID build uses
-`Companion.release.entitlements.plist` (Apple Events, the app's App ID, its team
-and one keychain access group) and embeds the committed Developer ID
-provisioning profile `Signing/OtttoCompanion_DeveloperID.provisionprofile` at
-`Contents/embedded.provisionprofile` before signing. Those restricted
-entitlements need the profile, and macOS refuses to launch an app whose profile
-does not authorize them, so the packager stops when either file is missing and
-never falls back to the ad-hoc plist. Before embedding, the packager verifies
-the CMS signature using macOS's Apple provisioning-profile trust policy and
-checks the App ID, team, platform, profile type, keychain group and validity.
-Before notarization it checks the signed entitlements and confirms the profile
-lists the certificate that signed the app.
-`syspolicy_check notary-submission` runs when it is available. After stapling,
-`macos_notarize.sh` runs `syspolicy_check distribution`, and the stable release
-gate repeats the signing and profile checks. The bundled CLI and service carry
-no entitlements, and both checks confirm that. Sparkle's helpers keep their
-existing signing: `Downloader.xpc` preserves its own entitlements, and none of
-them receives the Companion's release entitlements.
-
 ## Two Workspaces
 
 - The root `Cargo.toml` workspace holds the runtime: `ottto-cli`,
