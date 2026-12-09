@@ -1,0 +1,92 @@
+//! Resource replay of the Codex fresh-data probe's settled answers: a settled
+//! Codex corpus, zero-read passes and one hint pass with one append, run with
+//! the memo active and bypassed.
+
+use super::*;
+use crate::snapshots::discovery::traversal::fresh_probe::without_memo_for_test;
+
+/// Zero-read passes after the seed.
+const ZERO_READ_PASSES: usize = 6;
+const CODEX_FILES: usize = 3_400;
+
+fn energy_nj() -> Option<u64> {
+    crate::local_resource_diagnostics::DiskBytes::now().and_then(|disk| disk.energy_nj_for_test())
+}
+
+/// [measure] Prints one JSON row per pass and mode (select, step, hydrate
+/// and finish wall and CPU, head reads, pages, energy where the platform
+/// reports it). The memo selects the same pages as the live probe, and from
+/// the second zero-read pass on its selection runs at most a fifth of the
+/// live probe's head reads.
+#[test]
+#[ignore = "resource-regression advisory workflow only"]
+fn resource_codex_settled_probe_memo() {
+    let mut selected: [Vec<Vec<BTreeSet<String>>>; 2] = Default::default();
+    let mut select_reads: [Vec<u64>; 2] = Default::default();
+    for (arm, (mode, memo)) in [("memo", true), ("bypass", false)].into_iter().enumerate() {
+        // Same seed, same content: only the temporary root differs.
+        let corpus = Corpus::generate([4, CODEX_FILES, 2]);
+        let base = corpus._temp.to_string_lossy().into_owned();
+        let mut driver = seed(&corpus, 1);
+        for pass in 1..=ZERO_READ_PASSES + 1 {
+            let hint = pass > ZERO_READ_PASSES;
+            if hint {
+                corpus.append(1, 2);
+                driver.pending_hints.push(corpus.files[1][0].clone());
+            }
+            let seconds = 60_000 + 30 * pass as u64;
+            let before = energy_nj();
+            let ((), costs) = observe_phases(|| {
+                if memo {
+                    driver.page(seconds);
+                } else {
+                    without_memo_for_test(|| driver.page(seconds));
+                }
+            });
+            let energy = before
+                .zip(energy_nj())
+                .map(|(before, after)| after.saturating_sub(before));
+            let phase = |name: &str| costs.phases.get(name).copied().unwrap_or_default();
+            let row = json!({
+                "mode": mode,
+                "pass": pass,
+                "kind": if hint { "hint" } else { "zero_read" },
+                "pages": costs.selected.len(),
+                "select_wall_us": phase("select")[0],
+                "select_cpu_us": phase("select")[1],
+                "step_wall_us": phase("step")[0],
+                "step_cpu_us": phase("step")[1],
+                "hydrate_wall_us": phase("hydrate")[0],
+                "hydrate_cpu_us": phase("hydrate")[1],
+                "finish_wall_us": phase("finish")[0],
+                "finish_cpu_us": phase("finish")[1],
+                "select_load_head_calls": phase("select")[2],
+                "load_head_calls": costs.phases.values().map(|row| row[2]).sum::<u64>(),
+                "energy_nj": energy,
+            });
+            println!("resource_codex_probe_memo {row}");
+            select_reads[arm].push(phase("select")[2]);
+            selected[arm].push(
+                costs
+                    .selected
+                    .iter()
+                    .map(|keys| {
+                        keys.iter()
+                            .map(|key| key.strip_prefix(base.as_str()).unwrap_or(key).to_owned())
+                            .collect()
+                    })
+                    .collect(),
+            );
+        }
+    }
+    assert_eq!(selected[0], selected[1], "the memo selects the same pages");
+    for pass in 1..ZERO_READ_PASSES {
+        assert!(
+            select_reads[0][pass] * 5 <= select_reads[1][pass],
+            "pass {}: {} memo vs {} live head reads",
+            pass + 1,
+            select_reads[0][pass],
+            select_reads[1][pass]
+        );
+    }
+}

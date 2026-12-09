@@ -1374,15 +1374,15 @@ pub(crate) use sources::codex::config_defaults::parse_codex_config_defaults;
 
 #[cfg(test)]
 use discovery::traversal::{
-    adopt_legacy_traversal_fingerprint, scan_traversal_context_fingerprint,
-    scan_traversal_context_fingerprint_with,
+    adopt_legacy_traversal_fingerprint, codex_fresh_data_pending,
+    scan_traversal_context_fingerprint, scan_traversal_context_fingerprint_with,
 };
 use discovery::traversal::{
-    changed_watcher_hints, codex_census_turn_was_last, codex_fresh_data_pending,
-    codex_selection_may_exhaust_page, enqueue_watcher_hints, ensure_bounded_traversal,
-    fresh_path_census_member, note_codex_census_turn, pace_listing_owed,
-    record_codex_inventory_hold, refresh_retained_codex_roster, release_codex_inventory_hold,
-    requeue_observed_keys, requeue_unindexed_observed, start_due_listing_pass, TraversalProgress,
+    changed_watcher_hints, codex_census_turn_was_last, codex_selection_may_exhaust_page,
+    enqueue_watcher_hints, ensure_bounded_traversal, fresh_path_census_member,
+    note_codex_census_turn, pace_listing_owed, record_codex_inventory_hold,
+    refresh_retained_codex_roster, release_codex_inventory_hold, requeue_observed_keys,
+    requeue_unindexed_observed, start_due_listing_pass, TraversalProgress,
 };
 
 pub(crate) fn rfc3339_unix_seconds(value: &str) -> Option<u64> {

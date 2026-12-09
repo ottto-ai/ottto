@@ -158,7 +158,7 @@ thread_local! {
 
 /// The state budget a paused job must fit beside the cursor state.
 /// Tests may scale it down (`with_test_state_budget`); production never.
-fn state_budget() -> usize {
+pub(in crate::snapshots) fn state_budget() -> usize {
     #[cfg(test)]
     if let Some(bytes) = TEST_STATE_BUDGET.with(std::cell::Cell::get) {
         return bytes;
@@ -2950,10 +2950,10 @@ fn admission_feasible(cursor: &CursorState, charge: usize) -> bool {
         .is_some()
 }
 
-// Header facts are only scalar/string graphs, one per roster file. They are
-// accounted on their own, against the same `state_budget`, and never compete
-// with cursor claims, so no claim evicts them. Over that budget a fact is not
-// cached, and that header is only read again.
+// Header facts and settled fresh-data probe answers are only scalar/string
+// graphs, one per roster file, accounted on their own against the same
+// `state_budget`; they never compete with cursor claims, so no claim evicts
+// them. Over that budget a fact is not cached, and is only read again.
 fn header_room(headers: &codex_file_join::HeaderCache, charge: usize) -> bool {
     let mut c = Counter::new(state_budget());
     headers

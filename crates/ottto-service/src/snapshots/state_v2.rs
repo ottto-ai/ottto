@@ -35,7 +35,8 @@ pub(crate) use runtime::{
 };
 #[cfg(test)]
 pub(crate) use runtime::{
-    close_removed_routes_for_test, cold_close_for_test, release_collection_page_limit_for_test,
+    close_removed_routes_for_test, cold_close_for_test, mark_reload_for_test,
+    release_collection_page_limit_for_test,
 };
 pub(super) mod telemetry;
 #[cfg(test)]
@@ -45,8 +46,8 @@ pub(super) use runtime::invalidate_tree;
 pub(crate) use runtime::BaselineRelease;
 pub(crate) use runtime::Hold;
 pub(super) use runtime::{
-    collection_page_limit, guard_external, idle, load_locked, published, recovery_save_guard,
-    runtime_path, save_locked,
+    collection_page_limit, guard_external, head_read_ready, idle, load_locked, published,
+    recovery_save_guard, runtime_path, save_locked,
 };
 mod catalogue;
 mod codec;
@@ -81,6 +82,7 @@ pub(in crate::snapshots) use runtime::tail_route::{
     carried_sessions, carry_tail, erase_tail, load_head, load_job_head, load_revisions,
     load_tail_pages, observe_tail, observe_tails, retire_tail, set_aside_tail, stage_job,
     stage_tail, tail_head_keys, tail_route_path, tail_set_aside, take_head_writes, unstage_tail,
+    HeadLogConsumer,
 };
 #[cfg(test)]
 pub(in crate::snapshots) use runtime::tail_route::{
