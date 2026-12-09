@@ -245,6 +245,9 @@ if [[ "$target" == */Ottto.app ]]; then
       exit 1
     fi
   done
+  if [[ "${FIXTURE_EMBED_COMPANION_PROFILE:-}" == "true" ]]; then
+    printf 'fixture profile\000\377\r\n' > "$target/Contents/embedded.provisionprofile"
+  fi
 fi
 if [[ -n "$entitlements" ]]; then cp "$entitlements" "$record"; else rm -f "$record"; fi
 CODESIGN
@@ -571,6 +574,10 @@ if ! jq -e '
   echo "Release manifest launch evidence did not preserve both bundle versions" >&2
   exit 1
 fi
+if ! jq -e 'has("companion_profile_sha256") | not' "$output_dir/release-manifest.json" >/dev/null; then
+  echo "Release manifest must omit the Companion profile digest when no profile shipped" >&2
+  exit 1
+fi
 if ! jq -e \
   --arg public_commit "$(git -C "$repo" rev-parse HEAD)" \
   --arg private_commit "$private_commit" \
@@ -797,7 +804,8 @@ git -C "$private_repo" reset -q --hard "$private_commit"
 printf '.executableTarget(name: "OtttoCompanion", resources: [.copy("Resources")])\n' > "$app_root/Package.swift"
 git -C "$private_repo" commit -qam "legacy app fixture"
 legacy_commit="$(git -C "$private_repo" rev-parse HEAD)"
-release_env bash "$repo/scripts/macos_package.sh" \
+# The signing fixture also adds a synthetic profile to exercise the packaged digest.
+FIXTURE_EMBED_COMPANION_PROFILE=true release_env bash "$repo/scripts/macos_package.sh" \
   --app-root "$app_root" \
   --app-source-commit "$legacy_commit" \
   --version "0.1.92-rc3" \
@@ -812,6 +820,12 @@ grep -Fq "::warning::The app source still declares SwiftPM resources" "$TMP_DIR/
 ottto_macos_check_app_resources "$TMP_DIR/legacy-output/Ottto.app/Contents/Resources"
 if [[ -e "$TMP_DIR/legacy-output/Ottto.app/Contents/Resources/fixture.txt" ]]; then
   echo "The SwiftPM resource bundle must never ship" >&2
+  exit 1
+fi
+profile_sha256="$(shasum -a 256 < "$TMP_DIR/legacy-output/Ottto.app/Contents/embedded.provisionprofile" | awk '{print $1}')"
+if ! jq -e --arg sha256 "$profile_sha256" '.companion_profile_sha256 == $sha256' \
+  "$TMP_DIR/legacy-output/release-manifest.json" >/dev/null; then
+  echo "Release manifest profile digest must match the embedded file in the signed app" >&2
   exit 1
 fi
 
