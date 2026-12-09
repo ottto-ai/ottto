@@ -318,6 +318,10 @@ impl<'a> FreshProbePage<'a> {
             cache.with_cursor(|cursor| cursor.headers.fresh_probes.begin_page(&route, changed))?;
             Some((cache, stamp))
         });
+        #[cfg(test)]
+        if cache.is_some() && memo.is_none() {
+            count_page(0);
+        }
         Self { memo }
     }
 
@@ -354,6 +358,8 @@ impl<'a> FreshProbePage<'a> {
         #[cfg(test)]
         MISSES.with(|misses| misses.set(misses.get() + 1));
         let (pending, settled) = codex_fresh_answer(index, &key, entry_size, &metadata);
+        #[cfg(test)]
+        count_page(if settled { 1 } else { 2 });
         if let Some(seen) = seen.filter(|_| settled) {
             cache.with_cursor(|cursor| {
                 let headers = &mut cursor.headers;
@@ -391,6 +397,23 @@ thread_local! {
     static MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests only: memo-page probes answered from the memo.
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests only: [pages with a cache that probed live because a head read
+    /// would hold, live answers that were settled, live answers that were not].
+    static PAGE_COUNTS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+#[cfg(test)]
+fn count_page(slot: usize) {
+    PAGE_COUNTS.with(|counts| {
+        let mut now = counts.get();
+        now[slot] += 1;
+        counts.set(now);
+    });
+}
+/// Tests only: [live pages, settled misses, unsettled misses] since the last
+/// call.
+#[cfg(test)]
+pub(in crate::snapshots) fn take_page_counts_for_test() -> [usize; 3] {
+    PAGE_COUNTS.with(|counts| counts.replace([0; 3]))
 }
 /// Tests only: `run` with every page probing live, the comparison arm.
 #[cfg(test)]

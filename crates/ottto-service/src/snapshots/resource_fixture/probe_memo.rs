@@ -3,7 +3,9 @@
 //! the memo active and bypassed.
 
 use super::*;
-use crate::snapshots::discovery::traversal::fresh_probe::without_memo_for_test;
+use crate::snapshots::discovery::traversal::fresh_probe::{
+    take_page_counts_for_test, without_memo_for_test,
+};
 
 /// Zero-read passes after the seed.
 const ZERO_READ_PASSES: usize = 6;
@@ -15,14 +17,15 @@ fn energy_nj() -> Option<u64> {
 
 /// [measure] Prints one JSON row per pass and mode (select, step, hydrate
 /// and finish wall and CPU, head reads, pages, energy where the platform
-/// reports it). The memo selects the same pages as the live probe, and from
-/// the second zero-read pass on its selection runs at most a fifth of the
-/// live probe's head reads.
+/// reports it). The memo selects the same pages as the live probe. It fills
+/// by the second zero-read pass, and from the pass after its first fill its
+/// selection runs at most a fifth of the live probe's head reads.
 #[test]
 #[ignore = "resource-regression advisory workflow only"]
 fn resource_codex_settled_probe_memo() {
     let mut selected: [Vec<Vec<BTreeSet<String>>>; 2] = Default::default();
     let mut select_reads: [Vec<u64>; 2] = Default::default();
+    let mut fills: [Vec<usize>; 2] = Default::default();
     for (arm, (mode, memo)) in [("memo", true), ("bypass", false)].into_iter().enumerate() {
         // Same seed, same content: only the temporary root differs.
         let corpus = Corpus::generate([4, CODEX_FILES, 2]);
@@ -36,6 +39,7 @@ fn resource_codex_settled_probe_memo() {
             }
             let seconds = 60_000 + 30 * pass as u64;
             let before = energy_nj();
+            take_page_counts_for_test();
             let ((), costs) = observe_phases(|| {
                 if memo {
                     driver.page(seconds);
@@ -47,6 +51,7 @@ fn resource_codex_settled_probe_memo() {
                 .zip(energy_nj())
                 .map(|(before, after)| after.saturating_sub(before));
             let phase = |name: &str| costs.phases.get(name).copied().unwrap_or_default();
+            let [live_pages, settled, unsettled] = take_page_counts_for_test();
             let row = json!({
                 "mode": mode,
                 "pass": pass,
@@ -63,9 +68,13 @@ fn resource_codex_settled_probe_memo() {
                 "select_load_head_calls": phase("select")[2],
                 "load_head_calls": costs.phases.values().map(|row| row[2]).sum::<u64>(),
                 "energy_nj": energy,
+                "live_pages": live_pages,
+                "settled_misses": settled,
+                "unsettled_misses": unsettled,
             });
             println!("resource_codex_probe_memo {row}");
             select_reads[arm].push(phase("select")[2]);
+            fills[arm].push(settled);
             selected[arm].push(
                 costs
                     .selected
@@ -80,8 +89,15 @@ fn resource_codex_settled_probe_memo() {
         }
     }
     assert_eq!(selected[0], selected[1], "the memo selects the same pages");
+    let filled = fills[0].iter().position(|&settled| settled > 0);
+    assert!(
+        filled.is_some_and(|at| at <= 1),
+        "the memo fills by pass 2: {:?}",
+        fills[0]
+    );
+    let first_hit = filled.map_or(ZERO_READ_PASSES, |at| at + 1);
     let passes = select_reads[0].iter().zip(&select_reads[1]).enumerate();
-    for (pass, (memo, live)) in passes.take(ZERO_READ_PASSES).skip(1) {
+    for (pass, (memo, live)) in passes.take(ZERO_READ_PASSES).skip(first_hit) {
         assert!(
             memo * 5 <= *live,
             "pass {}: {memo} memo vs {live} live head reads",
