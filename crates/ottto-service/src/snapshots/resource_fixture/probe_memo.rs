@@ -80,13 +80,12 @@ fn resource_codex_settled_probe_memo() {
         }
     }
     assert_eq!(selected[0], selected[1], "the memo selects the same pages");
-    for pass in 1..ZERO_READ_PASSES {
+    let passes = select_reads[0].iter().zip(&select_reads[1]).enumerate();
+    for (pass, (memo, live)) in passes.take(ZERO_READ_PASSES).skip(1) {
         assert!(
-            select_reads[0][pass] * 5 <= select_reads[1][pass],
-            "pass {}: {} memo vs {} live head reads",
-            pass + 1,
-            select_reads[0][pass],
-            select_reads[1][pass]
+            memo * 5 <= *live,
+            "pass {}: {memo} memo vs {live} live head reads",
+            pass + 1
         );
     }
 }

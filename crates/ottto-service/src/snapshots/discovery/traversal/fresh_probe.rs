@@ -114,7 +114,7 @@ impl FreshProbeMemo {
     fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         let key_bytes = &mut self.key_bytes;
         let mut kept = |entry: &ProbeEntry| {
-            let stays = keep(&*entry.key);
+            let stays = keep(&entry.key);
             if !stays {
                 *key_bytes = key_bytes.saturating_sub(entry.key.len());
             }
