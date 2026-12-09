@@ -44,7 +44,9 @@ fn round_trip(state: &SessionStartState) -> SessionStartState {
     if state.has_mcp_roster() {
         let bytes = Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e)).unwrap();
         let mut decoder = Dec::new(&bytes);
-        restored.take_mcp_roster(&mut decoder).unwrap();
+        restored
+            .take_mcp_roster(&mut decoder, state.has_mcp_roster_tokens())
+            .unwrap();
         decoder.finish().unwrap();
     }
     restored
@@ -435,6 +437,150 @@ fn codex_world_state_keeps_omitted_rows_and_applies_patches() {
     assert_eq!(named(&wire, "mcp__a")["deferred_chars"], 0);
     let rows = wire["start_mcp_servers"].as_array().unwrap();
     assert_eq!(rows.last().unwrap()["servers"], 128);
+}
+
+fn counting_codex_state() -> SessionStartState {
+    let mut state = new_state();
+    state.set_codex_tokens_for_test(CodexStartTokens::Open(codex_tokens::Provisional {
+        counting: true,
+        ..Default::default()
+    }));
+    state
+}
+
+fn row_tokens(state: &SessionStartState) -> Vec<(String, Option<u64>)> {
+    state.mcp_row_tokens_for_test()
+}
+
+fn named_tokens(rows: &[(&str, Option<u64>)]) -> Vec<(String, Option<u64>)> {
+    rows.iter()
+        .map(|(name, tokens)| ((*name).to_owned(), *tokens))
+        .collect()
+}
+
+/// [regress] The start's count of a deferred block fills only the lines the
+/// roster's rows took: a row keeps its own line's tokens however many
+/// repeated lines precede it, and a repeat takes no tokens.
+#[test]
+fn a_row_after_many_repeated_lines_keeps_its_line_tokens() {
+    let mut state = counting_codex_state();
+    let block = format!(
+        "<tools>\nDeferred tool namespaces:\n{}- mcp__mail\n</tools>",
+        "- mcp__docs: Read docs.\n".repeat(5000)
+    );
+    crate::start_token_meter::with_test_lend(|| codex_block(&mut state, &block));
+    assert_eq!(
+        row_tokens(&state),
+        named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))])
+    );
+}
+
+/// A restart through every stored fact: the head, the opening and roster
+/// facts ([`round_trip`]) and the Codex prelude fact's version 2 extension.
+fn restart_codex(state: &SessionStartState) -> SessionStartState {
+    let mut restored = round_trip(state);
+    let bytes = Enc::count_write(usize::MAX, |e| state.put_sealed_codex_start(e)).unwrap();
+    let mut decoder = Dec::new(&bytes);
+    restored
+        .take_codex_prelude_extension(decoder.len_prefixed().unwrap())
+        .unwrap();
+    decoder.finish().unwrap();
+    restored
+}
+
+/// [regress] Row tokens wait in the roster (a version 2 fact) while the
+/// start is open, and a restart restores them with the open token state. A
+/// restored start that seals without its token group keeps none, so its
+/// roster fact is version 1 again.
+#[test]
+fn a_restored_open_start_drops_row_tokens_when_it_seals_without_its_group() {
+    let mut state = counting_codex_state();
+    crate::start_token_meter::with_test_lend(|| {
+        codex_block(
+            &mut state,
+            "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>",
+        )
+    });
+    let counted = named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))]);
+    assert_eq!(row_tokens(&state), counted);
+    assert!(state.has_mcp_roster_tokens());
+    let mut restored = restart_codex(&state);
+    assert_eq!(row_tokens(&restored), counted);
+    assert!(restored.has_mcp_roster_tokens());
+    let CodexStartTokens::Open(mut open) = restored.codex_tokens_for_test() else {
+        panic!("the restored start is open");
+    };
+    assert_eq!(
+        CodexStartTokens::Open(open),
+        state.codex_tokens_for_test(),
+        "the open token state survives the restart"
+    );
+    open.pairing.fenced = true;
+    restored.set_codex_tokens_for_test(CodexStartTokens::Open(open));
+    restored.seal_codex_tokens(None);
+    assert!(matches!(
+        restored.codex_tokens_for_test(),
+        CodexStartTokens::Sealed(_)
+    ));
+    assert!(!restored.has_mcp_roster_tokens());
+    assert_eq!(
+        row_tokens(&restored),
+        named_tokens(&[("mcp__docs", None), ("mcp__mail", None)])
+    );
+}
+
+/// [regress] After `world_state` named a server, a later line for it
+/// replaces the earlier one, also across two deferred blocks of one message:
+/// the row takes the chars and the tokens of the last line, and the first
+/// block's count gives it nothing.
+#[test]
+fn the_last_line_of_a_world_state_row_gives_its_tokens() {
+    let mut state = counting_codex_state();
+    world(&mut state, true, json!({"mcp__docs": "Read docs."}));
+    let first = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n</tools>";
+    let last = "<tools>\nDeferred tool namespaces:\n- mcp__docs\n</tools>";
+    crate::start_token_meter::with_test_lend(|| {
+        state.observe_codex_line(
+            &json!({"type":"response_item","payload":{"type":"message",
+                "role":"developer", "content":[
+                    {"type":"input_text","text":first},
+                    {"type":"input_text","text":last}],
+                "internal_chat_message_metadata_passthrough":{"content_item_kinds":[
+                    "tools.deferred_namespaces","tools.deferred_namespaces"]}}}),
+            None,
+        )
+    });
+    let tokens = crate::start_token_meter::count_for_test("- mcp__docs");
+    assert!(tokens.is_some_and(|tokens| tokens != 8));
+    assert_eq!(row_tokens(&state), named_tokens(&[("mcp__docs", tokens)]));
+    close_codex(&mut state);
+    let wire = finish(state, true, true, true);
+    assert_eq!(
+        named(&wire, "mcp__docs")["deferred_chars"],
+        units("- mcp__docs")
+    );
+}
+
+/// [regress] A namespace line counted for a row that a later world-state
+/// patch removes leaves no row and no row tokens: the tokens go with the row.
+#[test]
+fn a_removed_namespace_takes_its_line_tokens_with_it() {
+    let mut state = counting_codex_state();
+    world(&mut state, true, json!({"mcp__docs": "Read docs."}));
+    crate::start_token_meter::with_test_lend(|| {
+        codex_block(
+            &mut state,
+            "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n</tools>",
+        )
+    });
+    let counted = row_tokens(&state);
+    assert!(matches!(&counted[..], [(name, Some(_))] if name == "mcp__docs"));
+    world(&mut state, false, json!({"mcp__docs": null}));
+    close_codex(&mut state);
+    assert!(row_tokens(&state).is_empty());
+    let sent = sent_bytes(state, true, true);
+    assert!(!sent.contains("mcp__docs"), "{sent}");
+    assert!(!sent.contains("deferred_tokens"), "{sent}");
 }
 
 fn codex_block(state: &mut SessionStartState, body: &str) {

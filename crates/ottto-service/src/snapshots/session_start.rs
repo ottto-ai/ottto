@@ -1412,25 +1412,33 @@ impl SessionStartState {
         if self.frozen {
             return;
         }
-        self.feed_codex_prelude(row);
+        self.feed_codex_prelude(row, &[]);
     }
 
     /// Feeds the one Codex prelude parser and folds the
-    /// configuration blocks it counts into the start fingerprint.
-    fn feed_codex_prelude(&mut self, row: &Value) {
+    /// configuration blocks it counts into the start fingerprint. The count
+    /// of a deferred block fills the tokens of the roster rows whose
+    /// `deferred_chars` took one of its `lines`.
+    fn feed_codex_prelude(&mut self, row: &Value, lines: &[mcp_roster::NamespaceLine<'_>]) {
         let parser = self.codex_prelude.get_or_insert_with(|| {
             Box::new(CodexPreludeParser::matching_only(MAX_CODEX_AGENTS_MD_BYTES))
         });
         let digest = &mut self.config_digest;
         let tokens = &mut self.codex_tokens;
+        let mut line_tokens = Vec::new();
         parser.observe_with(row, |kind, text| {
             if codex_part(kind).is_some_and(Part::is_config) {
                 fold_digest(&mut *digest, text.as_bytes());
             }
             if let CodexStartTokens::Open(open) = tokens {
-                count_codex_block(open, kind, text);
+                count_codex_block(open, kind, text, lines, &mut line_tokens);
             }
         });
+        if let Some(roster) = &mut self.mcp_roster {
+            for (row, tokens) in line_tokens {
+                roster.set_line_tokens(row, tokens);
+            }
+        }
     }
 
     fn codex_input_closed(&self) -> bool {
@@ -1442,15 +1450,16 @@ impl SessionStartState {
     /// One owned Codex line.
     pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
         let opening = self.codex_requests == 0 && !self.codex_input_closed();
-        if let Some(roster) = &mut self.mcp_roster {
-            roster.observe_codex(value, opening);
-        }
+        let lines = match &mut self.mcp_roster {
+            Some(roster) => roster.observe_codex(value, opening),
+            None => Vec::new(),
+        };
         if self.frozen {
             return;
         }
         // `session_meta` rows reach the parser before ownership.
         if str_at(value, "type") != Some("session_meta") {
-            self.feed_codex_prelude(value);
+            self.feed_codex_prelude(value, &lines);
         }
         let Some(payload) = value.get("payload") else {
             return;
@@ -1718,6 +1727,7 @@ impl SessionStartState {
                     codex_tokens::Reason::CountedBeforeUpdate as usize,
                 );
                 self.codex_tokens = CodexStartTokens::RestoredV1;
+                self.drop_mcp_line_tokens();
                 return;
             }
         }
@@ -1725,7 +1735,19 @@ impl SessionStartState {
             codex_tokens::Outcome::Group(_) => 0,
             codex_tokens::Outcome::Reason(reason) => reason as usize,
         });
+        let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
+        if !group {
+            self.drop_mcp_line_tokens();
+        }
+    }
+
+    /// A start sealed without its token group sends no row tokens: its
+    /// roster keeps none, so its fact stays version 1.
+    fn drop_mcp_line_tokens(&mut self) {
+        if let Some(roster) = &mut self.mcp_roster {
+            roster.clear_line_tokens();
+        }
     }
 
     /// A complete owned row that did not parse: while input is open the
@@ -2188,6 +2210,7 @@ impl SessionStartState {
                 start.start_chars_mcp_schemas.is_some(),
                 start.start_chars_mcp_instructions,
                 start.start_chars_mcp_names,
+                start.start_tokens_mcp_names,
             );
         }
         start.into_measured()
@@ -2275,8 +2298,16 @@ fn codex_token_part(kind: BlockKind) -> usize {
 
 /// Counts one request-1 block the prelude parser lends (only while its
 /// input is open). A logged System copy is kept apart; System is chosen at
-/// the seal.
-fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text: &str) {
+/// the seal. A deferred block's count also gives, for each of `lines` in
+/// this very block, the tokens wholly inside that line (`line_tokens`, by
+/// roster row).
+fn count_codex_block(
+    open: &mut codex_tokens::Provisional,
+    kind: BlockKind,
+    text: &str,
+    lines: &[mcp_roster::NamespaceLine<'_>],
+    line_tokens: &mut Vec<(usize, u64)>,
+) {
     use codex_tokens::SYSTEM;
     if open.input_closed {
         return;
@@ -2314,10 +2345,22 @@ fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text
     if !open.counting {
         return;
     }
-    match crate::start_token_meter::count(text)
-        .and_then(|tokens| open.parts[part].checked_add(tokens))
+    // The roster's lines in this block (the same text, not an equal copy),
+    // in byte order: at most one per row.
+    let mut rows: Vec<_> = lines
+        .iter()
+        .filter(|line| kind == BlockKind::DeferredTools && std::ptr::eq(line.block, text))
+        .map(|line| (line.span.clone(), line.row))
+        .collect();
+    rows.sort_unstable_by_key(|(span, _)| span.start);
+    let spans: Vec<_> = rows.iter().map(|(span, _)| span.clone()).collect();
+    match crate::start_token_meter::count_within(text, &spans)
+        .and_then(|(tokens, within)| Some((open.parts[part].checked_add(tokens)?, within)))
     {
-        Some(total) => open.parts[part] = total,
+        Some((total, within)) => {
+            open.parts[part] = total;
+            line_tokens.extend(rows.iter().map(|(_, row)| *row).zip(within));
+        }
         None => {
             open.meter_failed = true;
             open.counting = false;

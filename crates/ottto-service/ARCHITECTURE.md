@@ -371,7 +371,13 @@ Otherwise an empty roster sends neither key. Item-size shedding drops the empty
 pair like any roster. Two cases still read as empty because the roster fact
 keeps no bit for them: a Codex tool section first seen after the opening, and a
 Claude MCP tool sent only as a deferred entry of the request shape with no
-deferred-tools text, tool addition or attachment. Under item-size pressure an oversize item
+deferred-tools text, tool addition or attachment. A Codex row also carries
+`deferred_tokens`: the tokens of the start's one count of its request-1
+deferred block that lie wholly inside the row's namespace line (the line
+`deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token
+across a line edge is in no row. A Full re-read whose meter fails and that
+re-sends the stored group sends no row tokens: they come only from a count of
+the block on that read. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
@@ -567,7 +573,12 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   label and prelude) among them: no transcript byte is
   read back for content. Corrupt saved state triggers a counted Full. A newer head
   format or unknown session-fact kind or version holds the file. This build decodes the
-  MCP start-server roster as fact kind 6 version 1. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
+  MCP start-server roster as fact kind 6 version 1, or version 2: version 1 followed by one
+  varint per row holding its Codex `deferred_tokens` (0 none, else tokens + 1), written only
+  while a row holds them (an open Codex start whose deferred block was counted, or one sealed
+  with its token group; a start sealed with a reason drops them). Rollback floor for version 2:
+  0.1.279 (the first build that writes and reads it); an older build holds a file whose roster fact is
+  version 2 like any newer fact, and continues from its checkpoint after upgrading again. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.
