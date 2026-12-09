@@ -209,15 +209,34 @@ pub(in crate::snapshots) fn carried_sessions(index: &ScanIndex, keys: &[&str]) -
     })
     .ok()?
 }
+/// A kind of RAM cache that keeps facts derived from committed heads. Each
+/// kind has its own head-write log on a route, so one kind's take never
+/// drains another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::snapshots) enum HeadLogConsumer {
+    /// The Codex header inventory's durable facts.
+    Inventory,
+    /// The Codex fresh-data probe's settled answers.
+    FreshProbe,
+}
+impl HeadLogConsumer {
+    fn slot(self) -> usize {
+        match self {
+            Self::Inventory => 0,
+            Self::FreshProbe => 1,
+        }
+    }
+}
 /// Files whose committed head a commit may have changed since `consumer`'s
-/// last call, for the Codex header inventory's durable facts. `None` (its
-/// first call, another consumer's since, or a new session): any head may have.
+/// last call for `kind`. `None` (its first call, another consumer's of the
+/// same kind since, or a new session): any head may have.
 pub(in crate::snapshots) fn take_head_writes(
     path: &Path,
+    kind: HeadLogConsumer,
     consumer: usize,
 ) -> Result<Option<Vec<String>>> {
     with_state(path, |state| {
-        let previous = state.head_writes.replace((consumer, BTreeSet::new()));
+        let previous = state.head_writes[kind.slot()].replace((consumer, BTreeSet::new()));
         Ok(previous
             .filter(|(owner, _)| *owner == consumer)
             .map(|(_, keys)| {

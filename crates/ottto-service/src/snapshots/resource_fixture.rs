@@ -35,6 +35,63 @@ fn observe_hydrated<T>(run: impl FnOnce() -> T) -> (T, u64) {
     )
 }
 
+/// One observed pass: per phase (wall µs, thread CPU µs, head reads), and
+/// the keys each of its pages selected.
+#[derive(Default)]
+struct PhaseCosts {
+    phases: BTreeMap<&'static str, [u64; 3]>,
+    selected: Vec<BTreeSet<String>>,
+}
+thread_local! {
+    static PHASES: std::cell::RefCell<Option<PhaseCosts>> = const { std::cell::RefCell::new(None) };
+}
+/// `run` as `phase` of the observed pass; just `run` when none is observed.
+pub(in crate::snapshots) fn timed<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    if PHASES.with(|costs| costs.borrow().is_none()) {
+        return run();
+    }
+    let started = std::time::Instant::now();
+    let cpu = crate::context_composition::thread_cpu_micros();
+    let reads = state_v2::LOAD_HEAD_CALLS.get().0;
+    let value = run();
+    let sample = [
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        cpu.zip(crate::context_composition::thread_cpu_micros())
+            .map_or(0, |(before, after)| after.saturating_sub(before)),
+        state_v2::LOAD_HEAD_CALLS.get().0.saturating_sub(reads) as u64,
+    ];
+    PHASES.with(|costs| {
+        if let Some(costs) = costs.borrow_mut().as_mut() {
+            let row = costs.phases.entry(phase).or_default();
+            for (sum, value) in row.iter_mut().zip(sample) {
+                *sum += value;
+            }
+        }
+    });
+    value
+}
+/// The keys one page of the observed pass selected.
+pub(in crate::snapshots) fn record_selected<'a>(keys: impl Iterator<Item = &'a String>) {
+    PHASES.with(|costs| {
+        if let Some(costs) = costs.borrow_mut().as_mut() {
+            costs.selected.push(keys.cloned().collect());
+        }
+    });
+}
+fn observe_phases<T>(run: impl FnOnce() -> T) -> (T, PhaseCosts) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PHASES.with(|costs| costs.borrow_mut().take());
+        }
+    }
+    PHASES.with(|costs| assert!(costs.borrow_mut().replace(PhaseCosts::default()).is_none()));
+    let _reset = Reset;
+    let value = run();
+    let costs = PHASES.with(|costs| costs.borrow_mut().take().unwrap());
+    (value, costs)
+}
+
 #[derive(Default)]
 struct Work {
     logs: u64,
@@ -529,19 +586,21 @@ impl<'a> Driver<'a> {
             }
         }
         self.paced = crate::snapshot_sync::resource_schedule::needs_pacing(&scan);
-        finalize_scan_after_policy(source, &mut scan, &mut index);
-        let mut ledger = crate::snapshot_sync::tail_ack_ledger::AckLedger::new(source);
-        ledger.deliver(&scan.snapshots);
-        assert!(scan.snapshots.iter().all(|item| ledger.settled(item)));
-        index.record_accepted_snapshot_fingerprints(
-            &scan
-                .snapshots
-                .iter()
-                .map(|item| item.snapshot_fingerprint.clone())
-                .collect(),
-        );
-        let acks = exact_acks_for_test(&scan.snapshots);
-        accept_upload_context_acks_for_test(&mut index, &scan.snapshots, &acks);
+        timed("finish", || {
+            finalize_scan_after_policy(source, &mut scan, &mut index);
+            let mut ledger = crate::snapshot_sync::tail_ack_ledger::AckLedger::new(source);
+            ledger.deliver(&scan.snapshots);
+            assert!(scan.snapshots.iter().all(|item| ledger.settled(item)));
+            index.record_accepted_snapshot_fingerprints(
+                &scan
+                    .snapshots
+                    .iter()
+                    .map(|item| item.snapshot_fingerprint.clone())
+                    .collect(),
+            );
+            let acks = exact_acks_for_test(&scan.snapshots);
+            accept_upload_context_acks_for_test(&mut index, &scan.snapshots, &acks);
+        });
         if scan.census_complete {
             self.reselect_active = false;
         }
@@ -1347,6 +1406,7 @@ fn resource_paced_rewalk_replay() {
 
 mod mcp_shapes;
 mod native_qos;
+mod probe_memo;
 
 /// [regress] A real watcher hint drains the changed last file ahead of an
 /// unfinished native census. A cadence-only event cannot substitute for it.

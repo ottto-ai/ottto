@@ -1082,6 +1082,11 @@ pub(crate) fn logical_write_bytes() -> Option<u64> {
 }
 
 impl DiskBytes {
+    /// Tests only: the process energy counter, where the platform has one.
+    #[cfg(test)]
+    pub(crate) fn energy_nj_for_test(&self) -> Option<u64> {
+        self.counters.0[0]
+    }
     /// macOS `proc_pid_rusage` only; `None` elsewhere or on a failed read.
     pub(crate) fn now() -> Option<Self> {
         #[cfg(target_os = "macos")]

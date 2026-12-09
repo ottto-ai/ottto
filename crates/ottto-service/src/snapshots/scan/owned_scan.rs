@@ -7,6 +7,7 @@ mod step;
 mod trace_projection;
 
 use crate::local_resource_diagnostics::stage_memory::{self, Gauge};
+use crate::snapshots::discovery::traversal::fresh_probe::FreshProbePage;
 use crate::snapshots::discovery::traversal::scan_traversal_context_fingerprint;
 use crate::snapshots::*;
 
@@ -967,6 +968,15 @@ impl OwnedSourceScan {
                 !due
             });
         }
+        // The fresh-data probe for this page's turn choice and selection.
+        // Settled answers carry over from earlier passes; the answers are
+        // today's either way.
+        let fresh_probe = FreshProbePage::begin(
+            carry_cache
+                .filter(|_| source == SnapshotSource::Codex && selection_limit > 0)
+                .map(|(cache, _)| cache),
+            index,
+        );
         // Fresh data gets a bounded page of its own, at most every other
         // ordinary page. Mixing it behind 64 MiB of census revalidation
         // starves it; always putting it first can starve the census instead.
@@ -982,7 +992,7 @@ impl OwnedSourceScan {
             && traversal.codex_freshness_yield
             && codex_census_turn_was_last(&traversal.scan_roots)
             && traversal.pending_candidates.iter().any(|candidate| {
-                !candidate.census_member && !codex_fresh_data_pending(candidate, index)
+                !candidate.census_member && !fresh_probe.pending(candidate, index)
             });
         let freshness_page = source == SnapshotSource::Codex
             && selection_limit > 0
@@ -990,7 +1000,7 @@ impl OwnedSourceScan {
             && traversal
                 .pending_candidates
                 .iter()
-                .any(|candidate| codex_fresh_data_pending(candidate, index))
+                .any(|candidate| fresh_probe.pending(candidate, index))
             && codex_selection_may_exhaust_page(
                 traversal,
                 selection_limit,
@@ -1019,7 +1029,7 @@ impl OwnedSourceScan {
                 selection_limit
             };
             let ordinary_only = |candidate: &ScanTraversalPath| {
-                !candidate.census_member && !codex_fresh_data_pending(candidate, index)
+                !candidate.census_member && !fresh_probe.pending(candidate, index)
             };
             // A fresh page first gives up to half its slots to fresh plain
             // rollouts in queue order, so a hinted compressed backlog cannot
@@ -1029,7 +1039,7 @@ impl OwnedSourceScan {
                 traversal.pending_candidates.retain(|candidate| {
                     let due = pending_paths.len() < reserve
                         && !codex_archive_path(&candidate.path)
-                        && codex_fresh_data_pending(candidate, index);
+                        && fresh_probe.pending(candidate, index);
                     if due {
                         pending_paths.push(candidate.clone());
                     }
@@ -1044,9 +1054,9 @@ impl OwnedSourceScan {
                 };
                 let eligible = pending_paths.len() < limit
                     && if freshness_page {
-                        codex_fresh_data_pending(&candidate, index)
+                        fresh_probe.pending(&candidate, index)
                     } else if census_page {
-                        candidate.census_member && !codex_fresh_data_pending(&candidate, index)
+                        candidate.census_member && !fresh_probe.pending(&candidate, index)
                     } else {
                         ordinary_only(&candidate)
                     };
@@ -1066,7 +1076,7 @@ impl OwnedSourceScan {
                     };
                     if pending_paths.len() < limit
                         && candidate.census_member
-                        && !(census_fill && codex_fresh_data_pending(&candidate, index))
+                        && !(census_fill && fresh_probe.pending(&candidate, index))
                     {
                         pending_paths.push(candidate);
                     } else {
@@ -1075,6 +1085,7 @@ impl OwnedSourceScan {
                 }
             }
         }
+        fresh_probe.finish(index);
         // Freeze dedicated primary work, retry riders and census fill here;
         // later hints cannot displace the selected prefix.
         let selection_limit = if freshness_page || census_page || ordinary_turn {
