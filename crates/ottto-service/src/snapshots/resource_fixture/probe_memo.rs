@@ -141,25 +141,22 @@ fn resource_codex_settled_probe_memo() {
         }
     }
     assert_eq!(selected[0], selected[1], "the memo selects the same pages");
-    let filled = fills[0].iter().position(|&settled| settled > 0);
-    assert!(
-        filled.is_some_and(|at| at <= 1),
-        "the memo fills by pass 2: {:?}",
-        fills[0]
-    );
-    let first_hit = filled.map_or(ZERO_READ_PASSES, |at| at + 1);
+    // Pass 1 fills every answer. Its commit then writes each head for the
+    // first time, which drops those answers, so a cold start hits from pass
+    // 3. The warm restart below writes no new heads and hits on pass 2.
+    assert!(fills[0][0] > 0, "the memo fills on pass 1: {:?}", fills[0]);
     let passes = select_reads[0].iter().zip(&select_reads[1]).enumerate();
-    for (pass, (memo, live)) in passes.take(ZERO_READ_PASSES).skip(first_hit) {
+    for (pass, (memo, live)) in passes.take(ZERO_READ_PASSES).skip(2) {
         assert!(
             memo * 5 <= *live,
             "pass {}: {memo} memo vs {live} live head reads",
             pass + 1
         );
     }
-    let full = sizes[first_hit.min(sizes.len() - 1)];
-    for (pass, &(answers, bytes)) in sizes.iter().enumerate().skip(first_hit) {
+    let settled = sizes[1].1;
+    for (pass, &(answers, bytes)) in sizes.iter().enumerate() {
         assert!(
-            bytes <= 260 * answers.max(1) && bytes <= full.1,
+            bytes <= 260 * answers.max(1) && (pass == 0 || bytes <= settled),
             "pass {}: {answers} answers in {bytes} bytes",
             pass + 1
         );
