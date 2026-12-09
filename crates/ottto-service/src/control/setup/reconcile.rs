@@ -136,6 +136,7 @@ pub(crate) fn reconcile_setup_scan_in_background(daemon: &LocalDaemon) {
                     false,
                     Some(&device.device_id),
                     &mut actions_processed,
+                    None,
                 )?;
                 let status = result["status"].as_str();
                 Ok((
@@ -150,6 +151,7 @@ pub(crate) fn reconcile_setup_scan_in_background(daemon: &LocalDaemon) {
                     &mut credentials,
                     &machine,
                     &mut actions_processed,
+                    None,
                 )?;
                 request_snapshot_sync_after_setup_actions(daemon, &actions);
                 Ok((

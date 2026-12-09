@@ -20,6 +20,9 @@ require_command shasum
 jq -e '
   (.required | index("rollback"))
   and (.required | index("supply_chain"))
+  and (.required | index("companion_profile_sha256") == null)
+  and (.properties.companion_profile_sha256
+       | .type == "string" and .maxLength == 64 and .pattern == "^[0-9a-f]{64}$")
   and (.properties.rollback.required | index("immutable_prefix"))
   and (.properties.rollback.required | index("latest_manifest_url"))
   and (.properties.rollback.properties.preserve_failed_version.const == true)
@@ -200,6 +203,10 @@ write_manifest() {
 dev_manifest="$REL/dev-manifest.json"
 write_manifest "dev" "$sha" "false" "false" "false" "$dev_manifest"
 "$GATE" --manifest "$dev_manifest" >/dev/null
+
+profile_manifest="$REL/profile-manifest.json"
+jq --arg sha256 "$sha" '.companion_profile_sha256 = $sha256' "$dev_manifest" > "$profile_manifest"
+"$GATE" --manifest "$profile_manifest" >/dev/null
 
 # expect_gate_failure <label> <expected message> <jq filter>: a dev manifest
 # variant, written beside the release files, must fail with that message.
@@ -564,6 +571,34 @@ PLIST
 
   codesign --force --sign - "$app_bundle" >/dev/null 2>&1
   "$GATE" --manifest "$app_manifest" >/dev/null
+
+  # [behaviour] A stable app must be the Developer ID release build: an
+  # ad-hoc app without the release entitlements and embedded provisioning
+  # profile fails the gate, since it could not use its keychain group and a
+  # mismatched profile would stop it launching.
+  stable_app_manifest="$REL/stable-app-manifest.json"
+  jq '.channel = "stable"
+      | .version = "0.1.0"
+      | .rollback.immutable_prefix = "https://install.ottto.net/ottto-local-platform/releases/stable/0.1.0"
+      | .rollback.latest_manifest_url = "https://install.ottto.net/ottto-local-platform/releases/stable/latest/release-manifest.json"
+      | .artifacts[0].url = "https://install.ottto.net/ottto-local-platform/releases/stable/0.1.0/Fake.zip"
+      | .artifacts[0].signed = true
+      | .artifacts[0].notarized = true
+      | .artifacts[0].gatekeeper_assessed = true
+      | .supply_chain.sbom.url = "https://install.ottto.net/ottto-local-platform/releases/stable/0.1.0/ottto-local-platform-sbom.cdx.json"
+      | .supply_chain.slsa_build.attested = true
+      | .supply_chain.slsa_build.verified = true
+      | .supply_chain.sbom.attested = true
+      | .supply_chain.sbom.verified = true' \
+    "$app_manifest" > "$stable_app_manifest"
+  if "$GATE" --manifest "$stable_app_manifest" >"$TMP_DIR/stable-app.out" 2>&1; then
+    echo "Expected an ad-hoc stable app to fail the release gate" >&2
+    exit 1
+  fi
+  grep -Fq "Stable macOS app failed the Companion release signing check: Fake.app" "$TMP_DIR/stable-app.out" || {
+    echo "Release gate did not run the Companion release signing check: $(cat "$TMP_DIR/stable-app.out")" >&2
+    exit 1
+  }
 
   # Launch evidence must name the app this manifest verifies.
   other_app_evidence="$REL/other-app-launch-smoke.json"

@@ -276,6 +276,15 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
         );
         let mut loaded = e2_pipeline_scan_fixture::replace_index_for_test(&seed, &path);
         assert!(loaded.decode_holds.is_empty());
+        let census = |index: &ScanIndex| {
+            crate::local_resource_diagnostics::stored_proof::tests::observe(|| {
+                index.account_claude_usage_authority_census_health(&mut SourceScanResult::empty(
+                    SnapshotSource::ClaudeCode,
+                ))
+            })
+            .1
+        };
+        assert_eq!(census(&loaded)["witness_families"], 1);
         let record = &loaded.claude_usage_authority_quarantine["family"];
         assert_eq!(
             record.failed_reconstruction_count,
@@ -314,6 +323,9 @@ fn lenient_authority_scalar_repair_and_held_family_correction_custody() {
         );
         let mut held = e2_pipeline_scan_fixture::replace_index_for_test(&loaded, &path);
         assert!(held.decode_holds_family("family"));
+        let counts = census(&held);
+        assert_eq!(counts["holds"], 2);
+        assert_eq!(counts["witness_families"], 0);
         held.drop_unbound_claude_authority_records("test");
         held = e2_pipeline_scan_fixture::seed_index_for_test(&held, &path);
         held.save(&path).unwrap();

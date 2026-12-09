@@ -363,7 +363,15 @@ Desktop metadata cache.
 The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
-when Readable labels is off. Under item-size pressure an oversize item
+when Readable labels is off. The method and the list travel together. An empty
+list is sent only when request 1 was measured with no MCP tool names or
+instructions, the roster saw a tool list (the measured request shape for Claude
+Code, a world-state tool section for Codex), never overflowed, and has no row.
+Otherwise an empty roster sends neither key. Item-size shedding drops the empty
+pair like any roster. Two cases still read as empty because the roster fact
+keeps no bit for them: a Codex tool section first seen after the opening, and a
+Claude MCP tool sent only as a deferred entry of the request shape with no
+deferred-tools text, tool addition or attachment. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
@@ -798,7 +806,8 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Provider sign-in upkeep**: `claude_browser_auth`, `claude_refresher`, `claude_spawn_gate`,
   `claude_upkeep`, `codex_sign_in`.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
-  `context_footprint`, `context_posture`, `context_file_counts`, `instruction_inventory`,
+  `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`),
+  `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
   `control_plane_health`, `session_launch/`, `launch_events`, `agent_configs/`.

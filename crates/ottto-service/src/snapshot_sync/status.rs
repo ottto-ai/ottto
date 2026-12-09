@@ -690,13 +690,22 @@ pub(crate) fn backend_agent_status_rows(
         .collect()
 }
 
+pub(super) fn agent_status_upload_rows(
+    snapshots: &[AgentStatusSnapshot],
+) -> Vec<AgentStatusSnapshot> {
+    let mut rows = backend_agent_status_rows(snapshots);
+    // A retry may carry newer stored-proof bits. The bits only rise.
+    crate::local_resource_diagnostics::stored_proof::append_to_claude_rows(&mut rows);
+    rows
+}
+
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
 ) -> Result<usize> {
-    let backend_snapshots = backend_agent_status_rows(snapshots);
+    let backend_snapshots = agent_status_upload_rows(snapshots);
     if backend_snapshots.is_empty() {
         return Ok(0);
     }

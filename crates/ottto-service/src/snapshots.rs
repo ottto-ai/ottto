@@ -1579,6 +1579,14 @@ use session_facts::display_title::{
 
 mod scan;
 
+/// A workspace's repository identity through the snapshot path's bounded
+/// cache (labels on), for the memory inventory's store binding.
+pub(crate) fn repository_identity_cached(
+    workspace: &Path,
+) -> crate::context_footprint::RepositoryIdentity {
+    scan::accumulator::cached_repository_identity(workspace)
+}
+
 /// Rest-heap diagnostics: cached repository identities, or None while busy.
 pub(crate) fn repository_identity_entries() -> Option<usize> {
     scan::accumulator::repository_identity_entries()

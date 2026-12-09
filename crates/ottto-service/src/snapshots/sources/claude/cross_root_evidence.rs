@@ -151,6 +151,15 @@ impl EvidenceScope {
         scope
             .roots
             .extend(scope.holders.values().flatten().cloned());
+        let other_roots = kept
+            .iter()
+            .chain(scope.parents.values().flatten())
+            .chain(scope.holders.values().flatten())
+            .collect::<BTreeSet<_>>()
+            .len();
+        crate::local_resource_diagnostics::stored_proof::scope_roots(
+            scope.roots.len().saturating_sub(other_roots),
+        );
         scope
     }
 

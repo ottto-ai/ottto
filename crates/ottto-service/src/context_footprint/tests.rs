@@ -76,6 +76,26 @@ fn probe_context(fixture: &ProbeFixture, timeout: Duration) -> Result<String> {
     capture_claude_context(command, &ottto_core::ClaudeConfigDirSlot::Default, timeout)
 }
 
+#[test]
+fn only_the_sampled_mcp_run_waits_for_mcp_servers() {
+    for sampled in [false, true] {
+        let mut command = Command::new("claude");
+        let timeout = configure_claude_context_command(&mut command, sampled);
+        let nonblocking: Vec<_> = command
+            .get_envs()
+            .filter(|(key, _)| *key == "MCP_CONNECTION_NONBLOCKING")
+            .map(|(_, value)| value.map(|value| value.to_owned()))
+            .collect();
+        if sampled {
+            assert_eq!(nonblocking, [Some(std::ffi::OsString::from("0"))]);
+            assert_eq!(timeout, CONTEXT_MCP_COMMAND_TIMEOUT);
+        } else {
+            assert!(nonblocking.is_empty());
+            assert_eq!(timeout, CONTEXT_COMMAND_TIMEOUT);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -1356,4 +1376,97 @@ fn capped_git_output_drains_large_output_and_refuses_over_cap() {
         Some("\u{e9}".repeat(4096))
     );
     fs::remove_dir_all(repo).unwrap();
+}
+
+fn context_markdown_with_mcp_tools(count: usize) -> String {
+    let mut markdown = String::from(
+        "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### MCP Tools\n| Tool | Server | Tokens |\n|---|---|---:|\n",
+    );
+    for row in expected_mcp_rows(count) {
+        markdown.push_str(&format!(
+            "| {} | {} | {} |\n",
+            row.name, row.server, row.tokens
+        ));
+    }
+    markdown
+}
+
+fn expected_mcp_rows(count: usize) -> Vec<ContextFootprintMcpToolInput> {
+    (0..count)
+        .map(|index| {
+            let server = format!("server_{:02}", index % 24);
+            ContextFootprintMcpToolInput {
+                name: format!("mcp__{server}__tool_{index:04}"),
+                server,
+                tokens: 120,
+            }
+        })
+        .collect()
+}
+
+/// Uploads `request` and returns the request body that was sent.
+fn upload_and_capture_body(request: &mut ContextFootprintIngestRequest, name: &str) -> Vec<u8> {
+    let support = temp_dir(name);
+    let (client, server) = crate::snapshot_client::config_upload_backend(r#"{"accepted":true}"#);
+    let uploaded = upload_if_changed(
+        &client,
+        &|| Ok("synthetic-relay".to_string()),
+        &support,
+        "synthetic-destination",
+        request,
+        FootprintRules {
+            policy: Default::default(),
+            names_withheld: false,
+            codex_skill_list: false,
+        },
+    )
+    .expect("upload");
+    assert!(uploaded);
+    let http = server.join().unwrap();
+    fs::remove_dir_all(support).unwrap();
+    let (_, body) = http.split_once("\r\n\r\n").expect("request body");
+    body.as_bytes().to_vec()
+}
+
+#[test]
+fn every_mcp_tool_row_is_parsed_and_sent() {
+    // A real Claude Code /context listed 552 tools. Every row it prints is
+    // parsed and sent, with no row limit (the parser kept only 500 before).
+    for (count, name) in [
+        (501, "footprint-mcp-501"),
+        (552, "footprint-mcp-552"),
+        (5_001, "footprint-mcp-5001"),
+    ] {
+        let expected = expected_mcp_rows(count);
+        let parsed = parse_context_markdown(&context_markdown_with_mcp_tools(count))
+            .expect("parse")
+            .mcp_tools;
+        assert_eq!(parsed, expected, "{count} rows");
+        let mut request = sample_request();
+        request.mcp_tools = parsed;
+        let body = upload_and_capture_body(&mut request, name);
+        assert_eq!(request.mcp_tools, expected);
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["mcp_tools"].as_array().unwrap().len(), count);
+        assert_eq!(sent["mcp_tools"], serde_json::to_value(&expected).unwrap());
+    }
+}
+
+#[test]
+fn captures_of_at_most_500_mcp_rows_upload_unchanged() {
+    for count in [0, 1, 499, 500] {
+        let parsed = parse_context_markdown(&context_markdown_with_mcp_tools(count))
+            .expect("parse")
+            .mcp_tools;
+        assert_eq!(parsed, expected_mcp_rows(count), "{count} rows");
+        let mut request = sample_request();
+        request.mcp_tools = parsed;
+        let before = request.clone();
+        let hash = request_content_hash_for_request(&request).unwrap();
+        let expected = serde_json::to_vec(&serde_json::to_value(&request).unwrap()).unwrap();
+        let body = upload_and_capture_body(&mut request, &format!("footprint-mcp-old-{count}"));
+        assert_eq!(request, before);
+        assert_eq!(body, expected);
+        assert_eq!(request_content_hash_for_request(&request).unwrap(), hash);
+    }
 }

@@ -97,7 +97,14 @@ impl Drop for IdentityMutationReservation {
 
 pub(in crate::control) fn reserve_identity_mutation(
 ) -> Result<IdentityMutationReservation, LocalApiError> {
+    reserve_identity_mutation_for_app_work(None)
+}
+
+pub(super) fn reserve_identity_mutation_for_app_work(
+    work: Option<&dyn crate::control::app_work::AppWork>,
+) -> Result<IdentityMutationReservation, LocalApiError> {
     let _identity_lifecycle_lock = lock_setup_run_binding();
+    crate::control::app_work::check(work)?;
     reserve_identity_mutation_locked()
 }
 
@@ -1979,6 +1986,9 @@ pub(in crate::control) fn auth_reset(
         let _identity_lifecycle_lock = lock_setup_run_binding();
         identity_reservation.validate_locked()?;
         require_setup_run_still_bound(daemon, only_if_bound)?;
+        // A memory inventory pass started under this identity mints, sends
+        // and writes nothing more.
+        crate::context_footprint::end_memory_inventory_passes(&default_support_dir());
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;
