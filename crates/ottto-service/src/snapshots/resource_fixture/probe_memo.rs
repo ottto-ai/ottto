@@ -119,7 +119,9 @@ fn resource_codex_settled_probe_memo() {
             driver.fixture.on_committed_route(driver.session.path());
             for pass in 1..=2u64 {
                 take_page_counts_for_test();
-                let ((), costs) = observe_phases(|| driver.page(70_000 + 30 * pass));
+                let ((), costs) = observe_phases(|| {
+                    driver.page(70_000 + 30 * pass);
+                });
                 let [live_pages, settled, unsettled] = take_page_counts_for_test();
                 let select = costs.phases.get("select").copied().unwrap_or_default();
                 let row = json!({
