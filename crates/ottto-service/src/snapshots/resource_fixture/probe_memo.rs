@@ -26,6 +26,8 @@ fn resource_codex_settled_probe_memo() {
     let mut selected: [Vec<Vec<BTreeSet<String>>>; 2] = Default::default();
     let mut select_reads: [Vec<u64>; 2] = Default::default();
     let mut fills: [Vec<usize>; 2] = Default::default();
+    // Warm restart: (select head reads, settled fills) per pass.
+    let mut restart = Vec::new();
     for (arm, (mode, memo)) in [("memo", true), ("bypass", false)].into_iter().enumerate() {
         // Same seed, same content: only the temporary root differs.
         let corpus = Corpus::generate([4, CODEX_FILES, 2]);
@@ -87,6 +89,30 @@ fn resource_codex_settled_probe_memo() {
                     .collect(),
             );
         }
+        if memo {
+            // A new process: the persisted heads stay, the memo starts empty.
+            driver.fixture.cache = Arc::default();
+            driver.fixture.on_committed_route(driver.session.path());
+            for pass in 1..=2u64 {
+                take_page_counts_for_test();
+                let ((), costs) = observe_phases(|| driver.page(70_000 + 30 * pass));
+                let [live_pages, settled, unsettled] = take_page_counts_for_test();
+                let select = costs.phases.get("select").copied().unwrap_or_default();
+                let row = json!({
+                    "mode": mode,
+                    "pass": pass,
+                    "kind": "restart",
+                    "select_wall_us": select[0],
+                    "select_cpu_us": select[1],
+                    "select_load_head_calls": select[2],
+                    "live_pages": live_pages,
+                    "settled_misses": settled,
+                    "unsettled_misses": unsettled,
+                });
+                println!("resource_codex_probe_memo {row}");
+                restart.push((select[2], settled));
+            }
+        }
     }
     assert_eq!(selected[0], selected[1], "the memo selects the same pages");
     let filled = fills[0].iter().position(|&settled| settled > 0);
@@ -104,4 +130,11 @@ fn resource_codex_settled_probe_memo() {
             pass + 1
         );
     }
+    let [(first_reads, first_fills), (second_reads, _)] = restart[..] else {
+        panic!("two restart passes: {restart:?}");
+    };
+    assert!(
+        first_fills > 0 && second_reads * 5 <= first_reads,
+        "warm restart fills on its first pass: {restart:?}"
+    );
 }
