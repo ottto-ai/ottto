@@ -11,6 +11,22 @@ use crate::snapshots::discovery::traversal::fresh_probe::{
 const ZERO_READ_PASSES: usize = 6;
 const CODEX_FILES: usize = 3_400;
 
+/// Answers the memo holds and its charged bytes, equal to its allocated heap
+/// (`memo_charge_is_its_heap_and_stays_flat_across_passes`).
+fn memo_size(driver: &Driver<'_>) -> (usize, usize) {
+    driver
+        .fixture
+        .cache
+        .with_cursor(|cursor| {
+            let memo = &cursor.headers.fresh_probes;
+            (
+                memo.len_for_test(),
+                memo.charged_bytes().unwrap_or(usize::MAX),
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn energy_nj() -> Option<u64> {
     crate::local_resource_diagnostics::DiskBytes::now().and_then(|disk| disk.energy_nj_for_test())
 }
@@ -28,6 +44,8 @@ fn resource_codex_settled_probe_memo() {
     let mut fills: [Vec<usize>; 2] = Default::default();
     // Warm restart: (select head reads, settled fills) per pass.
     let mut restart = Vec::new();
+    // Memo arm: (answers, charged bytes) after each pass.
+    let mut sizes = Vec::new();
     for (arm, (mode, memo)) in [("memo", true), ("bypass", false)].into_iter().enumerate() {
         // Same seed, same content: only the temporary root differs.
         let corpus = Corpus::generate([4, CODEX_FILES, 2]);
@@ -54,6 +72,7 @@ fn resource_codex_settled_probe_memo() {
                 .map(|(before, after)| after.saturating_sub(before));
             let phase = |name: &str| costs.phases.get(name).copied().unwrap_or_default();
             let [live_pages, settled, unsettled] = take_page_counts_for_test();
+            let (memo_answers, memo_bytes) = memo_size(&driver);
             let row = json!({
                 "mode": mode,
                 "pass": pass,
@@ -73,8 +92,13 @@ fn resource_codex_settled_probe_memo() {
                 "live_pages": live_pages,
                 "settled_misses": settled,
                 "unsettled_misses": unsettled,
+                "memo_answers": memo_answers,
+                "memo_bytes": memo_bytes,
             });
             println!("resource_codex_probe_memo {row}");
+            if memo {
+                sizes.push((memo_answers, memo_bytes));
+            }
             select_reads[arm].push(phase("select")[2]);
             fills[arm].push(settled);
             selected[arm].push(
@@ -127,6 +151,14 @@ fn resource_codex_settled_probe_memo() {
         assert!(
             memo * 5 <= *live,
             "pass {}: {memo} memo vs {live} live head reads",
+            pass + 1
+        );
+    }
+    let full = sizes[first_hit.min(sizes.len() - 1)];
+    for (pass, &(answers, bytes)) in sizes.iter().enumerate().skip(first_hit) {
+        assert!(
+            bytes <= 260 * answers.max(1) && bytes <= full.1,
+            "pass {}: {answers} answers in {bytes} bytes",
             pass + 1
         );
     }

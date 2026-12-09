@@ -625,7 +625,7 @@ fn settled_answers_match_the_live_probe_on_a_random_schedule() {
     assert!(hits > 0 && misses > 0, "the schedule exercises both paths");
 }
 
-/// [regress] The memo's charge is its counted heap, at most 260 bytes per
+/// [regress] The memo's charge is its allocated heap, at most 260 bytes per
 /// answer for real rollout key lengths (about 120 bytes), and repeated
 /// passes at a fixed queue do not grow it. A pruned roster releases exactly
 /// its keys.
@@ -646,9 +646,17 @@ fn memo_charge_is_its_heap_and_stays_flat_across_passes() {
         assert!((110..=130).contains(&average), "key length {average}");
         // Probe order is queue order, not key order.
         let order = |n: usize| (n * 7919) % files;
-        let mut memo = FreshProbeMemo::default();
-        memo.fill_page_for_test(&route, None, (0..files).map(|n| keys[order(n)].clone()));
+        // The allocator's count of what the filled memo holds.
+        let (mut memo, heap) = crate::retry_allocation_probe::measure(|| {
+            let mut memo = FreshProbeMemo::default();
+            memo.fill_page_for_test(&route, None, (0..files).map(|n| keys[order(n)].clone()));
+            memo
+        });
         let charged = memo.charged_bytes().unwrap();
+        assert_eq!(
+            heap.requested_live, charged as isize,
+            "{files}: charge is the heap"
+        );
         assert_eq!(memo.len_for_test(), files);
         assert_eq!(Some(charged), memo.walked_bytes_for_test());
         assert!(
