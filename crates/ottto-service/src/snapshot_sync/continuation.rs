@@ -17,7 +17,7 @@ use super::SNAPSHOT_SYNC_LOCK;
 use super::SNAPSHOT_SYNC_WORKER_STACK_BYTES;
 use crate::adaptive_collector::{ContinuationPacing, SourceCadence};
 use crate::snapshots::sampled_scan::SharedCache;
-use crate::snapshots::{CodexCursorPort, CodexCursorTicket};
+use crate::snapshots::{CodexCursorPort, CodexCursorTicket, PerSource};
 use crate::LocalDaemon;
 use anyhow::anyhow;
 use ottto_core::LocalDeviceBinding;
@@ -180,14 +180,14 @@ pub(super) fn resident_scan_request_after_settlement(
     (existing || (bootstrap && power == PlatformState::Allowed && runnable)).then_some(bootstrap)
 }
 #[cfg(not(test))]
-fn with_last_destinations<T>(f: impl FnOnce(&mut [Option<[u8; 32]>; 3]) -> T) -> T {
-    static LAST: Mutex<[Option<[u8; 32]>; 3]> = Mutex::new([None; 3]);
+fn with_last_destinations<T>(f: impl FnOnce(&mut PerSource<Option<[u8; 32]>>) -> T) -> T {
+    static LAST: Mutex<PerSource<Option<[u8; 32]>>> = Mutex::new([None; SnapshotSource::COUNT]);
     f(&mut LAST.lock().unwrap_or_else(|p| p.into_inner()))
 }
 #[cfg(test)]
-fn with_last_destinations<T>(f: impl FnOnce(&mut [Option<[u8; 32]>; 3]) -> T) -> T {
+fn with_last_destinations<T>(f: impl FnOnce(&mut PerSource<Option<[u8; 32]>>) -> T) -> T {
     thread_local! {
-        static LAST: std::cell::RefCell<[Option<[u8; 32]>; 3]> = const { std::cell::RefCell::new([None; 3]) };
+        static LAST: std::cell::RefCell<PerSource<Option<[u8; 32]>>> = const { std::cell::RefCell::new([None; SnapshotSource::COUNT]) };
     }
     LAST.with(|last| f(&mut last.borrow_mut()))
 }
@@ -1008,7 +1008,7 @@ impl CycleSettlement {
 
 impl Drop for CycleSettlement {
     fn drop(&mut self) {
-        for source in super::lane::SNAPSHOT_SOURCES {
+        for source in SnapshotSource::ALL {
             if !self.collecting.contains(&source) {
                 drop_paced_request(source);
             }

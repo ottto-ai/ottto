@@ -92,19 +92,15 @@ fn newest_first_keeps_hint_slots_and_is_idempotent() {
 
 /// [behaviour] The walk sorts only while the first read is pending: with the
 /// flag off the queue is the walk's own (name) order, with it on the order of
-/// the source's row; every source names its order.
+/// the source's first-read policy.
 #[test]
 fn walk_end_sorts_only_during_the_first_read() {
-    use durable_sources::{DurableSource, SOURCES};
     assert_eq!(
-        SOURCES
-            .iter()
-            .map(|row| (row.source, row.first_read_newest_first))
-            .collect::<Vec<_>>(),
-        vec![
-            (DurableSource::ClaudeCode, false),
-            (DurableSource::Codex, true),
-            (DurableSource::Pi, true),
+        SnapshotSource::CLAUDE_FIRST.map(|source| (source, source.first_read_newest_first())),
+        [
+            (SnapshotSource::ClaudeCode, false),
+            (SnapshotSource::Codex, true),
+            (SnapshotSource::Pi, true),
         ]
     );
     let census = "2026-10-30T00:00:00Z";

@@ -1,12 +1,12 @@
-//! Private state store for the sources `v2_on` names. Storage rows convey
-//! custody, never acquisition, acceptance, or retirement authority.
+//! Private state store admitted by the index path and stored binding.
+//! Storage rows convey custody, never acquisition, acceptance, or retirement authority.
 //!
 //! Keep the engine boundary here: callers must not depend on SQLite handles,
 //! statements, SQL, or checkpoint tuples.
 //!
 //! Tail heads and pages are kinds of this store (`tail`), committed with the
 //! index; the retired restart-record directory is only removed, never read.
-use super::ScanIndex;
+use super::{scan_index_persistence, ScanIndex, SnapshotSource};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -172,10 +172,17 @@ struct Identity {
     fence_generation: u64,
 }
 
-/// Sources whose index routes through this store: their durable_sources row.
-fn v2_on(source: super::scan_index_persistence::Source) -> bool {
-    crate::snapshots::durable_sources::DurableSource::from_snapshot(source.snapshot()).is_some()
+impl scan_index_persistence::Source {
+    // Lives here, not beside the enum: the integration tests compile that file alone.
+    pub(crate) fn snapshot(self) -> SnapshotSource {
+        match self {
+            Self::Claude => SnapshotSource::ClaudeCode,
+            Self::Codex => SnapshotSource::Codex,
+            Self::Pi => SnapshotSource::Pi,
+        }
+    }
 }
+
 const INLINE_BYTES: usize = 512;
 const PART_BYTES: usize = 256 * 1024;
 const VALUE_BYTES: u64 = 64 * 1024 * 1024;

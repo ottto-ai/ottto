@@ -28,9 +28,8 @@ pub(in crate::snapshots) fn claude_head_session(
     claude::Claude::decode_head(revision, head, &mut acc)?;
     Ok(acc.source_session_id)
 }
-/// Every source's Tail codec: `$s` names the source's codec type inside
-/// `$arm`. A source joins by adding its arm here, never through its
-/// `state_v2` registry flag.
+/// Codec admission for every Tail source: `$s` names its codec type inside
+/// `$arm`. Storage admission still uses the index path and stored binding.
 macro_rules! with_codec {
     ($source:expr_2021, $s:ident => $arm:expr_2021) => {
         match $source {
@@ -53,6 +52,13 @@ macro_rules! with_codec {
 /// The reduction revision `source`'s codec writes.
 pub(in crate::snapshots) fn reduction_revision(source: SnapshotSource) -> u32 {
     with_codec!(source, S => S::REDUCTION_REVISION)
+}
+
+pub(in crate::snapshots) fn retained_heap(
+    source: SnapshotSource,
+    index: &ScanIndex,
+) -> Option<serde_json::Value> {
+    with_codec!(source, S => S::retained_heap(index))
 }
 
 mod job_template;
@@ -422,6 +428,9 @@ pub(in crate::snapshots) trait TailSource {
     /// The head stores the accepted usage totals: usage is accepted while the
     /// file is read, not folded at finish.
     const USAGE_BEFORE_FINISH: bool = false;
+    fn retained_heap(_index: &ScanIndex) -> Option<serde_json::Value> {
+        None
+    }
     fn collections() -> &'static [CollectionSpec];
     /// How many elements of `collection` the accumulator holds.
     fn elements(acc: &SnapshotAccumulator, collection: Collection) -> u64;

@@ -70,7 +70,6 @@ pub(super) fn hydrate_context(store: &mut sqlite::Sqlite) -> Result<(ScanIndex, 
     let mut bytes = Vec::new();
     tx.read_value(&header, &mut bytes)?;
     let identity: Identity = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(v2_on(identity.binding.source), Hold::ForeignBinding);
     kinds::hydrate_txn(&mut tx, identity.binding)
 }
 /// The one production save: merge current CAS custody, then run the

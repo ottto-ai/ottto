@@ -310,7 +310,6 @@ pub(in super::super) fn published(path: &Path) -> Result<bool> {
 
 fn binding(path: &Path) -> Option<super::super::scan_index_persistence::Binding> {
     super::super::scan_index_integration::scan_index_storage_binding(path)
-        .filter(|b| v2_on(b.source))
 }
 /// Tags this thread's storage events with the bound route's source for the
 /// rest of the operation, its result reporting included. Events inside a

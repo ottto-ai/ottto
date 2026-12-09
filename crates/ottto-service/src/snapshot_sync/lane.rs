@@ -531,7 +531,7 @@ pub(super) fn sync_once(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for source in SNAPSHOT_SOURCES.into_iter().filter(|_| walk_all) {
+    for source in SnapshotSource::ALL.into_iter().filter(|_| walk_all) {
         crate::snapshots::walk_idle::clear(source, "walk_all");
     }
     // Before credentials: a re-enabled source resumes even with no live device.
@@ -897,9 +897,6 @@ pub(crate) fn retained_with_withheld(
     }
 }
 
-pub(super) const SNAPSHOT_SOURCES: [SnapshotSource; SnapshotSource::ALL.len()] =
-    SnapshotSource::ALL;
-
 pub(crate) fn enabled_snapshot_sources(device: &LocalDeviceBinding) -> Vec<SnapshotSource> {
     enabled_snapshot_sources_in(device, &default_support_dir())
 }
@@ -909,7 +906,7 @@ pub(crate) fn enabled_snapshot_sources_in(
     device: &LocalDeviceBinding,
     support_dir: &Path,
 ) -> Vec<SnapshotSource> {
-    SNAPSHOT_SOURCES
+    SnapshotSource::ALL
         .into_iter()
         .filter(|source| source_granted(device, *source))
         .filter(|source| source_marker(support_dir, *source).is_none())
@@ -927,7 +924,7 @@ pub(super) fn heartbeat_source(device: &LocalDeviceBinding) -> Option<SnapshotSo
         .first()
         .copied()
         .or_else(|| {
-            SNAPSHOT_SOURCES
+            SnapshotSource::ALL
                 .into_iter()
                 .find(|source| source_granted(device, *source))
         })
@@ -1034,9 +1031,9 @@ pub(crate) fn apply_source_control(support_dir: &Path, reply: &serde_json::Value
         return;
     }
     for entry in entries {
-        let source = SNAPSHOT_SOURCES
-            .into_iter()
-            .find(|source| entry["source"].as_str() == Some(source.api_slug()));
+        let source = entry["source"]
+            .as_str()
+            .and_then(SnapshotSource::from_api_slug);
         let (Some(source), Some(revision @ 1..), Some(state @ ("enabled" | "disabled"))) = (
             source,
             entry["revision"].as_u64(),
@@ -1082,7 +1079,7 @@ pub(crate) fn disable_sources_dropped_from_grant(
     current: &LocalDeviceBinding,
     next: &LocalDeviceBinding,
 ) -> Result<()> {
-    SNAPSHOT_SOURCES
+    SnapshotSource::ALL
         .into_iter()
         .filter(|source| source_granted(current, *source) && !source_granted(next, *source))
         .try_for_each(|source| {
@@ -1100,7 +1097,7 @@ pub(crate) fn disable_sources_dropped_from_grant(
 /// paused for the next cycle. Errors can name paths, so only counts are
 /// logged.
 pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
-    for source in SNAPSHOT_SOURCES {
+    for source in SnapshotSource::ALL {
         let mut turn = source_erasure_turn();
         let state = source_marker(support_dir, source);
         // A paused Claude source keeps no memory inventory record, also
@@ -1225,13 +1222,9 @@ pub(crate) fn snapshot_namespace_has_store(support: &Path, namespace: &str) -> R
         let Some(name) = name.to_str() else {
             continue;
         };
-        let relevant = [
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Codex,
-            SnapshotSource::Pi,
-        ]
-        .iter()
-        .any(|source| name.starts_with(&format!("{}-scan-index", source.api_slug())));
+        let relevant = SnapshotSource::CLAUDE_FIRST
+            .iter()
+            .any(|source| name.starts_with(&format!("{}-scan-index", source.api_slug())));
         if !relevant {
             continue;
         }

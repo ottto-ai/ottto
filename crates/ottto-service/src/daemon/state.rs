@@ -181,7 +181,8 @@ pub(crate) struct DaemonState {
     pub(crate) source_reconciliation: BTreeMap<String, bool>,
     pub(crate) tracking_confirmation: tracking_confirmation::TrackingEpisodes,
     pub(crate) registered_source_grants: Vec<String>,
-    pub(crate) scan_index_health_revisions: [[u64; 3]; 3],
+    pub(crate) scan_index_health_revisions:
+        [snapshots::PerSource<u64>; snapshots::scan_index_health::REASONS.len()],
     /// Directory for the persisted per-source state files. `None` keeps
     /// source state purely in-memory (tests); production sets it via
     /// `with_source_state_dir(default_sources_dir())`.
@@ -268,7 +269,7 @@ impl DaemonState {
     /// fresh account starts with a fresh source history.
     pub(crate) fn clear_source_state(&mut self) {
         if let Some(dir) = self.source_state_dir.as_ref() {
-            for source in [SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi] {
+            for source in snapshots::SnapshotSource::ALL.map(snapshot_sync::source_kind) {
                 let slug = source_slug(&source);
                 let store = FileSourceStateStore::new(dir.join(source_state_file_name(slug)));
                 if let Err(error) = store.reset() {
@@ -279,11 +280,7 @@ impl DaemonState {
         self.source_first_seen.clear();
         self.source_reconciliation.clear();
         self.tracking_confirmation.clear_all();
-        for source in [
-            snapshots::SnapshotSource::ClaudeCode,
-            snapshots::SnapshotSource::Codex,
-            snapshots::SnapshotSource::Pi,
-        ] {
+        for source in snapshots::SnapshotSource::CLAUDE_FIRST {
             snapshot_sync::reset_collection_health(source);
         }
         self.registered_source_grants.clear();
@@ -444,7 +441,8 @@ impl LocalDaemon {
                 source_reconciliation: BTreeMap::new(),
                 tracking_confirmation: Default::default(),
                 registered_source_grants: Vec::new(),
-                scan_index_health_revisions: [[0; 3]; 3],
+                scan_index_health_revisions: [[0; snapshots::SnapshotSource::COUNT];
+                    snapshots::scan_index_health::REASONS.len()],
                 source_state_dir: None,
                 local_health_events: Vec::new(),
                 command_ledger: Vec::new(),
