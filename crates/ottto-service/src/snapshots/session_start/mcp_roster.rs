@@ -153,6 +153,10 @@ pub(super) struct NamespaceLine<'v> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalRosterRows {
     rows: Vec<LocalRow>,
+    /// Set only by `into_rows`: request 1 was measured with no MCP content,
+    /// the roster read its tool list and never saturated, so no rows means
+    /// no MCP server at start.
+    complete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -204,7 +208,7 @@ crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturat
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
-crate::heap_layout_bound::fields!(LocalRosterRows; rows);
+crate::heap_layout_bound::fields!(LocalRosterRows; rows, complete);
 crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, deferred_tokens, late_count, instructions_chars });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
@@ -680,13 +684,17 @@ impl McpRoster {
 
     /// The local rows, and whether they differ from the stored fact this
     /// roster was decoded from. A roster read from byte zero has no stored
-    /// fact to compare, so it reports no change. `mcp_names_tokens` is the
+    /// fact to compare, so it reports no change. The rows are complete when
+    /// request 1's measured parts hold no MCP names or instructions and the
+    /// roster read its tool list: the measured shape (Claude) or a
+    /// world-state tool section (Codex). `mcp_names_tokens` is the
     /// `start_tokens_mcp_names` the start sends: without it no row sends
     /// `deferred_tokens`.
     pub(super) fn into_rows(
         self,
         full_measured: bool,
         instructions_total: Option<u64>,
+        names_total: Option<u64>,
         mcp_names_tokens: Option<u64>,
     ) -> (LocalRosterRows, bool) {
         let changed = !self.rows.rows.is_empty()
@@ -696,8 +704,13 @@ impl McpRoster {
         let Self {
             mut rows,
             names_saturated,
+            world_tools,
             ..
         } = self;
+        rows.complete = !names_saturated
+            && names_total == Some(0)
+            && instructions_total == Some(0)
+            && (full_measured || world_tools);
         let attributed = rows
             .rows
             .iter()
@@ -920,7 +933,10 @@ impl Durable for McpRoster {
             return Err(Corrupt);
         }
         let mut roster = Self {
-            rows: LocalRosterRows { rows },
+            rows: LocalRosterRows {
+                rows,
+                complete: false,
+            },
             hashes,
             staged,
             names_saturated: bool::take(d)?,
@@ -976,26 +992,32 @@ impl SessionStartState {
 
 impl SnapshotSessionStart {
     /// Returns true when policy removed the only contents of this block.
+    /// The method and the list travel together: rows, or an empty list when
+    /// the complete roster found no server.
     pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) -> bool {
         let local = std::mem::take(&mut self.mcp_roster_rows);
         if names_enabled {
-            if self.start_mcp_servers.is_empty() {
-                self.start_mcp_servers = local.into_wire();
+            if self.start_mcp_servers.is_none() {
+                let complete = local.complete;
+                let rows = local.into_wire();
+                self.start_mcp_servers = (complete || !rows.is_empty()).then_some(rows);
             }
-            self.start_mcp_servers_method =
-                (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
+            self.start_mcp_servers_method = self
+                .start_mcp_servers
+                .is_some()
+                .then_some(mcp_roster::METHOD);
             false
         } else {
-            let local_present = !local.is_empty();
+            let local_present = !local.is_empty() || local.complete;
             let wire_present =
-                self.start_mcp_servers_method.is_some() || !self.start_mcp_servers.is_empty();
+                self.start_mcp_servers_method.is_some() || self.start_mcp_servers.is_some();
             self.clear_mcp_servers() && (local_present || wire_present)
         }
     }
 
     /// Returns true when this block has no other contents left.
     pub(crate) fn clear_mcp_servers(&mut self) -> bool {
-        self.start_mcp_servers = Vec::new();
+        self.start_mcp_servers = None;
         self.start_mcp_servers_method = None;
         self.mcp_roster_changed = false;
         *self == Self::default()
@@ -1070,7 +1092,11 @@ mod tests {
             },
         });
         unnamed += 1;
-        let rows = LocalRosterRows { rows }.into_wire();
+        let rows = LocalRosterRows {
+            rows,
+            complete: false,
+        }
+        .into_wire();
         let body = serde_json::to_string(&rows).unwrap();
         for vector in fixture["vectors"]
             .as_array()
@@ -1144,6 +1170,7 @@ mod tests {
                     };
                     MAX_ROWS
                 ],
+                complete: false,
             },
             staged: Some(StagedShape {
                 rows: vec![
@@ -1261,10 +1288,13 @@ mod tests {
         ];
         let sent = |total| {
             let roster = McpRoster {
-                rows: LocalRosterRows { rows: rows.clone() },
+                rows: LocalRosterRows {
+                    rows: rows.clone(),
+                    complete: false,
+                },
                 ..McpRoster::default()
             };
-            let (rows, _) = roster.into_rows(false, None, total);
+            let (rows, _) = roster.into_rows(false, None, None, total);
             rows.rows
                 .iter()
                 .map(|row| row.metrics.deferred_tokens)
@@ -1282,7 +1312,13 @@ mod tests {
     fn a_group_sums_tokens_only_when_every_line_has_them() {
         let opaque = |n: u64| format!("mcp__{n:032x}");
         let group = |rows: Vec<LocalRow>| {
-            let row = LocalRosterRows { rows }.into_wire().pop().unwrap();
+            let row = LocalRosterRows {
+                rows,
+                complete: false,
+            }
+            .into_wire()
+            .pop()
+            .unwrap();
             assert_eq!(row.group, Some("unnamed"));
             (row.metrics.deferred_chars, row.metrics.deferred_tokens)
         };

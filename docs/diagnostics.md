@@ -1391,13 +1391,28 @@ least 64 MiB, it is renamed in place to
 `<stem>.<YYYYMMDDTHHMMSSZ>.log` (UTC rotation time), for example
 `ottto-service.err.20261105T142358Z.log`, and a new empty file takes the
 original name. Archives matching exactly that pattern are deleted once older
-than 7 days, but the newest 2 are always kept; the live file and any other
-name are never touched. Pruning runs at every start and, while running,
+than 7 days, but the newest 2 are always kept; pruning never touches the
+live file or any other name. Pruning runs at every start and, while running,
 right after each rotation. While running, only the file stderr wrote to at
 startup rotates: if no new file can be opened after a rename, stderr keeps
 writing to that archive until the next start, and the archive is not
 rotated again. To read the full history, read the archives in name order, then the live file. A terminal,
 `/dev/null` or pipe on stderr is left alone.
+
+Two stderr log families share the log directory: `ottto-service.err` (the
+app's and the developer LaunchAgent) and `ottto-service.error` (the Homebrew
+service). Rotation prunes only the family stderr writes to, so a family no
+service writes any more would keep its live file and newest archives forever.
+Once per start, after rotation, the service removes the other family when its
+live `<stem>.log` is missing or was last modified more than 7 days ago. Only
+that live file decides: an archive newer than it does not keep the family. The
+family stderr writes to is never a candidate. Only regular files
+named exactly `<stem>.log` or `<stem>.<YYYYMMDDTHHMMSSZ>.log` in that same
+directory are removed; subdirectories are not entered, and symlinks are
+neither followed nor removed. One `stale_log_family_prune` record (source
+`unknown`) reports `outcome` (`pruned`, `fresh`, `live_not_file`,
+`unreadable` or `own_unknown`), `deleted_files`, `deleted_bytes`, `failed`
+(removals the system refused; never fatal) and `kept_not_file`.
 
 ## What To Share
 

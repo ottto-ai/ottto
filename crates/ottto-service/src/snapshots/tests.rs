@@ -1,4 +1,5 @@
 mod job_template;
+mod source_registration;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }
@@ -16510,7 +16511,6 @@ fn parse_codex_test_with_metadata(path: &Path, metadata: &CodexTitleMetadata) ->
         "2026-08-02T09:00:00Z",
         "fp".to_string(),
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(metadata),
         None,
         None,
@@ -18228,7 +18228,6 @@ fn parse_parentless_created_thread(
         &clock.at(3_600_000),
         "fp".to_string(),
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(&metadata),
         None,
         None,

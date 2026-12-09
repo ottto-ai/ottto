@@ -1986,6 +1986,9 @@ pub(in crate::control) fn auth_reset(
         let _identity_lifecycle_lock = lock_setup_run_binding();
         identity_reservation.validate_locked()?;
         require_setup_run_still_bound(daemon, only_if_bound)?;
+        // A memory inventory pass started under this identity mints, sends
+        // and writes nothing more.
+        crate::context_footprint::end_memory_inventory_passes(&default_support_dir());
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;

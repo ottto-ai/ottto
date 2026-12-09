@@ -1,5 +1,6 @@
 //! Content-free observations in the existing local service log, never wire data.
 //! CPU includes concurrent process work; maximum RSS is a lifetime high-water mark.
+use crate::snapshots::{PerSource, SnapshotSource};
 use serde::{ser::SerializeMap, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -204,6 +205,7 @@ mod shutdown;
 pub(crate) mod stage_memory;
 #[cfg(unix)]
 mod stderr_rotation;
+pub(crate) mod stored_proof;
 
 process_static!(fn with_claude_identity_over_cap: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8]);
 
@@ -733,20 +735,18 @@ const FORCED_SEED_START: usize = HOLD_WAKE_START + 2;
 const TAIL_LOAD_START: usize = FORCED_SEED_START + FORCED_SEEDS;
 const UNSELECTED_REASONS: usize = TAIL_LOAD_START + 2;
 process_static!(
-    /// Claude, Codex, Pi x reason, drained by that source's page line.
-    fn with_line_unselected: [AtomicU64; 3 * UNSELECTED_REASONS] =
-    [const { AtomicU64::new(0) }; 3 * UNSELECTED_REASONS]);
+    /// Per-source reasons, drained by that source's page line.
+    fn with_line_unselected: PerSource<[AtomicU64; UNSELECTED_REASONS]> =
+    [const { [const { AtomicU64::new(0) }; UNSELECTED_REASONS] }; SnapshotSource::COUNT]);
 /// The one per-source slot of every process-local diagnostic array here.
 fn source_slot(source: &str) -> Option<usize> {
-    ["claude_code", "codex", "pi"]
-        .iter()
-        .position(|s| *s == source)
+    SnapshotSource::from_api_slug(source).map(SnapshotSource::slot)
 }
 fn source_count(source: &str, reason: usize, f: impl FnOnce(&AtomicU64) -> u64) -> u64 {
     let Some(slot) = source_slot(source) else {
         return 0;
     };
-    with_line_unselected(|slots| f(&slots[UNSELECTED_REASONS * slot + reason]))
+    with_line_unselected(|slots| f(&slots[slot][reason]))
 }
 /// One skip decision, recorded after the gate decided; never a gate input.
 pub(crate) fn line_delivery_unselected(source: &str, reason: UnselectedReason) {
@@ -1012,11 +1012,7 @@ impl Source {
     const CODEX: Self = Self(Some(crate::snapshots::SnapshotSource::Codex));
     const UNKNOWN: Self = Self(None);
     fn from_slug(slug: &str) -> Self {
-        Self(
-            crate::snapshots::SnapshotSource::ALL
-                .into_iter()
-                .find(|source| source.api_slug() == slug),
-        )
+        Self(SnapshotSource::from_api_slug(slug))
     }
     fn slug(self) -> &'static str {
         self.0
@@ -1086,6 +1082,11 @@ pub(crate) fn logical_write_bytes() -> Option<u64> {
 }
 
 impl DiskBytes {
+    /// Tests only: the process energy counter, where the platform has one.
+    #[cfg(test)]
+    pub(crate) fn energy_nj_for_test(&self) -> Option<u64> {
+        self.counters.0[0]
+    }
     /// macOS `proc_pid_rusage` only; `None` elsewhere or on a failed read.
     pub(crate) fn now() -> Option<Self> {
         #[cfg(target_os = "macos")]
@@ -1685,7 +1686,7 @@ pub(crate) fn source_finish<T>(
     v2_active: bool,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let v2 = crate::snapshots::snapshot_source_from_api_slug(source)
+    let v2 = SnapshotSource::from_api_slug(source)
         .filter(|_| v2_active)
         .map(crate::snapshots::StateV2Pass::own);
     source_finish_inner(source, v2, None, inner)
@@ -1778,7 +1779,7 @@ pub(crate) fn index_clone_start(source: &str) {
 mod pass_outcomes;
 pub(crate) use pass_outcomes::pass_outcomes;
 use pass_outcomes::{PassOutcomes, PASS_OUTCOMES};
-process_static!(fn with_passes: std::sync::Mutex<[Option<PassStart>; 3]> = std::sync::Mutex::new([const { None }; 3]));
+process_static!(fn with_passes: std::sync::Mutex<PerSource<Option<PassStart>>> = std::sync::Mutex::new([const { None }; SnapshotSource::COUNT]));
 process_static!(fn with_pass_starts: AtomicU64 = AtomicU64::new(0));
 /// Passes started so far, then whether one is open. Read at an off-pass
 /// window's open and close; any change or open pass marks the window.
@@ -3345,6 +3346,10 @@ mod tests {
                 .unwrap();
                 source_prepare(source, || (), |_| false);
                 source_finish(source, false, || Ok(())).unwrap();
+                TEST_OUTPUT.with_borrow(|output| {
+                    let finish = output.as_ref().unwrap().last().unwrap();
+                    assert!(!finish.contains("\"stored_proof\""));
+                });
             });
             assert_finish_record(&records[1], source);
             assert_finish_record(&records[3], source);
@@ -3712,6 +3717,214 @@ mod tests {
                 assert_eq!(page["counts"]["tail_load_bytes"], bytes);
             }
         }
+    }
+
+    #[test]
+    fn diagnostic_slots_follow_canonical_source_order() {
+        let slots = ["codex", "claude_code", "pi", "unknown"].map(source_slot);
+        assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn interleaved_sources_keep_diagnostic_row_order_and_attribution() {
+        use crate::snapshots::{PriorHistory, ScanIndex};
+        use change_reason::{AdminCause, Token};
+
+        let (headers, records) = capture(|| {
+            use UnselectedReason::{Age, FirstReadAge, WithheldAbsenceAmbiguous};
+
+            for (source, skips, history, due) in [
+                (
+                    "codex",
+                    vec![FirstReadAge, FirstReadAge],
+                    PriorHistory::Moved,
+                    "due_codex",
+                ),
+                ("pi", vec![Age, Age, Age], PriorHistory::None, "due_pi"),
+                (
+                    "claude_code",
+                    vec![WithheldAbsenceAmbiguous],
+                    PriorHistory::Here,
+                    "due_claude",
+                ),
+            ] {
+                let count = skips.len() as u64;
+                source_prepare(
+                    source,
+                    || {
+                        prepare_due(PrepareDue {
+                            due,
+                            destination_switch: false,
+                            power: "ac",
+                        })
+                    },
+                    |_| false,
+                );
+                let slot = source_slot(source).unwrap();
+                with_passes(|passes| {
+                    passes.lock().unwrap()[slot].as_mut().unwrap().2[0] = Some(200 + count);
+                });
+
+                for reason in skips {
+                    line_delivery_unselected(source, reason);
+                }
+                jsonl::page(source, || {
+                    jsonl::line(10 * count as usize);
+                    jsonl::line_buffer(40 * count as usize);
+                });
+                change_reason::index_loaded(source, true, Some(history));
+                let admin_key = format!("{source}-admin");
+                change_reason::selected(
+                    source,
+                    admin_key.clone(),
+                    Token::AdminOther,
+                    AdminCause::Memo,
+                );
+                change_reason::admin_read(source, &admin_key, None, 100 * count);
+
+                let key = format!("{source}-new");
+                change_reason::selected(
+                    source,
+                    key.clone(),
+                    change_reason::new_file_token(source),
+                    AdminCause::Other,
+                );
+                let mut index = ScanIndex::default();
+                index.file_snapshot_fingerprints.insert(
+                    key,
+                    ["one", "two", "three"]
+                        .into_iter()
+                        .take(count as usize)
+                        .map(str::to_owned)
+                        .collect(),
+                );
+                change_reason::propagate(source, &index);
+                for fingerprint in ["one", "two", "three"].into_iter().take(count as usize) {
+                    change_reason::attempted(source, fingerprint, None, None, 7);
+                }
+            }
+
+            assert!(pass_state().1);
+            ["pi", "claude_code", "codex"].map(|source| {
+                let header = change_reason::request_header(source, ["one", "two", "three"]);
+                Probe::page().collection(
+                    source,
+                    CollectionCounts {
+                        scanned_files: 0,
+                        semantic_noops: 0,
+                        sampled_acquisition: None,
+                        full_causes: Default::default(),
+                    },
+                );
+                source_finish(source, false, || Ok(())).unwrap();
+                header
+            })
+        });
+        assert_eq!(
+            headers,
+            [
+                "append=3",
+                "source_reset=1,unattributed=2",
+                "destination_bootstrap=2,unattributed=1"
+            ]
+        );
+
+        let rows = records
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row["stage"].as_str(),
+                    Some(
+                        "source_prepare"
+                            | "native_collection_page"
+                            | "native_change_reasons"
+                            | "native_collection_jsonl_lines"
+                            | "source_finish"
+                    )
+                )
+            })
+            .collect::<Vec<_>>();
+        let order = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["stage"].as_str().unwrap(),
+                    row["source"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                ("source_prepare", "codex"),
+                ("source_prepare", "pi"),
+                ("source_prepare", "claude_code"),
+                ("native_collection_page", "pi"),
+                ("native_change_reasons", "pi"),
+                ("native_collection_jsonl_lines", "pi"),
+                ("source_finish", "pi"),
+                ("native_collection_page", "claude_code"),
+                ("native_change_reasons", "claude_code"),
+                ("native_collection_jsonl_lines", "claude_code"),
+                ("source_finish", "claude_code"),
+                ("native_collection_page", "codex"),
+                ("native_change_reasons", "codex"),
+                ("native_collection_jsonl_lines", "codex"),
+                ("source_finish", "codex"),
+            ]
+        );
+        for (row, due) in rows[..3].iter().zip(["due_codex", "due_pi", "due_claude"]) {
+            assert_eq!(row["counts"][due], 1);
+        }
+        for (rows, (unselected, token, entities, admin_bytes, line, buffer, pass_start)) in
+            rows[3..].chunks_exact(4).zip([
+                (
+                    serde_json::json!({"age": 3}),
+                    "append",
+                    3,
+                    300,
+                    30,
+                    120,
+                    203,
+                ),
+                (
+                    serde_json::json!({"withheld_absence_ambiguous": 1}),
+                    "source_reset",
+                    1,
+                    100,
+                    10,
+                    40,
+                    201,
+                ),
+                (
+                    serde_json::json!({"first_read_age": 2}),
+                    "destination_bootstrap",
+                    2,
+                    200,
+                    20,
+                    80,
+                    202,
+                ),
+            ])
+        {
+            assert_eq!(rows[0]["counts"]["line_delivery_unselected"], unselected);
+            let changes = &rows[1]["counts"]["change_reasons"];
+            assert_eq!(changes["upload"].as_object().unwrap().len(), 1);
+            assert_eq!(changes["upload"][token]["entities"], entities);
+            assert_eq!(
+                changes["admin_other_read"],
+                serde_json::json!({"memo.no_plan": {"files": 1, "native_bytes": admin_bytes}})
+            );
+            assert_eq!(
+                rows[2]["counts"],
+                serde_json::json!({"max_line_bytes": line, "max_line_buffer_bytes": buffer})
+            );
+            assert_eq!(
+                rows[3]["counts"]["pass"]["malloc_in_use_bytes_start"],
+                pass_start
+            );
+        }
+        assert!(!pass_state().1);
     }
 
     #[test]

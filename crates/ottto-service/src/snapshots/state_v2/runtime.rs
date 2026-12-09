@@ -143,11 +143,11 @@ struct RouteState {
     pass_written_start: Option<u64>,
     // This pass's unsaved Tail state, published by the next full save or at exit.
     tail: tail::TailStage,
-    // Files whose committed head a commit may have changed since the Codex
-    // header inventory's cache (its address) last took them (`take_head_writes`).
-    // `None` until it first asks, and again on each new session: then any head
-    // may have changed.
-    head_writes: Option<(usize, BTreeSet<Vec<u8>>)>,
+    // Per consumer kind (`HeadLogConsumer::slot`): files whose committed head a
+    // commit may have changed since that kind's cache (its address) last took
+    // them (`take_head_writes`). A slot is `None` until its kind first asks, and
+    // both are again on each new session: then any head may have changed.
+    head_writes: [Option<(usize, BTreeSet<Vec<u8>>)>; 2],
 }
 impl RouteState {
     fn report_hold(&self) {
@@ -213,6 +213,13 @@ pub(crate) fn cold_close_for_test(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Tests only: mark `index`'s session for reload, as a failed write does.
+/// Its head reads hold until a load reopens the store as a new session.
+#[cfg(test)]
+pub(crate) fn mark_reload_for_test(index: &ScanIndex) {
+    let runtime = index.v2().persistence_v2.as_ref().unwrap();
+    runtime.session.lock().unwrap().as_mut().unwrap().reload = true;
+}
 /// Close each registered session whose route directory is gone and that no
 /// graph still holds. Removing a test directory unlinks the store, but the
 /// registry's session keeps its descriptors (database, WAL, SHM, identity
@@ -277,7 +284,7 @@ fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> R
                     save_hold: None,
                     pass_written_start: None,
                     tail: Default::default(),
-                    head_writes: None,
+                    head_writes: [None, None],
                 }))
             })
             .clone()
@@ -310,7 +317,6 @@ pub(in super::super) fn published(path: &Path) -> Result<bool> {
 
 fn binding(path: &Path) -> Option<super::super::scan_index_persistence::Binding> {
     super::super::scan_index_integration::scan_index_storage_binding(path)
-        .filter(|b| v2_on(b.source))
 }
 /// Tags this thread's storage events with the bound route's source for the
 /// rest of the operation, its result reporting included. Events inside a
@@ -1136,10 +1142,15 @@ pub(in super::super) fn idle(path: &Path, index: &ScanIndex, quiet: bool) -> Res
         Ok(())
     }))
 }
-/// After any commit attempt: the heads it may have written.
+/// After any commit attempt: the heads it may have written, for every
+/// consumer kind that has asked.
 fn note_head_writes(state: &mut RouteState, written: impl IntoIterator<Item = Vec<u8>>) {
-    if let Some((_, keys)) = &mut state.head_writes {
-        keys.extend(written);
+    if state.head_writes.iter().all(Option::is_none) {
+        return;
+    }
+    let written = written.into_iter().collect::<Vec<_>>();
+    for (_, keys) in state.head_writes.iter_mut().flatten() {
+        keys.extend(written.iter().cloned());
     }
 }
 fn register(state: &mut RouteState, index: &ScanIndex) -> Result<()> {
@@ -1148,7 +1159,7 @@ fn register(state: &mut RouteState, index: &ScanIndex) -> Result<()> {
     #[cfg(test)]
     close_removed_routes_for_test();
     // A new session: another writer may have changed any head.
-    state.head_writes = None;
+    state.head_writes = [None, None];
     state.runtimes.retain(|r| r.strong_count() != 0);
     ensure!(state.runtimes.len() < 16, Hold::DbUnavailable);
     if let Some(runtime) = &index.v2().persistence_v2 {
@@ -1313,6 +1324,23 @@ fn read_txn_at<R>(
     );
     let mut tx = session.db.begin(TxnMode::Read)?;
     f(&mut tx, stamp)
+}
+/// The route and store stamp a head read on `index`'s own session would use
+/// now, or `None` when `read_txn_at` would hold. Its checks, without a
+/// transaction; keep the two in step.
+pub(in super::super) fn head_read_ready(index: &ScanIndex) -> Option<(PathBuf, (u64, u64))> {
+    let path = runtime_path(index).ok()??;
+    let generation = super::super::sampled_audit::own_growth_claim_generation(index, &path)
+        .unwrap_or(index.generation);
+    let runtime = index.v2().persistence_v2.as_ref()?;
+    let _route = runtime.routed();
+    let guard = runtime.session.lock().ok()?;
+    let session = guard.as_ref()?;
+    if session.reload || session.db.reload_required() {
+        return None;
+    }
+    let stamp = session.db.stamp().ok()?;
+    (stamp == session.stamp && generation == stamp.0).then_some((path, stamp))
 }
 
 #[cfg(test)]

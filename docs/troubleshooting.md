@@ -100,6 +100,14 @@ install logs to `ottto-service.error.log`; a LaunchAgent written by the app or
 grep 'refused token-less Companion trust' ~/Library/Logs/Ottto/ottto-service.err*.log
 ```
 
+Only one of the two logs is kept long term. When the service starts, it
+removes the other family's log and archives when that family's live log is
+missing or was last written more than 7 days ago; a newer archive does not keep
+it. A Homebrew service that has been stopped for more than 7
+days therefore loses its old `ottto-service.error*.log` files the next time
+the app's service starts, and the reverse holds for the app's
+`ottto-service.err*.log` files under a Homebrew service.
+
 The rule is that a Developer ID signed `ottto-service` requires a Developer ID
 signed `Ottto.app` from the same Apple team. An internal (ad-hoc sealed) daemon
 only requires the `net.ottto.Companion` bundle identifier, so a normal internal
@@ -150,6 +158,9 @@ second variant:
 The Homebrew service log (`~/Library/Logs/Ottto/ottto-service.error.log`)
 says when the Homebrew copy hands over to the running app, or serves because
 the installed app is not running or did not take over.
+Once this log has not been written for more than 7 days, for example because
+the Homebrew service has been stopped that long, the app's service removes it
+and its archives.
 
 ## Local Relay Port Conflict
 

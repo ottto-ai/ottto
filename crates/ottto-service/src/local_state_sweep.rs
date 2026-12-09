@@ -68,6 +68,7 @@
 //! new kind of startup hang.
 
 use crate::locked_state_dir::FileLock;
+use crate::snapshots::SnapshotSource;
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::ffi::{CStr, CString, OsStr};
@@ -81,8 +82,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 mod tests;
 
-/// Exact `SnapshotSource::api_slug` values.
-const SOURCES: [&str; 3] = ["claude_code", "codex", "pi"];
 const MIN_AGE: Duration = Duration::from_secs(60 * 60);
 const QUARANTINE_MIN_AGE: Duration = Duration::from_secs(7 * 86400);
 const MAX_DIR_ENTRIES: usize = 10_000;
@@ -131,7 +130,7 @@ struct Artifact {
 }
 
 fn parse_artifact(name: &str) -> Option<Artifact> {
-    for source in SOURCES {
+    for source in SnapshotSource::CLAUDE_FIRST.map(SnapshotSource::api_slug) {
         let Some(after_source) = name.strip_prefix(source) else {
             continue;
         };

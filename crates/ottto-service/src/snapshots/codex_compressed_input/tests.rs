@@ -321,11 +321,10 @@ fn synthetic_rollout() -> Vec<u8> {
 }
 
 fn codex_parser(input: OpenedInput, path: &Path) -> OwnedJsonlParser {
-    OwnedJsonlParser::new_opened(
+    OwnedJsonlParser::open_input(
         input,
         path,
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(&CodexTitleMetadata::default()),
     )
     .unwrap()

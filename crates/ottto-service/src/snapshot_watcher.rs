@@ -1,5 +1,5 @@
 use crate::local_resource_diagnostics::StageWindow;
-use crate::snapshots::{paths_from_events, SnapshotSource};
+use crate::snapshots::{paths_from_events, PerSource, SnapshotSource};
 use anyhow::Result;
 use notify::event::{EventKind, ModifyKind};
 use notify::RecursiveMode;
@@ -76,9 +76,9 @@ impl std::fmt::Display for ListingRequest {
 
 #[derive(Debug, Default)]
 struct PendingSnapshotPathsState {
-    paths: [BTreeSet<PathBuf>; 3],
-    overflowed: [bool; 3],
-    list_all: [ListingRequest; 3],
+    paths: PerSource<BTreeSet<PathBuf>>,
+    overflowed: PerSource<bool>,
+    list_all: PerSource<ListingRequest>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -133,7 +133,7 @@ fn record_pending_snapshot_paths(source: SnapshotSource, paths: &BTreeSet<PathBu
 }
 
 crate::local_resource_diagnostics::process_static!(
-    fn with_sidecar_epochs: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]
+    fn with_sidecar_epochs: PerSource<AtomicU64> = [const { AtomicU64::new(0) }; SnapshotSource::COUNT]
 );
 crate::local_resource_diagnostics::process_static!(
     fn with_coverage: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None)
@@ -641,11 +641,7 @@ mod tests {
                 "test watcher backend failure",
             )]))
             .is_none());
-            for source in [
-                SnapshotSource::Codex,
-                SnapshotSource::ClaudeCode,
-                SnapshotSource::Pi,
-            ] {
+            for source in SnapshotSource::ALL {
                 assert!(take_pending_snapshot_paths(source).overflowed);
             }
         });
@@ -682,7 +678,7 @@ mod tests {
             drop(watcher);
             // Read under the queue's mutex: the relaxed live flag orders nothing.
             let marked = (0..400).any(|_| {
-                let all = lock_pending_snapshot_paths().overflowed == [true; 3];
+                let all = lock_pending_snapshot_paths().overflowed == [true; SnapshotSource::COUNT];
                 if !all {
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }

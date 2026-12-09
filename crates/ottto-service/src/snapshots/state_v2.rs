@@ -1,12 +1,12 @@
-//! Private state store for the sources `v2_on` names. Storage rows convey
-//! custody, never acquisition, acceptance, or retirement authority.
+//! Private state store admitted by the index path and stored binding.
+//! Storage rows convey custody, never acquisition, acceptance, or retirement authority.
 //!
 //! Keep the engine boundary here: callers must not depend on SQLite handles,
 //! statements, SQL, or checkpoint tuples.
 //!
 //! Tail heads and pages are kinds of this store (`tail`), committed with the
 //! index; the retired restart-record directory is only removed, never read.
-use super::ScanIndex;
+use super::{scan_index_persistence, ScanIndex, SnapshotSource};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -35,7 +35,8 @@ pub(crate) use runtime::{
 };
 #[cfg(test)]
 pub(crate) use runtime::{
-    close_removed_routes_for_test, cold_close_for_test, release_collection_page_limit_for_test,
+    close_removed_routes_for_test, cold_close_for_test, mark_reload_for_test,
+    release_collection_page_limit_for_test,
 };
 pub(super) mod telemetry;
 #[cfg(test)]
@@ -45,8 +46,8 @@ pub(super) use runtime::invalidate_tree;
 pub(crate) use runtime::BaselineRelease;
 pub(crate) use runtime::Hold;
 pub(super) use runtime::{
-    collection_page_limit, guard_external, idle, load_locked, published, recovery_save_guard,
-    runtime_path, save_locked,
+    collection_page_limit, guard_external, head_read_ready, idle, load_locked, published,
+    recovery_save_guard, runtime_path, save_locked,
 };
 mod catalogue;
 mod codec;
@@ -81,6 +82,7 @@ pub(in crate::snapshots) use runtime::tail_route::{
     carried_sessions, carry_tail, erase_tail, load_head, load_job_head, load_revisions,
     load_tail_pages, observe_tail, observe_tails, retire_tail, set_aside_tail, stage_job,
     stage_tail, tail_head_keys, tail_route_path, tail_set_aside, take_head_writes, unstage_tail,
+    HeadLogConsumer,
 };
 #[cfg(test)]
 pub(in crate::snapshots) use runtime::tail_route::{
@@ -172,10 +174,17 @@ struct Identity {
     fence_generation: u64,
 }
 
-/// Sources whose index routes through this store: their durable_sources row.
-fn v2_on(source: super::scan_index_persistence::Source) -> bool {
-    crate::snapshots::durable_sources::DurableSource::from_snapshot(source.snapshot()).is_some()
+impl scan_index_persistence::Source {
+    // Lives here, not beside the enum: the integration tests compile that file alone.
+    pub(crate) fn snapshot(self) -> SnapshotSource {
+        match self {
+            Self::Claude => SnapshotSource::ClaudeCode,
+            Self::Codex => SnapshotSource::Codex,
+            Self::Pi => SnapshotSource::Pi,
+        }
+    }
 }
+
 const INLINE_BYTES: usize = 512;
 const PART_BYTES: usize = 256 * 1024;
 const VALUE_BYTES: u64 = 64 * 1024 * 1024;

@@ -74,18 +74,7 @@ fn native_parser_with(
     let mut file = File::open(&fixture.0).unwrap();
     let expected = opened_object_identity(source, &mut file).unwrap();
     let scope = Scope(format!("synthetic-native-{source:?}"));
-    let parser = OwnedJsonlParser::new(
-        file,
-        &fixture.0,
-        source,
-        match source {
-            SnapshotSource::Codex => apply_codex_line,
-            SnapshotSource::ClaudeCode => apply_claude_code_line,
-            SnapshotSource::Pi => apply_pi_line,
-        },
-        Some(metadata),
-    )
-    .unwrap();
+    let parser = OwnedJsonlParser::open_plain(file, &fixture.0, source, Some(metadata)).unwrap();
     (parser, expected, scope)
 }
 fn acquire(

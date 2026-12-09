@@ -2009,6 +2009,23 @@ fn codex_namespace_rows_send_their_line_tokens_from_the_block_count() {
     assert!(sent.iter().all(|row| row.get("deferred_tokens").is_none()));
 }
 
+/// [behaviour] A counted Codex start whose tool section holds no MCP
+/// namespace sends the recorded-empty roster: the method beside an empty
+/// list, and no row tokens anywhere, beside its token group.
+#[test]
+fn a_counted_codex_start_without_servers_sends_an_empty_roster_and_no_row_tokens() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-empty-roster-tokens");
+    let mut rows = counted_codex_rows(CODEX_SESSION, "codex_exec");
+    rows[4]["payload"]["state"]["tools"] = json!({"shell": "Run a command."});
+    let mut start = *parse_codex_start(&dir, CODEX_SESSION, rows);
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
+    start.apply_mcp_upload_policy(true);
+    let sent = serde_json::to_value(&start).unwrap();
+    assert_eq!(sent["start_mcp_servers_method"], "mcp_servers_v1");
+    assert_eq!(sent["start_mcp_servers"], json!([]));
+    assert!(!sent.to_string().contains("deferred_tokens"), "{sent}");
+}
+
 #[test]
 fn astra_starts_count_when_the_originator_is_supported() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-astra");
