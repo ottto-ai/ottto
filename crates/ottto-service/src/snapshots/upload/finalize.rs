@@ -18,15 +18,6 @@ pub(in crate::snapshots) struct PendingIndexFinalization {
     pub(in crate::snapshots) effective_upload_body_witness_revision: u64,
 }
 
-pub(crate) fn snapshot_source_from_api_slug(value: &str) -> Option<SnapshotSource> {
-    match value {
-        "codex" => Some(SnapshotSource::Codex),
-        "claude_code" => Some(SnapshotSource::ClaudeCode),
-        "pi" => Some(SnapshotSource::Pi),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn snapshot_item_wire_size(
     source: SnapshotSource,

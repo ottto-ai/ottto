@@ -6,7 +6,7 @@
 //! Each snapshot request names its items' tags in one count header
 //! (`request_header`); never in the body.
 use super::{source_count, source_slot, CHANGE_REASON_START};
-use crate::snapshots::ScanIndex;
+use crate::snapshots::{PerSource, ScanIndex, SnapshotSource};
 use crate::transcript_acquisition::{FullReason, ReadMode};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -140,19 +140,19 @@ struct Tags {
     /// context), selection to upload.
     files: BTreeMap<String, (usize, Token, AdminCause, Context)>,
     /// Per source: `admin_other` reads by joint label, until the page line.
-    admin: [BTreeMap<String, Cells>; 3],
+    admin: PerSource<BTreeMap<String, Cells>>,
     sessions: BTreeMap<String, u8>,
     /// Per source: the cause of a `NewFile`, decided at index load.
-    new_file: [Token; 3],
-    upload: [Upload; 3],
+    new_file: PerSource<Token>,
+    upload: PerSource<Upload>,
 }
 impl Tags {
     const NEW: Self = Self {
         files: BTreeMap::new(),
-        admin: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+        admin: [const { BTreeMap::new() }; SnapshotSource::COUNT],
         sessions: BTreeMap::new(),
-        new_file: [Token::Append; 3],
-        upload: [Upload::NEW, Upload::NEW, Upload::NEW],
+        new_file: [Token::Append; SnapshotSource::COUNT],
+        upload: [const { Upload::NEW }; SnapshotSource::COUNT],
     };
 }
 #[cfg(not(test))]

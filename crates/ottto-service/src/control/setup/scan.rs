@@ -566,7 +566,9 @@ pub(in crate::control) fn queue_setup_action(
 
 fn setup_scan_sources(requested_sources: Vec<SourceKind>) -> Vec<SourceKind> {
     let source_filter = if requested_sources.is_empty() {
-        vec![SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi]
+        crate::snapshots::SnapshotSource::ALL
+            .map(crate::snapshot_sync::source_kind)
+            .to_vec()
     } else {
         requested_sources
     };

@@ -1,4 +1,5 @@
 mod job_template;
+mod source_registration;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }

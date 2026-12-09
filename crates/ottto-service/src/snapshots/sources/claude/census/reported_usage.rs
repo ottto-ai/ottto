@@ -311,6 +311,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
             }
             item.usage_accounting_contract =
                 Some("session_exclusive_reported_usage:v1".to_string());
+            crate::local_resource_diagnostics::stored_proof::placement();
             item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
         }
     }
@@ -427,6 +428,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
                 disposition
                     .context_file_birth
                     .demotion_quarantined_session_count += 1;
+                crate::local_resource_diagnostics::stored_proof::holds(1);
             }
         }
     }

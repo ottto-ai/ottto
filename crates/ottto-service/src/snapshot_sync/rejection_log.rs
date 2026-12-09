@@ -1,4 +1,4 @@
-use crate::snapshots::SnapshotSource;
+use crate::snapshots::{PerSource, SnapshotSource};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::Mutex;
@@ -61,7 +61,7 @@ where
 /// start), or `None` when unchanged so the caller stays quiet. A poisoned lock
 /// logs every time instead of panicking.
 pub(super) fn changed<T: PartialEq>(
-    lines: &Mutex<[Option<T>; 3]>,
+    lines: &Mutex<PerSource<Option<T>>>,
     source: SnapshotSource,
     line: T,
 ) -> Option<Option<T>> {
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn collector_status_code_logs_once_per_change() {
-        let lines = Mutex::new([None, None, None]);
+        let lines = Mutex::new([const { None }; SnapshotSource::COUNT]);
         let code = |slug: &str| (true, Some(slug.to_string()));
         let source = SnapshotSource::Codex;
         assert_eq!(changed(&lines, source, code("server_error")), Some(None));
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn collector_status_code_logs_per_source() {
-        let lines = Mutex::new([None, None, None]);
+        let lines = Mutex::new([const { None }; SnapshotSource::COUNT]);
         let line = (true, Some("server_error".to_string()));
         for source in [
             SnapshotSource::Codex,

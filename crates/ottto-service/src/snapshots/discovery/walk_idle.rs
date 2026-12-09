@@ -61,7 +61,7 @@ impl Slot {
 }
 
 crate::local_resource_diagnostics::process_static!(
-    fn with_slots: Mutex<[Slot; 3]> = Mutex::new([const { Slot::EMPTY }; 3])
+    fn with_slots: Mutex<PerSource<Slot>> = Mutex::new([const { Slot::EMPTY }; SnapshotSource::COUNT])
 );
 
 fn with_slot<T>(source: SnapshotSource, run: impl FnOnce(&mut Slot) -> T) -> T {
@@ -406,7 +406,8 @@ pub(crate) fn restart_for_test() {
     with_slots(|slots| {
         *slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = [const { Slot::EMPTY }; 3];
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            [const { Slot::EMPTY }; SnapshotSource::COUNT];
     });
 }
 

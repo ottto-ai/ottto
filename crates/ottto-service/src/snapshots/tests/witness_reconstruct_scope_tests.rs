@@ -332,13 +332,18 @@ fn idle_verified_member_leaves_usage_rebuild_and_hold_strict() {
         let mut index = families.index.clone();
         stage_idle_member(&mut index, &families.dir, &root, case);
         let mut page = vec![families.raw[0].clone()];
-        let disposition = apply_claude_reported_usage_with_index(
-            &mut page,
-            &families.api,
-            &families.trace,
-            &mut index,
-        );
+        let (disposition, counts) =
+            crate::local_resource_diagnostics::stored_proof::tests::observe(|| {
+                apply_claude_reported_usage_with_index(
+                    &mut page,
+                    &families.api,
+                    &families.trace,
+                    &mut index,
+                )
+            });
         let rebuilt = case == "none";
+        assert_eq!(counts["placements"], u64::from(rebuilt), "{case}");
+        assert_eq!(counts["holds"], u64::from(!rebuilt), "{case}");
         assert_eq!(
             page[0].usage_accounting_contract.as_deref(),
             rebuilt.then_some("session_exclusive_reported_usage:v1"),

@@ -45,6 +45,10 @@ A stable release manifest must include:
 
 Do not trust a release where the manifest omits required public-v1 metadata.
 
+When the signed Companion app in the DMG contains `Contents/embedded.provisionprofile`,
+the manifest includes `companion_profile_sha256`, the lowercase SHA-256 of that
+file's exact bytes. The field is absent when the app has no embedded profile.
+
 ## Operator-Waived Manual Stable Release
 
 `release_mode: manual-no-sparkle` is a narrow emergency path for a stable build
@@ -289,6 +293,13 @@ digest and counts, never a literal.
   name inside signed bytes is not flagged; it is public through `NOTICE` and
   every signature. A legal name that appears in the license files must be
   tagged `owner+signer:`, because the decoded disk has no per-file exception.
+- The Developer ID provisioning profile at
+  `Ottto.app/Contents/embedded.provisionprofile` must pass Apple's macOS
+  provisioning-profile signature policy and list the verified app signing
+  certificate. The privacy gate permits signer literals only in the team
+  name and matching certificate fields, including the corresponding fields
+  of the DER profile. In the app ZIP, the extracted app must verify to the
+  same leaf as the checked tree.
 - The account's full name, when it equals a listed literal (NFC,
   case-folded), takes that literal's tag and omissions and is still searched
   in its own spelling. Every other machine string (user, home, host, runner,
@@ -480,7 +491,8 @@ design and is scanned again at each later stage.
   checked as a typed field, plus the gate's fixed diagnostics.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
-  signing reads a copy of the committed entitlements from a temporary folder,
+  signing reads a copy of the committed entitlements (and, for Developer ID
+  signing, the committed provisioning profile) from a temporary folder,
   so no child tool gets the checkout path as an operand. The one exception is
   the compiler's prefix map, which must name the checkout to remove it from
   the binaries (SwiftPM passes the compiler absolute source paths itself). In

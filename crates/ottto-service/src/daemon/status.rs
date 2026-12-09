@@ -107,16 +107,9 @@ fn observe_scan_index_health_changes(state: &mut DaemonState) {
     let observations = health::observations();
     for (reason_index, observations) in observations.iter().enumerate() {
         let reason = health::REASONS[reason_index];
-        for (i, source) in [
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Codex,
-            SnapshotSource::Pi,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (since, transitions) = &observations[i];
-            let prior = state.scan_index_health_revisions[reason_index][i];
+        for source in SnapshotSource::CLAUDE_FIRST {
+            let (since, transitions) = &observations[source.slot()];
+            let prior = state.scan_index_health_revisions[reason_index][source.slot()];
             if prior == *transitions {
                 continue;
             }
@@ -146,7 +139,7 @@ fn observe_scan_index_health_changes(state: &mut DaemonState) {
                     }
                 }
             }
-            state.scan_index_health_revisions[reason_index][i] = *transitions;
+            state.scan_index_health_revisions[reason_index][source.slot()] = *transitions;
         }
     }
 }
