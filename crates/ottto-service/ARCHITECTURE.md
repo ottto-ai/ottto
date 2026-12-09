@@ -577,7 +577,7 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   varint per row holding its Codex `deferred_tokens` (0 none, else tokens + 1), written only
   while a row holds them (an open Codex start whose deferred block was counted, or one sealed
   with its token group; a start sealed with a reason drops them). Rollback floor for version 2:
-  0.1.278 (the first build that writes and reads it); an older build holds a file whose roster fact is
+  0.1.279 (the first build that writes and reads it); an older build holds a file whose roster fact is
   version 2 like any newer fact, and continues from its checkpoint after upgrading again. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
