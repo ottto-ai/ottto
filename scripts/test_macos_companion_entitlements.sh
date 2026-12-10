@@ -222,6 +222,31 @@ write_profile "$TMP_DIR/two-faults.plist" \
 if (ottto_release_option_value --name) 2>/dev/null || (ottto_release_option_value --name "") 2>/dev/null; then
   fail "an option without a value must be refused"
 fi
+# bash 3.2 ends a script with status 0 after an expansion error (an unset
+# variable, say) once an EXIT trap is set. Each release tool's trap must fail
+# such a run and close it with its own status line. The probe copies the
+# tools and adds one unset variable before argument parsing.
+probe_dir="$TMP_DIR/unset-probe"
+mkdir "$probe_dir"
+cp "$ROOT"/scripts/macos_*.sh "$probe_dir/"
+for probe in \
+  "macos_package.sh check: name=package-phase result=fail reason=arguments" \
+  "macos_notarize.sh check: name=notary-phase result=fail reason=setup" \
+  "macos_release_gate.sh check: name=release-gate result=fail reason=stopped-early"; do
+  tool="${probe%% *}"
+  closing="${probe#* }"
+  awk '!injected && $0 == "while [[ $# -gt 0 ]]; do" { print "echo \"$__unset_status_probe__\""; injected = 1 } { print }' \
+    "$ROOT/scripts/$tool" > "$probe_dir/$tool"
+  grep -Fq '__unset_status_probe__' "$probe_dir/$tool" || fail "the unset-variable probe did not find $tool's argument parser"
+  for probe_bash in /bin/bash bash; do
+    if "$probe_bash" "$probe_dir/$tool" --help >/dev/null 2>"$TMP_DIR/unset-probe.err"; then
+      fail "$tool must fail when an expansion error ends it ($probe_bash)"
+    fi
+    if [[ "$(grep -c '^check: ' "$TMP_DIR/unset-probe.err")" != 1 ]] || ! grep -Fxq "$closing" "$TMP_DIR/unset-probe.err"; then
+      fail "$tool must close a run that an expansion error ended with its status line ($probe_bash): $(cat "$TMP_DIR/unset-probe.err")"
+    fi
+  done
+done
 
 # The release wrapper must refuse unauthenticated inputs even when their
 # payload is a valid profile. Exercise the native verifier with no fixtures.

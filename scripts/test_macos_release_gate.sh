@@ -612,6 +612,7 @@ PLIST
   if ! grep -Fxq "check: name=signed-entitlements result=fail reason=not-release-entitlements" "$TMP_DIR/stable-app.out" ||
     ! grep -Fxq "check: name=companion-release-signing result=fail" "$TMP_DIR/stable-app.out" ||
     ! grep -Fxq "check: name=app-seal-verifies result=pass" "$TMP_DIR/stable-app.out" ||
+    ! grep -Fxq "check: name=service-handoff result=fail reason=helper-missing" "$TMP_DIR/stable-app.out" ||
     ! grep -Exq "check: name=release-gate result=fail detail=failures-[0-9]+" "$TMP_DIR/stable-app.out"; then
     echo "Release gate did not report the failed signing check as a status line: $(cat "$TMP_DIR/stable-app.out")" >&2
     exit 1
