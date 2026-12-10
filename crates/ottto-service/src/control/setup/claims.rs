@@ -896,6 +896,8 @@ fn install_staged_account_switch(
             return Err(LocalApiError::StatePoisoned);
         }
         write_and_verify_pending_claim_commit(pending, candidate_secret)?;
+        // The MCP tool-name catalog's consent ends with the old account.
+        let _ = crate::mcp_inventory::stop_tool_catalog(&default_support_dir(), false);
         let response = daemon.install_switched_account(
             staged.new_account.clone(),
             staged.setup_run_id.clone(),
@@ -952,6 +954,8 @@ fn install_staged_account_switch(
         (None, None, None) => false,
         _ => return Err(LocalApiError::StatePoisoned),
     };
+    // The MCP tool-name catalog's consent ends with the old account.
+    let _ = crate::mcp_inventory::stop_tool_catalog(&default_support_dir(), false);
     let response = daemon.install_switched_account(
         staged.new_account.clone(),
         staged.setup_run_id.clone(),
@@ -1991,7 +1995,8 @@ pub(in crate::control) fn auth_reset(
         crate::context_footprint::end_memory_inventory_passes(&default_support_dir());
         // The MCP tool-name catalog's consent ends; forgetting this Mac
         // also deletes its sent hashes.
-        crate::mcp_inventory::stop_tool_catalog(&default_support_dir(), forget_installation);
+        crate::mcp_inventory::stop_tool_catalog(&default_support_dir(), forget_installation)
+            .or_state_poisoned()?;
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;

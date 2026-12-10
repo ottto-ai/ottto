@@ -114,7 +114,7 @@ fn birth(path: &Path) -> Option<i128> {
 }
 
 fn replay(path: &Path, window: &Range<i128>, allowed_since: i128) -> CatalogOpening {
-    replay_claude_opening(path, window, allowed_since, &|| true)
+    replay_claude_opening(path, None, window, allowed_since, &|| true)
         .unwrap()
         .0
 }
@@ -144,7 +144,7 @@ fn replay_lists_equal_the_start_rows_deferred_counts() {
     if birth(&path).is_none() {
         return;
     }
-    let (outcome, read) = replay_claude_opening(&path, &ANY_BIRTH, 0, &|| true).unwrap();
+    let (outcome, read) = replay_claude_opening(&path, None, &ANY_BIRTH, 0, &|| true).unwrap();
     let total = std::fs::metadata(&path).unwrap().len();
     assert!(read > 0 && read < total, "stops at the first response");
     let replayed = lists(outcome);
@@ -245,6 +245,14 @@ fn replay_refuses_unowned_undated_early_and_unclosed_openings() {
         case("bookkeeping", bookkeeping, false, 0),
         Some(CatalogOpening::Lists { .. })
     ));
+    let smuggled = opening(json!({"type": "custom-title", "timestamp": null,
+        "customTitle": "t", "attachment": {"type": "deferred_tools_delta",
+            "addedNames": ["mcp__smuggled__x"]}}));
+    assert_eq!(
+        case("smuggled", smuggled, false, 0),
+        Some(CatalogOpening::Undated),
+        "an undated bookkeeping type that carries roster input is undated"
+    );
     let mut based = opening_lines();
     based[4]["base"] = json!("earlier-request");
     assert_eq!(
@@ -260,7 +268,7 @@ fn replay_refuses_unowned_undated_early_and_unclosed_openings() {
     let path = dir.join("stopped.jsonl");
     write(&path, opening_lines(), false);
     assert_eq!(
-        replay_claude_opening(&path, &ANY_BIRTH, 0, &|| false)
+        replay_claude_opening(&path, None, &ANY_BIRTH, 0, &|| false)
             .unwrap()
             .0,
         CatalogOpening::Stopped
@@ -282,7 +290,7 @@ fn replay_refuses_unowned_undated_early_and_unclosed_openings() {
     no_usage.extend((0..50).map(|_| user()));
     let path = dir.join("no-usage.jsonl");
     write(&path, no_usage, false);
-    let (outcome, read) = replay_claude_opening(&path, &ANY_BIRTH, 0, &|| true).unwrap();
+    let (outcome, read) = replay_claude_opening(&path, None, &ANY_BIRTH, 0, &|| true).unwrap();
     assert_eq!(outcome, CatalogOpening::Unclosed);
     assert!(
         read < std::fs::metadata(&path).unwrap().len(),
@@ -380,5 +388,59 @@ fn replay_withholds_rows_an_unmeasured_shape_overlaps() {
             list("github", &["mcp__github__list_prs"]),
             Err(CatalogSkip::Unresolved),
         ]
+    );
+}
+
+/// [regress] An unmeasured shape whose staging left names out (the roster's
+/// name cap) cannot prove any row's deferred names: every row is withheld,
+/// including a deferred name the shape listed in full past the cap.
+#[test]
+fn replay_withholds_every_row_when_an_unmeasured_shape_was_cut() {
+    let dir = crate::test_scratch::ScratchDir::new("catalog-replay-cut-shape");
+    let path = dir.join("cut.jsonl");
+    let mut tools: Vec<Value> = (0..4100)
+        .map(|i| json!({"name": format!("mcp__big__t{i}")}))
+        .collect();
+    tools.push(json!({"name": "mcp__docs__fetch"}));
+    write(
+        &path,
+        vec![
+            delta(&["mcp__github__list_prs", "mcp__docs__fetch"]),
+            user(),
+            shape(tools),
+            json!({"type": "api-request", "shapeHash": "s1", "tail": ["missing"]}),
+            response(),
+        ],
+        false,
+    );
+    if birth(&path).is_none() {
+        return;
+    }
+    assert_eq!(
+        lists(replay(&path, &ANY_BIRTH, 0)),
+        vec![Err(CatalogSkip::Unresolved), Err(CatalogSkip::Unresolved)]
+    );
+}
+
+/// The opened object must be the regular file listed: a symlink in its
+/// place is not followed, another object at the path is not read.
+#[cfg(unix)]
+#[test]
+fn replay_reads_only_the_listed_regular_file() {
+    let dir = crate::test_scratch::ScratchDir::new("catalog-replay-object");
+    let path = dir.join("listed.jsonl");
+    write(&path, opening_lines(), false);
+    if birth(&path).is_none() {
+        return;
+    }
+    let link = dir.join("link.jsonl");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(replay_claude_opening(&link, None, &ANY_BIRTH, 0, &|| true).is_err());
+    let other = Some([u64::MAX, u64::MAX]);
+    assert_eq!(
+        replay_claude_opening(&path, other, &ANY_BIRTH, 0, &|| true)
+            .unwrap()
+            .0,
+        CatalogOpening::OutsideWindow
     );
 }

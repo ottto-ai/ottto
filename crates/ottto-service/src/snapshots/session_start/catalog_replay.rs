@@ -27,10 +27,12 @@ use std::path::Path;
 /// (the same slack as the start row's file-birth rule).
 const COPIED_BY_BIRTH_SLACK_NANOS: i128 = 60 * 1_000_000_000;
 
-/// Claude Code's bookkeeping records, which carry no time and no part of the
-/// conversation. Any other owned record in the opening without a time,
-/// including a type Claude Code adds later, makes the opening undated: a
-/// later timestamp never stands in for it.
+/// Claude Code's bookkeeping record types, which carry no time. An undated
+/// record of one of these types is skipped only when it carries no
+/// attachment (the roster's name input, whatever the outer type); the
+/// roster takes no name from these types otherwise. Any other undated owned
+/// record in the opening, including a type Claude Code adds later, makes
+/// the opening undated: a later timestamp never stands in for it.
 const UNDATED_BOOKKEEPING: [&str; 14] = [
     "agent-name",
     "ai-title",
@@ -75,8 +77,8 @@ pub(crate) enum CatalogOpening {
     Saturated,
     /// The opening started before collection was allowed.
     BeforeConsent,
-    /// The file opened now was born outside the window it was listed in
-    /// (replaced since): a later window reads it.
+    /// The file opened now is not the regular file listed (replaced or a
+    /// link since), or was born outside the window it was listed in.
     OutsideWindow,
 }
 
@@ -89,19 +91,50 @@ pub(crate) fn file_birth_nanos(metadata: &std::fs::Metadata) -> Option<i128> {
         .filter(|nanos| *nanos > 0)
 }
 
-/// Reads `path`'s opening once. `window` is the birth window it was listed
-/// in; `allowed_since` the first instant collection was allowed; `keep` is
+/// Opens `path` for reading without following a final symlink.
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// The file object behind `metadata` (device and inode), where the
+/// platform has one.
+fn object_identity(metadata: &std::fs::Metadata) -> Option<[u64; 2]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some([metadata.dev(), metadata.ino()])
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// Reads `path`'s opening once. `object` is the file object it was listed
+/// as (device and inode), `window` the birth window it was listed in;
+/// `allowed_since` the first instant collection was allowed; `keep` is
 /// checked before each parser step. Returns the outcome and the bytes read.
 /// An I/O error is returned as is; the caller does not read the file again.
 pub(crate) fn replay_claude_opening(
     path: &Path,
+    object: Option<[u64; 2]>,
     window: &Range<i128>,
     allowed_since: i128,
     keep: &dyn Fn() -> bool,
 ) -> std::io::Result<(CatalogOpening, u64)> {
-    let file = File::open(path)?;
+    let file = open_no_follow(path)?;
     let metadata = file.metadata()?;
-    let Some(birth) = file_birth_nanos(&metadata).filter(|birth| window.contains(birth)) else {
+    let listed = metadata.is_file() && (object.is_none() || object_identity(&metadata) == object);
+    let birth = file_birth_nanos(&metadata).filter(|birth| window.contains(birth));
+    let (true, Some(birth)) = (listed, birth) else {
         return Ok((CatalogOpening::OutsideWindow, 0));
     };
     let mut parser = OwnedJsonlParser::new(
@@ -215,7 +248,9 @@ impl Region {
         if let Some(at) = at {
             self.start = Some(self.start.map_or(at, |start| start.min(at)));
             self.copied |= at < birth - COPIED_BY_BIRTH_SLACK_NANOS;
-        } else if !kind.is_some_and(|kind| UNDATED_BOOKKEEPING.contains(&kind)) {
+        } else if value.get("attachment").is_some()
+            || !kind.is_some_and(|kind| UNDATED_BOOKKEEPING.contains(&kind))
+        {
             self.undated = true;
         }
     }

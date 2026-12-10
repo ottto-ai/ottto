@@ -416,12 +416,18 @@ MCP tool names at session start: while Readable labels and MCP inventory
 harvesting are on and the Ottto server accepts them, when the daemon starts and
 then every six hours it uploads each new list of MCP tool names that a Claude
 Code session on this Mac deferred when it started (the server name and its tool
-names, no descriptions or schemas), once per distinct list and never tied to a
-session, with the time the list was first seen. It reads them from Claude Code's
-own transcripts at send time, only for sessions that started after both settings
-were on and the daemon last started, reads each session's start once, and stores
-only fingerprints of the lists already sent. Turning either setting off, or the
-Claude source, stops it; sessions started while it was off are never read.
+names, no descriptions or schemas), never tied to a session, with the time the
+list was first seen. It reads them from Claude Code's own transcripts at send
+time, only for sessions that started after both settings were seen on since the
+daemon last started. It reads each session's start once, up to its first
+response plus at most one read buffer, and once more only if the Ottto server
+resets its list store. A list goes once per server answer: a list whose answer
+was lost may be sent again, and the server keeps one copy. Locally it keeps only
+fingerprints of the lists the server accepted or refused; turning either setting
+off deletes the accepted ones and keeps the refused ones, so a refused list is
+not offered again. Turning either setting off, or the Claude source, stops it
+at the next check (about every five minutes); a setting turned off and on again
+between two checks is not noticed.
 
 Claude Code context read: while Claude is on for this Mac and unless the server
 has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
@@ -563,8 +569,9 @@ Pause in the Ottto app stops that source on this Mac before it saves the pause t
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.
 
-**Forget installation** clears the installation identity and credentials only; all
-collected local data stays.
+**Forget installation** clears the installation identity and credentials, and
+deletes the fingerprints of MCP tool-name lists; all other collected local data
+stays.
 
 **Uninstall** (`ottto uninstall --confirm`) deletes the local state, after an
 optional `--backup-state` export of receipts and first-sweep progress. None of these

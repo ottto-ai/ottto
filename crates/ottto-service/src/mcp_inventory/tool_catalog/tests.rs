@@ -3,6 +3,9 @@
 use super::*;
 use crate::snapshot_client::decode_activity_hint;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Instant;
 
 const CONSENT_SINCE: &str = "2026-12-09T00:00:00Z";
 
@@ -44,6 +47,10 @@ struct Harness {
     /// The next POST's answer: `None` fails it; a status answers each list
     /// with it (`"rejected:<reason>"` for a rejection).
     answer: RefCell<Option<String>>,
+    /// The authority a pass read before a later stop (stale credentials).
+    stale_authority: Cell<Option<u64>>,
+    /// Runs inside each POST.
+    post_hook: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 const IDENTITY: &str = "device-1|machine-1|https://api.test";
@@ -61,6 +68,8 @@ impl Harness {
             last_birth: Cell::new(0),
             bodies: RefCell::new(Vec::new()),
             answer: RefCell::new(Some("stored".to_owned())),
+            stale_authority: Cell::new(None),
+            post_hook: RefCell::new(None),
         }
     }
 
@@ -81,6 +90,10 @@ impl Harness {
             source: SnapshotSource::ClaudeCode,
             device: &self.device,
             identity: IDENTITY,
+            authority: self
+                .stale_authority
+                .get()
+                .unwrap_or_else(|| authority(&support)),
         };
         let root = self.dir.join("projects");
         let roots = move || -> Result<Vec<PathBuf>> { Ok(vec![root.clone()]) };
@@ -96,6 +109,9 @@ impl Harness {
             let answer = self.answer.borrow().clone();
             let lists = body["lists"].as_array().unwrap().clone();
             self.bodies.borrow_mut().push(body);
+            if let Some(hook) = self.post_hook.borrow().as_ref() {
+                hook();
+            }
             let Some(answer) = answer else {
                 anyhow::bail!("network down");
             };
@@ -322,7 +338,12 @@ fn a_failed_send_retries_from_memory_without_rereading() {
     *h.answer.borrow_mut() = Some("rejected:bad_name".to_owned());
     let refused = h.tick();
     assert_eq!((refused.rejected_final, refused.pending), (1, 0));
-    assert_eq!(h.record().unwrap().sent.len(), 2, "a final refusal settles");
+    let record = h.record().unwrap();
+    assert_eq!(
+        (record.sent.len(), record.refused.len()),
+        (1, 1),
+        "a final refusal settles"
+    );
     *h.answer.borrow_mut() = Some("stored".to_owned());
     assert!(h.transcript("s3", &["mcp__docs__other"]));
     let again = h.tick();
@@ -446,7 +467,7 @@ fn local_stop_keeps_sent_hashes_and_forget_clears_them() {
         "a session started under the old consent is not read"
     );
     assert_eq!(h.record().unwrap().sent.len(), 1);
-    stop(&h.support(), true);
+    stop(&h.support(), true).unwrap();
     assert!(
         h.record().is_none(),
         "forget this Mac deletes the sent hashes"
@@ -485,6 +506,7 @@ fn stale_hint_grants_no_permit() {
         source: SnapshotSource::ClaudeCode,
         device: &device,
         identity: IDENTITY,
+        authority: authority(&support),
     };
     let now = SystemTime::now();
     let on = hint(1, true, true);
@@ -500,8 +522,163 @@ fn stale_hint_grants_no_permit() {
     let earlier = now - Duration::from_secs(1);
     assert!(observe(&seen, &on, earlier, now, Mode::Establish).is_none());
     assert!(h.record().is_none(), "the older On does not reopen");
-    stop(&support, false);
+    stop(&support, false).unwrap();
+    let seen = Seen {
+        authority: authority(&support),
+        ..seen
+    };
     assert!(observe(&seen, &on, now, now, Mode::Establish).is_none());
     let later = SystemTime::now() + Duration::from_secs(1);
     assert!(observe(&seen, &on, later, later, Mode::Establish).is_some());
+}
+
+/// [regress] A closed hint ends consent and drops pending names whatever
+/// its age: an On fetched after it but applied first does not shield it.
+#[test]
+fn a_delayed_off_ends_consent_whatever_its_age() {
+    let h = Harness::new("catalog-delayed-off");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    *h.answer.borrow_mut() = None;
+    assert_eq!(h.tick().pending, 1);
+    let (support, device) = (h.support(), device());
+    let off_fetched = h.next_issued();
+    let on_fetched = h.next_issued();
+    let claude = SnapshotSource::ClaudeCode;
+    observe_hint(&support, claude, &device, &hint(1, true, true), on_fetched);
+    observe_hint(
+        &support,
+        claude,
+        &device,
+        &hint(1, false, true),
+        off_fetched,
+    );
+    let held = with_owner(&owner_key(&support, claude), |owner| {
+        (owner.consent.is_some(), owner.pending.len())
+    });
+    assert_eq!(held, (false, 0));
+    *h.answer.borrow_mut() = Some("stored".to_owned());
+    assert_eq!(h.tick().posts, 0, "nothing pending survives the Off");
+}
+
+/// [regress] A pass that read its credentials before a logout (or account
+/// change) gets no permit from any hint it fetches afterwards.
+#[test]
+fn a_pass_with_credentials_older_than_a_stop_gets_no_permit() {
+    let h = Harness::new("catalog-stale-credentials");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    let before = authority(&h.support());
+    stop(&h.support(), false).unwrap();
+    h.stale_authority.set(Some(before));
+    let stale = h.tick();
+    assert_eq!(
+        (stale.status, stale.files, stale.posts),
+        ("no_permit", 0, 0)
+    );
+    h.stale_authority.set(None);
+    assert_eq!(h.tick().status, "done");
+}
+
+/// [regress] A local stop that lands while a POST is in flight returns only
+/// after that POST's answer: no POST starts after a stop returns, and the
+/// answer settles nothing.
+#[test]
+fn a_local_stop_waits_out_the_post_in_flight() {
+    let h = Harness::new("catalog-stop-in-flight");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    let (entered, on_enter) = mpsc::channel();
+    let support = h.support();
+    let stopper = std::thread::spawn(move || {
+        on_enter.recv().unwrap();
+        stop(&support, false).unwrap();
+        Instant::now()
+    });
+    let left: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let left_in_hook = Rc::clone(&left);
+    *h.post_hook.borrow_mut() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        left_in_hook.set(Some(Instant::now()));
+    }));
+    let sent = h.tick();
+    let stopped_at = stopper.join().unwrap();
+    assert!(
+        stopped_at >= left.get().unwrap(),
+        "the stop waited for the POST"
+    );
+    assert_eq!((sent.posts, sent.stored, sent.pending), (1, 0, 0));
+}
+
+/// [regress] A final refusal is never offered again after the gate goes off
+/// and on; forgetting this Mac clears it.
+#[test]
+fn a_final_refusal_survives_a_gate_cycle_and_forget_clears_it() {
+    let h = Harness::new("catalog-refusal-lifetime");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    *h.answer.borrow_mut() = Some("rejected:bad_name".to_owned());
+    assert_eq!(h.tick().rejected_final, 1);
+    *h.hint.borrow_mut() = hint(1, false, true);
+    assert_eq!(h.tick().status, "no_permit");
+    let record = h.record().expect("the refusal is kept");
+    assert_eq!((record.sent.len(), record.refused.len()), (0, 1));
+    *h.hint.borrow_mut() = hint(1, true, true);
+    *h.answer.borrow_mut() = Some("stored".to_owned());
+    h.tick_at(SystemTime::now());
+    assert!(h.transcript("s2", &["mcp__docs__fetch"]));
+    let again = h.tick();
+    assert_eq!((again.files, again.already_sent, again.posts), (1, 1, 0));
+    stop(&h.support(), true).unwrap();
+    assert!(h.record().is_none(), "forget clears the refusals");
+}
+
+/// [regress] Once a hint names a newer epoch, a hint naming the older one
+/// never reopens work; the tick with the newer epoch arms its pass.
+#[test]
+fn an_older_epoch_never_reopens_work() {
+    let h = Harness::new("catalog-epoch-latch");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    observe_hint(
+        &h.support(),
+        SnapshotSource::ClaudeCode,
+        &device(),
+        &hint(2, true, true),
+        h.next_issued(),
+    );
+    let old = h.tick();
+    assert_eq!((old.status, old.files, old.posts), ("no_permit", 0, 0));
+    *h.hint.borrow_mut() = hint(2, true, true);
+    let armed = h.tick();
+    assert_eq!((armed.files, armed.stored), (1, 1));
+}
+
+/// A transcript listed twice (hard link, overlapping roots) is read once.
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_transcript_is_read_once() {
+    let h = Harness::new("catalog-hard-link");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    std::fs::hard_link(
+        h.dir.join("projects/repo/s1.jsonl"),
+        h.dir.join("projects/repo/alias.jsonl"),
+    )
+    .unwrap();
+    let read = h.tick();
+    assert_eq!((read.files, read.stored), (1, 1));
 }

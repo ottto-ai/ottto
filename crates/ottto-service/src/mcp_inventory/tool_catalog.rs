@@ -79,15 +79,27 @@ struct Consent {
 }
 
 /// Per support folder and source: the permit generation (bumped whenever
-/// permits end), the issue time of the last applied hint, this run's
-/// consent, a closed gate whose record deletion failed (its sent hashes are
-/// not trusted again in this run), the uninstall fence, and the lists not
-/// yet settled (names in memory only).
+/// permits end), the authority count, the latest known Off, the newest
+/// epoch seen, this run's consent, whether the record holds no sent hashes
+/// since the last closed gate, a closed gate whose record change failed (its
+/// sent hashes are not trusted again in this run), the uninstall fence, and
+/// the lists not yet settled (names in memory only).
 #[derive(Default)]
 struct Owner {
     generation: u64,
-    applied_issued_at: Option<SystemTime>,
+    /// Bumped by every local stop, logout, kill switch, forget and account
+    /// change: a pass that read its credentials before one cannot mint a
+    /// permit.
+    authority: u64,
+    /// The latest instant an Off was known: the issue time of a closed hint
+    /// or the time of a local stop. A closed hint always applies, whatever
+    /// its age; an On fetched before this grants nothing.
+    off_at: Option<SystemTime>,
+    /// The newest server epoch any open hint named; an older one never
+    /// reopens work.
+    latest_epoch: Option<u64>,
     consent: Option<Consent>,
+    gate_clean: bool,
     revoked: bool,
     fenced: bool,
     pending: BTreeMap<String, Pending>,
@@ -99,22 +111,31 @@ impl Owner {
         self.pending.clear();
     }
 
-    /// A closed gate: consent ends and the record goes.
+    fn note_off(&mut self, at: SystemTime) {
+        self.off_at = Some(self.off_at.map_or(at, |off| off.max(at)));
+    }
+
+    /// A closed gate: consent ends and the record keeps only its final
+    /// refusals (deleted when it has none).
     fn close_gate(&mut self, path: &Path) {
         self.end_permits();
         self.consent = None;
-        self.revoked = remove(path).is_err();
+        if self.gate_clean {
+            return;
+        }
+        let cleared = clear_sent(path);
+        self.revoked = cleared.is_err();
+        self.gate_clean = cleared.is_ok();
     }
 
-    /// A local stop (`forget` false: the record stays) or forget (the record
-    /// goes). Hints fetched before now are dropped.
-    fn stop(&mut self, path: &Path, forget: bool) {
+    /// A local stop, logout, kill switch, forget or account change, in
+    /// memory: consent and permits end and older credentials and On hints
+    /// grant nothing. The caller then waits out any POST in flight.
+    fn stop(&mut self) {
         self.end_permits();
         self.consent = None;
-        self.applied_issued_at = Some(SystemTime::now());
-        if forget {
-            self.revoked |= remove(path).is_err();
-        }
+        self.authority = self.authority.wrapping_add(1);
+        self.note_off(SystemTime::now());
     }
 
     fn permit(&self, key: &OwnerKey) -> Option<Permit> {
@@ -139,6 +160,15 @@ struct Pending {
 
 type OwnerKey = (PathBuf, &'static str);
 static OWNERS: Mutex<BTreeMap<OwnerKey, Owner>> = Mutex::new(BTreeMap::new());
+/// Held from a POST's last permit check until its answer: every local stop
+/// waits on it, so no POST starts after a stop returns. Never taken while
+/// `OWNERS` or the erasure turn is wanted inside it, except `OWNERS` itself.
+static DISPATCH: Mutex<()> = Mutex::new(());
+
+/// Waits for a POST in flight to end.
+fn dispatch_barrier() {
+    drop(DISPATCH.lock().unwrap_or_else(PoisonError::into_inner));
+}
 
 fn with_owner<T>(key: &OwnerKey, f: impl FnOnce(&mut Owner) -> T) -> T {
     let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -156,8 +186,38 @@ struct Record {
     v: u32,
     identity_sha256: String,
     epoch: u64,
-    /// Hashes of the lists the server settled.
+    /// Hashes of the lists the server stored or already had.
     sent: BTreeSet<String>,
+    /// Hashes of the lists the server refused for good: kept across gate
+    /// changes; a new destination, a new epoch or forget clears them.
+    #[serde(default)]
+    refused: BTreeSet<String>,
+}
+
+impl Record {
+    fn settled(&self, hash: &str) -> bool {
+        self.sent.contains(hash) || self.refused.contains(hash)
+    }
+}
+
+/// A closed gate's change on disk: the sent hashes go; a record with final
+/// refusals keeps them, one without is deleted.
+fn clear_sent(path: &Path) -> std::io::Result<()> {
+    match load(path) {
+        Some(record) if !record.refused.is_empty() => {
+            if record.sent.is_empty() {
+                return Ok(());
+            }
+            save(
+                path,
+                &Record {
+                    sent: BTreeSet::new(),
+                    ..record
+                },
+            )
+        }
+        _ => remove(path),
+    }
 }
 
 pub(crate) fn record_path(support_dir: &Path, source: SnapshotSource) -> PathBuf {
@@ -273,6 +333,17 @@ pub(crate) struct Seen<'a> {
     pub(crate) device: &'a LocalDeviceBinding,
     /// `destination_identity` (device, machine, API base URL).
     pub(crate) identity: &'a str,
+    /// [`authority`] read before this pass read its credentials.
+    pub(crate) authority: u64,
+}
+
+/// The authority count a pass reads before its credentials: a later stop or
+/// account change makes every hint it fetches grant nothing.
+pub(crate) fn authority(support_dir: &Path) -> u64 {
+    with_owner(
+        &owner_key(support_dir, SnapshotSource::ClaudeCode),
+        |owner| owner.authority,
+    )
 }
 
 /// Leave to read and send under one generation, epoch and destination.
@@ -307,8 +378,9 @@ enum Mode {
     Establish,
 }
 
-/// A hint another pass fetched (the 5-minute pass, the terminal receipt);
-/// `issued_at` is when its fetch began. It can only end consent.
+/// A hint another pass fetched (the 5-minute pass, the terminal receipt,
+/// the context harvests); `issued_at` is when its fetch began. It can only
+/// end consent.
 pub(crate) fn observe_hint(
     support_dir: &Path,
     source: SnapshotSource,
@@ -321,14 +393,16 @@ pub(crate) fn observe_hint(
         source,
         device,
         identity: "",
+        authority: 0,
     };
     observe(&seen, hint, issued_at, issued_at, Mode::Revoke);
 }
 
-/// One owner for every hint. A hint whose fetch began before the last one
-/// applied (or before a local stop) is dropped and grants nothing. A hint
-/// naming another epoch than this run's consent ends its permits at once.
-/// `now` is the local clock read when the hint was received.
+/// One owner for every hint. A closed hint always ends consent, however old.
+/// An open hint fetched before the latest known Off, naming an epoch older
+/// than the newest seen, or (to confirm or establish) fetched by a pass
+/// whose credentials predate a stop grants nothing. A newer epoch ends the
+/// current permits at once. `now` is the local clock at receipt.
 fn observe(
     seen: &Seen<'_>,
     hint: &ActivityHintResponse,
@@ -342,27 +416,33 @@ fn observe(
     let hint_open = hint_open(hint);
     let key = owner_key(seen.support_dir, seen.source);
     let path = record_path(seen.support_dir, seen.source);
-    if !hint_open && closed_and_idle(&key, issued_at) && !path.exists() {
-        // Nothing held and nothing on disk: only the hint's order is kept.
+    if !hint_open && closed_and_idle(&key, issued_at, &path) {
         return None;
     }
     let local_open = hint_open && local_open(seen.support_dir, seen.source, seen.device);
     let identity = sha256_hex(seen.identity.as_bytes());
     crate::snapshot_sync::with_source_erasure_turn(|| {
         with_owner(&key, |owner| {
-            if owner.fenced || owner.applied_issued_at.is_some_and(|last| issued_at < last) {
+            if owner.fenced {
                 return None;
             }
-            owner.applied_issued_at = Some(issued_at);
             if !hint_open {
+                owner.note_off(issued_at);
                 owner.close_gate(&path);
                 return None;
             }
+            if owner.off_at.is_some_and(|off| issued_at < off) {
+                return None;
+            }
             if !local_open {
-                owner.stop(&path, false);
+                owner.stop();
                 return None;
             }
             let epoch = hint.mcp_tool_catalog_epoch?;
+            if owner.latest_epoch.is_some_and(|latest| epoch < latest) {
+                return None;
+            }
+            owner.latest_epoch = Some(epoch);
             let current = owner
                 .consent
                 .as_ref()
@@ -371,22 +451,18 @@ fn observe(
                 // Old-epoch work ends now; only the tick arms the new epoch.
                 owner.end_permits();
             }
-            match mode {
-                Mode::Revoke => return None,
-                Mode::Confirm => {
-                    return owner
-                        .permit(&key)
-                        .filter(|permit| current && permit.identity == identity);
-                }
-                Mode::Establish => {}
+            if mode == Mode::Revoke || seen.authority != owner.authority {
+                return None;
             }
-            if current
-                && owner
-                    .consent
-                    .as_ref()
-                    .is_some_and(|consent| consent.identity == identity)
-            {
+            let same_destination = owner
+                .consent
+                .as_ref()
+                .is_some_and(|consent| consent.identity == identity);
+            if current && same_destination {
                 return owner.permit(&key);
+            }
+            if mode == Mode::Confirm {
+                return None;
             }
             establish(owner, &path, hint, now, epoch, identity)?;
             owner.permit(&key)
@@ -394,23 +470,25 @@ fn observe(
     })
 }
 
-/// A closed hint where nothing is held: records its issue time (so an older
-/// On in flight is dropped) and reports idle, without the erasure turn.
-fn closed_and_idle(key: &OwnerKey, issued_at: SystemTime) -> bool {
-    with_owner(key, |owner| {
-        let idle = owner.consent.is_none() && !owner.revoked && owner.pending.is_empty();
-        if idle && !owner.fenced && owner.applied_issued_at.is_none_or(|last| issued_at >= last) {
-            owner.applied_issued_at = Some(issued_at);
-        }
-        idle
-    })
+/// A closed hint: its issue time joins the latest known Off. True when
+/// nothing is held and the record holds no sent hashes (nothing more to do,
+/// no erasure turn).
+fn closed_and_idle(key: &OwnerKey, issued_at: SystemTime, path: &Path) -> bool {
+    let (idle, clean) = with_owner(key, |owner| {
+        owner.note_off(issued_at);
+        (
+            owner.consent.is_none() && !owner.revoked && owner.pending.is_empty(),
+            owner.gate_clean,
+        )
+    });
+    idle && (clean || !path.exists())
 }
 
 /// Arms consent for `epoch` at `identity`. In a run that already held
-/// consent for this destination (an epoch change), `allowed_since` stays and
-/// the cursor goes back to it: one more pass, and the record's sent hashes
-/// are cleared. Otherwise consent starts now and the record's sent hashes
-/// carry over when destination and epoch match.
+/// consent for this destination (an epoch change), the cursor goes back to
+/// the run's `allowed_since` (never before the new hint's cutoff): one more
+/// pass, with the sent and refused hashes cleared. Otherwise consent starts
+/// now and the record's hashes carry over when destination and epoch match.
 fn establish(
     owner: &mut Owner,
     path: &Path,
@@ -425,7 +503,7 @@ fn establish(
         .filter(|consent| consent.identity == identity)
         .map(|consent| consent.allowed_since);
     let allowed_since = match resend {
-        Some(allowed_since) => allowed_since,
+        Some(allowed_since) => allowed_since.max(hint_cutoff(hint)?),
         None => allowed_since(hint, now)?,
     };
     owner.end_permits();
@@ -434,16 +512,20 @@ fn establish(
         .then(|| load(path))
         .flatten()
         .filter(|record| record.identity_sha256 == identity && record.epoch == epoch);
-    let record = Record {
-        v: RECORD_VERSION,
-        identity_sha256: identity.clone(),
-        epoch,
-        sent: kept.map(|record| record.sent).unwrap_or_default(),
+    let record = match kept {
+        Some(record) => record,
+        None => Record {
+            v: RECORD_VERSION,
+            identity_sha256: identity.clone(),
+            epoch,
+            ..Record::default()
+        },
     };
     if load(path).as_ref() != Some(&record) {
         save(path, &record).ok()?;
     }
     owner.revoked = false;
+    owner.gate_clean = record.sent.is_empty();
     owner.consent = Some(Consent {
         allowed_since,
         epoch,
@@ -453,40 +535,48 @@ fn establish(
     Some(())
 }
 
+/// The hint's `consent_since`, Unix nanoseconds.
+fn hint_cutoff(hint: &ActivityHintResponse) -> Option<i128> {
+    hint.mcp_tool_catalog_consent_since
+        .as_deref()
+        .and_then(rfc3339_nanos)
+}
+
 /// The later of the local clock at receipt, the hint's `server_time` and its
 /// `consent_since`.
 fn allowed_since(hint: &ActivityHintResponse, now: SystemTime) -> Option<i128> {
-    let consent_since = hint
-        .mcp_tool_catalog_consent_since
-        .as_deref()
-        .and_then(rfc3339_nanos)?;
+    let consent_since = hint_cutoff(hint)?;
     let server_time = rfc3339_nanos(&hint.server_time).unwrap_or(0);
     Some(system_nanos(now).max(server_time).max(consent_since))
 }
 
 /// Pause or grant drop, called inside the source erasure turn: consent
-/// ends, the record stays.
+/// ends, the record stays; returns once no POST is in flight.
 pub(crate) fn stop_locked(support_dir: &Path, source: SnapshotSource) {
-    let key = owner_key(support_dir, source);
-    with_owner(&key, |owner| {
-        owner.stop(&record_path(support_dir, source), false)
-    });
+    with_owner(&owner_key(support_dir, source), Owner::stop);
+    dispatch_barrier();
 }
 
-/// Logout, kill switch (`forget` false: the record stays) or forgetting
-/// this Mac (`forget` true: the record goes).
-pub(crate) fn stop(support_dir: &Path, forget: bool) {
+/// Logout, kill switch, account change (`forget` false: the record stays)
+/// or forgetting this Mac (`forget` true: the record goes, and a failed
+/// deletion is returned). Returns once no POST is in flight.
+pub(crate) fn stop(support_dir: &Path, forget: bool) -> std::io::Result<()> {
     let source = SnapshotSource::ClaudeCode;
     let key = owner_key(support_dir, source);
-    let path = record_path(support_dir, source);
+    with_owner(&key, Owner::stop);
+    dispatch_barrier();
     if !forget {
-        // Memory only: no file changes, so no erasure turn.
-        with_owner(&key, |owner| owner.stop(&path, false));
-        return;
+        return Ok(());
     }
+    let path = record_path(support_dir, source);
     crate::snapshot_sync::with_source_erasure_turn(|| {
-        with_owner(&key, |owner| owner.stop(&path, true));
-    });
+        let removed = remove(&path);
+        with_owner(&key, |owner| {
+            owner.revoked |= removed.is_err();
+            owner.gate_clean = removed.is_ok();
+        });
+        removed
+    })
 }
 
 /// Uninstall: no later write or send in this process.
@@ -494,11 +584,11 @@ pub(crate) fn fence_for_uninstall(support_dir: &Path) {
     with_owner(
         &owner_key(support_dir, SnapshotSource::ClaudeCode),
         |owner| {
-            owner.end_permits();
-            owner.consent = None;
+            owner.stop();
             owner.fenced = true;
         },
     );
+    dispatch_barrier();
 }
 
 /// What one tick did; counts only (logged as `mcp_tool_catalog_metrics`).
@@ -688,16 +778,17 @@ pub(crate) fn tick(
         }
         candidates.sort();
         let keep = || permit.valid();
-        for (_, path) in candidates {
+        for (_, path, object) in candidates {
             if !keep() {
                 return Outcome::status("stopped");
             }
             read_one(
                 &path,
+                object,
                 &window,
                 allowed_since,
                 &keep,
-                &record.sent,
+                &record,
                 &mut fresh,
                 &mut outcome,
             );
@@ -726,16 +817,33 @@ pub(crate) fn tick(
     outcome
 }
 
+/// The file object behind `metadata` (device and inode), where the
+/// platform has one.
+fn object_identity(metadata: &std::fs::Metadata) -> Option<[u64; 2]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some([metadata.dev(), metadata.ino()])
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// Every Claude transcript under `roots` born in `window`, without
-/// following links. False when a folder could not be listed (a root that
-/// does not exist is empty).
+/// following links, each file object once (overlapping roots and hard
+/// links list it once). False when a folder could not be listed (a root
+/// that does not exist is empty).
 fn list_window(
     roots: &[PathBuf],
     window: &Range<i128>,
-    out: &mut Vec<(i128, PathBuf)>,
+    out: &mut Vec<(i128, PathBuf, Option<[u64; 2]>)>,
     outcome: &mut Outcome,
 ) -> bool {
     let mut complete = true;
+    let mut objects = BTreeSet::new();
     let mut folders: Vec<PathBuf> = roots.to_vec();
     while let Some(folder) = folders.pop() {
         let entries = match std::fs::read_dir(&folder) {
@@ -758,15 +866,18 @@ fn list_window(
             if kind.is_dir() {
                 folders.push(path);
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-                match entry
-                    .metadata()
-                    .ok()
-                    .map(|metadata| crate::snapshots::file_birth_nanos(&metadata))
-                {
-                    Some(Some(birth)) if window.contains(&birth) => out.push((birth, path)),
-                    Some(Some(_)) => {}
-                    Some(None) => outcome.no_birth += 1,
-                    None => {}
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                let object = object_identity(&metadata);
+                match crate::snapshots::file_birth_nanos(&metadata) {
+                    Some(birth) if window.contains(&birth) => {
+                        if object.is_none_or(|object| objects.insert(object)) {
+                            out.push((birth, path, object));
+                        }
+                    }
+                    Some(_) => {}
+                    None => outcome.no_birth += 1,
                 }
             }
         }
@@ -775,16 +886,18 @@ fn list_window(
 }
 
 /// Reads one opening and keeps its new lists in `fresh`.
+#[expect(clippy::too_many_arguments, reason = "one opening's read inputs")]
 fn read_one(
     path: &Path,
+    object: Option<[u64; 2]>,
     window: &Range<i128>,
     allowed_since: i128,
     keep: &dyn Fn() -> bool,
-    sent: &BTreeSet<String>,
+    record: &Record,
     fresh: &mut BTreeMap<String, Pending>,
     outcome: &mut Outcome,
 ) {
-    let (opening, bytes) = match replay_claude_opening(path, window, allowed_since, keep) {
+    let (opening, bytes) = match replay_claude_opening(path, object, window, allowed_since, keep) {
         Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             outcome.gone += 1;
@@ -852,7 +965,7 @@ fn read_one(
             }
         };
         let hash = list_hash(&list.server_name, &list.tool_names);
-        if sent.contains(&hash) {
+        if record.settled(&hash) {
             outcome.already_sent += 1;
             continue;
         }
@@ -894,9 +1007,9 @@ fn body(lists: &[Value]) -> Result<Vec<u8>> {
     }))?)
 }
 
-/// Sends what is pending: a fresh hint must keep the permit, then each
-/// chunk is admitted (permit and local switches, in the erasure turn), sent
-/// and settled.
+/// Sends what is pending: one fresh hint must confirm the permit for the
+/// drain, then each chunk is admitted (permit and local switches) and sent
+/// under the dispatch lock, and settled.
 fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mut Outcome) {
     let lists: Vec<(String, Value)> = with_owner(&permit.key, |owner| {
         outcome.too_large += owner
@@ -948,20 +1061,29 @@ fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mu
         chunks.push_back(chunk);
     }
     while let Some(chunk) = chunks.pop_front() {
-        let admitted = crate::snapshot_sync::with_source_erasure_turn(|| {
-            permit.valid() && local_open(seen.support_dir, seen.source, seen.device)
-        });
-        if !admitted {
-            outcome.status = "stopped";
-            return;
-        }
         let values: Vec<Value> = chunk.iter().map(|(_, list)| list.clone()).collect();
         let Ok(payload) = body(&values) else {
             outcome.post_failed += 1;
             return;
         };
-        outcome.posts += 1;
-        match (io.post)(&payload) {
+        // The last check and the POST hold the dispatch lock every stop
+        // waits on: a stop either ends this permit first or waits for the
+        // answer. A local switch found off here is a local stop.
+        let answer = {
+            let _dispatch = DISPATCH.lock().unwrap_or_else(PoisonError::into_inner);
+            if !permit.valid() {
+                outcome.status = "stopped";
+                return;
+            }
+            if !local_open(seen.support_dir, seen.source, seen.device) {
+                with_owner(&permit.key, Owner::stop);
+                outcome.status = "stopped";
+                return;
+            }
+            outcome.posts += 1;
+            (io.post)(&payload)
+        };
+        match answer {
             Ok(Some(response)) => settle(permit, path, &chunk, &response, outcome),
             Ok(None) if chunk.len() > 1 => {
                 let mut first = chunk;
@@ -996,9 +1118,10 @@ fn withhold(permit: &Permit, hash: &str, outcome: &mut Outcome) {
 }
 
 /// Applies one response, in the erasure turn, only while the permit holds.
-/// Each result must name the list at its position. Stored, duplicate and
-/// final refusals settle the list (its hash joins the record); a refusal
-/// reporting the gate closed or this Mac's source off ends consent.
+/// Each result must name the list at its position. Stored and duplicate
+/// settle the list into the sent hashes, a final refusal into the refused
+/// hashes; a refusal reporting the gate closed or this Mac's source off
+/// ends consent.
 fn settle(
     permit: &Permit,
     path: &Path,
@@ -1020,6 +1143,7 @@ fn settle(
                 return;
             };
             let mut settled = Vec::new();
+            let mut refused = Vec::new();
             let mut gate_closed = false;
             let mut source_off = false;
             for ((hash, _), result) in chunk.iter().zip(results) {
@@ -1039,7 +1163,7 @@ fn settle(
                     }
                     Some("rejected") if FINAL_REASONS.contains(&reason) => {
                         outcome.rejected_final += 1;
-                        settled.push(hash.clone());
+                        refused.push(hash.clone());
                     }
                     Some("rejected") if GATE_CLOSED_REASONS.contains(&reason) => {
                         outcome.gate_refused += 1;
@@ -1052,11 +1176,7 @@ fn settle(
                     _ => outcome.kept += 1,
                 }
             }
-            if gate_closed {
-                owner.close_gate(path);
-                return;
-            }
-            if !settled.is_empty() {
+            if !settled.is_empty() || !refused.is_empty() {
                 let mut record = load(path)
                     .filter(|record| {
                         record.identity_sha256 == permit.identity && record.epoch == permit.epoch
@@ -1065,18 +1185,25 @@ fn settle(
                         v: RECORD_VERSION,
                         identity_sha256: permit.identity.clone(),
                         epoch: permit.epoch,
-                        sent: BTreeSet::new(),
+                        ..Record::default()
                     });
                 for hash in &settled {
                     owner.pending.remove(hash);
                     record.sent.insert(hash.clone());
                 }
+                for hash in &refused {
+                    owner.pending.remove(hash);
+                    record.refused.insert(hash.clone());
+                }
+                owner.gate_clean &= settled.is_empty();
                 if save(path, &record).is_err() {
                     outcome.write_failed += 1;
                 }
             }
-            if source_off {
-                owner.stop(path, false);
+            if gate_closed {
+                owner.close_gate(path);
+            } else if source_off {
+                owner.stop();
             }
         })
     });

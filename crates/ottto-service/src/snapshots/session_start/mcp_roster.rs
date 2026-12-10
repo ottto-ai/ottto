@@ -283,11 +283,13 @@ thread_local! {
 /// `finish_shape` takes off again. Entries are (name hash, row, full name);
 /// a name too long to store is kept as `None` without copying it. Names a
 /// request listed in full while its shape went unmeasured are `unresolved`:
-/// nothing proves they were deferred.
+/// nothing proves they were deferred. An unmeasured shape whose staging
+/// left names or servers out makes every row unresolved.
 #[derive(Debug, Default)]
 pub(super) struct CatalogSink {
     names: Vec<(u64, usize, Option<String>)>,
     unresolved: Vec<u64>,
+    all_unresolved: bool,
 }
 
 /// Runs `f` with a fresh catalog sink on this thread and returns what the
@@ -323,6 +325,14 @@ fn catalog_note(hash: u64, row: usize, name: &str) {
 /// scan).
 fn catalog_active() -> bool {
     CATALOG_SINK.with(|sink| sink.borrow().is_some())
+}
+
+fn catalog_all_unresolved() {
+    CATALOG_SINK.with(|sink| {
+        if let Some(sink) = sink.borrow_mut().as_mut() {
+            sink.all_unresolved = true;
+        }
+    });
 }
 
 fn catalog_unresolved(hash: u64) {
@@ -582,6 +592,9 @@ impl McpRoster {
         if !measured {
             // The counts keep these names; the catalog withholds their rows.
             if catalog_active() {
+                if staged.names_saturated || staged.servers_over > 0 {
+                    catalog_all_unresolved();
+                }
                 for entry in &staged.names {
                     catalog_unresolved(entry.hash);
                 }
@@ -824,7 +837,9 @@ impl McpRoster {
             by_row
                 .into_iter()
                 .map(|(row, names)| {
-                    if names.iter().any(|(hash, _)| sink.unresolved.contains(hash)) {
+                    if sink.all_unresolved
+                        || names.iter().any(|(hash, _)| sink.unresolved.contains(hash))
+                    {
                         return Err(CatalogSkip::Unresolved);
                     }
                     let mut tool_names = names

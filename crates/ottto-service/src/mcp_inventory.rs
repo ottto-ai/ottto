@@ -2331,10 +2331,13 @@ fn harvest_all_once(
     // machine does nothing — no credentials read, no network.
     if local_harvest_disabled(support_dir) {
         // The tool-name catalog's consent ends with the kill switch; its
-        // sent hashes stay.
-        tool_catalog::stop(support_dir, false);
+        // hashes stay (a local stop cannot fail).
+        let _ = tool_catalog::stop(support_dir, false);
         return Ok(());
     }
+    // Read before the credentials: a stop or account change after this
+    // point leaves this pass no catalog permit.
+    let catalog_authority = tool_catalog::authority(support_dir);
     let (device, device_secret) = load_snapshot_device_credentials()?;
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
@@ -2358,6 +2361,7 @@ fn harvest_all_once(
             home,
             support_dir,
             feed,
+            catalog_authority,
         ) {
             eprintln!(
                 "mcp inventory harvest skipped for {}: {}",
@@ -2387,7 +2391,7 @@ fn harvest_all_once(
 /// The hash is recorded only after a successful upload so a failed POST retries.
 /// Discovery and the per-server handshakes are best-effort: a failed handshake
 /// yields an unreachable server, not an aborted harvest.
-#[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+#[expect(clippy::too_many_arguments, reason = "10 args; no options struct yet")]
 fn harvest_source(
     client: &SnapshotApiClient,
     device: &LocalDeviceBinding,
@@ -2398,6 +2402,7 @@ fn harvest_source(
     home: &Path,
     support_dir: &Path,
     feed: Option<&CodexVersionFeed>,
+    catalog_authority: u64,
 ) -> Result<()> {
     let relay_token = client.issue_relay_token(device, device_secret, source)?;
     let identity = destination_identity(device, machine_id, api_base_url);
@@ -2423,6 +2428,7 @@ fn harvest_source(
                     source,
                     device,
                     identity: &identity,
+                    authority: catalog_authority,
                 };
                 let outcome =
                     tool_catalog::run_tick(client, &relay_token, &seen, home, &hint, issued_at);
@@ -3707,6 +3713,7 @@ done
             home,
             support_dir,
             None,
+            0,
         )
     }
 

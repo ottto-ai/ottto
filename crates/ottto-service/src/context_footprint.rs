@@ -408,10 +408,20 @@ fn harvest_source(
     let mint = || client.issue_relay_token(device, device_secret, SnapshotSource::ClaudeCode);
     let identity = destination_identity(device, machine_id, api_base_url);
     let marker = org_disabled_marker_path(support_dir);
+    let issued_at = std::time::SystemTime::now();
     match crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         client.get_activity_hint(&relay_token)
     }) {
         Ok(hint) => {
+            // The MCP tool-name catalog sees every Claude hint: an Off it
+            // shows ends catalog consent.
+            crate::mcp_inventory::observe_tool_catalog_hint(
+                support_dir,
+                SnapshotSource::ClaudeCode,
+                device,
+                &hint,
+                issued_at,
+            );
             if !hint.context_footprint_harvest_enabled {
                 write_marker(&marker, &identity);
                 return Ok(ContextHarvestOutcome::default());
