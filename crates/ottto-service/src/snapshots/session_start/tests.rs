@@ -1979,6 +1979,7 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
                 text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 36 + 27 + 31 + delta;
             rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
             rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+            rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
             if !native {
                 rows.remove(7);
             }
@@ -2001,6 +2002,9 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
             namespace("mcp__docs"), namespace("mcp__hub")]}}),
             );
             let mut start = parse_codex_start(&dir, name, rows);
+            if native {
+                assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "{name}");
+            }
             start.apply_mcp_upload_policy(true);
             let wire = serde_json::to_value(start).unwrap();
             wire["start_mcp_servers"].as_array().unwrap().clone()
