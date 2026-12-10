@@ -200,6 +200,15 @@ write_manifest() {
     }' > "$manifest"
 }
 
+# [behaviour] An option without its value is a usage error that fails, also
+# under the system bash with the gate's exit trap in place.
+for system_bash in /bin/bash bash; do
+  if "$system_bash" "$GATE" --manifest >/dev/null 2>&1 || "$system_bash" "$GATE" --manifest "" >/dev/null 2>&1; then
+    echo "Expected the release gate to refuse --manifest without a value ($system_bash)" >&2
+    exit 1
+  fi
+done
+
 dev_manifest="$REL/dev-manifest.json"
 write_manifest "dev" "$sha" "false" "false" "false" "$dev_manifest"
 "$GATE" --manifest "$dev_manifest" >/dev/null

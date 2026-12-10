@@ -584,6 +584,16 @@ if [[ "$(jq -r '.artifacts[0].notarized' "$REFUSED_MANIFEST")" != "false" ]]; th
   echo "A refused app must not be marked notarized" >&2
   exit 1
 fi
+# [behaviour] An option without its value is a usage error that fails, also
+# under the system bash with the helper's exit trap in place.
+for system_bash in /bin/bash bash; do
+  if "$system_bash" "$NOTARIZE" --manifest >/dev/null 2>&1 ||
+    "$system_bash" "$NOTARIZE" --manifest "$REFUSED_MANIFEST" --artifact-name >/dev/null 2>&1 ||
+    "$system_bash" "$NOTARIZE" --manifest "$REFUSED_MANIFEST" --artifact-kind "" >/dev/null 2>&1; then
+    echo "Expected notarize to refuse an option without a value ($system_bash)" >&2
+    exit 1
+  fi
+done
 # [behaviour] A status line carries a fixed label for the artifact kind. A
 # manifest's own kind is data and never reaches the log, even when it would
 # pass as a plain token.

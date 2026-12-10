@@ -22,10 +22,20 @@ source "$SCRIPT_DIR/macos_release_status.sh"
 PACKAGE_PHASE="arguments"
 PACKAGE_CHECK=""
 PACKAGE_EXIT_STATUS=0
+PACKAGE_EXIT_FORCED=false
 PACKAGE_CLEANUP_FAILED=false
+# Set right before each successful exit of this script.
+PACKAGE_DONE=false
 # First command of every EXIT trap, so $? is still the script's exit status.
 package_report_exit() {
   PACKAGE_EXIT_STATUS=$?
+  # bash 3.2 reports 0 here when an expansion error (an unset variable, say)
+  # ends the script while an EXIT trap is set. A run that did not reach one of
+  # its own successful exits has failed, whatever that status says.
+  if [[ "$PACKAGE_EXIT_STATUS" -eq 0 && "$PACKAGE_DONE" != "true" ]]; then
+    PACKAGE_EXIT_STATUS=1
+    PACKAGE_EXIT_FORCED=true
+  fi
   if [[ "$PACKAGE_EXIT_STATUS" -ne 0 ]]; then
     if [[ -n "$PACKAGE_CHECK" ]]; then
       ottto_release_status "$PACKAGE_CHECK" fail
@@ -39,17 +49,21 @@ package_report_exit() {
 package_cleanup() {
   rm -rf "$@" || PACKAGE_CLEANUP_FAILED=true
 }
-# Last command of an EXIT trap that cleans up: a failed cleanup is reported
-# under its own name and, as before, fails a run that had passed.
+# Last command of every EXIT trap: a failed cleanup is reported under its own
+# name and, as before, fails a run that had passed.
 package_finish_exit() {
   if [[ "$PACKAGE_CLEANUP_FAILED" == "true" ]]; then
     ottto_release_status package-cleanup fail
     if [[ "$PACKAGE_EXIT_STATUS" -eq 0 ]]; then
-      exit 1
+      PACKAGE_EXIT_STATUS=1
+      PACKAGE_EXIT_FORCED=true
     fi
   fi
+  if [[ "$PACKAGE_EXIT_FORCED" == "true" ]]; then
+    exit "$PACKAGE_EXIT_STATUS"
+  fi
 }
-trap package_report_exit EXIT
+trap 'package_report_exit; package_finish_exit' EXIT
 # package_checked <check> <command> [args...]
 # Runs one signing step or check and reports "pass" under its name. errexit
 # stays on inside the command, as before: when it fails the script stops and
@@ -125,34 +139,42 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --app-root)
+      ottto_release_option_value "$@"
       MAC_APP_ROOT="${2:?--app-root requires a value}"
       shift 2
       ;;
     --app-source-commit)
+      ottto_release_option_value "$@"
       MAC_APP_SOURCE_PIN="${2:?--app-source-commit requires a value}"
       shift 2
       ;;
     --version)
+      ottto_release_option_value "$@"
       VERSION="${2:?--version requires a value}"
       shift 2
       ;;
     --channel)
+      ottto_release_option_value "$@"
       CHANNEL="${2:?--channel requires a value}"
       shift 2
       ;;
     --output-dir)
+      ottto_release_option_value "$@"
       OUTPUT_DIR="${2:?--output-dir requires a value}"
       shift 2
       ;;
     --sign-identity)
+      ottto_release_option_value "$@"
       SIGN_IDENTITY="${2:?--sign-identity requires a value}"
       shift 2
       ;;
     --artifact-base-url)
+      ottto_release_option_value "$@"
       ARTIFACT_BASE_URL="${2:?--artifact-base-url requires a value}"
       shift 2
       ;;
     --release-notes)
+      ottto_release_option_value "$@"
       RELEASE_NOTES="${2:?--release-notes requires a value}"
       shift 2
       ;;
@@ -165,15 +187,18 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --stage)
+      ottto_release_option_value "$@"
       PACKAGE_STAGE="${2:?--stage requires a value}"
       shift 2
       ;;
     --privacy-state)
+      ottto_release_option_value "$@"
       PRIVACY_STATE="${2:?--privacy-state requires a value}"
       shift 2
       ;;
     -h|--help)
       usage
+      PACKAGE_DONE=true
       exit 0
       ;;
     *)
@@ -771,6 +796,7 @@ if [[ "$PACKAGE_STAGE" == "prepare" ]]; then
   ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
   chflags -R uchg "$APP_BUNDLE" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"
   echo "Prepared the unsigned app and binaries; sign them with --stage finish after the privacy gate"
+  PACKAGE_DONE=true
   exit 0
 fi
 # The profile is in place before the Companion executable is signed, so the
@@ -1524,3 +1550,4 @@ chmod 0755 "$INSTALLER_SCRIPT"
 
 echo "Wrote $OUTPUT_DIR/release-manifest.json"
 echo "Wrote $INSTALLER_SCRIPT"
+PACKAGE_DONE=true

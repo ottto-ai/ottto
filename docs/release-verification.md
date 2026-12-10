@@ -495,18 +495,18 @@ design and is scanned again at each later stage.
   `reason=` and `detail=`. A failed step therefore names the check that
   failed, in the `check:` lines before `<step>: failed (exit N)`. A failure
   outside the named checks is not anonymous either:
-  - a packaging run that fails reports
-    `check: name=package-phase result=fail reason=<phase>`, and one that could
-    not remove its scratch folders reports
-    `check: name=package-cleanup result=fail` after it (alone when cleanup is
-    the only failure);
+  - a packaging run that stops on a failed step reports
+    `check: name=package-phase result=fail reason=<phase>`. A failed removal
+    of its scratch folders is reported as
+    `check: name=package-cleanup result=fail`: after the phase line, or alone
+    when it is the only failure;
   - a notary run that fails reports
     `check: name=notary-phase result=fail reason=<phase>`;
   - a release gate that fails reports
-    `check: name=release-gate result=fail detail=failures-<count>`, or
-    `reason=stopped-early` when it could not finish. The gate's manifest and
-    evidence checks have no line of their own, so a count above the named
-    failures points at them.
+    `check: name=release-gate result=fail detail=failures-<count>`, the
+    number of gate issues, or `reason=stopped-early` when it could not
+    finish. The gate's manifest and evidence checks have no line of their
+    own.
 
   The packager's Gatekeeper assessments before notarization are recorded in
   the manifest and stop nothing, so they have no status line. Every field is

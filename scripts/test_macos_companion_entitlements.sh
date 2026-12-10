@@ -218,6 +218,10 @@ write_profile "$TMP_DIR/two-faults.plist" \
 [[ "$(ottto_release_artifact_label macos_app) $(ottto_release_artifact_label cli) $(ottto_release_artifact_label daemon)" == "macos_app cli daemon" &&
   "$(ottto_release_artifact_label release-host-01)" == "other" && "$(ottto_release_artifact_label)" == "other" ]] ||
   fail "a status line's artifact label must be one of the fixed labels"
+(ottto_release_option_value --name value) || fail "an option with a value must be accepted"
+if (ottto_release_option_value --name) 2>/dev/null || (ottto_release_option_value --name "") 2>/dev/null; then
+  fail "an option without a value must be refused"
+fi
 
 # The release wrapper must refuse unauthenticated inputs even when their
 # payload is a valid profile. Exercise the native verifier with no fixtures.

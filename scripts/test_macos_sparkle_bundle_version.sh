@@ -1034,6 +1034,20 @@ FIXTURE_LAUNCH_EXIT_CODE=137 FIXTURE_DECODED_PROFILE="$good_profile" \
     "check: name=packaged-app-launch result=fail reason=exited_before_wait detail=exit-137" \
     --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
 expect_status_line signed-launch-failure "check: name=package-phase result=fail reason=launch-check"
+# [behaviour] An option without its value is a usage error that fails and
+# names its phase, also under the system bash with the exit trap in place.
+for system_bash in /bin/bash bash; do
+  if "$system_bash" "$repo/scripts/macos_package.sh" --version >"$TMP_DIR/missing-value.out" 2>&1 ||
+    "$system_bash" "$repo/scripts/macos_package.sh" --version "" >>"$TMP_DIR/missing-value.out" 2>&1; then
+    echo "Expected packaging to refuse --version without a value ($system_bash)" >&2
+    exit 1
+  fi
+  if [[ "$(grep -Fxc "check: name=package-phase result=fail reason=arguments" "$TMP_DIR/missing-value.out")" != 2 ]]; then
+    echo "A usage error must name the arguments phase ($system_bash):" >&2
+    cat "$TMP_DIR/missing-value.out" >&2
+    exit 1
+  fi
+done
 # [behaviour] A run whose only failure is its own cleanup still fails, and
 # says so after the checks that passed.
 FIXTURE_RM_FAIL=true FIXTURE_DECODED_PROFILE="$good_profile" \

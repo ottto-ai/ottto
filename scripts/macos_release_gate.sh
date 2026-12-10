@@ -10,8 +10,17 @@ source "$SCRIPT_DIR/macos_companion_entitlements.sh"
 # cannot read) says so in one status line; the counted failures report
 # themselves at the end.
 GATE_REPORTED=false
+# Set right before each successful exit of this script.
+GATE_DONE=false
 gate_report_exit() {
   local rc=$?
+  # bash 3.2 reports 0 here when an expansion error (an unset variable, say)
+  # ends the script while an EXIT trap is set. A gate that did not reach one
+  # of its own successful exits has failed, whatever that status says.
+  if [[ "$rc" -eq 0 && "$GATE_DONE" != "true" ]]; then
+    ottto_release_status release-gate fail stopped-early
+    exit 1
+  fi
   if [[ "$rc" -ne 0 && "$GATE_REPORTED" != "true" ]]; then
     ottto_release_status release-gate fail stopped-early
   fi
@@ -37,11 +46,13 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --manifest)
+      ottto_release_option_value "$@"
       MANIFEST="${2:?--manifest requires a value}"
       shift 2
       ;;
     -h|--help)
       usage
+      GATE_DONE=true
       exit 0
       ;;
     *)
@@ -483,6 +494,7 @@ while IFS= read -r artifact; do
         fi
       elif [[ "$CHANNEL" == "stable" ]]; then
         echo "codesign is required to validate stable macOS app bundles: $name" >&2
+        ottto_release_status app-seal-verifies fail tool-missing
         failures=$((failures + 1))
       fi
       # A stable app is Developer ID signed: the release entitlements, an
@@ -511,13 +523,17 @@ while IFS= read -r artifact; do
         step_aside_helper="$verification_path/Contents/Helpers/ottto-service"
         if [[ ! -x "$step_aside_helper" ]]; then
           echo "macOS app bundle has no bundled ottto-service: $name" >&2
+          ottto_release_status service-handoff fail helper-missing
           failures=$((failures + 1))
         else
           step_aside="$("$step_aside_helper" service step-aside-check --app "$verification_path" --json 2>/dev/null | jq -r '.decision' 2>/dev/null || true)"
           no_app="$("$step_aside_helper" service step-aside-check --app "$verification_path.absent" --json 2>/dev/null | jq -r '.decision' 2>/dev/null || true)"
           if [[ "$step_aside" != "step_aside" || "$no_app" != "serve" ]]; then
             echo "A headless Homebrew install would not hand over to this app (with app: ${step_aside:-none}, without: ${no_app:-none}): $name" >&2
+            ottto_release_status service-handoff fail
             failures=$((failures + 1))
+          else
+            ottto_release_status service-handoff pass
           fi
         fi
       fi
@@ -568,11 +584,12 @@ done < <(jq -c '.artifacts[]' "$MANIFEST")
 
 if [[ "$failures" -gt 0 ]]; then
   echo "Release gate failed with $failures issue(s)." >&2
-  # The gate's manifest and evidence checks have no status line of their own:
-  # the count says whether the named checks above explain the whole failure.
+  # The count is the number of gate issues. The gate's manifest and evidence
+  # checks have no status line of their own.
   ottto_release_status release-gate fail "" "failures-$failures"
   GATE_REPORTED=true
   exit 1
 fi
 
 echo "Release gate passed for $CHANNEL manifest: $MANIFEST"
+GATE_DONE=true

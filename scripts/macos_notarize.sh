@@ -14,13 +14,29 @@ source "$SCRIPT_DIR/macos_run_with_timeout.sh"
 # failure outside the named checks is not anonymous. NOTARY_PHASE holds fixed
 # names only. First command of every EXIT trap, so $? is the exit status.
 NOTARY_PHASE="setup"
+# Set right before each successful exit of this script.
+NOTARY_DONE=false
+NOTARY_EXIT_FORCED=false
 notary_report_exit() {
   local rc=$?
+  # bash 3.2 reports 0 here when an expansion error (an unset variable, say)
+  # ends the script while an EXIT trap is set. A run that did not reach one of
+  # its own successful exits has failed, whatever that status says.
+  if [[ "$rc" -eq 0 && "$NOTARY_DONE" != "true" ]]; then
+    rc=1
+    NOTARY_EXIT_FORCED=true
+  fi
   if [[ "$rc" -ne 0 ]]; then
     ottto_release_status notary-phase fail "$NOTARY_PHASE"
   fi
 }
-trap notary_report_exit EXIT
+# Last command of every EXIT trap.
+notary_finish_exit() {
+  if [[ "$NOTARY_EXIT_FORCED" == "true" ]]; then
+    exit 1
+  fi
+}
+trap 'notary_report_exit; notary_finish_exit' EXIT
 
 MANIFEST=""
 KEYCHAIN_PROFILE="${OTTTO_NOTARY_PROFILE:-}"
@@ -56,22 +72,27 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --manifest)
+      ottto_release_option_value "$@"
       MANIFEST="${2:?--manifest requires a value}"
       shift 2
       ;;
     --keychain-profile)
+      ottto_release_option_value "$@"
       KEYCHAIN_PROFILE="${2:?--keychain-profile requires a value}"
       shift 2
       ;;
     --timeout)
+      ottto_release_option_value "$@"
       NOTARY_WAIT_TIMEOUT="${2:?--timeout requires a value}"
       shift 2
       ;;
     --artifact-name)
+      ottto_release_option_value "$@"
       ARTIFACT_NAMES+=("${2:?--artifact-name requires a value}")
       shift 2
       ;;
     --artifact-kind)
+      ottto_release_option_value "$@"
       ARTIFACT_KINDS+=("${2:?--artifact-kind requires a value}")
       shift 2
       ;;
@@ -81,6 +102,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       usage
+      NOTARY_DONE=true
       exit 0
       ;;
     *)
@@ -473,7 +495,7 @@ matches_filter() {
 # never against the working directory or the temporary copy below.
 manifest_dir="$(macos_release_manifest_dir "$MANIFEST")"
 tmp_manifest="$(mktemp)"
-trap 'notary_report_exit; rm -f "$tmp_manifest"' EXIT
+trap 'notary_report_exit; rm -f "$tmp_manifest"; notary_finish_exit' EXIT
 cp "$MANIFEST" "$tmp_manifest"
 
 index=0
@@ -617,5 +639,6 @@ if [[ "$processed" -eq 0 ]]; then
 fi
 
 mv "$tmp_manifest" "$MANIFEST"
-trap notary_report_exit EXIT
+trap 'notary_report_exit; notary_finish_exit' EXIT
 echo "Updated notarization state in $MANIFEST"
+NOTARY_DONE=true

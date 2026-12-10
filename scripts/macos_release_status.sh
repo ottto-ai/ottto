@@ -58,3 +58,14 @@ ottto_release_artifact_label() {
     *) printf 'other' ;;
   esac
 }
+
+# ottto_release_option_value <option> [<value>]
+# Exits 1 when an option was given without a value. The tools call this
+# before reading the value: bash 3.2 exits 0 from a failed ${2:?...} once an
+# EXIT trap is set, which would turn a usage error into a success.
+ottto_release_option_value() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    echo "${1:-option} requires a value" >&2
+    exit 1
+  fi
+}
