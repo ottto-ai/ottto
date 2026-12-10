@@ -419,15 +419,18 @@ Code session on this Mac deferred when it started (the server name and its tool
 names, no descriptions or schemas), never tied to a session, with the time the
 list was first seen. It reads them from Claude Code's own transcripts at send
 time, only for sessions that started after both settings were seen on since the
-daemon last started. It reads each session's start once, up to its first
-response plus at most one read buffer, and once more only if the Ottto server
-resets its list store. A list goes once per server answer: a list whose answer
+daemon last started. It reads each session's start once, up to the first
+assistant record it can recognise as that session's own (a session whose start
+it cannot read cleanly sends nothing) plus at most one read buffer, and once
+more only if the Ottto server resets its list store. A list goes once per server answer: a list whose answer
 was lost may be sent again, and the server keeps one copy. Locally it keeps only
-fingerprints of the lists the server accepted or refused; turning either setting
+fingerprints of the lists the server accepted or refused. Turning either setting
 off deletes the accepted ones and keeps the refused ones, so a refused list is
-not offered again. Turning either setting off, or the Claude source, stops it
-at the next check (about every five minutes); a setting turned off and on again
-between two checks is not noticed.
+not offered again to the same server while its list store is unchanged, until
+you forget this Mac. Turning either setting off, or the Claude source, stops it
+at the daemon's next check of the server's settings (usually within about five
+minutes; a long scan or a backoff after errors can delay it); a setting turned
+off and on again between two checks is not noticed.
 
 Claude Code context read: while Claude is on for this Mac and unless the server
 has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in

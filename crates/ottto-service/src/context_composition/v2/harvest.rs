@@ -424,6 +424,9 @@ pub(super) fn lock_state(dir: &Path) -> std::io::Result<Option<File>> {
 /// collector.
 #[doc(hidden)]
 pub fn run_context_composition_worker() -> Result<()> {
+    // The MCP tool-name catalog belongs to the daemon: this process never
+    // reads its hint fields or writes its record.
+    crate::mcp_inventory::tool_catalog_off_in_this_process();
     set_utility_qos();
     let support_dir = ottto_core::default_support_dir();
     let Some(_lease) = lock_state(&state_dir(&support_dir))? else {
@@ -580,22 +583,9 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
         let mut fetched = None;
         if let Some(token) = relay_token.as_deref() {
-            let issued_at = std::time::SystemTime::now();
-            let hint = crate::snapshot_sync::small_source_upload(snapshot_source, || {
+            match crate::snapshot_sync::small_source_upload(snapshot_source, || {
                 client.get_activity_hint(token)
-            });
-            // The MCP tool-name catalog sees every Claude hint (others are
-            // ignored there): an Off it shows ends catalog consent.
-            if let Ok(hint) = &hint {
-                crate::mcp_inventory::observe_tool_catalog_hint(
-                    support_dir,
-                    snapshot_source,
-                    &device,
-                    hint,
-                    issued_at,
-                );
-            }
-            match hint {
+            }) {
                 Ok(hint) if !hint.context_footprint_harvest_enabled => {
                     write_marker(&marker, &destination);
                     health.remove(agent_source_label(snapshot_source));

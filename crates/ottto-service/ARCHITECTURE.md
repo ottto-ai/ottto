@@ -404,7 +404,12 @@ ends it. The cursor is the file birth: a tick lists files born in
 `[cursor, now - 10 min)`, moves the cursor to the end, then reads them, so no
 file is read twice except for one pass after a server epoch change in the same
 run. Lists not yet settled stay in memory; the record on disk holds the
-destination hash, the epoch and settled list hashes only.
+destination hash, the epoch and the accepted and refused list hashes only. Only
+the daemon owns the catalog: worker processes (context composition) turn it off
+for themselves and never observe a hint or write the record. Each POST's last
+permit check and the POST hold one dispatch lock that every local stop waits
+on; logout, forget and account change hold permits off until the new
+credentials are in.
 
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`

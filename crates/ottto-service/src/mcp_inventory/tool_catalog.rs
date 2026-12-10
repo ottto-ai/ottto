@@ -41,6 +41,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -95,10 +96,14 @@ struct Owner {
     /// or the time of a local stop. A closed hint always applies, whatever
     /// its age; an On fetched before this grants nothing.
     off_at: Option<SystemTime>,
-    /// The newest server epoch any open hint named; an older one never
-    /// reopens work.
-    latest_epoch: Option<u64>,
+    /// Per destination (`identity_sha256`): the newest server epoch an
+    /// open hint named there; an older one never reopens work. A hint
+    /// another pass fetched counts for the destination consent is held at.
+    latest_epoch: BTreeMap<String, u64>,
     consent: Option<Consent>,
+    /// Logout, forget or an account change is replacing the credentials:
+    /// no permit is minted or valid until it ends (stays set if it fails).
+    changing: bool,
     gate_clean: bool,
     revoked: bool,
     fenced: bool,
@@ -143,6 +148,7 @@ impl Owner {
         Some(Permit {
             key: key.clone(),
             generation: self.generation,
+            authority: self.authority,
             epoch: consent.epoch,
             identity: consent.identity.clone(),
         })
@@ -164,6 +170,26 @@ static OWNERS: Mutex<BTreeMap<OwnerKey, Owner>> = Mutex::new(BTreeMap::new());
 /// waits on it, so no POST starts after a stop returns. Never taken while
 /// `OWNERS` or the erasure turn is wanted inside it, except `OWNERS` itself.
 static DISPATCH: Mutex<()> = Mutex::new(());
+
+/// Set in a process that must never touch the catalog (the context
+/// composition worker): no hint is observed and no record is written there.
+static OFF_IN_THIS_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// Called first by a worker process: the catalog is the daemon's alone.
+pub(crate) fn off_in_this_process() {
+    OFF_IN_THIS_PROCESS.store(true, Ordering::SeqCst);
+}
+
+fn off_here() -> bool {
+    OFF_IN_THIS_PROCESS.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on the sending thread just before a POST's last check.
+    static BEFORE_DISPATCH: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Waits for a POST in flight to end.
 fn dispatch_barrier() {
@@ -236,12 +262,18 @@ fn load(path: &Path) -> Option<Record> {
 
 /// Owner-only, temp + fsync + rename, then the folder is synced.
 fn save(path: &Path, record: &Record) -> std::io::Result<()> {
+    if off_here() {
+        return Err(std::io::Error::other("catalog off in this process"));
+    }
     let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     ottto_core::write_owner_only_file_atomic(path, &bytes)?;
     sync_parent(path)
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
+    if off_here() {
+        return Err(std::io::Error::other("catalog off in this process"));
+    }
     match std::fs::remove_file(path) {
         Ok(()) => sync_parent(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -350,6 +382,10 @@ pub(crate) fn authority(support_dir: &Path) -> u64 {
 pub(crate) struct Permit {
     key: OwnerKey,
     generation: u64,
+    /// The credential generation it was minted under: logout, forget and
+    /// account change bump it once they start and again once the old
+    /// credentials are gone, and the POST re-checks it under `DISPATCH`.
+    authority: u64,
     epoch: u64,
     identity: String,
 }
@@ -357,7 +393,9 @@ pub(crate) struct Permit {
 impl Permit {
     fn valid_in(&self, owner: &Owner) -> bool {
         !owner.fenced
+            && !owner.changing
             && owner.generation == self.generation
+            && owner.authority == self.authority
             && owner.consent.as_ref().is_some_and(|consent| {
                 consent.epoch == self.epoch && consent.identity == self.identity
             })
@@ -378,9 +416,12 @@ enum Mode {
     Establish,
 }
 
-/// A hint another pass fetched (the 5-minute pass, the terminal receipt,
-/// the context harvests); `issued_at` is when its fetch began. It can only
-/// end consent.
+/// A hint another daemon pass fetched (the 5-minute pass, the terminal
+/// receipt, the context-footprint harvest); `issued_at` is when its fetch
+/// began. It can only end consent. Catalog fields absent there are the
+/// server's closed gate (it sends them only while every switch is on); a
+/// path that does not decode them (the collector check-in) never calls this.
+/// Never called in a worker process.
 pub(crate) fn observe_hint(
     support_dir: &Path,
     source: SnapshotSource,
@@ -400,7 +441,8 @@ pub(crate) fn observe_hint(
 
 /// One owner for every hint. A closed hint always ends consent, however old.
 /// An open hint fetched before the latest known Off, naming an epoch older
-/// than the newest seen, or (to confirm or establish) fetched by a pass
+/// than the newest seen at its destination, or (to confirm or establish)
+/// fetched by a pass
 /// whose credentials predate a stop grants nothing. A newer epoch ends the
 /// current permits at once. `now` is the local clock at receipt.
 fn observe(
@@ -410,7 +452,7 @@ fn observe(
     now: SystemTime,
     mode: Mode,
 ) -> Option<Permit> {
-    if seen.source != SnapshotSource::ClaudeCode {
+    if seen.source != SnapshotSource::ClaudeCode || off_here() {
         return None;
     }
     let hint_open = hint_open(hint);
@@ -421,7 +463,8 @@ fn observe(
     }
     let local_open = hint_open && local_open(seen.support_dir, seen.source, seen.device);
     let identity = sha256_hex(seen.identity.as_bytes());
-    crate::snapshot_sync::with_source_erasure_turn(|| {
+    let mut stopped_locally = false;
+    let permit = crate::snapshot_sync::with_source_erasure_turn(|| {
         with_owner(&key, |owner| {
             if owner.fenced {
                 return None;
@@ -436,13 +479,26 @@ fn observe(
             }
             if !local_open {
                 owner.stop();
+                stopped_locally = true;
                 return None;
             }
             let epoch = hint.mcp_tool_catalog_epoch?;
-            if owner.latest_epoch.is_some_and(|latest| epoch < latest) {
-                return None;
+            // The latch is per destination: another pass's hint counts for
+            // the destination consent is held at (none held: no latch).
+            let latched_at = match mode {
+                Mode::Revoke => owner
+                    .consent
+                    .as_ref()
+                    .map(|consent| consent.identity.clone()),
+                Mode::Confirm | Mode::Establish => Some(identity.clone()),
+            };
+            if let Some(destination) = latched_at {
+                let latest = owner.latest_epoch.entry(destination).or_insert(epoch);
+                if epoch < *latest {
+                    return None;
+                }
+                *latest = epoch;
             }
-            owner.latest_epoch = Some(epoch);
             let current = owner
                 .consent
                 .as_ref()
@@ -451,7 +507,7 @@ fn observe(
                 // Old-epoch work ends now; only the tick arms the new epoch.
                 owner.end_permits();
             }
-            if mode == Mode::Revoke || seen.authority != owner.authority {
+            if mode == Mode::Revoke || owner.changing || seen.authority != owner.authority {
                 return None;
             }
             let same_destination = owner
@@ -467,7 +523,12 @@ fn observe(
             establish(owner, &path, hint, now, epoch, identity)?;
             owner.permit(&key)
         })
-    })
+    });
+    if stopped_locally {
+        // A local switch found off is a local stop: wait out a POST in flight.
+        dispatch_barrier();
+    }
+    permit
 }
 
 /// A closed hint: its issue time joins the latest known Off. True when
@@ -577,6 +638,28 @@ pub(crate) fn stop(support_dir: &Path, forget: bool) -> std::io::Result<()> {
         });
         removed
     })
+}
+
+/// Logout, forget or an account change starts replacing the credentials:
+/// a stop (see [`stop`]), and no permit until [`end_credential_change`].
+pub(crate) fn begin_credential_change(support_dir: &Path, forget: bool) -> std::io::Result<()> {
+    with_owner(
+        &owner_key(support_dir, SnapshotSource::ClaudeCode),
+        |owner| owner.changing = true,
+    );
+    stop(support_dir, forget)
+}
+
+/// The old credentials are gone: another stop (a pass that read them while
+/// they changed gets no permit; on forget a record it wrote goes again),
+/// then permits may be minted under the new authority.
+pub(crate) fn end_credential_change(support_dir: &Path, forget: bool) -> std::io::Result<()> {
+    let stopped = stop(support_dir, forget);
+    with_owner(
+        &owner_key(support_dir, SnapshotSource::ClaudeCode),
+        |owner| owner.changing = false,
+    );
+    stopped
 }
 
 /// Uninstall: no later write or send in this process.
@@ -1069,6 +1152,12 @@ fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mu
         // The last check and the POST hold the dispatch lock every stop
         // waits on: a stop either ends this permit first or waits for the
         // answer. A local switch found off here is a local stop.
+        #[cfg(test)]
+        BEFORE_DISPATCH.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
         let answer = {
             let _dispatch = DISPATCH.lock().unwrap_or_else(PoisonError::into_inner);
             if !permit.valid() {

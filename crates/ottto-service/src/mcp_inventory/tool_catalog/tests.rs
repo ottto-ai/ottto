@@ -586,6 +586,44 @@ fn a_pass_with_credentials_older_than_a_stop_gets_no_permit() {
     assert_eq!(h.tick().status, "done");
 }
 
+/// Waits until a stop has begun (it bumps the authority before it waits).
+fn wait_for_stop(support: &Path, before: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while authority(support) == before {
+        assert!(Instant::now() < deadline, "the stop never began");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Runs `stop` on another thread once the POST is in flight; the POST
+/// ends only after the stop has begun. Returns when the stop returned and
+/// when the POST ended.
+fn stop_during_post(
+    h: &Harness,
+    stop: impl FnOnce() + Send + 'static,
+) -> (Outcome, Instant, Instant) {
+    let (entered, on_enter) = mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        on_enter.recv().unwrap();
+        stop();
+        Instant::now()
+    });
+    let support = h.support();
+    let before = authority(&support);
+    let left: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let left_in_hook = Rc::clone(&left);
+    *h.post_hook.borrow_mut() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        wait_for_stop(&support, before);
+        std::thread::sleep(Duration::from_millis(50));
+        left_in_hook.set(Some(Instant::now()));
+    }));
+    let sent = h.tick();
+    *h.post_hook.borrow_mut() = None;
+    let stopped_at = stopper.join().unwrap();
+    (sent, stopped_at, left.get().unwrap())
+}
+
 /// [regress] A local stop that lands while a POST is in flight returns only
 /// after that POST's answer: no POST starts after a stop returns, and the
 /// answer settles nothing.
@@ -596,27 +634,80 @@ fn a_local_stop_waits_out_the_post_in_flight() {
     if !h.transcript("s1", &["mcp__docs__fetch"]) {
         return;
     }
-    let (entered, on_enter) = mpsc::channel();
     let support = h.support();
-    let stopper = std::thread::spawn(move || {
-        on_enter.recv().unwrap();
+    let (sent, stopped_at, left) = stop_during_post(&h, move || {
         stop(&support, false).unwrap();
-        Instant::now()
     });
-    let left: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    let left_in_hook = Rc::clone(&left);
-    *h.post_hook.borrow_mut() = Some(Box::new(move || {
-        entered.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        left_in_hook.set(Some(Instant::now()));
-    }));
-    let sent = h.tick();
-    let stopped_at = stopper.join().unwrap();
-    assert!(
-        stopped_at >= left.get().unwrap(),
-        "the stop waited for the POST"
-    );
+    assert!(stopped_at >= left, "the stop waited for the POST");
     assert_eq!((sent.posts, sent.stored, sent.pending), (1, 0, 0));
+}
+
+/// [regress] A hint observer that finds the local switch off stops the
+/// catalog like any local stop: it returns only after the POST in flight.
+#[test]
+fn a_local_switch_found_off_waits_out_the_post_in_flight() {
+    let h = Harness::new("catalog-switch-off-in-flight");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    let support = h.support();
+    let (sent, stopped_at, left) = stop_during_post(&h, move || {
+        std::fs::write(support.join("mcp_inventory").join("disabled"), b"").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(10 * 86_400);
+        observe_hint(
+            &support,
+            SnapshotSource::ClaudeCode,
+            &device(),
+            &hint(1, true, true),
+            later,
+        );
+    });
+    assert!(stopped_at >= left, "the observer waited for the POST");
+    assert_eq!((sent.posts, sent.stored, sent.pending), (1, 0, 0));
+}
+
+/// [regress] While logout, forget or an account change replaces the
+/// credentials no pass gets a permit, and a pass that read its credentials
+/// mid-change gets none afterwards either.
+#[test]
+fn no_permit_while_credentials_change() {
+    let h = Harness::new("catalog-credential-change");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    begin_credential_change(&h.support(), false).unwrap();
+    let mid = h.tick();
+    assert_eq!((mid.status, mid.files, mid.posts), ("no_permit", 0, 0));
+    let read_mid_change = authority(&h.support());
+    end_credential_change(&h.support(), false).unwrap();
+    h.stale_authority.set(Some(read_mid_change));
+    let stale = h.tick();
+    assert_eq!((stale.status, stale.posts), ("no_permit", 0));
+    h.stale_authority.set(None);
+    assert_eq!(h.tick().status, "done");
+}
+
+/// [regress] A change that starts after a pass's permit was confirmed is
+/// caught by the re-check under the dispatch lock: no POST.
+#[test]
+fn a_credential_change_before_the_post_stops_it() {
+    let h = Harness::new("catalog-change-before-post");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    let support = h.support();
+    BEFORE_DISPATCH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            begin_credential_change(&support, false).unwrap();
+        }));
+    });
+    let sent = h.tick();
+    BEFORE_DISPATCH.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!((sent.status, sent.posts, sent.pending), ("stopped", 0, 0));
+    end_credential_change(&h.support(), false).unwrap();
 }
 
 /// [regress] A final refusal is never offered again after the gate goes off
@@ -683,4 +774,103 @@ fn a_hard_linked_transcript_is_read_once() {
     .unwrap();
     let read = h.tick();
     assert_eq!((read.files, read.stored), (1, 1));
+}
+
+/// [regress] The epoch latch is per destination: a receiver with a lower
+/// epoch than another one seen in this run still gets consent, while the
+/// first receiver's older epoch still reopens nothing.
+#[test]
+fn the_epoch_latch_is_per_destination() {
+    let h = Harness::new("catalog-epoch-destination");
+    let (support, device) = (h.support(), device());
+    let at = |identity| Seen {
+        support_dir: &support,
+        source: SnapshotSource::ClaudeCode,
+        device: &device,
+        identity,
+        authority: authority(&support),
+    };
+    let now = SystemTime::now();
+    let other = "device-1|machine-1|https://other.test";
+    let first = observe(
+        &at(IDENTITY),
+        &hint(2, true, true),
+        h.next_issued(),
+        now,
+        Mode::Establish,
+    );
+    assert!(first.is_some());
+    let second = observe(
+        &at(other),
+        &hint(1, true, true),
+        h.next_issued(),
+        now,
+        Mode::Establish,
+    );
+    assert!(
+        second.is_some(),
+        "another receiver's epoch 1 is not below its own latch"
+    );
+    let back = observe(
+        &at(IDENTITY),
+        &hint(1, true, true),
+        h.next_issued(),
+        now,
+        Mode::Establish,
+    );
+    assert!(
+        back.is_none(),
+        "the first receiver's older epoch reopens nothing"
+    );
+}
+
+/// [regress] The context composition worker runs in its own process (its
+/// own locks and owner, the same record path): its code names the catalog
+/// only to turn it off, first thing, so no catalog hint is observed and no
+/// record is written there.
+#[test]
+fn the_context_composition_worker_never_touches_the_catalog() {
+    fn sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.push((path, text));
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&root.join("context_composition"), &mut files);
+    files.push((
+        root.join("context_composition.rs"),
+        std::fs::read_to_string(root.join("context_composition.rs")).unwrap_or_default(),
+    ));
+    let mentions: Vec<String> = files
+        .iter()
+        .flat_map(|(path, text)| {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .filter(|line| line.contains("tool_catalog") || line.contains("mcp_inventory::"))
+                .map(move |line| format!("{}: {}", path.display(), line.trim()))
+        })
+        .collect();
+    assert_eq!(mentions.len(), 1, "{mentions:#?}");
+    assert!(mentions[0].ends_with("crate::mcp_inventory::tool_catalog_off_in_this_process();"));
+    let harvest = std::fs::read_to_string(root.join("context_composition/v2/harvest.rs")).unwrap();
+    let body = &harvest[harvest
+        .find("pub fn run_context_composition_worker()")
+        .unwrap()..];
+    let first_statement = body
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .unwrap();
+    assert_eq!(
+        first_statement,
+        "crate::mcp_inventory::tool_catalog_off_in_this_process();"
+    );
 }
