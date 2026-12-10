@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+mod codex_full_tools;
 mod mcp_roster;
 
 pub(crate) use mcp_roster::McpServerRow;
@@ -1448,10 +1449,20 @@ impl SessionStartState {
     }
 
     /// One owned Codex line.
+    #[cfg(test)]
     pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
+        self.observe_codex_line_with_raw(value, cwd, None);
+    }
+
+    pub(in crate::snapshots) fn observe_codex_line_with_raw(
+        &mut self,
+        value: &Value,
+        cwd: Option<&Path>,
+        raw: Option<&str>,
+    ) {
         let opening = self.codex_requests == 0 && !self.codex_input_closed();
         let lines = match &mut self.mcp_roster {
-            Some(roster) => roster.observe_codex(value, opening),
+            Some(roster) => roster.observe_codex(value, opening, raw),
             None => Vec::new(),
         };
         if self.frozen {
@@ -1647,6 +1658,9 @@ impl SessionStartState {
             };
             let mut open = open_codex_tokens(payload, fork);
             open.prior = prior;
+            if let Some(roster) = self.mcp_roster.as_deref_mut().filter(|_| open.counting) {
+                roster.begin_codex_tools();
+            }
             self.codex_tokens = CodexStartTokens::Open(open);
             return;
         }
@@ -1736,6 +1750,17 @@ impl SessionStartState {
             codex_tokens::Outcome::Reason(reason) => reason as usize,
         });
         let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
+        if let (Some(roster), codex_tokens::Outcome::Group(parts), Some(first_turn)) =
+            (&mut self.mcp_roster, sealed.outcome, first_turn)
+        {
+            if !open.meter_failed && open.logged_copies <= 1 {
+                roster.prove_codex_tools(
+                    parts,
+                    sealed.system_source == codex_tokens::SystemSource::Metadata,
+                    first_turn,
+                );
+            }
+        }
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
         if !group {
             self.drop_mcp_line_tokens();

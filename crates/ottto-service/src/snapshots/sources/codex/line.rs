@@ -199,6 +199,14 @@ pub(in crate::snapshots) fn codex_cache_request(
 }
 
 pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
+    apply_codex_line_with_raw(value, accumulator, None);
+}
+
+pub(in crate::snapshots) fn apply_codex_line_with_raw(
+    value: &Value,
+    accumulator: &mut SnapshotAccumulator,
+    raw: Option<&str>,
+) {
     apply_codex_envelope_line(value, accumulator);
     if string_eq_at(value, &["type"], "session_meta") {
         accumulator.session_start.note_codex_session_meta(value);
@@ -218,12 +226,12 @@ pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut Sn
     }
     let bootstrap = std::mem::take(&mut accumulator.codex_legacy_bootstrap_buffer);
     for bootstrap_value in &bootstrap {
-        apply_codex_owned_line(bootstrap_value, accumulator);
+        apply_codex_owned_line(bootstrap_value, accumulator, None);
     }
-    apply_codex_owned_line(value, accumulator);
+    apply_codex_owned_line(value, accumulator, raw);
 }
 
-fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
+fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator, raw: Option<&str>) {
     // The start's token state sees the row before its opening content (so
     // the input rules run before a block is counted) and seals after the
     // row's usage admission.
@@ -239,16 +247,16 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator) 
             .session_start
             .observe_codex_tokens_row(value, fork, session.as_deref());
     }
-    apply_codex_owned_row(value, accumulator);
+    apply_codex_owned_row(value, accumulator, raw);
     if listening {
         let first_turn = accumulator.first_turn_context_tokens;
         accumulator.session_start.seal_codex_tokens(first_turn);
     }
 }
 
-fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator) {
+fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, raw: Option<&str>) {
     let first_turn_unset = accumulator.first_turn_context_tokens.is_none();
-    codex_opening_content(value, accumulator);
+    codex_opening_content(value, accumulator, raw);
     if string_eq_at(value, &["type"], "turn_context") {
         if let Some(payload) = value.get("payload").and_then(Value::as_object) {
             let metadata = payload
