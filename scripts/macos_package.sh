@@ -638,7 +638,11 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$1"
   }
   sign_companion() {
-    ottto_macos_post_sign_check "$2" \
+    local check="codesign-companion-executable"
+    if [[ "$1" == "$APP_BUNDLE" ]]; then
+      check="codesign-companion-app"
+    fi
+    ottto_macos_post_sign_check "$check" \
       codesign --force --options runtime --timestamp --entitlements "$COMPANION_ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$1"
   }
   sign_container() {
@@ -726,11 +730,11 @@ elif [[ -e "$APP_CONTENTS/embedded.provisionprofile" ]]; then
 fi
 sign_code "$APP_HELPERS/ottto"
 sign_code "$APP_HELPERS/ottto-service"
-sign_companion "$APP_MACOS/Ottto" codesign-companion-executable
+sign_companion "$APP_MACOS/Ottto"
 sign_code "$OUTPUT_DIR/ottto"
 sign_code "$OUTPUT_DIR/ottto-service"
 sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
-sign_companion "$APP_BUNDLE" codesign-companion-app
+sign_companion "$APP_BUNDLE"
 # codesign created _CodeSignature under the build umask; set the shipped modes
 # again (modes are not part of the seal, and the gate's record was already checked).
 ottto_release_normalize_modes "$APP_BUNDLE"

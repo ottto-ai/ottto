@@ -349,7 +349,7 @@ fi
   grep -Fq 'ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"' "$PACKAGE_SCRIPT" ||
     fail "Developer ID signing must check the signed app against the profile before notarization"
   embed_line="$(grep -Fn 'install -m 0644 "$COMPANION_PROFILE" "$APP_CONTENTS/embedded.provisionprofile"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
-  sign_line="$(grep -Fn 'sign_companion "$APP_MACOS/Ottto"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
+  sign_line="$(grep -Fxn 'sign_companion "$APP_MACOS/Ottto"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
   [[ -n "$embed_line" && -n "$sign_line" && "$embed_line" -lt "$sign_line" ]] ||
     fail "the profile must be embedded before the Companion executable is signed"
   grep -Fq 'ottto_macos_check_companion_entitlements "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT" ||

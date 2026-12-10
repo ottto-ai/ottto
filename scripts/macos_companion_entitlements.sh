@@ -146,7 +146,7 @@ ottto_macos_verify_profile_cms() {
 ottto_macos_check_companion_profile() {
   local profile="${1:-}"
   local leaf="${2:-}"
-  local work rc=0 cms_check=source-profile-cms-verify
+  local work rc=0 cms_check="source-profile-cms-verify"
   local -a leaf_args=()
   if [[ -z "$profile" || ! -f "$profile" || -L "$profile" || ! -s "$profile" ]]; then
     echo "Companion provisioning profile is missing" >&2
@@ -158,7 +158,7 @@ ottto_macos_check_companion_profile() {
   fi
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ottto-profile.XXXXXX")" || return 1
   if [[ $# -ge 2 ]]; then
-    cms_check=profile-cms-verify
+    cms_check="profile-cms-verify"
   fi
   if ! ottto_macos_post_sign_check "$cms_check" ottto_macos_verify_profile_cms "$profile" "$work/profile.plist"; then
     echo "Companion provisioning profile: Apple CMS signature verification failed" >&2
