@@ -254,6 +254,7 @@ use self::upload::cache_head_probe;
 #[cfg(test)]
 use self::upload::cache_head_probe_held;
 use self::upload::cache_head_selection_witness;
+use self::upload::cache_observations_negotiated;
 pub(crate) use self::upload::cache_session_key;
 use self::upload::effective_snapshot_upload_body_witness;
 use self::upload::identity_cache_wire_reserve;

@@ -2,6 +2,8 @@
 
 use super::anyhow;
 
+use super::cache_observations_negotiated;
+
 use super::claude_contract;
 
 use super::continuation;
@@ -754,9 +756,7 @@ pub(super) fn prepare_sync_source_inner(
     // out-of-contract widths fail here before any scan or receipt can
     // manufacture a fallback policy. Zero is an explicit tombstone control.
     let receipt_window_days = validated_receipt_window_days(activity_hint.backfill_window_days)?;
-    let cache_observations_enabled = source != SnapshotSource::Pi
-        && activity_hint.session_cache_observations_contract.as_deref()
-            == Some("session_cache_observations:v1");
+    let cache_observations_enabled = cache_observations_negotiated(source, &activity_hint);
     // Contract 5 is always on: every Claude cycle captures markers and keeps
     // the Desktop census witness; the hint's identity token is never read.
     let request_identity_capture = crate::snapshots::claude_request_identity::captures(source);
