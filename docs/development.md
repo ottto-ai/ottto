@@ -45,7 +45,8 @@ no entitlements, and both checks confirm that. Sparkle's helpers keep their
 existing signing: `Downloader.xpc` preserves its own entitlements, and none of
 them receives the Companion's release entitlements.
 
-Each signing step and each check on the signed files reports one status line,
+Each signing step, and each check on the signed files that can stop
+packaging, reports one status line,
 `check: name=<check> result=<pass|fail|skipped>`, with an optional fixed
 `reason=` and `detail=` (`scripts/macos_release_status.sh`). A failed packaging
 run also ends with `check: name=package-phase result=fail reason=<phase>`. The

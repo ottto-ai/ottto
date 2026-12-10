@@ -211,6 +211,10 @@ write_profile "$TMP_DIR/two-faults.plist" \
   fail "a status line must reject an unknown result"
 [[ "$(OTTTO_STATUS_FD=7 ottto_release_status some-check pass 2>&1 7>&-)" == "check: name=some-check result=pass" ]] ||
   fail "a closed status descriptor must fall back to standard error"
+# Reporting is best effort: with nowhere to write, the call still succeeds, so
+# a failed write can never turn a passed check into a failed one.
+(ottto_release_status some-check pass) 2>&- ||
+  fail "a status line that cannot be written must not fail its caller"
 
 # The release wrapper must refuse unauthenticated inputs even when their
 # payload is a valid profile. Exercise the native verifier with no fixtures.

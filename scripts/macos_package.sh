@@ -21,13 +21,32 @@ source "$SCRIPT_DIR/macos_release_status.sh"
 # anonymous either. PACKAGE_PHASE and PACKAGE_CHECK hold fixed names only.
 PACKAGE_PHASE="arguments"
 PACKAGE_CHECK=""
+PACKAGE_EXIT_STATUS=0
+PACKAGE_CLEANUP_FAILED=false
+# First command of every EXIT trap, so $? is still the script's exit status.
 package_report_exit() {
-  local rc=$?
-  if [[ "$rc" -ne 0 ]]; then
+  PACKAGE_EXIT_STATUS=$?
+  if [[ "$PACKAGE_EXIT_STATUS" -ne 0 ]]; then
     if [[ -n "$PACKAGE_CHECK" ]]; then
       ottto_release_status "$PACKAGE_CHECK" fail
     fi
     ottto_release_status package-phase fail "$PACKAGE_PHASE"
+  fi
+}
+# package_cleanup <path>...: removes scratch folders in an EXIT trap. A failed
+# removal is remembered for package_finish_exit, so it neither ends the trap
+# without a status line nor skips the removals after it.
+package_cleanup() {
+  rm -rf "$@" || PACKAGE_CLEANUP_FAILED=true
+}
+# Last command of an EXIT trap that cleans up: a failed cleanup is reported
+# under its own name and, as before, fails a run that had passed.
+package_finish_exit() {
+  if [[ "$PACKAGE_CLEANUP_FAILED" == "true" ]]; then
+    ottto_release_status package-cleanup fail
+    if [[ "$PACKAGE_EXIT_STATUS" -eq 0 ]]; then
+      exit 1
+    fi
   fi
 }
 trap package_report_exit EXIT
@@ -366,7 +385,7 @@ fi
 # never from the app checkout's path.
 ENTITLEMENTS_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 COMPANION_ENTITLEMENTS_DIR="$(mktemp -d "${ENTITLEMENTS_BASE%/}/ottto-entitlements.XXXXXX")"
-trap 'package_report_exit; rm -rf "$COMPANION_ENTITLEMENTS_DIR"' EXIT
+trap 'package_report_exit; package_cleanup "$COMPANION_ENTITLEMENTS_DIR"; package_finish_exit' EXIT
 # companion_signing_input <file under the app root> <copy>: copies the blob of
 # a Companion signing input at the verified private commit (not the index),
 # and fails when it is missing or the checkout's file differs from it.
@@ -430,13 +449,14 @@ fi
 SWIFT_SCRATCH_PATH="$(ottto_macos_swift_scratch "$CHANNEL" "$MAC_APP_ROOT")"
 ottto_macos_package_cleanup() {
   package_report_exit
-  rm -rf "$COMPANION_ENTITLEMENTS_DIR"
+  package_cleanup "$COMPANION_ENTITLEMENTS_DIR"
   if ottto_macos_is_stable_channel "$CHANNEL"; then
-    rm -rf "$SWIFT_SCRATCH_PATH"
+    package_cleanup "$SWIFT_SCRATCH_PATH"
   fi
   if [[ -n "$OTTTO_MACOS_DSYM_INCOMING" ]]; then
-    rm -rf "$OTTTO_MACOS_DSYM_INCOMING"
+    package_cleanup "$OTTTO_MACOS_DSYM_INCOMING"
   fi
+  package_finish_exit
 }
 trap ottto_macos_package_cleanup EXIT
 # Debug-map object paths are recorded relative to this folder; dsymutil
@@ -812,7 +832,11 @@ for helper in "$APP_HELPERS/ottto" "$APP_HELPERS/ottto-service" "$OUTPUT_DIR/ott
 done
 ottto_release_status binary-entitlements pass
 package_checked debug-map-stripped ottto_macos_check_no_stabs "$APP_MACOS/Ottto"
-package_checked debug-symbols-kept ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
+# Only a run that made a dSYM has one to keep; --stage finish checks the one
+# --stage prepare kept instead (debug-symbols-match below).
+if [[ -n "${OTTTO_MACOS_DSYM_DIR:-}" && -n "$OTTTO_MACOS_DSYM_INCOMING" ]]; then
+  package_checked debug-symbols-kept ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
+fi
 if [[ "$PACKAGE_STAGE" == "finish" && -n "${OTTTO_MACOS_DSYM_DIR:-}" ]]; then
   app_uuid="$(ottto_macos_dsym_uuid "$APP_MACOS/Ottto")" || app_uuid=""
   if [[ -z "$app_uuid" || ! -d "$OTTTO_MACOS_DSYM_DIR/Ottto-$VERSION-$app_uuid.dSYM" ]]; then
@@ -827,15 +851,24 @@ fi
 # test's fixed failure reason and the process exit code from its evidence.
 PACKAGE_PHASE="launch-check"
 LAUNCH_SMOKE_EVIDENCE="$OUTPUT_DIR/packaged-app-launch-smoke.json"
-# Evidence from an earlier run must not explain this one.
-rm -f "$LAUNCH_SMOKE_EVIDENCE"
+# Evidence from an earlier run must not explain this one. A symlink at that
+# name is left for the launch check to refuse, as before, and is never read;
+# neither is a file that could not be removed.
+launch_evidence_fresh=true
+if [[ -L "$LAUNCH_SMOKE_EVIDENCE" ]] || ! rm -f "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null; then
+  launch_evidence_fresh=false
+fi
 if ! "$ROOT/scripts/macos_launch_smoke.sh" \
   --app "$APP_BUNDLE" \
   --manifest-dir "$OUTPUT_DIR" \
   --wait-seconds "${OTTTO_MACOS_LAUNCH_SMOKE_WAIT_SECONDS:-10}" \
   --output "$LAUNCH_SMOKE_EVIDENCE"; then
-  launch_reason="$(jq -r '.failure_reason // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)"
-  launch_exit="$(jq -r '.exit_code // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)"
+  launch_reason=""
+  launch_exit=""
+  if [[ "$launch_evidence_fresh" == "true" && ! -L "$LAUNCH_SMOKE_EVIDENCE" ]]; then
+    launch_reason="$(jq -r '.failure_reason // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)"
+    launch_exit="$(jq -r '.exit_code // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)"
+  fi
   case "$launch_reason" in
     crash_report | clean_exit_before_wait | exited_before_wait) ;;
     *) launch_reason="no-evidence" ;;

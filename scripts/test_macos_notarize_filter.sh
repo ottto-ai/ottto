@@ -570,6 +570,10 @@ grep -Fq "syspolicy_check distribution refused Ottto.app" "$TMP_DIR/syspolicy-re
 # [behaviour] The refusal is the last typed status line, after the checks that
 # passed, so a quiet release step still names the check that failed.
 if [[ "$(grep '^check: ' "$TMP_DIR/syspolicy-refused.out")" != "check: name=signature-verifies result=pass detail=macos_app
+check: name=stapler-staple result=pass detail=disk-image
+check: name=stapler-validate result=pass detail=disk-image
+check: name=stapler-staple result=pass detail=macos_app
+check: name=stapler-validate result=pass detail=macos_app
 check: name=gatekeeper-assessment result=pass detail=macos_app
 check: name=syspolicy-distribution result=fail" ]]; then
   echo "Notarization did not report its checks as status lines: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
@@ -577,6 +581,28 @@ check: name=syspolicy-distribution result=fail" ]]; then
 fi
 if [[ "$(jq -r '.artifacts[0].notarized' "$REFUSED_MANIFEST")" != "false" ]]; then
   echo "A refused app must not be marked notarized" >&2
+  exit 1
+fi
+# [behaviour] A status line carries a fixed label for the artifact kind. A
+# manifest's own kind is data and never reaches the log, even when it would
+# pass as a plain token.
+OTHER_KIND_MANIFEST="$TMP_DIR/other-kind-manifest.json"
+write_manifest "$OTHER_KIND_MANIFEST"
+jq '.artifacts[1].kind = "release-host-01"' "$OTHER_KIND_MANIFEST" > "$OTHER_KIND_MANIFEST.next"
+mv "$OTHER_KIND_MANIFEST.next" "$OTHER_KIND_MANIFEST"
+OTTTO_NOTARIZE_TEST_LOG="$TMP_DIR/other-kind.log" \
+  PATH="$FAKE_BIN:$PATH" \
+  "$NOTARIZE" \
+    --manifest "$OTHER_KIND_MANIFEST" \
+    --artifact-name ottto \
+    --validate-only >"$TMP_DIR/other-kind.out" 2>&1 || {
+    echo "Expected validate-only to accept the fixture helper: $(cat "$TMP_DIR/other-kind.out")" >&2
+    exit 1
+  }
+if [[ "$(grep '^check: ' "$TMP_DIR/other-kind.out")" != "check: name=signature-verifies result=pass detail=other
+check: name=gatekeeper-assessment result=pass detail=other" ]] ||
+  grep -Fq "release-host-01" "$TMP_DIR/other-kind.out"; then
+  echo "A status line must not print a manifest's own kind: $(cat "$TMP_DIR/other-kind.out")" >&2
   exit 1
 fi
 

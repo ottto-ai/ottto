@@ -183,9 +183,11 @@ notary_role() {
   esac
 }
 
+# stapler_retry <staple|validate> <target> <fixed label for the status line>
 stapler_retry() {
   local action="$1"
   local target="$2"
+  local label="${3:-}"
   local attempt
   # Apple notary tickets can take minutes to propagate to the CDN after the
   # submission is Accepted; stapler exits with Error 73 until then. Default to
@@ -195,17 +197,21 @@ stapler_retry() {
 
   for attempt in $(seq 1 "$max_attempts"); do
     if xcrun stapler "$action" "$target" >/dev/null 2>&1; then
+      ottto_release_status "stapler-$action" pass "" "$label"
       return 0
     fi
     if [[ "$attempt" -eq "$max_attempts" ]]; then
       break
     fi
     echo "stapler $action failed for $(basename "$target"); retrying in ${sleep_seconds}s ($attempt/$max_attempts)." >&2
-    sleep "$sleep_seconds"
+    if ! sleep "$sleep_seconds"; then
+      ottto_release_status "stapler-$action" fail retry-wait "$label"
+      return 1
+    fi
   done
 
   echo "stapler $action failed for $(basename "$target") after $max_attempts attempt(s)." >&2
-  ottto_release_status "stapler-$action" fail
+  ottto_release_status "stapler-$action" fail "" "$label"
   return 1
 }
 
@@ -244,6 +250,17 @@ prepare_app_staple_target() {
       fi
     fi
   fi
+}
+
+# status_kind <manifest kind>: the fixed label a status line carries. The
+# manifest's own value is data and is never printed.
+status_kind() {
+  case "$1" in
+    macos_app) printf 'macos_app' ;;
+    cli) printf 'cli' ;;
+    daemon) printf 'daemon' ;;
+    *) printf 'other' ;;
+  esac
 }
 
 gatekeeper_assessment_type() {
@@ -405,8 +422,8 @@ staple_nested_sparkle() {
     "$sparkle_versions/XPCServices/Installer.xpc" \
     "$sparkle_versions/XPCServices/Downloader.xpc"; do
     if [[ -e "$nested" ]]; then
-      stapler_retry staple "$nested"
-      stapler_retry validate "$nested"
+      stapler_retry staple "$nested" sparkle-helper
+      stapler_retry validate "$nested" sparkle-helper
     fi
   done
 }
@@ -480,13 +497,15 @@ while IFS= read -r artifact; do
   fi
 
   # Each check below reports one status line (scripts/macos_release_status.sh)
-  # with the artifact's kind as its detail; names and paths stay out of it.
+  # with a fixed label for the artifact's kind as its detail; the manifest's
+  # own values, names and paths stay out of it.
+  kind_label="$(status_kind "$kind")"
   if ! codesign --verify --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
     echo "Code signature does not verify for $name" >&2
-    ottto_release_status signature-verifies fail "" "$kind"
+    ottto_release_status signature-verifies fail "" "$kind_label"
     exit 1
   fi
-  ottto_release_status signature-verifies pass "" "$kind"
+  ottto_release_status signature-verifies pass "" "$kind_label"
   role=""
   if [[ "$PRIVACY_GATE" == "true" && "$VALIDATE_ONLY" != "true" ]] && ! role="$(notary_role "$kind" "$path")"; then
     echo "Artifact $name is not one of the release privacy gate's fixed archives" >&2
@@ -509,8 +528,8 @@ while IFS= read -r artifact; do
         rm -f "$app_notary_zip"
       fi
       prepare_app_staple_target "$verification_path"
-      stapler_retry staple "$verification_path"
-      stapler_retry validate "$verification_path"
+      stapler_retry staple "$verification_path" macos_app
+      stapler_retry validate "$verification_path" macos_app
       # Staple the nested Sparkle helper bundles before rebuilding the DMG so the
       # shipped DMG carries an app whose copied-out updater passes Gatekeeper offline.
       staple_nested_sparkle "$verification_path"
@@ -525,10 +544,10 @@ while IFS= read -r artifact; do
         notary_submit "$path"
       fi
     fi
-    stapler_retry staple "$path"
-    stapler_retry validate "$path"
-    stapler_retry staple "$verification_path"
-    stapler_retry validate "$verification_path"
+    stapler_retry staple "$path" disk-image
+    stapler_retry validate "$path" disk-image
+    stapler_retry staple "$verification_path" macos_app
+    stapler_retry validate "$verification_path" macos_app
   elif [[ "$VALIDATE_ONLY" != "true" ]]; then
     if [[ "$PRIVACY_GATE" == "true" ]]; then
       privacy_seal "$role" "$manifest_dir"
@@ -540,10 +559,10 @@ while IFS= read -r artifact; do
 
   if ! spctl --assess --type "$(gatekeeper_assessment_type "$kind")" --verbose "$verification_path" >/dev/null 2>&1; then
     echo "Gatekeeper assessment failed for $name" >&2
-    ottto_release_status gatekeeper-assessment fail "" "$kind"
+    ottto_release_status gatekeeper-assessment fail "" "$kind_label"
     exit 1
   fi
-  ottto_release_status gatekeeper-assessment pass "" "$kind"
+  ottto_release_status gatekeeper-assessment pass "" "$kind_label"
   # The checks macOS runs before it launches the stapled app, including the
   # embedded provisioning profile. A profile it rejects would stop every
   # updated copy from launching, so this runs before the manifest says notarized.

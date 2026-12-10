@@ -25,7 +25,7 @@ package_script="$ROOT/scripts/macos_package.sh"
 # shellcheck disable=SC2016
 copy_line="$(grep -n -Fx 'ottto_copy_app_license_notices "$ROOT" "$APP_RESOURCES"' "$package_script" | cut -d: -f1)"
 # shellcheck disable=SC2016
-sign_line="$(grep -n -Fx 'sign_companion "$APP_BUNDLE"' "$package_script" | cut -d: -f1)"
+sign_line="$(grep -n -Fx 'package_checked sign-app-bundle sign_companion "$APP_BUNDLE"' "$package_script" | cut -d: -f1)"
 if [[ -z "$copy_line" || -z "$sign_line" || "$copy_line" -ge "$sign_line" ]]; then
   echo "Package script must copy the app license notices before signing the app." >&2
   exit 1

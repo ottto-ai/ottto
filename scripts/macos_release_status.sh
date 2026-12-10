@@ -36,11 +36,12 @@ ottto_release_status() {
     [[ "$detail" =~ $OTTTO_RELEASE_STATUS_TOKEN ]] || detail="unprintable"
     line+=" detail=$detail"
   fi
-  # A closed descriptor must not turn a status line into a failure.
-  if { true >&"$fd"; } 2>/dev/null; then
-    printf '%s\n' "$line" >&"$fd"
+  # Reporting is best effort: a closed descriptor or a failed write never
+  # changes the result of the check that is being reported.
+  if [[ "$fd" != 2 ]] && { true >&"$fd"; } 2>/dev/null; then
+    printf '%s\n' "$line" >&"$fd" || true
   else
-    printf '%s\n' "$line" >&2
+    printf '%s\n' "$line" >&2 || true
   fi
+  return 0
 }
-

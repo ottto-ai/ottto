@@ -491,15 +491,21 @@ design and is scanned again at each later stage.
   checked as a typed field, plus the gate's fixed diagnostics.
 - The packager, the notary helper and the stable release gate also print one
   `check: name=<check> result=<pass|fail|skipped>` line for each signing step
-  and each check on the signed files, with an optional `reason=` and
-  `detail=`. A failed step therefore names the check that failed: the last
-  `check:` lines before `<step>: failed (exit N)`. A failed packaging run also
-  ends with `check: name=package-phase result=fail reason=<phase>`, which
-  covers a failure outside the named checks. Every field is a fixed token set
-  by the script (`scripts/macos_release_status.sh`): a check name, a result,
-  a reason code such as `certificate-not-listed`, an artifact kind or an exit
-  code. A value that is not a plain token is replaced and never printed, so
-  no path, host name, signing identity or tool output reaches the log.
+  and each check on the signed files that can stop the step, with an optional
+  `reason=` and `detail=`. A failed step therefore names the check that
+  failed: the last `check:` lines before `<step>: failed (exit N)`. A failed
+  packaging run also ends with
+  `check: name=package-phase result=fail reason=<phase>`, which covers a
+  failure outside the named checks, and a run that only failed to remove its
+  scratch folders ends with `check: name=package-cleanup result=fail`. The
+  packager's Gatekeeper assessments before notarization are recorded in the
+  manifest and stop nothing, so they have no status line. Every field is a
+  fixed token chosen by the script (`scripts/macos_release_status.sh`): a
+  check name, a result, a reason code such as `certificate-not-listed`, a
+  fixed artifact label or an exit code. A value read from a manifest or a
+  tool is never printed, and a value that is not a plain token is replaced,
+  so no path, host name, signing identity or tool output reaches the log.
+  Writing a status line is best effort and never changes a check's result.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
   signing reads a copy of the committed entitlements (and, for Developer ID

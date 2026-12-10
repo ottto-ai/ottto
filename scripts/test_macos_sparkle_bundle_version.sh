@@ -843,7 +843,19 @@ cat > "$mock_bin/syspolicy_check" <<'SYSPOLICY'
 printf 'syspolicy_check %s\n' "$*" >> "${ORDER_LOG:-/dev/null}"
 exit 0
 SYSPOLICY
-chmod +x "$mock_bin/python3" "$mock_bin/syspolicy_check"
+# FIXTURE_RM_FAIL: removing the packager's signing-input scratch folder fails.
+cat > "$mock_bin/rm" <<'RM'
+#!/bin/bash
+if [[ -n "${FIXTURE_RM_FAIL:-}" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == */ottto-entitlements.* ]]; then
+      exit 1
+    fi
+  done
+fi
+exec /bin/rm "$@"
+RM
+chmod +x "$mock_bin/python3" "$mock_bin/syspolicy_check" "$mock_bin/rm"
 # write_decoded_profile <file> <days valid> [<leaf bytes>]
 write_decoded_profile() {
   python3 -I - "$1" "$2" "${3:-fixture-leaf}" <<'PYTHON'
@@ -1022,11 +1034,22 @@ FIXTURE_LAUNCH_EXIT_CODE=137 FIXTURE_DECODED_PROFILE="$good_profile" \
     "check: name=packaged-app-launch result=fail reason=exited_before_wait detail=exit-137" \
     --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
 expect_status_line signed-launch-failure "check: name=package-phase result=fail reason=launch-check"
+# [behaviour] A run whose only failure is its own cleanup still fails, and
+# says so after the checks that passed.
+FIXTURE_RM_FAIL=true FIXTURE_DECODED_PROFILE="$good_profile" \
+  package_build_expect_failure signed-cleanup-failure "check: name=package-cleanup result=fail" \
+    --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
+expect_status_line signed-cleanup-failure "check: name=sign-disk-image result=pass"
+if grep -Fq "check: name=package-phase" "$TMP_DIR/signed-cleanup-failure.out"; then
+  echo "A cleanup-only failure must not be reported as a failed phase" >&2
+  cat "$TMP_DIR/signed-cleanup-failure.out" >&2
+  exit 1
+fi
 # [behaviour] Through the release workflow's quiet wrapper, a failed run prints
 # only typed status lines and the wrapper's own line: the failing check is
 # named and no tool output, path or identity reaches the log.
 if FIXTURE_LEAF="another-leaf" FIXTURE_DECODED_PROFILE="$good_profile" release_env \
-  bash "$ROOT/scripts/macos_quiet_step.sh" "package finish" bash "$repo/scripts/macos_package.sh" \
+  bash "$ROOT/scripts/macos_quiet_step.sh" "package" bash "$repo/scripts/macos_package.sh" \
     --app-root "$app_root" --app-source-commit "$signed_commit" \
     --version "0.1.92-rc3" --channel stable-candidate --release-notes "Quiet fixture" \
     --sign-identity "Fixture Developer ID" \
@@ -1035,14 +1058,14 @@ if FIXTURE_LEAF="another-leaf" FIXTURE_DECODED_PROFILE="$good_profile" release_e
   exit 1
 fi
 status_line='check: name=[a-z0-9-]+ result=(pass|fail|skipped)( reason=[a-z0-9_+-]+)?( detail=[a-z0-9_+-]+)?'
-if grep -Evq "^($status_line|package finish: failed \(exit 1\))\$" "$TMP_DIR/quiet.out"; then
+if grep -Evq "^($status_line|package: failed \(exit 1\))\$" "$TMP_DIR/quiet.out"; then
   echo "The quiet packaging step printed a line that is not a typed status line:" >&2
   cat "$TMP_DIR/quiet.out" >&2
   exit 1
 fi
 if [[ "$(tail -n 3 "$TMP_DIR/quiet.out")" != "check: name=profile-authorizes-signing result=fail reason=certificate-not-listed
 check: name=package-phase result=fail reason=signed-checks
-package finish: failed (exit 1)" ]]; then
+package: failed (exit 1)" ]]; then
   echo "The quiet packaging step must end by naming the failed check and phase:" >&2
   cat "$TMP_DIR/quiet.out" >&2
   exit 1
