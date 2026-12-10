@@ -273,6 +273,7 @@ fn harvest_seed_post_success_failure_restart_and_read_free_dumps() {
             &home,
             &support,
             Some(&feed),
+            0,
         )
         .unwrap();
         let empty = CodexVersionFeed::new(Some(&home));
@@ -286,6 +287,7 @@ fn harvest_seed_post_success_failure_restart_and_read_free_dumps() {
             &home,
             &support,
             Some(&empty),
+            0,
         )
         .unwrap();
         assert_eq!(
@@ -354,6 +356,7 @@ fn harvest_seed_post_success_failure_restart_and_read_free_dumps() {
             &home,
             &support,
             Some(&newer),
+            0,
         )
     })
     .unwrap();
@@ -369,6 +372,7 @@ fn harvest_seed_post_success_failure_restart_and_read_free_dumps() {
                 &home,
                 &support,
                 Some(candidate),
+                0,
             )
             .unwrap();
         }
@@ -396,7 +400,8 @@ fn harvest_seed_post_success_failure_restart_and_read_free_dumps() {
         &base,
         &home,
         &support,
-        Some(&newest)
+        Some(&newest),
+        0,
     ))
     .is_err());
     server.join().unwrap();
@@ -539,6 +544,7 @@ fn observed_seed_tie_wins_and_destination_changes_drop_seed() {
         &home,
         &support,
         Some(&feed),
+        0,
     )
     .unwrap();
     let stored = read_cache(&path).unwrap();
@@ -568,6 +574,7 @@ fn observed_seed_tie_wins_and_destination_changes_drop_seed() {
         &home,
         &support,
         Some(&empty),
+        0,
     )
     .unwrap();
     server.join().unwrap();
