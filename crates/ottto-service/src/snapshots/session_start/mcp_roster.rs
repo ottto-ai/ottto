@@ -536,9 +536,43 @@ impl McpRoster {
                     }
                 }
             }
+            Some("response_item")
+                if classify_response_item(payload) == ResponseItem::AdditionalTools =>
+            {
+                if opening {
+                    self.codex_full(payload);
+                }
+            }
             _ => {}
         }
         lines
+    }
+
+    /// Request 1's tools sent in full (`additional_tools`): each MCP
+    /// namespace's tool count and the units of its definition, counted as
+    /// the start's tools part counts it.
+    fn codex_full(&mut self, payload: &Value) {
+        for namespace in payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = str_at(namespace, "name").unwrap_or("");
+            if str_at(namespace, "type") != Some("namespace") || !name.starts_with("mcp__") {
+                continue;
+            }
+            let count = namespace
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len) as u64;
+            let Some(index) = self.row(&local_name(name), false) else {
+                continue;
+            };
+            let metrics = &mut self.rows.rows[index].metrics;
+            add_to(&mut metrics.full_count, count);
+            add_to(&mut metrics.full_chars, super::json_units(namespace));
+        }
     }
 
     fn codex_world(&mut self, payload: &Value, opening: bool) {
@@ -558,12 +592,15 @@ impl McpRoster {
         }
         if !self.world_tools || opening && (full || map.is_none()) {
             self.rows.rows.retain(|row| {
-                opening
+                let listed = opening
                     && map.is_some_and(|map| {
                         map.iter().any(|(name, description)| {
                             description.is_string() && row.name == local_name(name).as_ref()
                         })
-                    })
+                    });
+                // The tool section lists deferred namespaces only: a
+                // namespace sent in full is not in it.
+                listed || row.metrics.full_count.is_some()
             });
         }
         self.world_tools = true;

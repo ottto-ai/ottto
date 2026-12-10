@@ -583,6 +583,78 @@ fn a_removed_namespace_takes_its_line_tokens_with_it() {
     assert!(!sent.contains("deferred_tokens"), "{sent}");
 }
 
+fn additional_tools(state: &mut SessionStartState, tools: Value) {
+    state.observe_codex_line(
+        &json!({"type":"response_item","payload":{"type":"additional_tools",
+            "role":"developer","tools":tools}}),
+        None,
+    );
+}
+
+fn start_rows(wire: &Value) -> Vec<Value> {
+    wire["start_mcp_servers"].as_array().unwrap().clone()
+}
+
+/// [behaviour] The MCP namespace request 1 sends in full gets one row with
+/// its tool count and the units of its definition, counted as the tools part
+/// counts it. The tool section, which lists deferred namespaces only, and a
+/// restart through the stored facts keep it; a later turn's tools add
+/// nothing. The deferred rows and their line tokens equal a start without
+/// it, and no tool name or description is sent.
+#[test]
+fn codex_namespace_sent_in_full_gets_one_full_row() {
+    let full = json!({"type":"namespace","name":"mcp__hub","description":"Hub tools.",
+        "tools":[
+            {"type":"function","name":"tool_alpha","description":"Alpha.","strict":false,
+                "parameters":{"type":"object","properties":{}}},
+            {"type":"function","name":"tool_beta","description":"Beta.","strict":false,
+                "parameters":{"type":"object","properties":{}}}]});
+    let builtin = json!({"type":"namespace","name":"local_tools","description":"Local.",
+        "tools":[{"type":"function","name":"run","description":"Run."}]});
+    let start = |opening: Vec<Value>| {
+        let mut state = counting_codex_state();
+        additional_tools(&mut state, Value::Array(opening));
+        crate::start_token_meter::with_test_lend(|| {
+            codex_block(
+                &mut state,
+                "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>",
+            )
+        });
+        let mut state = restart_codex(&state);
+        world(&mut state, true, json!({"mcp__docs":"Read docs.", "mcp__mail":""}));
+        close_codex(&mut state);
+        additional_tools(&mut state, json!([full.clone()]));
+        state
+    };
+    let with_full = start(vec![builtin.clone(), full.clone()]);
+    let without = start(vec![builtin]);
+    let counted = named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))]);
+    assert_eq!(row_tokens(&without), counted);
+    let mut expected = named_tokens(&[("mcp__hub", None)]);
+    expected.extend(counted);
+    assert_eq!(row_tokens(&with_full), expected);
+
+    let sent = sent_bytes(with_full.clone(), true, true);
+    for text in ["tool_alpha", "tool_beta", "Hub tools.", "Alpha.", "Beta."] {
+        assert!(!sent.contains(text), "{sent}");
+    }
+    let wire = finish(with_full, true, true, true);
+    let control = finish(without, true, true, true);
+    let (full_rows, deferred_rows): (Vec<_>, Vec<_>) = start_rows(&wire)
+        .into_iter()
+        .partition(|row| row.get("full_count").is_some());
+    assert_eq!(
+        full_rows,
+        [json!({"server":"mcp__hub", "full_count":2, "full_chars":json_units(&full)})]
+    );
+    assert_eq!(deferred_rows, start_rows(&control));
+    assert!(deferred_rows.iter().all(|row| row.get("full_chars").is_none()));
+    assert_eq!(
+        wire["start_chars_tools"].as_u64().unwrap(),
+        control["start_chars_tools"].as_u64().unwrap() + json_units(&full)
+    );
+}
+
 fn codex_block(state: &mut SessionStartState, body: &str) {
     state.observe_codex_line(
         &json!({"type":"response_item","payload":{"type":"message",
