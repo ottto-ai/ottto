@@ -102,61 +102,20 @@ fn an_unvalidated_construct_prevents_proof_even_in_a_builtin_namespace() {
     }
 }
 
-// Synthetic known-answer sections exercise the calibrated forms without
-// putting locally recorded tool descriptions in the repository.
 #[test]
-fn codex_logged_schema_forms_render_their_pinned_sections() {
-    let cases = [
-        (
-            r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
-            "{\nquery: string,\n}",
-            6,
-        ),
-        (
-            r#"{"type":"object","properties":{"b":{"type":"boolean"},"n":{"type":"number"},
-                "i":{"type":"integer","minimum":1,"maximum":9,"default":2},
-                "s":{"type":"string","nullable":true,"pattern":"x+","format":"uri",
-                    "minLength":1,"maxLength":4,"title":"Text","examples":["a"]},
-                "a":{"type":"array","items":{"type":"string"},"maxItems":8}}}"#,
-            "{\nb?: boolean,\nn?: number,\ni?: number,\ns?: string,\na?: string[],\n}",
-            22,
-        ),
-        (
-            r#"{"type":"object","properties":{"n":{"type":"integer","enum":[1,2,3]},
-                "s":{"type":"string","enum":["a","b"]}},"required":["n","s"]}"#,
-            "{\nn: 1 | 2 | 3,\ns: \"a\" | \"b\",\n}",
-            22,
-        ),
-        (
-            r#"{"type":"object","properties":{"group":{"type":"object","description":"Group.",
-                "properties":{"x":{"type":"string","description":"Text."}},"required":["x"]}}}"#,
-            "{\n// Group.\ngroup?: {\n// Text.\nx: string,\n},\n}",
-            14,
-        ),
-        (
-            r#"{"type":"object","properties":{"vals":{"type":"array","items":{"type":"string"},
-                "minItems":2}},"required":["vals"]}"#,
-            "{\nvals: string[], // minItems: 2\n}",
-            13,
-        ),
-        (
-            r##"{"type":"object","$defs":{"Entry":{"type":"object",
-                "properties":{"key":{"type":"string"}},"required":["key"]}},
-                "properties":{"entry":{"$ref":"#/$defs/Entry"}},"required":["entry"]}"##,
-            "{\nentry: {\nkey: string,\n},\n}",
-            10,
-        ),
-    ];
-    for (raw, expected, tokens) in cases {
-        let mut rendered = String::new();
-        let raw: &RawValue = serde_json::from_str(raw).unwrap();
-        schema::render(&mut rendered, raw, RenderPolicy::Strict).unwrap();
-        assert_eq!(rendered, expected);
-        assert_eq!(
-            crate::start_token_meter::count_for_test(&rendered),
-            Some(tokens)
-        );
-    }
+fn render_neutral_transport_keywords_leave_the_type_declaration_unchanged() {
+    // Codex already removed these keywords in the captured vectors.
+    let raw: &RawValue = serde_json::from_str(
+        r#"{"type":"object","properties":{
+        "i":{"type":"integer","minimum":1,"maximum":9,"default":2},
+        "s":{"type":"string","nullable":true,"pattern":"x+","format":"uri",
+            "minLength":1,"maxLength":4,"title":"Text","examples":["a"]},
+        "a":{"type":"array","items":{"type":"string"},"maxItems":8}}}"#,
+    )
+    .unwrap();
+    let mut rendered = String::new();
+    schema::render(&mut rendered, raw, RenderPolicy::Strict).unwrap();
+    assert_eq!(rendered, "{\ni?: number,\ns?: string,\na?: string[],\n}");
 }
 
 #[test]
@@ -189,20 +148,75 @@ fn unsupported_split_shapes_have_no_candidate() {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CapturedNamespaceVector<'a> {
+    name: &'a str,
+    #[serde(borrow)]
+    namespace: &'a RawValue,
+    section: String,
+    tokens: u64,
+}
+
+const CAPTURED_NAMESPACE_VECTORS: &str = include_str!("fixtures/codex-0.172-namespaces.json");
+
 #[test]
-fn only_the_first_mcp_namespace_takes_the_mcp_framing() {
-    let namespace =
-        |name: &str| PARAMETERLESS.replace(r#""name":"local""#, &format!(r#""name":"{name}""#));
-    let raw = format!(
-        r#"{{"payload":{{"tools":[{PARAMETERLESS},{},{},{}]}}}}"#,
-        namespace("mcp__hub"),
-        namespace("mcp__docs"),
-        namespace("mcp__hub"),
+fn calibrated_namespace_sections_match_their_rendered_text_and_counts() {
+    let vectors: Vec<CapturedNamespaceVector<'_>> =
+        serde_json::from_str(CAPTURED_NAMESPACE_VECTORS).unwrap();
+    for vector in vectors {
+        let mut rendered = String::new();
+        serde_json::from_str::<Namespace<'_>>(vector.namespace.get())
+            .unwrap()
+            .render(&mut rendered, RenderPolicy::Strict)
+            .unwrap_or_else(|| panic!("could not render {}", vector.name));
+        assert_eq!(rendered, vector.section, "{}", vector.name);
+        assert_eq!(
+            crate::start_token_meter::count_for_test(&rendered),
+            Some(vector.tokens),
+            "{}",
+            vector.name
+        );
+    }
+}
+
+#[test]
+fn calibrated_extra_namespaces_sum_to_their_sections_with_r2_framing() {
+    let vectors: Vec<CapturedNamespaceVector<'_>> =
+        serde_json::from_str(CAPTURED_NAMESPACE_VECTORS).unwrap();
+    let base = vectors
+        .iter()
+        .find(|vector| vector.name == "d_base")
+        .unwrap();
+    let rf7 = base.namespace.get();
+    // The second extra namespace uses the same tool under the rf8 name.
+    let rf8 = rf7.replace("mcp__rf7", "mcp__rf8");
+    let mut rendered = String::new();
+    serde_json::from_str::<Namespace<'_>>(&rf8)
+        .unwrap()
+        .render(&mut rendered, RenderPolicy::Strict)
+        .unwrap();
+    assert_eq!(rendered, base.section.replace("mcp__rf7", "mcp__rf8"));
+    assert_eq!(
+        crate::start_token_meter::count_for_test(&rendered),
+        Some(59)
     );
+
+    // Use a synthetic first MCP namespace so the fixture needs no real tool
+    // definitions. The builtin comes first in list order and gets its own framing.
+    let first = PARAMETERLESS.replace(r#""name":"local""#, r#""name":"mcp__hub""#);
+    let raw = format!(r#"{{"payload":{{"tools":[{PARAMETERLESS},{first},{rf7},{rf8}]}}}}"#);
+    let single = format!(r#"{{"payload":{{"tools":[{rf7}]}}}}"#);
     let mut opening = OpeningTools::default();
+    let mut sole_mcp = OpeningTools::default();
     crate::start_token_meter::with_test_lend(|| {
-        assert_eq!(opening.count(&raw, 4, 3), Some(vec![27, 36, 31, 31]));
+        let counts = opening.count(&raw, 4, 3).unwrap();
+        assert_eq!(counts, [27, 36, 59, 59]);
+        assert_eq!(counts[2..].iter().sum::<u64>(), 118);
+        assert_eq!(sole_mcp.count(&single, 1, 1), Some(vec![64]));
     });
-    assert!(opening.reconciles([0; super::super::codex_tokens::TOKEN_PARTS], true, 160));
-    assert!(!opening.reconciles([0; super::super::codex_tokens::TOKEN_PARTS], true, 159));
+    let parts = [0; super::super::codex_tokens::TOKEN_PARTS];
+    assert!(opening.reconciles(parts, true, 216));
+    assert!(sole_mcp.reconciles(parts, true, 99));
+    // The provider measured 57 rather than 64 for this sole namespace.
+    assert!(!sole_mcp.reconciles(parts, true, 92));
 }
