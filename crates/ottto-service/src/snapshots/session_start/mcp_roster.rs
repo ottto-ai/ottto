@@ -131,6 +131,22 @@ struct LocalRow {
 }
 
 impl LocalRow {
+    /// The tool section lists deferred namespaces only. A row it drops keeps
+    /// only what request 1 sent in full, and is kept only if it has that.
+    fn keep_full_only(&mut self) -> bool {
+        let Metrics {
+            full_count,
+            full_chars,
+            ..
+        } = self.metrics;
+        self.metrics = Metrics {
+            full_count,
+            full_chars,
+            ..Metrics::default()
+        };
+        full_count.is_some()
+    }
+
     /// Only an instruction attachment named this row, so a tool segment's
     /// spelling may still replace its display name.
     fn instruction_only(&self) -> bool {
@@ -589,16 +605,14 @@ impl McpRoster {
             return;
         }
         if !self.world_tools || opening && (full || map.is_none()) {
-            self.rows.rows.retain(|row| {
+            self.rows.rows.retain_mut(|row| {
                 let listed = opening
                     && map.is_some_and(|map| {
                         map.iter().any(|(name, description)| {
                             description.is_string() && row.name == local_name(name).as_ref()
                         })
                     });
-                // The tool section lists deferred namespaces only: a
-                // namespace sent in full is not in it.
-                listed || row.metrics.full_count.is_some()
+                listed || row.keep_full_only()
             });
         }
         self.world_tools = true;
@@ -609,7 +623,9 @@ impl McpRoster {
         for (name, description) in map {
             if opening && name.starts_with("mcp__") && description.is_null() {
                 let name = local_name(name);
-                self.rows.rows.retain(|row| row.name != name.as_ref());
+                self.rows
+                    .rows
+                    .retain_mut(|row| row.name != name.as_ref() || row.keep_full_only());
             }
         }
         for (name, description) in map {
@@ -644,14 +660,7 @@ impl McpRoster {
                     continue;
                 };
                 let name = row.split_once(':').map_or(row, |(name, _)| name).trim_end();
-                if !self.world_tools
-                    || opening
-                        && self
-                            .rows
-                            .rows
-                            .iter()
-                            .any(|row| row.name == local_name(name).as_ref())
-                {
+                if !self.world_tools || opening && self.listed(name) {
                     if let Some(index) = self.codex_namespace(name, Some(units(line)), opening) {
                         // `line` is a subslice of `text`.
                         let start = line.as_ptr() as usize - text.as_ptr() as usize;
@@ -668,6 +677,16 @@ impl McpRoster {
                 }
             }
         }
+    }
+
+    /// Whether the opening's tool section listed `name`: its row holds
+    /// deferred evidence. A row sent in full only is not listed.
+    fn listed(&self, name: &str) -> bool {
+        let name = local_name(name);
+        self.rows
+            .rows
+            .iter()
+            .any(|row| row.name == name.as_ref() && row.metrics.deferred_chars.is_some())
     }
 
     /// The row whose `deferred_chars` took `chars`, a namespace line's

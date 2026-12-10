@@ -661,6 +661,58 @@ fn codex_namespace_sent_in_full_gets_one_full_row() {
     );
 }
 
+fn full_namespace(name: &str) -> Value {
+    json!({"type":"namespace","name":name,"description":"Tools.",
+        "tools":[{"type":"function","name":"run","description":"Run."}]})
+}
+
+/// [regress] The tool section lists deferred namespaces only. A row sent in
+/// full that it omits, or that a patch removes, keeps its full metrics and
+/// loses its deferred ones; a row sent in full only takes no deferred line
+/// the tool section did not list.
+#[test]
+fn the_tool_section_rules_only_deferred_evidence_of_a_full_row() {
+    let omitted = full_namespace("mcp__omitted");
+    let removed = full_namespace("mcp__removed");
+    let solo = full_namespace("mcp__solo");
+    let mut state = new_state();
+    additional_tools(
+        &mut state,
+        json!([omitted.clone(), removed.clone(), solo.clone()]),
+    );
+    codex_block(
+        &mut state,
+        "<tools>\nDeferred tool namespaces:\n- mcp__omitted: Old.\n- mcp__removed: Gone.\n- mcp__docs: Docs.\n</tools>",
+    );
+    world(
+        &mut state,
+        true,
+        json!({"mcp__removed":"Gone.", "mcp__docs":"Docs."}),
+    );
+    world(&mut state, false, json!({"mcp__removed":null}));
+    codex_block(
+        &mut state,
+        "<tools>\nDeferred tool namespaces:\n- mcp__solo: Solo.\n- mcp__docs: Docs.\n</tools>",
+    );
+    close_codex(&mut state);
+    let wire = finish(round_trip(&state), true, true, true);
+    assert_eq!(start_rows(&wire).len(), 4);
+    for (name, entry) in [
+        ("mcp__omitted", &omitted),
+        ("mcp__removed", &removed),
+        ("mcp__solo", &solo),
+    ] {
+        assert_eq!(
+            named(&wire, name),
+            &json!({"server":name, "full_count":1, "full_chars":json_units(entry)})
+        );
+    }
+    assert_eq!(
+        named(&wire, "mcp__docs"),
+        &json!({"server":"mcp__docs", "deferred_chars":units("- mcp__docs: Docs.")})
+    );
+}
+
 fn codex_block(state: &mut SessionStartState, body: &str) {
     state.observe_codex_line(
         &json!({"type":"response_item","payload":{"type":"message",
