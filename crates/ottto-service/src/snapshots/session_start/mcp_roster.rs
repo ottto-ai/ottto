@@ -1359,6 +1359,45 @@ mod tests {
         }
     }
 
+    /// [format] The full count is wire-only enrichment. A reader of the
+    /// current roster fact gets the same row without that enrichment.
+    #[test]
+    fn proven_full_tokens_leave_the_roster_fact_and_other_wire_fields_identical() {
+        let mut roster = McpRoster::default();
+        roster.rows.rows.push(LocalRow {
+            name: "mcp__docs".into(),
+            metrics: Metrics {
+                full_count: Some(1),
+                full_chars: Some(100),
+                full_tokens: Some(36),
+                deferred_chars: Some(23),
+                deferred_tokens: Some(8),
+                ..Metrics::default()
+            },
+        });
+        let fact =
+            |roster: &McpRoster| Enc::count_write(usize::MAX, |e| roster.put_fact(e)).unwrap();
+        let before = fact(&roster);
+        roster.full_tokens_proven = true;
+        assert_eq!(fact(&roster), before);
+        let mut decoder = Dec::new(&before);
+        let restored = McpRoster::take_fact(&mut decoder, true).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(fact(&restored), before);
+
+        let packed = |roster: McpRoster| {
+            let (rows, changed) = roster.into_rows(false, None, None, Some(8));
+            assert!(!changed);
+            serde_json::to_string(&rows.into_wire()).unwrap()
+        };
+        let with_tokens = packed(roster);
+        assert!(with_tokens.contains(r#""full_tokens":36,"#));
+        assert_eq!(
+            packed(restored),
+            with_tokens.replace(r#""full_tokens":36,"#, ""),
+        );
+    }
+
     /// [format] A roster without row tokens keeps its version 1 fact bytes.
     /// Row tokens append one varint per row (version 2) and survive a
     /// restart; a version 2 body without tokens, or with tokens on a row

@@ -5,7 +5,7 @@ const FUNCTION: &str = r#"{
         {"type":"function","name":"lookup","description":"Alpha.\nSecond line.","strict":false,
          "parameters":{"type":"object","properties":{
              "z":{"type":"string","description":"Query text."},"a":{"type":"integer"}
-         },"required":["z"]}}
+         },"required":["z"],"additionalProperties":false}}
     ]
 }"#;
 
@@ -69,11 +69,17 @@ fn rendered_namespaces_match_pinned_sections_and_counts() {
 
 #[test]
 fn an_unvalidated_construct_prevents_proof_even_in_a_builtin_namespace() {
-    let unknown = FUNCTION
-        .replace("mcp__hub", "local")
-        .replace(r#""type":"integer""#, r#""type":"integer","default":2"#);
-    let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{unknown}]}}}}"#);
-    let mut opening = OpeningTools::default();
-    crate::start_token_meter::with_test_lend(|| assert!(opening.count(&raw, 2).is_none()));
-    assert!(!opening.reconciles([0; super::super::codex_tokens::TOKEN_PARTS], true, 89));
+    for unsupported in [
+        r#""type":"integer","default":2"#,
+        r#""type":"integer","description":null"#,
+        r#""type":"integer","additionalProperties":false"#,
+    ] {
+        let unknown = FUNCTION
+            .replace("mcp__hub", "local")
+            .replace(r#""type":"integer""#, unsupported);
+        let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{unknown}]}}}}"#);
+        let mut opening = OpeningTools::default();
+        crate::start_token_meter::with_test_lend(|| assert!(opening.count(&raw, 2).is_none()));
+        assert!(!opening.reconciles([0; super::super::codex_tokens::TOKEN_PARTS], true, 89));
+    }
 }

@@ -149,6 +149,8 @@ struct Tool<'a> {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum FreeformFormat {
     Text,
+    // Validation of the call input lives in this transport field. The
+    // calibrated model-facing declaration is FREEFORM for both formats.
     Grammar {
         #[serde(rename = "syntax")]
         _syntax: String,
@@ -196,10 +198,24 @@ enum SchemaKind {
 struct Schema<'a> {
     #[serde(rename = "type")]
     kind: SchemaKind,
+    #[serde(default, deserialize_with = "present")]
     description: Option<String>,
-    #[serde(borrow)]
+    #[serde(default, borrow, deserialize_with = "present")]
     properties: Option<Properties<'a>>,
+    #[serde(default, deserialize_with = "present")]
     required: Option<Vec<String>>,
+    // Codex records this on the calibrated objects. Harmony emits the
+    // property declarations without a separate closed-object marker.
+    #[serde(rename = "additionalProperties", default, deserialize_with = "present")]
+    additional_properties: Option<bool>,
+}
+
+// Missing optional keywords carry no information, but an explicit null
+// cannot stand in for the supported string, array or object shape.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 // Only property order affects rendering. Keep that map ordered here without
@@ -242,6 +258,7 @@ fn render_type(out: &mut String, schema: Schema<'_>, indent: &str, depth: usize)
         description,
         properties,
         required,
+        additional_properties,
     } = schema;
     let scalar = match kind {
         SchemaKind::String => Some("string"),
@@ -249,7 +266,11 @@ fn render_type(out: &mut String, schema: Schema<'_>, indent: &str, depth: usize)
         SchemaKind::Object => None,
     };
     if let Some(scalar) = scalar {
-        return (properties.is_none() && required.is_none()).then(|| out.push_str(scalar));
+        return (properties.is_none() && required.is_none() && additional_properties.is_none())
+            .then(|| out.push_str(scalar));
+    }
+    if additional_properties == Some(true) {
+        return None;
     }
     let properties = properties.map_or_else(Vec::new, |properties| properties.0);
     let required = required.unwrap_or_default();
