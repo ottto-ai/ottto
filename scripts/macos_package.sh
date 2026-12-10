@@ -14,6 +14,10 @@ source "$SCRIPT_DIR/macos_license_notices.sh"
 source "$SCRIPT_DIR/macos_release_archive.sh"
 # shellcheck source=scripts/macos_app_binary.sh
 source "$SCRIPT_DIR/macos_app_binary.sh"
+OTTTO_MACOS_PACKAGE_STATUS_FD="${OTTTO_STATUS_FD:-2}"
+if [[ ! "$OTTTO_MACOS_PACKAGE_STATUS_FD" =~ ^[0-9]$ ]]; then
+  OTTTO_MACOS_PACKAGE_STATUS_FD=2
+fi
 ROOT="$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel 2>/dev/null || true)"
 if [[ -z "$ROOT" ]]; then
   ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -634,7 +638,8 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$1"
   }
   sign_companion() {
-    codesign --force --options runtime --timestamp --entitlements "$COMPANION_ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$1"
+    ottto_macos_post_sign_check "$2" \
+      codesign --force --options runtime --timestamp --entitlements "$COMPANION_ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$1"
   }
   sign_container() {
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$1"
@@ -721,50 +726,66 @@ elif [[ -e "$APP_CONTENTS/embedded.provisionprofile" ]]; then
 fi
 sign_code "$APP_HELPERS/ottto"
 sign_code "$APP_HELPERS/ottto-service"
-sign_companion "$APP_MACOS/Ottto"
+sign_companion "$APP_MACOS/Ottto" codesign-companion-executable
 sign_code "$OUTPUT_DIR/ottto"
 sign_code "$OUTPUT_DIR/ottto-service"
 sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
-sign_companion "$APP_BUNDLE"
+sign_companion "$APP_BUNDLE" codesign-companion-app
 # codesign created _CodeSignature under the build umask; set the shipped modes
 # again (modes are not part of the seal, and the gate's record was already checked).
 ottto_release_normalize_modes "$APP_BUNDLE"
 if [[ -n "$COMPANION_PROFILE" ]]; then
   # Before notarization: the release entitlements, the committed profile, the
   # certificate that actually signed the app listed in it, empty helpers.
-  if ! ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"; then
+  if ! ottto_macos_post_sign_check signed-companion-verify \
+    ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"; then
     exit 1
   fi
+  check_notary_submission() {
+    syspolicy_check notary-submission "$APP_BUNDLE" >/dev/null 2>&1
+  }
   if command -v syspolicy_check >/dev/null 2>&1 &&
-    ! syspolicy_check notary-submission "$APP_BUNDLE" >/dev/null 2>&1; then
+    ! ottto_macos_post_sign_check notary-submission check_notary_submission; then
     echo "syspolicy_check notary-submission refused the signed Ottto.app" >&2
     exit 1
   fi
 else
-  expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
-  if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
-    echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
-    exit 1
-  fi
+  verify_adhoc_entitlements() {
+    local expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
+    if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
+      echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
+      return 1
+    fi
+  }
+  ottto_macos_post_sign_check entitlements-verify verify_adhoc_entitlements
 fi
-for helper in "$APP_HELPERS/ottto" "$APP_HELPERS/ottto-service" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"; do
-  if [[ "$(ottto_macos_signed_entitlement_keys "$helper")" != "[]" ]]; then
-    echo "Bundled helpers must not carry entitlements: $helper" >&2
-    exit 1
-  fi
-done
-ottto_macos_check_no_stabs "$APP_MACOS/Ottto"
+verify_helper_entitlements() {
+  local helper
+  for helper in "$@"; do
+    if [[ "$(ottto_macos_signed_entitlement_keys "$helper")" != "[]" ]]; then
+      echo "Bundled helpers must not carry entitlements: $helper" >&2
+      return 1
+    fi
+  done
+}
+ottto_macos_post_sign_check helper-entitlements-verify verify_helper_entitlements \
+  "$APP_HELPERS/ottto" "$APP_HELPERS/ottto-service" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"
+ottto_macos_post_sign_check debug-map-verify ottto_macos_check_no_stabs "$APP_MACOS/Ottto"
 ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
 if [[ "$PACKAGE_STAGE" == "finish" && -n "${OTTTO_MACOS_DSYM_DIR:-}" ]]; then
-  app_uuid="$(ottto_macos_dsym_uuid "$APP_MACOS/Ottto")" || app_uuid=""
-  if [[ -z "$app_uuid" || ! -d "$OTTTO_MACOS_DSYM_DIR/Ottto-$VERSION-$app_uuid.dSYM" ]]; then
-    echo "The Companion dSYM kept by --stage prepare does not match the signed app" >&2
-    exit 1
-  fi
+  verify_prepared_dsym() {
+    local app_uuid
+    app_uuid="$(ottto_macos_dsym_uuid "$APP_MACOS/Ottto")" || app_uuid=""
+    if [[ -z "$app_uuid" || ! -d "$OTTTO_MACOS_DSYM_DIR/Ottto-$VERSION-$app_uuid.dSYM" ]]; then
+      echo "The Companion dSYM kept by --stage prepare does not match the signed app" >&2
+      return 1
+    fi
+  }
+  ottto_macos_post_sign_check dsym-verify verify_prepared_dsym
 fi
 
 LAUNCH_SMOKE_EVIDENCE="$OUTPUT_DIR/packaged-app-launch-smoke.json"
-"$ROOT/scripts/macos_launch_smoke.sh" \
+ottto_macos_post_sign_check packaged-app-launch "$ROOT/scripts/macos_launch_smoke.sh" \
   --app "$APP_BUNDLE" \
   --manifest-dir "$OUTPUT_DIR" \
   --wait-seconds "${OTTTO_MACOS_LAUNCH_SMOKE_WAIT_SECONDS:-10}" \
@@ -781,13 +802,16 @@ mkdir -p "$DMG_STAGING"
 ditto "$APP_BUNDLE" "$DMG_STAGING/Ottto.app"
 embedded_profile="$DMG_STAGING/Ottto.app/Contents/embedded.provisionprofile"
 companion_profile_sha256=""
-if [[ -L "$embedded_profile" ]] || { [[ -e "$embedded_profile" ]] && [[ ! -f "$embedded_profile" ]]; }; then
-  echo "Embedded provisioning profile is not a regular file; refusing to package." >&2
-  exit 1
-fi
-if [[ -f "$embedded_profile" ]]; then
-  companion_profile_sha256="$(sha256_file "$embedded_profile")"
-fi
+verify_profile_digest() {
+  if [[ -L "$embedded_profile" ]] || { [[ -e "$embedded_profile" ]] && [[ ! -f "$embedded_profile" ]]; }; then
+    echo "Embedded provisioning profile is not a regular file; refusing to package." >&2
+    return 1
+  fi
+  if [[ -f "$embedded_profile" ]]; then
+    companion_profile_sha256="$(sha256_file "$embedded_profile")" || return
+  fi
+}
+ottto_macos_post_sign_check profile-digest-verify verify_profile_digest
 ln -s /Applications "$DMG_STAGING/Applications"
 # -mode: the volume root otherwise takes the staging folder's mode (0700 under umask 077).
 hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -mode 0755 -ov -format UDZO "$APP_DMG" >/dev/null

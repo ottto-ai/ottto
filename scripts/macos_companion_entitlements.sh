@@ -114,6 +114,30 @@ ottto_macos_check_companion_release_entitlements() {
   fi
 }
 
+# Packaging reports fixed check names and exit codes through macos_quiet_step.sh.
+# Callers pass a literal name. Command output stays on its original descriptor.
+ottto_macos_post_sign_check() {
+  local check="$1" rc=0 fd="${OTTTO_MACOS_PACKAGE_STATUS_FD:-}"
+  shift
+  if [[ -n "$fd" ]]; then
+    printf 'post-sign-check: %s: started\n' "$check" >&"$fd" || :
+  fi
+  "$@" || rc=$?
+  if [[ -n "$fd" ]]; then
+    if [[ "$rc" -eq 0 ]]; then
+      printf 'post-sign-check: %s: ok (exit 0)\n' "$check" >&"$fd" || :
+    else
+      printf 'post-sign-check: %s: failed (exit %d)\n' "$check" "$rc" >&"$fd" || :
+    fi
+  fi
+  return "$rc"
+}
+
+ottto_macos_verify_profile_cms() {
+  python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --verify-cms <"$1" >"$2" 2>/dev/null &&
+    [[ -s "$2" ]]
+}
+
 # ottto_macos_check_companion_profile <profile> [<signing leaf sha256>]
 # Authenticates the Apple provisioning CMS and checks that it authorizes the
 # release entitlements: App ID, team, all devices, the keychain group, more
@@ -122,7 +146,7 @@ ottto_macos_check_companion_release_entitlements() {
 ottto_macos_check_companion_profile() {
   local profile="${1:-}"
   local leaf="${2:-}"
-  local work rc=0
+  local work rc=0 cms_check=source-profile-cms-verify
   local -a leaf_args=()
   if [[ -z "$profile" || ! -f "$profile" || -L "$profile" || ! -s "$profile" ]]; then
     echo "Companion provisioning profile is missing" >&2
@@ -133,8 +157,10 @@ ottto_macos_check_companion_profile() {
     return 1
   fi
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ottto-profile.XXXXXX")" || return 1
-  if ! python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --verify-cms <"$profile" >"$work/profile.plist" 2>/dev/null ||
-    [[ ! -s "$work/profile.plist" ]]; then
+  if [[ $# -ge 2 ]]; then
+    cms_check=profile-cms-verify
+  fi
+  if ! ottto_macos_post_sign_check "$cms_check" ottto_macos_verify_profile_cms "$profile" "$work/profile.plist"; then
     echo "Companion provisioning profile: Apple CMS signature verification failed" >&2
     rm -rf "$work"
     return 1
@@ -168,6 +194,15 @@ ottto_macos_signing_leaf_sha256() {
   return "$rc"
 }
 
+ottto_macos_verify_release_entitlements() {
+  local actual
+  actual="$(ottto_macos_signed_entitlements_json "$1")" || return 1
+  if [[ "$actual" != "$(ottto_macos_companion_release_entitlements_json)" ]]; then
+    echo "Signed Ottto.app must carry exactly the Companion release entitlements" >&2
+    return 1
+  fi
+}
+
 # ottto_macos_check_signed_companion_release <Ottto.app> [<committed profile copy>]
 # A Developer ID signed app: exactly the release entitlements, an embedded
 # profile (the committed bytes, when given) that authorizes them and lists the
@@ -176,14 +211,8 @@ ottto_macos_check_signed_companion_release() {
   local app="${1:-}"
   local source_profile="${2:-}"
   local embedded="$app/Contents/embedded.provisionprofile"
-  local actual leaf helper
-  if ! actual="$(ottto_macos_signed_entitlements_json "$app")"; then
-    return 1
-  fi
-  if [[ "$actual" != "$(ottto_macos_companion_release_entitlements_json)" ]]; then
-    echo "Signed Ottto.app must carry exactly the Companion release entitlements" >&2
-    return 1
-  fi
+  local leaf helper
+  ottto_macos_post_sign_check entitlements-verify ottto_macos_verify_release_entitlements "$app" || return 1
   if [[ ! -f "$embedded" || -L "$embedded" ]]; then
     echo "Signed Ottto.app has no embedded provisioning profile; it would not launch" >&2
     return 1

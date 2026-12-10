@@ -127,6 +127,10 @@ while [[ $# -gt 0 ]]; do
 done
 # Packaged evidence must be written for the release folder.
 [[ -n "$manifest_dir" && "$(dirname "$app")" == "$manifest_dir" && "$(dirname "$output")" == "$manifest_dir" ]] || exit 3
+if [[ "${FIXTURE_FAIL_CHECK:-}" == "packaged-app-launch" ]]; then
+  echo "Raw fixture tool output: $app" >&2
+  exit 23
+fi
 info_plist="$app/Contents/Info.plist"
 jq -n \
   --arg app_path "$(basename "$app")" \
@@ -198,6 +202,11 @@ if [[ "${1:-}" == "-c" && "${2:-}" == "-k" ]]; then
   fi
 else
   cp -R "$1" "$2"
+  if [[ "${FIXTURE_FAIL_CHECK:-}" == "profile-digest-verify" && "$2" == */dmg-staging/Ottto.app ]]; then
+    profile="$2/Contents/embedded.provisionprofile"
+    rm "$profile"
+    ln -s missing-profile "$profile"
+  fi
 fi
 DITTO
 cat > "$mock_bin/hdiutil" <<'HDIUTIL'
@@ -242,10 +251,22 @@ if [[ "$display" == "true" && -n "$certificates" ]]; then
   exit 0
 fi
 if [[ "$display" == "true" ]]; then
+  case "${FIXTURE_FAIL_CHECK:-}:$target" in
+    entitlements-verify:*/Ottto.app|helper-entitlements-verify:*/helper-entitlements-verify-output/ottto)
+      echo "Raw fixture tool output: $target" >&2
+      exit 23
+      ;;
+  esac
   if [[ -f "$record" ]]; then cat "$record"; fi
   exit 0
 fi
 printf 'codesign %s\n' "$target" >> "${ORDER_LOG:-/dev/null}"
+case "${FIXTURE_FAIL_CHECK:-}:$target" in
+  codesign-companion-app:*/Ottto.app|codesign-companion-executable:*/Contents/MacOS/Ottto)
+    echo "Raw fixture tool output: $target" >&2
+    exit 23
+    ;;
+esac
 if [[ "$target" == */Contents/MacOS/Ottto && -f "${target%/MacOS/Ottto}/embedded.provisionprofile" ]]; then
   printf 'profile-present %s\n' "$target" >> "${ORDER_LOG:-/dev/null}"
 fi
@@ -331,6 +352,9 @@ STRIP
 cat > "$apple_tools/nm" <<'NM'
 #!/usr/bin/env bash
 target="${*: -1}"
+if [[ "${FIXTURE_FAIL_CHECK:-}" == "debug-map-verify" && -f "$target.fixture-entitlements" ]]; then
+  exit 23
+fi
 if [[ "$1" == "-ap" && "$target" != */Ottto.app/* ]]; then
   printf '0000000000000000 - 00 0001    OSO arm64-apple-macosx/release/OtttoCompanion.build/App.swift.o\n'
 fi
@@ -349,7 +373,9 @@ DSYMUTIL
 cat > "$apple_tools/dwarfdump" <<'DWARFDUMP'
 #!/usr/bin/env bash
 case "$1" in
-  --uuid) printf 'UUID: 0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9 (arm64) %s\n' "$2" ;;
+  --uuid)
+    if [[ "${FIXTURE_FAIL_CHECK:-}" == "dsym-verify" ]]; then exit 23; fi
+    printf 'UUID: 0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9 (arm64) %s\n' "$2" ;;
   --debug-info) printf '0x0000000b: DW_TAG_compile_unit\n' ;;
 esac
 DWARFDUMP
@@ -822,14 +848,24 @@ cat > "$mock_bin/python3" <<'PYTHON'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "-I" && "${2:-}" == */macos_companion_profile.py && "${3:-}" == "--verify-cms" ]]; then
   cat "$FIXTURE_DECODED_PROFILE"
+  if [[ "${FIXTURE_FAIL_CHECK:-}" == "source-profile-cms-verify" ]] ||
+    { [[ "${FIXTURE_FAIL_CHECK:-}" == "profile-cms-verify" ]] && grep -q '^codesign .*Ottto[.]app$' "$ORDER_LOG"; }; then
+    exit 23
+  fi
   exit "${FIXTURE_VERIFY_STATUS:-0}"
+fi
+if [[ "${FIXTURE_FAIL_CHECK:-}" == "dsym-verify" && "${2:-}" == */macos_privacy_gate.py && "${3:-}" == "check-record" ]]; then
+  exit 0
 fi
 exec "$REAL_PROFILE_PYTHON" "$@"
 PYTHON
 cat > "$mock_bin/syspolicy_check" <<'SYSPOLICY'
 #!/usr/bin/env bash
 printf 'syspolicy_check %s\n' "$*" >> "${ORDER_LOG:-/dev/null}"
-exit 0
+if [[ "${FIXTURE_FAIL_CHECK:-}" == "notary-submission" ]]; then
+  echo "Raw fixture tool output: $*" >&2
+  exit 23
+fi
 SYSPOLICY
 chmod +x "$mock_bin/python3" "$mock_bin/syspolicy_check"
 # write_decoded_profile <file> <days valid> [<leaf bytes>]
@@ -952,6 +988,55 @@ if grep -q '^syspolicy_check ' "$ORDER_LOG" || [[ -e "$TMP_DIR/signed-other-leaf
   echo "A profile without the signing certificate must stop packaging" >&2
   exit 1
 fi
+# [behaviour] The quiet workflow step preserves the typed start and failure
+# verdict, and a failed check prevents the next check and the release manifest.
+signed_fixture_args=(
+  --app-root "$app_root" --app-source-commit "$signed_commit"
+  --version 0.1.92-rc3 --channel stable-candidate --release-notes "Signed fixture"
+  --sign-identity "Fixture Developer ID"
+)
+assert_quiet_check_failure() {
+  local check="$1" check_exit="$2" package_exit="$3" next_check="$4"
+  shift 4
+  local out="$TMP_DIR/$check.out" destination="$TMP_DIR/$check-output" rc=0 start finish
+  : > "$ORDER_LOG"
+  FIXTURE_FAIL_CHECK="$check" FIXTURE_DECODED_PROFILE="$good_profile" release_env \
+    bash "$ROOT/scripts/macos_quiet_step.sh" "package finish" bash "$repo/scripts/macos_package.sh" \
+    "${signed_fixture_args[@]}" --output-dir "$destination" "$@" >"$out" 2>&1 || rc=$?
+
+  start="$(grep -Fnx "post-sign-check: $check: started" "$out" | cut -d: -f1)" || start=""
+  finish="$(grep -Fnx "post-sign-check: $check: failed (exit $check_exit)" "$out" | cut -d: -f1)" || finish=""
+  if [[ "$rc" -ne "$package_exit" || ! "$start" =~ ^[0-9]+$ || ! "$finish" =~ ^[0-9]+$ || "$start" -ge "$finish" ]] ||
+     grep -Fxq "post-sign-check: $next_check: started" "$out" ||
+     grep -Evq '^(post-sign-check: [a-z-]+: (started|ok \(exit 0\)|failed \(exit [0-9]+\))|package finish: failed \(exit [0-9]+\))$' "$out" ||
+     [[ -e "$destination/release-manifest.json" || -e "$destination/Ottto-macos-arm64.dmg" ]]; then
+    echo "Quiet packaging did not stop and report the $check failure" >&2
+    cat "$out" >&2
+    exit 1
+  fi
+}
+assert_quiet_check_failure source-profile-cms-verify 23 2 codesign-companion-executable
+assert_quiet_check_failure codesign-companion-executable 23 23 codesign-companion-app
+assert_quiet_check_failure codesign-companion-app 23 23 signed-companion-verify
+assert_quiet_check_failure entitlements-verify 1 1 profile-cms-verify
+assert_quiet_check_failure profile-cms-verify 23 1 notary-submission
+FIXTURE_LEAF=another-leaf assert_quiet_check_failure signed-companion-verify 1 1 notary-submission
+assert_quiet_check_failure notary-submission 23 1 helper-entitlements-verify
+assert_quiet_check_failure helper-entitlements-verify 1 1 debug-map-verify
+assert_quiet_check_failure debug-map-verify 1 1 packaged-app-launch
+assert_quiet_check_failure packaged-app-launch 23 23 profile-digest-verify
+assert_quiet_check_failure profile-digest-verify 1 1 unused
+
+# A mismatched dSYM in the split prepare/finish path fails before launch.
+FIXTURE_DECODED_PROFILE="$good_profile" release_env bash "$repo/scripts/macos_package.sh" \
+  "${signed_fixture_args[@]}" --stage prepare --output-dir "$TMP_DIR/dsym-verify-output" \
+  >"$TMP_DIR/signed-prepare.out" 2>&1 || {
+    cat "$TMP_DIR/signed-prepare.out" >&2
+    exit 1
+  }
+assert_quiet_check_failure dsym-verify 1 1 packaged-app-launch \
+  --stage finish --privacy-state "$TMP_DIR/empty-privacy-state"
+
 # [behaviour] Ad-hoc builds of the same source keep the Apple Events-only plist and no profile.
 if [[ -e "$output_dir/Ottto.app/Contents/embedded.provisionprofile" ]]; then
   echo "An ad-hoc build must not embed a provisioning profile" >&2
