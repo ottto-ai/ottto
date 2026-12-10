@@ -182,8 +182,8 @@ static void activate_peer(xpc_connection_t peer, dispatch_queue_t target, xpc_ha
             [self workerReturned];
             if (!self->closed && result && ottto_app_work_live((__bridge void *)self)) {
                 xpc_dictionary_set_string(reply, "response", result);
+                // Keep the reply channel open until the peer closes or the deadline expires.
                 xpc_connection_send_message(connection, reply);
-                xpc_connection_send_barrier(connection, ^{ dispatch_async(self->queue, ^{ [self finish]; }); });
             } else { [self finish]; }
             free(result);
         });
