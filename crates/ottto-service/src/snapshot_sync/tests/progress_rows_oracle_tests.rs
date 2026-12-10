@@ -1093,7 +1093,7 @@ fn progress_rows_own_graph_saves_never_reload_the_next_page() {
 /// Pre-publication progress cannot advance a JSON ledger or its pending ACK.
 #[test]
 fn unpublished_progress_holds_without_touching_legacy_ack_input() {
-    for (slot, source) in SOURCES.into_iter().enumerate() {
+    for source in SOURCES {
         let c = corpus(&format!("unpublished-progress-{}", source.api_slug()));
         let index_path = c.base.join("unpublished").join("index.json");
         std::fs::create_dir_all(index_path.parent().unwrap()).unwrap();
@@ -1125,9 +1125,11 @@ fn unpublished_progress_holds_without_touching_legacy_ack_input() {
                 Some(&v2::Hold::ReloadRequired)
             );
             crate::snapshots::scan_index_health::observe_failure(source, &error);
-            assert!(crate::snapshots::scan_index_health::observations()[2][slot]
-                .0
-                .is_some());
+            assert!(
+                crate::snapshots::scan_index_health::observations()[2][source.slot()]
+                    .0
+                    .is_some()
+            );
             assert_eq!(serde_json::to_vec(&progress).unwrap(), before);
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(std::fs::read(&ack_path).unwrap(), ack);

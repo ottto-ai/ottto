@@ -35,6 +35,63 @@ fn observe_hydrated<T>(run: impl FnOnce() -> T) -> (T, u64) {
     )
 }
 
+/// One observed pass: per phase (wall µs, thread CPU µs, head reads), and
+/// the keys each of its pages selected.
+#[derive(Default)]
+struct PhaseCosts {
+    phases: BTreeMap<&'static str, [u64; 3]>,
+    selected: Vec<BTreeSet<String>>,
+}
+thread_local! {
+    static PHASES: std::cell::RefCell<Option<PhaseCosts>> = const { std::cell::RefCell::new(None) };
+}
+/// `run` as `phase` of the observed pass; just `run` when none is observed.
+pub(in crate::snapshots) fn timed<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    if PHASES.with(|costs| costs.borrow().is_none()) {
+        return run();
+    }
+    let started = std::time::Instant::now();
+    let cpu = crate::context_composition::thread_cpu_micros();
+    let reads = state_v2::LOAD_HEAD_CALLS.get().0;
+    let value = run();
+    let sample = [
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        cpu.zip(crate::context_composition::thread_cpu_micros())
+            .map_or(0, |(before, after)| after.saturating_sub(before)),
+        state_v2::LOAD_HEAD_CALLS.get().0.saturating_sub(reads) as u64,
+    ];
+    PHASES.with(|costs| {
+        if let Some(costs) = costs.borrow_mut().as_mut() {
+            let row = costs.phases.entry(phase).or_default();
+            for (sum, value) in row.iter_mut().zip(sample) {
+                *sum += value;
+            }
+        }
+    });
+    value
+}
+/// The keys one page of the observed pass selected.
+pub(in crate::snapshots) fn record_selected<'a>(keys: impl Iterator<Item = &'a String>) {
+    PHASES.with(|costs| {
+        if let Some(costs) = costs.borrow_mut().as_mut() {
+            costs.selected.push(keys.cloned().collect());
+        }
+    });
+}
+fn observe_phases<T>(run: impl FnOnce() -> T) -> (T, PhaseCosts) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PHASES.with(|costs| costs.borrow_mut().take());
+        }
+    }
+    PHASES.with(|costs| assert!(costs.borrow_mut().replace(PhaseCosts::default()).is_none()));
+    let _reset = Reset;
+    let value = run();
+    let costs = PHASES.with(|costs| costs.borrow_mut().take().unwrap());
+    (value, costs)
+}
+
 #[derive(Default)]
 struct Work {
     logs: u64,
@@ -79,6 +136,59 @@ fn observe_work<T>(
     let (result, records) = run();
     let work = WORK.with(|slot| slot.borrow_mut().take().unwrap());
     (result, work.logs, work.saves, records)
+}
+/// Full state-v2 rows (the per-pass gauge row) one page may print for its
+/// own source: the plateau row its pass folds into. Under production's
+/// holders a pass starts at prepare and folds its events into that one row;
+/// without them every event prints a full row and the count grows with the
+/// work.
+const STATE_V2_FULL_ROWS_PER_PAGE: u64 = 1;
+#[derive(Clone, Copy, Debug)]
+struct FullRows {
+    /// The most full state-v2 rows one published page printed, per source.
+    most: [u64; 3],
+    /// Plateau rows, and those without the pass's prepare window.
+    plateaus: u64,
+    plateaus_without_prepare: u64,
+}
+const NO_FULL_ROWS: FullRows = FullRows {
+    most: [0; 3],
+    plateaus: 0,
+    plateaus_without_prepare: 0,
+};
+thread_local! {
+    static STATE_V2_FULL_ROWS: std::cell::Cell<FullRows> =
+        const { std::cell::Cell::new(NO_FULL_ROWS) };
+}
+/// `published`: the page's store was on state v2 at prepare, so its pass
+/// started there and its plateau carries the prepare window. A cold page
+/// starts its pass later, in production too, and is not counted.
+fn note_state_v2_full_rows(source: usize, published: bool, records: &[Value]) {
+    if !published {
+        return;
+    }
+    let full: Vec<&Value> = records
+        .iter()
+        .filter(|row| {
+            row["stage"] == "state_v2"
+                && row["source"] == SOURCES[source].api_slug()
+                && row["counts"].get("decoded_per_pass").is_some()
+        })
+        .collect();
+    STATE_V2_FULL_ROWS.with(|cell| {
+        let mut seen = cell.get();
+        seen.most[source] = seen.most[source].max(full.len() as u64);
+        for row in &full {
+            let windows = &row["counts"]["stage_memory"];
+            if windows.get("post_pass_plateau").is_some() {
+                seen.plateaus += 1;
+                if windows.get("prepare").is_none() {
+                    seen.plateaus_without_prepare += 1;
+                }
+            }
+        }
+        cell.set(seen);
+    });
 }
 fn required(row: &Value, key: &str) -> u64 {
     row.get(key)
@@ -349,6 +459,7 @@ impl<'a> Driver<'a> {
     }
     fn page(&mut self, seconds: u64) -> usize {
         let before = crate::local_resource_diagnostics::cli_children::starts_for_test();
+        let published = crate::snapshots::state_v2_growth_retention_active(&self.index);
         let ((scanned, rows), bytes, save, records) = observe_work(|| {
             with_scan_clock(EPOCH + seconds, || {
                 let _qos = crate::snapshot_sync::resource_schedule::native_source_qos(
@@ -360,6 +471,7 @@ impl<'a> Driver<'a> {
                 ((scanned, rows), records)
             })
         });
+        note_state_v2_full_rows(self.source, published, &records);
         let page = records
             .iter()
             .find(|row| row["stage"] == "native_collection_page")
@@ -389,10 +501,22 @@ impl<'a> Driver<'a> {
     fn page_at_clock(&mut self) -> usize {
         let source = SOURCES[self.source];
         let mut index = std::mem::take(&mut self.index);
+        // The production holders (prepare.rs, lane.rs): a stage scope over
+        // the prepare, one state-v2 pass from prepare to finish, and the
+        // source's route over the scan and the finish. Without them every
+        // state-v2 event prints its own full row.
+        let stages = crate::local_resource_diagnostics::stage_memory::open(source);
+        let state_v2_pass = crate::snapshots::StateV2Pass::own(source);
+        let v2_prepare = crate::snapshots::state_v2_growth_retention_active(&index);
         let ((mut index, mut scan, _), bytes) = observe_consumed(|| {
             crate::local_resource_diagnostics::source_prepare(
                 source.api_slug(),
                 || {
+                    if v2_prepare {
+                        // Admission of a published store starts the pass
+                        // (prepare.rs `load_source_checkpoints`).
+                        crate::snapshots::state_v2_pass_start();
+                    }
                     if std::mem::take(&mut self.reselect_pending) {
                         // Delivery context alone deliberately reads nothing.
                         // The native replay owner invalidates once and owns
@@ -411,8 +535,10 @@ impl<'a> Driver<'a> {
                     );
                     self.fixture.begin_pass(source);
                 },
-                |_| false,
+                |_| v2_prepare,
             );
+            drop(stages);
+            let _route = crate::local_resource_diagnostics::stage_memory::route(source);
             if source == SnapshotSource::ClaudeCode {
                 self.fixture.scan(
                     &self.corpus.roots[self.source],
@@ -460,19 +586,21 @@ impl<'a> Driver<'a> {
             }
         }
         self.paced = crate::snapshot_sync::resource_schedule::needs_pacing(&scan);
-        finalize_scan_after_policy(source, &mut scan, &mut index);
-        let mut ledger = crate::snapshot_sync::tail_ack_ledger::AckLedger::new(source);
-        ledger.deliver(&scan.snapshots);
-        assert!(scan.snapshots.iter().all(|item| ledger.settled(item)));
-        index.record_accepted_snapshot_fingerprints(
-            &scan
-                .snapshots
-                .iter()
-                .map(|item| item.snapshot_fingerprint.clone())
-                .collect(),
-        );
-        let acks = exact_acks_for_test(&scan.snapshots);
-        accept_upload_context_acks_for_test(&mut index, &scan.snapshots, &acks);
+        timed("finish", || {
+            finalize_scan_after_policy(source, &mut scan, &mut index);
+            let mut ledger = crate::snapshot_sync::tail_ack_ledger::AckLedger::new(source);
+            ledger.deliver(&scan.snapshots);
+            assert!(scan.snapshots.iter().all(|item| ledger.settled(item)));
+            index.record_accepted_snapshot_fingerprints(
+                &scan
+                    .snapshots
+                    .iter()
+                    .map(|item| item.snapshot_fingerprint.clone())
+                    .collect(),
+            );
+            let acks = exact_acks_for_test(&scan.snapshots);
+            accept_upload_context_acks_for_test(&mut index, &scan.snapshots, &acks);
+        });
         if scan.census_complete {
             self.reselect_active = false;
         }
@@ -485,14 +613,22 @@ impl<'a> Driver<'a> {
         self.counts.scanned_files += scan.scanned_file_count as u64;
         self.counts.emitted_bodies += scan.snapshots.len() as u64;
         self.counts.parser_consumed_bytes += bytes;
-        self.index =
-            crate::local_resource_diagnostics::source_finish(source.api_slug(), false, || {
+        let _route = crate::local_resource_diagnostics::stage_memory::route(source);
+        let v2 =
+            crate::snapshots::state_v2_growth_retention_active(&index).then_some(state_v2_pass);
+        let exposure = index.refusal_exposure;
+        self.index = crate::local_resource_diagnostics::source_finish_with_refusals(
+            source.api_slug(),
+            v2,
+            exposure,
+            || {
                 Ok(e2_pipeline_scan_fixture::save_reload_for_test(
                     &mut index,
                     self.session.path(),
                 ))
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         scan.scanned_file_count
     }
 }
@@ -1153,6 +1289,24 @@ fn resource_virtual_scenarios() {
         "resource_baseline_counts {}",
         serde_json::to_string(&receipts).unwrap()
     );
+    let full_rows = STATE_V2_FULL_ROWS.with(std::cell::Cell::get);
+    println!("resource_state_v2_full_rows {full_rows:?}");
+    // The fixture holds production's state-v2 pass on every page, from
+    // prepare to finish. Checked before the bounds, which a fixture without
+    // it would trip first.
+    for (source, rows) in SOURCES.iter().zip(full_rows.most) {
+        assert!(
+            rows <= STATE_V2_FULL_ROWS_PER_PAGE,
+            "{}: a page printed {rows} full state-v2 rows; the fixture no longer holds \
+             the production pass",
+            source.api_slug()
+        );
+    }
+    assert!(full_rows.plateaus > 0, "no state-v2 pass ended");
+    assert_eq!(
+        full_rows.plateaus_without_prepare, 0,
+        "a state-v2 pass ended without its prepare window"
+    );
     if std::env::var("OTTTO_RESOURCE_RECORD_BASELINE").as_deref() != Ok("1") {
         let baseline: Value = serde_json::from_str(include_str!("resource-baseline.json")).unwrap();
         check_baseline(&receipts, &baseline);
@@ -1252,6 +1406,7 @@ fn resource_paced_rewalk_replay() {
 
 mod mcp_shapes;
 mod native_qos;
+mod probe_memo;
 
 /// [regress] A real watcher hint drains the changed last file ahead of an
 /// unfinished native census. A cadence-only event cannot substitute for it.

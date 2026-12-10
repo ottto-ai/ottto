@@ -1570,11 +1570,10 @@ fn native_read(
     let scope = crate::transcript_acquisition::Scope("file-birth-tail".into());
     let mut file = fs::File::open(path).expect("open fixture");
     let expected = opened_object_identity(SnapshotSource::ClaudeCode, &mut file).expect("identity");
-    let mut parser = OwnedJsonlParser::new(
+    let mut parser = OwnedJsonlParser::open_plain(
         file,
         path,
         SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
         Some(&CodexTitleMetadata::default()),
     )
     .expect("parser");

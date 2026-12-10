@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 
 use super::usage::cache_pause_counts::CachePauseCounts;
 use super::{
-    claude_history_upgrade, claude_request_identity, claude_request_money,
-    snapshot_source_from_api_slug, CacheObservations, ClaudeCompactionObservation, ClaudeFileBirth,
-    ClaudeFileBirthVerdict, ClaudeTranscriptUsageOccurrence, LocalContextPoint, OwnedRequest,
-    SnapshotCompactionEvent, SnapshotContextCurve, SnapshotSessionStart, SnapshotUploadPolicy,
-    CACHE_STATE_ACK_CONTRACT, CLAUDE_CODE_SCAN_IDENTITY_VERSION,
-    CLAUDE_CODE_SNAPSHOT_PARSER_VERSION, CODEX_SCAN_IDENTITY_VERSION,
-    CODEX_SNAPSHOT_PARSER_VERSION, PI_SCAN_IDENTITY_VERSION, PI_SNAPSHOT_PARSER_VERSION,
-    SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT, USAGE_DECREASE_HOLD_ACK_CONTRACT,
+    claude_history_upgrade, claude_request_identity, claude_request_money, CacheObservations,
+    ClaudeCompactionObservation, ClaudeFileBirth, ClaudeFileBirthVerdict,
+    ClaudeTranscriptUsageOccurrence, LocalContextPoint, OwnedRequest, SnapshotCompactionEvent,
+    SnapshotContextCurve, SnapshotSessionStart, SnapshotUploadPolicy, CACHE_STATE_ACK_CONTRACT,
+    CLAUDE_CODE_SCAN_IDENTITY_VERSION, CLAUDE_CODE_SNAPSHOT_PARSER_VERSION,
+    CODEX_SCAN_IDENTITY_VERSION, CODEX_SNAPSHOT_PARSER_VERSION, PI_SCAN_IDENTITY_VERSION,
+    PI_SNAPSHOT_PARSER_VERSION, SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT,
+    USAGE_DECREASE_HOLD_ACK_CONTRACT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +36,38 @@ crate::durable_tail_codec::durable_enum!(SnapshotSource {
     1 => ClaudeCode,
     2 => Pi,
 });
+pub(crate) type PerSource<T> = [T; SnapshotSource::COUNT];
+
+const _: () = {
+    let mut slot = 0;
+    while slot < SnapshotSource::ALL.len() {
+        assert!(SnapshotSource::ALL[slot].slot() == slot);
+        slot += 1;
+    }
+    let mut seen = [false; SnapshotSource::COUNT];
+    let mut i = 0;
+    while i < SnapshotSource::CLAUDE_FIRST.len() {
+        let slot = SnapshotSource::CLAUDE_FIRST[i].slot();
+        assert!(!seen[slot]);
+        seen[slot] = true;
+        i += 1;
+    }
+};
 
 impl SnapshotSource {
+    /// Every source, at its `slot`.
+    pub(crate) const ALL: [SnapshotSource; 3] = [
+        SnapshotSource::Codex,
+        SnapshotSource::ClaudeCode,
+        SnapshotSource::Pi,
+    ];
+
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    /// Walk order for Claude-first event and side-effect sequences; storage is always by `slot()`.
+    pub(crate) const CLAUDE_FIRST: [SnapshotSource; Self::COUNT] =
+        [Self::ClaudeCode, Self::Codex, Self::Pi];
+
     pub fn api_slug(self) -> &'static str {
         match self {
             SnapshotSource::Codex => "codex",
@@ -46,12 +76,30 @@ impl SnapshotSource {
         }
     }
 
-    /// The index of a process-local per-source array.
-    pub(crate) fn slot(self) -> usize {
+    pub(crate) fn from_api_slug(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.api_slug() == slug)
+    }
+
+    /// Matches only entries of `ALL`, so omitting any variant makes the match
+    /// non-exhaustive. `COUNT` sizes every `PerSource`, and the const check
+    /// pins each entry's slot to its position in `ALL`.
+    pub(crate) const fn slot(self) -> usize {
+        const S0: SnapshotSource = SnapshotSource::ALL[0];
+        const S1: SnapshotSource = SnapshotSource::ALL[1];
+        const S2: SnapshotSource = SnapshotSource::ALL[2];
         match self {
-            SnapshotSource::Codex => 0,
-            SnapshotSource::ClaudeCode => 1,
-            SnapshotSource::Pi => 2,
+            S0 => 0,
+            S1 => 1,
+            S2 => 2,
+        }
+    }
+
+    pub(crate) const fn first_read_newest_first(self) -> bool {
+        match self {
+            Self::ClaudeCode => false,
+            Self::Codex | Self::Pi => true,
         }
     }
 
@@ -240,7 +288,7 @@ impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
 pub(crate) fn declares_usage_decrease_hold_ack(
     request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
 ) -> bool {
-    snapshot_source_from_api_slug(&request.source) == Some(SnapshotSource::ClaudeCode)
+    SnapshotSource::from_api_slug(&request.source) == Some(SnapshotSource::ClaudeCode)
         && request
             .items()
             .any(claude_history_upgrade::is_request_owned_literal)
@@ -251,7 +299,7 @@ fn serialize_snapshot_batch<S: Serializer>(
     enforce_head_cas: bool,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let source = snapshot_source_from_api_slug(&request.source)
+    let source = SnapshotSource::from_api_slug(&request.source)
         .ok_or_else(|| serde::ser::Error::custom("unsupported snapshot source"))?;
     let snapshots = request
         .items()

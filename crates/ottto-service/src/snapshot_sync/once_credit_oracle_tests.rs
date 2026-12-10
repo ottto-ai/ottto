@@ -99,18 +99,6 @@ enum Answer {
     Transient,
 }
 
-fn exact_ack(item: &Value) -> Value {
-    let exclusive = item["usage_accounting_contract"] == "session_exclusive_reported_usage:v1";
-    let version = item
-        .get("session_account_evidence")
-        .is_some()
-        .then_some(if exclusive { 8u64 } else { 7u64 });
-    json!({"source_session_id":item["source_session_id"],
-        "snapshot_fingerprint":item["snapshot_fingerprint"],"occurrence_count":1,
-        "body_witness_version":version,
-        "body_witness_digest":version.map(|_| finish_wire_body_witness(item))})
-}
-
 /// Equal usage at the placed head is `usage_identical`; a head holding at
 /// least the offered usage in every counter is `dominated_by_head`; no head,
 /// or growth past it, is stored.
@@ -153,6 +141,7 @@ struct OracleServer {
     batches: Arc<Mutex<Vec<Vec<u8>>>>,
     placement: Arc<Mutex<BTreeMap<String, Value>>>,
     acknowledged: Arc<Mutex<Vec<Vec<Value>>>>,
+    ack_refs: Arc<Mutex<Option<Vec<Value>>>>,
     /// Every collector status body, in arrival order.
     statuses: Arc<Mutex<Vec<Value>>>,
     /// While set, the terminal status endpoint answers 500.
@@ -182,6 +171,8 @@ impl OracleServer {
         let placed = placement.clone();
         let acknowledged = Arc::new(Mutex::new(Vec::new()));
         let proved = acknowledged.clone();
+        let ack_refs = Arc::new(Mutex::new(None::<Vec<Value>>));
+        let refs = ack_refs.clone();
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let reported = statuses.clone();
         let status_fails = Arc::new(AtomicBool::new(false));
@@ -292,7 +283,7 @@ impl OracleServer {
                     let mut accepted_rows = Vec::new();
                     let mut lost_ack = false;
                     for (item, answer) in items.iter().zip(answers) {
-                        let mut reference = exact_ack(item);
+                        let mut reference = finish_outcome_tests::exact_ack(item);
                         let answer = match answer {
                             Answer::ByHead => by_head(&placed.lock().unwrap(), item),
                             answer => answer,
@@ -372,6 +363,11 @@ impl OracleServer {
                         drop(stream);
                         continue;
                     }
+                    if let Some(capture) = refs.lock().unwrap().as_mut() {
+                        for kind in ["accepted_entities", "unchanged_entities"] {
+                            capture.extend_from_slice(reply[kind].as_array().unwrap());
+                        }
+                    }
                     proved.lock().unwrap().push(accepted_rows);
                     reply["accepted"] = accepted.into();
                     reply["sessions_reconciled"] = accepted.into();
@@ -398,6 +394,7 @@ impl OracleServer {
             batches,
             placement,
             acknowledged,
+            ack_refs,
             statuses,
             status_fails,
             window_days,
@@ -430,8 +427,7 @@ impl Cadence {
     fn due(&self) {
         let slug = self.source.api_slug();
         let mut cadences = source_cadences().lock().unwrap();
-        // A fresh cadence is due. The collection pulse it carries is not
-        // cadence, so it survives.
+        // A fresh cadence is due. The collection pulse it carries is not cadence, so it survives.
         if let Some(pulse) = cadences.remove(slug).and_then(|cadence| cadence.collection) {
             let config = crate::adaptive_collector::CadenceConfig::cost_first(
                 crate::snapshot_sync::SNAPSHOT_SYNC_INTERVAL,
@@ -493,6 +489,7 @@ struct OracleHome {
 
 struct Cycle {
     pre_index_bytes: Vec<u8>,
+    dropped_usage: u64,
     before: Vec<SnapshotItem>,
     gate: Value,
     finalized: Vec<SnapshotItem>,
@@ -718,6 +715,7 @@ impl OracleHome {
             (Vec::new(), Vec::new())
         };
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(source_kind(self.source))],
             source_health_snapshot: test_agent_status(source_kind(self.source)),
             codex_scan_homes,
@@ -956,6 +954,7 @@ impl OracleHome {
                 }
             }
         }
+        let dropped_usage = scan.dropped_usage_record_count;
         let gate = scan.trace_projection(&roots);
         test_effects::record(
             "gate_c",
@@ -1051,6 +1050,7 @@ impl OracleHome {
         };
         let batches = server.batches.lock().unwrap()[start..].to_vec();
         let cycle = Cycle {
+            dropped_usage,
             pre_index_bytes,
             before,
             gate,

@@ -60,6 +60,7 @@ use super::MAX_SNAPSHOT_STATUS_WINDOW_DAYS;
 use super::SNAPSHOT_STATUS_SCHEMA_VERSION;
 use super::UNPROVEN_TERMINAL_ATTEMPT_COUNT;
 use crate::locked_state_dir::{replace_small_file_if_changed, SmallFileClass};
+use crate::snapshots::PerSource;
 
 /// Entity fingerprints already counted as a client-report poison loss.
 ///
@@ -540,7 +541,8 @@ impl PermanentRefusalCounts {
 
 /// Last retained-refusal log line per source. A quiet cycle that re-discloses
 /// the same list does not log it again.
-static SOURCE_REFUSAL_LOGS: Mutex<[Option<RefusalLogLine>; 3]> = Mutex::new([None, None, None]);
+static SOURCE_REFUSAL_LOGS: Mutex<PerSource<Option<RefusalLogLine>>> =
+    Mutex::new([const { None }; SnapshotSource::COUNT]);
 
 /// Retained refusal counts, the authority-downgrade share of the dominated
 /// ones, and whether they were reported as settled residue.
@@ -690,13 +692,22 @@ pub(crate) fn backend_agent_status_rows(
         .collect()
 }
 
+pub(super) fn agent_status_upload_rows(
+    snapshots: &[AgentStatusSnapshot],
+) -> Vec<AgentStatusSnapshot> {
+    let mut rows = backend_agent_status_rows(snapshots);
+    // A retry may carry newer stored-proof bits. The bits only rise.
+    crate::local_resource_diagnostics::stored_proof::append_to_claude_rows(&mut rows);
+    rows
+}
+
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
 ) -> Result<usize> {
-    let backend_snapshots = backend_agent_status_rows(snapshots);
+    let backend_snapshots = agent_status_upload_rows(snapshots);
     if backend_snapshots.is_empty() {
         return Ok(0);
     }
@@ -720,7 +731,7 @@ pub(crate) fn snapshot_source_of_kind(kind: &SourceKind) -> SnapshotSource {
     }
 }
 
-pub(super) fn source_kind(source: SnapshotSource) -> SourceKind {
+pub(crate) fn source_kind(source: SnapshotSource) -> SourceKind {
     match source {
         SnapshotSource::Codex => SourceKind::Codex,
         SnapshotSource::ClaudeCode => SourceKind::ClaudeCode,
@@ -1071,7 +1082,8 @@ pub(super) fn report_status_with_fresh_relay_token(
 }
 
 /// Last reported status log line per source slot.
-static SOURCE_STATUS_LOGS: Mutex<[Option<StatusLogLine>; 3]> = Mutex::new([None, None, None]);
+static SOURCE_STATUS_LOGS: Mutex<PerSource<Option<StatusLogLine>>> =
+    Mutex::new([const { None }; SnapshotSource::COUNT]);
 
 /// Enabled flag and closed error-code slug of one terminal status report.
 pub(super) type StatusLogLine = (bool, Option<String>);

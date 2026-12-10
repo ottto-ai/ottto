@@ -23,7 +23,6 @@ pub(in crate::snapshots::tail_source) fn scope() -> Scope {
 /// through this.
 pub(in crate::snapshots::tail_source) fn parse_lines(
     source: SnapshotSource,
-    apply: fn(&serde_json::Value, &mut SnapshotAccumulator),
     lines: &[String],
     name: &str,
 ) -> (
@@ -41,7 +40,7 @@ pub(in crate::snapshots::tail_source) fn parse_lines(
     let path = dir.join(name);
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();
     let scope = scope();
-    let mut parser = fixture::parser(source, &path, std::fs::File::open(&path).unwrap(), apply);
+    let mut parser = fixture::parser(source, &path, std::fs::File::open(&path).unwrap());
     let mode = parser.prepare_acquisition(None, &scope, NOW).unwrap();
     assert!(matches!(mode, ReadMode::Full(_)));
     let (reduction, checkpoint) = fixture::finish_record(&mut parser, &scope, NOW);
@@ -152,12 +151,7 @@ impl Route {
     }
     /// A fresh Claude parser on `path`, not yet prepared.
     pub(in crate::snapshots::tail_source) fn open(&self, path: &Path) -> OwnedJsonlParser {
-        fixture::parser(
-            SnapshotSource::ClaudeCode,
-            path,
-            File::open(path).unwrap(),
-            apply_claude_code_line,
-        )
+        fixture::parser(SnapshotSource::ClaudeCode, path, File::open(path).unwrap())
     }
     /// One certified native completion of `lines` as `name`, encoded at the
     /// real PRE seam. Without a `base` it is a Full read.
@@ -435,12 +429,7 @@ fn resident_size_includes_unchanged_pages_without_reencoding_them() {
         Path::new("/synthetic/a.jsonl"),
         false,
     );
-    let (reduction, certificate) = parse_lines(
-        SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
-        &lines(300),
-        "a.jsonl",
-    );
+    let (reduction, certificate) = parse_lines(SnapshotSource::ClaudeCode, &lines(300), "a.jsonl");
     let staged = stage_reduction::<Claude>(&reduction, &certificate, &id);
     let mut base = TailBase::new(&staged.head);
     for (&(collection, page), bytes) in &staged.pages {
@@ -469,12 +458,7 @@ fn resident_size_includes_unchanged_pages_without_reencoding_them() {
         "unchanged non-publication still pays resident size"
     );
 
-    let (grown, certificate) = parse_lines(
-        SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
-        &lines(302),
-        "a.jsonl",
-    );
+    let (grown, certificate) = parse_lines(SnapshotSource::ClaudeCode, &lines(302), "a.jsonl");
     let full = stage_reduction::<Claude>(&grown, &certificate, &id);
     let (acc, report, scalars) = grown.finish_view();
     let mut bytes = 0;

@@ -1,12 +1,12 @@
-//! Private state store for the sources `v2_on` names. Storage rows convey
-//! custody, never acquisition, acceptance, or retirement authority.
+//! Private state store admitted by the index path and stored binding.
+//! Storage rows convey custody, never acquisition, acceptance, or retirement authority.
 //!
 //! Keep the engine boundary here: callers must not depend on SQLite handles,
 //! statements, SQL, or checkpoint tuples.
 //!
 //! Tail heads and pages are kinds of this store (`tail`), committed with the
 //! index; the retired restart-record directory is only removed, never read.
-use super::ScanIndex;
+use super::{scan_index_persistence, ScanIndex, SnapshotSource};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -35,7 +35,8 @@ pub(crate) use runtime::{
 };
 #[cfg(test)]
 pub(crate) use runtime::{
-    close_removed_routes_for_test, cold_close_for_test, release_collection_page_limit_for_test,
+    close_removed_routes_for_test, cold_close_for_test, mark_reload_for_test,
+    release_collection_page_limit_for_test,
 };
 pub(super) mod telemetry;
 #[cfg(test)]
@@ -45,8 +46,8 @@ pub(super) use runtime::invalidate_tree;
 pub(crate) use runtime::BaselineRelease;
 pub(crate) use runtime::Hold;
 pub(super) use runtime::{
-    collection_page_limit, guard_external, idle, load_locked, published, recovery_save_guard,
-    runtime_path, save_locked,
+    collection_page_limit, guard_external, head_read_ready, idle, load_locked, published,
+    recovery_save_guard, runtime_path, save_locked,
 };
 mod catalogue;
 mod codec;
@@ -81,6 +82,7 @@ pub(in crate::snapshots) use runtime::tail_route::{
     carried_sessions, carry_tail, erase_tail, load_head, load_job_head, load_revisions,
     load_tail_pages, observe_tail, observe_tails, retire_tail, set_aside_tail, stage_job,
     stage_tail, tail_head_keys, tail_route_path, tail_set_aside, take_head_writes, unstage_tail,
+    HeadLogConsumer,
 };
 #[cfg(test)]
 pub(in crate::snapshots) use runtime::tail_route::{
@@ -125,6 +127,8 @@ crate::heap_layout_bound::fields!(IndexState; persistence_v2, growth_claim_conte
 #[derive(Debug)]
 pub(super) struct Runtime {
     active: bool,
+    /// The route's source: its storage diagnostics carry it.
+    source: crate::snapshots::SnapshotSource,
     session: std::sync::Mutex<Option<runtime::Session>>,
 }
 impl crate::heap_layout_bound::HeapLayoutBound for Runtime {
@@ -170,10 +174,17 @@ struct Identity {
     fence_generation: u64,
 }
 
-/// Sources whose index routes through this store: their durable_sources row.
-fn v2_on(source: super::scan_index_persistence::Source) -> bool {
-    crate::snapshots::durable_sources::DurableSource::from_snapshot(source.snapshot()).is_some()
+impl scan_index_persistence::Source {
+    // Lives here, not beside the enum: the integration tests compile that file alone.
+    pub(crate) fn snapshot(self) -> SnapshotSource {
+        match self {
+            Self::Claude => SnapshotSource::ClaudeCode,
+            Self::Codex => SnapshotSource::Codex,
+            Self::Pi => SnapshotSource::Pi,
+        }
+    }
 }
+
 const INLINE_BYTES: usize = 512;
 const PART_BYTES: usize = 256 * 1024;
 const VALUE_BYTES: u64 = 64 * 1024 * 1024;
@@ -299,9 +310,29 @@ pub(super) struct RowPrefix {
     table: Table,
 }
 
+/// One verified row value, owned by the reader.
+pub(super) enum ValueRead {
+    /// The stored bytes, exactly as `read_value` writes them.
+    Stored(Vec<u8>),
+    /// The store's digest check expanded the stored zstd frame and hashed
+    /// this expansion: exactly `codec::expand(stored, value_cap(key))`.
+    Expanded(Vec<u8>),
+}
 pub(super) trait Transaction {
     fn get(&mut self, key: &RowKey) -> Result<Option<Header>>;
     fn read_value(&mut self, header: &Header, out: &mut dyn Write) -> Result<()>;
+    /// `read_value` into one owned buffer bounded by the row's cap. A store
+    /// may instead return the expansion its digest check verified, so the
+    /// reader neither copies the stored bytes nor expands them again.
+    fn read_owned(&mut self, header: &Header) -> Result<ValueRead> {
+        let mut out = codec::Limited {
+            inner: Vec::new(),
+            len: 0,
+            cap: value_cap(&header.key),
+        };
+        self.read_value(header, &mut out)?;
+        Ok(ValueRead::Stored(out.inner))
+    }
     fn put(&mut self, row: RowInput<'_>) -> Result<Header>;
     fn delete(&mut self, key: &RowKey) -> Result<bool>;
     /// Compare complete admitted bytes, never just a digest. Corruption errs.
@@ -546,6 +577,8 @@ fn row_checksum(h: &Header) -> Result<[u8; 16]> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::upgrade_rows::seed_published_rows_for_test;
 
 /// Controls are stored as plain serde JSON, bounded before allocation grows.
 fn control_json<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {

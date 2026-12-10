@@ -8,7 +8,7 @@ use super::super::claude::{tests::lines, Claude};
 use super::super::seam::tests::{route, Route};
 use super::tests::{counted, loaded};
 use super::*;
-use crate::durable_tail_codec::{Durable, Enc, Shape};
+use crate::durable_tail_codec::{Durable, Enc, HDigest, Shape};
 use crate::snapshots::session_start::SessionStartState;
 use crate::snapshots::sources::claude::context_file_birth::retired_writer_bytes_for_test;
 use sha2::{Digest, Sha256};
@@ -349,4 +349,57 @@ fn the_claude_head_and_page_layout_is_pinned() {
     assert!(layout.contains("ClaudeOwnWriters;{N latest;i64;G others;[len];i64;}"));
     assert!(layout.contains("G parts;[len];u64;"));
     assert!(layout.contains("G requests;[len];Option<;OpeningRequest;"));
+}
+
+/// The Pi head envelope, trailer (accepted usage totals and fork state),
+/// collection geometry and page elements: the usage dedup ledger, the hourly
+/// buckets and the shared session facts.
+fn pi_layout() -> String {
+    let mut s = Shape::default();
+    s.push("HeadIdentity{H binding;digest32;N capture;bool;H key_epoch;digest32;}");
+    crate::transcript_acquisition::DurableCertificate::shape(&mut s);
+    JsonlReadReport::shape(&mut s);
+    <(usize, usize, bool)>::shape(&mut s);
+    super::super::shape_fields(&mut s);
+    UsageTotals::shape(&mut s);
+    <(bool, Option<i128>)>::shape(&mut s);
+    for spec in super::super::pi::Pi::collections() {
+        s.push(&format!(
+            "{:?} {:?} g={}",
+            spec.collection, spec.shape, spec.g
+        ));
+    }
+    String::shape_h(&mut s); // Ledger key.
+    PiUsageDedupState::shape(&mut s);
+    String::shape(&mut s); // Hourly bucket key.
+    UsageBucketState::shape(&mut s);
+    s.push(&format!("fact-version={}", super::super::FACT_VERSION));
+    for fact in super::super::FACTS {
+        s.push(&format!("fact-kind={}", fact as u64));
+    }
+    // Live markers and fact-only fields store no bytes in any head.
+    s.text()
+        .replace("I claude_desktop_scheduled_task: bool;", "")
+        .replace("I mcp_schemas: Option<u64>;", "")
+        .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
+        .replace("I codex_tokens: CodexStartTokens;", "")
+}
+
+/// SHA-256 of `pi_layout()`. A change here is a layout change: decide whether
+/// old heads still decode, or bump `Pi::REDUCTION_REVISION`, then update this pin.
+const PI_LAYOUT_SHA256: &str = "34a50da0e0e15fab8dec00e409c52abed3e7b1a8e4419779d44ee65a73064319";
+
+/// [money] Any drift of the stored Pi head or page layout fails here.
+#[test]
+fn the_pi_head_and_page_layout_is_pinned() {
+    let layout = pi_layout();
+    let digest: String = Sha256::digest(layout.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        digest, PI_LAYOUT_SHA256,
+        "the Pi Tail layout changed; layout:\n{layout}"
+    );
+    assert!(layout.contains("PiUsageKeys"));
 }

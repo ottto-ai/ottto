@@ -715,14 +715,10 @@ pub fn bootstrap_pending_for_destination(
 /// full replay. Parser-version drift alone is intentionally ignored.
 #[cfg(test)]
 pub fn pending_backfill_sources(state: &BackfillState) -> Vec<SnapshotSource> {
-    [
-        SnapshotSource::ClaudeCode,
-        SnapshotSource::Codex,
-        SnapshotSource::Pi,
-    ]
-    .into_iter()
-    .filter(|source| source_needs_backfill(state, *source, current_historical_replay(*source)))
-    .collect()
+    SnapshotSource::CLAUDE_FIRST
+        .into_iter()
+        .filter(|source| source_needs_backfill(state, *source, current_historical_replay(*source)))
+        .collect()
 }
 
 /// Destination-aware bootstrap gate used by snapshot delivery. A completed
@@ -737,22 +733,18 @@ pub fn pending_backfill_sources_for_destination(
     // H1): its Claude history is unknown, and a replay would drop the index's
     // entries before the history gate's cutoff exists. Codex and Pi are not
     // gated by it (N2).
-    [
-        SnapshotSource::ClaudeCode,
-        SnapshotSource::Codex,
-        SnapshotSource::Pi,
-    ]
-    .into_iter()
-    .filter(|source| !(state.prior_history_unverified && *source == SnapshotSource::ClaudeCode))
-    .filter(|source| {
-        destination_needs_backfill(
-            state,
-            *source,
-            destination_namespace_hash,
-            current_historical_replay(*source),
-        )
-    })
-    .collect()
+    SnapshotSource::CLAUDE_FIRST
+        .into_iter()
+        .filter(|source| !(state.prior_history_unverified && *source == SnapshotSource::ClaudeCode))
+        .filter(|source| {
+            destination_needs_backfill(
+                state,
+                *source,
+                destination_namespace_hash,
+                current_historical_replay(*source),
+            )
+        })
+        .collect()
 }
 
 fn destination_needs_backfill(

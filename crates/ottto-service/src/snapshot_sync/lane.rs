@@ -531,7 +531,7 @@ pub(super) fn sync_once(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for source in SNAPSHOT_SOURCES.into_iter().filter(|_| walk_all) {
+    for source in SnapshotSource::ALL.into_iter().filter(|_| walk_all) {
         crate::snapshots::walk_idle::clear(source, "walk_all");
     }
     // Before credentials: a re-enabled source resumes even with no live device.
@@ -774,6 +774,7 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
     }
     fn finish(&mut self, mut completed: Self::Completed, remaining: Option<usize>) -> Result<()> {
         let source = completed.0.source;
+        let _route = crate::local_resource_diagnostics::stage_memory::route(source);
         // Read before the scan is consumed; kept only if the finish succeeds.
         let continuation_ticket = (source == SnapshotSource::Codex
             && completed.2.continuation_ticket().is_some())
@@ -801,11 +802,14 @@ impl crate::source_rotation::Owner for SnapshotCycleOwner<'_> {
                 self.daemon.codex_versions.clone(),
             ))
         });
-        let v2_active = crate::snapshots::state_v2_growth_retention_active(&completed.1);
+        // A state-v2 pass's owner leaves the frame to consume its plateau
+        // once, at finish; otherwise the dropped frame retires it.
+        let v2 = crate::snapshots::state_v2_growth_retention_active(&completed.1)
+            .then(|| std::mem::take(&mut completed.0.state_v2_pass));
         let exposure = completed.1.refusal_exposure;
         let finished = crate::local_resource_diagnostics::source_finish_with_refusals(
             source.api_slug(),
-            v2_active,
+            v2,
             exposure,
             || self.finish_completed(completed),
         );
@@ -893,12 +897,6 @@ pub(crate) fn retained_with_withheld(
     }
 }
 
-pub(super) const SNAPSHOT_SOURCES: [SnapshotSource; 3] = [
-    SnapshotSource::Codex,
-    SnapshotSource::ClaudeCode,
-    SnapshotSource::Pi,
-];
-
 pub(crate) fn enabled_snapshot_sources(device: &LocalDeviceBinding) -> Vec<SnapshotSource> {
     enabled_snapshot_sources_in(device, &default_support_dir())
 }
@@ -908,7 +906,7 @@ pub(crate) fn enabled_snapshot_sources_in(
     device: &LocalDeviceBinding,
     support_dir: &Path,
 ) -> Vec<SnapshotSource> {
-    SNAPSHOT_SOURCES
+    SnapshotSource::ALL
         .into_iter()
         .filter(|source| source_granted(device, *source))
         .filter(|source| source_marker(support_dir, *source).is_none())
@@ -926,7 +924,7 @@ pub(super) fn heartbeat_source(device: &LocalDeviceBinding) -> Option<SnapshotSo
         .first()
         .copied()
         .or_else(|| {
-            SNAPSHOT_SOURCES
+            SnapshotSource::ALL
                 .into_iter()
                 .find(|source| source_granted(device, *source))
         })
@@ -944,7 +942,8 @@ pub(super) fn source_erasure_turn() -> std::sync::MutexGuard<'static, BTreeMap<P
 }
 
 /// Any content but `reconnect` means paused (`pending`; `done` from older
-/// builds). Nothing local is erased while a source is off.
+/// builds). Nothing local is erased while a source is off, except Claude's
+/// memory inventory record.
 pub(super) fn source_marker_path(support_dir: &Path, source: SnapshotSource) -> PathBuf {
     snapshot_index_path(support_dir, source)
         .with_file_name(format!("{}.source-disabled", source.api_slug()))
@@ -968,18 +967,43 @@ pub(super) fn write_source_marker(path: &Path, state: &str) -> Result<()> {
     sync_progress_parent(path)
 }
 
-/// Stops collection now and keeps every local file. Claude's legacy relay
-/// closes after the marker is written and the guard is dropped.
+/// Stops collection now and keeps every local file but Claude's memory
+/// inventory record, which goes at once. Claude's legacy relay closes after
+/// the marker is written and the guard is dropped, whether or not the
+/// record's erasure succeeded (a failure is returned after it, and the
+/// periodic source turn retries the erasure while the source is paused).
 pub(crate) fn disable_snapshot_source(support_dir: &Path, source: SnapshotSource) -> Result<()> {
-    {
+    pause_source(support_dir, source)?
+}
+
+/// [`disable_snapshot_source`]: Err when the marker did not land, else the
+/// record erasure's result.
+fn pause_source(support_dir: &Path, source: SnapshotSource) -> Result<Result<()>> {
+    let erased = {
         let _turn = source_erasure_turn();
         write_source_marker(&source_marker_path(support_dir, source), "pending")?;
         reset_collection_health(source);
-    }
+        if source == SnapshotSource::ClaudeCode {
+            // A user-triggered erasure is immediate: the memory inventory
+            // record goes now, in the same turn as the marker, so an
+            // inventory pass saving under the turn sees one or the other.
+            crate::context_footprint::erase_memory_inventory_record(support_dir)
+        } else {
+            Ok(())
+        }
+    };
     if source == SnapshotSource::ClaudeCode {
         crate::otlp_relay::legacy::revoke_now();
     }
-    Ok(())
+    Ok(erased)
+}
+
+/// Runs `f` in the source erasure turn: a source turned off during `f`
+/// waits for it, so a check-then-write inside `f` cannot outlive the
+/// erasure.
+pub(crate) fn with_source_erasure_turn<T>(f: impl FnOnce() -> T) -> T {
+    let _turn = source_erasure_turn();
+    f()
 }
 
 /// Applies the web's per-source OFF/ON from a heartbeat reply. Revisions are
@@ -1007,9 +1031,9 @@ pub(crate) fn apply_source_control(support_dir: &Path, reply: &serde_json::Value
         return;
     }
     for entry in entries {
-        let source = SNAPSHOT_SOURCES
-            .into_iter()
-            .find(|source| entry["source"].as_str() == Some(source.api_slug()));
+        let source = entry["source"]
+            .as_str()
+            .and_then(SnapshotSource::from_api_slug);
         let (Some(source), Some(revision @ 1..), Some(state @ ("enabled" | "disabled"))) = (
             source,
             entry["revision"].as_u64(),
@@ -1046,16 +1070,24 @@ pub(crate) fn reconnect_snapshot_source(support_dir: &Path, source: SnapshotSour
     }
 }
 
-/// A credential generation that drops a source pauses it like an explicit disable.
+/// A credential generation that drops a source pauses it like an explicit
+/// disable. Only a marker that did not land fails it: a memory inventory
+/// record that could not be erased neither stops the other sources nor the
+/// promotion; the periodic source turn erases it while the source is paused.
 pub(crate) fn disable_sources_dropped_from_grant(
     support_dir: &Path,
     current: &LocalDeviceBinding,
     next: &LocalDeviceBinding,
 ) -> Result<()> {
-    SNAPSHOT_SOURCES
+    SnapshotSource::ALL
         .into_iter()
         .filter(|source| source_granted(current, *source) && !source_granted(next, *source))
-        .try_for_each(|source| disable_snapshot_source(support_dir, source))
+        .try_for_each(|source| {
+            if pause_source(support_dir, source)?.is_err() {
+                eprintln!("memory inventory record erasure deferred to the periodic source turn");
+            }
+            Ok(())
+        })
 }
 
 /// One attempt per re-enabled source, under the cycle lock. Only the marker
@@ -1065,14 +1097,24 @@ pub(crate) fn disable_sources_dropped_from_grant(
 /// paused for the next cycle. Errors can name paths, so only counts are
 /// logged.
 pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
-    for source in SNAPSHOT_SOURCES {
+    for source in SnapshotSource::ALL {
         let mut turn = source_erasure_turn();
-        if source_marker(support_dir, source).as_deref() != Some("reconnect") {
+        let state = source_marker(support_dir, source);
+        // A paused Claude source keeps no memory inventory record, also
+        // after a stop between the pause marker and its erasure. Turned on
+        // again, it resumes only once an erasure that failed at the pause is
+        // done: the marker stays while the record cannot be deleted.
+        let erased = if source == SnapshotSource::ClaudeCode && state.is_some() {
+            crate::context_footprint::erase_memory_inventory_record(support_dir)
+        } else {
+            Ok(())
+        };
+        if state.as_deref() != Some("reconnect") {
             continue;
         }
         let marker = source_marker_path(support_dir, source);
-        let resumed = std::fs::remove_file(&marker)
-            .map_err(anyhow::Error::from)
+        let resumed = erased
+            .and_then(|()| std::fs::remove_file(&marker).map_err(anyhow::Error::from))
             .and_then(|()| {
                 // The source is eligible now, even if the later directory sync fails.
                 // A prepare hint in flight at pause may have re-armed its pulse.
@@ -1083,7 +1125,7 @@ pub(crate) fn resume_reconnected_sources(support_dir: &Path) {
         let failures = turn.entry(marker).or_default();
         *failures = if resumed.is_ok() { 0 } else { *failures + 1 };
         if *failures > 3 {
-            crate::snapshots::state_v2::source_erasure_alarm(*failures);
+            crate::snapshots::state_v2::source_erasure_alarm(source, *failures);
         }
     }
 }
@@ -1180,13 +1222,9 @@ pub(crate) fn snapshot_namespace_has_store(support: &Path, namespace: &str) -> R
         let Some(name) = name.to_str() else {
             continue;
         };
-        let relevant = [
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Codex,
-            SnapshotSource::Pi,
-        ]
-        .iter()
-        .any(|source| name.starts_with(&format!("{}-scan-index", source.api_slug())));
+        let relevant = SnapshotSource::CLAUDE_FIRST
+            .iter()
+            .any(|source| name.starts_with(&format!("{}-scan-index", source.api_slug())));
         if !relevant {
             continue;
         }

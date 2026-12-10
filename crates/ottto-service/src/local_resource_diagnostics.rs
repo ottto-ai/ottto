@@ -1,5 +1,6 @@
 //! Content-free observations in the existing local service log, never wire data.
 //! CPU includes concurrent process work; maximum RSS is a lifetime high-water mark.
+use crate::snapshots::{PerSource, SnapshotSource};
 use serde::{ser::SerializeMap, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -201,8 +202,10 @@ pub(crate) mod rearm_cause;
 pub(crate) mod rest_heap;
 #[cfg(unix)]
 mod shutdown;
+pub(crate) mod stage_memory;
 #[cfg(unix)]
 mod stderr_rotation;
+pub(crate) mod stored_proof;
 
 process_static!(fn with_claude_identity_over_cap: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8]);
 
@@ -732,20 +735,18 @@ const FORCED_SEED_START: usize = HOLD_WAKE_START + 2;
 const TAIL_LOAD_START: usize = FORCED_SEED_START + FORCED_SEEDS;
 const UNSELECTED_REASONS: usize = TAIL_LOAD_START + 2;
 process_static!(
-    /// Claude, Codex, Pi x reason, drained by that source's page line.
-    fn with_line_unselected: [AtomicU64; 3 * UNSELECTED_REASONS] =
-    [const { AtomicU64::new(0) }; 3 * UNSELECTED_REASONS]);
+    /// Per-source reasons, drained by that source's page line.
+    fn with_line_unselected: PerSource<[AtomicU64; UNSELECTED_REASONS]> =
+    [const { [const { AtomicU64::new(0) }; UNSELECTED_REASONS] }; SnapshotSource::COUNT]);
 /// The one per-source slot of every process-local diagnostic array here.
 fn source_slot(source: &str) -> Option<usize> {
-    ["claude_code", "codex", "pi"]
-        .iter()
-        .position(|s| *s == source)
+    SnapshotSource::from_api_slug(source).map(SnapshotSource::slot)
 }
 fn source_count(source: &str, reason: usize, f: impl FnOnce(&AtomicU64) -> u64) -> u64 {
     let Some(slot) = source_slot(source) else {
         return 0;
     };
-    with_line_unselected(|slots| f(&slots[UNSELECTED_REASONS * slot + reason]))
+    with_line_unselected(|slots| f(&slots[slot][reason]))
 }
 /// One skip decision, recorded after the gate decided; never a gate input.
 pub(crate) fn line_delivery_unselected(source: &str, reason: UnselectedReason) {
@@ -1002,22 +1003,38 @@ pub(crate) fn codex_memo_lifecycle_totals(source: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Source {
-    ClaudeCode,
-    Codex,
-    Pi,
-    Unknown,
-}
+/// A row's source: a typed snapshot source, else `unknown` for process-wide
+/// or ownerless work. Serialized as its slug and ordered by it, so every
+/// source in `SnapshotSource::ALL` keeps its own rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source(Option<crate::snapshots::SnapshotSource>);
 impl Source {
+    const CODEX: Self = Self(Some(crate::snapshots::SnapshotSource::Codex));
+    const UNKNOWN: Self = Self(None);
     fn from_slug(slug: &str) -> Self {
-        match slug {
-            "claude_code" => Self::ClaudeCode,
-            "codex" => Self::Codex,
-            "pi" => Self::Pi,
-            _ => Self::Unknown,
-        }
+        Self(SnapshotSource::from_api_slug(slug))
+    }
+    fn slug(self) -> &'static str {
+        self.0
+            .map_or("unknown", crate::snapshots::SnapshotSource::api_slug)
+    }
+}
+impl Ord for Source {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.slug().cmp(other.slug())
+    }
+}
+impl PartialOrd for Source {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Serialize for Source {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.slug())
     }
 }
 
@@ -1065,6 +1082,11 @@ pub(crate) fn logical_write_bytes() -> Option<u64> {
 }
 
 impl DiskBytes {
+    /// Tests only: the process energy counter, where the platform has one.
+    #[cfg(test)]
+    pub(crate) fn energy_nj_for_test(&self) -> Option<u64> {
+        self.counters.0[0]
+    }
     /// macOS `proc_pid_rusage` only; `None` elsewhere or on a failed read.
     pub(crate) fn now() -> Option<Self> {
         #[cfg(target_os = "macos")]
@@ -1599,6 +1621,8 @@ fn prepare_due_counts() -> BTreeMap<&'static str, u64> {
 
 /// Local prepare window, including index load/baseline work before page probes.
 /// Return values and errors pass through; unwinding closes sampling silently.
+/// The row also carries what this thread's open stage-memory scope for the
+/// same source recorded, and closes that scope.
 pub(crate) fn source_prepare<T>(
     source: &str,
     inner: impl FnOnce() -> T,
@@ -1624,8 +1648,15 @@ pub(crate) fn source_prepare<T>(
     }
     let footprint = footprint::Stage::begin();
     let result = inner();
-    if source == "claude_code" && v2_active(&result) {
+    if v2_active(&result) {
         crate::snapshots::state_v2_prepare_observed();
+    }
+    #[derive(Serialize)]
+    struct Counts {
+        #[serde(flatten)]
+        due: BTreeMap<&'static str, u64>,
+        #[serde(flatten)]
+        stages: Option<stage_memory::Counts>,
     }
     emit(&Record {
         schema_version: SCHEMA_VERSION,
@@ -1639,7 +1670,10 @@ pub(crate) fn source_prepare<T>(
             cli_children: cli_children::snapshot(),
             ..probe.stage_observation(footprint.as_ref())
         },
-        counts: prepare_due_counts(),
+        counts: Counts {
+            due: prepare_due_counts(),
+            stages: stage_memory::take(source),
+        },
     });
     result
 }
@@ -1652,19 +1686,23 @@ pub(crate) fn source_finish<T>(
     v2_active: bool,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    source_finish_inner(source, v2_active, None, inner)
+    let v2 = SnapshotSource::from_api_slug(source)
+        .filter(|_| v2_active)
+        .map(crate::snapshots::StateV2Pass::own);
+    source_finish_inner(source, v2, None, inner)
 }
+/// `v2` is the finishing pass's state-v2 owner when its index is on state v2.
 pub(crate) fn source_finish_with_refusals<T>(
     source: &str,
-    v2_active: bool,
+    v2: Option<crate::snapshots::StateV2Pass>,
     exposure: RefusalExposure,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    source_finish_inner(source, v2_active, Some(exposure), inner)
+    source_finish_inner(source, v2, Some(exposure), inner)
 }
 fn source_finish_inner<T>(
     source: &str,
-    v2_active: bool,
+    v2: Option<crate::snapshots::StateV2Pass>,
     exposure: Option<RefusalExposure>,
     inner: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -1672,14 +1710,14 @@ fn source_finish_inner<T>(
     if let Some(exposure) = exposure {
         window.set_refusal_exposure(exposure);
     }
-    let v2_active = source == "claude_code" && v2_active;
-    let v2_window = v2_active
-        .then(crate::snapshots::state_v2_finish_window)
-        .flatten();
+    let v2_window = v2
+        .as_ref()
+        .and_then(|_| crate::snapshots::state_v2_finish_window());
     let result = inner();
     drop(v2_window);
-    if v2_active {
-        crate::snapshots::state_v2_post_pass_observed();
+    // One plateau per finished state-v2 pass, consumed by its owner.
+    if let Some(v2) = v2 {
+        v2.finish();
     }
     let started = Instant::now();
     let after = process_sample();
@@ -1741,7 +1779,7 @@ pub(crate) fn index_clone_start(source: &str) {
 mod pass_outcomes;
 pub(crate) use pass_outcomes::pass_outcomes;
 use pass_outcomes::{PassOutcomes, PASS_OUTCOMES};
-process_static!(fn with_passes: std::sync::Mutex<[Option<PassStart>; 3]> = std::sync::Mutex::new([const { None }; 3]));
+process_static!(fn with_passes: std::sync::Mutex<PerSource<Option<PassStart>>> = std::sync::Mutex::new([const { None }; SnapshotSource::COUNT]));
 process_static!(fn with_pass_starts: AtomicU64 = AtomicU64::new(0));
 /// Passes started so far, then whether one is open. Read at an off-pass
 /// window's open and close; any change or open pass marks the window.
@@ -2182,7 +2220,7 @@ pub(crate) fn codex_census_fence(
         schema_version: SCHEMA_VERSION,
         process_id: std::process::id(),
         stage: "codex_census_fence",
-        source: Source::Codex,
+        source: Source::CODEX,
         // A point observation has no measured resource window. Do not take
         // extra CPU/RSS samples or invent numeric measurements for this event.
         observation: Observation::point(),
@@ -2212,9 +2250,15 @@ pub(crate) fn claude_reemission_stop_latched(reminder: bool, counts: &impl Seria
     traversal_point(stage, "claude_code", counts);
 }
 /// State-v2 backend observations use the existing local-only diagnostics sink.
-/// Callers supply counts, lengths and bounded states, never storage keys.
-pub(crate) fn claude_state_v2(counts: &impl Serialize) {
-    traversal_point("claude_state_v2", "claude_code", counts);
+/// Callers supply counts, lengths and bounded states, never storage keys, and
+/// the row's owner: a source, else `unknown`. Rows before this stage name
+/// carried `claude_state_v2` and `claude_code` for every source.
+pub(crate) fn state_v2(source: Option<crate::snapshots::SnapshotSource>, counts: &impl Serialize) {
+    traversal_point(
+        "state_v2",
+        source.map_or("unknown", crate::snapshots::SnapshotSource::api_slug),
+        counts,
+    );
 }
 /// The page's local counter line, as [since last, total] counts. No path, id or
 /// wire event.
@@ -3106,7 +3150,7 @@ mod tests {
                     schema_version: SCHEMA_VERSION,
                     process_id: std::process::id(),
                     stage: "offpass_cloud_sessions",
-                    source: Source::Codex,
+                    source: Source::CODEX,
                     observation: Observation::between(
                         7,
                         Some(ProcessSample {
@@ -3179,7 +3223,7 @@ mod tests {
                     schema_version: SCHEMA_VERSION,
                     process_id: std::process::id(),
                     stage: "offpass_cloud_sessions",
-                    source: Source::Codex,
+                    source: Source::CODEX,
                     observation: Observation::between(7, Some(sample(1)), Some(sample(1 + d))),
                     counts: OffpassCounts {
                         count: 1,
@@ -3302,6 +3346,10 @@ mod tests {
                 .unwrap();
                 source_prepare(source, || (), |_| false);
                 source_finish(source, false, || Ok(())).unwrap();
+                TEST_OUTPUT.with_borrow(|output| {
+                    let finish = output.as_ref().unwrap().last().unwrap();
+                    assert!(!finish.contains("\"stored_proof\""));
+                });
             });
             assert_finish_record(&records[1], source);
             assert_finish_record(&records[3], source);
@@ -3669,6 +3717,214 @@ mod tests {
                 assert_eq!(page["counts"]["tail_load_bytes"], bytes);
             }
         }
+    }
+
+    #[test]
+    fn diagnostic_slots_follow_canonical_source_order() {
+        let slots = ["codex", "claude_code", "pi", "unknown"].map(source_slot);
+        assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn interleaved_sources_keep_diagnostic_row_order_and_attribution() {
+        use crate::snapshots::{PriorHistory, ScanIndex};
+        use change_reason::{AdminCause, Token};
+
+        let (headers, records) = capture(|| {
+            use UnselectedReason::{Age, FirstReadAge, WithheldAbsenceAmbiguous};
+
+            for (source, skips, history, due) in [
+                (
+                    "codex",
+                    vec![FirstReadAge, FirstReadAge],
+                    PriorHistory::Moved,
+                    "due_codex",
+                ),
+                ("pi", vec![Age, Age, Age], PriorHistory::None, "due_pi"),
+                (
+                    "claude_code",
+                    vec![WithheldAbsenceAmbiguous],
+                    PriorHistory::Here,
+                    "due_claude",
+                ),
+            ] {
+                let count = skips.len() as u64;
+                source_prepare(
+                    source,
+                    || {
+                        prepare_due(PrepareDue {
+                            due,
+                            destination_switch: false,
+                            power: "ac",
+                        })
+                    },
+                    |_| false,
+                );
+                let slot = source_slot(source).unwrap();
+                with_passes(|passes| {
+                    passes.lock().unwrap()[slot].as_mut().unwrap().2[0] = Some(200 + count);
+                });
+
+                for reason in skips {
+                    line_delivery_unselected(source, reason);
+                }
+                jsonl::page(source, || {
+                    jsonl::line(10 * count as usize);
+                    jsonl::line_buffer(40 * count as usize);
+                });
+                change_reason::index_loaded(source, true, Some(history));
+                let admin_key = format!("{source}-admin");
+                change_reason::selected(
+                    source,
+                    admin_key.clone(),
+                    Token::AdminOther,
+                    AdminCause::Memo,
+                );
+                change_reason::admin_read(source, &admin_key, None, 100 * count);
+
+                let key = format!("{source}-new");
+                change_reason::selected(
+                    source,
+                    key.clone(),
+                    change_reason::new_file_token(source),
+                    AdminCause::Other,
+                );
+                let mut index = ScanIndex::default();
+                index.file_snapshot_fingerprints.insert(
+                    key,
+                    ["one", "two", "three"]
+                        .into_iter()
+                        .take(count as usize)
+                        .map(str::to_owned)
+                        .collect(),
+                );
+                change_reason::propagate(source, &index);
+                for fingerprint in ["one", "two", "three"].into_iter().take(count as usize) {
+                    change_reason::attempted(source, fingerprint, None, None, 7);
+                }
+            }
+
+            assert!(pass_state().1);
+            ["pi", "claude_code", "codex"].map(|source| {
+                let header = change_reason::request_header(source, ["one", "two", "three"]);
+                Probe::page().collection(
+                    source,
+                    CollectionCounts {
+                        scanned_files: 0,
+                        semantic_noops: 0,
+                        sampled_acquisition: None,
+                        full_causes: Default::default(),
+                    },
+                );
+                source_finish(source, false, || Ok(())).unwrap();
+                header
+            })
+        });
+        assert_eq!(
+            headers,
+            [
+                "append=3",
+                "source_reset=1,unattributed=2",
+                "destination_bootstrap=2,unattributed=1"
+            ]
+        );
+
+        let rows = records
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row["stage"].as_str(),
+                    Some(
+                        "source_prepare"
+                            | "native_collection_page"
+                            | "native_change_reasons"
+                            | "native_collection_jsonl_lines"
+                            | "source_finish"
+                    )
+                )
+            })
+            .collect::<Vec<_>>();
+        let order = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["stage"].as_str().unwrap(),
+                    row["source"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                ("source_prepare", "codex"),
+                ("source_prepare", "pi"),
+                ("source_prepare", "claude_code"),
+                ("native_collection_page", "pi"),
+                ("native_change_reasons", "pi"),
+                ("native_collection_jsonl_lines", "pi"),
+                ("source_finish", "pi"),
+                ("native_collection_page", "claude_code"),
+                ("native_change_reasons", "claude_code"),
+                ("native_collection_jsonl_lines", "claude_code"),
+                ("source_finish", "claude_code"),
+                ("native_collection_page", "codex"),
+                ("native_change_reasons", "codex"),
+                ("native_collection_jsonl_lines", "codex"),
+                ("source_finish", "codex"),
+            ]
+        );
+        for (row, due) in rows[..3].iter().zip(["due_codex", "due_pi", "due_claude"]) {
+            assert_eq!(row["counts"][due], 1);
+        }
+        for (rows, (unselected, token, entities, admin_bytes, line, buffer, pass_start)) in
+            rows[3..].chunks_exact(4).zip([
+                (
+                    serde_json::json!({"age": 3}),
+                    "append",
+                    3,
+                    300,
+                    30,
+                    120,
+                    203,
+                ),
+                (
+                    serde_json::json!({"withheld_absence_ambiguous": 1}),
+                    "source_reset",
+                    1,
+                    100,
+                    10,
+                    40,
+                    201,
+                ),
+                (
+                    serde_json::json!({"first_read_age": 2}),
+                    "destination_bootstrap",
+                    2,
+                    200,
+                    20,
+                    80,
+                    202,
+                ),
+            ])
+        {
+            assert_eq!(rows[0]["counts"]["line_delivery_unselected"], unselected);
+            let changes = &rows[1]["counts"]["change_reasons"];
+            assert_eq!(changes["upload"].as_object().unwrap().len(), 1);
+            assert_eq!(changes["upload"][token]["entities"], entities);
+            assert_eq!(
+                changes["admin_other_read"],
+                serde_json::json!({"memo.no_plan": {"files": 1, "native_bytes": admin_bytes}})
+            );
+            assert_eq!(
+                rows[2]["counts"],
+                serde_json::json!({"max_line_bytes": line, "max_line_buffer_bytes": buffer})
+            );
+            assert_eq!(
+                rows[3]["counts"]["pass"]["malloc_in_use_bytes_start"],
+                pass_start
+            );
+        }
+        assert!(!pass_state().1);
     }
 
     #[test]
@@ -4597,6 +4853,8 @@ pub(crate) struct StateV2Probe {
     started: Instant,
     footprint: Option<footprint::Stage>,
     cpu: Option<ProcessSample>,
+    /// The open prepare's nested stage this probe also measures, if any.
+    stage: Option<stage_memory::Mark>,
 }
 impl StateV2Probe {
     pub(crate) fn begin() -> Self {
@@ -4604,48 +4862,70 @@ impl StateV2Probe {
             started: Instant::now(),
             footprint: footprint::Stage::begin(),
             cpu: process_sample(),
+            stage: None,
         }
     }
-    pub(crate) fn wall_us(&self) -> u64 {
-        wall_us(self.started)
+    /// `begin`, also measuring `stage` in this thread's open prepare scope
+    /// with the same sampler slot and readings.
+    pub(crate) fn begin_in(stage: stage_memory::Stage) -> Self {
+        let stage = stage_memory::mark(stage);
+        Self {
+            stage,
+            ..Self::begin()
+        }
     }
-    pub(crate) fn disk(&self) -> Option<DiskBytes> {
-        DiskBytes::between(self.cpu, process_sample())
-    }
-    pub(crate) fn memory(&self) -> (StateV2Memory, StateV2Memory) {
-        self.footprint
+    /// Closes the probe's sampler slot once and returns its one
+    /// observation; the nested prepare stage, if any, records the same span.
+    pub(crate) fn finish(mut self) -> StateV2Observation {
+        let observation = self.footprint.as_ref().map(footprint::Stage::finish);
+        if let Some(stage) = self.stage.take() {
+            stage.record(
+                observation
+                    .as_ref()
+                    .map(footprint::Observation::span)
+                    .unwrap_or_default(),
+            );
+        }
+        let (end, peak) = observation
             .as_ref()
-            .map(|s| s.finish().memory())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn finish(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
-        let (steady, peak) = self
-            .footprint
-            .as_ref()
-            .map(|s| {
-                let (end, peak) = s.finish().memory();
-                (end.rss_bytes, peak.rss_bytes)
-            })
+            .map(footprint::Observation::memory)
             .unwrap_or_default();
-        (
-            self.cpu
-                .zip(process_sample())
+        let now = process_sample();
+        StateV2Observation {
+            cpu_us: self
+                .cpu
+                .zip(now)
                 .and_then(|(a, b)| b.cpu_us.checked_sub(a.cpu_us)),
-            steady,
+            wall_us: wall_us(self.started),
+            disk: DiskBytes::between(self.cpu, now),
+            end,
             peak,
-        )
+        }
     }
+}
+/// One finished state-v2 probe: process CPU and wall time, process disk
+/// bytes, and the window's end and peak memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StateV2Observation {
+    pub(crate) cpu_us: Option<u64>,
+    pub(crate) wall_us: u64,
+    pub(crate) disk: Option<DiskBytes>,
+    pub(crate) end: StateV2Memory,
+    pub(crate) peak: StateV2Memory,
 }
 
 /// V2 growth counters use the existing local diagnostics row. No keys or paths.
 pub(crate) fn v2_growth_retained(bytes: u64) {
-    claude_state_v2(&serde_json::json!({"v2_growth_retained": {"files": 1, "bytes": bytes}}));
+    state_v2(
+        stage_memory::source(),
+        &serde_json::json!({"v2_growth_retained": {"files": 1, "bytes": bytes}}),
+    );
 }
 /// One row per revalidating loop: its (stats, uncertain) sums, when any.
 pub(crate) fn v2_growth_revalidate((stats, uncertain): (u64, u64)) {
     if stats > 0 {
-        claude_state_v2(
+        state_v2(
+            stage_memory::source(),
             &serde_json::json!({"v2_growth_revalidate": {"stats": stats, "uncertain": uncertain}}),
         );
     }

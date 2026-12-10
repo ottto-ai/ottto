@@ -40,6 +40,10 @@ impl TailSource for Claude {
     const SOURCE: SnapshotSource = SnapshotSource::ClaudeCode;
     const REDUCTION_REVISION: u32 = 1;
 
+    fn retained_heap(index: &ScanIndex) -> Option<serde_json::Value> {
+        claude_request_census::retained_heap(index)
+    }
+
     fn collections() -> &'static [CollectionSpec] {
         &COLLECTIONS
     }

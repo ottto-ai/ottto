@@ -78,6 +78,7 @@ use super::upload_context_resend;
 use super::SnapshotItem;
 use super::SnapshotQuarantineDisposition;
 use super::MAX_SNAPSHOT_RECONSTRUCTION_FAILURES;
+use crate::local_resource_diagnostics::stage_memory::{self, Gauge, Stage};
 
 // Pinned with the replay strings in `backfill.rs`: a compiled history revision never
 // triggers a re-read of existing history; new meaning ships forward via a rule epoch.
@@ -325,7 +326,7 @@ pub(super) fn first_import_alone(
         )
     };
     importing(source)
-        && super::lane::SNAPSHOT_SOURCES
+        && SnapshotSource::ALL
             .into_iter()
             .filter(|other| *other != source && super::lane::source_granted(device, *other))
             .all(|other| !importing(other))
@@ -379,6 +380,8 @@ pub(super) struct SourcePreparation {
     pub(super) backfill_state: crate::backfill::BackfillState,
     pub(super) backfill_pending: bool,
     pub(super) scan: Option<crate::snapshots::OwnedSourceScan>,
+    /// The pass's state-v2 owner; finish consumes it, a dropped frame retires it.
+    pub(super) state_v2_pass: crate::snapshots::StateV2Pass,
 }
 
 #[allow(clippy::large_enum_variant, reason = "moves the owned context unboxed")]
@@ -393,7 +396,11 @@ pub(super) enum SourcePreparationStep {
 }
 
 impl SourcePreparation {
+    /// One collection step. Steps of different sources interleave on one
+    /// thread (the lane) and a continuation steps on its worker: each step's
+    /// events are tagged with its own source here, for every caller.
     pub(super) fn step(self) -> SourcePreparationStep {
+        let _route = crate::local_resource_diagnostics::stage_memory::route(self.source);
         let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(
             self.source == SnapshotSource::ClaudeCode,
         );
@@ -595,6 +602,11 @@ pub(super) fn prepare_sync_source(
     let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(
         source == SnapshotSource::ClaudeCode,
     );
+    // Every source's prepare stages; `source_prepare` reports and closes it.
+    let stages = stage_memory::open(source);
+    // The pass's state-v2 owner: a returned frame carries it to finish; any
+    // other exit retires the pass here.
+    let state_v2_pass = crate::snapshots::StateV2Pass::own(source);
     let result = crate::local_resource_diagnostics::source_prepare(
         source.api_slug(),
         || {
@@ -621,6 +633,13 @@ pub(super) fn prepare_sync_source(
                 })
         },
     );
+    drop(stages);
+    let result = result.map(|preparation| {
+        preparation.map(|mut preparation| {
+            preparation.state_v2_pass = state_v2_pass;
+            preparation
+        })
+    });
     with_source_cadence_state(source, |cadence| {
         if let Some(pulse) = cadence.collection.as_mut() {
             pulse.prepare_outcome(result.as_ref().err());
@@ -660,6 +679,7 @@ pub(super) fn load_source_checkpoints(
     crate::snapshots::ScanIndexLoadOrigin,
     SnapshotUploadProgress,
 )> {
+    let hydrate = stage_memory::interval(Stage::Hydrate);
     let custody = crate::snapshots::state_v2_custody_published(index_path)?;
     if custody {
         // Begin once at preparation admission. Claim-only nested loads must
@@ -673,7 +693,9 @@ pub(super) fn load_source_checkpoints(
     let (index, origin) =
         ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
     crate::snapshots::state_v2_before_collection(&index)?;
+    drop(hydrate);
     // A fresh store may publish during this load: progress follows the index.
+    // The load measures its own `progress` stage.
     let progress = SnapshotUploadProgress::load_for_index(
         &index,
         index_path,
@@ -713,6 +735,7 @@ pub(super) fn prepare_sync_source_inner(
         );
         return Ok(None);
     }
+    let rpc_status = stage_memory::interval(Stage::RpcStatus);
     let mut scan_started_at = current_rfc3339();
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
@@ -868,6 +891,10 @@ pub(super) fn prepare_sync_source_inner(
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
+    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
+    if let Some(counts) = scan_agent_status_collection.codex_status_counts {
+        counts.record_stage_fields();
+    }
     let mut encoded_attribution_key = activity_hint.session_attribution_hmac_key.take();
     let attribution_context = SessionAttributionContext::from_activity_hint(
         source,
@@ -911,6 +938,7 @@ pub(super) fn prepare_sync_source_inner(
     );
     let index_path = snapshot_v3_index_path(&destination_index_path);
     let upload_progress_path = snapshot_upload_progress_path(&index_path);
+    drop(rpc_status);
     let (mut index, load_origin, mut upload_progress) = load_source_checkpoints(
         &index_path,
         &upload_progress_path,
@@ -918,6 +946,7 @@ pub(super) fn prepare_sync_source_inner(
         &upload_destination_namespace,
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
     )?;
+    let claims = stage_memory::interval(Stage::Claims);
     let first_census_end = crate::backfill::record_first_census(
         support_dir,
         source,
@@ -1108,8 +1137,14 @@ pub(super) fn prepare_sync_source_inner(
     // Before the scanner and its committed baseline: identity-503 custody
     // decides whether that cause still holds this walk unsettled.
     index.reconcile_isolated_503(&mut upload_progress.identity_503_pending);
+    drop(claims);
     crate::local_resource_diagnostics::index_clone_start(source.api_slug());
+    stage_memory::gauge(Gauge::IndexedFiles, index.files.len() as u64);
+    let index_clone = stage_memory::interval(Stage::IndexClone);
     let mut committed_index = index.clone();
+    drop(index_clone);
+    // Until the frame returns: scan construction, including the selector.
+    let _scan_setup = stage_memory::interval(Stage::ScanSetup);
     let reoffer_paths =
         index.activate_reason_reoffer_retries(upload_progress.active_reason_reoffers.clone());
     let mut cooldowns = upload_progress.reason_reoffer_cooldowns(reoffer_now);
@@ -1236,6 +1271,7 @@ pub(super) fn prepare_sync_source_inner(
         backfill_state,
         backfill_pending,
         scan: Some(scan),
+        state_v2_pass: Default::default(),
     }))
 }
 

@@ -29,7 +29,7 @@ pub(crate) struct SharedCache {
     cursor: Mutex<codex_cursor::CursorState>,
     /// Per `SnapshotSource::slot`: the source began a pass in this process.
     #[cfg(unix)]
-    begun_passes: [std::sync::atomic::AtomicBool; 3],
+    begun_passes: PerSource<std::sync::atomic::AtomicBool>,
     /// The state database this owner's fixture scans continue from: Claude's
     /// continuation lives there, not in RAM.
     #[cfg(test)]

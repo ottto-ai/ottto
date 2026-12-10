@@ -5,7 +5,7 @@
 //! selection tier still picks by predicate, so retry, fresh, hint and census
 //! precedence are unchanged.
 //!
-//! Codex and Pi opt into newest mtime first in the durable source table;
+//! Codex and Pi opt into newest mtime first;
 //! Claude keeps FIFO. An unknown mtime counts as newest.
 //!
 //! The keys are one `stat` per queued non-hint entry at each root-walk end,
@@ -18,8 +18,7 @@ use crate::snapshots::*;
 use std::cmp::Reverse;
 
 pub(in crate::snapshots) fn order_for(source: SnapshotSource) -> bool {
-    durable_sources::DurableSource::from_snapshot(source)
-        .is_some_and(|row| row.properties().first_read_newest_first)
+    source.first_read_newest_first()
 }
 
 /// Hint entries keep their positions; non-hint entries are permuted among

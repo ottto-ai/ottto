@@ -38,13 +38,12 @@ pub(crate) use self::lane::source_paused;
 use self::lane::validate_snapshot_destination;
 #[cfg(test)]
 use self::lane::validate_snapshot_scan_authority;
+pub(crate) use self::lane::with_source_erasure_turn;
 #[cfg(test)]
 pub(crate) use self::lane::with_state_v2_progress_lock;
 pub(crate) use self::lane::with_state_v2_progress_owner;
 #[cfg(test)]
 pub(crate) use self::lane::OLD_PROGRESS_BOUND_FOR_TEST;
-#[cfg(test)]
-use self::lane::SNAPSHOT_SOURCES;
 use self::retry::conflict_probe_after;
 use self::retry::current_rfc3339;
 use self::retry::current_unix_seconds;
@@ -76,7 +75,7 @@ use self::status::snapshot_manifest_window;
 #[cfg(test)]
 use self::status::snapshot_manifest_window_days;
 pub(crate) use self::status::snapshot_source_of_kind;
-use self::status::source_kind;
+pub(crate) use self::status::source_kind;
 pub use self::status::spawn_collector_checkin_heartbeat;
 use self::status::update_detected_uses_cache;
 use self::status::upload_agent_status;
@@ -450,6 +449,11 @@ const SNAPSHOT_QUARANTINE_RETRY_LIMIT_PER_CYCLE: usize = SNAPSHOT_BATCH_LIMIT;
 static ONE_SHOT_SYNC_IN_FLIGHT: OnceLock<Mutex<bool>> = OnceLock::new();
 static SNAPSHOT_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(test)]
+pub(crate) fn claim_one_shot_sync_slot_for_test() -> bool {
+    lane::claim_one_shot_sync_slot()
+}
+
+#[cfg(test)]
 pub(crate) fn status_test_scan_lock() -> std::sync::MutexGuard<'static, ()> {
     SNAPSHOT_SYNC_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -541,6 +545,16 @@ pub(crate) use tests::codex_archive_tests::{
     archive_upload_checkpoint, assert_archive_debt_preserves_replay_progress,
     codex_transition_acked_route, codex_transition_cold_batches,
 };
+
+#[cfg(test)]
+pub(crate) fn scan_index_path_for_test(source: SnapshotSource) -> PathBuf {
+    snapshot_index_path(Path::new("fixture"), source)
+}
+
+#[cfg(test)]
+pub(crate) fn source_kind_for_test(source: SnapshotSource) -> SourceKind {
+    source_kind(source)
+}
 
 #[cfg(test)]
 mod tests;

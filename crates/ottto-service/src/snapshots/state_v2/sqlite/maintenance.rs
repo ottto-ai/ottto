@@ -584,7 +584,7 @@ impl Sqlite {
         if recovering && self.read_control::<u64>("erasure_pending")?.unwrap_or(0) != 0 {
             self.stats.erasure_resume_refusals =
                 self.stats.erasure_resume_refusals.saturating_add(1);
-            crate::local_resource_diagnostics::claude_state_v2(&self.stats);
+            super::super::telemetry::maintenance(&self.stats);
             bail!("state_v2_erasure_before_collection");
         }
         Ok(())
@@ -616,7 +616,7 @@ impl Sqlite {
             self.stats.erasure_resume_refusals =
                 self.stats.erasure_resume_refusals.saturating_add(1);
             self.erasure_failed(reason);
-            crate::local_resource_diagnostics::claude_state_v2(&self.stats);
+            super::super::telemetry::maintenance(&self.stats);
         }
     }
     fn maintain(
@@ -670,7 +670,7 @@ impl Sqlite {
         self.stats.cache_hit = cache_hit;
         self.stats.cache_miss = cache_miss;
         if print {
-            crate::local_resource_diagnostics::claude_state_v2(&self.stats);
+            super::super::telemetry::maintenance(&self.stats);
         }
         result
     }

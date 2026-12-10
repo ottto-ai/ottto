@@ -25,6 +25,7 @@ mod table_format;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -74,6 +75,34 @@ impl Table<'_> {
         if n <= 1 || self.rank(piece).is_some() {
             return Some(n.min(1) as u64);
         }
+        self.merge(piece).map(|(parts, _)| parts)
+    }
+
+    /// [`Self::piece_tokens`], also lending each token's byte range in the
+    /// piece to `token`, in order. No scratch beyond the merge's own.
+    fn piece_tokens_with(&self, piece: &[u8], mut token: impl FnMut(Range<usize>)) -> Option<u64> {
+        let n = piece.len();
+        if n <= 1 || self.rank(piece).is_some() {
+            if n > 0 {
+                token(0..n);
+            }
+            return Some(n.min(1) as u64);
+        }
+        let (parts, next) = self.merge(piece)?;
+        // Part 0 is never merged away; each live part ends where the next starts.
+        let mut at = 0;
+        while at < n {
+            let end = next[at] as usize;
+            token(at..end);
+            at = end;
+        }
+        Some(parts)
+    }
+
+    /// The byte-pair merge of a piece of two or more bytes that is not
+    /// itself a token: its token count and the final `next` links.
+    fn merge(&self, piece: &[u8]) -> Option<(u64, Vec<u32>)> {
+        let n = piece.len();
         // Part `i` starts at byte `i` and runs to `next[i]`; `n` ends the list.
         let end = n as u32;
         let mut next: Vec<u32> = try_vec(n)?;
@@ -132,7 +161,7 @@ impl Table<'_> {
                 }
             }
         }
-        Some(parts)
+        Some((parts, next))
     }
 }
 
@@ -154,16 +183,33 @@ impl Meter {
     /// checked before any merge scratch is reserved for it (the pattern still
     /// scans it), when a piece's scratch cannot be reserved, or when the
     /// count overflows. Reports the longest piece it saw either way.
-    fn count(&mut self, text: &str) -> Result<u64, CountFailure> {
+    ///
+    /// Each of `spans` (ascending, disjoint byte ranges of `text`) gets, in
+    /// the same slot of `within`, the tokens whose bytes lie wholly inside
+    /// it. Only a piece that crosses a span's edge is split into its tokens.
+    fn count(
+        &mut self,
+        text: &str,
+        spans: &[Range<usize>],
+        within: &mut [u64],
+    ) -> Result<u64, CountFailure> {
         let mut longest = 0;
-        let counted = self.count_pieces(text, &mut longest);
+        let counted = self.count_pieces(text, spans, within, &mut longest);
         crate::local_resource_diagnostics::start_token_meter_longest_piece(longest);
         counted
     }
 
-    fn count_pieces(&mut self, text: &str, longest: &mut usize) -> Result<u64, CountFailure> {
+    fn count_pieces(
+        &mut self,
+        text: &str,
+        spans: &[Range<usize>],
+        within: &mut [u64],
+        longest: &mut usize,
+    ) -> Result<u64, CountFailure> {
         let mut total: u64 = 0;
         let mut at = 0;
+        // The first span that does not end before the current piece.
+        let mut first = 0;
         while let Some(found) = self.pattern.find_at(text, at) {
             let piece = lookahead_piece(text, found.start(), found.end());
             *longest = (*longest).max(piece.len());
@@ -173,10 +219,44 @@ impl Meter {
             if piece.len() > MAX_PIECE_BYTES {
                 return Err(CountFailure::PieceOverBound);
             }
-            let tokens = self
-                .table
-                .piece_tokens(&text.as_bytes()[piece.clone()])
-                .ok_or(CountFailure::AllocFailed)?;
+            while spans.get(first).is_some_and(|span| span.end <= piece.start) {
+                first += 1;
+            }
+            let bytes = &text.as_bytes()[piece.clone()];
+            let tokens = match spans.get(first) {
+                // The piece touches a span without lying inside it: credit
+                // each of its tokens to the span that wholly holds it.
+                Some(span)
+                    if span.start < piece.end
+                        && (piece.start < span.start || span.end < piece.end) =>
+                {
+                    let mut slot = first;
+                    self.table
+                        .piece_tokens_with(bytes, |token| {
+                            let token = piece.start + token.start..piece.start + token.end;
+                            while spans.get(slot).is_some_and(|span| span.end <= token.start) {
+                                slot += 1;
+                            }
+                            if spans.get(slot).is_some_and(|span| {
+                                span.start <= token.start && token.end <= span.end
+                            }) {
+                                within[slot] = within[slot].saturating_add(1);
+                            }
+                        })
+                        .ok_or(CountFailure::AllocFailed)?
+                }
+                // Wholly inside the span, or outside every span.
+                next_span => {
+                    let tokens = self
+                        .table
+                        .piece_tokens(bytes)
+                        .ok_or(CountFailure::AllocFailed)?;
+                    if next_span.is_some_and(|span| span.start <= piece.start) {
+                        within[first] = within[first].saturating_add(tokens);
+                    }
+                    tokens
+                }
+            };
             total = total.checked_add(tokens).ok_or(CountFailure::Overflow)?;
             at = piece.end;
         }
@@ -306,6 +386,14 @@ impl Drop for Lend {
 /// Tokens of `text` under the lent meter, building it on first use.
 /// `None`: no lend open, or the meter is unavailable on this page.
 pub(crate) fn count(text: &str) -> Option<u64> {
+    count_within(text, &[]).map(|(tokens, _)| tokens)
+}
+
+/// [`count`], and in the same pass the tokens wholly inside each of `spans`
+/// (ascending, disjoint byte ranges of `text`), in their order. A token that
+/// crosses a span's edge is in the total and in no span.
+pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
+    let mut within = vec![0; spans.len()];
     LENT.with(|lent| {
         let mut lent = lent.borrow_mut();
         let Some(slot) = lent.as_mut() else {
@@ -335,8 +423,8 @@ pub(crate) fn count(text: &str) -> Option<u64> {
         let SlotState::Built(meter, _) = &mut slot.state else {
             return None;
         };
-        match catch_unwind(AssertUnwindSafe(|| meter.count(text))) {
-            Ok(Ok(tokens)) => Some(tokens),
+        match catch_unwind(AssertUnwindSafe(|| meter.count(text, spans, &mut within))) {
+            Ok(Ok(tokens)) => Some((tokens, within)),
             Ok(Err(failure)) => {
                 crate::local_resource_diagnostics::start_token_meter_event(match failure {
                     CountFailure::Overflow => MeterEvent::CountFailed,
@@ -414,7 +502,7 @@ pub(crate) fn with_test_lend<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 pub(crate) fn count_for_test(text: &str) -> Option<u64> {
     let mut meter = Meter::build()?;
-    meter.count(text).ok()
+    meter.count(text, &[], &mut []).ok()
 }
 
 #[cfg(test)]

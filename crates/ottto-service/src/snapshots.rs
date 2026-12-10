@@ -211,8 +211,6 @@ pub(crate) use sources::codex::mcp_version as codex_version;
 pub(crate) mod discovery_growth;
 #[cfg(test)]
 mod discovery_growth_tests;
-#[cfg(unix)]
-pub(crate) use scan::durable_sources;
 #[cfg(test)]
 pub(crate) mod e2_pipeline_scan_fixture;
 #[cfg(test)]
@@ -370,10 +368,11 @@ pub(crate) use wire::content_hash::{
     SNAPSHOT_BODY_WITNESS_ENVELOPE_TOOL_VERSION,
 };
 pub(crate) use wire::{
-    declares_usage_decrease_hold_ack, CLAUDE_ACCOUNT_WITHHELD_INCOMPLETE_REQUEST_EVIDENCE,
-    CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS, CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS,
-    MAX_SEMANTIC_ENVELOPE_BYTES, MAX_SESSION_ARTIFACT_VALUE_CHARS, MAX_SNAPSHOT_BATCH_WIRE_BYTES,
-    MAX_SNAPSHOT_ITEM_WIRE_BYTES, MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
+    declares_usage_decrease_hold_ack, PerSource,
+    CLAUDE_ACCOUNT_WITHHELD_INCOMPLETE_REQUEST_EVIDENCE, CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS,
+    CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS, MAX_SEMANTIC_ENVELOPE_BYTES,
+    MAX_SESSION_ARTIFACT_VALUE_CHARS, MAX_SNAPSHOT_BATCH_WIRE_BYTES, MAX_SNAPSHOT_ITEM_WIRE_BYTES,
+    MAX_SNAPSHOT_RECONSTRUCTION_FAILURES, POLICY_NEUTRAL_COMPONENTS,
     SNAPSHOT_REVISION_V2_CONTRACT_VERSION, SNAPSHOT_SEMANTIC_CONTRACT_VERSION,
 };
 use wire::{
@@ -437,7 +436,6 @@ pub use upload::finalize::{
 };
 pub(crate) use upload::finalize::{
     prepare_codex_recovery_diagnostics, record_lineage_parentless_while_incomplete,
-    snapshot_source_from_api_slug,
 };
 
 #[cfg(test)]
@@ -1374,15 +1372,15 @@ pub(crate) use sources::codex::config_defaults::parse_codex_config_defaults;
 
 #[cfg(test)]
 use discovery::traversal::{
-    adopt_legacy_traversal_fingerprint, scan_traversal_context_fingerprint,
-    scan_traversal_context_fingerprint_with,
+    adopt_legacy_traversal_fingerprint, codex_fresh_data_pending,
+    scan_traversal_context_fingerprint, scan_traversal_context_fingerprint_with,
 };
 use discovery::traversal::{
-    changed_watcher_hints, codex_census_turn_was_last, codex_fresh_data_pending,
-    codex_selection_may_exhaust_page, enqueue_watcher_hints, ensure_bounded_traversal,
-    fresh_path_census_member, note_codex_census_turn, pace_listing_owed,
-    record_codex_inventory_hold, refresh_retained_codex_roster, release_codex_inventory_hold,
-    requeue_observed_keys, requeue_unindexed_observed, start_due_listing_pass, TraversalProgress,
+    changed_watcher_hints, codex_census_turn_was_last, codex_selection_may_exhaust_page,
+    enqueue_watcher_hints, ensure_bounded_traversal, fresh_path_census_member,
+    note_codex_census_turn, pace_listing_owed, record_codex_inventory_hold,
+    refresh_retained_codex_roster, release_codex_inventory_hold, requeue_observed_keys,
+    requeue_unindexed_observed, start_due_listing_pass, TraversalProgress,
 };
 
 pub(crate) fn rfc3339_unix_seconds(value: &str) -> Option<u64> {
@@ -1578,6 +1576,14 @@ use session_facts::display_title::{
 };
 
 mod scan;
+
+/// A workspace's repository identity through the snapshot path's bounded
+/// cache (labels on), for the memory inventory's store binding.
+pub(crate) fn repository_identity_cached(
+    workspace: &Path,
+) -> crate::context_footprint::RepositoryIdentity {
+    scan::accumulator::cached_repository_identity(workspace)
+}
 
 /// Rest-heap diagnostics: cached repository identities, or None while busy.
 pub(crate) fn repository_identity_entries() -> Option<usize> {
@@ -2342,9 +2348,8 @@ pub(crate) fn state_v2_prepare_observed() {
 pub(crate) fn state_v2_finish_window() -> Option<impl Drop> {
     state_v2::telemetry::Window::begin("finish")
 }
-pub(crate) fn state_v2_post_pass_observed() {
-    state_v2::telemetry::plateau();
-}
+/// The one owner of a source's state-v2 pass on this thread.
+pub(crate) use state_v2::telemetry::StateV2Pass;
 
 pub(crate) fn state_v2_custody_published(path: &Path) -> Result<bool> {
     state_v2::published(path)

@@ -1,5 +1,7 @@
 //! setup actions for local control.
 
+use super::claims::credentials::setup_run_request_with_app_work;
+use super::claims::reserve_identity_mutation_for_app_work;
 use crate::control::api_url_with_base;
 use crate::control::append_nonce_to_claim_url;
 use crate::control::apply_telemetry_config;
@@ -43,7 +45,6 @@ use crate::control::require_identity_mutation_reservation;
 use crate::control::require_local_control_account;
 use crate::control::require_non_empty_field;
 use crate::control::require_request_base_matches_binding;
-use crate::control::reserve_identity_mutation;
 use crate::control::run_verify_source_action;
 use crate::control::set_source_marker;
 use crate::control::setup_run_request_with_refresh_mut;
@@ -506,7 +507,7 @@ pub(in crate::control) fn process_setup_actions(
     credentials: &mut SetupRunCredentials,
     machine: &MachineIdentity,
 ) -> Result<Vec<SetupActionResult>, LocalApiError> {
-    process_setup_actions_with_status(daemon, api_base_url, credentials, machine, &mut 0)
+    process_setup_actions_with_status(daemon, api_base_url, credentials, machine, &mut 0, None)
         .map(|(results, _, _)| results)
 }
 
@@ -516,15 +517,17 @@ pub(in crate::control) fn process_setup_actions_with_status(
     credentials: &mut SetupRunCredentials,
     machine: &MachineIdentity,
     actions_processed: &mut usize,
+    work: Option<&dyn crate::control::app_work::AppWork>,
 ) -> Result<(Vec<SetupActionResult>, Option<String>, bool), LocalApiError> {
     let mut results = Vec::new();
     let mut last_run_status = None;
     for _ in 0..8 {
-        let next = get_next_setup_action(api_base_url, credentials)?;
+        let next = get_next_setup_action(api_base_url, credentials, work)?;
         last_run_status = next.run_status;
         let Some(action) = next.action else {
             return Ok((results, last_run_status, true));
         };
+        crate::control::app_work::check(work)?;
         let source_slug = action.source.clone();
         let source = source_slug.as_deref().and_then(source_from_slug);
         if source.as_ref().is_some_and(setup_source_paused) {
@@ -547,7 +550,7 @@ pub(in crate::control) fn process_setup_actions_with_status(
             *actions_processed += 1;
             continue;
         }
-        if let Err(error) = record_setup_action_event(
+        let started = record_setup_action_event_with_work(
             api_base_url,
             credentials,
             &action,
@@ -557,7 +560,12 @@ pub(in crate::control) fn process_setup_actions_with_status(
                 message: "Local daemon started setup action",
                 metadata: None,
             },
-        ) {
+            work,
+        );
+        // The backend reclaims an abandoned claim or started event. Once the
+        // local action begins below, report its actual outcome to completion.
+        crate::control::app_work::check(work)?;
+        if let Err(error) = started {
             let (status, message, result) =
                 setup_action_execution_error_result(&action, source.as_ref(), &error);
             let detail = complete_setup_action(
@@ -581,7 +589,7 @@ pub(in crate::control) fn process_setup_actions_with_status(
         }
         let action_outcome = match action.action_type.as_str() {
             "install_source" => {
-                run_install_source_action(daemon, api_base_url, credentials, &action, machine)
+                run_install_source_action(daemon, api_base_url, credentials, &action, machine, work)
                     .map(|(status, message, result)| (status, message, result, None))
             }
             "verify_source" => {
@@ -624,6 +632,7 @@ pub(in crate::control) fn process_setup_actions_with_status(
         let (status, message, result, verification) = match action_outcome {
             Ok(outcome) => outcome,
             Err(error) if registration_history_choice_required(&error) => {
+                crate::control::app_work::check(work)?;
                 reoffer_registration_browser_claim(daemon, machine, api_base_url)?;
                 results.push(SetupActionResult {
                     action_id: action.id,
@@ -780,8 +789,9 @@ pub(in crate::control) fn setup_action_execution_error_detail(
 fn get_next_setup_action(
     api_base_url: &str,
     credentials: &mut SetupRunCredentials,
+    work: Option<&dyn crate::control::app_work::AppWork>,
 ) -> Result<SetupRunNextActionResponse, LocalApiError> {
-    setup_run_request_with_refresh_mut(api_base_url, credentials, |active, token| {
+    setup_run_request_with_app_work(api_base_url, credentials, work, |active, token| {
         let url = api_url_with_base(
             api_base_url,
             &format!(
@@ -790,6 +800,7 @@ fn get_next_setup_action(
             ),
         );
         heartbeat_setup_run(api_base_url, active, token, "polling_next_action")?;
+        crate::control::app_work::check(work)?;
         backend_get_json(&url, &[("X-Ottto-Setup-Run-Token", token)])
     })
 }
@@ -829,6 +840,16 @@ pub(in crate::control) fn record_setup_action_event(
     action: &SetupRunActionApiResponse,
     event: SetupActionEvent<'_>,
 ) -> Result<(), LocalApiError> {
+    record_setup_action_event_with_work(api_base_url, credentials, action, event, None)
+}
+
+fn record_setup_action_event_with_work(
+    api_base_url: &str,
+    credentials: &mut SetupRunCredentials,
+    action: &SetupRunActionApiResponse,
+    event: SetupActionEvent<'_>,
+    work: Option<&dyn crate::control::app_work::AppWork>,
+) -> Result<(), LocalApiError> {
     let body = json!({
         "event_type": event.event_type,
         "status": event.status,
@@ -837,7 +858,7 @@ pub(in crate::control) fn record_setup_action_event(
         "metadata": event.metadata,
     });
     let _: serde_json::Value =
-        setup_run_request_with_refresh_mut(api_base_url, credentials, |active, token| {
+        setup_run_request_with_app_work(api_base_url, credentials, work, |active, token| {
             let url = api_url_with_base(
                 api_base_url,
                 &format!(
@@ -881,6 +902,7 @@ fn run_install_source_action(
     credentials: &mut SetupRunCredentials,
     action: &SetupRunActionApiResponse,
     machine: &MachineIdentity,
+    work: Option<&dyn crate::control::app_work::AppWork>,
 ) -> Result<(String, String, serde_json::Value), LocalApiError> {
     let Some(source) = action.source.as_deref() else {
         return Ok((
@@ -902,7 +924,7 @@ fn run_install_source_action(
         "setup_origin": "companion_setup_run",
     });
     let install_session: InstallSessionApiResponse =
-        setup_run_request_with_refresh_mut(api_base_url, credentials, |active, token| {
+        setup_run_request_with_app_work(api_base_url, credentials, work, |active, token| {
             let url = api_url_with_base(
                 api_base_url,
                 &format!(
@@ -936,6 +958,7 @@ fn run_install_source_action(
         ));
     }
 
+    crate::control::app_work::check(work)?;
     record_install_session_event(
         api_base_url,
         &install_session.install_session_id,
@@ -954,11 +977,13 @@ fn run_install_source_action(
     // Resolve any previously confirmed-but-not-promoted generation before
     // beginning another identity mutation. Uncertain pending state fails
     // closed; it is never overwritten by a modern-to-legacy fallback.
+    crate::control::app_work::check(work)?;
     recover_pending_device_credential_at_startup()?;
     if FileAccountStore::default()
         .load()
         .is_ok_and(|account| registration_history_choice_account(&account))
     {
+        crate::control::app_work::check(work)?;
         reoffer_registration_browser_claim(daemon, machine, api_base_url)?;
         return Err(LocalApiError::Backend(BackendErrorDetails {
             kind: BackendErrorKind::Rejected,
@@ -971,9 +996,9 @@ fn run_install_source_action(
     // Preparation is server-side non-authoritative. Hold a panic-safe local
     // reservation across prepare, local durable staging, confirm, and exact
     // promotion while leaving the lifecycle mutex free during network I/O.
-    let identity_reservation = reserve_identity_mutation()?;
+    let identity_reservation = reserve_identity_mutation_for_app_work(work)?;
     let (prepared, _prior, request_authority) =
-        prepare_telemetry_device_registration(api_base_url, &install_session, machine)?;
+        prepare_telemetry_device_registration(api_base_url, &install_session, machine, work)?;
     let pending = pending_device_credential_from_preparation(
         api_base_url,
         &prepared,
@@ -981,6 +1006,9 @@ fn run_install_source_action(
         None,
         request_authority,
     )?;
+    // Preparation alone has not changed device authority. Once staging starts,
+    // finish confirmation and promotion under the reservation even on disconnect.
+    crate::control::app_work::check(work)?;
     stage_pending_device_credential(&pending, &prepared.candidate_secret)?;
     {
         let _identity_lifecycle_lock = lock_setup_run_binding();

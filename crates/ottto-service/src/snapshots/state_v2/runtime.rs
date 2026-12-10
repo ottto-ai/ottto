@@ -143,11 +143,11 @@ struct RouteState {
     pass_written_start: Option<u64>,
     // This pass's unsaved Tail state, published by the next full save or at exit.
     tail: tail::TailStage,
-    // Files whose committed head a commit may have changed since the Codex
-    // header inventory's cache (its address) last took them (`take_head_writes`).
-    // `None` until it first asks, and again on each new session: then any head
-    // may have changed.
-    head_writes: Option<(usize, BTreeSet<Vec<u8>>)>,
+    // Per consumer kind (`HeadLogConsumer::slot`): files whose committed head a
+    // commit may have changed since that kind's cache (its address) last took
+    // them (`take_head_writes`). A slot is `None` until its kind first asks, and
+    // both are again on each new session: then any head may have changed.
+    head_writes: [Option<(usize, BTreeSet<Vec<u8>>)>; 2],
 }
 impl RouteState {
     fn report_hold(&self) {
@@ -213,6 +213,13 @@ pub(crate) fn cold_close_for_test(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Tests only: mark `index`'s session for reload, as a failed write does.
+/// Its head reads hold until a load reopens the store as a new session.
+#[cfg(test)]
+pub(crate) fn mark_reload_for_test(index: &ScanIndex) {
+    let runtime = index.v2().persistence_v2.as_ref().unwrap();
+    runtime.session.lock().unwrap().as_mut().unwrap().reload = true;
+}
 /// Close each registered session whose route directory is gone and that no
 /// graph still holds. Removing a test directory unlinks the store, but the
 /// registry's session keeps its descriptors (database, WAL, SHM, identity
@@ -277,20 +284,24 @@ fn with_state<T>(path: &Path, f: impl FnOnce(&mut RouteState) -> Result<T>) -> R
                     save_hold: None,
                     pass_written_start: None,
                     tail: Default::default(),
-                    head_writes: None,
+                    head_writes: [None, None],
                 }))
             })
             .clone()
     };
     let mut state = state.lock().map_err(|_| Hold::DbUnavailable)?;
+    // Work under a live route's state is that route's source's, its
+    // in-closure reporting included; no namespace is built.
+    let _route = state.current.as_ref().map(|runtime| runtime.routed());
     f(&mut state)
 }
 
 /// Probe native custody without admitting an unpublished path to the registry.
 pub(in super::super) fn published(path: &Path) -> Result<bool> {
-    if binding(path).is_none() {
+    let Some(binding) = binding(path) else {
         return Ok(false);
-    }
+    };
+    let _route = routed(&binding);
     let state = states()
         .lock()
         .map_err(|_| Hold::DbUnavailable)?
@@ -306,7 +317,20 @@ pub(in super::super) fn published(path: &Path) -> Result<bool> {
 
 fn binding(path: &Path) -> Option<super::super::scan_index_persistence::Binding> {
     super::super::scan_index_integration::scan_index_storage_binding(path)
-        .filter(|b| v2_on(b.source))
+}
+/// Tags this thread's storage events with the bound route's source for the
+/// rest of the operation, its result reporting included. Events inside a
+/// prepare keep that prepare's source.
+fn routed(
+    binding: &super::super::scan_index_persistence::Binding,
+) -> crate::local_resource_diagnostics::stage_memory::Route {
+    crate::local_resource_diagnostics::stage_memory::route(binding.source.snapshot())
+}
+impl Runtime {
+    /// `routed` for an operation on this live route.
+    pub(super) fn routed(&self) -> crate::local_resource_diagnostics::stage_memory::Route {
+        crate::local_resource_diagnostics::stage_memory::route(self.source)
+    }
 }
 
 pub(in super::super) struct Session {
@@ -350,6 +374,7 @@ fn active(
 ) -> Arc<Runtime> {
     Arc::new(Runtime {
         active: true,
+        source: identity.binding.source.snapshot(),
         session: Mutex::new(Some(Session {
             db,
             cx,
@@ -386,6 +411,9 @@ fn load_with_custody(
 ) -> Result<(ScanIndex, super::super::LoadOrigin)> {
     use super::super::LoadOrigin;
 
+    let _route = routed(binding);
+    // Outside a held pass this load is measured alone, `load_span` included.
+    let _load = telemetry::Load::begin();
     let mut load_started = None;
     let result = held(with_state(path, |state| {
         let mut resumed = false;
@@ -409,7 +437,11 @@ fn load_with_custody(
             LoadOrigin::Loaded
         };
         if let Some((identity, db_path)) = pair {
-            telemetry::hydrate_checkpoint("hydrate_route_entry", 0, None);
+            // One hydrate window per load, from the verified route's entry
+            // through a warm attempt and any reopen after it. It starts or
+            // joins the held pass first, so the entry checkpoint folds in.
+            let _hydrate = telemetry::Stage::new(telemetry::Kind::Hydrate);
+            telemetry::hydrate_checkpoint(telemetry::Checkpoint::RouteEntry, 0, None);
             load_started = Some(Instant::now());
             state.latched = true;
             state.pending_publication = None;
@@ -427,7 +459,6 @@ fn load_with_custody(
                         .filter(|stamp| session.identity == identity && session.stamp == *stamp)
                     {
                         // Reuse the connection, but hydrate the durable graph each pass.
-                        let _gauge = telemetry::Stage::new(telemetry::Kind::Hydrate);
                         // The image read must be the stamp this session holds:
                         // after a commit from elsewhere neither its baseline
                         // nor its lineage is adopted; reopen below.
@@ -450,7 +481,6 @@ fn load_with_custody(
                 state.save_digests = None;
                 state.current = None;
             }
-            let _gauge = telemetry::Stage::new(telemetry::Kind::Hydrate);
             let mut db = sqlite::Sqlite::open_gated(&db_path, &identity, |db| {
                 refuse_unsupported_versions(db, binding.source)
             })
@@ -513,7 +543,7 @@ fn hydrate_image(
     fresh: impl FnOnce(&ScanIndex, &sqlite::Sqlite) -> Result<Option<(u64, u64)>>,
 ) -> Result<Option<Image>> {
     let (mut index, mut cx) = import::hydrate_context(db).context("state_v2_open_hydrate")?;
-    telemetry::hydrate_checkpoint("hydrate_after_decode", 0, Some(&cx));
+    telemetry::hydrate_checkpoint(telemetry::Checkpoint::AfterDecode, 0, Some(&cx));
     #[cfg(test)]
     if let Some(key) = tests::DELETE_DURING_HYDRATE.with(std::cell::Cell::take) {
         let stamps = sqlite::delete_row_elsewhere_for_test(db, &key);
@@ -525,14 +555,18 @@ fn hydrate_image(
     // Digest the exact persisted image: a save then also persists whatever
     // normalization changes.
     let digests = import::baseline(db, &index, &mut cx)?;
-    telemetry::hydrate_checkpoint("hydrate_after_baseline", digests.rows.len(), Some(&cx));
+    telemetry::hydrate_checkpoint(
+        telemetry::Checkpoint::AfterBaseline,
+        digests.rows.len(),
+        Some(&cx),
+    );
     normalize_hydrated(&mut index, source).context("state_v2_open_normalize")?;
     Ok(Some((index, cx, digests, stamp)))
 }
 
 /// The hydrated baseline becomes the next save's baseline.
 fn adopt(state: &mut RouteState, digests: kinds::Baseline, cx: &KindCx) {
-    telemetry::hydrate_checkpoint("hydrate_exit", digests.rows.len(), Some(cx));
+    telemetry::hydrate_checkpoint(telemetry::Checkpoint::Exit, digests.rows.len(), Some(cx));
     state.save_digests = Some(digests);
 }
 fn normalize_hydrated(
@@ -616,7 +650,7 @@ pub(in super::super) fn save_locked(
     index: &mut ScanIndex,
     claim_only: bool,
 ) -> Result<()> {
-    binding_for(path)?;
+    let _route = routed(&binding_for(path)?);
     ensure!(index.v2().persistence_v2.is_some(), Hold::ReloadRequired);
     // This accessor authenticates the owner/session; call before route/session locks.
     let claim_generation = super::super::sampled_audit::own_growth_claim_generation(index, path);
@@ -688,6 +722,7 @@ fn with_save_session<T>(
     write: impl FnOnce(&mut RouteState, &mut Session, Identity) -> Result<T>,
 ) -> Result<Option<T>> {
     let binding = binding_for(path)?;
+    let _route = routed(&binding);
     let mut stale_graph = false;
     let mut result = held(with_state(path, |state| {
         let pair = fence::reconcile(path, &binding, state.latched)?;
@@ -777,7 +812,7 @@ pub(in super::super) fn claim_growth_locked(
     decide: impl FnOnce(&mut GrowthRows, bool, &BTreeSet<String>) -> bool,
 ) -> Result<(bool, GrowthRows)> {
     let runtime = index.v2().persistence_v2.clone();
-    ensure!(runtime.is_some(), Hold::ReloadRequired);
+    let _route = runtime.as_ref().ok_or(Hold::ReloadRequired)?.routed();
     let _save_window = telemetry::Window::begin("save");
     with_save_session(path, runtime, expected, |state, session, id| {
         typed_write(session, |session| {
@@ -903,6 +938,7 @@ pub(super) fn with_progress_read<T>(
     crate::snapshot_sync::with_state_v2_progress_owner(path, Some(owner), |_, _| {
         let runtime =
             with_state(path, |state| Ok(state.current.clone()))?.ok_or(Hold::ReloadRequired)?;
+        let _route = runtime.routed();
         let mut guard = runtime.session.lock().map_err(|_| Hold::DbUnavailable)?;
         let session = guard.as_mut().ok_or(Hold::ReloadRequired)?;
         ensure!(
@@ -953,6 +989,7 @@ fn guard_current(
     let Some(runtime) = runtime else {
         return Ok(());
     };
+    let _route = runtime.routed();
     let _lock = super::super::CheckpointLock::acquire(path)?;
     held(with_state(path, |state| {
         if external {
@@ -1055,7 +1092,8 @@ impl Drop for BaselineRelease {
     fn drop(&mut self) {
         // The end of a snapshot cycle, after every exit: nothing lent.
         crate::start_token_meter::assert_no_meter("cycle end");
-        if let Some((path, _)) = &self.0 {
+        if let Some((path, runtime)) = &self.0 {
+            let _route = runtime.upgrade().map(|runtime| runtime.routed());
             tail_route::discard_at_exit(path);
             let _ = with_state(path, |state| {
                 state.save_digests = None;
@@ -1068,6 +1106,7 @@ pub(in super::super) fn idle(path: &Path, index: &ScanIndex, quiet: bool) -> Res
     let Some(runtime) = &index.v2().persistence_v2 else {
         return Ok(());
     };
+    let _route = runtime.routed();
     // The cycle can finish without saving. Release its baseline even if
     // advisory maintenance cannot acquire the checkpoint lock or fails.
     with_state(path, |state| {
@@ -1103,10 +1142,15 @@ pub(in super::super) fn idle(path: &Path, index: &ScanIndex, quiet: bool) -> Res
         Ok(())
     }))
 }
-/// After any commit attempt: the heads it may have written.
+/// After any commit attempt: the heads it may have written, for every
+/// consumer kind that has asked.
 fn note_head_writes(state: &mut RouteState, written: impl IntoIterator<Item = Vec<u8>>) {
-    if let Some((_, keys)) = &mut state.head_writes {
-        keys.extend(written);
+    if state.head_writes.iter().all(Option::is_none) {
+        return;
+    }
+    let written = written.into_iter().collect::<Vec<_>>();
+    for (_, keys) in state.head_writes.iter_mut().flatten() {
+        keys.extend(written.iter().cloned());
     }
 }
 fn register(state: &mut RouteState, index: &ScanIndex) -> Result<()> {
@@ -1115,7 +1159,7 @@ fn register(state: &mut RouteState, index: &ScanIndex) -> Result<()> {
     #[cfg(test)]
     close_removed_routes_for_test();
     // A new session: another writer may have changed any head.
-    state.head_writes = None;
+    state.head_writes = [None, None];
     state.runtimes.retain(|r| r.strong_count() != 0);
     ensure!(state.runtimes.len() < 16, Hold::DbUnavailable);
     if let Some(runtime) = &index.v2().persistence_v2 {
@@ -1188,8 +1232,15 @@ pub(crate) fn retired_record_dir(index_path: &Path) -> PathBuf {
     index_path.with_extension("durable-tail")
 }
 
-pub(crate) fn source_erasure_alarm(consecutive_failures: u32) {
-    telemetry::event("source_erasure_failure_alarm", &consecutive_failures);
+pub(crate) fn source_erasure_alarm(
+    source: crate::snapshots::SnapshotSource,
+    consecutive_failures: u32,
+) {
+    telemetry::event_as(
+        Some(source),
+        "source_erasure_failure_alarm",
+        &consecutive_failures,
+    );
 }
 
 /// Uninstall retains its existing OS/ownership/cleanup ordering. Close native
@@ -1259,6 +1310,7 @@ fn read_txn_at<R>(
         .persistence_v2
         .as_ref()
         .ok_or(Hold::DbUnavailable)?;
+    let _route = runtime.routed();
     let mut guard = runtime.session.lock().map_err(|_| Hold::DbUnavailable)?;
     let session = guard.as_mut().ok_or(Hold::DbUnavailable)?;
     ensure!(
@@ -1272,6 +1324,23 @@ fn read_txn_at<R>(
     );
     let mut tx = session.db.begin(TxnMode::Read)?;
     f(&mut tx, stamp)
+}
+/// The route and store stamp a head read on `index`'s own session would use
+/// now, or `None` when `read_txn_at` would hold. Its checks, without a
+/// transaction; keep the two in step.
+pub(in super::super) fn head_read_ready(index: &ScanIndex) -> Option<(PathBuf, (u64, u64))> {
+    let path = runtime_path(index).ok()??;
+    let generation = super::super::sampled_audit::own_growth_claim_generation(index, &path)
+        .unwrap_or(index.generation);
+    let runtime = index.v2().persistence_v2.as_ref()?;
+    let _route = runtime.routed();
+    let guard = runtime.session.lock().ok()?;
+    let session = guard.as_ref()?;
+    if session.reload || session.db.reload_required() {
+        return None;
+    }
+    let stamp = session.db.stamp().ok()?;
+    (stamp == session.stamp && generation == stamp.0).then_some((path, stamp))
 }
 
 #[cfg(test)]
@@ -1291,6 +1360,11 @@ pub(in super::super) fn confirmed_growth_stamp(
     index: &ScanIndex,
     path: &Path,
 ) -> Result<(u64, u64)> {
+    let _route = index
+        .v2()
+        .persistence_v2
+        .as_ref()
+        .map(|runtime| runtime.routed());
     held(with_state(path, |state| {
         let runtime = index
             .v2()

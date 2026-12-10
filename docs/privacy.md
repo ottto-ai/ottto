@@ -147,7 +147,10 @@ Agent status collection also reports display-safe runtime defaults read from an
 agent's own configuration files: Codex `config.toml`, and Claude Code's
 `settings.json`, `settings.local.json`, and macOS managed-policy settings. Only
 specifically named cost-relevant keys are read — model, reasoning effort level,
-service tier or fast mode, approval or permission mode, and sandbox mode —
+service tier or fast mode, approval or permission mode, sandbox mode, the
+auto-compact window and switch, Claude Code's idle and precomputed compaction
+switches (`idleCompaction`, `precomputeCompactionEnabled`), and Codex's model
+context window —
 together with a label naming which file supplied each
 value. Environment variables, environment blocks, credential helpers, status-line
 commands, permission allow/ask/deny rules, and sandbox filesystem or credential
@@ -385,8 +388,9 @@ setting are on (both are on by default), the daemon starts each enabled stdio
 MCP server configured for Claude Code and Codex (including servers from
 enabled plugins) at startup and then every six hours, asks it for its tool list, and uploads
 the result with the machine id, the agent's version and its tool-search
-setting. For each server it sends the configured server name, its
-transport, whether it answered, whether it is disabled, how the agent loads its
+setting. For each server it sends the configured server name, for a
+server a plugin declared that plugin's name (a label like the server name, sent
+only when it is a short printable name and never a path), its transport, whether it answered, whether it is disabled, how the agent loads its
 tools, and the character length of the server's instructions (never their
 text). For each tool it sends the tool's name, its **description** and its
 **input schema** as the server reported them, not redacted or shortened. For
@@ -421,6 +425,46 @@ custom agents and MCP tools it lists with their token counts, when the result
 changes (an unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
+
+Claude Code auto memory folders: while Claude is on for this Mac, the server
+asks for it and the context read above is not turned off, at most every six
+hours the daemon lists the auto memory folders (`projects/*/memory`) in
+`~/.claude` and in every Claude account folder registered with Ottto. It reads
+file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
+is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
+and `type`. It never starts `claude` and never reads sign-in tokens. From each
+scanned config folder's own `.claude.json` (`~/.claude.json` for `~/.claude`,
+never through a link) it reads only the account and organization ids, and
+sends them as a pair of one-way hashes (never the email address) only when they
+match the account Ottto last verified as signed in to that folder; otherwise,
+for a skipped folder, or when either changes during the scan, it sends no pair.
+Per config folder it uploads, while Readable labels is explicitly on, its
+home-relative path (none outside your home folder; a folder inside it whose path
+cannot be sent is skipped, with no memory folders), its auto memory setting and
+that hash pair; per memory folder, a folder id salted with a random key that
+never leaves this Mac, the note count, total size, `MEMORY.md` counts, a
+repository hash when a recent session shows which repository the folder belongs
+to and, while Readable labels is explicitly on, the repository folder name and each note's
+file name, name (up to 128 characters), description (up to 200), type, size and
+day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
+off it sends counts, hashes and the salted folder id only. Note text,
+project folder names and memory folder paths never leave the Mac, and a value
+that looks like a path (including a `projects/<folder>` reference), a link, an
+email address (in any script) or a credential is not sent. A memory folder
+reached through a link is read only inside its config folder or your home
+folder, every folder and file read must be on a local disk, a folder replaced
+while it is read is skipped, and linked note files are not read. It uploads
+when the result changes and an unchanged result at most weekly.
+`<support>/context_footprint/memory_inventory.json` keeps when the last scan ran,
+the last upload's digest and time and each memory folder's last repository hash (and folder name
+while Readable labels is on) with the ids of the config folders that held it,
+keyed by the salted folder id; it holds no account, email address or path.
+Turning Claude off for this Mac deletes it at once (if that fails, Claude's
+snapshot and memory inventory uploads stay off until it is deleted, even
+when turned on again); removing a Claude account
+from Ottto drops that account folder's entries at once and stops a scan in
+progress from uploading it; logging out stops a scan in progress; uninstall
+deletes it. The context read's opt-outs above turn this off too.
 
 Codex daily usage totals: this reader is off until you turn on **Compare with
 OpenAI's reported usage** in Ottto's web Settings > Data & privacy and this Mac
@@ -478,8 +522,8 @@ With Readable labels off:
 - Tool activity keeps its call counts, with every MCP tool counted under one
   hidden name. Agent roles outside the providers' built-in set are sent as
   `custom`.
-- The MCP inventory (tool names, descriptions and input schemas) is not
-  collected, so no MCP server is started for it.
+- The MCP inventory (server and plugin names, tool names, descriptions and
+  input schemas) is not collected, so no MCP server is started for it.
 
 Workspace and repository path hashes still upload: they are the identity keys that
 group a user's sessions, and an unchanged path always gives the same hash.
@@ -500,7 +544,9 @@ and **switching accounts** stop collection and keep local data: scan indexes and
 durable state in `snapshots`, caches, context composition state, backfill state and
 upload receipts all stay. Turning a source back on resumes from that kept state and
 continues forward: data uploaded before the source was turned off stays on the
-server, so nothing already sent is sent again.
+server, so nothing already sent is sent again. One exception: turning Claude off
+(or a grant that no longer names it) deletes the Claude Code memory inventory
+record at once.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

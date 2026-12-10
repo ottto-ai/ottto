@@ -1543,6 +1543,8 @@ fn manual_agent_status_upload_posts_granted_refreshed_snapshots() {
 
 #[test]
 fn per_source_agent_status_upload_batches_two_claude_accounts() {
+    let _flags = stored_proof::isolate_for_test();
+    crate::local_resource_diagnostics::stored_proof::census(0, 0);
     let captured = Arc::new(Mutex::new(Vec::new()));
     let captured_server = captured.clone();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind agent status batch backend");
@@ -1578,6 +1580,14 @@ fn per_source_agent_status_upload_batches_two_claude_accounts() {
     let request: serde_json::Value = serde_json::from_str(body).expect("parse request body");
     let snapshots = request["snapshots"].as_array().expect("snapshot batch");
     assert_eq!(snapshots.len(), 2);
+    for row in snapshots {
+        assert_eq!(
+            row["diagnostics"],
+            serde_json::json!([{
+                "code": "stored_proof_seen", "severity": "info", "message": "coverage=1 placements=0 holds=0"
+            }])
+        );
+    }
     assert!(snapshots
         .iter()
         .all(|snapshot| snapshot["source"] == "claude_code"));
@@ -1605,6 +1615,7 @@ fn empty_agent_status_upload_is_a_noop_and_reconciliation_keeps_default_owner() 
         "custom-organization-hash",
     ));
     let collection = AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![custom_upload],
         source_health_snapshot: default_health,
         codex_scan_homes: Vec::new(),

@@ -28,9 +28,8 @@ pub(in crate::snapshots) fn claude_head_session(
     claude::Claude::decode_head(revision, head, &mut acc)?;
     Ok(acc.source_session_id)
 }
-/// Every source's Tail codec: `$s` names the source's codec type inside
-/// `$arm`. A source joins by adding its arm here, never through its
-/// `state_v2` registry flag.
+/// Codec admission for every Tail source: `$s` names its codec type inside
+/// `$arm`. Storage admission still uses the index path and stored binding.
 macro_rules! with_codec {
     ($source:expr_2021, $s:ident => $arm:expr_2021) => {
         match $source {
@@ -53,6 +52,13 @@ macro_rules! with_codec {
 /// The reduction revision `source`'s codec writes.
 pub(in crate::snapshots) fn reduction_revision(source: SnapshotSource) -> u32 {
     with_codec!(source, S => S::REDUCTION_REVISION)
+}
+
+pub(in crate::snapshots) fn retained_heap(
+    source: SnapshotSource,
+    index: &ScanIndex,
+) -> Option<serde_json::Value> {
+    with_codec!(source, S => S::retained_heap(index))
 }
 
 mod job_template;
@@ -422,6 +428,9 @@ pub(in crate::snapshots) trait TailSource {
     /// The head stores the accepted usage totals: usage is accepted while the
     /// file is read, not folded at finish.
     const USAGE_BEFORE_FINISH: bool = false;
+    fn retained_heap(_index: &ScanIndex) -> Option<serde_json::Value> {
+        None
+    }
     fn collections() -> &'static [CollectionSpec];
     /// How many elements of `collection` the accumulator holds.
     fn elements(acc: &SnapshotAccumulator, collection: Collection) -> u64;
@@ -840,7 +849,9 @@ fn read_shared_page(
 /// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
 /// later build writes for a start it counted: this build keeps a sealed
 /// start's extension and writes it back unchanged as v2, and writes v1
-/// otherwise. The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
+/// otherwise. The MCP servers roster accepts v1 and v2, which appends each
+/// row's Codex `deferred_tokens` and is written only when a row holds them.
+/// The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
 /// its source never sets is never stored (the Codex agent label and prelude on
 /// Claude).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -867,6 +878,7 @@ const FACTS: [Fact; 7] = [
 const FACT_VERSION: u64 = 1;
 const WORKSPACE_BINDING_VERSION: u64 = 2;
 const OPENING_MCP_SCHEMAS_VERSION: u64 = 2;
+const MCP_SERVER_TOKENS_VERSION: u64 = 2;
 /// A Codex prelude fact with an extension after the v1 fields: a sealed
 /// start a later build counted. This build writes it back only as it read it,
 /// so that build can roll back to this one with nothing held, re-read or
@@ -905,6 +917,9 @@ impl Fact {
             }
             Self::CodexPrelude if acc.session_start.has_sealed_codex_start() => {
                 CODEX_PRELUDE_EXTENSION_VERSION
+            }
+            Self::McpServers if acc.session_start.has_mcp_roster_tokens() => {
+                MCP_SERVER_TOKENS_VERSION
             }
             _ => FACT_VERSION,
         })?;
@@ -954,6 +969,7 @@ impl Fact {
             && !(fact == Self::Workspace && version == WORKSPACE_BINDING_VERSION)
             && !(fact == Self::OpeningSettings && version == OPENING_MCP_SCHEMAS_VERSION)
             && !(fact == Self::CodexPrelude && version == CODEX_PRELUDE_EXTENSION_VERSION)
+            && !(fact == Self::McpServers && version == MCP_SERVER_TOKENS_VERSION)
         {
             return Err(ReconstructCause::INCOMPATIBLE);
         }
@@ -987,7 +1003,9 @@ impl Fact {
                 into.session_start.take_opening_fact(&mut d, mcp_schemas)?
             }
             Self::AgentLabel => into.codex_agent_label = <Option<String> as Durable>::take(&mut d)?,
-            Self::McpServers => into.session_start.take_mcp_roster(&mut d)?,
+            Self::McpServers => into
+                .session_start
+                .take_mcp_roster(&mut d, version == MCP_SERVER_TOKENS_VERSION)?,
             Self::CodexPrelude => {
                 into.session_start.take_codex_prelude_fact(&mut d)?;
                 if version == CODEX_PRELUDE_EXTENSION_VERSION {

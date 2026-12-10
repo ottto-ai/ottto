@@ -998,7 +998,7 @@ fn published_custody_authenticates_before_damaged_progress_containment() {
         } else {
             "state_v2_fence_lost"
         }));
-        assert!(records.iter().any(|r| r["stage"] == "claude_state_v2"
+        assert!(records.iter().any(|r| r["stage"] == "state_v2"
             && r["counts"]["latest"]["hold"]
                 == if stat_error {
                     "db_unavailable"
@@ -1014,6 +1014,58 @@ fn published_custody_authenticates_before_damaged_progress_containment() {
         assert!(!kept_progress.with_extension("lock").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// [behaviour] A route's first progress load measures the lock and read as
+/// the prepare's `progress` stage and its first import and commit as
+/// `progress_import`, after that stage and never inside it. A later load of
+/// the same route has no import.
+#[test]
+fn first_progress_import_runs_after_the_progress_stage() {
+    use crate::local_resource_diagnostics::{capture, pass_ended, source_prepare, stage_memory};
+    let scratch = crate::test_scratch::ScratchDir::new("progress-import-stage");
+    let namespace = test_upload_progress().destination_namespace_hash;
+    let mut index = ScanIndex::default();
+    let index_path = crate::snapshots::e2_pipeline_scan_fixture::bind_fixture_route(
+        SnapshotSource::Codex,
+        &mut index,
+        &scratch,
+        &namespace,
+    );
+    index.save_fixture(&index_path).unwrap();
+    let progress_path = snapshot_upload_progress_path(&index_path);
+    let stages = || {
+        let (_, records) = capture(|| {
+            let _scope = stage_memory::open(SnapshotSource::Codex);
+            source_prepare(
+                "codex",
+                || {
+                    SnapshotUploadProgress::load_for_index(
+                        &index,
+                        &index_path,
+                        &progress_path,
+                        &namespace,
+                        snapshot_quarantine_witness(SnapshotSource::Codex),
+                    )
+                    .unwrap()
+                },
+                |_| false,
+            )
+        });
+        pass_ended("codex");
+        let prepare = records
+            .into_iter()
+            .find(|record| record["stage"] == "source_prepare")
+            .unwrap();
+        prepare["counts"]["stage_memory"].clone()
+    };
+    let first = stages();
+    assert_eq!(first["progress"]["intervals"], 1, "{first}");
+    assert_eq!(first["progress_import"]["intervals"], 1, "{first}");
+    assert!(first["progress_import"].get("within").is_none(), "{first}");
+    let later = stages();
+    assert_eq!(later["progress"]["intervals"], 1, "{later}");
+    assert!(later.get("progress_import").is_none(), "{later}");
 }
 
 fn test_quarantine_witness() -> SnapshotQuarantineWitness {

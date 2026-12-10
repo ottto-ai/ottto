@@ -841,7 +841,7 @@ fn each_artifact_uses_its_own_base_lock() {
     ];
     for (base, name, other_base) in cases {
         let f = fixture();
-        for source in SOURCES {
+        for source in SnapshotSource::CLAUDE_FIRST.map(SnapshotSource::api_slug) {
             for (suffix, _) in BASES {
                 write(&f.dest.join(format!("{source}{suffix}.lock")), b"");
             }
@@ -865,8 +865,9 @@ fn each_artifact_uses_its_own_base_lock() {
 /// Old orphans of dead writers for the three sources, each under its own
 /// existing base lock. Returns `(orphan, lock)` pairs.
 fn plant_three_orphans(dest: &Path) -> Vec<(PathBuf, PathBuf)> {
-    SOURCES
-        .iter()
+    SnapshotSource::CLAUDE_FIRST
+        .map(SnapshotSource::api_slug)
+        .into_iter()
         .map(|source| {
             let base = format!("{source}-scan-index-v3");
             (plant_orphan(dest, &base), dest.join(format!("{base}.lock")))

@@ -1,4 +1,5 @@
 mod job_template;
+mod source_registration;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }
@@ -7432,6 +7433,194 @@ fn claude_settings_defaults_read_model_settings_effort_for_saved_model() {
     }
 
     let _ = fs::remove_dir_all(root);
+}
+
+/// `/autocompact` saves a per-model window under `modelSettings`; the
+/// top-level `autoCompactWindow` covers every other model. Both resolve like
+/// effort: the highest file that answers wins.
+#[test]
+fn claude_settings_defaults_read_auto_compact_window_and_switch() {
+    let root = temp_dir("claude-settings-auto-compact");
+    let claude_dir = root.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create .claude");
+    let managed = root.join("managed-settings.json");
+    let paths = claude_settings_chain(&claude_dir, &managed);
+    let configured = |paths: &[(String, PathBuf)]| {
+        let ClaudeConfigDefaultsOutcome::Configured(defaults) = load_claude_defaults(paths) else {
+            panic!("expected configured Claude defaults");
+        };
+        defaults
+    };
+
+    // No auto-compact key: nothing is reported, so the app's default applies.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"model\": \"claude-opus-5-5\"}\n",
+    )
+    .expect("write settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert_eq!(defaults.auto_compact_enabled, None);
+    assert!(!defaults
+        .selector_sources
+        .keys()
+        .any(|key| key.starts_with("auto_compact")));
+
+    // A canonical key beats its alias spelling; `"auto"` and windows Claude
+    // Code rejects (under 100K, not a number) report nothing for the model.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"modelSettings\": {\"claude-opus-5-5-20261001\": {\"autoCompactWindow\": 500000}, \"claude-opus-5-5\": {\"autoCompactWindow\": 400000}, \"claude-sonnet-5-5\": {\"autoCompactWindow\": \"auto\"}, \"claude-haiku-5-5\": {\"autoCompactWindow\": 50000}, \"claude-fable-5-2\": {\"autoCompactWindow\": \"big\"}}}\n",
+    )
+    .expect("write user settings");
+    fs::write(
+        claude_dir.join("settings.local.json"),
+        "{\"modelSettings\": {\"claude-sonnet-5\": {\"autoCompactWindow\": 600000}}}\n",
+    )
+    .expect("write local settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, Some(300_000));
+    assert_eq!(
+        defaults
+            .selector_context
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("300000")
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactWindow")
+    );
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([
+            ("claude-opus-5-5".to_string(), 400_000),
+            ("claude-sonnet-5".to_string(), 600_000),
+        ])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.settings.modelSettings,claude_code.settings_local.modelSettings")
+    );
+    assert_eq!(defaults.auto_compact_enabled, Some(false));
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_enabled")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactEnabled")
+    );
+
+    // A higher file's top-level window replaces every lower per-model window.
+    fs::write(
+        &managed,
+        "{\"autoCompactWindow\": 200000, \"autoCompactEnabled\": true}\n",
+    )
+    .expect("write managed settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, Some(200_000));
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.managed_settings.autoCompactWindow")
+    );
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([
+            ("claude-opus-5-5".to_string(), 200_000),
+            ("claude-sonnet-5".to_string(), 200_000),
+            ("claude-sonnet-5-5".to_string(), 200_000),
+        ])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.managed_settings.autoCompactWindow")
+    );
+    assert_eq!(defaults.auto_compact_enabled, Some(true));
+
+    // A higher file's `"auto"` beats a lower file's number for that model, so
+    // the model is left out rather than reported with the lower number.
+    fs::remove_file(&managed).expect("remove managed settings");
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}, \"claude-sonnet-5\": {\"autoCompactWindow\": 300000}}}\n",
+    )
+    .expect("rewrite user settings");
+    fs::write(
+        claude_dir.join("settings.local.json"),
+        "{\"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": \"auto\"}}}\n",
+    )
+    .expect("rewrite local settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([("claude-sonnet-5".to_string(), 300_000)])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.settings.modelSettings")
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn codex_config_defaults_read_auto_compact_limit_and_context_window() {
+    let defaults = parse_codex_config_defaults(
+        "model_auto_compact_token_limit = 200000\nmodel_context_window = 272000\n",
+    )
+    .expect("configured Codex defaults");
+    assert_eq!(defaults.auto_compact_tokens, Some(200_000));
+    for (field, value, source) in [
+        (
+            "auto_compact_tokens",
+            "200000",
+            "codex.config.model_auto_compact_token_limit",
+        ),
+        (
+            "model_context_window",
+            "272000",
+            "codex.config.model_context_window",
+        ),
+    ] {
+        assert_eq!(
+            defaults.selector_context.get(field).map(String::as_str),
+            Some(value)
+        );
+        assert_eq!(
+            defaults.selector_sources.get(field).map(String::as_str),
+            Some(source)
+        );
+    }
+
+    // Non-positive or non-integer limits read as unset, and a profile value is
+    // not read: only the top level is in scope.
+    for raw in [
+        "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = 0\n",
+        "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = -1\n",
+        "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = \"200000\"\n",
+        "model = \"gpt-5.5\"\nprofile = \"deep\"\n[profiles.deep]\nmodel_auto_compact_token_limit = 100000\n",
+    ] {
+        let defaults = parse_codex_config_defaults(raw).expect("configured Codex defaults");
+        assert_eq!(defaults.auto_compact_tokens, None, "{raw}");
+        assert!(!defaults.selector_context.contains_key("auto_compact_tokens"));
+    }
 }
 
 #[test]
@@ -16322,7 +16511,6 @@ fn parse_codex_test_with_metadata(path: &Path, metadata: &CodexTitleMetadata) ->
         "2026-08-02T09:00:00Z",
         "fp".to_string(),
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(metadata),
         None,
         None,
@@ -18040,7 +18228,6 @@ fn parse_parentless_created_thread(
         &clock.at(3_600_000),
         "fp".to_string(),
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(&metadata),
         None,
         None,

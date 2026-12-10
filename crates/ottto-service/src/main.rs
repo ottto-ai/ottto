@@ -427,7 +427,11 @@ fn main() -> Result<()> {
                         daemon.clone(),
                     );
                 }
-                ottto_service::xpc_mach::serve_xpc_mach_service(&mach_service, daemon)?;
+                ottto_service::xpc_mach::serve_xpc_mach_service(
+                    &mach_service,
+                    daemon,
+                    _local_state,
+                )?;
             }
             #[cfg(not(target_os = "macos"))]
             {
