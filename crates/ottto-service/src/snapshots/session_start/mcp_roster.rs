@@ -537,11 +537,9 @@ impl McpRoster {
                 }
             }
             Some("response_item")
-                if classify_response_item(payload) == ResponseItem::AdditionalTools =>
+                if opening && classify_response_item(payload) == ResponseItem::AdditionalTools =>
             {
-                if opening {
-                    self.codex_full(payload);
-                }
+                self.codex_full(payload);
             }
             _ => {}
         }

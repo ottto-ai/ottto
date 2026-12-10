@@ -621,7 +621,11 @@ fn codex_namespace_sent_in_full_gets_one_full_row() {
             )
         });
         let mut state = restart_codex(&state);
-        world(&mut state, true, json!({"mcp__docs":"Read docs.", "mcp__mail":""}));
+        world(
+            &mut state,
+            true,
+            json!({"mcp__docs":"Read docs.", "mcp__mail":""}),
+        );
         close_codex(&mut state);
         additional_tools(&mut state, json!([full.clone()]));
         state
@@ -648,7 +652,9 @@ fn codex_namespace_sent_in_full_gets_one_full_row() {
         [json!({"server":"mcp__hub", "full_count":2, "full_chars":json_units(&full)})]
     );
     assert_eq!(deferred_rows, start_rows(&control));
-    assert!(deferred_rows.iter().all(|row| row.get("full_chars").is_none()));
+    assert!(deferred_rows
+        .iter()
+        .all(|row| row.get("full_chars").is_none()));
     assert_eq!(
         wire["start_chars_tools"].as_u64().unwrap(),
         control["start_chars_tools"].as_u64().unwrap() + json_units(&full)
