@@ -410,15 +410,10 @@ pub(super) fn new_source_parser(
     } else {
         OpenedInput::plain(file)
     };
-    let mut parser = OwnedJsonlParser::new_opened(
+    let mut parser = OwnedJsonlParser::open_input(
         input,
         &candidate.path,
         source,
-        match source {
-            SnapshotSource::Codex => apply_codex_line,
-            SnapshotSource::ClaudeCode => apply_claude_code_line,
-            SnapshotSource::Pi => apply_pi_line,
-        },
         (source == SnapshotSource::Codex).then_some(metadata),
     )?;
     parser.accumulator.claude_request_identity_capture = identity_capture;

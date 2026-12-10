@@ -111,8 +111,7 @@ durable_struct!(CodexPriorityTurn {
     N priority: bool,
 });
 
-/// The Codex source: a marker type, never a value.
-pub(in crate::snapshots) enum Codex {}
+pub(in crate::snapshots) use crate::snapshots::sources::codex::Codex;
 
 fn count_map(acc: &SnapshotAccumulator, map: CodexCountMap) -> &BTreeMap<String, u64> {
     match map {
@@ -173,9 +172,6 @@ fn adopt<K: Ord + crate::heap_layout_bound::HeapLayoutBound>(
 
 impl TailSource for Codex {
     const SOURCE: SnapshotSource = SnapshotSource::Codex;
-    /// 2 appends the counted requests to the trailer. A revision-1 head reads
-    /// with them unknown, and they stay unknown as that file continues.
-    const REDUCTION_REVISION: u32 = 2;
     const OLDEST_DECODED_REVISION: u32 = 1;
     /// Codex accepts usage while it reads: the trailer stores the totals.
     const USAGE_BEFORE_FINISH: bool = true;
