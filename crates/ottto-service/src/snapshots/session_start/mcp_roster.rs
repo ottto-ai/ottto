@@ -638,6 +638,10 @@ impl McpRoster {
         self.opening_tools = Some(OpeningTools::default());
     }
 
+    pub(super) fn invalidate_codex_tools(&mut self) {
+        self.opening_tools = None;
+    }
+
     pub(super) fn prove_codex_tools(
         &mut self,
         parts: [u64; super::codex_tokens::TOKEN_PARTS],

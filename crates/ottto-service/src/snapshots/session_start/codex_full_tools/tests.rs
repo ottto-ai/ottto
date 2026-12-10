@@ -41,6 +41,22 @@ type tool = (FREEFORM) => any;
 
 } // namespace local";
 
+const PARAMETERLESS: &str = r#"{
+    "type":"namespace","name":"local","description":"Tools.",
+    "tools":[{"type":"function","name":"run","description":"Run."}]
+}"#;
+
+const PARAMETERLESS_SECTION: &str = "\
+## local
+
+// Tools.
+namespace local {
+
+// Run.
+type run = () => any;
+
+} // namespace local";
+
 /// The calibrated rendering, with independent o200k_base counts on synthetic
 /// definitions, pins whitespace, one comment prefix and property order.
 #[test]
@@ -48,6 +64,7 @@ fn rendered_namespaces_match_pinned_sections_and_counts() {
     for (raw, section, tokens) in [
         (FUNCTION, FUNCTION_SECTION, 49),
         (CUSTOM, CUSTOM_SECTION, 25),
+        (PARAMETERLESS, PARAMETERLESS_SECTION, 22),
     ] {
         let mut rendered = String::new();
         serde_json::from_str::<Namespace<'_>>(raw)

@@ -1427,15 +1427,24 @@ impl SessionStartState {
         let digest = &mut self.config_digest;
         let tokens = &mut self.codex_tokens;
         let mut line_tokens = Vec::new();
+        let mut duplicate_system = false;
         parser.observe_with(row, |kind, text| {
             if codex_part(kind).is_some_and(Part::is_config) {
                 fold_digest(&mut *digest, text.as_bytes());
             }
             if let CodexStartTokens::Open(open) = tokens {
+                // The existing meter coalesces identical System copies. A
+                // whole-request proof cannot use the coalesced text as input.
+                duplicate_system |= kind == BlockKind::BaseInstructions
+                    && !open.input_closed
+                    && open.logged.is_some();
                 count_codex_block(open, kind, text, lines, &mut line_tokens);
             }
         });
         if let Some(roster) = &mut self.mcp_roster {
+            if duplicate_system {
+                roster.invalidate_codex_tools();
+            }
             for (row, tokens) in line_tokens {
                 roster.set_line_tokens(row, tokens);
             }
@@ -1753,7 +1762,7 @@ impl SessionStartState {
         if let (Some(roster), codex_tokens::Outcome::Group(parts), Some(first_turn)) =
             (&mut self.mcp_roster, sealed.outcome, first_turn)
         {
-            if !open.meter_failed && open.logged_copies <= 1 {
+            if !open.meter_failed {
                 roster.prove_codex_tools(
                     parts,
                     sealed.system_source == codex_tokens::SystemSource::Metadata,

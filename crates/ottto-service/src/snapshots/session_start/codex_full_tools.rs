@@ -176,7 +176,7 @@ impl Tool<'_> {
                 render_type(out, serde_json::from_str(schema.get()).ok()?, "", 0)?;
                 writeln!(out, ") => any;\n").ok()
             }
-            (ToolKind::Function, _, None, None) => writeln!(out, "type {name} = () => any;").ok(),
+            (ToolKind::Function, _, None, None) => writeln!(out, "type {name} = () => any;\n").ok(),
             (ToolKind::Custom, None, None, Some(_)) => {
                 writeln!(out, "type {name} = (FREEFORM) => any;\n").ok()
             }
