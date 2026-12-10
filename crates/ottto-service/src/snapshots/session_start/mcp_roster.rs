@@ -99,6 +99,17 @@ impl Metrics {
         self.deferred_tokens.is_some() || self.deferred_chars.unwrap_or(0) == 0
     }
 
+    /// Counts outside the receiver's exact integer and row bounds are unknown.
+    fn validate_full_tokens(&mut self) {
+        self.full_tokens = self.full_tokens.filter(|&tokens| {
+            tokens <= i32::MAX as u64
+                && (tokens == 0 || self.full_count.unwrap_or(0) > 0)
+                && self
+                    .full_chars
+                    .is_some_and(|chars| tokens <= chars.saturating_mul(3))
+        });
+    }
+
     fn score(&self) -> (u64, u64) {
         (
             self.full_chars
@@ -596,16 +607,19 @@ impl McpRoster {
             self.opening_tools = None;
             return;
         };
-        let has_mcp = namespaces.iter().any(|namespace| {
-            str_at(namespace, "type") == Some("namespace")
-                && str_at(namespace, "name").is_some_and(|name| name.starts_with("mcp__"))
-        });
+        let mcp_count = namespaces
+            .iter()
+            .filter(|namespace| {
+                str_at(namespace, "type") == Some("namespace")
+                    && str_at(namespace, "name").is_some_and(|name| name.starts_with("mcp__"))
+            })
+            .count();
         let counts = self
             .opening_tools
             .as_mut()
-            .filter(|_| has_mcp)
-            .and_then(|tools| tools.count(raw?, namespaces.len()));
-        if self.opening_tools.is_some() && has_mcp && counts.is_none() {
+            .filter(|_| mcp_count > 0)
+            .and_then(|tools| tools.count(raw?, namespaces.len(), mcp_count));
+        if self.opening_tools.is_some() && mcp_count > 0 && counts.is_none() {
             crate::local_resource_diagnostics::pass_outcomes(|counts| {
                 counts.codex_mcp_full_tokens_unavailable += 1;
             });
@@ -871,6 +885,7 @@ impl McpRoster {
             if !full_tokens_proven || mcp_names_tokens.is_none() {
                 metrics.full_tokens = None;
             }
+            metrics.validate_full_tokens();
             if mcp_names_tokens.is_none() || metrics.deferred_chars.unwrap_or(0) == 0 {
                 metrics.deferred_tokens = None;
             }
@@ -950,6 +965,8 @@ impl LocalRosterRows {
             add_to(&mut other.servers, 1);
             other.metrics.add(&row.metrics);
         }
+        unnamed.metrics.validate_full_tokens();
+        other.metrics.validate_full_tokens();
         named.extend(
             [unnamed, other]
                 .into_iter()
@@ -1361,6 +1378,48 @@ mod tests {
                 ..Metrics::default()
             },
         }
+    }
+
+    /// [format] Mirror the receiver's row-level full-token admission cases.
+    #[test]
+    fn full_token_wire_values_fit_the_receiver_contract() {
+        let cases: Value =
+            serde_json::from_str(include_str!("fixtures/mcp-start-full-tokens-receiver.json"))
+                .unwrap();
+        for case in cases.as_array().unwrap() {
+            let mut metrics = Metrics {
+                full_count: case["full_count"].as_u64(),
+                full_chars: case["full_chars"].as_u64(),
+                full_tokens: case["full_tokens"].as_u64(),
+                ..Metrics::default()
+            };
+            metrics.validate_full_tokens();
+            assert_eq!(
+                metrics.full_tokens,
+                case["kept"].as_u64(),
+                "{}",
+                case["case"]
+            );
+        }
+        // Each hidden row fits on its own, but the combined row is too large.
+        let rows = LocalRosterRows {
+            rows: (0..2)
+                .map(|n| LocalRow {
+                    name: format!("unsafe/name{n}"),
+                    metrics: Metrics {
+                        full_count: Some(1),
+                        full_chars: Some(1_000_000_000),
+                        full_tokens: Some(1_500_000_000),
+                        ..Metrics::default()
+                    },
+                })
+                .collect(),
+            complete: false,
+        }
+        .into_wire();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].servers, Some(2));
+        assert_eq!(rows[0].metrics.full_tokens, None);
     }
 
     /// [format] The full count is wire-only enrichment. A reader of the

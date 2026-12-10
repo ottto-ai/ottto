@@ -378,8 +378,12 @@ deferred block that lie wholly inside the row's namespace line (the line
 across a line edge is in no row. A Codex full row can also carry
 `full_tokens` when the rendered request-1 tools, metered text parts and
 framing exactly reconcile with the paired input usage. The renderer keeps
-the transcript's property order and accepts only the supported schema forms.
-Both tool evidence and its whole-input proof must be observed in the same
+the transcript's property order and adds five tokens to the first MCP
+namespace in list order. A split across several MCP namespaces requires
+calibrated schema forms in every namespace. A sole MCP namespace can try a
+rendering outside those forms. Its count must still match exactly, and each
+builtin section must use calibrated forms. The row and grouped counts must
+fit the receiver's signed integer range. Both tool evidence and its whole-input proof must be observed in the same
 read. A restored checkpoint can still supply the ordinary roster fields.
 Local source-pass diagnostics count unavailable renderings, exact matches,
 and drift without logging tool definitions. A Full re-read whose meter fails and that
