@@ -319,6 +319,12 @@ fn catalog_note(hash: u64, row: usize, name: &str) {
     });
 }
 
+/// Whether a catalog replay is capturing on this thread (never during a
+/// scan).
+fn catalog_active() -> bool {
+    CATALOG_SINK.with(|sink| sink.borrow().is_some())
+}
+
 fn catalog_unresolved(hash: u64) {
     CATALOG_SINK.with(|sink| {
         if let Some(sink) = sink.borrow_mut().as_mut() {
@@ -358,7 +364,7 @@ pub(crate) enum CatalogSkip {
     Unresolved,
 }
 
-/// Longest catalog server label and tool segment, in characters.
+/// Longest catalog server label, in characters.
 const MAX_CATALOG_LABEL_CHARS: usize = MAX_LABEL_CHARS;
 /// Longest full tool name the receiver stores, in characters.
 const MAX_CATALOG_NAME_CHARS: usize = 512;
@@ -369,10 +375,11 @@ fn catalog_server_named(label: &str) -> bool {
         && is_named(label)
 }
 
+/// The receiver's full-name rule: at most 512 characters, with a readable
+/// tool segment.
 fn catalog_name_named(name: &str) -> bool {
-    split_mcp_name(name)
-        .is_some_and(|(_, tool)| tool.chars().count() <= MAX_CATALOG_LABEL_CHARS && is_named(tool))
-        && name.chars().count() <= MAX_CATALOG_NAME_CHARS
+    name.chars().count() <= MAX_CATALOG_NAME_CHARS
+        && split_mcp_name(name).is_some_and(|(_, tool)| is_named(tool))
 }
 
 fn add_to(value: &mut Option<u64>, n: u64) {
@@ -574,8 +581,10 @@ impl McpRoster {
         };
         if !measured {
             // The counts keep these names; the catalog withholds their rows.
-            for entry in &staged.names {
-                catalog_unresolved(entry.hash);
+            if catalog_active() {
+                for entry in &staged.names {
+                    catalog_unresolved(entry.hash);
+                }
             }
             return;
         }

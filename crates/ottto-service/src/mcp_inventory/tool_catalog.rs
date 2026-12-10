@@ -132,6 +132,9 @@ impl Owner {
 struct Pending {
     list: CatalogList,
     first_seen_nanos: i128,
+    /// No body the receiver takes can hold it: kept and counted each tick,
+    /// never posted again.
+    too_large: bool,
 }
 
 type OwnerKey = (PathBuf, &'static str);
@@ -337,9 +340,13 @@ fn observe(
         return None;
     }
     let hint_open = hint_open(hint);
-    let local_open = local_open(seen.support_dir, seen.source, seen.device);
     let key = owner_key(seen.support_dir, seen.source);
     let path = record_path(seen.support_dir, seen.source);
+    if !hint_open && closed_and_idle(&key, issued_at) && !path.exists() {
+        // Nothing held and nothing on disk: only the hint's order is kept.
+        return None;
+    }
+    let local_open = hint_open && local_open(seen.support_dir, seen.source, seen.device);
     let identity = sha256_hex(seen.identity.as_bytes());
     crate::snapshot_sync::with_source_erasure_turn(|| {
         with_owner(&key, |owner| {
@@ -384,6 +391,18 @@ fn observe(
             establish(owner, &path, hint, now, epoch, identity)?;
             owner.permit(&key)
         })
+    })
+}
+
+/// A closed hint where nothing is held: records its issue time (so an older
+/// On in flight is dropped) and reports idle, without the erasure turn.
+fn closed_and_idle(key: &OwnerKey, issued_at: SystemTime) -> bool {
+    with_owner(key, |owner| {
+        let idle = owner.consent.is_none() && !owner.revoked && owner.pending.is_empty();
+        if idle && !owner.fenced && owner.applied_issued_at.is_none_or(|last| issued_at >= last) {
+            owner.applied_issued_at = Some(issued_at);
+        }
+        idle
     })
 }
 
@@ -457,26 +476,29 @@ pub(crate) fn stop_locked(support_dir: &Path, source: SnapshotSource) {
 /// Logout, kill switch (`forget` false: the record stays) or forgetting
 /// this Mac (`forget` true: the record goes).
 pub(crate) fn stop(support_dir: &Path, forget: bool) {
+    let source = SnapshotSource::ClaudeCode;
+    let key = owner_key(support_dir, source);
+    let path = record_path(support_dir, source);
+    if !forget {
+        // Memory only: no file changes, so no erasure turn.
+        with_owner(&key, |owner| owner.stop(&path, false));
+        return;
+    }
     crate::snapshot_sync::with_source_erasure_turn(|| {
-        let source = SnapshotSource::ClaudeCode;
-        with_owner(&owner_key(support_dir, source), |owner| {
-            owner.stop(&record_path(support_dir, source), forget)
-        });
+        with_owner(&key, |owner| owner.stop(&path, true));
     });
 }
 
 /// Uninstall: no later write or send in this process.
 pub(crate) fn fence_for_uninstall(support_dir: &Path) {
-    crate::snapshot_sync::with_source_erasure_turn(|| {
-        with_owner(
-            &owner_key(support_dir, SnapshotSource::ClaudeCode),
-            |owner| {
-                owner.end_permits();
-                owner.consent = None;
-                owner.fenced = true;
-            },
-        );
-    });
+    with_owner(
+        &owner_key(support_dir, SnapshotSource::ClaudeCode),
+        |owner| {
+            owner.end_permits();
+            owner.consent = None;
+            owner.fenced = true;
+        },
+    );
 }
 
 /// What one tick did; counts only (logged as `mcp_tool_catalog_metrics`).
@@ -843,6 +865,7 @@ fn read_one(
                     Pending {
                         list,
                         first_seen_nanos: start,
+                        too_large: false,
                     },
                 );
             }
@@ -876,9 +899,15 @@ fn body(lists: &[Value]) -> Result<Vec<u8>> {
 /// and settled.
 fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mut Outcome) {
     let lists: Vec<(String, Value)> = with_owner(&permit.key, |owner| {
+        outcome.too_large += owner
+            .pending
+            .values()
+            .filter(|pending| pending.too_large)
+            .count() as u64;
         owner
             .pending
             .iter()
+            .filter(|(_, pending)| !pending.too_large)
             .filter_map(|(hash, pending)| Some((hash.clone(), list_json(hash, pending)?)))
             .collect()
     });
@@ -953,12 +982,15 @@ fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mu
     }
 }
 
-/// A list the receiver cannot take in one body: dropped, counted.
+/// A list the receiver cannot take in one body: kept in memory and counted,
+/// not posted again.
 fn withhold(permit: &Permit, hash: &str, outcome: &mut Outcome) {
     outcome.too_large += 1;
     with_owner(&permit.key, |owner| {
         if permit.valid_in(owner) {
-            owner.pending.remove(hash);
+            if let Some(pending) = owner.pending.get_mut(hash) {
+                pending.too_large = true;
+            }
         }
     });
 }

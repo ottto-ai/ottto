@@ -2426,7 +2426,9 @@ fn harvest_source(
                 };
                 let outcome =
                     tool_catalog::run_tick(client, &relay_token, &seen, home, &hint, issued_at);
-                eprintln!("mcp_tool_catalog_metrics {outcome}");
+                if outcome.status != "no_permit" {
+                    eprintln!("mcp_tool_catalog_metrics {outcome}");
+                }
             }
             if !hint.mcp_inventory_harvest_enabled {
                 write_org_disabled_marker(&marker, &identity);

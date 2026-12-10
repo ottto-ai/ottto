@@ -56,7 +56,8 @@ pub(crate) enum CatalogOpening {
         start_nanos: i128,
         lists: Vec<Result<CatalogList, CatalogSkip>>,
     },
-    /// No first response within the file's length at open.
+    /// No first response within the file's length at open, or a first
+    /// response without usage.
     Unclosed,
     /// An owned record in the opening other than Claude Code's bookkeeping
     /// has no time, or none has one.
@@ -125,7 +126,8 @@ pub(crate) fn replay_claude_opening(
             if parser.accumulator.claude_response_sequence >= 1 {
                 return Ok(Some(true));
             }
-            if matches!(step, JsonlReaderStep::Complete(_)) {
+            // A response without usage ends the opening too: never read on.
+            if region.responded || matches!(step, JsonlReaderStep::Complete(_)) {
                 return Ok(Some(false));
             }
         }
@@ -164,6 +166,8 @@ struct Region {
     /// An owned record more than the slack older than the file's birth, or
     /// a first request that continues an earlier one.
     copied: bool,
+    /// An assistant record was seen.
+    responded: bool,
 }
 
 impl Region {
@@ -203,6 +207,7 @@ impl Region {
             .find_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
             .and_then(rfc3339_unix_nanos);
         let kind = value.get("type").and_then(Value::as_str);
+        self.responded |= kind == Some("assistant");
         // A first request that continues an earlier one: history was copied.
         if kind == Some("api-request") && value.get("base").is_some() {
             self.copied = true;

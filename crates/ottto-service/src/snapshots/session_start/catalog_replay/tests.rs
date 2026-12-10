@@ -275,6 +275,19 @@ fn replay_refuses_unowned_undated_early_and_unclosed_openings() {
         case("unclosed", unclosed, false, 0),
         Some(CatalogOpening::Unclosed)
     );
+    let mut no_usage = opening_lines();
+    no_usage[6] = json!({"type": "assistant", "requestId": "r1", "message": {"id": "m1",
+        "role": "assistant", "model": "claude-fable-5-1",
+        "content": [{"type": "text", "text": "error"}]}});
+    no_usage.extend((0..50).map(|_| user()));
+    let path = dir.join("no-usage.jsonl");
+    write(&path, no_usage, false);
+    let (outcome, read) = replay_claude_opening(&path, &ANY_BIRTH, 0, &|| true).unwrap();
+    assert_eq!(outcome, CatalogOpening::Unclosed);
+    assert!(
+        read < std::fs::metadata(&path).unwrap().len(),
+        "a response without usage ends the read"
+    );
     let fragment: Vec<Value> = opening_lines().into_iter().take(7).collect();
     assert_eq!(
         case("fragment", fragment, true, 0),
@@ -290,8 +303,9 @@ fn replay_refuses_unowned_undated_early_and_unclosed_openings() {
     );
 }
 
-/// [regress] A saturated roster sends nothing; an unreadable label or an
-/// over-long tool name keeps only that row's list back.
+/// [regress] A saturated roster sends nothing; an unreadable label or a
+/// full name over the receiver's 512 characters keeps only that row's list
+/// back; a long tool segment within it is sent.
 #[test]
 fn replay_withholds_saturated_unnamed_and_long_rows() {
     let dir = crate::test_scratch::ScratchDir::new("catalog-replay-withhold");
@@ -325,7 +339,7 @@ fn replay_withholds_saturated_unnamed_and_long_rows() {
         lists(replay(&path, &ANY_BIRTH, 0)),
         vec![
             Err(CatalogSkip::Unnamed),
-            Err(CatalogSkip::Withheld),
+            list("docs", &["mcp__docs__fetch", long.as_str()]),
             list("ok", &["mcp__ok__y"]),
             Err(CatalogSkip::Withheld),
         ]

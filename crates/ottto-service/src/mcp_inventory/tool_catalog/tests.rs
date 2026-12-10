@@ -229,6 +229,7 @@ fn wire_body_matches_the_receivers_shape() {
             deferred_chars: 46,
         },
         first_seen_nanos: 1_765_274_400_000_000_001,
+        too_large: false,
     };
     let hash = list_hash(&pending.list.server_name, &pending.list.tool_names);
     let body: Value =
