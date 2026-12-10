@@ -1994,7 +1994,7 @@ pub(in crate::control) fn auth_reset(
         // and writes nothing more.
         crate::context_footprint::end_memory_inventory_passes(&default_support_dir());
         // The MCP tool-name catalog's consent ends; forgetting this Mac
-        // also deletes its sent hashes.
+        // also deletes its whole record, refused hashes included.
         crate::mcp_inventory::stop_tool_catalog(&default_support_dir(), forget_installation)
             .or_state_poisoned()?;
         let retain_active = seed_owner_snapshot_history_for_logout()?;

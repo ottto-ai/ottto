@@ -518,10 +518,12 @@ fn stale_hint_grants_no_permit() {
         &hint(1, false, true),
         now,
     );
-    assert!(h.record().is_none());
+    // Nothing was accepted, so the closed gate has no hashes to delete.
+    let held = h.record();
+    assert!(held.as_ref().is_none_or(|record| record.sent.is_empty()));
     let earlier = now - Duration::from_secs(1);
     assert!(observe(&seen, &on, earlier, now, Mode::Establish).is_none());
-    assert!(h.record().is_none(), "the older On does not reopen");
+    assert_eq!(h.record(), held, "the older On does not reopen");
     stop(&support, false).unwrap();
     let seen = Seen {
         authority: authority(&support),
