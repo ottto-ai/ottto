@@ -895,12 +895,13 @@ fn install_staged_account_switch(
         {
             return Err(LocalApiError::StatePoisoned);
         }
-        write_and_verify_pending_claim_commit(pending, candidate_secret)?;
-        // The MCP tool-name catalog's consent ends with the old account.
+        // The MCP tool-name catalog's consent ends with the old account,
+        // before any credential is written.
         let _ = crate::mcp_inventory::begin_tool_catalog_credential_change(
             &default_support_dir(),
             false,
         );
+        write_and_verify_pending_claim_commit(pending, candidate_secret)?;
         let response = daemon.install_switched_account(
             staged.new_account.clone(),
             staged.setup_run_id.clone(),
@@ -921,6 +922,10 @@ fn install_staged_account_switch(
     }
     let _binding_lock = lock_setup_run_binding();
     identity_reservation.validate_locked()?;
+    // The MCP tool-name catalog's consent ends with the old account, before
+    // any credential is reset.
+    let _ =
+        crate::mcp_inventory::begin_tool_catalog_credential_change(&default_support_dir(), false);
     reset_local_account_files_locked(Some(identity_reservation))?;
     let _ = KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT).delete();
     let _ = KeychainSecretStore::new(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT).delete();
@@ -961,9 +966,6 @@ fn install_staged_account_switch(
         (None, None, None) => false,
         _ => return Err(LocalApiError::StatePoisoned),
     };
-    // The MCP tool-name catalog's consent ends with the old account.
-    let _ =
-        crate::mcp_inventory::begin_tool_catalog_credential_change(&default_support_dir(), false);
     let response = daemon.install_switched_account(
         staged.new_account.clone(),
         staged.setup_run_id.clone(),

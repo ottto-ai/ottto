@@ -426,11 +426,13 @@ more only if the Ottto server resets its list store. A list goes once per server
 was lost may be sent again, and the server keeps one copy. Locally it keeps only
 fingerprints of the lists the server accepted or refused. Turning either setting
 off deletes the accepted ones and keeps the refused ones, so a refused list is
-not offered again to the same server while its list store is unchanged, until
-you forget this Mac. Turning either setting off, or the Claude source, stops it
-at the daemon's next check of the server's settings (usually within about five
-minutes; a long scan or a backoff after errors can delay it); a setting turned
-off and on again between two checks is not noticed.
+not offered again over the same connection while the server's list store is
+unchanged; forgetting this Mac, or connecting it to another account or server,
+clears them. Pausing Claude on this Mac stops it at once, after any upload
+already under way. Turning either setting off stops it at the daemon's next
+check of the server's settings (usually within about five minutes; a long scan
+or a backoff after errors can delay it); a setting turned off and on again
+between two checks is not noticed.
 
 Claude Code context read: while Claude is on for this Mac and unless the server
 has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
