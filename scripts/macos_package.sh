@@ -333,23 +333,54 @@ if [[ ! "$MAC_APP_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || \
   echo "macOS app root must be a tracked directory at the app source commit" >&2
   exit 2
 fi
-COMPANION_ENTITLEMENTS_SOURCE="$MAC_APP_SOURCE_PATH/Companion.entitlements.plist"
-# Bind the signed plist to the verified private commit, not the index.
-COMPANION_ENTITLEMENTS_BLOB="$(mac_app_git rev-parse --verify --quiet "HEAD:$COMPANION_ENTITLEMENTS_SOURCE" || true)"
-if [[ -z "$COMPANION_ENTITLEMENTS_BLOB" || ! -f "$MAC_APP_GIT_ROOT/$COMPANION_ENTITLEMENTS_SOURCE" ]] || \
-  [[ "$(mac_app_git hash-object -- "$COMPANION_ENTITLEMENTS_SOURCE")" != "$COMPANION_ENTITLEMENTS_BLOB" ]]; then
-  echo "Companion entitlements plist must match the private app source commit" >&2
-  exit 2
-fi
-# Tools read the committed plist from a neutral temporary folder, never from
-# the app checkout's path.
+# Tools read the committed signing inputs from a neutral temporary folder,
+# never from the app checkout's path.
 ENTITLEMENTS_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 COMPANION_ENTITLEMENTS_DIR="$(mktemp -d "${ENTITLEMENTS_BASE%/}/ottto-entitlements.XXXXXX")"
 trap 'rm -rf "$COMPANION_ENTITLEMENTS_DIR"' EXIT
+# companion_signing_input <file under the app root> <copy>: copies the blob of
+# a Companion signing input at the verified private commit (not the index),
+# and fails when it is missing or the checkout's file differs from it.
+companion_signing_input() {
+  local source="$MAC_APP_SOURCE_PATH/$1"
+  local blob
+  blob="$(mac_app_git rev-parse --verify --quiet "HEAD:$source" || true)"
+  if [[ -z "$blob" || ! -f "$MAC_APP_GIT_ROOT/$source" ]] || \
+    [[ "$(mac_app_git hash-object -- "$source")" != "$blob" ]]; then
+    return 1
+  fi
+  mac_app_git cat-file blob "$blob" > "$2"
+}
 COMPANION_ENTITLEMENTS="$COMPANION_ENTITLEMENTS_DIR/Companion.entitlements.plist"
-mac_app_git cat-file blob "$COMPANION_ENTITLEMENTS_BLOB" > "$COMPANION_ENTITLEMENTS"
+if ! companion_signing_input Companion.entitlements.plist "$COMPANION_ENTITLEMENTS"; then
+  echo "Companion entitlements plist must match the private app source commit" >&2
+  exit 2
+fi
 if ! ottto_macos_check_companion_entitlements "$COMPANION_ENTITLEMENTS"; then
   exit 2
+fi
+# Developer ID signing uses the release plist and embeds the Companion's
+# Developer ID provisioning profile. Without that profile the restricted
+# entitlements would stop the app from launching, so a missing or wrong
+# profile stops the build here; it never falls back to the ad-hoc plist.
+COMPANION_PROFILE=""
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  COMPANION_ENTITLEMENTS="$COMPANION_ENTITLEMENTS_DIR/$OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE"
+  if ! companion_signing_input "$OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE" "$COMPANION_ENTITLEMENTS"; then
+    echo "Developer ID signing needs $OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE committed in the app source; refusing to sign with the ad-hoc plist instead" >&2
+    exit 2
+  fi
+  if ! ottto_macos_check_companion_release_entitlements "$COMPANION_ENTITLEMENTS"; then
+    exit 2
+  fi
+  COMPANION_PROFILE="$COMPANION_ENTITLEMENTS_DIR/embedded.provisionprofile"
+  if ! companion_signing_input "$OTTTO_MACOS_COMPANION_PROFILE_FILE" "$COMPANION_PROFILE"; then
+    echo "Developer ID signing needs the Companion provisioning profile $OTTTO_MACOS_COMPANION_PROFILE_FILE committed in the app source; without it the signed app could not launch. Refusing to sign." >&2
+    exit 2
+  fi
+  if ! ottto_macos_check_companion_profile "$COMPANION_PROFILE"; then
+    exit 2
+  fi
 fi
 BUNDLE_VERSION="$(ottto_sparkle_bundle_version "$VERSION")"
 MIN_PROTOCOL_VERSION="${OTTTO_MIN_PROTOCOL_VERSION:-$(sed -n 's/.*PROTOCOL_VERSION: u16 = \([0-9][0-9]*\).*/\1/p' "$ROOT/crates/ottto-protocol/src/lib.rs" | head -n1)}"
@@ -680,6 +711,14 @@ if [[ "$PACKAGE_STAGE" == "prepare" ]]; then
   echo "Prepared the unsigned app and binaries; sign them with --stage finish after the privacy gate"
   exit 0
 fi
+# The profile is in place before the Companion executable is signed, so the
+# bundle seal covers it.
+if [[ -n "$COMPANION_PROFILE" ]]; then
+  install -m 0644 "$COMPANION_PROFILE" "$APP_CONTENTS/embedded.provisionprofile"
+elif [[ -e "$APP_CONTENTS/embedded.provisionprofile" ]]; then
+  echo "An ad-hoc signed Ottto.app must not carry a provisioning profile" >&2
+  exit 1
+fi
 sign_code "$APP_HELPERS/ottto"
 sign_code "$APP_HELPERS/ottto-service"
 sign_companion "$APP_MACOS/Ottto"
@@ -690,10 +729,23 @@ sign_companion "$APP_BUNDLE"
 # codesign created _CodeSignature under the build umask; set the shipped modes
 # again (modes are not part of the seal, and the gate's record was already checked).
 ottto_release_normalize_modes "$APP_BUNDLE"
-expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
-if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
-  echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
-  exit 1
+if [[ -n "$COMPANION_PROFILE" ]]; then
+  # Before notarization: the release entitlements, the committed profile, the
+  # certificate that actually signed the app listed in it, empty helpers.
+  if ! ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"; then
+    exit 1
+  fi
+  if command -v syspolicy_check >/dev/null 2>&1 &&
+    ! syspolicy_check notary-submission "$APP_BUNDLE" >/dev/null 2>&1; then
+    echo "syspolicy_check notary-submission refused the signed Ottto.app" >&2
+    exit 1
+  fi
+else
+  expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
+  if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
+    echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
+    exit 1
+  fi
 fi
 for helper in "$APP_HELPERS/ottto" "$APP_HELPERS/ottto-service" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"; do
   if [[ "$(ottto_macos_signed_entitlement_keys "$helper")" != "[]" ]]; then
