@@ -132,11 +132,6 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    /// Remove retired Ottto login items and LaunchAgents.
-    CleanupLegacy {
-        #[arg(long)]
-        json: bool,
-    },
     InstallPlan {
         #[arg(long)]
         executable: PathBuf,
@@ -516,13 +511,6 @@ fn handle_service_command(command: ServiceCommand) -> Result<()> {
     let home = home_dir()?;
     let (executable, write, execute, json, migrate_owner, companion_code_requirement) =
         match command {
-            ServiceCommand::CleanupLegacy { json } => {
-                let report = ottto_service::legacy_service::cleanup_legacy_services(&home);
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                }
-                return Ok(());
-            }
             ServiceCommand::StepAsideCheck { app, json } => {
                 let report = ottto_service::homebrew_step_aside::release_check(&app);
                 if json {
@@ -576,7 +564,7 @@ fn handle_service_command(command: ServiceCommand) -> Result<()> {
     let plan = if write {
         #[cfg(unix)]
         {
-            service_bootstrap::install(&home, &config, &plist_path, migrate_owner, execute)?
+            service_bootstrap::install(&config, &plist_path, migrate_owner, execute)?
         }
         #[cfg(not(unix))]
         anyhow::bail!("LaunchAgent installation requires Unix");
@@ -599,8 +587,7 @@ fn handle_service_command(command: ServiceCommand) -> Result<()> {
 impl ServiceCommand {
     fn json_enabled(&self) -> bool {
         match self {
-            ServiceCommand::CleanupLegacy { json }
-            | ServiceCommand::InstallPlan { json, .. }
+            ServiceCommand::InstallPlan { json, .. }
             | ServiceCommand::WriteLaunchAgent { json, .. }
             | ServiceCommand::Bootstrap { json, .. }
             | ServiceCommand::StepAsideCheck { json, .. } => *json,
@@ -646,7 +633,6 @@ fn hold_local_state_or_exit() -> &'static ottto_service::locked_state_dir::Locke
 /// snapshot worker can start a save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupStep {
-    CleanupLegacyServices,
     RecoverPendingDeviceCredential,
     RecoverClaudeBrowserAuth,
     RecoverCodexSignIn,
@@ -655,7 +641,6 @@ enum StartupStep {
 
 fn startup_steps(sweep_local_state: bool) -> Vec<StartupStep> {
     let mut steps = vec![
-        StartupStep::CleanupLegacyServices,
         StartupStep::RecoverPendingDeviceCredential,
         StartupStep::RecoverClaudeBrowserAuth,
         StartupStep::RecoverCodexSignIn,
@@ -668,7 +653,6 @@ fn startup_steps(sweep_local_state: bool) -> Vec<StartupStep> {
 
 fn run_startup_step(step: StartupStep) {
     match step {
-        StartupStep::CleanupLegacyServices => cleanup_legacy_services_at_startup(),
         StartupStep::RecoverPendingDeviceCredential => {
             if ottto_service::control::recover_pending_device_credential_at_startup().is_err() {
                 eprintln!("pending relay credential recovery deferred");
@@ -696,21 +680,6 @@ fn prepare_to_serve(sweep_local_state: bool) {
         run_startup_step(step);
     }
 }
-
-#[cfg(target_os = "macos")]
-fn cleanup_legacy_services_at_startup() {
-    match home_dir() {
-        Ok(home) => {
-            ottto_service::legacy_service::cleanup_legacy_services(&home);
-        }
-        Err(error) => {
-            eprintln!("legacy_service_cleanup unavailable: {error}");
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn cleanup_legacy_services_at_startup() {}
 
 fn start_builtin_relays(daemon: &LocalDaemon) {
     match ottto_service::control::reconcile_codex_source_off_at_startup() {
@@ -1128,7 +1097,6 @@ mod tests {
     #[test]
     fn local_state_sweep_runs_last_in_startup_and_only_without_once() {
         let recovery = [
-            StartupStep::CleanupLegacyServices,
             StartupStep::RecoverPendingDeviceCredential,
             StartupStep::RecoverClaudeBrowserAuth,
             StartupStep::RecoverCodexSignIn,
