@@ -186,6 +186,31 @@ printf 'not a plist' >"$TMP_DIR/garbage-profile.plist"
 if profile_check "$TMP_DIR/garbage-profile.plist" 2>/dev/null; then
   fail "the profile check must reject an undecodable profile"
 fi
+# [behaviour] A failed check prints its fixed reason codes on standard output,
+# joined by "+", for the release status line; a good profile prints nothing.
+write_profile "$TMP_DIR/two-faults.plist" \
+  'profile["TeamIdentifier"] = ["ZZZZZZZZZZ"]; profile["DeveloperCertificates"] = [b"other-certificate"]'
+[[ "$(profile_check "$TMP_DIR/two-faults.plist" --leaf-sha256 "$LEAF_SHA" 2>/dev/null || true)" == "team+certificate-not-listed" ]] ||
+  fail "the profile check must print its reason codes"
+[[ "$(profile_check "$TMP_DIR/garbage-profile.plist" 2>/dev/null || true)" == "not-a-property-list" ]] ||
+  fail "the profile check must print a reason code for an undecodable profile"
+[[ -z "$(profile_check "$TMP_DIR/profile.plist" --leaf-sha256 "$LEAF_SHA")" ]] ||
+  fail "a good profile must print no reason code"
+
+# [behaviour] Status lines hold fixed tokens only: a value that is not a plain
+# token is replaced, never printed, and the line goes to OTTTO_STATUS_FD.
+[[ "$(ottto_release_status signed-entitlements pass 2>&1)" == "check: name=signed-entitlements result=pass" ]] ||
+  fail "a status line must name the check and its result"
+[[ "$(OTTTO_STATUS_FD=9 ottto_release_status packaged-app-launch fail crash_report exit-137 9>&1 2>/dev/null)" == \
+  "check: name=packaged-app-launch result=fail reason=crash_report detail=exit-137" ]] ||
+  fail "a status line must go to OTTTO_STATUS_FD with its reason and detail"
+[[ "$(ottto_release_status "A Name" pass "/private/path" "host name" 2>&1)" == \
+  "check: name=unnamed-check result=pass reason=unprintable detail=unprintable" ]] ||
+  fail "a status line must never print a value that is not a plain token"
+[[ "$(ottto_release_status some-check maybe 2>&1)" == "check: name=some-check result=fail reason=invalid-result" ]] ||
+  fail "a status line must reject an unknown result"
+[[ "$(OTTTO_STATUS_FD=7 ottto_release_status some-check pass 2>&1 7>&-)" == "check: name=some-check result=pass" ]] ||
+  fail "a closed status descriptor must fall back to standard error"
 
 # The release wrapper must refuse unauthenticated inputs even when their
 # payload is a valid profile. Exercise the native verifier with no fixtures.
@@ -269,7 +294,14 @@ signed_check() {
 # The wrappers check expiry against the real clock: give the fixture 18 years from now.
 write_profile "$TMP_DIR/profile.plist" \
   'profile["ExpirationDate"] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(days=6570)'
-signed_check "$TMP_DIR/committed.provisionprofile" || fail "a correctly signed release app must pass"
+signed_check "$TMP_DIR/committed.provisionprofile" 2>"$TMP_DIR/signed-pass.err" ||
+  fail "a correctly signed release app must pass"
+# [behaviour] The signed app check reports its five checks, in order.
+[[ "$(grep '^check: ' "$TMP_DIR/signed-pass.err")" == "check: name=signed-entitlements result=pass
+check: name=embedded-profile result=pass
+check: name=signing-certificate result=pass
+check: name=profile-authorizes-signing result=pass
+check: name=helper-entitlements result=pass" ]] || fail "the signed app check must report each of its checks: $(cat "$TMP_DIR/signed-pass.err")"
 PATH="$FAKE_BIN:$PATH" FIXTURE_DECODED_PROFILE="$TMP_DIR/profile.plist" \
   ottto_macos_check_companion_profile "$fake_app/Contents/embedded.provisionprofile" ||
   fail "the profile wrapper must accept a good profile"
@@ -283,11 +315,19 @@ expect_signed_failure() {
   grep -Fq "$expected" "$TMP_DIR/signed.err" ||
     fail "the signed app check did not explain $name: $(cat "$TMP_DIR/signed.err")"
 }
+# expect_failed_status <line>: the last status line of the failure above. The
+# failed check is the last one reported, so it names the failure.
+expect_failed_status() {
+  [[ "$(grep '^check: ' "$TMP_DIR/signed.err" | tail -n 1)" == "$1" ]] ||
+    fail "the signed app check did not end with the status line '$1': $(cat "$TMP_DIR/signed.err")"
+}
 LEAF_FIXTURE="another-leaf" expect_signed_failure "another signing certificate" "signing certificate is not listed"
+expect_failed_status "check: name=profile-authorizes-signing result=fail reason=certificate-not-listed"
 # A hash that fails or prints no SHA-256 must not drop the signing-certificate match.
 for mode in fail empty short; do
   FIXTURE_SHASUM="$mode" expect_signed_failure "a leaf hash that is $mode" \
     "SHA-256 of the certificate that signed Ottto.app"
+  expect_failed_status "check: name=signing-certificate result=fail reason=certificate-unreadable"
   if PATH="$FAKE_BIN:$PATH" FIXTURE_LEAF="$LEAF_BYTES" FIXTURE_SHASUM="$mode" \
     ottto_macos_signing_leaf_sha256 "$fake_app" >"$TMP_DIR/leaf.out" 2>/dev/null; then
     fail "the leaf hash must fail when shasum is $mode"
@@ -304,12 +344,19 @@ for bad in "" "abc123" "$(printf '%s' "$LEAF_SHA" | tr a-f A-F)"; do
   grep -Fq "missing or malformed" "$TMP_DIR/leaf.err" || fail "the profile wrapper did not explain the leaf '$bad'"
 done
 APP_ENTITLEMENTS_FIXTURE="$valid" expect_signed_failure "the ad-hoc entitlements" "exactly the Companion release entitlements"
+expect_failed_status "check: name=signed-entitlements result=fail reason=not-release-entitlements"
 HELPER_ENTITLEMENTS_FIXTURE="$valid" expect_signed_failure "helper entitlements" "Bundled helpers must not carry entitlements"
+expect_failed_status "check: name=helper-entitlements result=fail"
 printf 'other profile bytes' >"$TMP_DIR/other.provisionprofile"
 expect_signed_failure "a different embedded profile" "not the committed Companion profile" "$TMP_DIR/other.provisionprofile"
+expect_failed_status "check: name=embedded-profile result=fail reason=not-committed-profile"
 PROFILE_FIXTURE="$TMP_DIR/garbage-profile.plist" expect_signed_failure "an undecodable profile" "not a property list"
+expect_failed_status "check: name=profile-authorizes-signing result=fail reason=not-a-property-list"
+FIXTURE_VERIFY_STATUS=1 expect_signed_failure "a profile that fails Apple's signature check" "Apple CMS signature verification failed"
+expect_failed_status "check: name=profile-authorizes-signing result=fail reason=cms-verification"
 mv "$fake_app/Contents/embedded.provisionprofile" "$TMP_DIR/moved.provisionprofile"
 expect_signed_failure "a missing embedded profile" "no embedded provisioning profile"
+expect_failed_status "check: name=embedded-profile result=fail reason=profile-missing"
 mv "$TMP_DIR/moved.provisionprofile" "$fake_app/Contents/embedded.provisionprofile"
 
 # Signing: the entitlement lands only where it is passed.
@@ -349,7 +396,7 @@ fi
   grep -Fq 'ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"' "$PACKAGE_SCRIPT" ||
     fail "Developer ID signing must check the signed app against the profile before notarization"
   embed_line="$(grep -Fn 'install -m 0644 "$COMPANION_PROFILE" "$APP_CONTENTS/embedded.provisionprofile"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
-  sign_line="$(grep -Fxn 'sign_companion "$APP_MACOS/Ottto"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
+  sign_line="$(grep -Fxn 'package_checked sign-companion-executable sign_companion "$APP_MACOS/Ottto"' "$PACKAGE_SCRIPT" | cut -d: -f1)"
   [[ -n "$embed_line" && -n "$sign_line" && "$embed_line" -lt "$sign_line" ]] ||
     fail "the profile must be embedded before the Companion executable is signed"
   grep -Fq 'ottto_macos_check_companion_entitlements "$COMPANION_ENTITLEMENTS"' "$PACKAGE_SCRIPT" ||
@@ -358,11 +405,14 @@ fi
     fail "only sign_companion (signed and ad-hoc) may pass the Companion entitlements"
   [[ "$(grep -c -- '--entitlements' "$PACKAGE_SCRIPT")" -eq 2 ]] ||
     fail "no other signing call may pass an entitlements plist"
-  for target in '"$APP_MACOS/Ottto"' '"$APP_BUNDLE"'; do
-    grep -Fxq "sign_companion $target" "$PACKAGE_SCRIPT" || fail "Companion target must use sign_companion: $target"
+  # Each signing step runs under its own status name (package_checked).
+  for step in 'sign-companion-executable sign_companion "$APP_MACOS/Ottto"' 'sign-app-bundle sign_companion "$APP_BUNDLE"'; do
+    grep -Fxq "package_checked $step" "$PACKAGE_SCRIPT" || fail "Companion target must use sign_companion: $step"
   done
-  for target in '"$APP_HELPERS/ottto"' '"$APP_HELPERS/ottto-service"' '"$OUTPUT_DIR/ottto"' '"$OUTPUT_DIR/ottto-service"'; do
-    grep -Fxq "sign_code $target" "$PACKAGE_SCRIPT" || fail "helper must stay on sign_code: $target"
+  [[ "$(grep -c 'sign_companion "\$' "$PACKAGE_SCRIPT")" -eq 2 ]] || fail "only the Companion executable and the app bundle may use sign_companion"
+  for step in 'sign-bundled-cli sign_code "$APP_HELPERS/ottto"' 'sign-bundled-service sign_code "$APP_HELPERS/ottto-service"' \
+    'sign-cli sign_code "$OUTPUT_DIR/ottto"' 'sign-service sign_code "$OUTPUT_DIR/ottto-service"'; do
+    grep -Fxq "package_checked $step" "$PACKAGE_SCRIPT" || fail "helper must stay on sign_code: $step"
   done
   grep -Fq 'ottto_macos_signed_entitlement_keys "$APP_BUNDLE"' "$PACKAGE_SCRIPT" ||
     fail "macOS packaging must verify the signed app entitlements"

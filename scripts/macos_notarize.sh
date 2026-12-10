@@ -6,6 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/macos_release_paths.sh"
 # shellcheck source=scripts/macos_release_archive.sh
 source "$SCRIPT_DIR/macos_release_archive.sh"
+# shellcheck source=scripts/macos_release_status.sh
+source "$SCRIPT_DIR/macos_release_status.sh"
 # shellcheck source=scripts/macos_run_with_timeout.sh
 source "$SCRIPT_DIR/macos_run_with_timeout.sh"
 
@@ -203,6 +205,7 @@ stapler_retry() {
   done
 
   echo "stapler $action failed for $(basename "$target") after $max_attempts attempt(s)." >&2
+  ottto_release_status "stapler-$action" fail
   return 1
 }
 
@@ -476,10 +479,14 @@ while IFS= read -r artifact; do
     exit 1
   fi
 
+  # Each check below reports one status line (scripts/macos_release_status.sh)
+  # with the artifact's kind as its detail; names and paths stay out of it.
   if ! codesign --verify --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
     echo "Code signature does not verify for $name" >&2
+    ottto_release_status signature-verifies fail "" "$kind"
     exit 1
   fi
+  ottto_release_status signature-verifies pass "" "$kind"
   role=""
   if [[ "$PRIVACY_GATE" == "true" && "$VALIDATE_ONLY" != "true" ]] && ! role="$(notary_role "$kind" "$path")"; then
     echo "Artifact $name is not one of the release privacy gate's fixed archives" >&2
@@ -533,15 +540,23 @@ while IFS= read -r artifact; do
 
   if ! spctl --assess --type "$(gatekeeper_assessment_type "$kind")" --verbose "$verification_path" >/dev/null 2>&1; then
     echo "Gatekeeper assessment failed for $name" >&2
+    ottto_release_status gatekeeper-assessment fail "" "$kind"
     exit 1
   fi
+  ottto_release_status gatekeeper-assessment pass "" "$kind"
   # The checks macOS runs before it launches the stapled app, including the
   # embedded provisioning profile. A profile it rejects would stop every
   # updated copy from launching, so this runs before the manifest says notarized.
-  if [[ "$kind" == "macos_app" ]] && command -v syspolicy_check >/dev/null 2>&1 &&
-    ! syspolicy_check distribution "$verification_path" >/dev/null 2>&1; then
-    echo "syspolicy_check distribution refused $name" >&2
-    exit 1
+  if [[ "$kind" == "macos_app" ]]; then
+    if ! command -v syspolicy_check >/dev/null 2>&1; then
+      ottto_release_status syspolicy-distribution skipped tool-missing
+    elif ! syspolicy_check distribution "$verification_path" >/dev/null 2>&1; then
+      echo "syspolicy_check distribution refused $name" >&2
+      ottto_release_status syspolicy-distribution fail
+      exit 1
+    else
+      ottto_release_status syspolicy-distribution pass
+    fi
   fi
   sha256="$(sha256_file "$path")"
   jq \

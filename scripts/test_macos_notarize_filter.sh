@@ -567,6 +567,14 @@ grep -Fq "syspolicy_check distribution refused Ottto.app" "$TMP_DIR/syspolicy-re
   echo "Notarization did not report the syspolicy_check refusal: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
   exit 1
 }
+# [behaviour] The refusal is the last typed status line, after the checks that
+# passed, so a quiet release step still names the check that failed.
+if [[ "$(grep '^check: ' "$TMP_DIR/syspolicy-refused.out")" != "check: name=signature-verifies result=pass detail=macos_app
+check: name=gatekeeper-assessment result=pass detail=macos_app
+check: name=syspolicy-distribution result=fail" ]]; then
+  echo "Notarization did not report its checks as status lines: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
+  exit 1
+fi
 if [[ "$(jq -r '.artifacts[0].notarized' "$REFUSED_MANIFEST")" != "false" ]]; then
   echo "A refused app must not be marked notarized" >&2
   exit 1

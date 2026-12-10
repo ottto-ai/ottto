@@ -489,6 +489,17 @@ design and is scanned again at each later stage.
   `<step>: failed (exit N)`). The notary helper prints only `notary:` lines
   with a fixed archive label and Apple's submission ID and status, each
   checked as a typed field, plus the gate's fixed diagnostics.
+- The packager, the notary helper and the stable release gate also print one
+  `check: name=<check> result=<pass|fail|skipped>` line for each signing step
+  and each check on the signed files, with an optional `reason=` and
+  `detail=`. A failed step therefore names the check that failed: the last
+  `check:` lines before `<step>: failed (exit N)`. A failed packaging run also
+  ends with `check: name=package-phase result=fail reason=<phase>`, which
+  covers a failure outside the named checks. Every field is a fixed token set
+  by the script (`scripts/macos_release_status.sh`): a check name, a result,
+  a reason code such as `certificate-not-listed`, an artifact kind or an exit
+  code. A value that is not a plain token is replaced and never printed, so
+  no path, host name, signing identity or tool output reaches the log.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
   signing reads a copy of the committed entitlements (and, for Developer ID

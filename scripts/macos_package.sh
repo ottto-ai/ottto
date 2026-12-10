@@ -14,6 +14,34 @@ source "$SCRIPT_DIR/macos_license_notices.sh"
 source "$SCRIPT_DIR/macos_release_archive.sh"
 # shellcheck source=scripts/macos_app_binary.sh
 source "$SCRIPT_DIR/macos_app_binary.sh"
+# shellcheck source=scripts/macos_release_status.sh
+source "$SCRIPT_DIR/macos_release_status.sh"
+# A failed run ends with one status line naming the phase it stopped in, so
+# a failure outside the named checks (a disk image tool, say) is not
+# anonymous either. PACKAGE_PHASE and PACKAGE_CHECK hold fixed names only.
+PACKAGE_PHASE="arguments"
+PACKAGE_CHECK=""
+package_report_exit() {
+  local rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ -n "$PACKAGE_CHECK" ]]; then
+      ottto_release_status "$PACKAGE_CHECK" fail
+    fi
+    ottto_release_status package-phase fail "$PACKAGE_PHASE"
+  fi
+}
+trap package_report_exit EXIT
+# package_checked <check> <command> [args...]
+# Runs one signing step or check and reports "pass" under its name. errexit
+# stays on inside the command, as before: when it fails the script stops and
+# package_report_exit reports "fail" under the same name.
+package_checked() {
+  PACKAGE_CHECK="$1"
+  shift
+  "$@"
+  ottto_release_status "$PACKAGE_CHECK" pass
+  PACKAGE_CHECK=""
+}
 ROOT="$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel 2>/dev/null || true)"
 if [[ -z "$ROOT" ]]; then
   ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -157,6 +185,7 @@ case "$PACKAGE_STAGE" in
     exit 2
     ;;
 esac
+PACKAGE_PHASE="inputs"
 # Absolute, so the steps that run inside the app checkout still write here.
 case "$OUTPUT_DIR" in
   /*) ;;
@@ -337,7 +366,7 @@ fi
 # never from the app checkout's path.
 ENTITLEMENTS_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 COMPANION_ENTITLEMENTS_DIR="$(mktemp -d "${ENTITLEMENTS_BASE%/}/ottto-entitlements.XXXXXX")"
-trap 'rm -rf "$COMPANION_ENTITLEMENTS_DIR"' EXIT
+trap 'package_report_exit; rm -rf "$COMPANION_ENTITLEMENTS_DIR"' EXIT
 # companion_signing_input <file under the app root> <copy>: copies the blob of
 # a Companion signing input at the verified private commit (not the index),
 # and fails when it is missing or the checkout's file differs from it.
@@ -368,19 +397,25 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
   COMPANION_ENTITLEMENTS="$COMPANION_ENTITLEMENTS_DIR/$OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE"
   if ! companion_signing_input "$OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE" "$COMPANION_ENTITLEMENTS"; then
     echo "Developer ID signing needs $OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE committed in the app source; refusing to sign with the ad-hoc plist instead" >&2
+    ottto_release_status release-entitlements-input fail not-committed
     exit 2
   fi
   if ! ottto_macos_check_companion_release_entitlements "$COMPANION_ENTITLEMENTS"; then
+    ottto_release_status release-entitlements-input fail not-release-entitlements
     exit 2
   fi
+  ottto_release_status release-entitlements-input pass
   COMPANION_PROFILE="$COMPANION_ENTITLEMENTS_DIR/embedded.provisionprofile"
   if ! companion_signing_input "$OTTTO_MACOS_COMPANION_PROFILE_FILE" "$COMPANION_PROFILE"; then
     echo "Developer ID signing needs the Companion provisioning profile $OTTTO_MACOS_COMPANION_PROFILE_FILE committed in the app source; without it the signed app could not launch. Refusing to sign." >&2
+    ottto_release_status profile-input fail not-committed
     exit 2
   fi
   if ! ottto_macos_check_companion_profile "$COMPANION_PROFILE"; then
+    ottto_release_status profile-input fail "$OTTTO_MACOS_PROFILE_REASON"
     exit 2
   fi
+  ottto_release_status profile-input pass
 fi
 BUNDLE_VERSION="$(ottto_sparkle_bundle_version "$VERSION")"
 MIN_PROTOCOL_VERSION="${OTTTO_MIN_PROTOCOL_VERSION:-$(sed -n 's/.*PROTOCOL_VERSION: u16 = \([0-9][0-9]*\).*/\1/p' "$ROOT/crates/ottto-protocol/src/lib.rs" | head -n1)}"
@@ -394,6 +429,7 @@ if ! ottto_macos_check_binary_policy "$CHANNEL" "$SKIP_BUILD" "$ROOT" "$OUTPUT_D
 fi
 SWIFT_SCRATCH_PATH="$(ottto_macos_swift_scratch "$CHANNEL" "$MAC_APP_ROOT")"
 ottto_macos_package_cleanup() {
+  package_report_exit
   rm -rf "$COMPANION_ENTITLEMENTS_DIR"
   if ottto_macos_is_stable_channel "$CHANNEL"; then
     rm -rf "$SWIFT_SCRATCH_PATH"
@@ -413,6 +449,7 @@ else
   SWIFT_SCRATCH_MAP=(-Xswiftc -file-prefix-map -Xswiftc "$SWIFT_SCRATCH_PATH=.build")
 fi
 
+PACKAGE_PHASE="build"
 if [[ "$SKIP_BUILD" != "true" && "$PACKAGE_STAGE" != "finish" ]]; then
   # Compilers record source paths (panic locations, debug maps). Map the build
   # Mac's folders to neutral prefixes so shipped binaries do not carry them.
@@ -449,6 +486,7 @@ APP_FRAMEWORKS="$APP_CONTENTS/Frameworks"
 APP_LAUNCH_AGENTS="$APP_CONTENTS/Library/LaunchAgents"
 # Unsigned assembly. --stage finish skips it and signs the files --stage
 # prepare left behind (see "end of the unsigned assembly" below).
+PACKAGE_PHASE="assemble"
 if [[ "$PACKAGE_STAGE" != "finish" ]]; then
 SWIFT_BUILD_DIR="$SWIFT_SCRATCH_PATH/release"
 APP_EXECUTABLE="$SWIFT_BUILD_DIR/Ottto"
@@ -689,15 +727,19 @@ if [[ "$PACKAGE_STAGE" == "finish" ]]; then
   sparkle_version="$(jq -r '.version' <<< "$sparkle_pin")"
   sparkle_revision="$(jq -r '.revision' <<< "$sparkle_pin")"
   ottto_check_sparkle_license_pin "$sparkle_version" "$sparkle_revision" "$APP_FRAMEWORKS/Sparkle.framework" || exit 2
+  PACKAGE_PHASE="privacy-record"
   if ! python3 -I "$ROOT/scripts/macos_privacy_gate.py" check-record --state "$PRIVACY_STATE" --root "$OUTPUT_DIR"; then
     echo "The prepared files are not the ones the privacy gate checked" >&2
+    ottto_release_status privacy-record fail
     exit 1
   fi
+  ottto_release_status privacy-record pass
   chflags -R nouchg "$APP_BUNDLE" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"
 fi
 
 # Resources are final before signing: the listed Companion files and the
 # license files.
+PACKAGE_PHASE="resources"
 ottto_macos_check_app_resources "$APP_RESOURCES"
 # Exact modes before the privacy gate records the files: the release runner's
 # umask 077 would otherwise ship 0700 executables and folders.
@@ -713,63 +755,102 @@ if [[ "$PACKAGE_STAGE" == "prepare" ]]; then
 fi
 # The profile is in place before the Companion executable is signed, so the
 # bundle seal covers it.
+PACKAGE_PHASE="embed-profile"
 if [[ -n "$COMPANION_PROFILE" ]]; then
   install -m 0644 "$COMPANION_PROFILE" "$APP_CONTENTS/embedded.provisionprofile"
 elif [[ -e "$APP_CONTENTS/embedded.provisionprofile" ]]; then
   echo "An ad-hoc signed Ottto.app must not carry a provisioning profile" >&2
+  ottto_release_status embedded-profile fail profile-on-ad-hoc-app
   exit 1
 fi
-sign_code "$APP_HELPERS/ottto"
-sign_code "$APP_HELPERS/ottto-service"
-sign_companion "$APP_MACOS/Ottto"
-sign_code "$OUTPUT_DIR/ottto"
-sign_code "$OUTPUT_DIR/ottto-service"
-sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
-sign_companion "$APP_BUNDLE"
+# Every signing step and every check on the signed files reports one status
+# line (scripts/macos_release_status.sh). The release workflow discards all
+# other output of this script.
+PACKAGE_PHASE="sign"
+package_checked sign-bundled-cli sign_code "$APP_HELPERS/ottto"
+package_checked sign-bundled-service sign_code "$APP_HELPERS/ottto-service"
+package_checked sign-companion-executable sign_companion "$APP_MACOS/Ottto"
+package_checked sign-cli sign_code "$OUTPUT_DIR/ottto"
+package_checked sign-service sign_code "$OUTPUT_DIR/ottto-service"
+package_checked sign-sparkle sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
+package_checked sign-app-bundle sign_companion "$APP_BUNDLE"
 # codesign created _CodeSignature under the build umask; set the shipped modes
 # again (modes are not part of the seal, and the gate's record was already checked).
 ottto_release_normalize_modes "$APP_BUNDLE"
+PACKAGE_PHASE="signed-checks"
 if [[ -n "$COMPANION_PROFILE" ]]; then
   # Before notarization: the release entitlements, the committed profile, the
-  # certificate that actually signed the app listed in it, empty helpers.
+  # certificate that actually signed the app listed in it, empty helpers. The
+  # function reports each of these checks itself.
   if ! ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"; then
     exit 1
   fi
-  if command -v syspolicy_check >/dev/null 2>&1 &&
-    ! syspolicy_check notary-submission "$APP_BUNDLE" >/dev/null 2>&1; then
+  if ! command -v syspolicy_check >/dev/null 2>&1; then
+    ottto_release_status syspolicy-notary-submission skipped tool-missing
+  elif ! syspolicy_check notary-submission "$APP_BUNDLE" >/dev/null 2>&1; then
     echo "syspolicy_check notary-submission refused the signed Ottto.app" >&2
+    ottto_release_status syspolicy-notary-submission fail
     exit 1
+  else
+    ottto_release_status syspolicy-notary-submission pass
   fi
 else
   expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"
   if [[ "$(ottto_macos_signed_entitlement_keys "$APP_BUNDLE")" != "$expected_companion_entitlements" ]]; then
     echo "Signed Ottto.app must carry only the Companion Apple Events entitlement" >&2
+    ottto_release_status signed-entitlements fail not-ad-hoc-entitlements
     exit 1
   fi
+  ottto_release_status signed-entitlements pass
 fi
 for helper in "$APP_HELPERS/ottto" "$APP_HELPERS/ottto-service" "$OUTPUT_DIR/ottto" "$OUTPUT_DIR/ottto-service"; do
   if [[ "$(ottto_macos_signed_entitlement_keys "$helper")" != "[]" ]]; then
     echo "Bundled helpers must not carry entitlements: $helper" >&2
+    ottto_release_status binary-entitlements fail
     exit 1
   fi
 done
-ottto_macos_check_no_stabs "$APP_MACOS/Ottto"
-ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
+ottto_release_status binary-entitlements pass
+package_checked debug-map-stripped ottto_macos_check_no_stabs "$APP_MACOS/Ottto"
+package_checked debug-symbols-kept ottto_macos_keep_dsym "$APP_MACOS/Ottto" "$VERSION"
 if [[ "$PACKAGE_STAGE" == "finish" && -n "${OTTTO_MACOS_DSYM_DIR:-}" ]]; then
   app_uuid="$(ottto_macos_dsym_uuid "$APP_MACOS/Ottto")" || app_uuid=""
   if [[ -z "$app_uuid" || ! -d "$OTTTO_MACOS_DSYM_DIR/Ottto-$VERSION-$app_uuid.dSYM" ]]; then
     echo "The Companion dSYM kept by --stage prepare does not match the signed app" >&2
+    ottto_release_status debug-symbols-match fail
     exit 1
   fi
+  ottto_release_status debug-symbols-match pass
 fi
 
+# The signed app must start. On failure the status line carries the smoke
+# test's fixed failure reason and the process exit code from its evidence.
+PACKAGE_PHASE="launch-check"
 LAUNCH_SMOKE_EVIDENCE="$OUTPUT_DIR/packaged-app-launch-smoke.json"
-"$ROOT/scripts/macos_launch_smoke.sh" \
+# Evidence from an earlier run must not explain this one.
+rm -f "$LAUNCH_SMOKE_EVIDENCE"
+if ! "$ROOT/scripts/macos_launch_smoke.sh" \
   --app "$APP_BUNDLE" \
   --manifest-dir "$OUTPUT_DIR" \
   --wait-seconds "${OTTTO_MACOS_LAUNCH_SMOKE_WAIT_SECONDS:-10}" \
-  --output "$LAUNCH_SMOKE_EVIDENCE"
+  --output "$LAUNCH_SMOKE_EVIDENCE"; then
+  launch_reason="$(jq -r '.failure_reason // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)"
+  launch_exit="$(jq -r '.exit_code // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)"
+  case "$launch_reason" in
+    crash_report | clean_exit_before_wait | exited_before_wait) ;;
+    *) launch_reason="no-evidence" ;;
+  esac
+  if [[ "$launch_exit" =~ ^[0-9]{1,3}$ ]]; then
+    launch_exit="exit-$launch_exit"
+  else
+    launch_exit=""
+  fi
+  ottto_release_status packaged-app-launch fail "$launch_reason" "$launch_exit"
+  exit 1
+fi
+ottto_release_status packaged-app-launch pass
 
+PACKAGE_PHASE="disk-image"
 sha256_file() {
   shasum -a 256 < "$1" | awk '{print $1}'
 }
@@ -783,6 +864,7 @@ embedded_profile="$DMG_STAGING/Ottto.app/Contents/embedded.provisionprofile"
 companion_profile_sha256=""
 if [[ -L "$embedded_profile" ]] || { [[ -e "$embedded_profile" ]] && [[ ! -f "$embedded_profile" ]]; }; then
   echo "Embedded provisioning profile is not a regular file; refusing to package." >&2
+  ottto_release_status embedded-profile-file fail not-a-regular-file
   exit 1
 fi
 if [[ -f "$embedded_profile" ]]; then
@@ -791,8 +873,9 @@ fi
 ln -s /Applications "$DMG_STAGING/Applications"
 # -mode: the volume root otherwise takes the staging folder's mode (0700 under umask 077).
 hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -mode 0755 -ov -format UDZO "$APP_DMG" >/dev/null
-sign_container "$APP_DMG"
+package_checked sign-disk-image sign_container "$APP_DMG"
 rm -rf "$DMG_STAGING"
+PACKAGE_PHASE="archives"
 CLI_ZIP="$OUTPUT_DIR/ottto-macos-$ARCH.zip"
 DAEMON_ZIP="$OUTPUT_DIR/ottto-service-macos-$ARCH.zip"
 # Each zip holds its executable plus the license notices at the zip root. The
@@ -806,6 +889,7 @@ DAEMON_ZIP="$OUTPUT_DIR/ottto-service-macos-$ARCH.zip"
   ottto_release_zip "$ZIP_STAGE_ROOT/cli" "$CLI_ZIP"
   ottto_release_zip "$ZIP_STAGE_ROOT/daemon" "$DAEMON_ZIP"
 )
+PACKAGE_PHASE="sbom"
 SBOM_PATH="$OUTPUT_DIR/ottto-local-platform-sbom.cdx.json"
 # The SBOM describes the Apple Silicon build and the validated Sparkle pin.
 if [[ "$ARCH" != "arm64" ]]; then
@@ -838,6 +922,7 @@ gatekeeper_assessed() {
   fi
 }
 
+PACKAGE_PHASE="manifest"
 GENERATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 APP_SHA="$(sha256_file "$APP_DMG")"
 CLI_SHA="$(sha256_file "$CLI_ZIP")"

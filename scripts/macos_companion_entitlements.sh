@@ -28,6 +28,8 @@ OTTTO_MACOS_COMPANION_RELEASE_ENTITLEMENTS_FILE="Companion.release.entitlements.
 # shellcheck disable=SC2034 # read by the sourcing packager and its tests
 OTTTO_MACOS_COMPANION_PROFILE_FILE="Signing/OtttoCompanion_DeveloperID.provisionprofile"
 OTTTO_MACOS_COMPANION_PROFILE_CHECK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/macos_companion_profile.py"
+# shellcheck source=scripts/macos_release_status.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/macos_release_status.sh"
 
 ottto_macos_check_companion_entitlements() {
   local plist="${1:-}"
@@ -119,32 +121,45 @@ ottto_macos_check_companion_release_entitlements() {
 # release entitlements: App ID, team, all devices, the keychain group, more
 # than a year left and, when given, the signing certificate. A second argument
 # that is not 64 lowercase hex digits (an empty one too) fails the check.
+# On failure OTTTO_MACOS_PROFILE_REASON holds fixed reason codes for the
+# caller's status line (the profile checker's codes, joined by "+").
+OTTTO_MACOS_PROFILE_REASON=""
 ottto_macos_check_companion_profile() {
   local profile="${1:-}"
   local leaf="${2:-}"
-  local work rc=0
+  local work codes rc=0
   local -a leaf_args=()
+  OTTTO_MACOS_PROFILE_REASON=""
   if [[ -z "$profile" || ! -f "$profile" || -L "$profile" || ! -s "$profile" ]]; then
     echo "Companion provisioning profile is missing" >&2
+    OTTTO_MACOS_PROFILE_REASON="profile-missing"
     return 1
   fi
   if [[ $# -ge 2 && ! "$leaf" =~ ^[0-9a-f]{64}$ ]]; then
     echo "The signing certificate's SHA-256 is missing or malformed; the profile cannot be matched to it" >&2
+    OTTTO_MACOS_PROFILE_REASON="certificate-hash-malformed"
     return 1
   fi
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ottto-profile.XXXXXX")" || return 1
   if ! python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --verify-cms <"$profile" >"$work/profile.plist" 2>/dev/null ||
     [[ ! -s "$work/profile.plist" ]]; then
     echo "Companion provisioning profile: Apple CMS signature verification failed" >&2
+    OTTTO_MACOS_PROFILE_REASON="cms-verification"
     rm -rf "$work"
     return 1
   fi
   if [[ $# -ge 2 ]]; then
     leaf_args=(--leaf-sha256 "$leaf")
   fi
-  python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --decoded "$work/profile.plist" \
+  # The checker prints its reason codes on standard output; messages stay on
+  # standard error.
+  codes="$(python3 -I "$OTTTO_MACOS_COMPANION_PROFILE_CHECK" --decoded "$work/profile.plist" \
     --team "$OTTTO_MACOS_TEAM_ID" --app-id "$OTTTO_MACOS_COMPANION_APP_ID" \
-    --keychain-group "$OTTTO_MACOS_COMPANION_KEYCHAIN_GROUP" "${leaf_args[@]+"${leaf_args[@]}"}" || rc=1
+    --keychain-group "$OTTTO_MACOS_COMPANION_KEYCHAIN_GROUP" "${leaf_args[@]+"${leaf_args[@]}"}")" || rc=1
+  if [[ "$rc" -ne 0 ]]; then
+    codes="${codes%%$'\n'*}"
+    OTTTO_MACOS_PROFILE_REASON="${codes:-profile-check-error}"
+  fi
   rm -rf "$work"
   return "$rc"
 }
@@ -172,37 +187,51 @@ ottto_macos_signing_leaf_sha256() {
 # A Developer ID signed app: exactly the release entitlements, an embedded
 # profile (the committed bytes, when given) that authorizes them and lists the
 # certificate that actually signed the app, and no entitlements on helpers.
+# Each of the five checks reports its own status line and the first failure
+# stops the rest, so the last line names the check that failed.
 ottto_macos_check_signed_companion_release() {
   local app="${1:-}"
   local source_profile="${2:-}"
   local embedded="$app/Contents/embedded.provisionprofile"
   local actual leaf helper
   if ! actual="$(ottto_macos_signed_entitlements_json "$app")"; then
+    ottto_release_status signed-entitlements fail signature-unreadable
     return 1
   fi
   if [[ "$actual" != "$(ottto_macos_companion_release_entitlements_json)" ]]; then
     echo "Signed Ottto.app must carry exactly the Companion release entitlements" >&2
+    ottto_release_status signed-entitlements fail not-release-entitlements
     return 1
   fi
+  ottto_release_status signed-entitlements pass
   if [[ ! -f "$embedded" || -L "$embedded" ]]; then
     echo "Signed Ottto.app has no embedded provisioning profile; it would not launch" >&2
+    ottto_release_status embedded-profile fail profile-missing
     return 1
   fi
   if [[ -n "$source_profile" ]] && ! cmp -s "$source_profile" "$embedded"; then
     echo "The embedded provisioning profile is not the committed Companion profile" >&2
+    ottto_release_status embedded-profile fail not-committed-profile
     return 1
   fi
+  ottto_release_status embedded-profile pass
   if ! leaf="$(ottto_macos_signing_leaf_sha256 "$app")" || [[ ! "$leaf" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Could not read the SHA-256 of the certificate that signed Ottto.app" >&2
+    ottto_release_status signing-certificate fail certificate-unreadable
     return 1
   fi
+  ottto_release_status signing-certificate pass
   if ! ottto_macos_check_companion_profile "$embedded" "$leaf"; then
+    ottto_release_status profile-authorizes-signing fail "$OTTTO_MACOS_PROFILE_REASON"
     return 1
   fi
+  ottto_release_status profile-authorizes-signing pass
   for helper in "$app/Contents/Helpers/ottto" "$app/Contents/Helpers/ottto-service"; do
     if [[ "$(ottto_macos_signed_entitlement_keys "$helper")" != "[]" ]]; then
       echo "Bundled helpers must not carry entitlements: ${helper#"$app"/}" >&2
+      ottto_release_status helper-entitlements fail
       return 1
     fi
   done
+  ottto_release_status helper-entitlements pass
 }

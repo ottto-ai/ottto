@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+
+# Typed status lines for release checks.
+#
+# The release workflow runs its tools through macos_quiet_step.sh, which
+# discards their output, so a check that only writes a message fails without
+# saying which check it was. Each release check therefore also reports one
+# line to the file descriptor named by OTTTO_STATUS_FD (standard error when
+# it is unset):
+#
+#   check: name=<check> result=<pass|fail|skipped>[ reason=<token>][ detail=<token>]
+#
+# Every field is a fixed token chosen by the calling script. A value that is
+# not a plain token is replaced, never printed, so no path, host name, signing
+# identity or tool output can reach the job log through this line.
+
+OTTTO_RELEASE_STATUS_TOKEN='^[a-z0-9][a-z0-9_+-]{0,255}$'
+
+# ottto_release_status <check> <pass|fail|skipped> [<reason>] [<detail>]
+ottto_release_status() {
+  local check="${1:-}" result="${2:-}" reason="${3:-}" detail="${4:-}"
+  local fd="${OTTTO_STATUS_FD:-2}"
+  local line
+  [[ "$fd" =~ ^[0-9]$ ]] || fd=2
+  [[ "$check" =~ $OTTTO_RELEASE_STATUS_TOKEN && "${#check}" -le 64 ]] || check="unnamed-check"
+  case "$result" in
+    pass | fail | skipped) ;;
+    *) result="fail" reason="invalid-result" detail="" ;;
+  esac
+  line="check: name=$check result=$result"
+  if [[ -n "$reason" ]]; then
+    [[ "$reason" =~ $OTTTO_RELEASE_STATUS_TOKEN ]] || reason="unprintable"
+    line+=" reason=$reason"
+  fi
+  if [[ -n "$detail" ]]; then
+    [[ "$detail" =~ $OTTTO_RELEASE_STATUS_TOKEN ]] || detail="unprintable"
+    line+=" detail=$detail"
+  fi
+  # A closed descriptor must not turn a status line into a failure.
+  if { true >&"$fd"; } 2>/dev/null; then
+    printf '%s\n' "$line" >&"$fd"
+  else
+    printf '%s\n' "$line" >&2
+  fi
+}
+

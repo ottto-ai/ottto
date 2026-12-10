@@ -599,6 +599,12 @@ PLIST
     echo "Release gate did not run the Companion release signing check: $(cat "$TMP_DIR/stable-app.out")" >&2
     exit 1
   }
+  # [behaviour] The gate names the failed check in typed status lines.
+  if ! grep -Fxq "check: name=signed-entitlements result=fail reason=not-release-entitlements" "$TMP_DIR/stable-app.out" ||
+    ! grep -Fxq "check: name=companion-release-signing result=fail" "$TMP_DIR/stable-app.out"; then
+    echo "Release gate did not report the failed signing check as a status line: $(cat "$TMP_DIR/stable-app.out")" >&2
+    exit 1
+  fi
 
   # Launch evidence must name the app this manifest verifies.
   other_app_evidence="$REL/other-app-launch-smoke.json"

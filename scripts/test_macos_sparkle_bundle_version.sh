@@ -55,6 +55,7 @@ cp "$ROOT/scripts/macos_package.sh" "$repo/scripts/macos_package.sh"
 cp "$ROOT/scripts/macos_bundle_url_scheme.sh" "$repo/scripts/macos_bundle_url_scheme.sh"
 cp "$ROOT/scripts/macos_companion_entitlements.sh" "$repo/scripts/macos_companion_entitlements.sh"
 cp "$ROOT/scripts/macos_companion_profile.py" "$repo/scripts/macos_companion_profile.py"
+cp "$ROOT/scripts/macos_release_status.sh" "$repo/scripts/macos_release_status.sh"
 cp "$ROOT/scripts/macos_sparkle_bundle_version.sh" "$repo/scripts/macos_sparkle_bundle_version.sh"
 cp "$ROOT/scripts/macos_app_binary.sh" "$repo/scripts/macos_app_binary.sh"
 cp "$ROOT/scripts/macos_license_notices.sh" "$repo/scripts/macos_license_notices.sh"
@@ -127,6 +128,12 @@ while [[ $# -gt 0 ]]; do
 done
 # Packaged evidence must be written for the release folder.
 [[ -n "$manifest_dir" && "$(dirname "$app")" == "$manifest_dir" && "$(dirname "$output")" == "$manifest_dir" ]] || exit 3
+# FIXTURE_LAUNCH_EXIT_CODE: the app exited with this code before the wait ended.
+if [[ -n "${FIXTURE_LAUNCH_EXIT_CODE:-}" ]]; then
+  jq -n --argjson exit_code "$FIXTURE_LAUNCH_EXIT_CODE" \
+    '{status: "failed", failure_reason: "exited_before_wait", exit_code: $exit_code}' > "$output"
+  exit 1
+fi
 info_plist="$app/Contents/Info.plist"
 jq -n \
   --arg app_path "$(basename "$app")" \
@@ -244,6 +251,11 @@ fi
 if [[ "$display" == "true" ]]; then
   if [[ -f "$record" ]]; then cat "$record"; fi
   exit 0
+fi
+# FIXTURE_CODESIGN_FAIL: signing a target with this path suffix fails.
+if [[ -n "${FIXTURE_CODESIGN_FAIL:-}" && "$target" == *"$FIXTURE_CODESIGN_FAIL" ]]; then
+  echo "Fixture signing failed for $target" >&2
+  exit 1
 fi
 printf 'codesign %s\n' "$target" >> "${ORDER_LOG:-/dev/null}"
 if [[ "$target" == */Contents/MacOS/Ottto && -f "${target%/MacOS/Ottto}/embedded.provisionprofile" ]]; then
@@ -950,6 +962,89 @@ FIXTURE_LEAF="another-leaf" FIXTURE_DECODED_PROFILE="$good_profile" \
     --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
 if grep -q '^syspolicy_check ' "$ORDER_LOG" || [[ -e "$TMP_DIR/signed-other-leaf-output/release-manifest.json" ]]; then
   echo "A profile without the signing certificate must stop packaging" >&2
+  exit 1
+fi
+# [behaviour] Every signing step and every check on the signed files reports
+# one fixed status line, in order. The release workflow discards all other
+# output, so these lines are what a release run shows.
+cat > "$TMP_DIR/expected-status.txt" <<'STATUS'
+check: name=release-entitlements-input result=pass
+check: name=profile-input result=pass
+check: name=sign-bundled-cli result=pass
+check: name=sign-bundled-service result=pass
+check: name=sign-companion-executable result=pass
+check: name=sign-cli result=pass
+check: name=sign-service result=pass
+check: name=sign-sparkle result=pass
+check: name=sign-app-bundle result=pass
+check: name=signed-entitlements result=pass
+check: name=embedded-profile result=pass
+check: name=signing-certificate result=pass
+check: name=profile-authorizes-signing result=pass
+check: name=helper-entitlements result=pass
+check: name=syspolicy-notary-submission result=pass
+check: name=binary-entitlements result=pass
+check: name=debug-map-stripped result=pass
+check: name=debug-symbols-kept result=pass
+check: name=packaged-app-launch result=pass
+check: name=sign-disk-image result=pass
+STATUS
+grep '^check: ' "$TMP_DIR/signed.out" > "$TMP_DIR/signed-status.txt" || true
+if ! diff -u "$TMP_DIR/expected-status.txt" "$TMP_DIR/signed-status.txt" >&2; then
+  echo "A Developer ID build must report each signing step and check once, in order" >&2
+  exit 1
+fi
+# expect_status_line <label> <line>: the failed build of that label reported it.
+expect_status_line() {
+  grep -Fxq -- "$2" "$TMP_DIR/$1.out" || {
+    echo "Packaging failure for $1 did not report the status line: $2" >&2
+    cat "$TMP_DIR/$1.out" >&2
+    exit 1
+  }
+}
+# [behaviour] A failed check names itself and its fixed reason, and the run
+# ends with the phase it stopped in.
+expect_status_line signed-other-leaf "check: name=profile-authorizes-signing result=fail reason=certificate-not-listed"
+expect_status_line signed-other-leaf "check: name=package-phase result=fail reason=signed-checks"
+# [behaviour] A signing tool that fails is named too, although it is not a check.
+FIXTURE_CODESIGN_FAIL="/Contents/MacOS/Ottto" FIXTURE_DECODED_PROFILE="$good_profile" \
+  package_build_expect_failure signed-sign-failure "check: name=sign-companion-executable result=fail" \
+    --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
+expect_status_line signed-sign-failure "check: name=package-phase result=fail reason=sign"
+if grep -Fq "check: name=sign-app-bundle" "$TMP_DIR/signed-sign-failure.out"; then
+  echo "Packaging must stop at the first signing step that fails" >&2
+  exit 1
+fi
+# [behaviour] A signed app that does not stay up reports the launch check's
+# fixed reason and the process exit code.
+FIXTURE_LAUNCH_EXIT_CODE=137 FIXTURE_DECODED_PROFILE="$good_profile" \
+  package_build_expect_failure signed-launch-failure \
+    "check: name=packaged-app-launch result=fail reason=exited_before_wait detail=exit-137" \
+    --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
+expect_status_line signed-launch-failure "check: name=package-phase result=fail reason=launch-check"
+# [behaviour] Through the release workflow's quiet wrapper, a failed run prints
+# only typed status lines and the wrapper's own line: the failing check is
+# named and no tool output, path or identity reaches the log.
+if FIXTURE_LEAF="another-leaf" FIXTURE_DECODED_PROFILE="$good_profile" release_env \
+  bash "$ROOT/scripts/macos_quiet_step.sh" "package finish" bash "$repo/scripts/macos_package.sh" \
+    --app-root "$app_root" --app-source-commit "$signed_commit" \
+    --version "0.1.92-rc3" --channel stable-candidate --release-notes "Quiet fixture" \
+    --sign-identity "Fixture Developer ID" \
+    --output-dir "$TMP_DIR/quiet-output" >"$TMP_DIR/quiet.out" 2>&1; then
+  echo "Expected the quiet packaging step to fail" >&2
+  exit 1
+fi
+status_line='check: name=[a-z0-9-]+ result=(pass|fail|skipped)( reason=[a-z0-9_+-]+)?( detail=[a-z0-9_+-]+)?'
+if grep -Evq "^($status_line|package finish: failed \(exit 1\))\$" "$TMP_DIR/quiet.out"; then
+  echo "The quiet packaging step printed a line that is not a typed status line:" >&2
+  cat "$TMP_DIR/quiet.out" >&2
+  exit 1
+fi
+if [[ "$(tail -n 3 "$TMP_DIR/quiet.out")" != "check: name=profile-authorizes-signing result=fail reason=certificate-not-listed
+check: name=package-phase result=fail reason=signed-checks
+package finish: failed (exit 1)" ]]; then
+  echo "The quiet packaging step must end by naming the failed check and phase:" >&2
+  cat "$TMP_DIR/quiet.out" >&2
   exit 1
 fi
 # [behaviour] Ad-hoc builds of the same source keep the Apple Events-only plist and no profile.

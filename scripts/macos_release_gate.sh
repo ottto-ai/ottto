@@ -478,10 +478,15 @@ while IFS= read -r artifact; do
       if [[ "$CHANNEL" == "stable" ]]; then
         if ! command -v codesign >/dev/null 2>&1 || ! command -v security >/dev/null 2>&1; then
           echo "codesign and security are required to check the stable app's provisioning profile: $name" >&2
+          ottto_release_status companion-release-signing fail tool-missing
           failures=$((failures + 1))
         elif ! ottto_macos_check_signed_companion_release "$verification_path"; then
+          # The function's own status lines name the check that failed.
           echo "Stable macOS app failed the Companion release signing check: $name" >&2
+          ottto_release_status companion-release-signing fail
           failures=$((failures + 1))
+        else
+          ottto_release_status companion-release-signing pass
         fi
       fi
       # One Ottto per Mac and the app wins: a second, headless Homebrew

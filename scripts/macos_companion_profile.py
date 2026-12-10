@@ -2,7 +2,9 @@
 """Check the Companion's Developer ID provisioning profile before it is shipped.
 
 The release scripts authenticate the CMS before reading its property list.
-Run with `python3 -I`. Diagnostics contain fixed strings only.
+Run with `python3 -I`. Diagnostics contain fixed strings only. A failed
+`--decoded` check also prints one line of fixed reason codes, joined by `+`,
+on standard output, for the release status line.
 
 A profile that does not authorize the signed entitlements, or that does not
 list the signing certificate, makes macOS refuse to launch the app. A launch
@@ -95,53 +97,54 @@ def group_covered(group, patterns):
 
 
 def check(profile, team, app_id, groups, leaf_sha256, now):
-    """Returns the list of failed checks (fixed strings); empty when the profile is good."""
+    """Returns the failed checks as (reason code, fixed message) pairs; empty when the profile is good."""
     if not isinstance(profile, dict):
-        return ["the decoded profile is not a dictionary"]
+        return [("not-a-dictionary", "the decoded profile is not a dictionary")]
     failures = []
     if profile.get("TeamIdentifier") != [team]:
-        failures.append("TeamIdentifier is not exactly the release team")
+        failures.append(("team", "TeamIdentifier is not exactly the release team"))
     prefixes = profile.get("ApplicationIdentifierPrefix")
     if not isinstance(prefixes, list) or team not in prefixes:
-        failures.append("ApplicationIdentifierPrefix does not hold the release team")
+        failures.append(("app-id-prefix", "ApplicationIdentifierPrefix does not hold the release team"))
     platforms = profile.get("Platform")
     if not isinstance(platforms, list) or "OSX" not in platforms:
-        failures.append("the profile is not a macOS profile")
+        failures.append(("not-macos", "the profile is not a macOS profile"))
     if profile.get("ProvisionsAllDevices") is not True:
-        failures.append("ProvisionsAllDevices is not true (not a Developer ID profile)")
+        failures.append(("not-developer-id", "ProvisionsAllDevices is not true (not a Developer ID profile)"))
     if "ProvisionedDevices" in profile:
-        failures.append("the profile lists devices (a development profile)")
+        failures.append(("lists-devices", "the profile lists devices (a development profile)"))
     entitlements = profile.get("Entitlements")
     if not isinstance(entitlements, dict):
-        failures.append("the profile has no Entitlements dictionary")
+        failures.append(("no-entitlements", "the profile has no Entitlements dictionary"))
         entitlements = {}
     if entitlements.get(APP_ID_KEY) != app_id:
-        failures.append("the profile's application identifier is not the Companion App ID")
+        failures.append(("app-id", "the profile's application identifier is not the Companion App ID"))
     if entitlements.get(TEAM_KEY) != team:
-        failures.append("the profile's team identifier is not the release team")
+        failures.append(("entitlement-team", "the profile's team identifier is not the release team"))
     patterns = entitlements.get(GROUPS_KEY)
     if not isinstance(patterns, list):
         patterns = []
     for group in groups:
         if not group_covered(group, patterns):
-            failures.append("a requested keychain access group is not authorized by the profile")
+            failures.append(("keychain-group", "a requested keychain access group is not authorized by the profile"))
             break
     expires = profile.get("ExpirationDate")
     if not isinstance(expires, datetime.datetime):
-        failures.append("the profile has no ExpirationDate")
+        failures.append(("no-expiry", "the profile has no ExpirationDate"))
     else:
         if expires.tzinfo is not None:
             expires = expires.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         if expires - now <= datetime.timedelta(days=MIN_VALID_DAYS):
-            failures.append("the profile expires within %d days; regenerate it" % MIN_VALID_DAYS)
+            failures.append(("expires-soon", "the profile expires within %d days; regenerate it" % MIN_VALID_DAYS))
     certificates = profile.get("DeveloperCertificates")
     if not isinstance(certificates, list) or not certificates or \
             not all(isinstance(item, bytes) and item for item in certificates):
-        failures.append("the profile lists no developer certificates")
+        failures.append(("no-certificates", "the profile lists no developer certificates"))
     elif leaf_sha256 is not None and \
             not any(hashlib.sha256(item).hexdigest() == leaf_sha256 for item in certificates):
-        failures.append("the signing certificate is not listed in the profile; "
-                        "regenerate the profile with the current Developer ID Application certificate")
+        failures.append(("certificate-not-listed",
+                         "the signing certificate is not listed in the profile; "
+                         "regenerate the profile with the current Developer ID Application certificate"))
     return failures
 
 
@@ -178,10 +181,13 @@ def main(argv=None):
             profile = plistlib.load(handle)
     except Exception:
         print("Companion provisioning profile: the decoded profile is not a property list", file=sys.stderr)
+        print("not-a-property-list")
         return 1
     failures = check(profile, args.team, args.app_id, args.keychain_group, leaf, now)
-    for failure in failures:
-        print("Companion provisioning profile: " + failure, file=sys.stderr)
+    for _, message in failures:
+        print("Companion provisioning profile: " + message, file=sys.stderr)
+    if failures:
+        print("+".join(code for code, _ in failures))
     return 1 if failures else 0
 
 
