@@ -36,12 +36,25 @@ ottto_release_status() {
     [[ "$detail" =~ $OTTTO_RELEASE_STATUS_TOKEN ]] || detail="unprintable"
     line+=" detail=$detail"
   fi
-  # Reporting is best effort: a closed descriptor or a failed write never
-  # changes the result of the check that is being reported.
+  # Reporting is best effort: a closed descriptor, a failed write or a reader
+  # that went away never changes the result of the check being reported. The
+  # write runs in a subshell so that a broken pipe ends only the write.
   if [[ "$fd" != 2 ]] && { true >&"$fd"; } 2>/dev/null; then
-    printf '%s\n' "$line" >&"$fd" || true
+    (printf '%s\n' "$line" >&"$fd") 2>/dev/null || true
   else
-    printf '%s\n' "$line" >&2 || true
+    (printf '%s\n' "$line" >&2) || true
   fi
   return 0
+}
+
+# ottto_release_artifact_label <manifest kind>
+# Prints the fixed label a status line carries for an artifact. A manifest's
+# own value is data and is never printed.
+ottto_release_artifact_label() {
+  case "${1:-}" in
+    macos_app) printf 'macos_app' ;;
+    cli) printf 'cli' ;;
+    daemon) printf 'daemon' ;;
+    *) printf 'other' ;;
+  esac
 }

@@ -48,9 +48,11 @@ them receives the Companion's release entitlements.
 Each signing step, and each check on the signed files that can stop
 packaging, reports one status line,
 `check: name=<check> result=<pass|fail|skipped>`, with an optional fixed
-`reason=` and `detail=` (`scripts/macos_release_status.sh`). A failed packaging
-run also ends with `check: name=package-phase result=fail reason=<phase>`. The
-lines go to standard error, or to the file descriptor in `OTTTO_STATUS_FD`.
+`reason=` and `detail=` (`scripts/macos_release_status.sh`). A packaging run
+that fails also reports `check: name=package-phase result=fail reason=<phase>`,
+and one that could not remove its scratch folders reports
+`check: name=package-cleanup result=fail`. The lines go to standard error, or
+to the file descriptor in `OTTTO_STATUS_FD`.
 
 ## Two Workspaces
 

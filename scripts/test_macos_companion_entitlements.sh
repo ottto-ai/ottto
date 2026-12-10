@@ -215,6 +215,9 @@ write_profile "$TMP_DIR/two-faults.plist" \
 # a failed write can never turn a passed check into a failed one.
 (ottto_release_status some-check pass) 2>&- ||
   fail "a status line that cannot be written must not fail its caller"
+[[ "$(ottto_release_artifact_label macos_app) $(ottto_release_artifact_label cli) $(ottto_release_artifact_label daemon)" == "macos_app cli daemon" &&
+  "$(ottto_release_artifact_label release-host-01)" == "other" && "$(ottto_release_artifact_label)" == "other" ]] ||
+  fail "a status line's artifact label must be one of the fixed labels"
 
 # The release wrapper must refuse unauthenticated inputs even when their
 # payload is a valid profile. Exercise the native verifier with no fixtures.

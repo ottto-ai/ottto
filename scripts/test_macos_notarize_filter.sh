@@ -575,7 +575,8 @@ check: name=stapler-validate result=pass detail=disk-image
 check: name=stapler-staple result=pass detail=macos_app
 check: name=stapler-validate result=pass detail=macos_app
 check: name=gatekeeper-assessment result=pass detail=macos_app
-check: name=syspolicy-distribution result=fail" ]]; then
+check: name=syspolicy-distribution result=fail
+check: name=notary-phase result=fail reason=assessment" ]]; then
   echo "Notarization did not report its checks as status lines: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
   exit 1
 fi

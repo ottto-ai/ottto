@@ -493,19 +493,30 @@ design and is scanned again at each later stage.
   `check: name=<check> result=<pass|fail|skipped>` line for each signing step
   and each check on the signed files that can stop the step, with an optional
   `reason=` and `detail=`. A failed step therefore names the check that
-  failed: the last `check:` lines before `<step>: failed (exit N)`. A failed
-  packaging run also ends with
-  `check: name=package-phase result=fail reason=<phase>`, which covers a
-  failure outside the named checks, and a run that only failed to remove its
-  scratch folders ends with `check: name=package-cleanup result=fail`. The
-  packager's Gatekeeper assessments before notarization are recorded in the
-  manifest and stop nothing, so they have no status line. Every field is a
-  fixed token chosen by the script (`scripts/macos_release_status.sh`): a
+  failed, in the `check:` lines before `<step>: failed (exit N)`. A failure
+  outside the named checks is not anonymous either:
+  - a packaging run that fails reports
+    `check: name=package-phase result=fail reason=<phase>`, and one that could
+    not remove its scratch folders reports
+    `check: name=package-cleanup result=fail` after it (alone when cleanup is
+    the only failure);
+  - a notary run that fails reports
+    `check: name=notary-phase result=fail reason=<phase>`;
+  - a release gate that fails reports
+    `check: name=release-gate result=fail detail=failures-<count>`, or
+    `reason=stopped-early` when it could not finish. The gate's manifest and
+    evidence checks have no line of their own, so a count above the named
+    failures points at them.
+
+  The packager's Gatekeeper assessments before notarization are recorded in
+  the manifest and stop nothing, so they have no status line. Every field is
+  a fixed token chosen by the script (`scripts/macos_release_status.sh`): a
   check name, a result, a reason code such as `certificate-not-listed`, a
-  fixed artifact label or an exit code. A value read from a manifest or a
-  tool is never printed, and a value that is not a plain token is replaced,
-  so no path, host name, signing identity or tool output reaches the log.
-  Writing a status line is best effort and never changes a check's result.
+  fixed artifact label, a failure count, or the launched app's numeric exit
+  code. No other value read from a manifest or a tool is printed, and a
+  value that is not a plain token is replaced, so no path, host name, signing
+  identity or tool output reaches the log. Writing a status line is best
+  effort and never changes a check's result.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
   signing reads a copy of the committed entitlements (and, for Developer ID

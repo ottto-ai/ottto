@@ -10,6 +10,17 @@ source "$SCRIPT_DIR/macos_release_archive.sh"
 source "$SCRIPT_DIR/macos_release_status.sh"
 # shellcheck source=scripts/macos_run_with_timeout.sh
 source "$SCRIPT_DIR/macos_run_with_timeout.sh"
+# A failed run ends with one status line naming the phase it stopped in, so a
+# failure outside the named checks is not anonymous. NOTARY_PHASE holds fixed
+# names only. First command of every EXIT trap, so $? is the exit status.
+NOTARY_PHASE="setup"
+notary_report_exit() {
+  local rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    ottto_release_status notary-phase fail "$NOTARY_PHASE"
+  fi
+}
+trap notary_report_exit EXIT
 
 MANIFEST=""
 KEYCHAIN_PROFILE="${OTTTO_NOTARY_PROFILE:-}"
@@ -204,9 +215,11 @@ stapler_retry() {
       break
     fi
     echo "stapler $action failed for $(basename "$target"); retrying in ${sleep_seconds}s ($attempt/$max_attempts)." >&2
-    if ! sleep "$sleep_seconds"; then
+    local wait_rc=0
+    sleep "$sleep_seconds" || wait_rc=$?
+    if [[ "$wait_rc" -ne 0 ]]; then
       ottto_release_status "stapler-$action" fail retry-wait "$label"
-      return 1
+      return "$wait_rc"
     fi
   done
 
@@ -230,7 +243,13 @@ replace_with_unlaunched_copy() {
   mv "$app_bundle" "$launched"
   mv "$fresh" "$app_bundle"
   rm -rf "$launched"
-  codesign --verify --strict --verbose=2 "$app_bundle" >/dev/null
+  local verify_rc=0
+  codesign --verify --strict --verbose=2 "$app_bundle" >/dev/null || verify_rc=$?
+  if [[ "$verify_rc" -ne 0 ]]; then
+    ottto_release_status unlaunched-copy-signature fail
+    return "$verify_rc"
+  fi
+  ottto_release_status unlaunched-copy-signature pass
 }
 
 prepare_app_staple_target() {
@@ -250,17 +269,6 @@ prepare_app_staple_target() {
       fi
     fi
   fi
-}
-
-# status_kind <manifest kind>: the fixed label a status line carries. The
-# manifest's own value is data and is never printed.
-status_kind() {
-  case "$1" in
-    macos_app) printf 'macos_app' ;;
-    cli) printf 'cli' ;;
-    daemon) printf 'daemon' ;;
-    *) printf 'other' ;;
-  esac
 }
 
 gatekeeper_assessment_type() {
@@ -393,7 +401,13 @@ rebuild_dmg_from_app() {
   # -mode: the volume root takes the private staging folder's 0700 otherwise.
   hdiutil create -volname "Ottto" -srcfolder "$staging" -mode 0755 -ov -format UDZO "$dmg_path" >/dev/null
   rm -rf "$staging"
-  codesign --force --timestamp --sign "$sign_identity" "$dmg_path"
+  local sign_rc=0
+  codesign --force --timestamp --sign "$sign_identity" "$dmg_path" || sign_rc=$?
+  if [[ "$sign_rc" -ne 0 ]]; then
+    ottto_release_status sign-rebuilt-disk-image fail
+    return "$sign_rc"
+  fi
+  ottto_release_status sign-rebuilt-disk-image pass
 }
 
 # Staple the notarization ticket onto the nested Sparkle helper bundles.
@@ -459,12 +473,13 @@ matches_filter() {
 # never against the working directory or the temporary copy below.
 manifest_dir="$(macos_release_manifest_dir "$MANIFEST")"
 tmp_manifest="$(mktemp)"
-trap 'rm -f "$tmp_manifest"' EXIT
+trap 'notary_report_exit; rm -f "$tmp_manifest"' EXIT
 cp "$MANIFEST" "$tmp_manifest"
 
 index=0
 processed=0
 while IFS= read -r artifact; do
+  NOTARY_PHASE="artifact-inputs"
   platform="$(jq -r '.platform' <<<"$artifact")"
   path_ref="$(jq -r '.path' <<<"$artifact")"
   verification_ref="$(jq -r '.verification_path // empty' <<<"$artifact")"
@@ -499,13 +514,15 @@ while IFS= read -r artifact; do
   # Each check below reports one status line (scripts/macos_release_status.sh)
   # with a fixed label for the artifact's kind as its detail; the manifest's
   # own values, names and paths stay out of it.
-  kind_label="$(status_kind "$kind")"
+  kind_label="$(ottto_release_artifact_label "$kind")"
+  NOTARY_PHASE="signature"
   if ! codesign --verify --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
     echo "Code signature does not verify for $name" >&2
     ottto_release_status signature-verifies fail "" "$kind_label"
     exit 1
   fi
   ottto_release_status signature-verifies pass "" "$kind_label"
+  NOTARY_PHASE="submit-and-staple"
   role=""
   if [[ "$PRIVACY_GATE" == "true" && "$VALIDATE_ONLY" != "true" ]] && ! role="$(notary_role "$kind" "$path")"; then
     echo "Artifact $name is not one of the release privacy gate's fixed archives" >&2
@@ -557,6 +574,7 @@ while IFS= read -r artifact; do
     fi
   fi
 
+  NOTARY_PHASE="assessment"
   if ! spctl --assess --type "$(gatekeeper_assessment_type "$kind")" --verbose "$verification_path" >/dev/null 2>&1; then
     echo "Gatekeeper assessment failed for $name" >&2
     ottto_release_status gatekeeper-assessment fail "" "$kind_label"
@@ -577,6 +595,7 @@ while IFS= read -r artifact; do
       ottto_release_status syspolicy-distribution pass
     fi
   fi
+  NOTARY_PHASE="manifest"
   sha256="$(sha256_file "$path")"
   jq \
     --argjson index "$index" \
@@ -591,11 +610,12 @@ while IFS= read -r artifact; do
   index=$((index + 1))
 done < <(jq -c '.artifacts[]' "$MANIFEST")
 
+NOTARY_PHASE="manifest"
 if [[ "$processed" -eq 0 ]]; then
   echo "No macOS artifacts matched the notarization filter." >&2
   exit 1
 fi
 
 mv "$tmp_manifest" "$MANIFEST"
-trap - EXIT
+trap notary_report_exit EXIT
 echo "Updated notarization state in $MANIFEST"

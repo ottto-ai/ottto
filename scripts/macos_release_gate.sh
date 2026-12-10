@@ -6,6 +6,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/macos_release_paths.sh"
 # shellcheck source=scripts/macos_companion_entitlements.sh
 source "$SCRIPT_DIR/macos_companion_entitlements.sh"
+# A gate that stops before its checks finish (a missing input, a manifest it
+# cannot read) says so in one status line; the counted failures report
+# themselves at the end.
+GATE_REPORTED=false
+gate_report_exit() {
+  local rc=$?
+  if [[ "$rc" -ne 0 && "$GATE_REPORTED" != "true" ]]; then
+    ottto_release_status release-gate fail stopped-early
+  fi
+}
+trap gate_report_exit EXIT
 
 MANIFEST=""
 
@@ -465,7 +476,10 @@ while IFS= read -r artifact; do
       if command -v codesign >/dev/null 2>&1; then
         if ! codesign --verify --deep --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
           echo "macOS app bundle signing/sealing verification failed for $name" >&2
+          ottto_release_status app-seal-verifies fail
           failures=$((failures + 1))
+        else
+          ottto_release_status app-seal-verifies pass
         fi
       elif [[ "$CHANNEL" == "stable" ]]; then
         echo "codesign is required to validate stable macOS app bundles: $name" >&2
@@ -534,13 +548,19 @@ while IFS= read -r artifact; do
     if command -v codesign >/dev/null 2>&1; then
       if ! codesign --verify --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
         echo "codesign verification failed for $name" >&2
+        ottto_release_status signature-verifies fail "" "$(ottto_release_artifact_label "$kind")"
         failures=$((failures + 1))
+      else
+        ottto_release_status signature-verifies pass "" "$(ottto_release_artifact_label "$kind")"
       fi
     fi
     if [[ "$CHANNEL" == "stable" ]] && command -v spctl >/dev/null 2>&1; then
       if ! spctl --assess --type "$(gatekeeper_assessment_type "$kind")" --verbose "$verification_path" >/dev/null 2>&1; then
         echo "Gatekeeper assessment failed for $name" >&2
+        ottto_release_status gatekeeper-assessment fail "" "$(ottto_release_artifact_label "$kind")"
         failures=$((failures + 1))
+      else
+        ottto_release_status gatekeeper-assessment pass "" "$(ottto_release_artifact_label "$kind")"
       fi
     fi
   fi
@@ -548,6 +568,10 @@ done < <(jq -c '.artifacts[]' "$MANIFEST")
 
 if [[ "$failures" -gt 0 ]]; then
   echo "Release gate failed with $failures issue(s)." >&2
+  # The gate's manifest and evidence checks have no status line of their own:
+  # the count says whether the named checks above explain the whole failure.
+  ottto_release_status release-gate fail "" "failures-$failures"
+  GATE_REPORTED=true
   exit 1
 fi
 
