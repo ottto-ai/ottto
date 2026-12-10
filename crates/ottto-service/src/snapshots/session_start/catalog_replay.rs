@@ -133,8 +133,8 @@ pub(crate) fn replay_claude_opening(
     let read = parser.reader.consumed_bytes();
     let report = &parser.reader.report;
     let outcome = match closed? {
-        None => CatalogOpening::Stopped,
-        Some(false) => CatalogOpening::Unclosed,
+        None => Err(CatalogOpening::Stopped),
+        Some(false) => Err(CatalogOpening::Unclosed),
         Some(true) => region.outcome(
             report.malformed_json_line_count + report.invalid_utf8_line_count > 0,
             parser.accumulator.session_start.inherited_prefix(),

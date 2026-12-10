@@ -1202,10 +1202,12 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 
 mod managed_policy;
 mod tool_catalog;
+#[cfg(test)]
+pub(crate) use tool_catalog::record_path as tool_catalog_record_path;
 pub(crate) use tool_catalog::{
     fence_for_uninstall as fence_tool_catalog_for_uninstall,
-    observe_hint as observe_tool_catalog_hint, record_path as tool_catalog_record_path,
-    stop as stop_tool_catalog, stop_locked as stop_tool_catalog_locked,
+    observe_hint as observe_tool_catalog_hint, stop as stop_tool_catalog,
+    stop_locked as stop_tool_catalog_locked,
 };
 
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
