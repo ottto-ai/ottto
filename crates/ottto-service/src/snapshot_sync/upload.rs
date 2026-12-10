@@ -351,14 +351,24 @@ pub(crate) fn retained_refusal_settles_for_test(
     )
 }
 
-/// Both exact contracts, so Pi (no base cache contract) never marks a patch.
+/// The source's capability and the hint's exact contract. The capability
+/// never grants the contract by itself.
+pub(super) fn cache_observations_negotiated(
+    source: SnapshotSource,
+    hint: &crate::snapshot_client::ActivityHintResponse,
+) -> bool {
+    source.session_cache_observations()
+        && hint.session_cache_observations_contract.as_deref()
+            == Some("session_cache_observations:v1")
+}
+
+/// Both exact contracts, so a source without the session cache observation
+/// capability (`SnapshotSource::session_cache_observations`) never marks a patch.
 pub(super) fn cache_full_replacement_negotiated(
     source: SnapshotSource,
     hint: &crate::snapshot_client::ActivityHintResponse,
 ) -> bool {
-    source != SnapshotSource::Pi
-        && hint.session_cache_observations_contract.as_deref()
-            == Some("session_cache_observations:v1")
+    cache_observations_negotiated(source, hint)
         && hint.cache_full_replacement_contract.as_deref() == Some("cache_full_replacement:v1")
 }
 

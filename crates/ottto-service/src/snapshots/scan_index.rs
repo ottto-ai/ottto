@@ -623,7 +623,7 @@ pub(crate) fn snapshot_quarantine_witness_for_context(
     context: &str,
 ) -> SnapshotQuarantineWitness {
     let mut witness = snapshot_quarantine_witness(source);
-    if matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex) {
+    if source.context_refusal_reprojection() {
         witness.contract.push_str(":upload_context:");
         witness.contract.push_str(context);
     }
