@@ -1524,7 +1524,7 @@ pub(super) fn finish_sync_source(
     });
     let ack_admission_limited =
         upload_progress.admit_upload_input(&mut scan_result.snapshots, &index);
-    if matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex)
+    if source.context_refusal_reprojection()
         && upload_progress.note_reprojected_context_refusals(&scan_result.snapshots)
     {
         upload_progress.save(&upload_progress_path)?;
