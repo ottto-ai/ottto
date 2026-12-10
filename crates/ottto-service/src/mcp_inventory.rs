@@ -1201,6 +1201,12 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+mod tool_catalog;
+pub(crate) use tool_catalog::{
+    fence_for_uninstall as fence_tool_catalog_for_uninstall,
+    observe_hint as observe_tool_catalog_hint, record_path as tool_catalog_record_path,
+    stop as stop_tool_catalog, stop_locked as stop_tool_catalog_locked,
+};
 
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
     discover_servers_in(
@@ -2322,6 +2328,9 @@ fn harvest_all_once(
     // dropping `<support>/mcp_inventory/disabled`. Checked first, so a disabled
     // machine does nothing — no credentials read, no network.
     if local_harvest_disabled(support_dir) {
+        // The tool-name catalog's consent ends with the kill switch; its
+        // sent hashes stay.
+        tool_catalog::stop(support_dir, false);
         return Ok(());
     }
     let (device, device_secret) = load_snapshot_device_credentials()?;
@@ -2398,10 +2407,25 @@ fn harvest_source(
     // re-claim/re-onboard/repoint (different identity) never inherits the marker
     // and falls through to harvesting, the default-on behavior.
     let marker = org_disabled_marker_path(support_dir, source);
+    let issued_at = std::time::SystemTime::now();
     let policy = match crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
     }) {
         Ok(hint) => {
+            // The tool-name catalog first, before every inventory-only
+            // return: it observes this hint (an Off revokes it) and, with a
+            // permit, reads new openings and sends their lists.
+            if source == SnapshotSource::ClaudeCode {
+                let seen = tool_catalog::Seen {
+                    support_dir,
+                    source,
+                    device,
+                    identity: &identity,
+                };
+                let outcome =
+                    tool_catalog::run_tick(client, &relay_token, &seen, home, &hint, issued_at);
+                eprintln!("mcp_tool_catalog_metrics {outcome}");
+            }
             if !hint.mcp_inventory_harvest_enabled {
                 write_org_disabled_marker(&marker, &identity);
                 return Ok(());

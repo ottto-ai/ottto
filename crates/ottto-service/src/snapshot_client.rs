@@ -849,6 +849,17 @@ pub struct ActivityHintResponse {
     pub codex_cloud_tasks_contract: Option<String>,
     #[serde(skip_serializing)]
     pub recommended_scan_after: String,
+    /// Exact `mcp_tool_catalog.v1` while the server takes the MCP tool-name
+    /// catalog (Claude Code only); missing/null/unknown sends none.
+    #[serde(default, skip_serializing)]
+    pub mcp_tool_catalog_contract: Option<String>,
+    /// The catalog's server epoch, set with the contract; a change resends
+    /// every list whose transcript is still on disk.
+    #[serde(default, skip_serializing)]
+    pub mcp_tool_catalog_epoch: Option<u64>,
+    /// RFC 3339: the catalog takes no list first seen before it.
+    #[serde(default, skip_serializing)]
+    pub mcp_tool_catalog_consent_since: Option<String>,
 }
 
 /// Decodes an activity hint and records whether `workspace_labels_enabled`
@@ -2894,6 +2905,21 @@ impl SnapshotApiClient {
                 .send_json(request),
         );
         relay_token_upload_response(sent, "mcp inventory")
+    }
+
+    /// POST one `mcp_tool_catalog.v1` body (Claude relay token). `Ok(None)`
+    /// is HTTP 413: the receiver refused the body's size.
+    pub fn upload_mcp_tool_catalog(&self, relay_token: &str, body: &[u8]) -> Result<Option<Value>> {
+        let sent = relay_sent(
+            relay_token,
+            self.relay_token_post("/api/v1/mcp/tool-catalog", relay_token)
+                .set("Content-Type", "application/json")
+                .send_bytes(body),
+        );
+        if matches!(&sent, Err(ureq::Error::Status(413, _))) {
+            return Ok(None);
+        }
+        relay_token_upload_response(sent, "mcp tool catalog").map(Some)
     }
 
     pub fn upload_context_footprint(&self, relay_token: &str, request: &Value) -> Result<Value> {
@@ -5573,7 +5599,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

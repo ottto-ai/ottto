@@ -1989,6 +1989,9 @@ pub(in crate::control) fn auth_reset(
         // A memory inventory pass started under this identity mints, sends
         // and writes nothing more.
         crate::context_footprint::end_memory_inventory_passes(&default_support_dir());
+        // The MCP tool-name catalog's consent ends; forgetting this Mac
+        // also deletes its sent hashes.
+        crate::mcp_inventory::stop_tool_catalog(&default_support_dir(), forget_installation);
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;

@@ -412,6 +412,17 @@ tokens those tool definitions add to every session. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
+MCP tool names at session start: while Readable labels and MCP inventory
+harvesting are on and the Ottto server accepts them, when the daemon starts and
+then every six hours it uploads each new list of MCP tool names that a Claude
+Code session on this Mac deferred when it started (the server name and its tool
+names, no descriptions or schemas), once per distinct list and never tied to a
+session, with the time the list was first seen. It reads them from Claude Code's
+own transcripts at send time, only for sessions that started after both settings
+were on and the daemon last started, reads each session's start once, and stores
+only fingerprints of the lists already sent. Turning either setting off, or the
+Claude source, stops it; sessions started while it was off are never read.
+
 Claude Code context read: while Claude is on for this Mac and unless the server
 has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
 expiry) the daemon runs `claude -p /context --no-session-persistence
@@ -523,7 +534,8 @@ With Readable labels off:
   hidden name. Agent roles outside the providers' built-in set are sent as
   `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
-  input schemas) is not collected, so no MCP server is started for it.
+  input schemas) is not collected, so no MCP server is started for it. Lists
+  of MCP tool names at session start are not uploaded either.
 
 Workspace and repository path hashes still upload: they are the identity keys that
 group a user's sessions, and an unchanged path always gives the same hash.

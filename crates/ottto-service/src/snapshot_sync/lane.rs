@@ -984,6 +984,9 @@ fn pause_source(support_dir: &Path, source: SnapshotSource) -> Result<Result<()>
         write_source_marker(&source_marker_path(support_dir, source), "pending")?;
         reset_collection_health(source);
         if source == SnapshotSource::ClaudeCode {
+            // The MCP tool-name catalog's consent ends in the same turn;
+            // its sent hashes stay.
+            crate::mcp_inventory::stop_tool_catalog_locked(support_dir, source);
             // A user-triggered erasure is immediate: the memory inventory
             // record goes now, in the same turn as the marker, so an
             // inventory pass saving under the turn sees one or the other.

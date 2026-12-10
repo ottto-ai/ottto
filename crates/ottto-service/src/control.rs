@@ -1826,6 +1826,7 @@ fn handle_command_with_work(
             // No memory inventory pass writes again, so none recreates the
             // support folder removed below.
             crate::context_footprint::fence_memory_inventory_for_uninstall(&default_support_dir());
+            crate::mcp_inventory::fence_tool_catalog_for_uninstall(&default_support_dir());
             let mut result = execute_local_uninstall(&home, UninstallExecutionOptions::DAEMON);
             sweep_telemetry_keys_for_uninstall(&mut result);
             match &authorization {
