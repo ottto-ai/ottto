@@ -814,7 +814,14 @@ pub(in crate::snapshots) enum Pi {}
 
 mod native_lines {
     use super::Pi;
-    use crate::snapshots::*;
+    use crate::snapshots::{
+        apply_pi_line, claude_request_census, pi_message_usage, pi_usage_event, pi_usage_value,
+        CodexTitleMetadata, FinishCapture, FinishFacts, FinishInputs, NativeLines,
+        SnapshotAccumulator, UsageEvidence, UsageShape,
+    };
+    use serde_json::Value;
+    use std::fs::File;
+    use std::path::Path;
 
     impl Pi {
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {

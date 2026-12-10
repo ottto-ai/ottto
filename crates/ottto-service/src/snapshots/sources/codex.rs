@@ -22,7 +22,14 @@ pub(in crate::snapshots) enum Codex {}
 
 mod native_lines {
     use super::Codex;
-    use crate::snapshots::*;
+    use crate::snapshots::{
+        apply_codex_line, claude_request_census, codex_archive_path, codex_total_usage,
+        CodexTitleMetadata, FinishCapture, FinishFacts, FinishInputs, NativeLines,
+        SnapshotAccumulator, UsageEvidence, UsageShape,
+    };
+    use serde_json::Value;
+    use std::fs::File;
+    use std::path::Path;
 
     impl Codex {
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {

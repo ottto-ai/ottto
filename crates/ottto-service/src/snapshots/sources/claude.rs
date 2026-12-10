@@ -21,7 +21,19 @@ pub(in crate::snapshots) enum Claude {}
 
 mod native_lines {
     use super::Claude;
-    use crate::snapshots::*;
+    use crate::snapshots::{
+        apply_claude_code_line, claude_code_delta_usage, claude_fork_line_provenance,
+        claude_request_census, claude_request_money, claude_subagent_identity, scan,
+        ClaudeFileBirth, ClaudeForkLineProvenance, CodexTitleMetadata, FinishCapture, FinishFacts,
+        FinishInputs, NativeLines, SnapshotAccumulator, UsageEvidence, UsageShape,
+    };
+    use serde_json::Value;
+    use std::fs::{self, File};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::time::UNIX_EPOCH;
 
     impl Claude {
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
