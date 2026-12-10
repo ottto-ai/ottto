@@ -160,6 +160,19 @@ fn codex_logged_schema_forms_render_their_pinned_sections() {
 }
 
 #[test]
+fn inlined_reference_carries_the_targets_description_and_min_items() {
+    let raw: &RawValue = serde_json::from_str(r##"{"type":"object",
+        "$defs":{"Values":{"type":"array","items":{"type":"string"},"minItems":2,"description":"Two values."}},
+        "properties":{"vals":{"$ref":"#/$defs/Values"}},"required":["vals"]}"##).unwrap();
+    let mut rendered = String::new();
+    schema::render(&mut rendered, raw, RenderPolicy::Strict).unwrap();
+    assert_eq!(
+        rendered,
+        "{\n// Two values.\nvals: string[], // minItems: 2\n}"
+    );
+}
+
+#[test]
 fn unsupported_split_shapes_have_no_candidate() {
     for raw in [
         r#"{"type":"object","properties":{"vals":{"type":"array","items":{"type":"object"}}}}"#,

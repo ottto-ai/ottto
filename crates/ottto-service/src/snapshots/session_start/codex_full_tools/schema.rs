@@ -108,7 +108,7 @@ struct Renderer<'a> {
     references: HashSet<String>,
 }
 
-impl Renderer<'_> {
+impl<'a> Renderer<'a> {
     /// Produce a text candidate independently of the provider count. Only a
     /// sole MCP namespace can try an unvalidated shape, and the caller still
     /// has to reconcile the complete request exactly.
@@ -120,26 +120,27 @@ impl Renderer<'_> {
         (condition || self.policy.allows_unproven()).then_some(())
     }
 
+    fn inline_reference(&mut self, fields: &Fields<'_>) -> Option<Fields<'a>> {
+        self.check(fields.0.len() == 1)?;
+        let reference = fields.read::<String>("$ref")??;
+        let name = reference.strip_prefix("#/$defs/")?;
+        if name.is_empty() || name.contains(['/', '~']) || !self.references.insert(name.to_owned())
+        {
+            return None;
+        }
+        let raw = self.definitions.as_ref()?.get(name)?;
+        let target: Fields<'_> = serde_json::from_str(raw.get()).ok()?;
+        // A reference to another reference is outside the single inline form.
+        target.get("$ref").is_none().then_some(target)
+    }
+
     fn render_type(&mut self, out: &mut String, fields: &Fields<'_>, depth: usize) -> Option<()> {
         if depth >= MAX_SCHEMA_DEPTH {
             return None;
         }
-        if let Some(reference) = fields.read::<String>("$ref")? {
-            self.check(fields.0.len() == 1)?;
-            let target = reference.strip_prefix("#/$defs/").and_then(|name| {
-                if name.is_empty()
-                    || name.contains(['/', '~'])
-                    || !self.references.insert(name.to_owned())
-                {
-                    return None;
-                }
-                self.definitions.as_ref()?.get(name)
-            });
-            return match target {
-                Some(target) => {
-                    let fields = serde_json::from_str(target.get()).ok()?;
-                    self.render_type(out, &fields, depth + 1)
-                }
+        if fields.get("$ref").is_some() {
+            return match self.inline_reference(fields) {
+                Some(inlined) => self.render_type(out, &inlined, depth),
                 None => self.fallback(out),
             };
         }
@@ -228,26 +229,54 @@ impl Renderer<'_> {
         writeln!(out, "{{").ok()?;
         if let Some(properties) = properties {
             for (key, raw) in properties.0 {
-                let property: Fields<'_> = serde_json::from_str(raw.get()).ok()?;
-                self.render_description(out, &property)?;
-                let optional = if required.contains(&key) { "" } else { "?" };
-                write!(out, "{key}{optional}: ").ok()?;
-                self.render_type(out, &property, depth + 1)?;
-                out.push(',');
-                if property
-                    .read::<Value>("type")?
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    == Some("array")
-                {
-                    if let Some(min_items) = property.read::<u64>("minItems")? {
-                        write!(out, " // minItems: {min_items}").ok()?;
-                    }
-                }
-                out.push('\n');
+                self.render_property(out, &key, raw, required.contains(&key), depth + 1)?;
             }
         }
         out.push('}');
+        Some(())
+    }
+
+    fn render_property(
+        &mut self,
+        out: &mut String,
+        key: &str,
+        raw: &RawValue,
+        required: bool,
+        depth: usize,
+    ) -> Option<()> {
+        let original: Fields<'_> = serde_json::from_str(raw.get()).ok()?;
+        let is_reference = original.get("$ref").is_some();
+        let inlined = if is_reference {
+            self.inline_reference(&original)
+        } else {
+            None
+        };
+        let property = inlined.as_ref().unwrap_or(&original);
+        let description = if original.get("description").is_some() {
+            &original
+        } else {
+            property
+        };
+        self.render_description(out, description)?;
+        let optional = if required { "" } else { "?" };
+        write!(out, "{key}{optional}: ").ok()?;
+        if is_reference && inlined.is_none() {
+            self.fallback(out)?;
+            return writeln!(out, ",").ok();
+        }
+        self.render_type(out, property, depth)?;
+        out.push(',');
+        if property
+            .read::<Value>("type")?
+            .as_ref()
+            .and_then(Value::as_str)
+            == Some("array")
+        {
+            if let Some(min_items) = property.read::<u64>("minItems")? {
+                write!(out, " // minItems: {min_items}").ok()?;
+            }
+        }
+        out.push('\n');
         Some(())
     }
 
