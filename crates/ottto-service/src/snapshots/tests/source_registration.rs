@@ -110,16 +110,30 @@ fn typed_source_registration() {
 
     assert_eq!(SnapshotSource::COUNT, 3);
     assert_eq!(SnapshotSource::CLAUDE_FIRST, [ClaudeCode, Codex, Pi]);
-    for (slug, source, newest_first) in [
-        ("codex", Codex, true),
-        ("claude_code", ClaudeCode, false),
-        ("pi", Pi, true),
+    for (slug, source, newest_first, cache_observations, refusal_reprojection) in [
+        ("codex", Codex, true, true, true),
+        ("claude_code", ClaudeCode, false, true, true),
+        ("pi", Pi, true, false, false),
     ] {
         assert_eq!(SnapshotSource::from_api_slug(slug), Some(source));
         assert_eq!(source.first_read_newest_first(), newest_first);
+        assert_eq!(source.session_cache_observations(), cache_observations);
+        assert_eq!(source.context_refusal_reprojection(), refusal_reprojection);
     }
     for slug in ["claude-code", " codex", "unknown", ""] {
         assert_eq!(SnapshotSource::from_api_slug(slug), None);
+    }
+
+    // Storage admission round-trips through each source's declared route: the
+    // stored source maps back, and the source's own index file name binds to it.
+    let namespace = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for source in SnapshotSource::ALL {
+        let (_, stored) = scan_index_integration::index_storage(source);
+        assert_eq!(stored.snapshot(), source);
+        let path = Path::new(namespace).join(scan_index_path_for_test(source).file_name().unwrap());
+        let binding = scan_index_integration::scan_index_storage_binding(&path).unwrap();
+        assert_eq!(binding.source.snapshot(), source);
+        assert_eq!(binding.namespace_hash, namespace);
     }
 
     let index = super::super::ScanIndex::default();

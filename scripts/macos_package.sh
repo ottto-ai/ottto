@@ -828,14 +828,24 @@ if [[ -n "$COMPANION_PROFILE" ]]; then
   if ! ottto_macos_check_signed_companion_release "$APP_BUNDLE" "$COMPANION_PROFILE"; then
     exit 1
   fi
+  # Local preflight can reject a Developer ID app with an embedded profile
+  # that Apple's notary service accepts.
   if ! command -v syspolicy_check >/dev/null 2>&1; then
     ottto_release_status syspolicy-notary-submission skipped tool-missing
-  elif ! syspolicy_check notary-submission "$APP_BUNDLE" >/dev/null 2>&1; then
-    echo "syspolicy_check notary-submission refused the signed Ottto.app" >&2
-    ottto_release_status syspolicy-notary-submission fail
-    exit 1
+  elif notary_preflight_output="$(syspolicy_check notary-submission "$APP_BUNDLE" 2>&1)"; then
+    notary_preflight_detail=""
+    if [[ "$notary_preflight_output" == *"App passed all pre-notarization checks"* ]]; then
+      notary_preflight_detail="ready-for-upload"
+    fi
+    ottto_release_status syspolicy-notary-submission pass preflight-passed "$notary_preflight_detail"
   else
-    ottto_release_status syspolicy-notary-submission pass
+    notary_preflight_detail="exit-$?"
+    # Report recognized short messages as fixed tokens for the release log.
+    case "$notary_preflight_output" in
+      *"Gatekeeper rejected this file"*) notary_preflight_detail="gatekeeper-rejected-this-file" ;;
+      *"Codesign Error"*) notary_preflight_detail="codesign-error" ;;
+    esac
+    ottto_release_status syspolicy-notary-submission advisory-fail preflight-rejected "$notary_preflight_detail"
   fi
 else
   expected_companion_entitlements="[\"$OTTTO_MACOS_COMPANION_ENTITLEMENT_KEY\"]"

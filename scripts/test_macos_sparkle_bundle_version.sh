@@ -841,7 +841,13 @@ PYTHON
 cat > "$mock_bin/syspolicy_check" <<'SYSPOLICY'
 #!/usr/bin/env bash
 printf 'syspolicy_check %s\n' "$*" >> "${ORDER_LOG:-/dev/null}"
-exit 0
+if [[ "$1" == notary-submission ]]; then
+  if [[ "${FIXTURE_NOTARY_PREFLIGHT_FAIL:-}" == true ]]; then
+    printf 'Codesign Error: %s\nGatekeeper rejected this file.\n' "$2" >&2
+    exit 70
+  fi
+  printf 'App passed all pre-notarization checks and is ready for upload to the Apple notary service.\n'
+fi
 SYSPOLICY
 # FIXTURE_RM_FAIL: removing the packager's signing-input scratch folder fails.
 cat > "$mock_bin/rm" <<'RM'
@@ -963,7 +969,7 @@ for helper in "$signed_app/Contents/Helpers/ottto" "$signed_app/Contents/Helpers
   fi
 done
 grep -Fxq "syspolicy_check notary-submission $signed_app" "$ORDER_LOG" || {
-  echo "The signed app must pass syspolicy_check notary-submission before notarization" >&2
+  echo "The signed app must run syspolicy_check notary-submission before notarization" >&2
   exit 1
 }
 # [behaviour] A profile that does not list the certificate that signed the app
@@ -998,7 +1004,7 @@ check: name=embedded-profile result=pass
 check: name=signing-certificate result=pass
 check: name=profile-authorizes-signing result=pass
 check: name=helper-entitlements result=pass
-check: name=syspolicy-notary-submission result=pass
+check: name=syspolicy-notary-submission result=pass reason=preflight-passed detail=ready-for-upload
 check: name=binary-entitlements result=pass
 check: name=debug-map-stripped result=pass
 check: name=debug-symbols-kept result=pass
@@ -1009,6 +1015,28 @@ STATUS
 grep '^check: ' "$TMP_DIR/signed.out" > "$TMP_DIR/signed-status.txt" || true
 if ! diff -u "$TMP_DIR/expected-status.txt" "$TMP_DIR/signed-status.txt" >&2; then
   echo "A Developer ID build must report each signing step and check once, in order" >&2
+  exit 1
+fi
+# [behaviour] A preflight refusal is visible through the quiet wrapper and
+# packaging completes with all subsequent checks and signing steps passing.
+notary_advisory_line="check: name=syspolicy-notary-submission result=advisory-fail reason=preflight-rejected detail=gatekeeper-rejected-this-file"
+FIXTURE_NOTARY_PREFLIGHT_FAIL=true FIXTURE_DECODED_PROFILE="$good_profile" release_env \
+  bash "$ROOT/scripts/macos_quiet_step.sh" "package" bash "$repo/scripts/macos_package.sh" \
+    --app-root "$app_root" --app-source-commit "$signed_commit" \
+    --version "0.1.92-rc3" --channel stable-candidate --release-notes "Advisory fixture" \
+    --sign-identity "Fixture Developer ID" \
+    --output-dir "$TMP_DIR/signed-advisory-output" >"$TMP_DIR/signed-advisory.out" 2>&1 || {
+      cat "$TMP_DIR/signed-advisory.out" >&2
+      echo "A preflight refusal must allow packaging to complete" >&2
+      exit 1
+    }
+{
+  sed "s/^check: name=syspolicy-notary-submission .*/$notary_advisory_line/" "$TMP_DIR/expected-status.txt"
+  printf 'package: ok\n'
+} > "$TMP_DIR/expected-advisory-status.txt"
+diff -u "$TMP_DIR/expected-advisory-status.txt" "$TMP_DIR/signed-advisory.out" >&2
+if [[ ! -f "$TMP_DIR/signed-advisory-output/release-manifest.json" ]]; then
+  echo "An advisory preflight refusal must still produce a release manifest" >&2
   exit 1
 fi
 # expect_status_line <label> <line>: the failed build of that label reported it.
@@ -1034,10 +1062,11 @@ if grep -Fq "check: name=sign-app-bundle" "$TMP_DIR/signed-sign-failure.out"; th
 fi
 # [behaviour] A signed app that does not stay up reports the launch check's
 # fixed reason and the process exit code.
-FIXTURE_LAUNCH_EXIT_CODE=137 FIXTURE_DECODED_PROFILE="$good_profile" \
+FIXTURE_NOTARY_PREFLIGHT_FAIL=true FIXTURE_LAUNCH_EXIT_CODE=137 FIXTURE_DECODED_PROFILE="$good_profile" \
   package_build_expect_failure signed-launch-failure \
     "check: name=packaged-app-launch result=fail reason=exited_before_wait detail=exit-137" \
     --app-root "$app_root" --app-source-commit "$signed_commit" --sign-identity "Fixture Developer ID"
+expect_status_line signed-launch-failure "$notary_advisory_line"
 expect_status_line signed-launch-failure "check: name=package-phase result=fail reason=launch-check"
 # [behaviour] An option without its value is a usage error that fails and
 # names its phase, also under the system bash with the exit trap in place.
@@ -1076,7 +1105,7 @@ if FIXTURE_LEAF="another-leaf" FIXTURE_DECODED_PROFILE="$good_profile" release_e
   echo "Expected the quiet packaging step to fail" >&2
   exit 1
 fi
-status_line='check: name=[a-z0-9-]+ result=(pass|fail|skipped)( reason=[a-z0-9_+-]+)?( detail=[a-z0-9_+-]+)?'
+status_line='check: name=[a-z0-9-]+ result=(pass|fail|skipped|advisory-fail)( reason=[a-z0-9_+-]+)?( detail=[a-z0-9_+-]+)?'
 if grep -Evq "^($status_line|package: failed \(exit 1\))\$" "$TMP_DIR/quiet.out"; then
   echo "The quiet packaging step printed a line that is not a typed status line:" >&2
   cat "$TMP_DIR/quiet.out" >&2

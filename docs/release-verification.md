@@ -508,6 +508,11 @@ design and is scanned again at each later stage.
     finish. The gate's manifest and evidence checks have no line of their
     own.
 
+  A refusal from `syspolicy_check notary-submission` reports
+  `result=advisory-fail` and packaging continues. Recognized short tool messages
+  are reported as fixed detail tokens. The packager's launch check and the
+  notary helper's post-staple distribution check still stop on failure.
+
   The packager's Gatekeeper assessments before notarization are recorded in
   the manifest and stop nothing, so they have no status line. Every field is
   a fixed token chosen by the script (`scripts/macos_release_status.sh`): a

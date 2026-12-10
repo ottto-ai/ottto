@@ -132,6 +132,31 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source may negotiate the server's session cache
+    /// observation contract. The capability alone grants nothing: the hint must
+    /// still name the exact contract. Every source answers explicitly, so a new
+    /// source does not compile until it decides.
+    pub(crate) const fn session_cache_observations(self) -> bool {
+        match self {
+            SnapshotSource::ClaudeCode | SnapshotSource::Codex => true,
+            // Pi has no session cache observation contract.
+            SnapshotSource::Pi => false,
+        }
+    }
+
+    /// Whether this source re-projects held refusals under the active upload
+    /// context: its refusal witness contract carries the context suffix, and
+    /// finish re-records held refusals when that context changes. Every source
+    /// answers explicitly, so a new source does not compile until it decides.
+    pub(crate) const fn context_refusal_reprojection(self) -> bool {
+        match self {
+            SnapshotSource::ClaudeCode | SnapshotSource::Codex => true,
+            // Pi refusals are not re-projected under an upload context; its
+            // refusal witness stays the plain source contract.
+            SnapshotSource::Pi => false,
+        }
+    }
+
     pub fn default_roots(self, home: &Path) -> Vec<PathBuf> {
         match self {
             SnapshotSource::Codex => vec![

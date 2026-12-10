@@ -8,7 +8,7 @@
 # line to the file descriptor named by OTTTO_STATUS_FD (standard error when
 # it is unset):
 #
-#   check: name=<check> result=<pass|fail|skipped>[ reason=<token>][ detail=<token>]
+#   check: name=<check> result=<pass|fail|skipped|advisory-fail>[ reason=<token>][ detail=<token>]
 #
 # Every field is a fixed token chosen by the calling script. A value that is
 # not a plain token is replaced, never printed, so no path, host name, signing
@@ -16,7 +16,7 @@
 
 OTTTO_RELEASE_STATUS_TOKEN='^[a-z0-9][a-z0-9_+-]{0,255}$'
 
-# ottto_release_status <check> <pass|fail|skipped> [<reason>] [<detail>]
+# ottto_release_status <check> <pass|fail|skipped|advisory-fail> [<reason>] [<detail>]
 ottto_release_status() {
   local check="${1:-}" result="${2:-}" reason="${3:-}" detail="${4:-}"
   local fd="${OTTTO_STATUS_FD:-2}"
@@ -24,7 +24,7 @@ ottto_release_status() {
   [[ "$fd" =~ ^[0-9]$ ]] || fd=2
   [[ "$check" =~ $OTTTO_RELEASE_STATUS_TOKEN && "${#check}" -le 64 ]] || check="unnamed-check"
   case "$result" in
-    pass | fail | skipped) ;;
+    pass | fail | skipped | advisory-fail) ;;
     *) result="fail" reason="invalid-result" detail="" ;;
   esac
   line="check: name=$check result=$result"
