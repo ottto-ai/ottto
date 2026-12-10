@@ -992,6 +992,7 @@ def receipt_dirs(testcase, base, head, bodies=None):
 
 
 @mock.patch.object(money_equivalence, "REQUIRED_STEP_TRACES", {"existing-0"})
+@mock.patch.object(money_equivalence, "HEAD_ONLY_STEP_TRACES", frozenset())
 class StepTraceTests(unittest.TestCase):
     def compare(self, base, head, missing_file=None, log=None, on_disk=None, declared=()):
         left, right = receipt_dirs(self, [], [])
@@ -1103,8 +1104,9 @@ class StepTraceTests(unittest.TestCase):
 class RequiredStepTraceTests(unittest.TestCase):
     def test_the_required_list_is_every_fixed_and_scheduling_cycle(self):
         required = money_equivalence.REQUIRED_STEP_TRACES
-        self.assertEqual(len(required), 898)
-        self.assertIn("codex_continuation_prepare", required)
+        self.assertEqual(len(required), 897)
+        self.assertNotIn("codex_continuation_prepare", required)
+        self.assertIn("codex_continuation_prepare", money_equivalence.HEAD_ONLY_STEP_TRACES)
         self.assertEqual(sum(name.startswith("schedule_") for name in required), 848)
         self.assertFalse({name for name in required if name.startswith("c11_")})
         # Each scheduling run is listed at its full length, and each result row once per run.
