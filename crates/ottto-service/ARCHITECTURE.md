@@ -823,7 +823,7 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
   `control_plane_health`, `session_launch/`, `launch_events`, `agent_configs/`.
 - **Process host and install**: `main.rs`, `lib.rs`, `daemon/`, `macos_service/`,
-  `legacy_service`, `service_bootstrap`, `homebrew_step_aside`, `locked_state_dir`,
+  `service_bootstrap`, `homebrew_step_aside`, `locked_state_dir`,
   `local_state_sweep`, `process_guard`, `keychain`, `app_bundle_version`, `command_env`.
 - **Local telemetry and diagnostics**: `claude_local_otel/`, `otlp_relay/`,
   `claude_shell_telemetry`, `local_resource_diagnostics/`, `codex_scan_diagnostics`,
