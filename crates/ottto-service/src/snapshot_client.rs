@@ -792,6 +792,10 @@ pub struct ActivityHintResponse {
     /// Codex footprint measurements require a current server opt-in.
     #[serde(default)]
     pub codex_skill_list_contract: Option<String>,
+    /// Exact `agent_memory_inventory.v1` once the receiver takes the daemon's
+    /// body; missing/null/unknown sends no memory inventory.
+    #[serde(default)]
+    pub agent_memory_inventory_contract: Option<String>,
     #[serde(default)]
     pub session_attribution_enabled: bool,
     /// Additive server capability for bounded private labels on opaque
@@ -2899,6 +2903,19 @@ impl SnapshotApiClient {
                 .send_json(request),
         );
         relay_token_upload_response(sent, "context footprint")
+    }
+
+    /// Upload one `agent_memory_inventory.v1` body (Claude relay token).
+    /// `body` is the already encoded JSON request (the collector sizes and
+    /// digests it once).
+    pub fn upload_agent_memory_inventory(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
+        let sent = relay_sent(
+            relay_token,
+            self.relay_token_post("/api/v1/agent-memory/inventory", relay_token)
+                .set("Content-Type", "application/json")
+                .send_bytes(body),
+        );
+        relay_token_upload_response(sent, "memory inventory")
     }
 
     /// A POST with the source-scoped relay token; see
@@ -5556,7 +5573,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

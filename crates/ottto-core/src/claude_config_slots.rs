@@ -373,6 +373,13 @@ impl FileClaudeConfigSlotSettingsStore {
             .collect())
     }
 
+    /// The registry status with the same bounded regular-file read as
+    /// [`Self::registered_config_dirs`] and no retired reconnect sidecar.
+    pub fn load_bounded(&self) -> Result<ClaudeAccountsStatusV1, ClaudeConfigSlotSettingsError> {
+        let persisted = self.load_persisted_with_limit(Some(1024 * 1024), false)?;
+        Ok(status_contract(&persisted))
+    }
+
     /// Inspect the current registry while holding the same process and
     /// cross-process transaction lock used by consent/registration mutations.
     /// This lets a caller serialize a final consent check with a bounded

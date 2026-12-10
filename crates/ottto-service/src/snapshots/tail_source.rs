@@ -851,7 +851,9 @@ fn read_shared_page(
 /// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
 /// later build writes for a start it counted: this build keeps a sealed
 /// start's extension and writes it back unchanged as v2, and writes v1
-/// otherwise. The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
+/// otherwise. The MCP servers roster accepts v1 and v2, which appends each
+/// row's Codex `deferred_tokens` and is written only when a row holds them.
+/// The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
 /// its source never sets is never stored (the Codex agent label and prelude on
 /// Claude).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -878,6 +880,7 @@ const FACTS: [Fact; 7] = [
 const FACT_VERSION: u64 = 1;
 const WORKSPACE_BINDING_VERSION: u64 = 2;
 const OPENING_MCP_SCHEMAS_VERSION: u64 = 2;
+const MCP_SERVER_TOKENS_VERSION: u64 = 2;
 /// A Codex prelude fact with an extension after the v1 fields: a sealed
 /// start a later build counted. This build writes it back only as it read it,
 /// so that build can roll back to this one with nothing held, re-read or
@@ -916,6 +919,9 @@ impl Fact {
             }
             Self::CodexPrelude if acc.session_start.has_sealed_codex_start() => {
                 CODEX_PRELUDE_EXTENSION_VERSION
+            }
+            Self::McpServers if acc.session_start.has_mcp_roster_tokens() => {
+                MCP_SERVER_TOKENS_VERSION
             }
             _ => FACT_VERSION,
         })?;
@@ -965,6 +971,7 @@ impl Fact {
             && !(fact == Self::Workspace && version == WORKSPACE_BINDING_VERSION)
             && !(fact == Self::OpeningSettings && version == OPENING_MCP_SCHEMAS_VERSION)
             && !(fact == Self::CodexPrelude && version == CODEX_PRELUDE_EXTENSION_VERSION)
+            && !(fact == Self::McpServers && version == MCP_SERVER_TOKENS_VERSION)
         {
             return Err(ReconstructCause::INCOMPATIBLE);
         }
@@ -998,7 +1005,9 @@ impl Fact {
                 into.session_start.take_opening_fact(&mut d, mcp_schemas)?
             }
             Self::AgentLabel => into.codex_agent_label = <Option<String> as Durable>::take(&mut d)?,
-            Self::McpServers => into.session_start.take_mcp_roster(&mut d)?,
+            Self::McpServers => into
+                .session_start
+                .take_mcp_roster(&mut d, version == MCP_SERVER_TOKENS_VERSION)?,
             Self::CodexPrelude => {
                 into.session_start.take_codex_prelude_fact(&mut d)?;
                 if version == CODEX_PRELUDE_EXTENSION_VERSION {

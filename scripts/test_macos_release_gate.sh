@@ -20,6 +20,9 @@ require_command shasum
 jq -e '
   (.required | index("rollback"))
   and (.required | index("supply_chain"))
+  and (.required | index("companion_profile_sha256") == null)
+  and (.properties.companion_profile_sha256
+       | .type == "string" and .maxLength == 64 and .pattern == "^[0-9a-f]{64}$")
   and (.properties.rollback.required | index("immutable_prefix"))
   and (.properties.rollback.required | index("latest_manifest_url"))
   and (.properties.rollback.properties.preserve_failed_version.const == true)
@@ -200,6 +203,10 @@ write_manifest() {
 dev_manifest="$REL/dev-manifest.json"
 write_manifest "dev" "$sha" "false" "false" "false" "$dev_manifest"
 "$GATE" --manifest "$dev_manifest" >/dev/null
+
+profile_manifest="$REL/profile-manifest.json"
+jq --arg sha256 "$sha" '.companion_profile_sha256 = $sha256' "$dev_manifest" > "$profile_manifest"
+"$GATE" --manifest "$profile_manifest" >/dev/null
 
 # expect_gate_failure <label> <expected message> <jq filter>: a dev manifest
 # variant, written beside the release files, must fail with that message.

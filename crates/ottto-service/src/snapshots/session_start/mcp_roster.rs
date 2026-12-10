@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::ops::Range;
 
 const MAX_ROWS: usize = 256;
 const MAX_HASHES: usize = 4096;
@@ -38,6 +39,12 @@ pub(crate) struct Metrics {
     deferred_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deferred_chars: Option<u64>,
+    /// Codex: the start's `o200k_base` tokens wholly inside the namespace
+    /// line `deferred_chars` counts, from the one count of the sealed
+    /// deferred block. Kept only beside that line and a start sent with its
+    /// token group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     late_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,12 +52,14 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
+    /// The six fields a version 1 roster fact stores (not `deferred_tokens`).
     fn fields(&self) -> [Option<u64>; 6] {
         let Self {
             full_count,
             full_chars,
             deferred_count,
             deferred_chars,
+            deferred_tokens: _,
             late_count,
             instructions_chars,
         } = *self;
@@ -72,9 +81,16 @@ impl Metrics {
             full_chars,
             deferred_count,
             deferred_chars,
+            deferred_tokens: None,
             late_count,
             instructions_chars,
         }
+    }
+
+    /// Whether `deferred_tokens` is known wherever there is a namespace
+    /// line: present, or there is no line.
+    fn tokens_known(&self) -> bool {
+        self.deferred_tokens.is_some() || self.deferred_chars.unwrap_or(0) == 0
     }
 
     fn score(&self) -> (u64, u64) {
@@ -90,10 +106,21 @@ impl Metrics {
     fn add(&mut self, other: &Self) {
         let left = self.fields();
         let right = other.fields();
-        *self = Self::from_fields(std::array::from_fn(|i| match (left[i], right[i]) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (a, b) => a.or(b),
-        }));
+        // A sum that would leave out a line's unknown tokens is unknown.
+        let tokens = if self.tokens_known() && other.tokens_known() {
+            sum(self.deferred_tokens, other.deferred_tokens)
+        } else {
+            None
+        };
+        *self = Self::from_fields(std::array::from_fn(|i| sum(left[i], right[i])));
+        self.deferred_tokens = tokens;
+    }
+}
+
+fn sum(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -115,9 +142,21 @@ impl LocalRow {
     }
 }
 
+/// A namespace line a row's `deferred_chars` took on one transcript line:
+/// its deferred block, the line's byte range in that block, and the row.
+pub(super) struct NamespaceLine<'v> {
+    pub(super) block: &'v str,
+    pub(super) span: Range<usize>,
+    pub(super) row: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalRosterRows {
     rows: Vec<LocalRow>,
+    /// Set only by `into_rows`: request 1 was measured with no MCP content,
+    /// the roster read its tool list and never saturated, so no rows means
+    /// no MCP server at start.
+    complete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,8 +208,8 @@ crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturat
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
-crate::heap_layout_bound::fields!(LocalRosterRows; rows);
-crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, late_count, instructions_chars });
+crate::heap_layout_bound::fields!(LocalRosterRows; rows, complete);
+crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, deferred_tokens, late_count, instructions_chars });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
 fn hash64(domain: &[u8], bytes: &[u8]) -> u64 {
@@ -246,8 +285,52 @@ impl McpRoster {
     }
 
     fn digest(&self) -> Option<u64> {
-        let bytes = Enc::count_write(usize::MAX, |e| self.put(e)).ok()?;
+        let bytes = Enc::count_write(usize::MAX, |e| self.put_fact(e)).ok()?;
         Some(hash64(b"mcp-roster-fact\0", &bytes))
+    }
+
+    /// Whether a row holds `deferred_tokens`: its fact is then version 2.
+    fn has_tokens(&self) -> bool {
+        self.rows
+            .rows
+            .iter()
+            .any(|row| row.metrics.deferred_tokens.is_some())
+    }
+
+    /// The fact body: the version 1 roster, then, in version 2, one varint
+    /// per row holding `deferred_tokens` (0 none, else tokens + 1).
+    fn put_fact(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
+        self.put(e)?;
+        if self.has_tokens() {
+            for row in &self.rows.rows {
+                e.varint(
+                    row.metrics
+                        .deferred_tokens
+                        .map_or(0, |n| n.saturating_add(1)),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::put_fact`]'s inverse. A version 2 body holds tokens, and only
+    /// on rows with a namespace line.
+    fn take_fact(d: &mut Dec<'_>, tokens: bool) -> Result<Self, Corrupt> {
+        let mut roster = Self::take(d)?;
+        if tokens {
+            for row in &mut roster.rows.rows {
+                let row_tokens = d.varint()?.checked_sub(1);
+                if row_tokens.is_some() && row.metrics.deferred_chars.unwrap_or(0) == 0 {
+                    return Err(Corrupt);
+                }
+                row.metrics.deferred_tokens = row_tokens;
+            }
+            if !roster.has_tokens() {
+                return Err(Corrupt);
+            }
+            roster.stored = roster.digest();
+        }
+        Ok(roster)
     }
 
     /// The row's index. A tool spelling replaces an instruction display name.
@@ -424,13 +507,21 @@ impl McpRoster {
         }
     }
 
-    pub(super) fn observe_codex(&mut self, value: &Value, opening: bool) {
+    /// One Codex line. Returns the namespace lines whose units a row's
+    /// `deferred_chars` took on this line, at most one per row, for the
+    /// start's token count to fill that row's `deferred_tokens`.
+    pub(super) fn observe_codex<'v>(
+        &mut self,
+        value: &'v Value,
+        opening: bool,
+    ) -> Vec<NamespaceLine<'v>> {
         use crate::codex_prelude_footprint::{
             classify_response_item, labeled_message, labeled_text, BlockKind, ResponseItem,
         };
 
+        let mut lines = Vec::new();
         let Some(payload) = value.get("payload") else {
-            return;
+            return lines;
         };
         match str_at(value, "type") {
             Some("world_state") => self.codex_world(payload, opening),
@@ -440,13 +531,14 @@ impl McpRoster {
                 if let Some((blocks, kinds)) = labeled_message(payload) {
                     for (block, kind) in blocks.iter().zip(kinds) {
                         if let Some((BlockKind::DeferredTools, text)) = labeled_text(block, kind) {
-                            self.codex_block(text, opening);
+                            self.codex_block(text, opening, &mut lines);
                         }
                     }
                 }
             }
             _ => {}
         }
+        lines
     }
 
     fn codex_world(&mut self, payload: &Value, opening: bool) {
@@ -492,7 +584,14 @@ impl McpRoster {
         }
     }
 
-    fn codex_block(&mut self, text: &str, opening: bool) {
+    /// `lines` gets the line each row's `deferred_chars` takes here (a later
+    /// line of the same row replaces an earlier one).
+    fn codex_block<'v>(
+        &mut self,
+        text: &'v str,
+        opening: bool,
+        lines: &mut Vec<NamespaceLine<'v>>,
+    ) {
         let mut removed = false;
         for line in text.lines() {
             if line.starts_with("Removed deferred tool namespaces:") {
@@ -518,37 +617,85 @@ impl McpRoster {
                             .iter()
                             .any(|row| row.name == local_name(name).as_ref())
                 {
-                    self.codex_namespace(name, Some(units(line)), opening);
+                    if let Some(index) = self.codex_namespace(name, Some(units(line)), opening) {
+                        // `line` is a subslice of `text`.
+                        let start = line.as_ptr() as usize - text.as_ptr() as usize;
+                        let line = NamespaceLine {
+                            block: text,
+                            span: start..start + line.len(),
+                            row: index,
+                        };
+                        match lines.iter_mut().find(|seen| seen.row == index) {
+                            Some(seen) => *seen = line,
+                            None => lines.push(line),
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn codex_namespace(&mut self, name: &str, chars: Option<u64>, opening: bool) {
+    /// The row whose `deferred_chars` took `chars`, a namespace line's
+    /// units: its `deferred_tokens` waits for the start's count of that line.
+    fn codex_namespace(&mut self, name: &str, chars: Option<u64>, opening: bool) -> Option<usize> {
         let name = local_name(name);
         let existing = self.rows.rows.iter().any(|row| row.name == name.as_ref());
         let world_tools = self.world_tools;
-        let Some(index) = self.row(&name, false) else {
-            return;
-        };
+        let index = self.row(&name, false)?;
         let metrics = &mut self.rows.rows[index].metrics;
-        if opening {
-            let chars = chars.or(metrics.deferred_chars).or(Some(0));
-            if metrics.deferred_chars.is_none() || world_tools {
-                metrics.deferred_chars = chars;
+        if !opening {
+            if !existing {
+                metrics.late_count = Some(1);
             }
-        } else if !existing {
-            metrics.late_count = Some(1);
+            return None;
+        }
+        if metrics.deferred_chars.is_some() && !world_tools {
+            return None;
+        }
+        match chars {
+            Some(chars) => {
+                metrics.deferred_chars = Some(chars);
+                metrics.deferred_tokens = None;
+                Some(index)
+            }
+            // A name with no line keeps the line, and tokens, it had.
+            None => {
+                metrics.deferred_chars.get_or_insert(0);
+                None
+            }
+        }
+    }
+
+    /// The start's count of the namespace line a row's `deferred_chars` took.
+    pub(super) fn set_line_tokens(&mut self, row: usize, tokens: u64) {
+        let row = self.rows.rows.get_mut(row);
+        if let Some(row) = row.filter(|row| row.metrics.deferred_chars.unwrap_or(0) > 0) {
+            row.metrics.deferred_tokens = Some(tokens);
+        }
+    }
+
+    /// The start sealed without its token group: no row's tokens are sent,
+    /// so none are kept.
+    pub(super) fn clear_line_tokens(&mut self) {
+        for row in &mut self.rows.rows {
+            row.metrics.deferred_tokens = None;
         }
     }
 
     /// The local rows, and whether they differ from the stored fact this
     /// roster was decoded from. A roster read from byte zero has no stored
-    /// fact to compare, so it reports no change.
+    /// fact to compare, so it reports no change. The rows are complete when
+    /// request 1's measured parts hold no MCP names or instructions and the
+    /// roster read its tool list: the measured shape (Claude) or a
+    /// world-state tool section (Codex). `mcp_names_tokens` is the
+    /// `start_tokens_mcp_names` the start sends: without it no row sends
+    /// `deferred_tokens`.
     pub(super) fn into_rows(
         self,
         full_measured: bool,
         instructions_total: Option<u64>,
+        names_total: Option<u64>,
+        mcp_names_tokens: Option<u64>,
     ) -> (LocalRosterRows, bool) {
         let changed = !self.rows.rows.is_empty()
             && self
@@ -557,8 +704,13 @@ impl McpRoster {
         let Self {
             mut rows,
             names_saturated,
+            world_tools,
             ..
         } = self;
+        rows.complete = !names_saturated
+            && names_total == Some(0)
+            && instructions_total == Some(0)
+            && (full_measured || world_tools);
         let attributed = rows
             .rows
             .iter()
@@ -588,6 +740,21 @@ impl McpRoster {
             if names_saturated {
                 metrics.deferred_count = None;
                 metrics.late_count = None;
+            }
+            if mcp_names_tokens.is_none() || metrics.deferred_chars.unwrap_or(0) == 0 {
+                metrics.deferred_tokens = None;
+            }
+        }
+        // Each row's tokens are a disjoint part of the block's count; a sum
+        // over it is not that count's, so none is sent.
+        let token_sum = rows
+            .rows
+            .iter()
+            .filter_map(|row| row.metrics.deferred_tokens)
+            .try_fold(0u64, u64::checked_add);
+        if mcp_names_tokens.is_some_and(|total| token_sum.is_none_or(|sum| sum > total)) {
+            for row in &mut rows.rows {
+                row.metrics.deferred_tokens = None;
             }
         }
         (rows, changed)
@@ -766,7 +933,10 @@ impl Durable for McpRoster {
             return Err(Corrupt);
         }
         let mut roster = Self {
-            rows: LocalRosterRows { rows },
+            rows: LocalRosterRows {
+                rows,
+                complete: false,
+            },
             hashes,
             staged,
             names_saturated: bool::take(d)?,
@@ -791,52 +961,99 @@ impl SessionStartState {
         self.mcp_roster.is_some()
     }
 
+    /// Whether the roster fact is version 2: a row holds `deferred_tokens`.
+    pub(in crate::snapshots) fn has_mcp_roster_tokens(&self) -> bool {
+        self.mcp_roster
+            .as_deref()
+            .is_some_and(McpRoster::has_tokens)
+    }
+
     pub(in crate::snapshots) fn put_mcp_roster(
         &self,
         e: &mut crate::durable_tail_codec::Enc<'_>,
     ) -> Result<(), crate::durable_tail_codec::Refuse> {
-        use crate::durable_tail_codec::{Durable, Refuse};
+        use crate::durable_tail_codec::Refuse;
         self.mcp_roster
             .as_deref()
             .ok_or(Refuse::NonEmpty("SessionStartState.mcp_roster"))?
-            .put(e)
+            .put_fact(e)
     }
 
+    /// `tokens`: the fact is version 2.
     pub(in crate::snapshots) fn take_mcp_roster(
         &mut self,
         d: &mut crate::durable_tail_codec::Dec<'_>,
+        tokens: bool,
     ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        use crate::durable_tail_codec::Durable;
-        self.mcp_roster = Some(Box::new(McpRoster::take(d)?));
+        self.mcp_roster = Some(Box::new(McpRoster::take_fact(d, tokens)?));
         Ok(())
     }
 }
 
 impl SnapshotSessionStart {
     /// Returns true when policy removed the only contents of this block.
+    /// The method and the list travel together: rows, or an empty list when
+    /// the complete roster found no server.
     pub(crate) fn apply_mcp_upload_policy(&mut self, names_enabled: bool) -> bool {
         let local = std::mem::take(&mut self.mcp_roster_rows);
         if names_enabled {
-            if self.start_mcp_servers.is_empty() {
-                self.start_mcp_servers = local.into_wire();
+            if self.start_mcp_servers.is_none() {
+                let complete = local.complete;
+                let rows = local.into_wire();
+                self.start_mcp_servers = (complete || !rows.is_empty()).then_some(rows);
             }
-            self.start_mcp_servers_method =
-                (!self.start_mcp_servers.is_empty()).then_some(mcp_roster::METHOD);
+            self.start_mcp_servers_method = self
+                .start_mcp_servers
+                .is_some()
+                .then_some(mcp_roster::METHOD);
             false
         } else {
-            let local_present = !local.is_empty();
+            let local_present = !local.is_empty() || local.complete;
             let wire_present =
-                self.start_mcp_servers_method.is_some() || !self.start_mcp_servers.is_empty();
+                self.start_mcp_servers_method.is_some() || self.start_mcp_servers.is_some();
             self.clear_mcp_servers() && (local_present || wire_present)
         }
     }
 
     /// Returns true when this block has no other contents left.
     pub(crate) fn clear_mcp_servers(&mut self) -> bool {
-        self.start_mcp_servers = Vec::new();
+        self.start_mcp_servers = None;
         self.start_mcp_servers_method = None;
         self.mcp_roster_changed = false;
         *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+impl SessionStartState {
+    /// Each roster row's name and `deferred_tokens`, as held.
+    pub(in crate::snapshots) fn mcp_row_tokens_for_test(&self) -> Vec<(String, Option<u64>)> {
+        self.mcp_roster.as_deref().map_or_else(Vec::new, |roster| {
+            roster
+                .rows
+                .rows
+                .iter()
+                .map(|row| (row.name.clone(), row.metrics.deferred_tokens))
+                .collect()
+        })
+    }
+
+    /// Adds a Codex row with a namespace line of `chars` units and `tokens`.
+    pub(in crate::snapshots) fn push_codex_roster_row_for_test(
+        &mut self,
+        name: &str,
+        chars: u64,
+        tokens: Option<u64>,
+    ) {
+        let roster = self.mcp_roster.get_or_insert_with(Box::default);
+        roster.rows.rows.push(LocalRow {
+            name: name.to_owned(),
+            metrics: Metrics {
+                deferred_chars: Some(chars),
+                deferred_tokens: tokens,
+                ..Metrics::default()
+            },
+        });
     }
 }
 
@@ -875,7 +1092,11 @@ mod tests {
             },
         });
         unnamed += 1;
-        let rows = LocalRosterRows { rows }.into_wire();
+        let rows = LocalRosterRows {
+            rows,
+            complete: false,
+        }
+        .into_wire();
         let body = serde_json::to_string(&rows).unwrap();
         for vector in fixture["vectors"]
             .as_array()
@@ -949,6 +1170,7 @@ mod tests {
                     };
                     MAX_ROWS
                 ],
+                complete: false,
             },
             staged: Some(StagedShape {
                 rows: vec![
@@ -996,6 +1218,126 @@ mod tests {
         roster.staged = None;
         roster.rows.rows.push(roster.rows.rows[0].clone());
         assert!(!size(&roster).1);
+    }
+
+    fn codex_row(name: &str, chars: u64, tokens: Option<u64>) -> LocalRow {
+        LocalRow {
+            name: name.to_owned(),
+            metrics: Metrics {
+                deferred_chars: Some(chars),
+                deferred_tokens: tokens,
+                ..Metrics::default()
+            },
+        }
+    }
+
+    /// [format] A roster without row tokens keeps its version 1 fact bytes.
+    /// Row tokens append one varint per row (version 2) and survive a
+    /// restart; a version 2 body without tokens, or with tokens on a row
+    /// without a namespace line, is corrupt.
+    #[test]
+    fn row_tokens_are_a_version_2_section_after_the_roster() {
+        let mut roster = McpRoster::default();
+        roster.rows.rows = vec![
+            codex_row("mcp__docs", 23, None),
+            codex_row("mcp__mail", 11, None),
+        ];
+        let v1 = Enc::count_write(usize::MAX, |e| roster.put(e)).unwrap();
+        assert!(!roster.has_tokens());
+        assert_eq!(
+            Enc::count_write(usize::MAX, |e| roster.put_fact(e)).unwrap(),
+            v1
+        );
+        roster.rows.rows[0].metrics.deferred_tokens = Some(8);
+        let v2 = Enc::count_write(usize::MAX, |e| roster.put_fact(e)).unwrap();
+        assert_eq!(v2[..v1.len()], v1[..]);
+        assert_eq!(v2[v1.len()..], [9, 0]);
+        let mut d = Dec::new(&v2);
+        let restored = McpRoster::take_fact(&mut d, true).unwrap();
+        d.finish().unwrap();
+        assert_eq!(restored, roster);
+        assert_eq!(restored.stored, roster.digest());
+        assert_ne!(
+            restored.stored,
+            McpRoster::take_fact(&mut Dec::new(&v1), false)
+                .unwrap()
+                .stored
+        );
+        // Read as version 1, the token section is left over.
+        let mut d = Dec::new(&v2);
+        McpRoster::take_fact(&mut d, false).unwrap();
+        assert!(d.finish().is_err());
+        let mut none = v1.clone();
+        none.extend([0, 0]);
+        assert!(McpRoster::take_fact(&mut Dec::new(&none), true).is_err());
+        roster.rows.rows[1].metrics.deferred_chars = Some(0);
+        roster.rows.rows[1].metrics.deferred_tokens = Some(3);
+        let lineless = Enc::count_write(usize::MAX, |e| roster.put_fact(e)).unwrap();
+        assert!(McpRoster::take_fact(&mut Dec::new(&lineless), true).is_err());
+    }
+
+    /// [behaviour] A row sends `deferred_tokens` only beside the start's
+    /// MCP-names tokens and its own namespace line. When the rows' sum
+    /// exceeds the block's count, no row sends them.
+    #[test]
+    fn row_tokens_need_the_block_count_and_a_line() {
+        let rows = vec![
+            codex_row("mcp__docs", 23, Some(8)),
+            codex_row("mcp__mail", 11, Some(5)),
+            codex_row("mcp__world_only", 0, Some(1)),
+        ];
+        let sent = |total| {
+            let roster = McpRoster {
+                rows: LocalRosterRows {
+                    rows: rows.clone(),
+                    complete: false,
+                },
+                ..McpRoster::default()
+            };
+            let (rows, _) = roster.into_rows(false, None, None, total);
+            rows.rows
+                .iter()
+                .map(|row| row.metrics.deferred_tokens)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(Some(25)), [Some(8), Some(5), None]);
+        assert_eq!(sent(Some(13)), [Some(8), Some(5), None]);
+        assert_eq!(sent(Some(12)), [None, None, None]);
+        assert_eq!(sent(None), [None, None, None]);
+    }
+
+    /// [behaviour] A rolled-up group sends its rows' token sum only when
+    /// every row with a namespace line has tokens.
+    #[test]
+    fn a_group_sums_tokens_only_when_every_line_has_them() {
+        let opaque = |n: u64| format!("mcp__{n:032x}");
+        let group = |rows: Vec<LocalRow>| {
+            let row = LocalRosterRows {
+                rows,
+                complete: false,
+            }
+            .into_wire()
+            .pop()
+            .unwrap();
+            assert_eq!(row.group, Some("unnamed"));
+            (row.metrics.deferred_chars, row.metrics.deferred_tokens)
+        };
+        assert_eq!(
+            group(vec![
+                codex_row(&opaque(1), 20, Some(6)),
+                codex_row(&opaque(2), 0, None),
+                codex_row(&opaque(3), 10, Some(4)),
+            ]),
+            (Some(30), Some(10))
+        );
+        assert_eq!(
+            group(vec![
+                codex_row(&opaque(1), 20, Some(6)),
+                codex_row(&opaque(2), 10, None),
+                codex_row(&opaque(3), 5, Some(2)),
+            ]),
+            (Some(35), None)
+        );
     }
 
     /// [format] An oversized label is stored only as a local marker: a hash

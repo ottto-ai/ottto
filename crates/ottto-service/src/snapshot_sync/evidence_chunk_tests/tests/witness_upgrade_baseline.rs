@@ -119,7 +119,21 @@ fn old_claude_usage_witnesses_hydrate_and_feed_the_page() {
         let parents = EvidenceScope::fork_parents(items);
         assert!(parents.is_empty());
         let own = load_claude_api_request_evidence_report(&c.support, kept.iter().cloned());
-        let scope = EvidenceScope::of_page(items, &page.index, &kept, parents, &own.evidence);
+        let (scope, counts) =
+            crate::local_resource_diagnostics::stored_proof::tests::observe(|| {
+                EvidenceScope::of_page(items, &page.index, &kept, parents, &own.evidence)
+            });
+        assert_eq!(counts["scope_roots"], 1);
+        let (_, overlap) = crate::local_resource_diagnostics::stored_proof::tests::observe(|| {
+            EvidenceScope::of_page(
+                items,
+                &page.index,
+                &kept,
+                vec![(ROOT.into(), LEGACY_OWNER.into())],
+                &own.evidence,
+            )
+        });
+        assert!(overlap.is_null());
         let roots = scope.roots().cloned().collect::<Vec<_>>();
         assert_eq!(roots, [ROOT, LEGACY_OWNER]);
 

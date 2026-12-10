@@ -895,10 +895,21 @@ fn same_location(a: &Path, b: &Path) -> bool {
 
 /// Save and reload on this owner's native route; an unrouted seed is first
 /// attached to an empty store under the supplied fixture directory.
+/// `run` as `phase` of a resource pass the resource fixture observes.
+fn resource_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    let run = || super::resource_fixture::timed(phase, run);
+    #[cfg(not(unix))]
+    let _ = phase;
+    run()
+}
+
 pub(crate) fn save_reload_for_test(index: &mut ScanIndex, path: &Path) -> ScanIndex {
     let was_routed = route_of(index).is_some();
-    let route = save_owner_for_test(SnapshotSource::ClaudeCode, index, path);
-    let mut loaded = ScanIndex::load(&route).unwrap();
+    let route = resource_phase("finish", || {
+        save_owner_for_test(SnapshotSource::ClaudeCode, index, path)
+    });
+    let mut loaded = resource_phase("hydrate", || ScanIndex::load(&route).unwrap());
     if was_routed {
         carry_runtime(index, &mut loaded);
     }
@@ -1104,29 +1115,33 @@ impl E2ScanFixture {
             crate::snapshot_sync::effective_upload_body_witness_revision(source),
         );
         let (scope, _) = scan_binding(source);
-        let mut scan = OwnedSourceScan::new_with_recovery_priority(
-            source,
-            roots,
-            index,
-            &self.collection_time("2026-10-27T08:00:00Z"),
-            self.collection_window_days.unwrap_or(183),
-            limit,
-            Some(support),
-            hints,
-            false,
-            &mut ListingRequest::default(),
-            false,
-            &[],
-            sampled.then_some((self.cache.as_ref(), &scope)),
-            false,
-        );
+        let mut scan = resource_phase("select", || {
+            OwnedSourceScan::new_with_recovery_priority(
+                source,
+                roots,
+                index,
+                &self.collection_time("2026-10-27T08:00:00Z"),
+                self.collection_window_days.unwrap_or(183),
+                limit,
+                Some(support),
+                hints,
+                false,
+                &mut ListingRequest::default(),
+                false,
+                &[],
+                sampled.then_some((self.cache.as_ref(), &scope)),
+                false,
+            )
+        });
+        #[cfg(unix)]
+        super::resource_fixture::record_selected(scan.selected_flags.keys());
         if sampled {
             scan = scan.with_sampled_acquisition(self.cache.clone(), scope);
         }
         if let Some(versions) = self.versions.as_ref() {
             scan = scan.with_codex_versions(versions.clone());
         }
-        self.drive(scan, &BTreeMap::new())
+        resource_phase("step", || self.drive(scan, &BTreeMap::new()))
     }
 
     fn drive(

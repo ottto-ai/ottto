@@ -12,6 +12,13 @@ use crate::snapshots::{insert_selector_raw, SelectorCapture};
 /// them. `selector_context`/`selector_sources` carry the raw config-derived
 /// values with their `codex.config.*` provenance so downstream layers can keep
 /// defaults separate from observed selector evidence.
+///
+/// `auto_compact_tokens` is the top-level `model_auto_compact_token_limit` as
+/// configured; Codex may still clamp it to the model's window. `model_context_window`,
+/// which moves the limit Codex derives when none is set, rides in
+/// `selector_context` under its own key. Only the top level of this file is
+/// read; profiles are outside this collector's scope. Absent means Codex's own
+/// default for the model.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CodexConfigDefaults {
     pub model: Option<String>,
@@ -20,6 +27,7 @@ pub(crate) struct CodexConfigDefaults {
     pub approval_policy: Option<String>,
     pub fast_mode: Option<bool>,
     pub fast_default_opt_out: bool,
+    pub auto_compact_tokens: Option<u64>,
     pub selector_context: BTreeMap<String, String>,
     pub selector_sources: BTreeMap<String, String>,
 }
@@ -85,13 +93,39 @@ pub(crate) fn parse_codex_config_defaults(raw: &str) -> Option<CodexConfigDefaul
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     let fast_default_opt_out = top_level_opt_out || notice_opt_out;
-    let selector = codex_config_selector(&document);
+    let read_top_tokens = |key: &str| {
+        document
+            .get(key)
+            .and_then(Item::as_value)
+            .and_then(|value| value.as_integer())
+            .and_then(|tokens| u64::try_from(tokens).ok())
+            .filter(|tokens| *tokens > 0)
+    };
+    let auto_compact_tokens = read_top_tokens("model_auto_compact_token_limit");
+    let mut selector = codex_config_selector(&document);
+    if let Some(tokens) = auto_compact_tokens {
+        insert_selector_raw(
+            &mut selector,
+            "auto_compact_tokens",
+            "codex.config.model_auto_compact_token_limit",
+            &Value::from(tokens),
+        );
+    }
+    if let Some(tokens) = read_top_tokens("model_context_window") {
+        insert_selector_raw(
+            &mut selector,
+            "model_context_window",
+            "codex.config.model_context_window",
+            &Value::from(tokens),
+        );
+    }
     let has_any = model.is_some()
         || service_tier.is_some()
         || reasoning_effort.is_some()
         || approval_policy.is_some()
         || fast_mode.is_some()
         || fast_default_opt_out
+        || auto_compact_tokens.is_some()
         || !selector.context.is_empty();
     if !has_any {
         return None;
@@ -103,6 +137,7 @@ pub(crate) fn parse_codex_config_defaults(raw: &str) -> Option<CodexConfigDefaul
         approval_policy,
         fast_mode,
         fast_default_opt_out,
+        auto_compact_tokens,
         selector_context: selector.context,
         selector_sources: selector.sources,
     })

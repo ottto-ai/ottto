@@ -38,6 +38,7 @@ pub(crate) use self::lane::source_paused;
 use self::lane::validate_snapshot_destination;
 #[cfg(test)]
 use self::lane::validate_snapshot_scan_authority;
+pub(crate) use self::lane::with_source_erasure_turn;
 #[cfg(test)]
 pub(crate) use self::lane::with_state_v2_progress_lock;
 pub(crate) use self::lane::with_state_v2_progress_owner;
@@ -447,6 +448,11 @@ const SNAPSHOT_ADAPTIVE_ATTEMPT_LIMIT: usize = SNAPSHOT_BATCH_LIMIT + 4;
 const SNAPSHOT_QUARANTINE_RETRY_LIMIT_PER_CYCLE: usize = SNAPSHOT_BATCH_LIMIT;
 static ONE_SHOT_SYNC_IN_FLIGHT: OnceLock<Mutex<bool>> = OnceLock::new();
 static SNAPSHOT_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+#[cfg(test)]
+pub(crate) fn claim_one_shot_sync_slot_for_test() -> bool {
+    lane::claim_one_shot_sync_slot()
+}
+
 #[cfg(test)]
 pub(crate) fn status_test_scan_lock() -> std::sync::MutexGuard<'static, ()> {
     SNAPSHOT_SYNC_LOCK

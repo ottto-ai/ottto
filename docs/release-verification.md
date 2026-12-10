@@ -45,6 +45,10 @@ A stable release manifest must include:
 
 Do not trust a release where the manifest omits required public-v1 metadata.
 
+When the signed Companion app in the DMG contains `Contents/embedded.provisionprofile`,
+the manifest includes `companion_profile_sha256`, the lowercase SHA-256 of that
+file's exact bytes. The field is absent when the app has no embedded profile.
+
 ## Operator-Waived Manual Stable Release
 
 `release_mode: manual-no-sparkle` is a narrow emergency path for a stable build

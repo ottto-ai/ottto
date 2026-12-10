@@ -205,6 +205,7 @@ mod shutdown;
 pub(crate) mod stage_memory;
 #[cfg(unix)]
 mod stderr_rotation;
+pub(crate) mod stored_proof;
 
 process_static!(fn with_claude_identity_over_cap: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8]);
 
@@ -1081,6 +1082,11 @@ pub(crate) fn logical_write_bytes() -> Option<u64> {
 }
 
 impl DiskBytes {
+    /// Tests only: the process energy counter, where the platform has one.
+    #[cfg(test)]
+    pub(crate) fn energy_nj_for_test(&self) -> Option<u64> {
+        self.counters.0[0]
+    }
     /// macOS `proc_pid_rusage` only; `None` elsewhere or on a failed read.
     pub(crate) fn now() -> Option<Self> {
         #[cfg(target_os = "macos")]
@@ -3340,6 +3346,10 @@ mod tests {
                 .unwrap();
                 source_prepare(source, || (), |_| false);
                 source_finish(source, false, || Ok(())).unwrap();
+                TEST_OUTPUT.with_borrow(|output| {
+                    let finish = output.as_ref().unwrap().last().unwrap();
+                    assert!(!finish.contains("\"stored_proof\""));
+                });
             });
             assert_finish_record(&records[1], source);
             assert_finish_record(&records[3], source);

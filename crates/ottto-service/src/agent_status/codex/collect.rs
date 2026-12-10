@@ -1348,6 +1348,11 @@ pub(in crate::agent_status) fn build_codex_runtime_defaults_at(
         reasoning_effort_by_model: BTreeMap::new(),
         approval_policy: defaults.approval_policy,
         sandbox_mode: None,
+        auto_compact_tokens: defaults.auto_compact_tokens,
+        auto_compact_tokens_by_model: BTreeMap::new(),
+        auto_compact_enabled: None,
+        idle_compaction_enabled: None,
+        precompute_compaction_enabled: None,
         selector_context: defaults.selector_context,
         selector_sources: defaults.selector_sources,
     })

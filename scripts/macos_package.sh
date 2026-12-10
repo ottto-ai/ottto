@@ -595,32 +595,6 @@ cat > "$APP_LAUNCH_AGENTS/net.ottto.service.plist" <<PLIST
 PLIST
 
 plutil -lint "$APP_LAUNCH_AGENTS/net.ottto.service.plist" >/dev/null
-
-# Keep a disabled descriptor for the retired plist name so a current app-bundle
-# helper can resolve the old same-parent SMAppService and unregister it. This
-# plist is never registered by current code.
-cat > "$APP_LAUNCH_AGENTS/net.ottto.locald.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>net.ottto.locald</string>
-  <key>BundleProgram</key>
-  <string>Contents/Helpers/ottto-service</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>ottto-service</string>
-    <string>status</string>
-    <string>--json</string>
-  </array>
-  <key>Disabled</key>
-  <true/>
-</dict>
-</plist>
-PLIST
-
-plutil -lint "$APP_LAUNCH_AGENTS/net.ottto.locald.plist" >/dev/null
 fi # end of the unsigned assembly
 
 SIGNED="false"
@@ -744,11 +718,24 @@ LAUNCH_SMOKE_EVIDENCE="$OUTPUT_DIR/packaged-app-launch-smoke.json"
   --wait-seconds "${OTTTO_MACOS_LAUNCH_SMOKE_WAIT_SECONDS:-10}" \
   --output "$LAUNCH_SMOKE_EVIDENCE"
 
+sha256_file() {
+  shasum -a 256 < "$1" | awk '{print $1}'
+}
+
 APP_DMG="$OUTPUT_DIR/Ottto-macos-$ARCH.dmg"
 DMG_STAGING="$OUTPUT_DIR/dmg-staging"
 rm -rf "$DMG_STAGING"
 mkdir -p "$DMG_STAGING"
 ditto "$APP_BUNDLE" "$DMG_STAGING/Ottto.app"
+embedded_profile="$DMG_STAGING/Ottto.app/Contents/embedded.provisionprofile"
+companion_profile_sha256=""
+if [[ -L "$embedded_profile" ]] || { [[ -e "$embedded_profile" ]] && [[ ! -f "$embedded_profile" ]]; }; then
+  echo "Embedded provisioning profile is not a regular file; refusing to package." >&2
+  exit 1
+fi
+if [[ -f "$embedded_profile" ]]; then
+  companion_profile_sha256="$(sha256_file "$embedded_profile")"
+fi
 ln -s /Applications "$DMG_STAGING/Applications"
 # -mode: the volume root otherwise takes the staging folder's mode (0700 under umask 077).
 hdiutil create -volname "Ottto" -srcfolder "$DMG_STAGING" -mode 0755 -ov -format UDZO "$APP_DMG" >/dev/null
@@ -775,10 +762,6 @@ if [[ "$ARCH" != "arm64" ]]; then
 fi
 "$ROOT/scripts/cyclonedx_sbom.sh" --output "$SBOM_PATH" --version "$VERSION" \
   --sparkle-version "$sparkle_version" --sparkle-revision "$sparkle_revision" >/dev/null
-
-sha256_file() {
-  shasum -a 256 "$1" | awk '{print $1}'
-}
 
 gatekeeper_assessment_type() {
   local kind="$1"
@@ -829,6 +812,7 @@ jq -n \
   --arg app_url "$ARTIFACT_BASE_URL/$(basename "$APP_DMG")" \
   --arg app_verification_path "$(basename "$APP_BUNDLE")" \
   --arg app_sha "$APP_SHA" \
+  --arg companion_profile_sha256 "$companion_profile_sha256" \
   --arg cli_path "ottto" \
   --arg cli_url "$ARTIFACT_BASE_URL/$(basename "$CLI_ZIP")" \
   --arg cli_sha "$CLI_SHA" \
@@ -996,7 +980,9 @@ jq -n \
         gatekeeper_assessed: $daemon_gatekeeper
       }
     ]
-  }' > "$OUTPUT_DIR/release-manifest.json"
+  } + (if $companion_profile_sha256 == "" then {} else {
+    companion_profile_sha256: $companion_profile_sha256
+  } end)' > "$OUTPUT_DIR/release-manifest.json"
 
 INSTALLER_SCRIPT="$OUTPUT_DIR/install-macos-dev.sh"
 cat > "$INSTALLER_SCRIPT" <<'INSTALLER'
@@ -1135,31 +1121,6 @@ wait_for_daemon() {
     sleep 0.5
   done
   return 1
-}
-
-cleanup_legacy_service() {
-  local legacy_label="net.ottto.locald"
-  local legacy_target="$BIN_DIR/ottto-locald"
-  local legacy_plist="$HOME/Library/LaunchAgents/$legacy_label.plist"
-  local legacy_domain
-  legacy_domain="gui/$(id -u)/$legacy_label"
-
-  if command -v launchctl >/dev/null 2>&1; then
-    launchctl disable "$legacy_domain" >/dev/null 2>&1 || true
-    launchctl bootout "$legacy_domain" >/dev/null 2>&1 || true
-  fi
-  /usr/bin/pkill -x ottto-locald >/dev/null 2>&1 || true
-  rm -f "$legacy_target" "$legacy_plist"
-}
-
-deregister_legacy_smappservice() {
-  local app_daemon="$app_target/Contents/Helpers/ottto-service"
-  if [[ ! -x "$app_daemon" ]]; then
-    return 0
-  fi
-  if ! "$app_daemon" service cleanup-legacy --json >/dev/null; then
-    echo "Warning: could not de-register the retired net.ottto.locald login item; Ottto will retry at daemon startup." >&2
-  fi
 }
 
 copy_app_artifact() {
@@ -1308,7 +1269,6 @@ fi
 
 mkdir -p "$APP_DIR" "$BIN_DIR"
 
-cleanup_legacy_service
 copy_app_artifact "$app_zip" "$app_target" "$old_app_target"
 
 ditto -x -k "$cli_zip" "$tmp_dir/cli" >/dev/null 2>&1
@@ -1327,8 +1287,6 @@ install -m 0755 "$tmp_dir/daemon/ottto-service" "$daemon_target"
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$app_target" "$cli_target" "$daemon_target" 2>/dev/null || true
 fi
-
-deregister_legacy_smappservice
 
 SETUP_NOTES=()
 

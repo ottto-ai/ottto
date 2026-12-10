@@ -44,7 +44,9 @@ fn round_trip(state: &SessionStartState) -> SessionStartState {
     if state.has_mcp_roster() {
         let bytes = Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e)).unwrap();
         let mut decoder = Dec::new(&bytes);
-        restored.take_mcp_roster(&mut decoder).unwrap();
+        restored
+            .take_mcp_roster(&mut decoder, state.has_mcp_roster_tokens())
+            .unwrap();
         decoder.finish().unwrap();
     }
     restored
@@ -215,15 +217,15 @@ fn deferred_only_and_pre_upgrade_claude_starts_preserve_presence() {
         0
     );
 
-    // Measured from byte zero with no MCP: the empty roster sends neither field.
+    // Measured from byte zero with no MCP: the method beside an empty list.
     let mut empty = new_state();
     observe_system(&mut empty, "Unpartitioned system.");
     empty.observe_claude_line(&shape, 0, None);
     empty.observe_claude_line(&closing_request(), 0, None);
     let wire = finish(round_trip(&empty), true, false, true);
     assert_eq!(wire["start_chars_mcp_schemas"], 0);
-    assert!(wire.get("start_mcp_servers").is_none());
-    assert!(wire.get("start_mcp_servers_method").is_none());
+    assert_eq!(wire["start_mcp_servers_method"], "mcp_servers_v1");
+    assert_eq!(wire["start_mcp_servers"], json!([]));
 
     let mut old = round_trip(&SessionStartState::default());
     deferred(&mut old, 5, &["mcp__docs__late"]);
@@ -437,6 +439,150 @@ fn codex_world_state_keeps_omitted_rows_and_applies_patches() {
     assert_eq!(rows.last().unwrap()["servers"], 128);
 }
 
+fn counting_codex_state() -> SessionStartState {
+    let mut state = new_state();
+    state.set_codex_tokens_for_test(CodexStartTokens::Open(codex_tokens::Provisional {
+        counting: true,
+        ..Default::default()
+    }));
+    state
+}
+
+fn row_tokens(state: &SessionStartState) -> Vec<(String, Option<u64>)> {
+    state.mcp_row_tokens_for_test()
+}
+
+fn named_tokens(rows: &[(&str, Option<u64>)]) -> Vec<(String, Option<u64>)> {
+    rows.iter()
+        .map(|(name, tokens)| ((*name).to_owned(), *tokens))
+        .collect()
+}
+
+/// [regress] The start's count of a deferred block fills only the lines the
+/// roster's rows took: a row keeps its own line's tokens however many
+/// repeated lines precede it, and a repeat takes no tokens.
+#[test]
+fn a_row_after_many_repeated_lines_keeps_its_line_tokens() {
+    let mut state = counting_codex_state();
+    let block = format!(
+        "<tools>\nDeferred tool namespaces:\n{}- mcp__mail\n</tools>",
+        "- mcp__docs: Read docs.\n".repeat(5000)
+    );
+    crate::start_token_meter::with_test_lend(|| codex_block(&mut state, &block));
+    assert_eq!(
+        row_tokens(&state),
+        named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))])
+    );
+}
+
+/// A restart through every stored fact: the head, the opening and roster
+/// facts ([`round_trip`]) and the Codex prelude fact's version 2 extension.
+fn restart_codex(state: &SessionStartState) -> SessionStartState {
+    let mut restored = round_trip(state);
+    let bytes = Enc::count_write(usize::MAX, |e| state.put_sealed_codex_start(e)).unwrap();
+    let mut decoder = Dec::new(&bytes);
+    restored
+        .take_codex_prelude_extension(decoder.len_prefixed().unwrap())
+        .unwrap();
+    decoder.finish().unwrap();
+    restored
+}
+
+/// [regress] Row tokens wait in the roster (a version 2 fact) while the
+/// start is open, and a restart restores them with the open token state. A
+/// restored start that seals without its token group keeps none, so its
+/// roster fact is version 1 again.
+#[test]
+fn a_restored_open_start_drops_row_tokens_when_it_seals_without_its_group() {
+    let mut state = counting_codex_state();
+    crate::start_token_meter::with_test_lend(|| {
+        codex_block(
+            &mut state,
+            "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>",
+        )
+    });
+    let counted = named_tokens(&[("mcp__docs", Some(8)), ("mcp__mail", Some(5))]);
+    assert_eq!(row_tokens(&state), counted);
+    assert!(state.has_mcp_roster_tokens());
+    let mut restored = restart_codex(&state);
+    assert_eq!(row_tokens(&restored), counted);
+    assert!(restored.has_mcp_roster_tokens());
+    let CodexStartTokens::Open(mut open) = restored.codex_tokens_for_test() else {
+        panic!("the restored start is open");
+    };
+    assert_eq!(
+        CodexStartTokens::Open(open),
+        state.codex_tokens_for_test(),
+        "the open token state survives the restart"
+    );
+    open.pairing.fenced = true;
+    restored.set_codex_tokens_for_test(CodexStartTokens::Open(open));
+    restored.seal_codex_tokens(None);
+    assert!(matches!(
+        restored.codex_tokens_for_test(),
+        CodexStartTokens::Sealed(_)
+    ));
+    assert!(!restored.has_mcp_roster_tokens());
+    assert_eq!(
+        row_tokens(&restored),
+        named_tokens(&[("mcp__docs", None), ("mcp__mail", None)])
+    );
+}
+
+/// [regress] After `world_state` named a server, a later line for it
+/// replaces the earlier one, also across two deferred blocks of one message:
+/// the row takes the chars and the tokens of the last line, and the first
+/// block's count gives it nothing.
+#[test]
+fn the_last_line_of_a_world_state_row_gives_its_tokens() {
+    let mut state = counting_codex_state();
+    world(&mut state, true, json!({"mcp__docs": "Read docs."}));
+    let first = "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n</tools>";
+    let last = "<tools>\nDeferred tool namespaces:\n- mcp__docs\n</tools>";
+    crate::start_token_meter::with_test_lend(|| {
+        state.observe_codex_line(
+            &json!({"type":"response_item","payload":{"type":"message",
+                "role":"developer", "content":[
+                    {"type":"input_text","text":first},
+                    {"type":"input_text","text":last}],
+                "internal_chat_message_metadata_passthrough":{"content_item_kinds":[
+                    "tools.deferred_namespaces","tools.deferred_namespaces"]}}}),
+            None,
+        )
+    });
+    let tokens = crate::start_token_meter::count_for_test("- mcp__docs");
+    assert!(tokens.is_some_and(|tokens| tokens != 8));
+    assert_eq!(row_tokens(&state), named_tokens(&[("mcp__docs", tokens)]));
+    close_codex(&mut state);
+    let wire = finish(state, true, true, true);
+    assert_eq!(
+        named(&wire, "mcp__docs")["deferred_chars"],
+        units("- mcp__docs")
+    );
+}
+
+/// [regress] A namespace line counted for a row that a later world-state
+/// patch removes leaves no row and no row tokens: the tokens go with the row.
+#[test]
+fn a_removed_namespace_takes_its_line_tokens_with_it() {
+    let mut state = counting_codex_state();
+    world(&mut state, true, json!({"mcp__docs": "Read docs."}));
+    crate::start_token_meter::with_test_lend(|| {
+        codex_block(
+            &mut state,
+            "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n</tools>",
+        )
+    });
+    let counted = row_tokens(&state);
+    assert!(matches!(&counted[..], [(name, Some(_))] if name == "mcp__docs"));
+    world(&mut state, false, json!({"mcp__docs": null}));
+    close_codex(&mut state);
+    assert!(row_tokens(&state).is_empty());
+    let sent = sent_bytes(state, true, true);
+    assert!(!sent.contains("mcp__docs"), "{sent}");
+    assert!(!sent.contains("deferred_tokens"), "{sent}");
+}
+
 fn codex_block(state: &mut SessionStartState, body: &str) {
     state.observe_codex_line(
         &json!({"type":"response_item","payload":{"type":"message",
@@ -517,4 +663,196 @@ fn labels_off_keeps_the_scalar_and_roster_fact_bytes() {
         snapshot_upload_body_witness(&private)
     );
     assert_eq!(fact(), before);
+}
+
+/// The serialized session-start block after the upload policy.
+fn sent_bytes(state: SessionStartState, codex: bool, names: bool) -> String {
+    let method = if codex {
+        CODEX_PARTS_METHOD
+    } else {
+        "claude_wire_v1"
+    };
+    let mut start = state
+        .finish(true, None, method, None, None, None)
+        .unwrap_or_default();
+    start.apply_mcp_upload_policy(names);
+    serde_json::to_string(&start).unwrap()
+}
+
+const RECORDED_EMPTY: &str =
+    r#""start_mcp_servers_method":"mcp_servers_v1","start_mcp_servers":[]}"#;
+
+fn no_roster_keys(bytes: &str) -> bool {
+    !bytes.contains("start_mcp_servers")
+}
+
+/// A Claude start whose request 1 was measured with no MCP tool.
+fn measured_claude_without_mcp(mut state: SessionStartState) -> SessionStartState {
+    observe_system(&mut state, "System");
+    state.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    state.observe_claude_line(&closing_request(), 0, None);
+    state
+}
+
+/// [behaviour] A roster that read the whole opening and found no MCP server
+/// sends the method beside an empty list, for Claude Code and Codex, also
+/// after a restart. Exact bytes: the two keys always travel together.
+#[test]
+fn complete_roster_without_servers_sends_method_and_empty_list() {
+    let claude = measured_claude_without_mcp(new_state());
+    let sent = sent_bytes(claude.clone(), false, true);
+    assert!(sent.ends_with(RECORDED_EMPTY), "{sent}");
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    let restarted = sent_bytes(round_trip(&claude), false, true);
+    assert!(restarted.ends_with(RECORDED_EMPTY), "{restarted}");
+
+    let mut codex = new_state();
+    world(&mut codex, true, json!({"shell":"Run a command."}));
+    close_codex(&mut codex);
+    let sent = sent_bytes(codex.clone(), true, true);
+    assert!(sent.ends_with(RECORDED_EMPTY), "{sent}");
+    let restarted = sent_bytes(round_trip(&codex), true, true);
+    assert!(restarted.ends_with(RECORDED_EMPTY), "{restarted}");
+    // A patch that removes the opening's last namespace leaves none.
+    let mut removed = new_state();
+    world(&mut removed, true, json!({"mcp__docs":"Docs."}));
+    world(&mut removed, false, json!({"mcp__docs":null}));
+    close_codex(&mut removed);
+    assert!(sent_bytes(removed, true, true).ends_with(RECORDED_EMPTY));
+}
+
+/// [behaviour] Without proof that request 1 held no MCP content, an empty
+/// roster sends neither key: roster not enabled (an older build's file),
+/// request 1 not measured, MCP names or instructions the roster has no row
+/// for, tool list never read, saturated, or labels off.
+#[test]
+fn incomplete_or_hidden_empty_roster_sends_neither_key() {
+    // Not enabled: a file whose stored state predates the roster.
+    let old = measured_claude_without_mcp(round_trip(&SessionStartState::default()));
+    assert!(!old.has_mcp_roster());
+    let sent = sent_bytes(old, false, true);
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+
+    // Claude: request 1's shape logged but the request never closed.
+    let mut open = new_state();
+    observe_system(&mut open, "System");
+    open.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    assert!(no_roster_keys(&sent_bytes(open, false, true)));
+    // Claude: the opening ended, but no request shape was logged, so tools
+    // sent in full were never seen.
+    let mut unshaped = new_state();
+    observe_system(&mut unshaped, "System");
+    unshaped.observe_claude_line(&json!({"type":"user"}), 1, None);
+    assert!(no_roster_keys(&sent_bytes(unshaped, false, true)));
+
+    // Claude: request 1 measured with an MCP tool addition or an MCP
+    // instruction section, but no roster row for it.
+    let mut addition = new_state();
+    observe_system(&mut addition, "System");
+    addition.observe_claude_line(
+        &json!({"type":"api-request-blob","hash":"adds","message":{"role":"user",
+            "content":[{"type":"tool_addition","tool":{"name":"mcp__docs__fetch"}}]}}),
+        0,
+        None,
+    );
+    addition.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    addition.observe_claude_line(
+        &json!({"type":"api-request", "shapeHash":"opening", "tail":["system","adds"]}),
+        0,
+        None,
+    );
+    let sent = sent_bytes(addition, false, true);
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    assert!(!sent.contains(r#""start_chars_mcp_names":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+    let mut section = new_state();
+    observe_system(
+        &mut section,
+        "# MCP Server Instructions\n\n## docs\nUse the search tool.",
+    );
+    section.observe_claude_line(&opening_shape(vec![json!({"name":"Read"})]), 0, None);
+    section.observe_claude_line(&closing_request(), 0, None);
+    let sent = sent_bytes(section, false, true);
+    assert!(
+        !sent.contains(r#""start_chars_mcp_instructions":0"#),
+        "{sent}"
+    );
+    assert!(no_roster_keys(&sent), "{sent}");
+
+    // Codex: the opening advertised a namespace, and the first tool section
+    // arrived after the opening without it.
+    let mut late = new_state();
+    codex_block(
+        &mut late,
+        "<tools>\nDeferred tool namespaces:\n- mcp__docs: Docs.\n</tools>",
+    );
+    close_codex(&mut late);
+    world(&mut late, true, json!({"shell":"Run a command."}));
+    assert!(no_roster_keys(&sent_bytes(late, true, true)));
+    // Codex: the tool section was read but the opening is still open.
+    let mut codex_open = new_state();
+    world(&mut codex_open, true, json!({"shell":"Run a command."}));
+    assert!(no_roster_keys(&sent_bytes(codex_open, true, true)));
+    // Codex: the opening closed without a world-state tool section.
+    let mut unseen = new_state();
+    close_codex(&mut unseen);
+    assert!(no_roster_keys(&sent_bytes(unseen, true, true)));
+
+    // Saturated: 257 opening namespaces overflow the rows, then a full
+    // snapshot drops them all. Zero rows remain, but the roster overflowed.
+    let mut saturated = new_state();
+    let names = (0..=256)
+        .map(|n| (format!("mcp__n{n:03}"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    world(&mut saturated, true, Value::Object(names));
+    world(&mut saturated, true, json!({"shell":"Run a command."}));
+    close_codex(&mut saturated);
+    assert!(no_roster_keys(&sent_bytes(saturated, true, true)));
+
+    // Labels off: neither key; the rest of the block stays.
+    let claude = measured_claude_without_mcp(new_state());
+    let mut start = claude
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    assert!(!start.apply_mcp_upload_policy(false));
+    let sent = serde_json::to_string(&start).unwrap();
+    assert!(sent.contains(r#""start_chars_mcp_schemas":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+    // A complete roster always sits beside measured parts, so labels off
+    // keeps the block and only drops the pair.
+    let mut codex = new_state();
+    world(&mut codex, true, json!({}));
+    close_codex(&mut codex);
+    let mut start = codex
+        .finish(true, None, CODEX_PARTS_METHOD, None, None, None)
+        .unwrap();
+    assert!(!start.apply_mcp_upload_policy(false));
+    let sent = serde_json::to_string(&start).unwrap();
+    assert!(sent.contains(r#""start_chars_mcp_names":0"#), "{sent}");
+    assert!(no_roster_keys(&sent), "{sent}");
+}
+
+/// [regress] A roster with rows keeps today's bytes: the policy is applied
+/// once or twice, and the list still follows its method.
+#[test]
+fn roster_with_rows_keeps_its_bytes() {
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__docs__fetch"]);
+    let rows = r#""start_mcp_servers_method":"mcp_servers_v1","start_mcp_servers":[{"server":"docs","deferred_count":1,"deferred_chars":16}]}"#;
+    let sent = sent_bytes(state.clone(), false, true);
+    assert!(sent.ends_with(rows), "{sent}");
+    let mut start = state
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    start.apply_mcp_upload_policy(true);
+    start.apply_mcp_upload_policy(true);
+    assert_eq!(serde_json::to_string(&start).unwrap(), sent);
+    let mut measured = measured_claude_without_mcp(new_state());
+    deferred(&mut measured, 0, &["mcp__docs__fetch"]);
+    let sent = sent_bytes(measured, false, true);
+    assert!(
+        sent.contains(r#""start_mcp_servers":[{"server":"docs""#),
+        "{sent}"
+    );
 }
