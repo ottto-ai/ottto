@@ -572,8 +572,8 @@ grep -Fq "syspolicy_check distribution refused Ottto.app" "$TMP_DIR/syspolicy-re
 if [[ "$(grep '^check: ' "$TMP_DIR/syspolicy-refused.out")" != "check: name=signature-verifies result=pass detail=macos_app
 check: name=stapler-staple result=pass detail=disk-image
 check: name=stapler-validate result=pass detail=disk-image
-check: name=stapler-staple result=pass detail=macos_app
-check: name=stapler-validate result=pass detail=macos_app
+check: name=stapler-staple result=pass detail=app-final
+check: name=stapler-validate result=pass detail=app-final
 check: name=gatekeeper-assessment result=pass detail=macos_app
 check: name=syspolicy-distribution result=fail
 check: name=notary-phase result=fail reason=assessment" ]]; then

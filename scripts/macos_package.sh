@@ -740,22 +740,19 @@ fi
 sign_sparkle() {
   local fw="$1"
   local v="$fw/Versions/B"
+  # One status line per signature, in signing order (inside out).
   if [[ -n "$SIGN_IDENTITY" ]]; then
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$v/XPCServices/Installer.xpc"
-    codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$SIGN_IDENTITY" "$v/XPCServices/Downloader.xpc"
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$v/Autoupdate"
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$v/Updater.app"
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$fw"
+    package_checked sign-sparkle-installer codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$v/XPCServices/Installer.xpc"
+    package_checked sign-sparkle-downloader codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$SIGN_IDENTITY" "$v/XPCServices/Downloader.xpc"
+    package_checked sign-sparkle-autoupdate codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$v/Autoupdate"
+    package_checked sign-sparkle-updater codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$v/Updater.app"
+    package_checked sign-sparkle-framework codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$fw"
   else
-    local target
-    for target in \
-      "$v/XPCServices/Installer.xpc" \
-      "$v/XPCServices/Downloader.xpc" \
-      "$v/Autoupdate" \
-      "$v/Updater.app" \
-      "$fw"; do
-      codesign --force --sign - "$target"
-    done
+    package_checked sign-sparkle-installer codesign --force --sign - "$v/XPCServices/Installer.xpc"
+    package_checked sign-sparkle-downloader codesign --force --sign - "$v/XPCServices/Downloader.xpc"
+    package_checked sign-sparkle-autoupdate codesign --force --sign - "$v/Autoupdate"
+    package_checked sign-sparkle-updater codesign --force --sign - "$v/Updater.app"
+    package_checked sign-sparkle-framework codesign --force --sign - "$fw"
   fi
 }
 
@@ -818,7 +815,7 @@ package_checked sign-bundled-service sign_code "$APP_HELPERS/ottto-service"
 package_checked sign-companion-executable sign_companion "$APP_MACOS/Ottto"
 package_checked sign-cli sign_code "$OUTPUT_DIR/ottto"
 package_checked sign-service sign_code "$OUTPUT_DIR/ottto-service"
-package_checked sign-sparkle sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
+sign_sparkle "$APP_FRAMEWORKS/Sparkle.framework"
 package_checked sign-app-bundle sign_companion "$APP_BUNDLE"
 # codesign created _CodeSignature under the build umask; set the shipped modes
 # again (modes are not part of the seal, and the gate's record was already checked).
@@ -907,6 +904,18 @@ if ! "$ROOT/scripts/macos_launch_smoke.sh" \
   ottto_release_status packaged-app-launch fail "$launch_reason" "$launch_exit"
   exit 1
 fi
+# A pass needs this run's own evidence saying so; the launch check's exit
+# status alone is not enough.
+if [[ "$launch_evidence_fresh" != "true" || -L "$LAUNCH_SMOKE_EVIDENCE" ]]; then
+  echo "Packaged app launch evidence could not be replaced; refusing to trust it." >&2
+  ottto_release_status packaged-app-launch fail stale-evidence
+  exit 1
+fi
+if [[ "$(jq -r '.status // empty' "$LAUNCH_SMOKE_EVIDENCE" 2>/dev/null || true)" != "passed" ]]; then
+  echo "Packaged app launch check left no evidence of a passed launch." >&2
+  ottto_release_status packaged-app-launch fail no-evidence
+  exit 1
+fi
 ottto_release_status packaged-app-launch pass
 
 PACKAGE_PHASE="disk-image"
@@ -927,6 +936,7 @@ if [[ -L "$embedded_profile" ]] || { [[ -e "$embedded_profile" ]] && [[ ! -f "$e
   exit 1
 fi
 if [[ -f "$embedded_profile" ]]; then
+  ottto_release_status embedded-profile-file pass
   companion_profile_sha256="$(sha256_file "$embedded_profile")"
 fi
 ln -s /Applications "$DMG_STAGING/Applications"

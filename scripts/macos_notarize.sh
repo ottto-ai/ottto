@@ -452,14 +452,19 @@ staple_nested_sparkle() {
   if [[ ! -d "$sparkle_versions" ]]; then
     return 0
   fi
-  local nested
+  local nested label
   for nested in \
     "$sparkle_versions/Updater.app" \
     "$sparkle_versions/XPCServices/Installer.xpc" \
     "$sparkle_versions/XPCServices/Downloader.xpc"; do
     if [[ -e "$nested" ]]; then
-      stapler_retry staple "$nested" sparkle-helper
-      stapler_retry validate "$nested" sparkle-helper
+      case "$nested" in
+        */Updater.app) label="sparkle-updater" ;;
+        */Installer.xpc) label="sparkle-installer" ;;
+        *) label="sparkle-downloader" ;;
+      esac
+      stapler_retry staple "$nested" "$label"
+      stapler_retry validate "$nested" "$label"
     fi
   done
 }
@@ -498,9 +503,14 @@ tmp_manifest="$(mktemp)"
 trap 'notary_report_exit; rm -f "$tmp_manifest"; notary_finish_exit' EXIT
 cp "$MANIFEST" "$tmp_manifest"
 
+# The artifact list is read before the loop: a jq that fails inside a process
+# substitution would end the loop early and leave the rest unprocessed.
+artifact_total="$(jq '.artifacts | length' "$MANIFEST")"
+artifact_lines="$(jq -c '.artifacts[]' "$MANIFEST")"
 index=0
 processed=0
 while IFS= read -r artifact; do
+  [[ -n "$artifact" ]] || continue
   NOTARY_PHASE="artifact-inputs"
   platform="$(jq -r '.platform' <<<"$artifact")"
   path_ref="$(jq -r '.path' <<<"$artifact")"
@@ -567,8 +577,8 @@ while IFS= read -r artifact; do
         rm -f "$app_notary_zip"
       fi
       prepare_app_staple_target "$verification_path"
-      stapler_retry staple "$verification_path" macos_app
-      stapler_retry validate "$verification_path" macos_app
+      stapler_retry staple "$verification_path" app-before-rebuild
+      stapler_retry validate "$verification_path" app-before-rebuild
       # Staple the nested Sparkle helper bundles before rebuilding the DMG so the
       # shipped DMG carries an app whose copied-out updater passes Gatekeeper offline.
       staple_nested_sparkle "$verification_path"
@@ -585,8 +595,8 @@ while IFS= read -r artifact; do
     fi
     stapler_retry staple "$path" disk-image
     stapler_retry validate "$path" disk-image
-    stapler_retry staple "$verification_path" macos_app
-    stapler_retry validate "$verification_path" macos_app
+    stapler_retry staple "$verification_path" app-final
+    stapler_retry validate "$verification_path" app-final
   elif [[ "$VALIDATE_ONLY" != "true" ]]; then
     if [[ "$PRIVACY_GATE" == "true" ]]; then
       privacy_seal "$role" "$manifest_dir"
@@ -630,9 +640,14 @@ while IFS= read -r artifact; do
 
   processed=$((processed + 1))
   index=$((index + 1))
-done < <(jq -c '.artifacts[]' "$MANIFEST")
+done <<<"$artifact_lines"
 
 NOTARY_PHASE="manifest"
+if [[ "$index" -ne "$artifact_total" ]]; then
+  echo "Notarization read $index of $artifact_total manifest artifacts" >&2
+  ottto_release_status artifacts-read fail
+  exit 1
+fi
 if [[ "$processed" -eq 0 ]]; then
   echo "No macOS artifacts matched the notarization filter." >&2
   exit 1

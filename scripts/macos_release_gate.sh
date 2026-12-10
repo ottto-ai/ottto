@@ -382,15 +382,15 @@ if [[ "$artifact_count" -lt 1 ]]; then
   exit 1
 fi
 
+# The manifest is read into variables before each loop: a jq that fails
+# inside a process substitution would end the loop early without failing the
+# gate, leaving artifacts unchecked.
+artifact_paths="$(jq -r '.artifacts[] | .path' "$MANIFEST")"
+subject_lines="$(printf '%s\n' "$artifact_paths" "release-manifest.json" "$sbom_path" | sort -u)"
 required_subjects=()
 while IFS= read -r subject; do
   required_subjects+=("$subject")
-done < <(
-  {
-    jq -r '.artifacts[] | .path' "$MANIFEST"
-    printf '%s\n' "release-manifest.json" "$sbom_path"
-  } | sort -u
-)
+done <<<"$subject_lines"
 for subject in "${required_subjects[@]}"; do
   if ! jq -e --arg subject "$subject" '.supply_chain.slsa_build.subjects | index($subject) != null' "$MANIFEST" >/dev/null; then
     echo "Release manifest SLSA subjects are missing: $subject" >&2
@@ -409,7 +409,10 @@ if [[ "$CHANNEL" == "stable" ]]; then
 fi
 
 failures=0
+artifact_lines="$(jq -c '.artifacts[]' "$MANIFEST")"
+checked_artifacts=0
 while IFS= read -r artifact; do
+  checked_artifacts=$((checked_artifacts + 1))
   name="$(jq -r '.name' <<<"$artifact")"
   kind="$(jq -r '.kind' <<<"$artifact")"
   platform="$(jq -r '.platform' <<<"$artifact")"
@@ -580,7 +583,12 @@ while IFS= read -r artifact; do
       fi
     fi
   fi
-done < <(jq -c '.artifacts[]' "$MANIFEST")
+done <<<"$artifact_lines"
+if [[ "$checked_artifacts" -ne "$artifact_count" ]]; then
+  echo "Release gate checked $checked_artifacts of $artifact_count artifacts" >&2
+  ottto_release_status artifacts-checked fail
+  failures=$((failures + 1))
+fi
 
 if [[ "$failures" -gt 0 ]]; then
   echo "Release gate failed with $failures issue(s)." >&2

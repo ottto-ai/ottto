@@ -987,7 +987,11 @@ check: name=sign-bundled-service result=pass
 check: name=sign-companion-executable result=pass
 check: name=sign-cli result=pass
 check: name=sign-service result=pass
-check: name=sign-sparkle result=pass
+check: name=sign-sparkle-installer result=pass
+check: name=sign-sparkle-downloader result=pass
+check: name=sign-sparkle-autoupdate result=pass
+check: name=sign-sparkle-updater result=pass
+check: name=sign-sparkle-framework result=pass
 check: name=sign-app-bundle result=pass
 check: name=signed-entitlements result=pass
 check: name=embedded-profile result=pass
@@ -999,6 +1003,7 @@ check: name=binary-entitlements result=pass
 check: name=debug-map-stripped result=pass
 check: name=debug-symbols-kept result=pass
 check: name=packaged-app-launch result=pass
+check: name=embedded-profile-file result=pass
 check: name=sign-disk-image result=pass
 STATUS
 grep '^check: ' "$TMP_DIR/signed.out" > "$TMP_DIR/signed-status.txt" || true
