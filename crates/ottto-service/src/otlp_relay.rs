@@ -19,6 +19,7 @@ use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
@@ -844,15 +845,10 @@ fn handle_client_at(
 
     // The exporter settings Ottto manages send no Origin; browsers send one on
     // every cross-origin POST. This runs before export capture and before
-    // successful-export bookkeeping. The log line is bounded per process.
+    // successful-export bookkeeping. The 403 is sent first; the log line is
+    // about one per minute per process and names only the route.
     if request.headers.contains_key("origin") {
-        if origin_refusal_log_claimed() {
-            relay_log!(
-                "local OTLP relay refused a request: origin_refused {}",
-                request.path
-            );
-        }
-        return write_json_response(
+        let response = write_json_response(
             &mut stream,
             403,
             json!({
@@ -860,6 +856,13 @@ fn handle_client_at(
                 "message": "Origin is not allowed for local OTLP export",
             }),
         );
+        if origin_refusal_log_claimed() {
+            relay_log!(
+                "local OTLP relay refused a request: origin_refused {}",
+                request.path
+            );
+        }
+        return response;
     }
 
     let request_source = source_from_request(&request).unwrap_or(source);
@@ -892,13 +895,19 @@ fn handle_client_at(
     )
 }
 
-/// Unix second of the last `origin_refused` log line; 0 before the first.
+/// Monotonic start for the `origin_refused` log limiter, set on first refusal.
+static ORIGIN_REFUSAL_CLOCK: OnceLock<Instant> = OnceLock::new();
+/// Limiter second (1-based) of the last `origin_refused` line; 0: never logged.
 static LAST_ORIGIN_REFUSAL_LOG: AtomicU64 = AtomicU64::new(0);
 
-/// Claim the `origin_refused` log line: at most one per 60 seconds per
-/// process, and the first refusal after start always logs.
+/// Claim the `origin_refused` log line: about one line per minute per
+/// process; the first refusal after start always logs.
 fn origin_refusal_log_claimed() -> bool {
-    let now = OffsetDateTime::now_utc().unix_timestamp().max(1) as u64;
+    let now = ORIGIN_REFUSAL_CLOCK
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
+        + 1;
     let last = LAST_ORIGIN_REFUSAL_LOG.load(Ordering::Relaxed);
     origin_refusal_log_due(last, now)
         && LAST_ORIGIN_REFUSAL_LOG
@@ -906,8 +915,9 @@ fn origin_refusal_log_claimed() -> bool {
             .is_ok()
 }
 
+/// About one line per minute; a stale sample (`now < last`) is not due.
 fn origin_refusal_log_due(last: u64, now: u64) -> bool {
-    last == 0 || now < last || now - last >= 60
+    last == 0 || now.saturating_sub(last) >= 60
 }
 
 struct LocalExportResponse {

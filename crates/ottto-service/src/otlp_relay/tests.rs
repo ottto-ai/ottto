@@ -1170,14 +1170,14 @@ fn otlp_routes_refuse_requests_that_carry_an_origin_header() {
 }
 
 /// [invariant] The Origin refusal log line is due on the first refusal, then
-/// at most once per 60 seconds; a clock that moved back logs again.
+/// about once per minute; a stale sample older than the last line is not due.
 #[test]
 fn origin_refusal_log_is_due_first_then_once_per_minute() {
-    assert!(origin_refusal_log_due(0, 1_000));
+    assert!(origin_refusal_log_due(0, 1));
     assert!(!origin_refusal_log_due(1_000, 1_000));
     assert!(!origin_refusal_log_due(1_000, 1_059));
     assert!(origin_refusal_log_due(1_000, 1_060));
-    assert!(origin_refusal_log_due(1_000, 999));
+    assert!(!origin_refusal_log_due(1_000, 999));
 }
 
 #[test]
