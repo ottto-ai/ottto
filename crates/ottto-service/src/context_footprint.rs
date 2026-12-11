@@ -182,13 +182,18 @@ impl ClaudeFolderTrust {
 /// Larger than any `.claude.json` seen in practice; a bigger file is skipped.
 const TRUST_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Whether the git worktree holding `folder` is one that `main`'s own
-/// repository lists (`git worktree list`, read from the main checkout).
+/// Whether `folder` (resolved) lies in a git worktree that `main`'s own
+/// repository lists (`git worktree list`, read from the main checkout). The
+/// folder's reported toplevel must also contain it: its own git config could
+/// otherwise report a listed worktree elsewhere.
 fn listed_worktree(main: &Path, folder: &Path) -> bool {
     let Some(toplevel) = git_toplevel(folder).and_then(|toplevel| fs::canonicalize(toplevel).ok())
     else {
         return false;
     };
+    if !folder.starts_with(&toplevel) {
+        return false;
+    }
     let Ok(listing) = git_stdout_capped(
         main,
         &["worktree", "list", "--porcelain"],
