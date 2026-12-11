@@ -46,6 +46,7 @@ pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, Catalog
 pub(crate) use mcp_roster::McpServerRow;
 pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
+pub(super) use mcp_roster::{MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_TOKENS_VERSION};
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
 /// `start_config_fingerprint`: the first 16 hex digits of

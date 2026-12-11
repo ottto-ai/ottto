@@ -45,7 +45,7 @@ fn round_trip(state: &SessionStartState) -> SessionStartState {
         let bytes = Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e)).unwrap();
         let mut decoder = Dec::new(&bytes);
         restored
-            .take_mcp_roster(&mut decoder, state.has_mcp_roster_tokens())
+            .take_mcp_roster(&mut decoder, state.mcp_roster_fact_version())
             .unwrap();
         decoder.finish().unwrap();
     }

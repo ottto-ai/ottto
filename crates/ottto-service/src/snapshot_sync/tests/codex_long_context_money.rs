@@ -155,7 +155,6 @@ fn codex_mcp_full_tokens() {
     if !supported(name) {
         return;
     }
-    let source = SnapshotSource::Codex;
     let opened = "2026-10-27T07:00:00Z";
     let base = "You are a coding agent.";
     let prompt = "fix the failing test";
@@ -199,38 +198,73 @@ fn codex_mcp_full_tokens() {
         message("user", prompt, "user.text"),
         codex_model_turn(model, "turn-1", (input, 0, 2), &mut thread)
     );
-    let c = corpus(name);
-    let path = c.root.join("rollout.jsonl");
-    std::fs::write(&path, contents).unwrap();
-    input_clock(&path);
-    save_inputs(&c);
+    codex_start_receipt(name, &contents, thread, |start| {
+        assert_eq!(
+            start["start_tokens_method"], "o200k_base_v1",
+            "request-1 measurement unavailable: {}",
+            start["start_tokens_unavailable"]
+        );
+        let servers = start["start_mcp_servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["server"], "mcp__hub");
+        assert_eq!(servers[0]["full_tokens"], 36);
+    });
+}
 
-    let (_, scan, modes) = other_page(&c, &E2ScanFixture::default(), source, ScanIndex::default());
+/// Two post-opening Tail routes, one with a fresh owner and empty RAM, must
+/// emit the same receipt as a full replay of the same rollout.
+fn codex_start_receipt(
+    name: &str,
+    opening: &str,
+    first_usage: (u64, u64, u64),
+    check: impl FnOnce(&Value),
+) {
+    let source = SnapshotSource::Codex;
+    let c = corpus(name);
+    let mut disk = Disk::with_route(&c, source);
+    let path = c.root.join("rollout.jsonl");
+    std::fs::write(&path, opening).unwrap();
+    input_clock(&path);
+    let scanner = E2ScanFixture::default();
+    disk.begin(&scanner, source);
+    let (mut index, warm, modes) = other_page(&c, &scanner, source, ScanIndex::default());
     assert_eq!(modes, (1, 0, 0), "fresh rollout reads from byte zero");
-    let raw = other_wire(source, &scan);
-    let body: Value = serde_json::from_slice(&raw).unwrap();
-    let snapshot = body["snapshots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["source_session_id"] == ROOT)
-        .expect("the opening session is emitted");
-    let start = &snapshot["session_start"];
+    assert_eq!(warm.snapshots.len(), 1, "opening is emitted");
+    let accepted = BTreeSet::from([warm.snapshots[0].snapshot_fingerprint.clone()]);
+    index.record_accepted_snapshot_fingerprints(&accepted);
+    let prior = disk.commit(&scanner.cache, source, &mut index);
+
+    let mut thread = first_usage;
+    append(
+        &path,
+        &codex_model_turn("gpt-5.6-sol", "turn-2", (300, 0, 5), &mut thread),
+    );
+    input_clock(&path);
+    let restart = disk.owner(source);
+    save_inputs(&c);
+    let (_, tail, modes) = other_page(&c, &scanner, source, prior.clone());
+    assert_eq!(modes, (0, 1, 0));
+    let (_, full, modes) = other_page(&c, &E2ScanFixture::default(), source, prior.clone());
+    assert_eq!(modes, (1, 0, 0));
+    let (_, restored, modes) = other_page(&c, &restart, source, prior);
+    assert_eq!(modes, (0, 1, 0));
+
+    let raw = other_wire(source, &tail);
+    let cold = other_wire(source, &full);
+    assert!(raw == cold, "cold Full envelope differs");
+    assert!(
+        other_wire(source, &restored) == cold,
+        "restarted envelope differs"
+    );
+    let wire: Value = serde_json::from_slice(&raw).unwrap();
+    let snapshots = wire["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["source_session_id"], ROOT);
+    let start = &snapshots[0]["session_start"];
     assert_eq!(
-        start["start_tokens_method"], "o200k_base_v1",
-        "request-1 measurement unavailable: {}",
-        start["start_tokens_unavailable"]
+        start["first_request_uncached_input_tokens"],
+        first_usage.0 - first_usage.1
     );
-    let servers = start["start_mcp_servers"].as_array().unwrap();
-    assert_eq!(servers.len(), 1);
-    assert_eq!(servers[0]["server"], "mcp__hub");
-    assert_eq!(servers[0]["full_tokens"], 36);
-    receipt(
-        name,
-        &[ReceiptBody {
-            raw,
-            source,
-            items: scan.snapshots,
-        }],
-    );
+    check(start);
+    receipt(name, &[ReceiptBody::new(raw, source, tail.snapshots)]);
 }
