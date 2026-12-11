@@ -1976,7 +1976,7 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
             // The first hub namespace takes 31 + 5; the later docs and hub take 31 each.
             // The builtin section is 22 + 5. The System is in the developer message.
             let input =
-                text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 31 + 5 + 27 + 31 + delta;
+                text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 31 + 5 + 27 + 32 + delta;
             rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
             rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
             rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
@@ -2075,7 +2075,7 @@ fn single_mcp_namespace_can_reconcile_a_multiline_description() {
             json!({"type":"namespace","name":name,"description":"Tools.",
                 "tools":[{"type":"function","name":"run","description":description}]})
         };
-        let mut builtin = namespace("local", "Run.");
+        let mut builtin = namespace("local", "Run.\nSecond line.");
         if builtin_unknown {
             builtin["tools"][0]["parameters"] = json!({"oneOf":[{"type":"string"}]});
         }
@@ -2083,7 +2083,8 @@ fn single_mcp_namespace_can_reconcile_a_multiline_description() {
         if split {
             tools.push(namespace("mcp__docs", "Run."));
         }
-        let input = opening_tokens + 8 + 31 + 27 + 39 + u64::from(split) * 31 + delta;
+        // The multiline builtin section is 25 tokens, plus its 5-token frame.
+        let input = opening_tokens + 8 + 32 + 30 + 39 + u64::from(split) * 31 + delta;
         rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
         rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
         rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");

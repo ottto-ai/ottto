@@ -15,9 +15,12 @@ mod schema;
 const FIRST_MCP_NAMESPACE_TOKENS: u64 = 5;
 const BUILTIN_NAMESPACE_TOKENS: u64 = 5;
 const MESSAGE_TOKENS: u64 = 4;
-const REQUEST_TOKENS: u64 = 31; // "# Tools" and the opening request framing.
+// Two tokens for "# Tools" and 30 for the opening request framing.
+const REQUEST_TOKENS: u64 = 32;
+
 #[derive(Clone, Copy)]
 enum RenderPolicy {
+    Builtin,
     Strict,
     SingleMcp,
 }
@@ -28,7 +31,19 @@ impl RenderPolicy {
     }
 
     fn description(self, text: &str) -> Option<()> {
-        (self.allows_unproven() || !text.contains(['\r', '\n'])).then_some(())
+        match self {
+            Self::Builtin => !text.contains('\r'),
+            Self::Strict => !text.contains(['\r', '\n']),
+            Self::SingleMcp => true,
+        }
+        .then_some(())
+    }
+
+    fn schema_policy(self) -> Self {
+        match self {
+            Self::Builtin => Self::Strict,
+            policy => policy,
+        }
     }
 }
 
@@ -62,10 +77,10 @@ impl OpeningTools {
             text.clear();
             let namespace: Namespace<'_> = serde_json::from_str(raw.get()).ok()?;
             let is_mcp = namespace.name.starts_with("mcp__");
-            let policy = if is_mcp && mcp_count == 1 {
-                RenderPolicy::SingleMcp
-            } else {
-                RenderPolicy::Strict
+            let policy = match (is_mcp, mcp_count) {
+                (false, _) => RenderPolicy::Builtin,
+                (true, 1) => RenderPolicy::SingleMcp,
+                (true, _) => RenderPolicy::Strict,
             };
             namespace.render(&mut text, policy)?;
             let framing = if is_mcp {
@@ -214,11 +229,13 @@ impl Tool<'_> {
             format,
         } = self;
         policy.description(description)?;
+        // The tool comment has one prefix. Continuation lines and blank
+        // lines from Codex's logged description are copied verbatim.
         writeln!(out, "// {description}").ok()?;
         match (kind, strict, parameters, format) {
             (ToolKind::Function, _, Some(schema), None) => {
                 write!(out, "type {name} = (_: ").ok()?;
-                schema::render(out, schema, policy)?;
+                schema::render(out, schema, policy.schema_policy())?;
                 writeln!(out, ") => any;\n").ok()
             }
             (ToolKind::Function, _, None, None) => writeln!(out, "type {name} = () => any;\n").ok(),

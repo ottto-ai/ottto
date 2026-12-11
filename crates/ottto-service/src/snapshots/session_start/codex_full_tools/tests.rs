@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapshots::session_start::codex_tokens::TOKEN_PARTS;
 
 const FUNCTION: &str = r#"{
     "type":"namespace","name":"mcp__hub","description":"Hub tools.","tools":[
@@ -61,15 +62,20 @@ type run = () => any;
 /// definitions, pins whitespace, one comment prefix and property order.
 #[test]
 fn rendered_namespaces_match_pinned_sections_and_counts() {
-    for (raw, section, tokens) in [
-        (FUNCTION, FUNCTION_SECTION, 49),
-        (CUSTOM, CUSTOM_SECTION, 25),
-        (PARAMETERLESS, PARAMETERLESS_SECTION, 22),
+    for (raw, section, tokens, policy) in [
+        (FUNCTION, FUNCTION_SECTION, 49, RenderPolicy::SingleMcp),
+        (CUSTOM, CUSTOM_SECTION, 25, RenderPolicy::Builtin),
+        (
+            PARAMETERLESS,
+            PARAMETERLESS_SECTION,
+            22,
+            RenderPolicy::Builtin,
+        ),
     ] {
         let mut rendered = String::new();
         serde_json::from_str::<Namespace<'_>>(raw)
             .unwrap()
-            .render(&mut rendered, RenderPolicy::SingleMcp)
+            .render(&mut rendered, policy)
             .unwrap();
         assert_eq!(rendered, section);
         assert_eq!(
@@ -78,9 +84,9 @@ fn rendered_namespaces_match_pinned_sections_and_counts() {
         );
     }
     let mut opening = OpeningTools::default();
-    let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{PARAMETERLESS}]}}}}"#);
+    let raw = format!(r#"{{"payload":{{"tools":[{CUSTOM},{FUNCTION}]}}}}"#);
     crate::start_token_meter::with_test_lend(|| {
-        assert_eq!(opening.count(&raw, 2, 1), Some(vec![54, 27]));
+        assert_eq!(opening.count(&raw, 2, 1), Some(vec![30, 54]));
     });
 }
 
@@ -89,16 +95,16 @@ fn an_unvalidated_construct_prevents_proof_even_in_a_builtin_namespace() {
     for unsupported in [
         r#""type":"integer","oneOf":[{"type":"integer"}]"#,
         r#""type":"integer","description":null"#,
+        r#""type":"integer","description":"Unknown\nproperty rendering.""#,
         r#""type":"integer","additionalProperties":false"#,
     ] {
         let unknown = FUNCTION
             .replace("mcp__hub", "local")
-            .replace(r#"Alpha.\nSecond line."#, "Alpha.")
             .replace(r#""type":"integer""#, unsupported);
         let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{unknown}]}}}}"#);
         let mut opening = OpeningTools::default();
         crate::start_token_meter::with_test_lend(|| assert!(opening.count(&raw, 2, 1).is_none()));
-        assert!(!opening.reconciles([0; super::super::codex_tokens::TOKEN_PARTS], true, 89));
+        assert!(!opening.reconciles([0; TOKEN_PARTS], true, 89));
     }
 }
 
@@ -215,9 +221,54 @@ fn calibrated_extra_namespaces_sum_to_their_sections_with_r2_framing() {
         assert_eq!(counts[2..].iter().sum::<u64>(), 118);
         assert_eq!(sole_mcp.count(&single, 1, 1), Some(vec![64]));
     });
-    let parts = [0; super::super::codex_tokens::TOKEN_PARTS];
-    assert!(opening.reconciles(parts, true, 216));
-    assert!(sole_mcp.reconciles(parts, true, 99));
+    let parts = [0; TOKEN_PARTS];
+    assert!(opening.reconciles(parts, true, 217));
+    assert!(sole_mcp.reconciles(parts, true, 100));
     // The provider measured 57 rather than 64 for this sole namespace.
-    assert!(!sole_mcp.reconciles(parts, true, 92));
+    assert!(!sole_mcp.reconciles(parts, true, 93));
+}
+
+/// Counts from Desktop openings with three built-in namespaces (five tools
+/// including one custom, one tool, and six tools) and two tools in one MCP
+/// namespace. Keep the provider input independent of the reconciliation.
+#[test]
+fn desktop_openings_reconcile_all_input_tokens() {
+    for (label, messages, parts, sections, first_turn) in [
+        (
+            "V1",
+            7,
+            [5410, 507, 8666, 933, 655, 828, 2241],
+            [7061, 79, 1105, 1369],
+            28934,
+        ),
+        (
+            "V2",
+            8,
+            [5359, 5433, 6129, 855, 846, 139, 2093],
+            [7061, 79, 1190, 1369],
+            30637,
+        ),
+        (
+            "V3",
+            7,
+            [5410, 507, 8703, 933, 673, 95, 2255],
+            [7061, 79, 1190, 1369],
+            28355,
+        ),
+    ] {
+        let [builtin_a, builtin_b, builtin_c, mcp] = sections;
+        let mcp_tokens = mcp + FIRST_MCP_NAMESPACE_TOKENS;
+        assert_eq!(mcp_tokens, 1374, "{label}");
+        let tools = builtin_a + builtin_b + builtin_c + 3 * BUILTIN_NAMESPACE_TOKENS + mcp_tokens;
+        let mut opening = OpeningTools {
+            tokens: Some(tools),
+            ..OpeningTools::default()
+        };
+        for _ in 0..messages {
+            opening.note_message();
+        }
+        assert!(opening.reconciles(parts, false, first_turn), "{label}");
+        assert!(!opening.reconciles(parts, false, first_turn - 1), "{label}");
+        assert!(!opening.reconciles(parts, false, first_turn + 1), "{label}");
+    }
 }
