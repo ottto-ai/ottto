@@ -239,6 +239,9 @@ impl std::fmt::Display for ClaudeContextRefused {
 
 impl std::error::Error for ClaudeContextRefused {}
 
+/// Hooks off, and the OpenTelemetry exporters off as for Verify's run.
+const CONTEXT_PROBE_SETTINGS: &str = r#"{"disableAllHooks":true,"env":{"OTEL_LOGS_EXPORTER":"none","OTEL_TRACES_EXPORTER":"none","OTEL_METRICS_EXPORTER":"none"}}"#;
+
 /// The fixed folder the `/context` read starts in was not safe to use: the
 /// rest of the cycle is skipped, nothing is started.
 #[derive(Debug)]
@@ -551,6 +554,8 @@ fn harvest_recent_workspaces(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut refused = 0usize;
+    // Why the fixed working folder stopped this cycle, if it did.
+    let mut probe_folder = "ok";
     for (workspace_index, workspace) in workspaces.into_iter().enumerate() {
         if Instant::now() >= deadline {
             break;
@@ -603,6 +608,9 @@ fn harvest_recent_workspaces(
                 refused += 1;
             }
             Err(error) if error.downcast_ref::<ClaudeContextFolderRefused>().is_some() => {
+                if let Some(folder) = error.downcast_ref::<ClaudeContextFolderRefused>() {
+                    probe_folder = folder.0.code();
+                }
                 if !CONTEXT_FOLDER_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("context footprint harvest skipped this cycle: {error}");
                 }
@@ -618,12 +626,13 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} discovery_path_scopes={} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} discovery_path_scopes={} probe_folder={} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
         failed,
         path_scopes,
+        probe_folder,
         projection.metrics()
     );
     if failed > 0 && uploaded == 0 && skipped == 0 {
@@ -672,7 +681,10 @@ fn build_request_for_workspace(
     let workspace_text = workspace.to_string_lossy();
     let workspace_hash = sha256_hex(&[workspace_text.as_ref()]);
     let repository_identity = resolve_repository_identity(workspace, workspace_labels_enabled);
-    let observed = measure_memory_files(&mut parsed, workspace, home, salt);
+    // `/context` prints a relative memory-file path against its own working
+    // folder, the fixed folder, never against the workspace.
+    let claude_cwd = crate::claude_spawn_gate::fixed_empty_dir_path(support_dir);
+    let observed = measure_memory_files(&mut parsed, &claude_cwd, home, salt);
     let instruction_inventory = inventory_paths.and_then(|paths| {
         build_instruction_inventory(workspace, &observed, default_login_claude_mode(home), paths)
     });
@@ -905,8 +917,13 @@ fn configure_claude_context_command(
         "--output-format",
         "json",
         "--settings",
-        r#"{"disableAllHooks":true}"#,
+        CONTEXT_PROBE_SETTINGS,
     ]);
+    // Verify's reserved session id: the local telemetry relay drops it, so
+    // the read never becomes a session even where OTEL stays on.
+    command
+        .arg("--session-id")
+        .arg(crate::internal_session::internal_session_id());
     command.env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
     if !include_mcp_servers {
         // Keep strict mode everywhere except the single sampled workspace.
@@ -1306,7 +1323,7 @@ fn parse_memory_file_row(cells: &[String]) -> Option<ContextFootprintItemInput> 
 /// of the Project/Local rows, which the instruction inventory compares with.
 fn measure_memory_files(
     parsed: &mut ParsedContextFootprint,
-    workspace: &Path,
+    claude_cwd: &Path,
     home: &Path,
     salt: Option<&[u8; 32]>,
 ) -> BTreeSet<PathBuf> {
@@ -1320,7 +1337,7 @@ fn measure_memory_files(
         } else if raw_path.is_absolute() {
             raw_path
         } else {
-            workspace.join(raw_path)
+            claude_cwd.join(raw_path)
         };
         if item.source.as_deref().is_some_and(|source| {
             source.eq_ignore_ascii_case("Project") || source.eq_ignore_ascii_case("Local")

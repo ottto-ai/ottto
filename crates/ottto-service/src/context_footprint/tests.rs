@@ -124,9 +124,9 @@ fn probe_context_drains_large_complete_output_and_preserves_modes() {
             payload
         );
         let arguments = fs::read_to_string(fixture.fake.root.join("arguments")).unwrap();
-        assert!(arguments.starts_with(
-            "\n-p\n/context\n--no-session-persistence\n--output-format\njson\n--settings\n{\"disableAllHooks\":true}\n"
-        ));
+        assert!(arguments.starts_with(&format!(
+            "\n-p\n/context\n--no-session-persistence\n--output-format\njson\n--settings\n{CONTEXT_PROBE_SETTINGS}\n--session-id\n"
+        )));
         assert!(arguments.ends_with(&format!("\n--add-dir\n{}\n", root.display())));
         assert_eq!(arguments.contains("--strict-mcp-config"), !sampled);
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
@@ -419,6 +419,45 @@ fn context_file_counts_generated_wire_fixture() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A memory file `/context` prints relative to its working folder (the fixed
+/// empty folder) is measured there, not joined to the workspace; absolute
+/// paths, as Claude Code prints them for an added folder, are kept.
+#[test]
+fn relative_memory_paths_resolve_against_claude_working_folder() {
+    let dir = temp_dir("context-memory-cwd");
+    let home = dir.join("home");
+    let probe = dir.join("support").join("claude-empty-cwd");
+    let workspace = dir.join("repo");
+    fs::create_dir_all(&probe).unwrap();
+    fs::create_dir_all(workspace.join("sub")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(workspace.join("CLAUDE.md"), "root instruction").unwrap();
+    fs::write(workspace.join("sub/CLAUDE.md"), "nested instruction text").unwrap();
+    let markdown = format!(
+        "**Tokens:** 10k / 200k (5%)\n### Memory Files\n| Project | ../../repo/CLAUDE.md | 1k |\n| Project | {} | 1k |",
+        workspace.join("sub/CLAUDE.md").display()
+    );
+    let mut parsed = parse_context_markdown(&markdown).unwrap();
+    let observed = measure_memory_files(&mut parsed, &probe, &home, Some(&[7; 32]));
+    assert_eq!(
+        observed,
+        BTreeSet::from([
+            workspace.join("CLAUDE.md").canonicalize().unwrap(),
+            workspace.join("sub/CLAUDE.md").canonicalize().unwrap(),
+        ])
+    );
+    assert_eq!(parsed.memory_files[0].file_counts.file_bytes, Some(16));
+    assert_eq!(parsed.memory_files[1].file_counts.file_bytes, Some(23));
+    // No raw path is uploaded: a relative one escaping the folder is dropped,
+    // an absolute one keeps its file name.
+    assert_eq!(parsed.memory_files[0].relative_path, None);
+    assert_eq!(
+        parsed.memory_files[1].relative_path.as_deref(),
+        Some("CLAUDE.md")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The `/context` read runs an hour before expiry and is refused ten
 /// minutes before it (never started), with a 30-minute retry.
 #[test]
@@ -534,6 +573,7 @@ fn context_read_starts_in_the_fixed_empty_folder_with_the_workspace_added() {
     }
     let runs = fixed_folder_runs(&fake);
     assert_eq!(runs.len(), 2);
+    let mut sessions = Vec::new();
     let cwd = format!("cwd={}", fixed.canonicalize().unwrap().display());
     for (run, sampled) in runs.iter().zip([true, false]) {
         assert_eq!(run[0], cwd);
@@ -549,13 +589,27 @@ fn context_read_starts_in_the_fixed_empty_folder_with_the_workspace_added() {
         };
         assert_eq!(&args[..2], ["-p", "/context"]);
         assert!(args.contains(&"--no-session-persistence"));
-        assert_eq!(after("--settings"), Some(r#"{"disableAllHooks":true}"#));
+        // Hooks and the OpenTelemetry exporters off, as for Verify's run.
+        let settings: Value = serde_json::from_str(after("--settings").unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            json!({"disableAllHooks": true, "env": {
+                "OTEL_LOGS_EXPORTER": "none",
+                "OTEL_TRACES_EXPORTER": "none",
+                "OTEL_METRICS_EXPORTER": "none",
+            }})
+        );
+        // A reserved id, fresh per run, that the telemetry relay drops.
+        let session = after("--session-id").unwrap();
+        assert!(crate::internal_session::is_internal_session_id(session));
+        sessions.push(session.to_string());
         assert_eq!(
             &args[args.len() - 2..],
             ["--add-dir", &*workspace.to_string_lossy()]
         );
         assert_eq!(args.contains(&"--strict-mcp-config"), !sampled);
     }
+    assert_ne!(sessions[0], sessions[1]);
     // The workspace itself is never written to.
     assert!(!workspace.join("written-by-run").exists());
     assert!(!workspace.join(".claude/settings.local.json").exists());

@@ -1005,8 +1005,10 @@ environment, `.mcp.json`) would run unattended. The `/context` footprint read
 `<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time,
 refused when it is a link, not a directory, not this user's or not empty, emptied once each
 run's Claude process settles), passes the (absolute) workspace with `--add-dir`, turns hooks
-off with `--settings`, and sets `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the
-workspace's CLAUDE.md files still count.
+and the OpenTelemetry exporters off with `--settings`, reuses Verify's reserved `--session-id`
+(`internal_session`, dropped by the local relay), and sets
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count.
+A refused folder shows as `probe_folder` in the cycle's metrics line.
 Its captures carry `counter_source` `claude_code_context_add_dir_v1`.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops

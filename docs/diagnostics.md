@@ -1358,6 +1358,12 @@ persisted). Coverage follows that read:
 Each footprint cycle's `context_footprint_harvest_metrics` line adds these
 counts, with no paths or values:
 
+- `probe_folder` (this cycle, when at least one workspace was found): `ok`, or
+  why the fixed working folder `<support>/claude-empty-cwd` stopped the cycle
+  before any `/context` run: `not_empty`, `symlink`, `not_a_directory`,
+  `not_owned` or `unavailable`. Nothing in the folder is changed; every later
+  cycle stops the same way until it is an empty folder owned by you again
+  (empty it, or remove it and the next cycle recreates it).
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and

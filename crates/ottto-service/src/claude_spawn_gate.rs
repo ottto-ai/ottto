@@ -318,6 +318,11 @@ fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
 /// small per-folder entry in its own config for every folder it starts in.
 pub(crate) const FIXED_EMPTY_DIR_NAME: &str = "claude-empty-cwd";
 
+/// Where the fixed folder is: Claude Code's working folder for the read.
+pub(crate) fn fixed_empty_dir_path(support_dir: &Path) -> std::path::PathBuf {
+    support_dir.join(FIXED_EMPTY_DIR_NAME)
+}
+
 /// Why the fixed folder was not used for a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FixedEmptyDirRefusal {
@@ -411,7 +416,7 @@ pub(crate) fn fixed_empty_working_dir(
     {
         return Err(FixedEmptyDirRefusal::InUse);
     }
-    let path = support_dir.join(FIXED_EMPTY_DIR_NAME);
+    let path = fixed_empty_dir_path(support_dir);
     match check_fixed_empty_dir(&path) {
         Ok(id) => Ok(FixedEmptyDir { path, id }),
         Err(refusal) => {
@@ -464,6 +469,12 @@ fn check_fixed_empty_dir(path: &Path) -> Result<DirId, FixedEmptyDirRefusal> {
             }
             dir.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+            // Another writer may have added something before the repair.
+            let mut entries =
+                std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+            if entries.next().is_some() {
+                return Err(FixedEmptyDirRefusal::NotEmpty);
+            }
         }
     }
     Ok(dir_id(&metadata))

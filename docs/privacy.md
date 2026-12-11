@@ -435,26 +435,34 @@ or a backoff after errors can delay it); a setting turned off and on again
 between two checks is not noticed.
 
 Claude Code context read: while Claude is on for this Mac and unless the server
-has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
-expiry) the daemon runs `claude -p /context --no-session-persistence
---output-format json --settings '{"disableAllHooks":true}' --add-dir
-<workspace>` on Claude Code's default sign-in, for each of up to 12
-workspaces used in the last 14 days; `/context` is a local command that sends
-no prompt (Claude Code may still contact Anthropic while starting), no session
-is saved, and `--strict-mcp-config` keeps MCP servers from starting except in
-the run for the most recently used workspace. Claude Code runs in one fixed,
-empty folder only you can open (`<support>/claude-empty-cwd`), not in the
-workspace, so the workspace's own Claude Code settings (hooks, helper commands
-such as `apiKeyHelper`, environment settings, `.mcp.json` servers) are not
-applied; skills, commands, subagents and, with
-`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, CLAUDE.md files still load
-from the added workspace. Hooks are off for the run. Anything the run writes in
-that folder is removed afterwards; if the folder is a link, not a folder, not
-yours or not empty, that pass is skipped and nothing in it is changed. Its upload
+has turned it off, about every six hours (30 minutes after a pass skipped near a
+sign-in expiry, or while an earlier read's Claude Code process still holds the
+folder below) the daemon runs `claude -p /context --no-session-persistence
+--output-format json --settings <settings> --session-id <reserved id> --add-dir
+<workspace>` on Claude Code's default sign-in, for each of up to 12 workspaces
+used in the last 14 days. `/context` is a local command that sends no prompt
+(Claude Code may still contact Anthropic while starting); no session is saved;
+the settings turn hooks and Claude Code's OpenTelemetry exporters off, and the
+reserved session id (the one Verify uses) is dropped by Ottto's local telemetry
+relay, so the read never shows up as a session; `--strict-mcp-config` keeps MCP
+servers from starting except in the run for the most recently used workspace.
+Claude Code runs in one fixed, empty folder only you can open
+(`<support>/claude-empty-cwd`), not in the workspace, so most of the
+workspace's own Claude Code settings (hooks, helper commands such as
+`apiKeyHelper`, environment settings, `.mcp.json` servers) are not applied.
+Claude Code still reads two settings from the added workspace,
+`enabledPlugins` and `extraKnownMarketplaces`, so a workspace can switch on a
+plugin you have installed; skills, commands, subagents and, with
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, CLAUDE.md files also load
+from it. Hooks your organization manages (managed settings, or plugins it
+force-enables) can still run, as in any Claude Code session. Anything the run
+writes in that folder is removed afterwards; if the folder is a link, not a
+folder, not yours or not empty, that pass is skipped, nothing in it is changed
+and each pass's diagnostics line says why (`probe_folder`). Its upload
 (`counter_source` `claude_code_context_add_dir_v1`) includes the model, token
-totals per context category and, while Readable labels is on, the memory files, skills,
-custom agents and MCP tools it lists with their token counts, when the result
-changes (an unchanged result at most weekly); setting
+totals per context category and, while Readable labels is on, the memory files,
+skills, custom agents and MCP tools it lists with their token counts, when the
+result changes (an unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
