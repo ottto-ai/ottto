@@ -13864,8 +13864,9 @@ fn claude_desktop_spawned_session_emits_starting_session_lineage() {
 
 /// [behaviour] Who started a desktop session: a task an agent suggested and
 /// the person clicked (`spawnedFrom` without `sideSession`) carries no
-/// lineage, the app's own scheduled task states `provider_scheduled_task`,
-/// and a Remote Control session driven from the phone (`promptSource: sdk`,
+/// lineage, the app's own scheduled task states `provider_scheduled_task`
+/// and `claude_scheduled`, plus a keyed schedule id only under a key and one
+/// agreed task id (records that disagree give none), and a Remote Control session driven from the phone (`promptSource: sdk`,
 /// `clientPlatform: ios`) states only its desktop surface, never a headless
 /// mode or an origin.
 #[test]
@@ -13874,6 +13875,7 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
     let clicked = "da1dc804-1c50-4401-8c3c-0898b126772f";
     let clicked_false = "0b5c9f3e-6d3a-4e8b-9a52-2f0c8d4b7e11";
     let scheduled = "5f2a7c10-8e4b-4f6d-b3a9-1c2d3e4f5a6b";
+    let conflicted = "7c3e9a21-4b5d-4f8e-a6c2-3d4e5f6a7b8c";
     let remote = "05578284-3c1d-4e7a-9b2f-6a8d0e4c1f35";
     let remote_transcript = |session_id: &str| {
         format!(
@@ -13922,6 +13924,18 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
             remote,
             remote_transcript(remote),
         ),
+        (
+            "local_desktop-5.json",
+            format!("{{\"sessionId\":\"local_conflicted_a\",\"cliSessionId\":\"{conflicted}\",\"scheduledTaskId\":\"daily-review\",\"spawnedFrom\":null}}"),
+            conflicted,
+            claude_desktop_spawn_test_transcript(conflicted),
+        ),
+        (
+            "local_desktop-6.json",
+            format!("{{\"sessionId\":\"local_conflicted_b\",\"cliSessionId\":\"{conflicted}\",\"scheduledTaskId\":\"weekly-review\",\"spawnedFrom\":null}}"),
+            conflicted,
+            claude_desktop_spawn_test_transcript(conflicted),
+        ),
     ] {
         fs::write(store_dir.join(file), record).expect("write store file");
         fs::write(project.join(format!("{session}.jsonl")), transcript)
@@ -13933,15 +13947,29 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
         "no agent opened any of them"
     );
     assert!(metadata.scheduled_task(scheduled));
+    assert!(metadata.scheduled_task(conflicted));
     for session in [parent, clicked, clicked_false, remote] {
         assert!(!metadata.scheduled_task(session), "{session}");
     }
-    let facts = |session: &str| -> BTreeMap<String, (String, String, String)> {
-        parse_claude_code_jsonl_file_with_title_metadata(
+    let key = [11_u8; 32];
+    let encoded_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let keyed = crate::session_attribution::SessionAttributionContext::from_activity_hint(
+        SnapshotSource::ClaudeCode,
+        &home,
+        true,
+        Some(&encoded_key),
+        Some(crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION),
+    )
+    .expect("attribution context");
+    let keyed_facts = |session: &str,
+                       context: Option<&crate::session_attribution::SessionAttributionContext>|
+     -> BTreeMap<String, (String, String, String)> {
+        parse_claude_code_jsonl_file_with_title_metadata_and_attribution(
             &project.join(format!("{session}.jsonl")),
             "2026-11-23T08:20:00Z",
             "fp".to_string(),
             &metadata,
+            context,
         )
         .expect("parse")
         .into_iter()
@@ -13957,6 +13985,7 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
         })
         .collect()
     };
+    let facts = |session: &str| keyed_facts(session, None);
     // Clicked tasks and the Remote Control session: the desktop surface only,
     // so the backend reads them as started by the person.
     for session in [clicked, clicked_false, remote] {
@@ -13982,6 +14011,41 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
     );
     assert!(!scheduled_facts.contains_key("parent_session_ref"));
     assert!(!scheduled_facts.contains_key("execution_mode"));
+    // The scheduler kind needs no key; the schedule id needs a key and one
+    // agreed task id, and is the keyed HMAC of that id.
+    let schedule_id = |facts: &BTreeMap<String, (String, String, String)>| {
+        facts
+            .get("schedule_definition_id")
+            .map(|fact| fact.0.clone())
+    };
+    for (session, context, expected) in [
+        (scheduled, None, None),
+        (
+            scheduled,
+            Some(&keyed),
+            Some(
+                crate::session_attribution::opaque_hmac_id(
+                    &key,
+                    "claude_desktop_task",
+                    "daily-review",
+                )
+                .expect("keyed id"),
+            ),
+        ),
+        (conflicted, Some(&keyed), None),
+    ] {
+        let facts = keyed_facts(session, context);
+        assert_eq!(
+            facts["scheduler_kind"],
+            (
+                "claude_scheduled".to_string(),
+                "provider_artifact".to_string(),
+                "claude_desktop_task:v1".to_string()
+            ),
+            "{session}"
+        );
+        assert_eq!(schedule_id(&facts), expected, "{session}");
+    }
     // Only the scheduled session's sidecar fingerprint carries the marker.
     let mut unmarked = metadata.clone();
     unmarked.scheduled_tasks.clear();

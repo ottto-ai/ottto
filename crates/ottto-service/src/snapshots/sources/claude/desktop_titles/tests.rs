@@ -240,3 +240,22 @@ fn scheduled_index_rows_decode_and_resave_unchanged() {
         assert_eq!(serde_json::to_string(&entry).unwrap(), row);
     }
 }
+
+/// [behaviour] The raw task id stays out of `Debug` output: a stored index
+/// row and the title metadata holding an id show only its length.
+#[test]
+fn scheduled_task_id_stays_out_of_debug_output() {
+    let metadata = scheduled_metadata(&[("scheduled-run", r#""nightly-report""#)]);
+    assert_eq!(
+        metadata.scheduled_task_id("scheduled-run"),
+        Some("nightly-report")
+    );
+    let entry: ClaudeDesktopTitleIndexEntry = serde_json::from_str(
+        r#"{"cli_session_id":"scheduled-run","user_set":false,"scheduled_task":true,"scheduled_task_id":"nightly-report"}"#,
+    )
+    .unwrap();
+    for debug in [format!("{metadata:?}"), format!("{entry:?}")] {
+        assert!(!debug.contains("nightly-report"), "{debug}");
+        assert!(debug.contains("ClaudeDesktopTaskId(len=14)"), "{debug}");
+    }
+}

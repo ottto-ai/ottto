@@ -1173,6 +1173,31 @@ pub(crate) fn is_claude_desktop_task_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// A Claude desktop task id that passed [`is_claude_desktop_task_id`]. It is
+/// stored as the bare string and is local-only: `Debug` shows its length.
+#[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ClaudeDesktopTaskId {
+    id: String,
+}
+
+impl ClaudeDesktopTaskId {
+    pub(crate) fn new(id: &str) -> Option<Self> {
+        is_claude_desktop_task_id(id).then(|| Self { id: id.to_string() })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.id
+    }
+}
+
+impl std::fmt::Debug for ClaudeDesktopTaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClaudeDesktopTaskId(len={})", self.id.len())
+    }
+}
+crate::heap_layout_bound::fields!(ClaudeDesktopTaskId; id);
+
 /// The launch facts for a session the Claude desktop app ran as one of its
 /// own scheduled tasks (`scheduledTaskId` in its store): provider-owned
 /// artifacts. The schedule id is a tenant-keyed HMAC of the task id, stated

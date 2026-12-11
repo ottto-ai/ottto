@@ -2,6 +2,7 @@
 //! account and original-identity evidence and spawn lineage, the transcript
 //! live window, and the bounded store census and path selection.
 
+use crate::session_attribution::ClaudeDesktopTaskId;
 use crate::snapshots::*;
 use crate::transcript_acquisition::{SourceStamp, StampedFacts};
 
@@ -20,7 +21,7 @@ pub(in crate::snapshots) struct DesktopSessionFileFacts {
     spawned_from_desktop_session_id: Option<String>,
     spawned_from_unresolved: bool,
     scheduled_task: bool,
-    scheduled_task_id: Option<String>,
+    scheduled_task_id: Option<ClaudeDesktopTaskId>,
 }
 
 /// Claude Code sidecar title metadata read from the Claude desktop app's
@@ -59,7 +60,7 @@ pub(in crate::snapshots) struct ClaudeTitleMetadata {
     pub(in crate::snapshots) scheduled_tasks: BTreeSet<String>,
     /// Scheduled transcript id -> the task id every one of its store records
     /// agrees on; `None` when a record has no valid id or they disagree.
-    scheduled_task_ids: BTreeMap<String, Option<String>>,
+    scheduled_task_ids: BTreeMap<String, Option<ClaudeDesktopTaskId>>,
     /// This cycle's existing held retries with recovered proof; counts only.
     pub(in crate::snapshots) recovered_account_holds: BTreeSet<String>,
     pub(in crate::snapshots) legacy_sidecar_fingerprint: String,
@@ -112,7 +113,7 @@ pub(in crate::snapshots) struct ClaudeDesktopTitleIndexEntry {
     /// The scheduled task's id, kept only when it is a valid task id. It is
     /// uploaded only as a tenant-keyed HMAC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::snapshots) scheduled_task_id: Option<String>,
+    pub(in crate::snapshots) scheduled_task_id: Option<ClaudeDesktopTaskId>,
 }
 
 /// Directory identity is original only for a native, unimported session. Desktop's
@@ -256,7 +257,10 @@ impl ClaudeTitleMetadata {
 
     /// The task id all of this session's scheduled store records agree on.
     pub(in crate::snapshots) fn scheduled_task_id(&self, source_session_id: &str) -> Option<&str> {
-        self.scheduled_task_ids.get(source_session_id)?.as_deref()
+        self.scheduled_task_ids
+            .get(source_session_id)?
+            .as_ref()
+            .map(ClaudeDesktopTaskId::as_str)
     }
 
     pub(in crate::snapshots) fn spawn_lineage(
@@ -1235,8 +1239,7 @@ fn load_desktop_session_file_facts(path: &Path) -> Result<Option<DesktopSessionF
     let scheduled_task_id = value
         .get("scheduledTaskId")
         .and_then(Value::as_str)
-        .filter(|id| crate::session_attribution::is_claude_desktop_task_id(id))
-        .map(str::to_string);
+        .and_then(ClaudeDesktopTaskId::new);
     Ok(Some(DesktopSessionFileFacts {
         cli_session_id,
         title,
