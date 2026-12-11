@@ -1768,8 +1768,9 @@ fn is_known_setting_value(setting: &str, value: &str) -> bool {
         "CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS" => {
             !value.is_empty() && value.len() <= 7 && value.bytes().all(|byte| byte.is_ascii_digit())
         }
-        "OTEL_METRICS_EXPORTER" | "OTEL_LOGS_EXPORTER" | "OTEL_TRACES_EXPORTER" => {
-            matches!(value, "otlp" | "console" | "prometheus" | "none")
+        "OTEL_METRICS_EXPORTER" => matches!(value, "otlp" | "console" | "prometheus" | "none"),
+        "OTEL_LOGS_EXPORTER" | "OTEL_TRACES_EXPORTER" => {
+            matches!(value, "otlp" | "console" | "none")
         }
         "OTEL_EXPORTER_OTLP_PROTOCOL" | "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL" => {
             matches!(value, "grpc" | "http/protobuf" | "http/json")
@@ -2030,12 +2031,15 @@ fn codex_otel_preview_lines(body: &str) -> Vec<String> {
 }
 
 /// Cheap check, before any parsing, for a root line that may assign under
-/// `otel` (`otel.x`, `"otel".x`, `'otel'.x`).
+/// `otel` (`otel.x`, `"otel".x`, `'otel'.x`, `otel = ...`): the first key
+/// segment must be exactly `otel`.
 fn is_root_otel_candidate(line: &str) -> bool {
     let trimmed = line.trim_start();
-    ["otel", "\"otel\"", "'otel'"]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+    ["otel", "\"otel\"", "'otel'"].iter().any(|prefix| {
+        trimmed
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with(['.', '=']))
+    })
 }
 
 fn is_otel_path(path: &[TomlKeySegment]) -> bool {

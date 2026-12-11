@@ -568,6 +568,32 @@ fn codex_otel_preview_budget_covers_root_otel_keys() {
     assert_eq!(codex_preview(&long_value), vec!["…truncated…"]);
     let long_key = format!("otel.{}x = 1\n", "a.".repeat(10_000));
     assert_eq!(codex_preview(&long_key), vec!["…truncated…"]);
+    // A long root key that only starts with `otel` does not use the budget.
+    let unrelated = format!(
+        "otel_backup = \"{}\"\n[otel]\nenvironment = \"prod\"\n",
+        "a".repeat(20_000)
+    );
+    assert_eq!(
+        codex_preview(&unrelated),
+        vec!["[otel]", "environment = \"prod\""]
+    );
+}
+
+#[test]
+fn claude_preview_shows_prometheus_only_for_metrics() {
+    let lines = claude_preview(&[
+        ("OTEL_METRICS_EXPORTER", "prometheus"),
+        ("OTEL_LOGS_EXPORTER", "prometheus"),
+        ("OTEL_TRACES_EXPORTER", "prometheus"),
+    ]);
+    assert_eq!(
+        lines,
+        vec![
+            "OTEL_METRICS_EXPORTER = \"prometheus\"",
+            "OTEL_LOGS_EXPORTER = …redacted…",
+            "OTEL_TRACES_EXPORTER = …redacted…",
+        ]
+    );
 }
 
 #[test]
