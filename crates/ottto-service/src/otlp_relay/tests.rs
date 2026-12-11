@@ -1110,6 +1110,65 @@ fn retired_forward_acknowledges_protobuf_exports_without_a_local_consumer() {
     );
 }
 
+/// [regress] Requests that carry an Origin header are refused on the OTLP
+/// routes and store nothing; the same request without Origin is unchanged.
+#[test]
+fn otlp_routes_refuse_requests_that_carry_an_origin_header() {
+    fn files(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut result = BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                result.extend(files(&path));
+            } else {
+                result.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+        result
+    }
+    for path in ["/v1/logs", "/v1/metrics", "/v1/traces"] {
+        let dir = crate::test_scratch::ScratchDir::new("relay-otlp-origin");
+        grant_claude(&dir);
+        let body = if path == "/v1/traces" {
+            CLAUDE_LLM_REQUEST_TRACE
+        } else {
+            CLAUDE_API_REQUEST_LOG
+        };
+        for origin in [Some("null"), Some("https://app.ottto.net"), None] {
+            let (mut client, server) = loopback_pair();
+            let origin_line =
+                origin.map_or(String::new(), |origin| format!("Origin: {origin}\r\n"));
+            write!(
+                client,
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{origin_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            client.write_all(body).unwrap();
+            let before = files(&dir);
+            handle_client_at(
+                server,
+                SnapshotSource::ClaudeCode,
+                test_daemon(),
+                None,
+                &dir,
+            )
+            .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            let stored = files(&dir) != before;
+            if origin.is_some() {
+                assert!(response.starts_with("HTTP/1.1 403"), "{path}: {response}");
+                assert!(response.contains("origin_forbidden"), "{path}: {response}");
+                assert!(!stored, "{path}: a refused request stored nothing");
+            } else {
+                assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+                assert_eq!(stored, path != "/v1/metrics", "{path}: exporter capture");
+            }
+        }
+    }
+}
+
 #[test]
 fn retired_forward_reports_local_failures_with_non_retryable_statuses() {
     let support_dir = crate::test_scratch::ScratchDir::new("relay-retired-failures");

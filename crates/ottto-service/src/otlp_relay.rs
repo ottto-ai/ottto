@@ -842,6 +842,19 @@ fn handle_client_at(
         );
     }
 
+    // OTLP exporters send no Origin; browsers send one on every cross-origin
+    // POST. Refuse before admission, so nothing is stored or counted.
+    if request.headers.contains_key("origin") {
+        return write_json_response(
+            &mut stream,
+            403,
+            json!({
+                "error": "origin_forbidden",
+                "message": "Origin is not allowed for local OTLP export",
+            }),
+        );
+    }
+
     let request_source = source_from_request(&request).unwrap_or(source);
     let export = || local_otlp_export_response(request_source, &request, support_dir);
     let response = if let Some(activity) = legacy_activity.as_ref() {
