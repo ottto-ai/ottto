@@ -773,7 +773,6 @@ fn assert_mcp_start_measured(items: &[SnapshotItem]) {
 #[test]
 fn claude_mcp_image_session_start() {
     use super::state_v2_money_tests::{routed, second_account};
-    use crate::snapshots::e2_pipeline_scan_fixture::tail_counter_for_test;
     use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, Mode};
 
     let name = "claude_mcp_image_session_start";
@@ -807,16 +806,11 @@ fn claude_mcp_image_session_start() {
         append(&path, &line(ROOT, "gap", AT, 7));
         input_clock(&path);
 
-        let restart = disk.owner(SnapshotSource::ClaudeCode);
-        let hits = tail_counter_for_test("tail_db_loads", "hit");
-        let mut pages = claude_pages(
-            &c,
-            &scanner,
-            &restart,
-            [prior.clone(), prior.clone(), prior],
-            (0, 1, 0),
-        );
-        assert_eq!(tail_counter_for_test("tail_db_loads", "hit") - hits, 1);
+        save_inputs(&c);
+        let (mut pages, disk_hits) = arms(&c, &scanner, &mut disk, &prior);
+        assert_eq!(pages[0].modes, (0, 1, 0), "retained Tail");
+        assert_eq!(pages[2].modes, (0, 1, 0), "restored Tail");
+        assert_eq!(disk_hits, 1, "request 1 continues from the stored prefix");
         finish_claude_pages(&c, &mut pages);
         let body = compare_claude_uploads(&pages);
         let [mut ram, cold, mut disk] = pages
