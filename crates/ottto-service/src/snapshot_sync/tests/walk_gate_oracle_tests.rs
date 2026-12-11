@@ -108,6 +108,13 @@ fn prepare_once(home: &mut OracleHome) -> Result<Option<SourcePreparation>> {
 /// One preparation on the cadence as it stands.
 fn prepare_now(home: &mut OracleHome) -> Result<Option<SourcePreparation>> {
     let collection = home.collection();
+    prepare_with_collection(home, collection)
+}
+
+fn prepare_with_collection(
+    home: &mut OracleHome,
+    collection: AgentStatusCollection,
+) -> Result<Option<SourcePreparation>> {
     with_scan_clock(home.now, || {
         crate::agent_status_refresh::with_test_collection(collection, || {
             prepare_sync_source(
@@ -1909,4 +1916,628 @@ fn a_process_start_forgets_the_routine_recensus_arm() {
     assert!(crate::heap_layout_bound::layout_supported());
     assert!(recensus_after_restart("w22_kept", false), "kept: routine");
     assert!(!recensus_after_restart("w22_forgotten", true), "forgotten");
+}
+
+mod money_equivalence_tests {
+    use super::{
+        install, load_source_checkpoints, prepare_once, prepare_with_collection, roots,
+        run_on_scan_worker_stack, serial, snapshot_quarantine_witness,
+        snapshot_upload_progress_path, with_simulated_watch, AgentStatusCollection, OracleHome,
+        OracleServer, PermanentSnapshotRejection, Recording, ScanIndex, SnapshotSource,
+        SourcePreparation, AT, IDENTITY_PIPELINE_ROOT,
+    };
+    use crate::snapshots::{
+        claude_request_identity,
+        e2_pipeline_scan_fixture::retain_indexed_walk_with_pending_for_test, OwnedSourceScan,
+        ScanIndexEntry,
+    };
+    use base64::Engine as _;
+    use serde_json::{json, value::RawValue, Value};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::Path,
+    };
+
+    const DESTINATION: &str = "2a2f837ef8db434cde71f05bf71c5ca66566fc5a20b415a4166c652d074feca5";
+    const POLICY: &str = "214a721739fd75ec7c94ca60874c2ed4c283b9e3d48f0a171cce1060f10891a7";
+    const NAMESPACE: &str = "2a01c4b3addde21b242a60dd6e4ba6394e0271e275059963d6227d45afd8b32d";
+    const BASE: &str = "dde29ad5faad3b77686314ad9115274936bf917d73d07bde23d514a9005ae08c";
+    const CACHE: &str = "44920b49d23dc786bf5db4b5721c3e1c2ff12c124a151f9ab34f236cdb920d33";
+    const RESUMED: &str = "d23394226f40ec1950d6b232eec7f6793e2f4604520f402d6eca64d5c555e01b";
+    const CLAUDE_CLAIM: &str = concat!(
+        "claude_code:claude_reported_usage_union:v4:",
+        "2a2f837ef8db434cde71f05bf71c5ca66566fc5a20b415a4166c652d074feca5"
+    );
+
+    fn fixture(source: SnapshotSource, run: impl FnOnce(&mut OracleHome) -> Value) -> Value {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        let extra = json!({
+            "session_cache_observations_contract": "session_cache_observations:v1",
+            "session_attribution_enabled": true,
+            "session_attribution_hmac_key": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]),
+            "session_attribution_hmac_key_version": crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
+            "backfill_window_days": 30
+        });
+        server
+            .hint_extra
+            .lock()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut home = OracleHome::new(source, &server);
+        for root in roots(&home) {
+            fs::create_dir_all(root).unwrap();
+        }
+        install(&home);
+        with_simulated_watch(&roots(&home), || {
+            crate::snapshots::walk_idle::restart_for_test();
+            run(&mut home)
+        })
+    }
+
+    fn prepared(home: &mut OracleHome) -> SourcePreparation {
+        prepare_once(home)
+            .unwrap()
+            .expect("a due ordinary preparation")
+    }
+
+    fn completed_bootstrap(home: &OracleHome) {
+        let mut state = crate::backfill::load_backfill_state(&home.support);
+        crate::backfill::mark_backfill_complete_for_destination(
+            &mut state,
+            home.source,
+            DESTINATION,
+        );
+        crate::backfill::save_backfill_state(&home.support, &state).unwrap();
+    }
+
+    fn proof_inputs(index: &ScanIndex) -> String {
+        #[derive(serde::Deserialize)]
+        struct Header<'a> {
+            #[serde(borrow)]
+            inputs: &'a RawValue,
+        }
+        let bytes = serde_json::to_vec(&index.upload_context_proof).unwrap();
+        serde_json::from_slice::<Header<'_>>(&bytes)
+            .unwrap()
+            .inputs
+            .get()
+            .to_owned()
+    }
+
+    fn context(frame: &SourcePreparation) -> Value {
+        let (effective, parser, identity) = match frame.source {
+            SnapshotSource::ClaudeCode => {
+                (RESUMED, "claude_code_jsonl:v40", "claude_code_jsonl:v30")
+            }
+            SnapshotSource::Codex => (CACHE, "codex_jsonl:v40", "codex_jsonl:v34"),
+            SnapshotSource::Pi => (BASE, "pi_jsonl:v13", "pi_jsonl:v13"),
+        };
+        let cache = frame.source != SnapshotSource::Pi;
+        let claude = frame.source == SnapshotSource::ClaudeCode;
+        let contract = if cache {
+            format!("snapshot_quarantine:v1:upload_context:{effective}")
+        } else {
+            "snapshot_quarantine:v1".into()
+        };
+        let witness = json!({"contract": contract, "collector_version":crate::snapshots::collector_version(),
+            "parser_version":parser, "scan_identity_version":identity, "snapshot_schema_version":6,
+            "entity_ack_contract":"snapshot_entity_ack:v1", "item_wire_byte_limit":655360});
+        let inputs = format!(
+            r#"{{"policy":"{POLICY}","namespace":"{NAMESPACE}","cache_observations":{cache},"copy_contract":false,"resumed_prefix":{claude}}}"#
+        );
+        assert_eq!(
+            serde_json::to_value(&frame.upload_progress.active_quarantine_witness).unwrap(),
+            witness
+        );
+        let expected = json!({"effective":effective, "copy_base":claude.then_some(CACHE), "witness":witness,
+            "revision":if claude {3} else {1}, "monotone":claude,
+            "identity_contract":claude.then_some("claude_code_jsonl:own_request_identity_rows:v1")});
+        let mut sides = json!({"times":frame.committed_index.prepare_times_for_test(
+            frame.scan.as_ref().unwrap().index_for_test())});
+        for (side, index) in [
+            ("committed", &frame.committed_index),
+            ("working", frame.scan.as_ref().unwrap().index_for_test()),
+        ] {
+            let mut observed = index.prepare_context_for_test();
+            assert_eq!(
+                observed["monotone"], claude,
+                "{side} monotone witness adoption"
+            );
+            assert_eq!(observed, expected, "{side} prepare context");
+            let raw = proof_inputs(index);
+            assert_eq!(raw, inputs, "{side} exact proof inputs");
+            observed["inputs"] = raw.into();
+            observed["witness"]["collector_version"] = "<build>".into();
+            sides[side] = observed;
+        }
+        sides
+    }
+
+    fn metadata(home: &OracleHome, frame: &SourcePreparation) -> Value {
+        frame
+            .scan
+            .as_ref()
+            .unwrap()
+            .prepare_metadata_for_test(&[home.fixture.home.clone(), home.support.clone()])
+    }
+
+    fn row(home: &mut OracleHome) -> Value {
+        let claude = home.source == SnapshotSource::ClaudeCode;
+        let codex = home.source == SnapshotSource::Codex;
+        if claude {
+            let store = home.fixture.home.join(concat!("Library/Application Support/Claude/claude-code-sessions/",
+                "123e4567-e89b-12d3-a456-426614174000/123e4567-e89b-12d3-a456-426614174001/sessions"));
+            fs::create_dir_all(&store).unwrap();
+            fs::write(
+                store.join("local_session.json"),
+                json!({"cliSessionId":IDENTITY_PIPELINE_ROOT,
+                "title":"Synthetic session","createdAt":AT})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let expected_epoch = if claude {
+            "9e0adc1448b29ef673f1743131e0e90b564965f2dd2113c5890591e69abc7220"
+        } else {
+            "94db5990786094261aab0c3092f7e89619123a8bec9d8c19a0c11fce048051eb"
+        };
+        claude_request_identity::bind_test_session_context_key(Some([0x24; 32]));
+        let mut frame = prepared(home);
+        assert_eq!(frame.upload_destination_namespace, DESTINATION);
+        assert_eq!(frame.receipt_window_days, 30);
+        assert!(frame.activity_hint.session_attribution_hmac_key.is_none());
+        assert_eq!(
+            frame
+                .attribution_context
+                .as_ref()
+                .unwrap()
+                .checkpoint_namespace(),
+            "7e6f0566e8a43b9d"
+        );
+        let bound_epoch =
+            crate::hex::encode(&claude_request_identity::session_context_key_epoch().unwrap());
+        assert_eq!(bound_epoch, expected_epoch);
+        let scan = frame.scan.as_ref().unwrap();
+        let observer = scan.observer_name_for_test();
+        let expected_observer = match home.source {
+            SnapshotSource::ClaudeCode => Some("footprint"),
+            SnapshotSource::Codex => Some("codex_prelude"),
+            SnapshotSource::Pi => None,
+        };
+        assert_eq!(
+            observer, expected_observer,
+            "ordinary prepare observer name"
+        );
+        assert_eq!(frame.claude_scan_roots, claude.then(|| roots(home)));
+        let finish_roots = frame.claude_scan_roots.as_ref().map(|paths| {
+            paths
+                .iter()
+                .map(|path| {
+                    format!(
+                        "root-0/{}",
+                        path.strip_prefix(&home.fixture.home).unwrap().display()
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(frame.cache_observations_enabled, claude || codex);
+        let native = metadata(home, &frame);
+        assert_eq!(native["capture"], claude);
+        assert_eq!(native["effort_dir"], json!(claude.then_some("root-1/")));
+        let desktop = claude.then_some(IDENTITY_PIPELINE_ROOT);
+        let created = codex.then_some(IDENTITY_PIPELINE_ROOT);
+        let sidecar_home = codex.then_some("root-0/.codex");
+        assert_eq!(native["desktop_titles"], json!(desktop.as_slice()));
+        assert_eq!(native["created"], json!(created.as_slice()));
+        assert_eq!(native["state_threads"], json!(created.as_slice()));
+        assert_eq!(native["root_sidecars"], json!(sidecar_home.as_slice()));
+        for field in [
+            "desktop_sidecar_incomplete",
+            "desktop_identity_incomplete",
+            "codex_sidecar_incomplete",
+            "codex_state_incomplete",
+        ] {
+            assert_eq!(native[field], false, "{field}");
+        }
+        let sides = context(&frame);
+        let before = proof_inputs(&frame.committed_index);
+        frame
+            .committed_index
+            .save_fixture(&frame.index_path)
+            .unwrap();
+        let reopened =
+            ScanIndex::load_for_snapshot_source_with_origin(&frame.index_path, home.source)
+                .unwrap()
+                .0;
+        assert_eq!(proof_inputs(&reopened), before);
+        json!({"context":sides,"observer":observer,"finish_roots":finish_roots,
+            "metadata":native,"cache":frame.cache_observations_enabled,
+            "hint_key_removed":frame.activity_hint.session_attribution_hmac_key.is_none(),
+            "checkpoint_namespace":frame.attribution_context.as_ref().unwrap().checkpoint_namespace(),
+            "bound_epoch":bound_epoch})
+    }
+
+    fn working_vs_committed(home: &mut OracleHome) -> Value {
+        completed_bootstrap(home);
+        let mut warm = prepared(home);
+        let fingerprint = "5".repeat(64);
+        let body = "6".repeat(64);
+        warm.committed_index.file_snapshot_fingerprints.insert(
+            super::transcript(home).to_string_lossy().into_owned(),
+            BTreeSet::from([fingerprint.clone()]),
+        );
+        warm.committed_index.save_fixture(&warm.index_path).unwrap();
+        let generation = warm.committed_index.generation;
+        let progress_path = warm.upload_progress_path.clone();
+        let index_path = warm.index_path.clone();
+        let witness = warm
+            .upload_progress
+            .active_quarantine_witness
+            .clone()
+            .unwrap();
+        drop(warm);
+        let (_, _, mut progress) = load_source_checkpoints(
+            &index_path,
+            &progress_path,
+            home.source,
+            DESTINATION,
+            witness,
+        )
+        .unwrap();
+        progress.permanent_rejections.insert(
+            fingerprint.clone(),
+            PermanentSnapshotRejection {
+                reason: crate::upload_receipts::RejectedUsageReason::AcceptedLogStaleOlderUpload,
+                exposure: None,
+                body_witness: body.clone(),
+                revisions: BTreeMap::new(),
+                reoffer: None,
+            },
+        );
+        progress.save(&progress_path).unwrap();
+        drop(progress);
+        let frame = prepared(home);
+        assert!(!frame.backfill_pending);
+        let working = frame.scan.as_ref().unwrap().index_for_test();
+        if home.source == SnapshotSource::Codex {
+            assert_eq!(
+                working.generation, generation,
+                "selector kept the warmed generation"
+            );
+            assert_eq!(frame.committed_index.generation, generation);
+        }
+        let committed = frame.committed_index.reason_reoffer_cooldowns_for_test();
+        let live = working.reason_reoffer_cooldowns_for_test();
+        assert!(
+            committed.is_empty(),
+            "the committed baseline precedes arming"
+        );
+        assert_eq!(
+            live,
+            [(fingerprint, body, true)],
+            "working input-change cooldown"
+        );
+        json!({"committed":committed,"working":live,"context":context(&frame)})
+    }
+
+    fn history(home: &mut OracleHome, attested: bool) -> Value {
+        let path = home.index_path();
+        let progress_path = snapshot_upload_progress_path(&path);
+        let load = || {
+            load_source_checkpoints(
+                &path,
+                &progress_path,
+                SnapshotSource::ClaudeCode,
+                DESTINATION,
+                snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
+            )
+            .unwrap()
+            .2
+        };
+        let mut progress = load();
+        let (fingerprint, body) = ("a".repeat(64), "b".repeat(64));
+        if attested {
+            progress.accepted_fingerprints.insert(fingerprint.clone());
+            progress
+                .accepted_body_witnesses
+                .insert(fingerprint.clone(), body.clone());
+        }
+        progress.save(&progress_path).unwrap();
+        drop(progress);
+        let reopened = load();
+        assert_eq!(reopened.historical_replay_generation, None);
+        assert_eq!(
+            reopened.accepted_fingerprints,
+            attested
+                .then_some(fingerprint.clone())
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            reopened.accepted_body_witnesses,
+            attested
+                .then_some((fingerprint, body))
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        );
+        assert_eq!(reopened.records_server_attested_upload(), attested);
+        drop(reopened);
+        let frame = prepared(home);
+        let claim = &frame.upload_progress.historical_replay_generation;
+        assert_eq!(claim.as_deref(), Some(CLAUDE_CLAIM));
+        assert!(frame.upload_progress.accepted_fingerprints.is_empty());
+        assert!(frame.upload_progress.accepted_body_witnesses.is_empty());
+        let (gate, cutoff) = frame.committed_index.prepare_history_for_test();
+        let working = frame
+            .scan
+            .as_ref()
+            .unwrap()
+            .index_for_test()
+            .prepare_history_for_test();
+        assert!(gate);
+        assert_eq!(cutoff.is_some(), attested, "pre-claim history cutoff");
+        assert_eq!((gate, cutoff), working);
+        json!({"claim":claim,"accepted":frame.upload_progress.accepted_fingerprints.len(),
+            "body_witnesses":frame.upload_progress.accepted_body_witnesses.len(),
+            "gate":gate,"cutoff_present":cutoff.is_some(),"cutoff_equal":cutoff == working.1})
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Request {
+        Absent,
+        Valid,
+        Malformed,
+    }
+
+    fn copy_priority(home: &mut OracleHome, request: Request) -> Value {
+        const B: &str = "0338a80a-f36e-4cbc-a5bb-50fc66430ba5";
+        const NONCE: &str = "copy-request";
+        const REOWED: u8 = 128;
+        let a = home.transcript();
+        let b = a.with_file_name(format!("{B}.jsonl"));
+        // The two paths belong to different families. Fresh mtimes keep the
+        // request in the reader's window even when the test runs years later.
+        fs::write(&b, format!("{{\"sessionId\":\"{B}\"}}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        let mut warm = prepared(home);
+        assert!(warm.backfill_pending);
+        // Reopening the same replay widens the request window and preserves
+        // the two indexed extents and their settled revision.
+        let index = &mut warm.committed_index;
+        assert!(index.historical_replay_generation_matches(CLAUDE_CLAIM));
+        let nanos = |at: std::time::SystemTime| {
+            u64::try_from(at.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()).unwrap()
+        };
+        for (path, fingerprint) in [(&a, "a".repeat(64)), (&b, "b".repeat(64))] {
+            let stat = fs::metadata(path).unwrap();
+            let modified = nanos(stat.modified().unwrap());
+            index.files.insert(
+                path.to_string_lossy().into_owned(),
+                ScanIndexEntry {
+                    size_bytes: stat.len(),
+                    modified_unix_seconds: modified / 1_000_000_000,
+                    modified_unix_nanos: Some(modified),
+                    source_file_fingerprint: fingerprint,
+                    effective_upload_body_witness_revision: 3,
+                    ..Default::default()
+                },
+            );
+        }
+        retain_indexed_walk_with_pending_for_test(
+            index,
+            home.source,
+            &roots(home),
+            AT,
+            730,
+            &[b.clone(), a.clone()],
+        );
+        index.copy_prefix_last_accepted_nonce = Some("previous".into());
+        index.save_fixture(&warm.index_path).unwrap();
+        drop(warm);
+        let file = home
+            .support
+            .join("snapshots/claude-copy-prefix-reread.json");
+        match request {
+            Request::Absent => assert!(!file.exists()),
+            Request::Valid => {
+                let stat = fs::metadata(&a).unwrap();
+                let member = json!({"path":a,"bytes":stat.len(),"birth":nanos(stat.created().unwrap()),
+                    "modified":nanos(stat.modified().unwrap())});
+                fs::write(
+                    &file,
+                    json!({"members":[member],"nonce":NONCE,"window_days":730}).to_string(),
+                )
+                .unwrap();
+            }
+            Request::Malformed => fs::write(&file, b"{").unwrap(),
+        }
+        OwnedSourceScan::with_oracle_schedule(Some((1, false)), || {
+            let frame = prepared(home);
+            assert!(frame.backfill_pending);
+            assert_eq!(frame.receipt_window_days, 30);
+            assert_eq!(metadata(home, &frame)["window"], 730);
+            let scan = frame.scan.as_ref().unwrap();
+            let valid = request == Request::Valid;
+            let mut sides = json!({});
+            let key = a.to_str().unwrap();
+            let location = crate::snapshots::claude_money_birth_store::location_key(key);
+            for (side, index) in [
+                ("committed", &frame.committed_index),
+                ("working", scan.index_for_test()),
+            ] {
+                let nonce = index.copy_prefix_last_accepted_nonce.as_deref();
+                assert_eq!(
+                    nonce,
+                    Some(if valid { NONCE } else { "previous" }),
+                    "{side} copy request nonce"
+                );
+                let reowed = index.claude_money_birth_store.money_marks(location) & REOWED != 0;
+                let revision = index.files[key].effective_upload_body_witness_revision;
+                assert_eq!(
+                    (reowed, revision),
+                    (valid, if valid { 2 } else { 3 }),
+                    "{side} copy request debt"
+                );
+                sides[side] = json!({"nonce":nonce,"reowed":reowed,"revision":revision});
+            }
+            let plan = scan.oracle_schedule_plan();
+            let label = |id: &str| format!("root-0/-synthetic-repo/{id}.jsonl");
+            assert_eq!(plan["limit"], 1);
+            if valid {
+                assert_eq!(
+                    plan["selected"],
+                    json!([label(IDENTITY_PIPELINE_ROOT)]),
+                    "accepted copy priority selects A ahead of queued B"
+                );
+                assert_eq!(plan["discovery"], json!([label(B)]), "B remains queued");
+            } else {
+                assert_eq!(
+                    plan["discovery"],
+                    json!([label(B), label(IDENTITY_PIPELINE_ROOT)]),
+                    "ordinary queue has B ahead of A"
+                );
+                assert_eq!(
+                    plan["selected"],
+                    json!([label(B)]),
+                    "one ordinary slot selects B"
+                );
+            }
+            if request == Request::Malformed {
+                assert_eq!(
+                    fs::read(&file).unwrap(),
+                    b"{",
+                    "refused request stays in place"
+                );
+            }
+            json!({"selection":plan,"indices":sides,"request_present":file.exists(),
+                "receipt_days":frame.receipt_window_days,"scan_days":metadata(home,&frame)["window"]})
+        })
+    }
+
+    fn codex_scoping(home: &mut OracleHome) -> Value {
+        const OWN: &str = "01a03e99-49cf-7460-9fd7-f7dbfd2f0a01";
+        const COPIED: &str = "01a03e99-49cf-7460-9fd7-f7dbfd2f0a02";
+        completed_bootstrap(home);
+        let healthy = home.fixture.home.join(".codex");
+        let failing = home.fixture.home.join("other-home");
+        let mut all_roots = roots(home);
+        for dir in ["sessions", "archived_sessions"] {
+            let path = failing.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            all_roots.push(path);
+        }
+        let rollout = |dir: &Path, id: &str| {
+            let path = dir
+                .join("sessions")
+                .join(format!("rollout-2026-10-30T10-00-00-{id}.jsonl"));
+            fs::write(&path, b"{}\n").unwrap();
+            path
+        };
+        let healthy_db = rusqlite::Connection::open(healthy.join("state_5.sqlite")).unwrap();
+        for id in [OWN, COPIED] {
+            healthy_db.execute("INSERT INTO threads (id, tokens_used, thread_source, rollout_path) VALUES (?1,5,'user',?2)",
+                rusqlite::params![id,rollout(&healthy,id).to_string_lossy()]).unwrap();
+        }
+        drop(healthy_db);
+        fs::write(failing.join("state_5.sqlite"), b"invalid database").unwrap();
+        let copy = rollout(&failing, COPIED);
+        // The selector scopes sidecars before advancing this traversal. Give
+        // it the persisted observations of a lossless walk of all four roots.
+        let mut saved = serde_json::to_value(ScanIndex::default()).unwrap();
+        saved["traversal"] = json!({"context_fingerprint":"walked","census_window_end":AT,
+            "scan_roots":all_roots,"pending_directories":[],"pending_candidates":[],
+            "observed_index_keys":[],"codex_rollout_paths":[copy],"reconciliation_upper_bound":null,
+            "reconciliation_after":null,"reconciliation_started":false,"counts":{}});
+        let mut index: ScanIndex = serde_json::from_value(saved).unwrap();
+        index
+            .save_fixture_for_source(&home.index_path(), home.source)
+            .unwrap();
+        let mut collection: AgentStatusCollection = home.collection();
+        collection.codex_scan_homes.push(failing);
+        home.cadence.due();
+        let frame = prepare_with_collection(home, collection)
+            .unwrap()
+            .expect("two-home preparation");
+        let native = metadata(home, &frame);
+        assert_eq!(native["created"], json!([IDENTITY_PIPELINE_ROOT]));
+        assert_eq!(
+            native["root_sidecars"],
+            json!(["root-0/.codex", "root-0/other-home"])
+        );
+        assert_eq!(native["failed_homes"], json!(["root-0/other-home"]));
+        assert_eq!(
+            native["state_threads"],
+            json!([OWN, COPIED, IDENTITY_PIPELINE_ROOT])
+        );
+        assert_eq!(
+            native["scoped"][OWN],
+            format!("root-0/.codex/sessions/rollout-2026-10-30T10-00-00-{OWN}.jsonl"),
+            "walked census exempts the exact own-home rollout"
+        );
+        assert!(
+            native["scoped"].get(COPIED).is_none(),
+            "a rollout copied to the failed home stays held"
+        );
+        native
+    }
+
+    fn emit(name: &str, trace: Value) {
+        if let Some(out) = std::env::var_os("OTTTO_MONEY_EQUIVALENCE_OUTPUT") {
+            super::super::money_equivalence_tests::emit_trace(&out, name, &trace);
+        }
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn ordinary_prepare_claude() {
+        run_on_scan_worker_stack(|| {
+            let source = SnapshotSource::ClaudeCode;
+            let trace = json!({"row":fixture(source,row),
+                "history":{"attested":fixture(source,|home|history(home,true)),
+                    "empty":fixture(source,|home|history(home,false))},
+                "copy_priority":{"control":fixture(source,|home|copy_priority(home,Request::Absent)),
+                    "valid":fixture(source,|home|copy_priority(home,Request::Valid)),
+                    "malformed":fixture(source,|home|copy_priority(home,Request::Malformed))},
+                "working_vs_committed":fixture(source,working_vs_committed)});
+            emit("ordinary_prepare_claude", trace);
+        });
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn ordinary_prepare_codex() {
+        run_on_scan_worker_stack(|| {
+            let source = SnapshotSource::Codex;
+            let mut row = fixture(source, row);
+            row["scoping"] = fixture(source, codex_scoping);
+            emit(
+                "ordinary_prepare_codex",
+                json!({"row":row,
+                "working_vs_committed":fixture(source,working_vs_committed)}),
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn ordinary_prepare_pi() {
+        run_on_scan_worker_stack(|| {
+            let source = SnapshotSource::Pi;
+            emit(
+                "ordinary_prepare_pi",
+                json!({"row":fixture(source,row),
+                "working_vs_committed":fixture(source,working_vs_committed)}),
+            );
+        });
+    }
 }

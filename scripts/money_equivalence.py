@@ -157,7 +157,7 @@ REQUIRED_STEP_TRACES = {
 } | {
     f"{row}-result-{run}" for row in _SCHEDULE_RESULT_ROWS
     for run in range(len(_SCHEDULE_RUN_CYCLES[row]))
-}
+} | {"ordinary_prepare_claude", "ordinary_prepare_codex", "ordinary_prepare_pi"}
 # A new row is required on the head and can be uncompared only when absent
 # from the base. Once present on both sides its receipt must match.
 HEAD_ONLY_STEP_TRACES = frozenset({"codex_continuation_prepare"})
