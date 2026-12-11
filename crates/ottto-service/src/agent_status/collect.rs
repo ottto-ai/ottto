@@ -419,25 +419,71 @@ pub(super) fn run_codex_home_command(
     run_prepared_command_capture(command, timeout)
 }
 
+/// macOS's keychain tool. The daemon runs the system copy by this absolute
+/// path, never the first `security` found on the command search path.
+const SYSTEM_KEYCHAIN_TOOL: &str = "/usr/bin/security";
+
+/// The system keychain tool, or `None` on a machine without one.
+pub(super) fn system_keychain_tool() -> Option<PathBuf> {
+    let path = Path::new(SYSTEM_KEYCHAIN_TOOL);
+    path.is_file().then(|| path.to_path_buf())
+}
+
+/// The keychain tool to run. Unit tests put a fake `security` on the command
+/// search path instead of the system copy.
+pub(super) fn keychain_tool_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        crate::command_env::executable_path("security")
+    }
+    #[cfg(not(test))]
+    {
+        system_keychain_tool()
+    }
+}
+
+/// Runs the keychain tool from [`keychain_tool_path`] the same way
+/// [`run_command_capture`] runs a program found on the search path.
+pub(super) fn run_keychain_tool_capture(args: &[&str], timeout: Duration) -> CommandOutput {
+    let Some(program_path) = keychain_tool_path() else {
+        return command_not_found();
+    };
+    let mut command = program_command(program_path, args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_prepared_command_capture(command, timeout)
+}
+
+fn command_not_found() -> CommandOutput {
+    CommandOutput {
+        command_found: false,
+        success: false,
+        status_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+fn program_command(program_path: PathBuf, args: &[&str]) -> Command {
+    let mut command = Command::new(program_path);
+    command.args(args);
+    if let Some(path_env) = crate::command_env::path_env() {
+        command.env("PATH", path_env);
+    }
+    command
+}
+
 pub(super) fn run_command_capture_with_exact_env(
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> CommandOutput {
     let Some(program_path) = crate::command_env::executable_path(program) else {
-        return CommandOutput {
-            command_found: false,
-            success: false,
-            status_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-        };
+        return command_not_found();
     };
-    let mut command = Command::new(program_path);
-    command.args(args);
-    if let Some(path_env) = crate::command_env::path_env() {
-        command.env("PATH", path_env);
-    }
+    let mut command = program_command(program_path, args);
     if program == "pi" && args == ["--list-models"] {
         command.envs(crate::command_env::provider_env());
     }

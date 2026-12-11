@@ -17399,3 +17399,27 @@ fn durable_status_writes_keep_fsync_and_count_as_durable() {
     assert_eq!(counts.small_file_write_bytes_durable, 5);
     assert_eq!(counts.small_file_writes_pure_cache, 0);
 }
+
+/// [regress] The daemon runs the system keychain tool by absolute path, never
+/// a `security` placed earlier on the command search path; only unit tests
+/// resolve it through the search path.
+#[test]
+#[serial]
+fn keychain_tool_is_the_system_copy_not_a_search_path_one() {
+    let scratch = crate::test_scratch::ScratchDir::new("keychain-tool-path");
+    let bin = scratch.join("bin");
+    fs::create_dir_all(&bin).expect("create command dir");
+    let fake = bin.join("security");
+    fs::write(&fake, "#!/bin/sh\nexit 0\n").expect("write fake security");
+    let mut permissions = fs::metadata(&fake).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fake, permissions).expect("chmod fake security");
+    let _command_guard =
+        EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", bin.as_os_str().to_os_string());
+
+    assert_eq!(keychain_tool_path(), Some(fake.clone()));
+    let system = super::collect::system_keychain_tool();
+    assert_ne!(system.as_deref(), Some(fake.as_path()));
+    let expected = Path::new("/usr/bin/security");
+    assert_eq!(system, expected.is_file().then(|| expected.to_path_buf()));
+}
