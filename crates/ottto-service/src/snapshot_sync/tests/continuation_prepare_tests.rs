@@ -112,8 +112,9 @@ impl ContinuationFixture {
         progress.save(&self.upload_progress_path).unwrap();
     }
 
-    /// Every file a prepare could save, byte for byte.
-    fn disk(&self) -> Vec<Option<Vec<u8>>> {
+    /// Every file a prepare could save: the fence, database, WAL, upload
+    /// progress and saved backfill.
+    fn disk_paths(&self) -> [PathBuf; 5] {
         [
             self.index_path.clone(),
             self.index_path.with_extension("json.v2.sqlite"),
@@ -121,9 +122,29 @@ impl ContinuationFixture {
             self.upload_progress_path.clone(),
             crate::backfill::backfill_state_path(&self.support_dir),
         ]
-        .iter()
-        .map(|path| std::fs::read(path).ok())
-        .collect()
+    }
+
+    /// Every file a prepare could save, byte for byte.
+    fn disk(&self) -> Vec<Option<Vec<u8>>> {
+        self.disk_paths()
+            .iter()
+            .map(|path| std::fs::read(path).ok())
+            .collect()
+    }
+
+    /// `disk`, where the fence, database and saved backfill must read and
+    /// only the WAL and upload progress file may be missing (native progress
+    /// lives in the database).
+    fn disk_required(&self) -> Vec<Option<Vec<u8>>> {
+        let paths = self.disk_paths();
+        let read = |(n, path): (usize, &PathBuf)| match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if matches!(n, 2 | 3) && error.kind() == std::io::ErrorKind::NotFound => {
+                None
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
+        };
+        paths.iter().enumerate().map(read).collect()
     }
 
     /// An ordinary Codex preparation of this destination (its scan already
@@ -308,115 +329,335 @@ fn continuation_inputs_move_the_context_and_cache_no_raw_key() {
     );
 }
 
-/// On a quiescent destination the continuation prepare yields the
-/// preparation the ordinary prepare's tail yields, on every field
-/// `finish_sync_source` reads, except the documented SKIPs; and it saves
+/// The scan clock of the seeded parity scenario (2026-11-01T10:00:00Z).
+const CONTINUATION_NOW: u64 = 1_793_527_200;
+
+/// What one prepare armed on its frame, read before the first step.
+#[derive(Debug)]
+struct ArmedSelection {
+    /// The working index's cooldowns: (fingerprint, body witness, input
+    /// change only).
+    working_cooldowns: Vec<(String, String, bool)>,
+    committed_cooldowns: Vec<(String, String, bool)>,
+    counts: reason_reoffer::ReofferCounts,
+    /// Active re-offer and quarantine-retry leases.
+    leases: usize,
+    /// The cache head file's saved (snapshot, body) witnesses, if indexed.
+    committed_witnesses: Option<(Option<String>, Option<String>)>,
+    working_witnesses: Option<(Option<String>, Option<String>)>,
+}
+
+impl ArmedSelection {
+    fn of(frame: &SourcePreparation, head_key: &str) -> Self {
+        let working = frame.scan.as_ref().expect("an unstepped scan");
+        let working = working.index_for_test();
+        let witnesses = |index: &ScanIndex| {
+            let entry = index.files.get(head_key)?;
+            let saved = &entry.last_snapshot_fingerprint;
+            Some((saved.clone(), entry.last_upload_body_witness.clone()))
+        };
+        let progress = &frame.upload_progress;
+        Self {
+            working_cooldowns: working.reason_reoffer_cooldowns_for_test(),
+            committed_cooldowns: frame.committed_index.reason_reoffer_cooldowns_for_test(),
+            counts: progress.reason_reoffer_counts,
+            leases: progress.active_reason_reoffers.len()
+                + progress.active_quarantine_retries.len(),
+            committed_witnesses: witnesses(&frame.committed_index),
+            working_witnesses: witnesses(working),
+        }
+    }
+}
+
+/// Both prepares' armed selections on one seeded destination, and whether
+/// the continuation prepare left every saved file byte for byte.
+struct ContinuationParity {
+    continuation: ArmedSelection,
+    ordinary: ArmedSelection,
+    disk_unchanged: bool,
+}
+
+/// The same-cycle inputs a continuation preparation reuses from the
+/// ordinary one, as one comparable value.
+fn cached_inputs(frame: &SourcePreparation, homes: &[PathBuf]) -> String {
+    let hint = &frame.activity_hint;
+    format!(
+        "{:?}",
+        (
+            (
+                frame.source,
+                frame.account_witness,
+                frame.receipt_window_days
+            ),
+            (frame.cache_observations_enabled, homes),
+            (frame.attribution_context.is_some(), frame.upload_policy),
+            (&frame.upload_destination_namespace, &frame.receipt_client),
+            (&frame.index_path, &frame.upload_progress_path),
+            (
+                hint.session_attribution_hmac_key.is_some(),
+                hint.backfill_window_days
+            ),
+        )
+    )
+}
+
+/// The parity scenario on a production-sized worker. The scoped status,
+/// watcher queue and scan clock are this thread's own.
+fn continuation_parity(name: &str) -> ContinuationParity {
+    run_on_scan_worker_stack(|| {
+        let status = test_agent_status(SourceKind::Codex);
+        let collection = AgentStatusCollection {
+            codex_status_counts: None,
+            snapshots: vec![status.clone()],
+            source_health_snapshot: status,
+            codex_scan_homes: vec![],
+            codex_home_bindings: vec![],
+            setup_snapshot_index: None,
+        };
+        crate::snapshot_watcher::with_own_pending(|| {
+            crate::agent_status_refresh::with_test_collection(collection, || {
+                crate::snapshots::sampled_scan::transition_fixture::with_scan_clock(
+                    CONTINUATION_NOW,
+                    || continuation_parity_on_worker(name),
+                )
+            })
+        })
+    })
+}
+
+/// One real ordinary prepare warms a Codex destination (cache observations
+/// v1 and attribution negotiated); its frame supplies the cached inputs and
+/// its committed baseline is saved with the seeds: an accepted cache head
+/// whose indexed file keeps both saved witnesses, an owed stale-refusal
+/// cooldown, and a due refusal re-offer bound to its exact terminal record
+/// whose activity is one second before the receipt window. Then the real
+/// continuation prepare runs, and after it a fresh due real ordinary
+/// prepare. Both frames arm the same selection; the continuation saves
 /// nothing.
-#[test]
-fn the_continuation_prepare_matches_the_ordinary_tail_on_a_quiescent_fixture() {
-    let fixture = ContinuationFixture::quiescent("continuation-prepare-parity");
-    let mut minted = fixture.preparation(true);
+fn continuation_parity_on_worker(name: &str) -> ContinuationParity {
+    let source = SnapshotSource::Codex;
+    let root = test_dir(name);
+    let (home, support) = (root.join("home"), root.join("support"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&support).unwrap();
+    let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support);
+    let cadence = IdentityPipelineCadence::for_source("codex");
+    let extra: &'static str = Box::leak(
+        format!(
+            r#","session_cache_observations_contract":"session_cache_observations:v1","session_attribution_enabled":true,"session_attribution_hmac_key":"{}","session_attribution_hmac_key_version":"{}""#,
+            continuation_sentinel_key(),
+            crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
+        )
+        .into_boxed_str(),
+    );
+    // One hint for the warm pass, one for the comparison pass.
+    let server = snapshot_status_server_with_hint_extras(Arc::default(), vec![(30, extra); 2]);
+    let client = SnapshotApiClient::new(server);
+    let device = report_kind_test_device();
+    let namespace = snapshot_upload_destination_namespace(&device, "device-secret");
+    let mut backfill = crate::backfill::BackfillState::default();
+    crate::backfill::mark_backfill_complete_for_destination(&mut backfill, source, &namespace);
+    crate::backfill::save_backfill_state(&support, &backfill).unwrap();
+    let daemon = test_daemon("otm_test");
+    let mut transport = crate::net_resilience::TransportCycleOutcome::default();
+    let mut prepare = || {
+        prepare_sync_source(
+            &client,
+            &device,
+            "device-secret",
+            source,
+            "otm_test",
+            &home,
+            &support,
+            &daemon,
+            &mut transport,
+            daemon.snapshot_scan_account_witness().unwrap(),
+        )
+        .unwrap()
+        .expect("a due Codex pass")
+    };
+
+    let mut warm = prepare();
+    assert!(warm.cache_observations_enabled, "cache observations v1");
     let mut inputs = take_continuation_inputs(
-        &mut minted,
+        &mut warm,
         &std::sync::Arc::default(),
         std::sync::Arc::new(crate::snapshots::codex_version::CodexVersionFeed::new(None)),
     );
-    let before = fixture.disk();
+    let witness = warm
+        .upload_progress
+        .active_quarantine_witness
+        .clone()
+        .unwrap();
+    let fixture = ContinuationFixture {
+        home: home.clone(),
+        support_dir: support.clone(),
+        index_path: warm.index_path.clone(),
+        upload_progress_path: warm.upload_progress_path.clone(),
+    };
+    let mut index = warm.committed_index.clone();
+    drop(warm);
+
+    let (head_index, item) = pending_head_index_item();
+    let (head_key, head_entry) = head_index.files.iter().next().unwrap();
+    index.files.insert(head_key.clone(), head_entry.clone());
+    let head_entities = BTreeSet::from([item.snapshot_fingerprint.clone()]);
+    index
+        .file_snapshot_fingerprints
+        .insert(head_key.clone(), head_entities);
+    let (stale, stale_body) = ("5".repeat(64), "6".repeat(64));
+    let (outside, outside_body) = ("7".repeat(64), "8".repeat(64));
+    for (key, fingerprint) in [
+        ("/synthetic/stale.jsonl", &stale),
+        ("/synthetic/outside.jsonl", &outside),
+    ] {
+        index
+            .file_snapshot_fingerprints
+            .insert(key.into(), BTreeSet::from([fingerprint.clone()]));
+    }
+    index.quarantined_snapshot_fingerprints.insert(
+        outside.clone(),
+        SnapshotQuarantineRecord {
+            witness: witness.clone(),
+            retry_after_unix_seconds: 0,
+            upload_body_witness: Some(outside_body.clone()),
+            failed_reconstruction_count: MAX_SNAPSHOT_RECONSTRUCTION_FAILURES,
+            disposition: SnapshotQuarantineDisposition::UnprovenTerminal,
+        },
+    );
+    // CONTINUATION_NOW - 30 * 86_400 - 1: one second before the window.
+    index
+        .snapshot_activity_at
+        .insert(outside.clone(), Some("2026-10-02T09:59:59Z".into()));
+    index.save_fixture(&fixture.index_path).unwrap();
+    let (index, _) =
+        ScanIndex::load_for_snapshot_source_with_origin(&fixture.index_path, source).unwrap();
+    let mut progress = SnapshotUploadProgress::load_for_index(
+        &index,
+        &fixture.index_path,
+        &fixture.upload_progress_path,
+        &namespace,
+        witness,
+    )
+    .unwrap();
+    let session = cache_session_key(&item.source_session_id);
+    progress
+        .accepted_cache_heads
+        .insert(session, "e".repeat(64));
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
+    use crate::upload_receipts::RejectedUsageReason;
+    let original_pair = reason_reoffer::RefusalReoffer::OriginalPair {
+        retry_after_unix_seconds: 0,
+    };
+    for (fingerprint, body_witness, reason, reoffer) in [
+        (
+            &stale,
+            &stale_body,
+            RejectedUsageReason::AcceptedLogStaleOlderUpload,
+            None,
+        ),
+        (
+            &outside,
+            &outside_body,
+            RejectedUsageReason::Other,
+            Some(original_pair),
+        ),
+    ] {
+        progress.permanent_rejections.insert(
+            fingerprint.clone(),
+            PermanentSnapshotRejection {
+                exposure: None,
+                revisions: BTreeMap::new(),
+                body_witness: body_witness.clone(),
+                reason,
+                reoffer,
+            },
+        );
+    }
+    progress.save(&fixture.upload_progress_path).unwrap();
+    drop((index, progress));
+
+    // The continuation first: an ordinary pass cannot save a deadline
+    // before the continuation reads the destination.
+    let before = fixture.disk_required();
     let prepared = fixture
         .prepare(&mut inputs)
         .unwrap_or_else(|refusal| panic!("refused: {}", refusal.label()));
-    assert_eq!(fixture.disk(), before, "no save, no claim, no reset");
     assert!(!inputs.holds_attribution(), "moved into the preparation");
     assert!(prepared.attribution_context.is_some());
-
-    // The cached same-cycle inputs.
-    assert_eq!(prepared.source, SnapshotSource::Codex);
-    assert_eq!(prepared.account_witness, minted.account_witness);
-    assert_eq!(prepared.receipt_window_days, minted.receipt_window_days);
-    assert_eq!(
-        prepared.cache_observations_enabled,
-        minted.cache_observations_enabled
-    );
     // A continuation page never finishes: its scan roots came from the homes.
     assert!(prepared.scan_agent_status_collection.is_none());
-    assert_eq!(
-        inputs.codex_scan_homes,
-        minted
-            .scan_agent_status_collection
-            .as_ref()
-            .unwrap()
-            .codex_scan_homes
-    );
-    assert_eq!(prepared.upload_policy, minted.upload_policy);
-    assert_eq!(
-        prepared.upload_destination_namespace,
-        minted.upload_destination_namespace
-    );
-    assert_eq!(
-        format!("{:?}", prepared.receipt_client),
-        format!("{:?}", minted.receipt_client)
-    );
-    assert_eq!(prepared.index_path, minted.index_path);
-    assert_eq!(prepared.upload_progress_path, minted.upload_progress_path);
-    assert!(prepared
-        .activity_hint
-        .session_attribution_hmac_key
-        .is_none());
-    assert_eq!(
-        prepared.activity_hint.backfill_window_days,
-        minted.activity_hint.backfill_window_days
-    );
-
     // The documented SKIPs.
     assert!(!prepared.backfill_pending);
     assert!(prepared.claude_scan_roots.is_none());
-    assert!(prepared.scan.is_some());
-
-    // The ordinary tail on the same loaded state (no hint, budget, save or
-    // reset).
-    let source = SnapshotSource::Codex;
-    let (mut progress, mut index) = fixture.load();
-    let checkpoint = prepared
-        .attribution_context
-        .as_ref()
-        .map(SessionAttributionContext::checkpoint_namespace);
-    activate_source_upload_context(
-        source,
-        cycle_upload_context(minted.upload_policy, checkpoint.as_deref(), false),
-        &mut index,
-        &mut progress,
-    );
-    let generation = cycle_replay_generation(source, CONTINUATION_NAMESPACE);
-    let now = reason_reoffer::now_unix_seconds();
-    let claimed = prepare_upload_progress_for_cycle_with_reoffer(
-        &mut progress,
-        &index,
-        &generation,
-        false,
-        Some(&reason_reoffer::Scope {
-            index: &index,
-            now,
-            window_start_unix_seconds: now.saturating_sub(30 * 86_400),
-        }),
-    );
-    assert!(!claimed, "quiescent: the minting cycle claimed already");
-    index.activate_effective_upload_body_witness_revision(effective_upload_body_witness_revision(
-        source,
-    ));
-    assert_eq!(
-        serde_json::to_value(&prepared.committed_index).unwrap(),
-        serde_json::to_value(&index).unwrap(),
-        "K3: the committed state before the scan"
-    );
-    let mut scan_index = index.clone();
-    scan_index.activate_reason_reoffer_retries(progress.active_reason_reoffers.clone());
-    scan_index.activate_reason_reoffer_cooldowns(progress.reason_reoffer_cooldowns(now));
-    progress.reselect_pending_cache_heads(&mut scan_index, false);
-    assert_eq!(prepared.upload_progress, progress);
     assert_eq!(
         serde_json::to_value(&prepared.backfill_state).unwrap(),
-        serde_json::to_value(load_backfill_state(&fixture.support_dir)).unwrap()
+        serde_json::to_value(load_backfill_state(&support)).unwrap()
     );
+    let cached = cached_inputs(&prepared, &inputs.codex_scan_homes);
+    let continuation = ArmedSelection::of(&prepared, head_key);
+    drop(prepared);
+    let after = fixture.disk_required();
+    assert_eq!(after, before, "no save, no claim, no reset");
+
+    cadence.next_due_cycle();
+    let ordinary_frame = prepare();
+    let status = ordinary_frame
+        .scan_agent_status_collection
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        cached,
+        cached_inputs(&ordinary_frame, &status.codex_scan_homes),
+        "the cached same-cycle inputs"
+    );
+    let ordinary = ArmedSelection::of(&ordinary_frame, head_key);
+    drop(ordinary_frame);
+
+    let cooldown = (stale, stale_body, true);
+    let seeded = Some((
+        head_entry.last_snapshot_fingerprint.clone(),
+        head_entry.last_upload_body_witness.clone(),
+    ));
+    assert!(seeded
+        .as_ref()
+        .is_some_and(|(s, b)| s.is_some() && b.is_some()));
+    for (frame, armed) in [("continuation", &continuation), ("ordinary", &ordinary)] {
+        assert!(
+            armed.working_cooldowns.contains(&cooldown),
+            "{frame}: {armed:?}"
+        );
+        assert!(
+            !armed.committed_cooldowns.contains(&cooldown),
+            "{frame}: {armed:?}"
+        );
+        assert_eq!(armed.counts.outside_policy_window, 1, "{frame}: {armed:?}");
+        assert_eq!(armed.leases, 0, "{frame}: {armed:?}");
+        assert_eq!(armed.committed_witnesses, seeded, "{frame}: {armed:?}");
+        assert_eq!(
+            armed.working_witnesses,
+            Some((None, None)),
+            "{frame}: {armed:?}"
+        );
+    }
+    assert_eq!(continuation.counts, ordinary.counts, "the claim counts");
+    ContinuationParity {
+        continuation,
+        ordinary,
+        disk_unchanged: after == before,
+    }
+}
+
+/// On a seeded quiescent destination the real continuation prepare arms the
+/// selection the real ordinary prepare arms (the stale cooldown, the
+/// receipt-window skip, no lease, the cache head's reselection) and carries
+/// the same cached inputs, except the documented SKIPs; and it saves
+/// nothing.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests)]
+fn the_continuation_prepare_matches_the_ordinary_tail_on_a_quiescent_fixture() {
+    continuation_parity("continuation-prepare-parity");
 }
 
 /// A continuation page loads the upload ledger afresh and mirrors its open

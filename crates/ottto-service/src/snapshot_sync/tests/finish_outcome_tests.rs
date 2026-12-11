@@ -1411,3 +1411,36 @@ fn claude_finish_publishes_copy_invalidation_before_upload() {
         "{receipt}"
     );
 }
+
+// The armed selection of both real prepares on the seeded continuation parity
+// destination, as a money step trace.
+mod money_equivalence_tests {
+    use super::*;
+
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests)]
+    fn codex_continuation_prepare() {
+        let Some(out) = std::env::var_os("OTTTO_MONEY_EQUIVALENCE_OUTPUT") else {
+            return;
+        };
+        let parity = crate::snapshot_sync::tests::continuation_parity("continuation-prepare-trace");
+        let frame = |armed: &crate::snapshot_sync::tests::ArmedSelection| {
+            let counts = &armed.counts;
+            json!({"cooldowns":armed.working_cooldowns,
+                "outside_policy_window":counts.outside_policy_window,"leases":armed.leases,
+                "claim_counts":{"due":counts.due,"selected":counts.selected,
+                    "ineligible_unbound":counts.ineligible_unbound,
+                    "clock_bound_skipped":counts.clock_bound_skipped,
+                    "deferred_budget":counts.deferred_budget,
+                    "cooldown_conflict_deferred":counts.cooldown_conflict_deferred}})
+        };
+        let trace = json!({"continuation":frame(&parity.continuation),
+            "ordinary":frame(&parity.ordinary),"disk_unchanged":parity.disk_unchanged});
+        super::super::money_equivalence_tests::emit_trace(
+            &out,
+            "codex_continuation_prepare",
+            &trace,
+        );
+    }
+}

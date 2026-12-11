@@ -1364,10 +1364,10 @@ use super::cycle_replay_generation;
 use super::cycle_sampled_scope;
 use super::cycle_upload_context;
 use super::load_backfill_state;
+use super::prepare::arm_selection;
 use super::prepare_upload_progress_for_cycle_with_reoffer;
 use super::reason_reoffer;
 use super::scan_request_window_days;
-use super::stale_owed;
 use super::PathBuf;
 use super::Result;
 use super::SessionAttributionContext;
@@ -1671,12 +1671,7 @@ pub(super) fn prepare_continuation_source(
         &upload_progress,
         &index,
         &replay_generation,
-        &reason_reoffer::Scope {
-            index: &index,
-            now: reoffer_now,
-            window_start_unix_seconds: reoffer_now
-                .saturating_sub(inputs.receipt_window_days.saturating_mul(86_400)),
-        },
+        &reason_reoffer::Scope::for_window(&index, reoffer_now, inputs.receipt_window_days),
     );
     if claim_needed {
         return Ok(Err(ContinuationRefusal::UploadClaim));
@@ -1689,12 +1684,11 @@ pub(super) fn prepare_continuation_source(
         &index,
         &replay_generation,
         false,
-        Some(&reason_reoffer::Scope {
-            index: &index,
-            now: reoffer_now,
-            window_start_unix_seconds: reoffer_now
-                .saturating_sub(inputs.receipt_window_days.saturating_mul(86_400)),
-        }),
+        Some(&reason_reoffer::Scope::for_window(
+            &index,
+            reoffer_now,
+            inputs.receipt_window_days,
+        )),
     );
     if claimed {
         return Ok(Err(ContinuationRefusal::UploadClaim));
@@ -1712,9 +1706,14 @@ pub(super) fn prepare_continuation_source(
     let leased_paths =
         index.activate_reason_reoffer_retries(upload_progress.active_reason_reoffers.clone());
     debug_assert!(leased_paths.is_empty());
-    index.activate_reason_reoffer_cooldowns(upload_progress.reason_reoffer_cooldowns(reoffer_now));
-    stale_owed::rearm_held_probe_once(source, &upload_progress, &mut index);
-    upload_progress.reselect_pending_cache_heads(&mut index, inputs.cache_observations_enabled);
+    arm_selection(
+        source,
+        &mut index,
+        &mut upload_progress,
+        reoffer_now,
+        false,
+        inputs.cache_observations_enabled,
+    );
     let roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
     // Reuse the ordinary page's namespace and durable pass, including GC/breaker state.
     let sampled_scope = cycle_sampled_scope(
