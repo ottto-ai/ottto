@@ -391,6 +391,26 @@ no MCP servers. They keep its checkpoint and facts as stored and update only
 its upload-debt record, as for any held file. After upgrading again, a held
 file continues from its checkpoint and collects what was deferred.
 
+The MCP tool-name catalog (`mcp_inventory/tool_catalog.rs`) runs in the 6-hour
+inventory job. Under a permit from one owner (fresh hint with its contract,
+Readable labels, MCP harvesting, local uploads; Claude source on, kill switch
+absent) it reads each new Claude transcript's opening once, from byte 0 to the
+first response, through the scan's parser into a fresh accumulator
+(`snapshots/session_start/catalog_replay.rs`). A thread-local sink in the roster
+captures the names behind each row's `deferred_count`/`deferred_chars` during
+that read only. Consent and the cursor live in memory for one daemon run: the
+run's first On hint starts consent, any Off hint, gate refusal or local stop
+ends it. The cursor is the file birth: a tick lists files born in
+`[cursor, now - 10 min)`, moves the cursor to the end, then reads them, so no
+file is read twice except for one pass after a server epoch change in the same
+run. Lists not yet settled stay in memory; the record on disk holds the
+destination hash, the epoch and the accepted and refused list hashes only. Only
+the daemon owns the catalog: worker processes (context composition) turn it off
+for themselves and never observe a hint or write the record. Each POST's last
+permit check and the POST hold one dispatch lock that every local stop waits
+on; logout, forget and account change hold permits off until the new
+credentials are in.
+
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an

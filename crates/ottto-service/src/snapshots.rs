@@ -195,6 +195,9 @@ pub(crate) use session_start::start_token_meter;
 mod tail_source;
 #[cfg(test)]
 pub(crate) use session_start::McpServerRow;
+pub(crate) use session_start::{
+    file_birth_nanos, replay_claude_opening, CatalogList, CatalogOpening, CatalogSkip,
+};
 pub(crate) use session_start::{session_start_verdict, StartVerdict};
 pub use session_start::{SnapshotOpeningFile, SnapshotSessionStart};
 mod disappearance_diagnostics;

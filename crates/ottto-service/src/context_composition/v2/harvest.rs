@@ -424,6 +424,9 @@ pub(super) fn lock_state(dir: &Path) -> std::io::Result<Option<File>> {
 /// collector.
 #[doc(hidden)]
 pub fn run_context_composition_worker() -> Result<()> {
+    // The MCP tool-name catalog belongs to the daemon: this process never
+    // reads its hint fields or writes its record.
+    crate::mcp_inventory::tool_catalog::off_in_this_process();
     set_utility_qos();
     let support_dir = ottto_core::default_support_dir();
     let Some(_lease) = lock_state(&state_dir(&support_dir))? else {

@@ -740,7 +740,17 @@ pub(super) fn prepare_sync_source_inner(
     let rpc_status = stage_memory::interval(Stage::RpcStatus);
     let mut scan_started_at = current_rfc3339();
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
+    let hint_issued_at = std::time::SystemTime::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
+    // The MCP tool-name catalog sees every pass's hint, before any early
+    // return: a closed gate or a local stop ends its consent within a pass.
+    crate::mcp_inventory::tool_catalog::observe_hint(
+        support_dir,
+        source,
+        device,
+        &activity_hint,
+        hint_issued_at,
+    );
     // Treat the activity hint as the only authority for the semantic evidence
     // window. Missing/malformed hints already fail JSON decoding; future
     // out-of-contract widths fail here before any scan or receipt can

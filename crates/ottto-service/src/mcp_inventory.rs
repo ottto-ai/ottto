@@ -1201,6 +1201,7 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+pub(crate) mod tool_catalog;
 
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
     discover_servers_in(
@@ -2322,8 +2323,9 @@ fn harvest_all_once(
     // dropping `<support>/mcp_inventory/disabled`. Checked first, so a disabled
     // machine does nothing — no credentials read, no network.
     if local_harvest_disabled(support_dir) {
-        return Ok(());
+        return tool_catalog::stop_for_kill_switch(support_dir);
     }
+    let _catalog_pass = tool_catalog::begin_pass(support_dir); // before the credentials
     let (device, device_secret) = load_snapshot_device_credentials()?;
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
@@ -2398,10 +2400,12 @@ fn harvest_source(
     // re-claim/re-onboard/repoint (different identity) never inherits the marker
     // and falls through to harvesting, the default-on behavior.
     let marker = org_disabled_marker_path(support_dir, source);
+    let catalog = tool_catalog::Inventory::new(support_dir, source, device, &identity);
     let policy = match crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
     }) {
         Ok(hint) => {
+            catalog.observe(client, &relay_token, home, &hint);
             if !hint.mcp_inventory_harvest_enabled {
                 write_org_disabled_marker(&marker, &identity);
                 return Ok(());
