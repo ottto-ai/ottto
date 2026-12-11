@@ -1790,7 +1790,7 @@ fn codex_native_usage(session: &str, input: u64, cached: u64) -> Value {
         "thread_token_usage": usage}})
 }
 
-/// A fresh `codex_exec` start on a counted model whose request 1 is proven
+/// A fresh Codex start on a counted model whose request 1 is proven
 /// by its native usage record and the admitted `token_count`.
 fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
     vec![
@@ -1863,9 +1863,9 @@ fn a_proven_codex_exec_start_sends_its_token_group_and_todays_breakdown() {
     ] {
         assert!(part.is_some(), "all seven or none");
     }
-    // Desktop is gated: today's breakdown, and the reason.
-    let desktop = "019e253c-7777-7000-9000-cccccccccccc";
-    let gated = parse(counted_codex_rows(desktop, "Codex Desktop"), desktop);
+    // An unknown originator keeps the paired breakdown and reports the gate.
+    let unknown = "019e253c-7777-7000-9000-cccccccccccc";
+    let gated = parse(counted_codex_rows(unknown, "unknown"), unknown);
     assert_eq!(gated.first_request_uncached_input_tokens, Some(200));
     assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
     assert_eq!(gated.start_tokens_method, None);
@@ -1935,6 +1935,132 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     .unwrap_or_else(|| panic!("{name}: no item"))
     .session_start
     .unwrap_or_else(|| panic!("{name}: no session_start"))
+}
+
+#[test]
+fn desktop_subagent_with_encrypted_first_input_keeps_its_input_refusal() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-subagent");
+    let mut rows = counted_codex_rows(CODEX_SESSION, "Codex Desktop");
+    rows[0]["payload"]["thread_source"] = json!("subagent");
+    rows[0]["payload"]["source"] = json!({"subagent": {
+        "thread_spawn": {"parent_thread_id": "root", "agent_path": "/root/worker", "depth": 1}
+    }});
+    rows.insert(
+        5,
+        json!({"type": "response_item", "payload": {
+            "type": "agent_message", "author": "/root", "recipient": "/root/worker",
+            "content": [{"type": "encrypted_content", "encrypted_content": "QUJDREVGR0g="}]
+        }}),
+    );
+    let start = parse_codex_start(&dir, CODEX_SESSION, rows);
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
+    assert_eq!(start.start_tokens_unavailable, Some("input_not_supported"));
+    assert_eq!(start.start_tokens_method, None);
+    assert_eq!(start.start_tokens_system, None);
+}
+
+/// The observed Desktop opening layout, with synthetic text and tool definitions
+/// that preserve the measured part sizes and namespace section lengths.
+#[test]
+fn desktop_root_opening_matches_request_one_with_zero_residual() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-opening");
+    let system = " x".repeat(5_410);
+    let env = " x".repeat(100);
+    let deferred = "<tools>\nDeferred tool namespaces:\n- mcp__hub: Read docs.\n</tools>";
+    let count = |text: &str| crate::start_token_meter::count_for_test(text).unwrap();
+    let deferred = format!("{deferred}{}", " x".repeat(933 - count(deferred) as usize));
+    let messages = [
+        codex_message(
+            "developer",
+            &[(codex_prelude_footprint::BASE_INSTRUCTIONS_KIND, &system)],
+        ),
+        codex_message(
+            "developer",
+            &[
+                ("other", &" x".repeat(600)),
+                (
+                    codex_prelude_footprint::HOST_SKILLS_KIND,
+                    &" x".repeat(8_666),
+                ),
+                ("permissions.instructions", &env),
+                ("environments.context", &env),
+                ("tools.deferred_namespaces", &deferred),
+                ("collaboration_mode.instructions", &env),
+            ],
+        ),
+        codex_message("developer", &[("other", &" x".repeat(600))]),
+        codex_message("developer", &[("other", &" x".repeat(600))]),
+        codex_message(
+            "user",
+            &[
+                (codex_prelude_footprint::AGENTS_MD_KIND, &" x".repeat(507)),
+                ("environments.context", &" x".repeat(355)),
+            ],
+        ),
+        codex_message("developer", &[("other", &" x".repeat(441))]),
+        codex_message("user", &[("user.text", &" x".repeat(828))]),
+    ];
+    let message_tokens = 4 * messages.len() as u64 + 2;
+    let namespace_sections = [
+        ("local", 7_061),
+        ("shell", 79),
+        ("edit", 1_105),
+        ("mcp__hub", 1_369),
+    ];
+    let tools: Vec<_> = namespace_sections
+        .into_iter()
+        .map(|(name, tokens)| {
+            let section = |description: &str| {
+                format!(
+                    "## {name}\n\n// {description}\nnamespace {name} {{\n\n// Run.\ntype run = () => any;\n\n}} // namespace {name}"
+                )
+            };
+            let padding = " x".repeat(tokens - count(&section("Tools.")) as usize);
+            let description = format!("Tools.{padding}");
+            assert_eq!(count(&section(&description)), tokens as u64, "{name}");
+            json!({"type": "namespace", "name": name, "description": description,
+                "tools": [{"type": "function", "name": "run", "description": "Run."}]})
+        })
+        .collect();
+    let namespace_tokens: u64 = namespace_sections
+        .into_iter()
+        .map(|(_, tokens)| tokens as u64 + 5)
+        .sum();
+    let input = 28_934;
+    let mut rows = counted_codex_rows(CODEX_SESSION, "Codex Desktop");
+    rows[0]["payload"]["cli_version"] = json!("0.171.0-pre");
+    rows[0]["payload"]["base_instructions"]["text"] = json!(system);
+    rows[4]["payload"]["state"]["tools"] = json!({"mcp__hub": "Read docs."});
+    rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
+    rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+    rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+    rows.splice(2..4, messages);
+    rows.insert(
+        2,
+        json!({"type": "response_item", "payload": {
+            "type": "additional_tools", "role": "developer", "tools": tools
+        }}),
+    );
+
+    let start = parse_codex_start(&dir, CODEX_SESSION, rows);
+    assert_eq!(start.first_request_uncached_input_tokens, Some(input));
+    assert_eq!(start.start_tokens_unavailable, None);
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
+    let parts = [
+        start.start_tokens_system,
+        start.start_tokens_instructions,
+        start.start_tokens_skills,
+        start.start_tokens_mcp_names,
+        start.start_tokens_hooks_env,
+        start.start_tokens_prompt,
+        start.start_tokens_other,
+    ]
+    .map(Option::unwrap);
+    assert_eq!(parts, [5_410, 507, 8_666, 933, 655, 828, 2_241]);
+    assert_eq!(
+        parts.iter().sum::<u64>() + message_tokens + namespace_tokens + 30,
+        input
+    );
 }
 
 /// [regress] The owned-row fold counts one whole opening, including builtins,
@@ -2165,9 +2291,15 @@ fn codex_namespace_rows_send_their_line_tokens_from_the_block_count() {
         .filter_map(|row| row["deferred_tokens"].as_u64())
         .sum();
     assert!(sum <= 25);
-    // Gated: the same rows, without tokens.
+    // A Desktop root with the same opening sends the same parts and row tokens.
     let desktop = "019e253c-7777-7000-9000-cccccccccccc";
-    let gated = parse_codex_start(&dir, desktop, rows(desktop, "Codex Desktop"));
+    let desktop_start = parse_codex_start(&dir, desktop, rows(desktop, "Codex Desktop"));
+    assert_eq!(desktop_start.start_tokens_unavailable, None);
+    assert_eq!(desktop_start.start_tokens_method, Some("o200k_base_v1"));
+    assert_eq!(desktop_start.start_tokens_mcp_names, Some(25));
+    assert_eq!(servers(desktop_start), sent);
+    // A gated originator sends the same rows without tokens.
+    let gated = parse_codex_start(&dir, desktop, rows(desktop, "unknown"));
     assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
     let sent = servers(gated);
     assert_eq!(
@@ -2200,7 +2332,8 @@ fn astra_starts_count_when_the_originator_is_supported() {
     for (model, originator, reason) in [
         ("gpt-6.2-astra", "codex_exec", None),
         ("unlisted-model", "codex_exec", Some("model_not_supported")),
-        ("gpt-6.2-astra", "Codex Desktop", Some("originator_gated")),
+        ("gpt-6.2-astra", "Codex Desktop", None),
+        ("gpt-6.2-astra", "codex-tui", Some("originator_gated")),
     ] {
         let mut rows = counted_codex_rows(CODEX_SESSION, originator);
         rows[1]["payload"]["model"] = json!(model);
