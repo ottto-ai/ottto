@@ -371,6 +371,46 @@ fn codex_managed_config_preview_masks_secrets_needing_line_context() {
 }
 
 #[test]
+fn codex_managed_config_preview_tracks_multiline_strings_across_lines() {
+    let tenant = format!("tenant{}", "qrs456");
+    // An escaped quote before `""` does not close the string.
+    let escaped = format!(
+        "[otel.exporter.\"otlp-http\".headers]\nx-tenant = \"\"\"\nnote \\\"\"\"\n{tenant}\"\"\"\n"
+    );
+    let lines = preview_lines(
+        &super::codex_managed_config_preview(Some(escaped.as_str())).expect("preview"),
+    );
+    assert_eq!(
+        lines,
+        vec![
+            "[otel.exporter.\"otlp-http\".headers]",
+            "x-tenant = …redacted…",
+            "…redacted…",
+            "…redacted…",
+        ]
+    );
+    // A table-looking line inside a string before the fence is not a table.
+    let fenced = format!(
+        concat!(
+            "[otel.exporter.\"otlp-http\".headers]\n",
+            "x-note = \"\"\"\n",
+            "[example]\n",
+            "\"\"\"\n",
+            "# ottto:start\n",
+            "x-tenant = \"{tenant}\"\n",
+            "# ottto:end\n",
+        ),
+        tenant = tenant,
+    );
+    assert_eq!(
+        preview_lines(
+            &super::codex_managed_config_preview(Some(fenced.as_str())).expect("preview")
+        ),
+        vec!["# ottto:start", "x-tenant = …redacted…", "# ottto:end"]
+    );
+}
+
+#[test]
 fn managed_config_preview_keeps_ottto_relay_lines_unchanged() {
     let block = super::render_codex_relay_toml_block_for_base("http://127.0.0.1:4319");
     let body = format!("# ottto:start\n{block}\n# ottto:end\n");

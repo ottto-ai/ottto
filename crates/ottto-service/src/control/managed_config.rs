@@ -1739,36 +1739,70 @@ struct CodexPreviewRedactor {
     open_multiline: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexPreviewLine {
+    /// Inside a multiline string opened on an earlier line.
+    Continuation,
+    Section,
+    Comment,
+    Entry,
+}
+
 impl CodexPreviewRedactor {
-    /// Track the table a line opens without emitting it (text before a fence,
-    /// or skipped non-otel tables).
-    fn observe(&mut self, line: &str) {
-        if self.open_multiline.is_none()
-            && let Some(name) = toml_section_name(line.trim())
-        {
-            self.inside_headers_section = name.to_ascii_lowercase().contains("headers");
+    /// Track table and multiline-string state for one line. Every line of
+    /// the file goes through here, emitted or not, so text inside a string
+    /// never reads as a table header.
+    fn advance(&mut self, line: &str) -> CodexPreviewLine {
+        if let Some(delimiter) = self.open_multiline {
+            if toml_delimiter_count(line, delimiter) > 0 {
+                self.open_multiline = None;
+            }
+            return CodexPreviewLine::Continuation;
         }
+        let trimmed = line.trim();
+        if let Some(name) = toml_section_name(trimmed) {
+            self.inside_headers_section = name.to_ascii_lowercase().contains("headers");
+            return CodexPreviewLine::Section;
+        }
+        if trimmed.starts_with('#') {
+            return CodexPreviewLine::Comment;
+        }
+        self.open_multiline = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|delimiter| toml_delimiter_count(line, delimiter) % 2 == 1);
+        CodexPreviewLine::Entry
     }
 
     /// Redact the full line, then cap it, so a cut never splits a secret from
     /// the context that marks it.
     fn redact(&mut self, line: &str) -> String {
-        if let Some(delimiter) = self.open_multiline {
-            if line.contains(delimiter) {
-                self.open_multiline = None;
-            }
+        let kind = self.advance(line);
+        if kind == CodexPreviewLine::Continuation {
             return "…redacted…".to_string();
         }
-        let trimmed = line.trim();
-        let is_entry = toml_section_name(trimmed).is_none() && !trimmed.starts_with('#');
-        self.observe(line);
-        let force_value =
-            self.inside_headers_section && is_entry && !is_ottto_codex_relay_header_entry(line);
-        self.open_multiline = ["\"\"\"", "'''"]
-            .into_iter()
-            .find(|delimiter| is_entry && line.matches(*delimiter).count() % 2 == 1);
+        let force_value = kind == CodexPreviewLine::Entry
+            && self.inside_headers_section
+            && !is_ottto_codex_relay_header_entry(line);
         cap_preview_line(redact_managed_config_line_with(line, force_value))
     }
+}
+
+/// Occurrences of a TOML multiline delimiter in a line. A `"""` whose first
+/// quote is backslash-escaped does not count (literal `'''` strings have no
+/// escapes).
+fn toml_delimiter_count(line: &str, delimiter: &str) -> usize {
+    line.match_indices(delimiter)
+        .filter(|(index, _)| {
+            delimiter.starts_with('\'')
+                || line[..*index]
+                    .chars()
+                    .rev()
+                    .take_while(|character| *character == '\\')
+                    .count()
+                    % 2
+                    == 0
+        })
+        .count()
 }
 
 fn cap_preview_line(line: String) -> String {
@@ -1846,30 +1880,31 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
     }
     let mut lines: Vec<String> = Vec::new();
     let mut inside_otel_section = false;
+    let mut emitting_string = false;
     let mut redactor = CodexPreviewRedactor::default();
     for line in body.lines() {
         if lines.len() >= MANAGED_CONFIG_PREVIEW_MAX_LINES {
             break;
         }
-        if redactor.open_multiline.is_some() {
-            // Rest of a multiline string opened on an emitted line.
-            lines.push(redactor.redact(line));
-            continue;
-        }
         let trimmed = line.trim();
-        if let Some(name) = toml_section_name(trimmed) {
+        let in_string = redactor.open_multiline.is_some();
+        let emit = if in_string {
+            // Rest of a multiline string: shown (masked) only when its entry was.
+            emitting_string
+        } else if let Some(name) = toml_section_name(trimmed) {
             inside_otel_section = name == "otel" || name.starts_with("otel.");
-            if !inside_otel_section {
-                redactor.observe(line);
-                continue;
-            }
-        } else if !inside_otel_section && !trimmed.starts_with("otel.") {
-            continue;
+            inside_otel_section
+        } else {
+            !trimmed.is_empty() && (inside_otel_section || trimmed.starts_with("otel."))
+        };
+        if emit {
+            lines.push(redactor.redact(line));
+        } else {
+            redactor.advance(line);
         }
-        if trimmed.is_empty() {
-            continue;
+        if !in_string {
+            emitting_string = emit;
         }
-        lines.push(redactor.redact(line));
     }
     if lines.is_empty() {
         return None;
@@ -1893,7 +1928,9 @@ pub(super) fn managed_config_preview(
     let mut redactor = CodexPreviewRedactor::default();
     body.lines()
         .take_while(|line| line.trim() != crate::agent_configs::fence::FENCE_START)
-        .for_each(|line| redactor.observe(line));
+        .for_each(|line| {
+            redactor.advance(line);
+        });
     let redacted: Vec<String> = lines
         .iter()
         .take(MANAGED_CONFIG_PREVIEW_MAX_LINES)
