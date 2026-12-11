@@ -31,12 +31,16 @@ static void check_peer_queue(void) {
 // ordinary XPC messages with real reply contexts on its serial peer queue.
 @interface FixtureChannel : OtttoControlChannel {
 @public
-    bool allowHello, allowOperation;
+    bool allowHello, allowOperation, peerDisconnected;
 }
 @end
 @implementation FixtureChannel
 - (bool)acceptsSender:(xpc_object_t)event peer:(xpc_connection_t)peer {
     return xpc_dictionary_get_value(event, "control_hello") ? allowHello : allowOperation;
+}
+- (void)finish {
+    assert(peerDisconnected);
+    [super finish];
 }
 @end
 
@@ -70,6 +74,13 @@ static xpc_object_t exchange(xpc_connection_t sender, xpc_object_t frame) {
     return received;
 }
 
+static xpc_object_t request_frame(bool extraKey) {
+    xpc_object_t frame = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(frame, "request", "{}");
+    if (extraKey) xpc_dictionary_set_bool(frame, "other", true);
+    return frame;
+}
+
 static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraKey) {
     FixtureChannel *channel = [FixtureChannel reserveChannel];
     assert(channel);
@@ -80,50 +91,56 @@ static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraK
     struct DispatchProbe probe = {dispatch_semaphore_create(0), dispatch_semaphore_create(0), 0};
     channel->process = process_fixture;
     channel->daemon = &probe;
-    xpc_connection_t listener = xpc_connection_create(NULL, channel->queue);
-    xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
+    dispatch_semaphore_t disconnected = dispatch_semaphore_create(0);
+    channel->listener = xpc_connection_create(NULL, channel->queue);
+    xpc_connection_set_event_handler(channel->listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
         channel->client = peer;
         activate_peer(peer, channel->queue, ^(xpc_object_t event) {
+            bool peerClosed = event == XPC_ERROR_CONNECTION_INVALID || event == XPC_ERROR_CONNECTION_INTERRUPTED;
+            if (peerClosed) channel->peerDisconnected = true;
             [channel handleEvent:event peer:peer];
+            if (peerClosed) dispatch_semaphore_signal(disconnected);
         });
     });
-    xpc_connection_t sender = xpc_connection_create_from_endpoint(xpc_endpoint_create(listener));
-    xpc_connection_resume(listener);
+    xpc_connection_t sender = xpc_connection_create_from_endpoint(xpc_endpoint_create(channel->listener));
+    xpc_connection_resume(channel->listener);
     xpc_connection_set_event_handler(sender, ^(xpc_object_t event) { (void)event; });
     xpc_connection_resume(sender);
     xpc_object_t hello = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(hello, "control_hello", version);
     xpc_object_t ack = exchange(sender, hello);
     assert((xpc_dictionary_get_uint64(ack, "control_hello") == version) == helloAllowed);
-    xpc_object_t frame = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_string(frame, "request", "{}");
-    if (extraKey) xpc_dictionary_set_bool(frame, "other", true);
+    xpc_object_t frame = request_frame(extraKey);
     if (helloAllowed && operationAllowed && !extraKey) {
         dispatch_semaphore_t finished = dispatch_semaphore_create(0);
         xpc_connection_send_message_with_reply(sender, frame, NULL, ^(xpc_object_t reply) {
             assert(xpc_get_type(reply) == XPC_TYPE_DICTIONARY);
-            assert(!strcmp(xpc_dictionary_get_string(reply, "response"), "{}"));
+            const char *response = xpc_dictionary_get_string(reply, "response");
+            assert(response && !strcmp(response, "{}"));
             dispatch_semaphore_signal(finished);
         });
         wait_for(probe.entered);
-        assert(xpc_dictionary_get_string(exchange(sender, frame), "error"));
+        assert(xpc_dictionary_get_string(exchange(sender, request_frame(false)), "error"));
         dispatch_semaphore_signal(probe.proceed);
         wait_for(finished);
+        assert(xpc_dictionary_get_string(exchange(sender, request_frame(false)), "error"));
         assert(atomic_load(&probe.calls) == 1);
     } else {
         assert(xpc_dictionary_get_string(exchange(sender, frame), "error"));
         assert(atomic_load(&probe.calls) == 0);
     }
-    dispatch_sync(channel->queue, ^{ [channel finish]; });
-    xpc_connection_cancel(listener);
     xpc_connection_cancel(sender);
+    wait_for(disconnected);
+    assert(atomic_load(&channels) == 0);
 }
 
 int main(void) {
     @autoreleasepool {
         check_peer_queue();
-        check_dispatch(true, true, false);
+        for (unsigned i = 0; i < 200; i++) {
+            @autoreleasepool { check_dispatch(true, true, false); }
+        }
         check_dispatch(false, false, false);
         check_dispatch(true, false, false);
         check_dispatch(true, true, true);
@@ -168,9 +185,10 @@ int main(void) {
             assert(atomic_load(&channels) == 7);
         });
         OtttoControlChannel *idle = leases.firstObject;
-        idle->deadline = monotonic_ns() + 1000000;
+        idle->deadline = monotonic_ns() + admission_ns;
         assert(ottto_app_work_live((__bridge void *)idle));
-        while (ottto_app_work_live((__bridge void *)idle)) { usleep(1000); }
+        idle->deadline = monotonic_ns();
+        assert(!ottto_app_work_live((__bridge void *)idle));
         assert(!ottto_app_work_begin((__bridge void *)idle, true));
     }
     return 0;
