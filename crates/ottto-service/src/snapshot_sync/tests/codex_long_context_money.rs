@@ -309,6 +309,7 @@ fn assert_codex_preseal_checkpoints(name: &str, opening: &str, first_usage: (u64
     }
 
     let identical: Value = serde_json::from_str(&opening[..after_header]).unwrap();
+    let mut other = identical["payload"].clone();
     let mut instructions = identical.clone();
     instructions["payload"]["base_instructions"]["text"] = json!("Use different instructions.");
     let mut fork = identical.clone();
@@ -341,6 +342,31 @@ fn assert_codex_preseal_checkpoints(name: &str, opening: &str, first_usage: (u64
             assert_codex_checkpoint(name, boundary, &complete, after_tools, &growth, tokens);
         }
     }
+    other["id"] = json!("00000000-0000-4000-8000-000000000002");
+    let repeat = json!({"session_meta": {"payload": other}});
+    for (boundary, split) in [
+        ("wrapped_other_thread_after_tools", after_tools),
+        ("wrapped_other_thread_between_usage_halves", before_seal),
+    ] {
+        let complete = format!("{}{repeat}\n{}", &opening[..split], &opening[split..]);
+        assert_codex_checkpoint(name, boundary, &complete, split, &growth, None);
+    }
+
+    let no_mcp = r#"{"type":"response_item","payload":{"type":"additional_tools","role":"developer","tools":[]}}"#;
+    let complete = format!(
+        "{}{no_mcp}\n{}",
+        &opening[..tools_start],
+        &opening[tools_start..]
+    );
+    assert_codex_checkpoint(
+        name,
+        "mcp_free_list_before_mcp_list",
+        &complete,
+        tools_start + no_mcp.len() + 1,
+        &growth,
+        None,
+    );
+
     if name == "codex_mcp_full_tokens" {
         instructions["payload"]
             .as_object_mut()

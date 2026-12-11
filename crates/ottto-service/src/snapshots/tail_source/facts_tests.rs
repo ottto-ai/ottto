@@ -345,21 +345,35 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
 /// header makes the opening ineligible.
 #[test]
 fn copied_codex_opening_drops_the_pending_roster_before_the_list() {
-    let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
-    codex.session_start.enable_mcp_roster();
-    for (id, expected) in [
-        ("00000000-0000-4000-8000-000000000001", 4),
-        ("00000000-0000-4000-8000-000000000002", 1),
-    ] {
-        crate::snapshots::apply_codex_line(
-            &serde_json::json!({"type": "session_meta", "payload": {
-                "id": id, "model_provider": "openai", "originator": "codex_exec"
-            }}),
-            &mut codex,
-        );
-        let facts = crate::snapshots::tail_source::fact_pages(&codex).unwrap();
-        let (_, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
-        assert_eq!(data[..2], [6, expected]);
+    for originator in ["codex_exec", "Codex Desktop"] {
+        for wrapped in [false, true] {
+            let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
+            codex.session_start.enable_mcp_roster();
+            let header = |id| {
+                serde_json::json!({
+                    "id": id, "model_provider": "openai", "originator": originator,
+                })
+            };
+            let first = header("00000000-0000-4000-8000-000000000001");
+            let other = header("00000000-0000-4000-8000-000000000002");
+            let repeat = if wrapped {
+                serde_json::json!({"session_meta": {"payload": other}})
+            } else {
+                serde_json::json!({"type": "session_meta", "payload": other})
+            };
+            for (row, expected) in [
+                (
+                    serde_json::json!({"type": "session_meta", "payload": first}),
+                    4,
+                ),
+                (repeat, 1),
+            ] {
+                crate::snapshots::apply_codex_line(&row, &mut codex);
+                let facts = crate::snapshots::tail_source::fact_pages(&codex).unwrap();
+                let (_, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+                assert_eq!(data[..2], [6, expected], "{originator}, wrapped={wrapped}");
+            }
+        }
     }
 }
 

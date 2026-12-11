@@ -270,16 +270,17 @@ impl SessionStartState {
             return;
         };
         let repeated = str_at(meta, "id").or_else(|| str_at(meta, "session_id"));
-        let same_session = repeated.is_none_or(|next| {
-            prelude.session_id().is_some_and(|first| {
+        let different_session = prelude
+            .session_id()
+            .zip(repeated)
+            .is_some_and(|(first, next)| {
                 crate::snapshots::resolve_codex_identity(first)
-                    == crate::snapshots::resolve_codex_identity(next)
-            })
-        });
-        if same_session
-            && (super::base_instructions(meta).map(super::codex_system_digest)
+                    != crate::snapshots::resolve_codex_identity(next)
+            });
+        if different_session
+            || super::base_instructions(meta).map(super::codex_system_digest)
                 != open.metadata.map(|text| text.digest)
-                || crate::codex_prelude_footprint::declares_fork(meta) != prelude.prelude().is_fork)
+            || crate::codex_prelude_footprint::declares_fork(meta) != prelude.prelude().is_fork
         {
             roster.invalidate_codex_tools();
         }
