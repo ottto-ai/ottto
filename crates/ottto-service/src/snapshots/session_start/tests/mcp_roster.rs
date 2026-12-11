@@ -42,9 +42,9 @@ fn round_trip(state: &SessionStartState) -> SessionStartState {
             .unwrap();
     }
     if state.has_mcp_roster() {
-        let (version, binding) = state.mcp_roster_fact();
-        let bytes =
-            Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e, binding.as_ref())).unwrap();
+        let fact = state.mcp_roster_fact();
+        let version = fact.version();
+        let bytes = Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e, fact)).unwrap();
         let mut decoder = Dec::new(&bytes);
         restored.take_mcp_roster(&mut decoder, version).unwrap();
         decoder.finish().unwrap();
@@ -1126,8 +1126,8 @@ fn labels_off_keeps_the_scalar_and_roster_fact_bytes() {
     observe_system(&mut state, "System");
     state.observe_claude_line(&closing_request(), 0, None);
     let fact = || {
-        let (_, binding) = state.mcp_roster_fact();
-        Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e, binding.as_ref())).unwrap()
+        let fact = state.mcp_roster_fact();
+        Enc::count_write(usize::MAX, |e| state.put_mcp_roster(e, fact)).unwrap()
     };
     let before = fact();
     let mut item = cache_fixture_item();

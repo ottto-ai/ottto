@@ -272,67 +272,124 @@ fn codex_start_receipt(
     }
 }
 
-/// Exercise both boundaries without changing the existing receipt inputs.
+/// Exercise checkpoint boundaries without changing the compared receipt inputs.
 fn assert_codex_preseal_checkpoints(name: &str, opening: &str, first_usage: (u64, u64, u64)) {
-    let source = SnapshotSource::Codex;
+    let after_header = opening.find('\n').unwrap() + 1;
     let tools = opening.find("\"type\":\"additional_tools\"").unwrap();
+    let tools_start = opening[..tools].rfind('\n').unwrap() + 1;
     let after_tools = tools + opening[tools..].find('\n').unwrap() + 1;
+    let after_message = after_tools + opening[after_tools..].find('\n').unwrap() + 1;
+    let message: Value = serde_json::from_str(&opening[after_tools..after_message]).unwrap();
+    assert_eq!(message["payload"]["type"], "message");
     let usage = opening.find("\"type\":\"token_count\"").unwrap();
     let before_seal = opening[..usage].rfind('\n').unwrap() + 1;
-    assert!(after_tools < before_seal);
+    assert!(after_header <= tools_start && after_message <= before_seal);
     let mut thread = first_usage;
     let growth = codex_model_turn("gpt-5.6-sol", "turn-2", (300, 0, 5), &mut thread);
-    for (boundary, split) in [("after_tools", after_tools), ("before_seal", before_seal)] {
-        let c = corpus(&format!("{name}-{boundary}"));
-        let mut disk = Disk::with_route(&c, source);
-        let path = c.root.join("rollout.jsonl");
-        std::fs::write(&path, &opening[..split]).unwrap();
-        input_clock(&path);
-        let scanner = E2ScanFixture::default();
-        disk.begin(&scanner, source);
-        let (mut index, warm, modes) = other_page(&c, &scanner, source, ScanIndex::default());
-        assert_eq!(modes, (1, 0, 0), "{boundary}");
-        if boundary == "after_tools" {
-            assert!(warm.snapshots.is_empty(), "unsealed opening sends nothing");
-        }
-        let accepted = warm
-            .snapshots
-            .iter()
-            .map(|item| item.snapshot_fingerprint.clone())
-            .collect();
-        index.record_accepted_snapshot_fingerprints(&accepted);
-        let prior = disk.commit(&scanner.cache, source, &mut index);
-        if boundary == "after_tools" {
-            let (_, abandoned, _) = other_page(&c, &disk.owner(source), source, prior.clone());
-            assert!(
-                abandoned.snapshots.is_empty(),
-                "abandoned opening sends nothing"
+    let expected = if name == "codex_mcp_full_tokens" {
+        36
+    } else {
+        1374
+    };
+    let message_first = [
+        &opening[..tools_start],
+        &opening[after_tools..after_message],
+        &opening[tools_start..after_tools],
+        &opening[after_message..],
+    ]
+    .concat();
+    let pre_list_message = tools_start + after_message - after_tools;
+    for (boundary, split, complete) in [
+        ("after_header", after_header, opening),
+        ("after_pre_list_message", pre_list_message, &message_first),
+        ("after_tools", after_tools, opening),
+        ("before_seal", before_seal, opening),
+    ] {
+        assert_codex_checkpoint(name, boundary, complete, split, &growth, Some(expected));
+    }
+
+    if name == "codex_mcp_full_tokens" {
+        let identical: Value = serde_json::from_str(&opening[..after_header]).unwrap();
+        let mut instructions = identical.clone();
+        instructions["payload"]["base_instructions"]["text"] = json!("Use different instructions.");
+        let mut fork = identical.clone();
+        fork["payload"]["forked_from_id"] = json!("00000000-0000-4000-8000-000000000002");
+        for (boundary, header, tokens) in [
+            ("identical_header", identical, Some(expected)),
+            ("conflicting_instructions", instructions, None),
+            ("conflicting_fork", fork, None),
+        ] {
+            let complete = format!(
+                "{}{header}\n{}",
+                &opening[..after_tools],
+                &opening[after_tools..]
             );
+            assert_codex_checkpoint(name, boundary, &complete, after_tools, &growth, tokens);
         }
-        append(&path, &opening[split..]);
-        append(&path, &growth);
-        input_clock(&path);
-        let restart = disk.owner(source);
-        let (_, tail, modes) = other_page(&c, &scanner, source, prior.clone());
-        assert_eq!(modes, (0, 1, 0), "{boundary}: retained Tail");
-        let (_, full, modes) = other_page(&c, &E2ScanFixture::default(), source, prior.clone());
-        assert_eq!(modes, (1, 0, 0), "{boundary}: cold Full");
-        let (_, restored, modes) = other_page(&c, &restart, source, prior);
-        assert_eq!(modes, (0, 1, 0), "{boundary}: restarted Tail");
-        let cold = other_wire(source, &full);
-        let wire: Value = serde_json::from_slice(&cold).unwrap();
-        assert!(wire["snapshots"][0]["session_start"]["start_mcp_servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["full_tokens"].as_u64().is_some()));
+    }
+}
+
+fn assert_codex_checkpoint(
+    name: &str,
+    boundary: &str,
+    complete: &str,
+    split: usize,
+    growth: &str,
+    full_tokens: Option<u64>,
+) {
+    let source = SnapshotSource::Codex;
+    let c = corpus(&format!("{name}-{boundary}"));
+    let mut disk = Disk::with_route(&c, source);
+    let path = c.root.join("rollout.jsonl");
+    std::fs::write(&path, &complete[..split]).unwrap();
+    input_clock(&path);
+    let scanner = E2ScanFixture::default();
+    disk.begin(&scanner, source);
+    let (mut index, warm, modes) = other_page(&c, &scanner, source, ScanIndex::default());
+    assert_eq!(modes, (1, 0, 0), "{boundary}");
+    let accepted = warm
+        .snapshots
+        .iter()
+        .map(|item| item.snapshot_fingerprint.clone())
+        .collect();
+    index.record_accepted_snapshot_fingerprints(&accepted);
+    let prior = disk.commit(&scanner.cache, source, &mut index);
+    if boundary == "after_tools" {
+        assert!(warm.snapshots.is_empty(), "unsealed opening sends nothing");
+        let (_, abandoned, _) = other_page(&c, &disk.owner(source), source, prior.clone());
         assert!(
-            other_wire(source, &tail) == cold,
-            "{boundary}: retained Tail differs"
-        );
-        assert!(
-            other_wire(source, &restored) == cold,
-            "{boundary}: restarted Tail differs"
+            abandoned.snapshots.is_empty(),
+            "abandoned opening sends nothing"
         );
     }
+    append(&path, &complete[split..]);
+    append(&path, growth);
+    input_clock(&path);
+    let restart = disk.owner(source);
+    let (_, tail, modes) = other_page(&c, &scanner, source, prior.clone());
+    assert_eq!(modes, (0, 1, 0), "{boundary}: retained Tail");
+    let (_, full, modes) = other_page(&c, &E2ScanFixture::default(), source, prior.clone());
+    assert_eq!(modes, (1, 0, 0), "{boundary}: cold Full");
+    let (_, restored, modes) = other_page(&c, &restart, source, prior);
+    assert_eq!(modes, (0, 1, 0), "{boundary}: restarted Tail");
+    let cold = other_wire(source, &full);
+    let wire: Value = serde_json::from_slice(&cold).unwrap();
+    let rows = wire["snapshots"][0]["session_start"]["start_mcp_servers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| row["full_tokens"].as_u64())
+            .collect::<Vec<_>>(),
+        full_tokens.into_iter().collect::<Vec<_>>(),
+        "{boundary}: cold Full count"
+    );
+    assert!(
+        other_wire(source, &tail) == cold,
+        "{boundary}: retained Tail differs"
+    );
+    assert!(
+        other_wire(source, &restored) == cold,
+        "{boundary}: restarted Tail differs"
+    );
 }

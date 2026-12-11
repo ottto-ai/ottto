@@ -389,9 +389,11 @@ calibrated schema forms in every namespace. A sole MCP namespace can try a
 rendering outside those forms. Its count must still match exactly, and each
 builtin section must use calibrated forms. The row and grouped counts must
 fit the receiver's signed integer range. The whole-input proof still requires
-both usage halves. A v4 roster fact carries provisional counts across Tail and
-restart until request 1 seals. A v3 fact carries proved counts after the seal.
-Both require a binding to the matching restored opening.
+both usage halves. An eligible opening's v4 roster carries its input message
+count from the header across Tail and restart, and its provisional tool counts
+once the tool list is counted. Contradictory repeated opening metadata clears
+that evidence. A v3 roster carries proved counts after the seal. Both versions
+require a binding to the matching restored opening.
 Local source-pass diagnostics count unavailable renderings, exact matches,
 drift and restored binding mismatches without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
@@ -625,21 +627,28 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   missing or mismatched opening drops the full-token counts after all fact
   pages load. Malformed proof flags and full-token slots are corrupt.
   V1 and v2 contain no full-token proof. A reader that supports only v1 and v2
-  holds v3 files through the same future-fact path. If a v3 file becomes the
-  first member of a continuous Codex group, group boot returns unavailable
-  and the census can stay pending until re-upgrade. Other files can progress.
+  holds v3 or v4 files through the same future-fact path when it checks
+  their tags. In 0.1.281 this covers singletons, first group members and
+  independent members. A v3 or v4 first member of a continuous Codex group
+  makes group boot return unavailable, so the census can stay pending until
+  re-upgrade. A future fact on a later continuous member alone does not hold
+  the group.
   Version 4 uses the same slots with message and rendered tool-token totals
-  in place of the proof flag. Its binding covers the session identity, the
-  tool-list digest, and the open block and metadata witnesses. A mismatch
-  drops the provisional counts. The pending counts are replaced by v3 at a
-  proven seal, or dropped. V4 adds at most 3,892 bytes to the base roster
-  body and 32 bytes to the prelude extension. Rollback floor for v3 and v4:
+  in place of the proof flag. Zero tool tokens and empty full slots mark an
+  eligible opening before the list. The binding covers the session identity,
+  open block and metadata witnesses, and the tool-list digest once counted.
+  A mismatch drops the provisional evidence. A proven seal replaces it with
+  v3, and an unproven seal drops it. V4 adds at most 3,892 bytes to the base
+  roster. The counted prelude extension adds 32 payload bytes and at most
+  33 encoded bytes including the length prefix. Rollback floor for v3 and v4:
   0.1.282. Don't downgrade below 0.1.282. The Codex prelude fact is v1, or v2
   (v1 followed by one length-prefixed extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.
   Layout 2 carries the same open state followed by the 32-byte digest of the
-  counted tool-list row. It is written only with a pending v4 roster.
+  counted tool-list row. It is written only with a counted v4 roster.
+  Pre-floor readers would drop layout 2 as a later provisional extension.
+  When they check the roster tag, v4 already holds the file.
   A start a non-counting build began stays v1, sends today's breakdown and
   `counted_before_update`. A later layout's sealed extension is kept opaque, byte for byte,
   with its breakdown; a later provisional one is dropped. A Full read learns the stored

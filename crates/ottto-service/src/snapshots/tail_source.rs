@@ -912,18 +912,20 @@ impl Fact {
 
     fn put(self, acc: &SnapshotAccumulator, e: &mut Enc<'_>) -> Result<(), Refuse> {
         e.varint(self as u64)?;
-        let (version, binding) = match self {
-            Self::Workspace if acc.repository_binding.is_some() => {
-                (WORKSPACE_BINDING_VERSION, None)
-            }
+        let version = match self {
+            Self::Workspace if acc.repository_binding.is_some() => WORKSPACE_BINDING_VERSION,
             Self::OpeningSettings if acc.session_start.has_mcp_schemas() => {
-                (OPENING_MCP_SCHEMAS_VERSION, None)
+                OPENING_MCP_SCHEMAS_VERSION
             }
             Self::CodexPrelude if acc.session_start.has_sealed_codex_start() => {
-                (CODEX_PRELUDE_EXTENSION_VERSION, None)
+                CODEX_PRELUDE_EXTENSION_VERSION
             }
-            Self::McpServers => acc.session_start.mcp_roster_fact(),
-            _ => (FACT_VERSION, None),
+            Self::McpServers => {
+                let fact = acc.session_start.mcp_roster_fact();
+                e.varint(fact.version())?;
+                return acc.session_start.put_mcp_roster(e, fact);
+            }
+            _ => FACT_VERSION,
         };
         e.varint(version)?;
         match self {
@@ -951,7 +953,7 @@ impl Fact {
             }
             Self::OpeningSettings => acc.session_start.put_opening_fact(e),
             Self::AgentLabel => acc.codex_agent_label.put(e),
-            Self::McpServers => acc.session_start.put_mcp_roster(e, binding.as_ref()),
+            Self::McpServers => unreachable!("roster tag and body are written together"),
             Self::CodexPrelude => {
                 acc.session_start.put_codex_prelude_fact(e)?;
                 acc.session_start.put_sealed_codex_start(e)

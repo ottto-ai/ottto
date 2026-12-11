@@ -47,7 +47,8 @@ pub(crate) use mcp_roster::McpServerRow;
 pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
 pub(super) use mcp_roster::{
-    MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_OPEN_TOKENS_VERSION, MCP_SERVER_TOKENS_VERSION,
+    McpRosterFact, MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_OPEN_TOKENS_VERSION,
+    MCP_SERVER_TOKENS_VERSION,
 };
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
@@ -1381,6 +1382,7 @@ impl SessionStartState {
     pub(in crate::snapshots) fn note_codex_session_meta(&mut self, row: &Value) {
         if let Some(meta) = row.get("payload") {
             self.note_client_version(str_at(meta, "cli_version"));
+            self.fence_repeated_codex_tools_header(meta);
         }
         if self.frozen {
             return;
@@ -1958,7 +1960,7 @@ impl SessionStartState {
         device_salt: Option<&[u8; 32]>,
         counted_sizes: Option<[Option<u64>; 3]>,
     ) -> Option<SnapshotSessionStart> {
-        let mcp_full_tokens_bindable = self.mcp_roster_fact().0 == MCP_SERVER_FULL_TOKENS_VERSION;
+        let mcp_full_tokens_bindable = matches!(self.mcp_roster_fact(), McpRosterFact::V3(_));
         let matching_incomplete = self.file_matching_incomplete();
         let parts = if method == CODEX_PARTS_METHOD {
             self.codex_parts()

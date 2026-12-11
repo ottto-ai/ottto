@@ -109,16 +109,16 @@ impl OpeningTools {
 
     pub(super) fn put_count(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
         e.varint(self.messages)?;
-        e.varint(
-            self.tokens
-                .ok_or(Refuse::NonEmpty("OpeningTools.uncounted"))?,
-        )
+        // A counted list includes at least the first MCP namespace frame.
+        e.varint(self.tokens.unwrap_or(0))
     }
 
     pub(super) fn take_count(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
+        let messages = d.varint()?;
+        let tokens = d.varint()?;
         Ok(Self {
-            messages: d.varint()?,
-            tokens: Some(d.varint()?),
+            messages,
+            tokens: (tokens != 0).then_some(tokens),
         })
     }
 
@@ -261,6 +261,31 @@ impl Tool<'_> {
 }
 
 impl SessionStartState {
+    /// A repeated header can arrive on either side of a checkpoint. Its
+    /// opening metadata must agree before the provisional tools can prove.
+    pub(super) fn fence_repeated_codex_tools_header(&mut self, meta: &Value) {
+        let (Some(prelude), super::CodexStartTokens::Open(open), Some(roster)) =
+            (&self.codex_prelude, self.codex_tokens, &mut self.mcp_roster)
+        else {
+            return;
+        };
+        let repeated = str_at(meta, "id").or_else(|| str_at(meta, "session_id"));
+        let same_session = prelude
+            .session_id()
+            .zip(repeated)
+            .is_some_and(|(first, next)| {
+                crate::snapshots::resolve_codex_identity(first)
+                    == crate::snapshots::resolve_codex_identity(next)
+            });
+        if same_session
+            && (super::base_instructions(meta).map(super::codex_system_digest)
+                != open.metadata.map(|text| text.digest)
+                || crate::codex_prelude_footprint::declares_fork(meta) != prelude.prelude().is_fork)
+        {
+            roster.invalidate_codex_tools();
+        }
+    }
+
     /// One owned Codex line.
     #[cfg(test)]
     pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
