@@ -353,7 +353,22 @@ static FIXED_EMPTY_DIR_IN_USE: std::sync::atomic::AtomicBool =
 /// it at a time; drop removes anything the run left inside, so it stays empty.
 pub(crate) struct FixedEmptyDir {
     path: std::path::PathBuf,
+    id: DirId,
 }
+
+#[cfg(unix)]
+type DirId = (u64, u64);
+#[cfg(not(unix))]
+type DirId = ();
+
+#[cfg(unix)]
+fn dir_id(metadata: &std::fs::Metadata) -> DirId {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn dir_id(_: &std::fs::Metadata) -> DirId {}
 
 impl FixedEmptyDir {
     pub(crate) fn path(&self) -> &Path {
@@ -364,8 +379,13 @@ impl FixedEmptyDir {
 impl Drop for FixedEmptyDir {
     fn drop(&mut self) {
         // The folder was empty when this run took it, so whatever is inside
-        // now was written during the run. Links are removed, never followed.
-        if let Ok(entries) = std::fs::read_dir(&self.path) {
+        // now was written during the run. Only the same folder is emptied: a
+        // link or another folder put in its place is left alone. Links inside
+        // are removed, never followed.
+        let same = std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            !metadata.file_type().is_symlink() && metadata.is_dir() && dir_id(&metadata) == self.id
+        });
+        if let Some(entries) = same.then(|| std::fs::read_dir(&self.path).ok()).flatten() {
             for entry in entries.flatten() {
                 let child = entry.path();
                 let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -382,7 +402,7 @@ impl Drop for FixedEmptyDir {
 /// Takes `<support_dir>/claude-empty-cwd` for one run, creating it (owner-only)
 /// when missing. Refuses, and never changes or removes anything, when the path
 /// is a link, not a directory, not owned by this user or not empty, or while
-/// another run holds it.
+/// another run (or a child of one still being settled) holds it.
 pub(crate) fn fixed_empty_working_dir(
     support_dir: &Path,
 ) -> Result<FixedEmptyDir, FixedEmptyDirRefusal> {
@@ -394,14 +414,16 @@ pub(crate) fn fixed_empty_working_dir(
         return Err(FixedEmptyDirRefusal::InUse);
     }
     let path = support_dir.join(FIXED_EMPTY_DIR_NAME);
-    let checked = check_fixed_empty_dir(&path);
-    if checked.is_err() {
-        FIXED_EMPTY_DIR_IN_USE.store(false, Ordering::Release);
+    match check_fixed_empty_dir(&path) {
+        Ok(id) => Ok(FixedEmptyDir { path, id }),
+        Err(refusal) => {
+            FIXED_EMPTY_DIR_IN_USE.store(false, Ordering::Release);
+            Err(refusal)
+        }
     }
-    checked.map(|()| FixedEmptyDir { path })
 }
 
-fn check_fixed_empty_dir(path: &Path) -> Result<(), FixedEmptyDirRefusal> {
+fn check_fixed_empty_dir(path: &Path) -> Result<DirId, FixedEmptyDirRefusal> {
     match create_owner_only_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -417,20 +439,24 @@ fn check_fixed_empty_dir(path: &Path) -> Result<(), FixedEmptyDirRefusal> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(FixedEmptyDirRefusal::NotOwned);
-        }
-        if metadata.mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
         }
     }
     let mut entries = std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
     if entries.next().is_some() {
         return Err(FixedEmptyDirRefusal::NotEmpty);
     }
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        }
+    }
+    Ok(dir_id(&metadata))
 }
 
 /// Ownership for the Unix MCP/context probes only. Verify retains its existing
@@ -501,6 +527,8 @@ pub(crate) mod probe {
         child: Child,
         stdin: Option<File>,
         stdout: Option<File>,
+        /// Dropped only with the packet, after the child has settled.
+        _held: Option<Box<dyn std::any::Any + Send>>,
     }
 
     enum Event {
@@ -738,9 +766,16 @@ pub(crate) mod probe {
                     child,
                     stdin,
                     stdout: Some(stdout),
+                    _held: None,
                 }),
                 reservation,
             })
+        }
+
+        /// Keeps `value` until the child has settled, also when its cleanup
+        /// worker settles it after the caller returned.
+        pub(crate) fn hold_until_settled(&mut self, value: Box<dyn std::any::Any + Send>) {
+            self.packet.as_mut().expect("owned probe")._held = Some(value);
         }
 
         pub(crate) fn stdin_stdout(&mut self) -> (&mut File, &mut File) {

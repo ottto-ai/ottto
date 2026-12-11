@@ -74,7 +74,12 @@ fn probe_context(fixture: &ProbeFixture, timeout: Duration) -> Result<String> {
     let mut command = fixture.command();
     let root = &fixture.fake.root;
     configure_claude_context_command(&mut command, root, root, false);
-    capture_claude_context(command, &ottto_core::ClaudeConfigDirSlot::Default, timeout)
+    capture_claude_context(
+        command,
+        &ottto_core::ClaudeConfigDirSlot::Default,
+        timeout,
+        Box::new(()),
+    )
 }
 
 #[test]
@@ -112,7 +117,8 @@ fn probe_context_drains_large_complete_output_and_preserves_modes() {
             capture_claude_context(
                 command,
                 &ottto_core::ClaudeConfigDirSlot::Default,
-                Duration::from_secs(3)
+                Duration::from_secs(3),
+                Box::new(()),
             )
             .unwrap(),
             payload
@@ -203,6 +209,38 @@ fn probe_context_held_writers_cannot_hold_active_deadline() {
         }
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
     }
+}
+
+/// A child left running past the deadline keeps what the run holds (its
+/// working folder) until it settles, not just until the caller returns.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn probe_context_hold_outlives_a_child_left_running() {
+    struct Flag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let fixture = ProbeFixture::new("probe-context-hold", "protected", &[], 0);
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut command = fixture.command();
+    let root = &fixture.fake.root;
+    configure_claude_context_command(&mut command, root, root, false);
+    assert!(capture_claude_context(
+        command,
+        &ottto_core::ClaudeConfigDirSlot::Default,
+        Duration::from_millis(500),
+        Box::new(Flag(Arc::clone(&dropped))),
+    )
+    .is_err());
+    fixture.wait_started();
+    assert!(ProbeFixture::alive(fixture.pid("direct")));
+    assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    fixture.release();
+    fixture.wait_settled();
+    fixture.wait_until(|| dropped.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 use crate::test_scratch;
@@ -571,9 +609,18 @@ fn context_read_refuses_an_unsafe_fixed_folder_without_starting() {
     );
     fs::remove_dir_all(fixed.join(".claude")).unwrap();
 
+    // Held by another run (or its child still settling): retried like a
+    // quiet-window refusal, not a folder refusal.
     let held = crate::claude_spawn_gate::fixed_empty_working_dir(&support).unwrap();
-    refusal("in_use");
+    let error = run_claude_context(&workspace, &fake_spawn_env(), false, &support)
+        .expect_err("held elsewhere");
+    assert!(error.downcast_ref::<ClaudeContextRefused>().is_some());
+    assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
     drop(held);
+
+    // A relative workspace would name a folder inside the empty folder.
+    assert!(run_claude_context(Path::new("."), &fake_spawn_env(), false, &support).is_err());
+    assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
 
     // Once the folder is usable again the next run starts.
     run_claude_context(&workspace, &fake_spawn_env(), false, &support).unwrap();

@@ -1003,9 +1003,10 @@ Claude Code's folder-trust prompt, so the folder's own settings (hooks, helper c
 environment, `.mcp.json`) would run unattended. The `/context` footprint read
 (`context_footprint`) starts in one fixed, empty, owner-only folder,
 `<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time,
-refused when it is a link, not a directory, not this user's or not empty, emptied after each
-run), passes the workspace with `--add-dir`, turns hooks off with `--settings`, and sets
-`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count.
+refused when it is a link, not a directory, not this user's or not empty, emptied once each
+run's Claude process settles), passes the (absolute) workspace with `--add-dir`, turns hooks
+off with `--settings`, and sets `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the
+workspace's CLAUDE.md files still count.
 Its captures carry `counter_source` `claude_code_context_add_dir_v1`.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops

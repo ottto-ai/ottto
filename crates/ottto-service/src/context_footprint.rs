@@ -718,14 +718,30 @@ fn run_claude_context(
     include_mcp_servers: bool,
     support_dir: &Path,
 ) -> Result<String> {
+    // Claude Code resolves `--add-dir` against its own working folder, which
+    // is not the workspace: only an absolute workspace names the same folder.
+    if !workspace.is_absolute() {
+        return Err(anyhow!(
+            "Claude Code /context workspace path is not absolute"
+        ));
+    }
     // Quiet window: never start Claude Code from 15 minutes before the
     // default login's access expiry until the refresher confirmed a new one.
     let login = ottto_core::ClaudeConfigDirSlot::Default;
     crate::claude_spawn_gate::check_short_claude_run(&login)
         .map_err(|refusal| anyhow::Error::new(ClaudeContextRefused(refusal)))?;
-    // Held until the run settles; dropping it empties the folder again.
-    let probe_dir = crate::claude_spawn_gate::fixed_empty_working_dir(support_dir)
-        .map_err(|refusal| anyhow::Error::new(ClaudeContextFolderRefused(refusal)))?;
+    // Held until the run's child settles; dropping it empties the folder again.
+    let probe_dir = match crate::claude_spawn_gate::fixed_empty_working_dir(support_dir) {
+        Ok(probe_dir) => probe_dir,
+        // An earlier run's child is still being settled: retry like a refusal.
+        #[cfg(unix)]
+        Err(crate::claude_spawn_gate::FixedEmptyDirRefusal::InUse) => {
+            return Err(anyhow::Error::new(ClaudeContextRefused(
+                crate::claude_spawn_gate::ClaudeSpawnRefusal::CleanupPending,
+            )));
+        }
+        Err(refusal) => return Err(anyhow::Error::new(ClaudeContextFolderRefused(refusal))),
+    };
     let mut command = env.claude_command()?;
     crate::claude_spawn_gate::pin_claude_login(&mut command, &login);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
@@ -738,7 +754,7 @@ fn run_claude_context(
     #[cfg(unix)]
     {
         let started = Instant::now();
-        let result = capture_claude_context(command, &login, command_timeout);
+        let result = capture_claude_context(command, &login, command_timeout, Box::new(probe_dir));
         record_claude_context_run(&result, &login, started);
         result
     }
@@ -811,6 +827,7 @@ fn capture_claude_context(
     command: Command,
     login: &ottto_core::ClaudeConfigDirSlot,
     timeout: Duration,
+    hold: Box<dyn std::any::Any + Send>,
 ) -> Result<String> {
     use crate::claude_spawn_gate::probe::{check_deadline, ChildProbe, Origin, Reader, StartError};
     use std::io::Read;
@@ -827,6 +844,9 @@ fn capture_claude_context(
                 )),
             }
         })?;
+    // A child left running past the deadline keeps its working folder until
+    // it settles; the folder is emptied only then.
+    child.hold_until_settled(hold);
     // Accepted output remains complete and uncapped. Drain concurrently with
     // execution; only the cleanup owner's discard scratch has a fixed size.
     let mut bytes = Vec::new();
