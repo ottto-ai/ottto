@@ -182,6 +182,11 @@ impl OwnedSourceScan {
         }
     }
 
+    /// The working index, as prepare armed it before the first step.
+    pub(crate) fn index_for_test(&self) -> &ScanIndex {
+        &self.index
+    }
+
     pub(crate) fn trace_projection(&self) -> Value {
         json!({
             "active_key": self.active_file.as_ref()
@@ -320,5 +325,13 @@ impl ScanIndex {
         json!({"holds":holds,"owed":owed,"pending":pending,"debt":debt,
             "copy_wait":copy_wait,
             "content_twins":self.claude_request_census.records().filter(|(_, r)| r.is_twin()).count()})
+    }
+
+    /// The armed refusal cooldowns: (fingerprint, body witness, input change only).
+    pub(crate) fn reason_reoffer_cooldowns_for_test(&self) -> Vec<(String, String, bool)> {
+        let cooldowns = self.reason_reoffer_cooldowns.iter();
+        cooldowns
+            .map(|(fp, c)| (fp.clone(), c.body_witness.clone(), c.input_change_only))
+            .collect()
     }
 }

@@ -7,6 +7,7 @@
 //! Encoding refuses no record for policy: labels are data, filtered only at
 //! upload. Stored state that is missing or inconsistent is a reconstruction
 //! cause the caller counts, never a default-empty success.
+use super::sources::with_codec;
 use super::state_v2::{Collection, CollectionMeta, Shape as PageShape};
 use super::*;
 use crate::context_footprint::RepositoryIdentity;
@@ -28,27 +29,6 @@ pub(in crate::snapshots) fn claude_head_session(
     claude::Claude::decode_head(revision, head, &mut acc)?;
     Ok(acc.source_session_id)
 }
-/// Codec admission for every Tail source: `$s` names its codec type inside
-/// `$arm`. Storage admission still uses the index path and stored binding.
-macro_rules! with_codec {
-    ($source:expr_2021, $s:ident => $arm:expr_2021) => {
-        match $source {
-            SnapshotSource::ClaudeCode => {
-                type $s = claude::Claude;
-                $arm
-            }
-            SnapshotSource::Codex => {
-                type $s = codex::Codex;
-                $arm
-            }
-            SnapshotSource::Pi => {
-                type $s = pi::Pi;
-                $arm
-            }
-        }
-    };
-}
-
 /// The reduction revision `source`'s codec writes.
 pub(in crate::snapshots) fn reduction_revision(source: SnapshotSource) -> u32 {
     with_codec!(source, S => S::REDUCTION_REVISION)
@@ -434,10 +414,11 @@ crate::durable_tail_codec::durable_struct!(DurableCertificate {
 
 /// One source's Tail codec. Generic code iterates `collections()`, never a
 /// fixed list.
-pub(in crate::snapshots) trait TailSource {
+pub(in crate::snapshots) trait TailSource: NativeLines {
     const SOURCE: SnapshotSource;
-    /// Bumped only when the meaning of the parse-time reduction changes.
-    const REDUCTION_REVISION: u32;
+    /// Bumped only when the meaning of the parse-time reduction changes: the
+    /// source's line rules carry the literal.
+    const REDUCTION_REVISION: u32 = <Self as NativeLines>::REVISION;
     /// The oldest revision `decode_head` still reads; a codec that accepts an
     /// older one decodes its layout explicitly.
     const OLDEST_DECODED_REVISION: u32 = Self::REDUCTION_REVISION;

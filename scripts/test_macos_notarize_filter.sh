@@ -43,6 +43,13 @@ exit 0
 SH
 chmod +x "$FAKE_BIN/spctl"
 
+cat > "$FAKE_BIN/syspolicy_check" <<'SH'
+#!/usr/bin/env sh
+printf 'syspolicy_check %s\n' "$*" >> "$OTTTO_NOTARIZE_TEST_LOG"
+exit "${OTTTO_NOTARIZE_TEST_SYSPOLICY_STATUS:-0}"
+SH
+chmod +x "$FAKE_BIN/syspolicy_check"
+
 cat > "$FAKE_BIN/ditto" <<'SH'
 #!/usr/bin/env sh
 printf 'ditto %s\n' "$*" >> "$OTTTO_NOTARIZE_TEST_LOG"
@@ -480,6 +487,13 @@ if ! grep -q "spctl --assess --type execute .*Ottto.app$" "$VALIDATE_ONLY_LOG"; 
   echo "Expected app Gatekeeper assessment to use execute policy" >&2
   exit 1
 fi
+# [behaviour] The stapled app passes the launch-time checks (embedded profile
+# included) before it is marked notarized; helpers are not app bundles.
+if ! grep -q "syspolicy_check distribution .*Ottto.app$" "$VALIDATE_ONLY_LOG" ||
+  grep -q "syspolicy_check distribution .*ottto$" "$VALIDATE_ONLY_LOG"; then
+  echo "Expected syspolicy_check distribution on the app only" >&2
+  exit 1
+fi
 if [[ "$(jq -r '.artifacts[0].notarized' "$VALIDATE_ONLY_MANIFEST")" != "true" ]]; then
   echo "Expected validate-only app artifact to be marked notarized" >&2
   exit 1
@@ -535,6 +549,74 @@ if OTTTO_NOTARIZE_TEST_LOG="$GATE_LOG" \
   echo "Expected notarize to refuse a privacy policy without a marker list" >&2
   exit 1
 fi
+# [behaviour] An app macOS would refuse to launch (for example a provisioning
+# profile it rejects) stops notarization before the manifest says notarized.
+REFUSED_MANIFEST="$TMP_DIR/syspolicy-refused-manifest.json"
+write_manifest "$REFUSED_MANIFEST"
+if OTTTO_NOTARIZE_TEST_LOG="$TMP_DIR/syspolicy-refused.log" \
+  OTTTO_NOTARIZE_TEST_SYSPOLICY_STATUS=1 \
+  PATH="$FAKE_BIN:$PATH" \
+  "$NOTARIZE" \
+    --manifest "$REFUSED_MANIFEST" \
+    --artifact-name Ottto.app \
+    --validate-only >"$TMP_DIR/syspolicy-refused.out" 2>&1; then
+  echo "Expected a syspolicy_check distribution refusal to fail notarization" >&2
+  exit 1
+fi
+grep -Fq "syspolicy_check distribution refused Ottto.app" "$TMP_DIR/syspolicy-refused.out" || {
+  echo "Notarization did not report the syspolicy_check refusal: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
+  exit 1
+}
+# [behaviour] The refusal is the last typed status line, after the checks that
+# passed, so a quiet release step still names the check that failed.
+if [[ "$(grep '^check: ' "$TMP_DIR/syspolicy-refused.out")" != "check: name=signature-verifies result=pass detail=macos_app
+check: name=stapler-staple result=pass detail=disk-image
+check: name=stapler-validate result=pass detail=disk-image
+check: name=stapler-staple result=pass detail=app-final
+check: name=stapler-validate result=pass detail=app-final
+check: name=gatekeeper-assessment result=pass detail=macos_app
+check: name=syspolicy-distribution result=fail
+check: name=notary-phase result=fail reason=assessment" ]]; then
+  echo "Notarization did not report its checks as status lines: $(cat "$TMP_DIR/syspolicy-refused.out")" >&2
+  exit 1
+fi
+if [[ "$(jq -r '.artifacts[0].notarized' "$REFUSED_MANIFEST")" != "false" ]]; then
+  echo "A refused app must not be marked notarized" >&2
+  exit 1
+fi
+# [behaviour] An option without its value is a usage error that fails, also
+# under the system bash with the helper's exit trap in place.
+for system_bash in /bin/bash bash; do
+  if "$system_bash" "$NOTARIZE" --manifest >/dev/null 2>&1 ||
+    "$system_bash" "$NOTARIZE" --manifest "$REFUSED_MANIFEST" --artifact-name >/dev/null 2>&1 ||
+    "$system_bash" "$NOTARIZE" --manifest "$REFUSED_MANIFEST" --artifact-kind "" >/dev/null 2>&1; then
+    echo "Expected notarize to refuse an option without a value ($system_bash)" >&2
+    exit 1
+  fi
+done
+# [behaviour] A status line carries a fixed label for the artifact kind. A
+# manifest's own kind is data and never reaches the log, even when it would
+# pass as a plain token.
+OTHER_KIND_MANIFEST="$TMP_DIR/other-kind-manifest.json"
+write_manifest "$OTHER_KIND_MANIFEST"
+jq '.artifacts[1].kind = "release-host-01"' "$OTHER_KIND_MANIFEST" > "$OTHER_KIND_MANIFEST.next"
+mv "$OTHER_KIND_MANIFEST.next" "$OTHER_KIND_MANIFEST"
+OTTTO_NOTARIZE_TEST_LOG="$TMP_DIR/other-kind.log" \
+  PATH="$FAKE_BIN:$PATH" \
+  "$NOTARIZE" \
+    --manifest "$OTHER_KIND_MANIFEST" \
+    --artifact-name ottto \
+    --validate-only >"$TMP_DIR/other-kind.out" 2>&1 || {
+    echo "Expected validate-only to accept the fixture helper: $(cat "$TMP_DIR/other-kind.out")" >&2
+    exit 1
+  }
+if [[ "$(grep '^check: ' "$TMP_DIR/other-kind.out")" != "check: name=signature-verifies result=pass detail=other
+check: name=gatekeeper-assessment result=pass detail=other" ]] ||
+  grep -Fq "release-host-01" "$TMP_DIR/other-kind.out"; then
+  echo "A status line must not print a manifest's own kind: $(cat "$TMP_DIR/other-kind.out")" >&2
+  exit 1
+fi
+
 chflags -R nouchg "$GATE_WORK" 2>/dev/null || true
 
 echo "macos_notarize artifact filter tests passed"

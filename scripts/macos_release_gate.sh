@@ -4,6 +4,28 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/macos_release_paths.sh
 source "$SCRIPT_DIR/macos_release_paths.sh"
+# shellcheck source=scripts/macos_companion_entitlements.sh
+source "$SCRIPT_DIR/macos_companion_entitlements.sh"
+# A gate that stops before its checks finish (a missing input, a manifest it
+# cannot read) says so in one status line; the counted failures report
+# themselves at the end.
+GATE_REPORTED=false
+# Set right before each successful exit of this script.
+GATE_DONE=false
+gate_report_exit() {
+  local rc=$?
+  # bash 3.2 reports 0 here when an expansion error (an unset variable, say)
+  # ends the script while an EXIT trap is set. A gate that did not reach one
+  # of its own successful exits has failed, whatever that status says.
+  if [[ "$rc" -eq 0 && "$GATE_DONE" != "true" ]]; then
+    ottto_release_status release-gate fail stopped-early
+    exit 1
+  fi
+  if [[ "$rc" -ne 0 && "$GATE_REPORTED" != "true" ]]; then
+    ottto_release_status release-gate fail stopped-early
+  fi
+}
+trap gate_report_exit EXIT
 
 MANIFEST=""
 
@@ -24,11 +46,13 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --manifest)
+      ottto_release_option_value "$@"
       MANIFEST="${2:?--manifest requires a value}"
       shift 2
       ;;
     -h|--help)
       usage
+      GATE_DONE=true
       exit 0
       ;;
     *)
@@ -358,15 +382,15 @@ if [[ "$artifact_count" -lt 1 ]]; then
   exit 1
 fi
 
+# The manifest is read into variables before each loop: a jq that fails
+# inside a process substitution would end the loop early without failing the
+# gate, leaving artifacts unchecked.
+artifact_paths="$(jq -r '.artifacts[] | .path' "$MANIFEST")"
+subject_lines="$(printf '%s\n' "$artifact_paths" "release-manifest.json" "$sbom_path" | sort -u)"
 required_subjects=()
 while IFS= read -r subject; do
   required_subjects+=("$subject")
-done < <(
-  {
-    jq -r '.artifacts[] | .path' "$MANIFEST"
-    printf '%s\n' "release-manifest.json" "$sbom_path"
-  } | sort -u
-)
+done <<<"$subject_lines"
 for subject in "${required_subjects[@]}"; do
   if ! jq -e --arg subject "$subject" '.supply_chain.slsa_build.subjects | index($subject) != null' "$MANIFEST" >/dev/null; then
     echo "Release manifest SLSA subjects are missing: $subject" >&2
@@ -385,7 +409,10 @@ if [[ "$CHANNEL" == "stable" ]]; then
 fi
 
 failures=0
+artifact_lines="$(jq -c '.artifacts[]' "$MANIFEST")"
+checked_artifacts=0
 while IFS= read -r artifact; do
+  checked_artifacts=$((checked_artifacts + 1))
   name="$(jq -r '.name' <<<"$artifact")"
   kind="$(jq -r '.kind' <<<"$artifact")"
   platform="$(jq -r '.platform' <<<"$artifact")"
@@ -463,11 +490,33 @@ while IFS= read -r artifact; do
       if command -v codesign >/dev/null 2>&1; then
         if ! codesign --verify --deep --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
           echo "macOS app bundle signing/sealing verification failed for $name" >&2
+          ottto_release_status app-seal-verifies fail
           failures=$((failures + 1))
+        else
+          ottto_release_status app-seal-verifies pass
         fi
       elif [[ "$CHANNEL" == "stable" ]]; then
         echo "codesign is required to validate stable macOS app bundles: $name" >&2
+        ottto_release_status app-seal-verifies fail tool-missing
         failures=$((failures + 1))
+      fi
+      # A stable app is Developer ID signed: the release entitlements, an
+      # embedded profile that authorizes them and lists the signing
+      # certificate, and helpers without entitlements. Otherwise the app would
+      # not launch, and an app that does not launch cannot update itself.
+      if [[ "$CHANNEL" == "stable" ]]; then
+        if ! command -v codesign >/dev/null 2>&1 || ! command -v security >/dev/null 2>&1; then
+          echo "codesign and security are required to check the stable app's provisioning profile: $name" >&2
+          ottto_release_status companion-release-signing fail tool-missing
+          failures=$((failures + 1))
+        elif ! ottto_macos_check_signed_companion_release "$verification_path"; then
+          # The function's own status lines name the check that failed.
+          echo "Stable macOS app failed the Companion release signing check: $name" >&2
+          ottto_release_status companion-release-signing fail
+          failures=$((failures + 1))
+        else
+          ottto_release_status companion-release-signing pass
+        fi
       fi
       # One Ottto per Mac and the app wins: a second, headless Homebrew
       # install must hand over to this app, never take its service over.
@@ -477,13 +526,17 @@ while IFS= read -r artifact; do
         step_aside_helper="$verification_path/Contents/Helpers/ottto-service"
         if [[ ! -x "$step_aside_helper" ]]; then
           echo "macOS app bundle has no bundled ottto-service: $name" >&2
+          ottto_release_status service-handoff fail helper-missing
           failures=$((failures + 1))
         else
           step_aside="$("$step_aside_helper" service step-aside-check --app "$verification_path" --json 2>/dev/null | jq -r '.decision' 2>/dev/null || true)"
           no_app="$("$step_aside_helper" service step-aside-check --app "$verification_path.absent" --json 2>/dev/null | jq -r '.decision' 2>/dev/null || true)"
           if [[ "$step_aside" != "step_aside" || "$no_app" != "serve" ]]; then
             echo "A headless Homebrew install would not hand over to this app (with app: ${step_aside:-none}, without: ${no_app:-none}): $name" >&2
+            ottto_release_status service-handoff fail
             failures=$((failures + 1))
+          else
+            ottto_release_status service-handoff pass
           fi
         fi
       fi
@@ -514,21 +567,37 @@ while IFS= read -r artifact; do
     if command -v codesign >/dev/null 2>&1; then
       if ! codesign --verify --strict --verbose=2 "$verification_path" >/dev/null 2>&1; then
         echo "codesign verification failed for $name" >&2
+        ottto_release_status signature-verifies fail "" "$(ottto_release_artifact_label "$kind")"
         failures=$((failures + 1))
+      else
+        ottto_release_status signature-verifies pass "" "$(ottto_release_artifact_label "$kind")"
       fi
     fi
     if [[ "$CHANNEL" == "stable" ]] && command -v spctl >/dev/null 2>&1; then
       if ! spctl --assess --type "$(gatekeeper_assessment_type "$kind")" --verbose "$verification_path" >/dev/null 2>&1; then
         echo "Gatekeeper assessment failed for $name" >&2
+        ottto_release_status gatekeeper-assessment fail "" "$(ottto_release_artifact_label "$kind")"
         failures=$((failures + 1))
+      else
+        ottto_release_status gatekeeper-assessment pass "" "$(ottto_release_artifact_label "$kind")"
       fi
     fi
   fi
-done < <(jq -c '.artifacts[]' "$MANIFEST")
+done <<<"$artifact_lines"
+if [[ "$checked_artifacts" -ne "$artifact_count" ]]; then
+  echo "Release gate checked $checked_artifacts of $artifact_count artifacts" >&2
+  ottto_release_status artifacts-checked fail
+  failures=$((failures + 1))
+fi
 
 if [[ "$failures" -gt 0 ]]; then
   echo "Release gate failed with $failures issue(s)." >&2
+  # The count is the number of gate issues. The gate's manifest and evidence
+  # checks have no status line of their own.
+  ottto_release_status release-gate fail "" "failures-$failures"
+  GATE_REPORTED=true
   exit 1
 fi
 
 echo "Release gate passed for $CHANNEL manifest: $MANIFEST"
+GATE_DONE=true

@@ -198,6 +198,7 @@ pub(in crate::snapshots) fn codex_cache_request(
     })
 }
 
+#[cfg(test)]
 pub(in crate::snapshots) fn apply_codex_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
     apply_codex_line_with_raw(value, accumulator, None);
 }

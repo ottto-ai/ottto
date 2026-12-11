@@ -808,3 +808,89 @@ impl crate::heap_layout_bound::HeapLayoutBound for PiLedger {
     }
 }
 crate::heap_layout_bound::fields!(PiFork; header_nanos);
+
+/// The Pi source: a marker type, never a value.
+pub(in crate::snapshots) enum Pi {}
+
+mod native_lines {
+    use super::Pi;
+    use crate::snapshots::{
+        apply_pi_line, claude_request_census, pi_message_usage, pi_usage_event, pi_usage_value,
+        CodexTitleMetadata, FinishCapture, FinishFacts, FinishInputs, NativeLines,
+        SnapshotAccumulator, UsageEvidence, UsageShape,
+    };
+    use serde_json::Value;
+    use std::fs::File;
+    use std::path::Path;
+
+    impl Pi {
+        pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
+            let dropped = pi_usage_event(value)
+                && pi_usage_value(value).is_some()
+                && pi_message_usage(value).is_none();
+            let positive = pi_usage_event(value)
+                && pi_message_usage(value)
+                    .map(|usage| !usage.is_zero())
+                    .unwrap_or(false);
+            UsageShape { dropped, positive }
+        }
+    }
+
+    impl NativeLines for Pi {
+        const REVISION: u32 = 1;
+
+        fn prepare_open(
+            _acc: &mut SnapshotAccumulator,
+            _held: &File,
+            _path: &Path,
+            _title: Option<&CodexTitleMetadata>,
+        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
+            Ok(None)
+        }
+
+        /// A fork's copied usage line is no evidence of this file's usage.
+        fn apply_line(
+            value: &Value,
+            _raw: &str,
+            acc: &mut SnapshotAccumulator,
+            evidence: &mut UsageEvidence<'_>,
+        ) {
+            if !(pi_usage_event(value) && acc.seen_pi_usage_keys.is_fork_copy(value)) {
+                evidence.observe(value, Self::usage_shape(value));
+            }
+            apply_pi_line(value, acc);
+        }
+
+        fn finish_facts(
+            acc: &mut SnapshotAccumulator,
+            mut input: FinishInputs<'_>,
+        ) -> (FinishFacts, FinishCapture) {
+            acc.apply_first_prompt_fallback();
+            let conflicts = acc
+                .seen_pi_usage_keys
+                .usage_keys()
+                .values()
+                .filter(|state| state.has_cross_shape_conflict())
+                .count();
+            let ownership_incomplete = usize::from(conflicts > 0);
+            *input.recognized_usage_drop_count += conflicts;
+            let recognized_usage_drop_count = input.add_final_drops(acc);
+            let capture = input.capture_common(acc);
+            // A fully read Pi fork whose positive usage was all copied must
+            // publish zero too: an earlier accepted revision can be inflated.
+            let (has_parent, header_nanos) = acc.seen_pi_usage_keys.fork_parts();
+            let pi_allow_zero = has_parent
+                && header_nanos.is_some()
+                && input.report.complete()
+                && recognized_usage_drop_count == 0
+                && acc.dropped_usage_record_count == 0
+                && !input.positive_usage_evidence;
+            let facts = FinishFacts {
+                ownership_incomplete,
+                inherited_empty: false,
+                pi_allow_zero,
+            };
+            (facts, capture)
+        }
+    }
+}

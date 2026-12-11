@@ -1159,7 +1159,10 @@ use scan::lines::parser::{
 pub use scan::lines::parser::{
     parse_claude_code_jsonl_file, parse_codex_jsonl_file, parse_pi_jsonl_file,
 };
-use scan::lines::parser::{FinishRequest, OwnedJsonlParser, ParsedJsonlFile, PreFinalization};
+use scan::lines::parser::{
+    FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines, OwnedJsonlParser,
+    ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
+};
 
 pub(crate) use scan::lines::parser::release_line_buffer;
 use scan::lines::parser::{read_bounded_jsonl_lines, BoundedJsonlReader, JsonlReadReport};
@@ -1241,9 +1244,11 @@ pub(crate) use usage::cache_observations::upload::{
     cache_state_from_echo, cache_state_from_patch, prepare_cache_observations,
 };
 
+#[cfg(test)]
+use sources::codex::line::apply_codex_line;
 use sources::codex::line::{
-    apply_codex_line, codex_extract_quota_window_selectors, codex_first_user_prompt,
-    codex_plan_window_bucket, codex_transcript_title,
+    codex_extract_quota_window_selectors, codex_first_user_prompt, codex_plan_window_bucket,
+    codex_transcript_title,
 };
 
 pub(crate) use sources::claude::line::session_artifact_accepted;
@@ -2000,7 +2005,7 @@ pub(crate) mod cache_adapter_tests {
 
 crate::heap_layout_bound::fields!(crate::context_footprint::RepositoryIdentity; repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind);
 
-impl crate::heap_layout_bound::HeapLayoutBound for fn(&Value, &mut SnapshotAccumulator) {
+impl crate::heap_layout_bound::HeapLayoutBound for LineFn {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {
         c.add(0)
     }
