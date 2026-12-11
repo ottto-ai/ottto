@@ -1585,8 +1585,6 @@ use session_facts::display_title::{
 
 mod scan;
 
-/// A workspace's repository identity through the snapshot path's bounded
-/// cache (labels on), for the memory inventory's store binding.
 pub(crate) use sources::claude::desktop_titles::claude_desktop_folder_owner;
 
 /// The workspace hash a session run stores for `cwd`.
@@ -1597,6 +1595,8 @@ pub(crate) fn session_workspace_hash_for_test(cwd: &str) -> Option<String> {
     accumulator.workspace_hash
 }
 
+/// A workspace's repository identity through the snapshot path's bounded
+/// cache (labels on), for the memory inventory's store binding.
 pub(crate) fn repository_identity_cached(
     workspace: &Path,
 ) -> crate::context_footprint::RepositoryIdentity {

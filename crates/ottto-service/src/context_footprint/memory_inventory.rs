@@ -177,11 +177,9 @@ pub(super) struct Outcome {
 }
 
 impl Outcome {
-    /// A pass that ended before the task part ran ends that part too.
     fn status(status: &'static str) -> Self {
         Self {
             status,
-            tasks: TasksOutcome::status(status),
             ..Self::default()
         }
     }
@@ -241,9 +239,8 @@ fn run(
         managed_settings,
         &mut tasks,
     );
-    if let Some(tasks) = tasks {
-        outcome.tasks = tasks;
-    }
+    // A pass that ended before the task part ran ends that part too.
+    outcome.tasks = tasks.unwrap_or_else(|| TasksOutcome::status(outcome.status));
     outcome
 }
 
@@ -259,8 +256,11 @@ fn pass_steps(
     tasks: &mut Option<TasksOutcome>,
 ) -> Outcome {
     let memory_on = pass.hint.agent_memory_inventory_contract.as_deref() == Some(SCHEMA);
-    let tasks_on =
-        pass.hint.scheduled_task_inventory_contract.as_deref() == Some(scheduled_tasks::SCHEMA);
+    // The org's harvest opt-out, as the hint sends it, also ends the task
+    // part (the memory part keeps its own gate).
+    let tasks_on = pass.hint.scheduled_task_inventory_contract.as_deref()
+        == Some(scheduled_tasks::SCHEMA)
+        && pass.hint.mcp_inventory_harvest_enabled;
     if !memory_on && !tasks_on {
         return Outcome::status("contract_off");
     }
@@ -292,8 +292,12 @@ fn pass_steps(
     // harvest into a scan and upload. Checked and saved in the source
     // erasure turn, so removing the Claude source never leaves a record and
     // a pass stopped by uninstall never recreates the folder. The salt
-    // (created once, never sent; memory only) is read in the same turn for
-    // that reason.
+    // (created once, never sent; memory only) is read in a turn for that
+    // reason: this one, or after the task part when both contracts are on.
+    let load_salt = || {
+        crate::context_file_counts::load_or_create_salt(pass.support_dir)
+            .map(|local| store_salt(&local))
+    };
     let mut salt = None;
     let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
         if let Some(status) = stopped() {
@@ -310,9 +314,8 @@ fn pass_steps(
         if !record.save(&record_path) {
             return Some("record_unwritable");
         }
-        if memory_on {
-            salt = crate::context_file_counts::load_or_create_salt(pass.support_dir)
-                .map(|local| store_salt(&local));
+        if memory_on && !tasks_on {
+            salt = load_salt();
         }
         None
     });
@@ -334,6 +337,18 @@ fn pass_steps(
     });
     if !memory_on {
         return Outcome::status("contract_off");
+    }
+    if tasks_on {
+        let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
+            if let Some(status) = stopped() {
+                return Some(status);
+            }
+            salt = load_salt();
+            None
+        });
+        if let Some(status) = refused {
+            return Outcome::status(status);
+        }
     }
     let Some(salt) = salt else {
         return Outcome::status("salt_unavailable");

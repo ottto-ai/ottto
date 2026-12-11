@@ -37,7 +37,12 @@ const CWD: &str = "/Users/example/example-repo";
 const T0_SECS: u64 = 1_800_000_000;
 
 fn tasks_hint(contract: Option<&str>, names: bool) -> ActivityHintResponse {
-    decode_activity_hint(json!({
+    hint_with(contract, names, json!({}))
+}
+
+/// [`tasks_hint`] with the `extra` hint keys set.
+fn hint_with(contract: Option<&str>, names: bool, extra: Value) -> ActivityHintResponse {
+    let mut hint = json!({
         "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
@@ -47,8 +52,11 @@ fn tasks_hint(contract: Option<&str>, names: bool) -> ActivityHintResponse {
         "session_attribution_hmac_key": URL_SAFE_NO_PAD.encode(KEY),
         "session_attribution_hmac_key_version": "hmac-sha256:v1",
         "scheduled_task_inventory_contract": contract,
-    }))
-    .unwrap()
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        hint[key] = value.clone();
+    }
+    decode_activity_hint(hint).unwrap()
 }
 
 /// `<home>/Library/Application Support/<folder>/<tree>/<account>/<org>/`.
@@ -292,6 +300,34 @@ fn a_task_folder_hashes_like_a_run_in_it() {
     );
 }
 
+/// Where a task pass posts: a stub receiver answering with a status line
+/// and body, an address nothing listens on, or nowhere (any upload panics).
+enum Receiver {
+    Answer(&'static str, &'static str),
+    Closed,
+    Nowhere,
+}
+
+/// The hooks and inputs a task pass test varies.
+struct TaskHooks<'a> {
+    identity: &'a str,
+    during_mint: &'a dyn Fn(),
+    during_upload: Box<dyn FnOnce() + Send>,
+    /// The memory registry; unset, the memory part must not run.
+    roots: Option<fn() -> Result<Vec<RootSpec>>>,
+}
+
+impl Default for TaskHooks<'_> {
+    fn default() -> Self {
+        Self {
+            identity: "synthetic-destination",
+            during_mint: &nothing,
+            during_upload: Box::new(nothing),
+            roots: None,
+        }
+    }
+}
+
 /// One arm pass with only the task contract on; `answer` is the stub
 /// receiver's status line and body (None: any upload panics).
 fn task_pass(
@@ -300,37 +336,63 @@ fn task_pass(
     now: SystemTime,
     answer: Option<(&'static str, &'static str)>,
 ) -> (Outcome, Option<Value>) {
-    let (client, server) = match answer {
-        Some((status, body)) => {
-            let (client, address, server) = stub_status(status, body, Box::new(nothing));
-            (client, Some((address, server)))
+    let receiver = match answer {
+        Some((status, body)) => Receiver::Answer(status, body),
+        None => Receiver::Nowhere,
+    };
+    task_pass_hooked(tree, hint, now, receiver, TaskHooks::default())
+}
+
+fn task_pass_hooked(
+    tree: &Tree,
+    hint: &ActivityHintResponse,
+    now: SystemTime,
+    receiver: Receiver,
+    hooks: TaskHooks<'_>,
+) -> (Outcome, Option<Value>) {
+    let (client, server, minted) = match receiver {
+        Receiver::Answer(status, body) => {
+            let (client, address, server) = stub_status(status, body, hooks.during_upload);
+            (client, Some((address, server)), true)
         }
-        None => (
+        Receiver::Closed => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            (
+                SnapshotApiClient::new(format!("http://{address}")),
+                None,
+                true,
+            )
+        }
+        Receiver::Nowhere => (
             SnapshotApiClient::new("http://127.0.0.1:9".to_string()),
             None,
+            false,
         ),
     };
-    let mint_ok = || -> Result<String> { Ok("synthetic-relay".to_string()) };
-    let mint_never = || -> Result<String> { panic!("no upload expected") };
-    let mint: &dyn Fn() -> Result<String> = if server.is_some() {
-        &mint_ok
-    } else {
-        &mint_never
+    let during_mint = hooks.during_mint;
+    let mint_ok = || -> Result<String> {
+        during_mint();
+        Ok("synthetic-relay".to_string())
     };
+    let mint_never = || -> Result<String> { panic!("no upload expected") };
+    let mint: &dyn Fn() -> Result<String> = if minted { &mint_ok } else { &mint_never };
     let pass = Pass {
         client: &client,
         mint_relay_token: mint,
         eligible: &|| true,
         support_dir: &tree.support,
-        identity: "synthetic-destination",
+        identity: hooks.identity,
         home: &tree.home,
         machine_id: "machine-a",
         hint,
         policy: SnapshotUploadPolicy::from_hint(hint),
     };
+    let roots = hooks.roots;
     let outcome = run(
         &pass,
-        || panic!("the memory contract is off"),
+        || roots.expect("the memory contract is off")(),
         no_cwds,
         &no_owners,
         now,
@@ -347,10 +409,11 @@ fn task_pass(
     (outcome, body)
 }
 
-/// [behaviour] Posts only on a changed body (at the next ceiling) or a week
-/// on; only `{"accepted": true}` saves; a refusal, an unknown answer or a
-/// failed request saves nothing, so the next pass posts a fresh scan; with
-/// no contract nothing is read or written.
+/// [behaviour] Posts only on a changed body (at the next ceiling), a week on
+/// or for a new destination; only `{"accepted": true}` saves; a refusal, an
+/// unknown answer, a failed request or a refused connection saves nothing,
+/// so the next pass posts a fresh scan; with no contract, or with the org's
+/// harvest opt-out off, nothing is read or written.
 #[test]
 fn posts_on_change_and_saves_only_an_accepted_list() {
     let tree = Tree::new("tasks-posting");
@@ -363,11 +426,16 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
     let tasks_status = |hint: &ActivityHintResponse, now, answer| {
         task_pass(&tree, hint, now, answer).0.tasks.status
     };
-    for (contract, names) in [(None, true), (Some("scheduled_task_inventory.v2"), true)] {
-        assert_eq!(
-            tasks_status(&tasks_hint(contract, names), t0, None),
-            "contract_off"
-        );
+    for hint in [
+        tasks_hint(None, true),
+        tasks_hint(Some("scheduled_task_inventory.v2"), true),
+        hint_with(
+            Some(TASKS_SCHEMA),
+            true,
+            json!({"mcp_inventory_harvest_enabled": false}),
+        ),
+    ] {
+        assert_eq!(tasks_status(&hint, t0, None), "contract_off");
         assert!(!record_path(&tree.support).exists());
     }
     let on = tasks_hint(Some(TASKS_SCHEMA), true);
@@ -399,8 +467,17 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
         assert_eq!(request.unwrap()["scanned_at"], rfc3339(now), "a fresh scan");
         assert_eq!(saved(), (String::new(), None));
     }
+    let (outcome, request) = task_pass_hooked(
+        &tree,
+        &on,
+        t0 + 42 * HOUR,
+        Receiver::Closed,
+        TaskHooks::default(),
+    );
+    assert_eq!((outcome.tasks.status, request), ("failed", None));
+    assert_eq!(saved(), (String::new(), None));
 
-    let t1 = t0 + 42 * HOUR;
+    let t1 = t0 + 49 * HOUR;
     let (outcome, request) = task_pass(&tree, &on, t1, Some(("200 OK", ACCEPTED)));
     assert_eq!((outcome.tasks.status, outcome.tasks.tasks), ("uploaded", 1));
     assert_eq!(
@@ -408,9 +485,6 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
         "@hourly"
     );
     assert_eq!(saved().1, Some(rfc3339(t1)));
-    assert!(outcome
-        .to_string()
-        .contains("tasks_status=uploaded tasks=1 tasks_body_bytes="));
     assert_eq!(tasks_status(&on, t1 + MINUTE, None), "ceiling");
     assert_eq!(tasks_status(&on, t1 + 7 * HOUR, None), "unchanged");
     write_list(
@@ -429,6 +503,20 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
         "uploaded",
         "weekly re-post"
     );
+    let t3 = t2 + 7 * 24 * HOUR + MINUTE;
+    let other = TaskHooks {
+        identity: "other-destination",
+        ..TaskHooks::default()
+    };
+    let (outcome, request) =
+        task_pass_hooked(&tree, &on, t3, Receiver::Answer("200 OK", ACCEPTED), other);
+    assert_eq!(
+        (outcome.tasks.status, request.is_some()),
+        ("uploaded", true),
+        "a new destination within the ceiling"
+    );
+    let record = Record::load(&record_path(&tree.support));
+    assert_eq!(record.tasks_destination, sha256_hex(&["other-destination"]));
 }
 
 /// [behaviour] A throttled or unavailable task route never defers the
@@ -609,4 +697,132 @@ fn bodies_and_the_record_match_their_formats() {
     )
     .unwrap();
     assert!(Record::read(&path).is_none());
+}
+
+/// [regress] The missing-id count is taken from the rows sent: two rows that
+/// serialize alike (a valid id withheld, an invalid one dropped) give the
+/// same body, count and digest in either read order.
+#[test]
+fn the_missing_id_count_and_digest_ignore_read_order() {
+    let tree = Tree::new("tasks-order");
+    let dir = list_dir(&tree, "Claude", "claude-code-sessions");
+    let valid = json!({"id": "example-ping", "cronExpression": "@daily"});
+    let invalid = json!({"id": "example id!", "cronExpression": "@daily"});
+    let mut seen = Vec::new();
+    for pair in [
+        json!([valid.clone(), invalid.clone()]),
+        json!([invalid, valid]),
+    ] {
+        write_list(&dir, pair);
+        let mut body = read_body(&tree, false, None).unwrap();
+        assert_eq!((body.tasks.len(), body.coverage.tasks_without_id), (1, 1));
+        let sha256 = digest(&mut body);
+        seen.push((serde_json::to_vec(&body).unwrap(), sha256));
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// [regress] A time the receiver's calendar cannot hold (past year 9999 in
+/// UTC, or year 0) is null, never a panic.
+#[test]
+fn a_time_outside_the_receivers_years_is_null() {
+    let tree = Tree::new("tasks-times");
+    write_list(
+        &list_dir(&tree, "Claude", "claude-code-sessions"),
+        json!([{"id": "example-ping", "lastRunAt": "9999-12-31T23:30:00-01:00",
+                "lastScheduledFor": "0000-06-01T00:00:00Z",
+                "createdAt": -62_135_596_801_000_i64}]),
+    );
+    let body = wire(&read_body(&tree, true, None).unwrap());
+    for key in ["last_run_at", "last_scheduled_for", "created_at"] {
+        assert_eq!(body["tasks"][0][key], Value::Null, "{key}");
+    }
+}
+
+/// [behaviour] A credential-shaped task id is never sent readable, while its
+/// keyed id still goes; an absent default desktop folder is not counted.
+#[test]
+fn a_credential_shaped_task_id_goes_only_keyed() {
+    let tree = Tree::new("tasks-sensitive-id");
+    let id = "ghp_example0123456789";
+    write_list(
+        &list_dir(&tree, "Claude-Second", "claude-code-sessions"),
+        json!([{"id": id}]),
+    );
+    let body = wire(&read_body(&tree, true, Some(&KEY)).unwrap());
+    assert_eq!(
+        body["coverage"],
+        json!({"desktop_folders": 1, "lists": 1, "tasks_without_id": 0})
+    );
+    assert_eq!(body["tasks"][0]["task_id"], Value::Null);
+    assert_eq!(
+        body["tasks"][0]["schedule_definition_id"],
+        opaque_hmac_id(&KEY, "claude_desktop_task", id).unwrap()
+    );
+}
+
+fn no_registry() -> Result<Vec<RootSpec>> {
+    Err(anyhow!("no registry"))
+}
+
+/// [behaviour] With both contracts on, the task part runs before the memory
+/// salt is read or created. A stop between the mint and the send posts and
+/// saves nothing, and the memory part then stops before its salt.
+#[test]
+fn both_contracts_run_the_task_part_before_the_memory_salt() {
+    let tree = Tree::new("tasks-both");
+    write_list(
+        &list_dir(&tree, "Claude", "claude-code-sessions"),
+        json!([{"id": "example-ping", "cronExpression": "@daily"}]),
+    );
+    let both = hint_with(
+        Some(TASKS_SCHEMA),
+        true,
+        json!({"agent_memory_inventory_contract": SCHEMA}),
+    );
+    let salt = tree.support.join("context-footprint/content-hash-salt-v1");
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(T0_SECS);
+
+    let support = tree.support.clone();
+    let stop = move || end_passes(&support);
+    let stopped = TaskHooks {
+        during_mint: &stop,
+        roots: Some(no_registry),
+        ..TaskHooks::default()
+    };
+    let (outcome, request) = task_pass_hooked(
+        &tree,
+        &both,
+        t0,
+        Receiver::Answer("200 OK", ACCEPTED),
+        stopped,
+    );
+    assert_eq!(
+        (outcome.tasks.status, outcome.status, request),
+        ("stopped", "stopped", None)
+    );
+    assert!(!salt.exists());
+    assert!(Record::load(&record_path(&tree.support))
+        .tasks_body_sha256
+        .is_empty());
+
+    let unsalted = salt.clone();
+    let posted = TaskHooks {
+        during_upload: Box::new(move || assert!(!unsalted.exists(), "salt before the post")),
+        roots: Some(no_registry),
+        ..TaskHooks::default()
+    };
+    let (outcome, request) = task_pass_hooked(
+        &tree,
+        &both,
+        t0 + 7 * HOUR,
+        Receiver::Answer("200 OK", ACCEPTED),
+        posted,
+    );
+    assert!(request.is_some());
+    assert_eq!(
+        (outcome.tasks.status, outcome.status),
+        ("uploaded", "registry_unavailable")
+    );
+    assert!(salt.exists());
 }

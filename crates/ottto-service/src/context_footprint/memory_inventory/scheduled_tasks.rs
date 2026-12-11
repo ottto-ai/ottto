@@ -10,7 +10,7 @@
 use super::wire::BODY_BUDGET_BYTES;
 use super::{recent, rfc3339, scan, Pass, Record, REPOST_AFTER};
 use crate::context_footprint::{sha256_hex, workspace_label};
-use crate::session_attribution::{attribution_key, is_claude_desktop_task_id, opaque_hmac_id};
+use crate::session_attribution::{attribution_key, opaque_hmac_id, ClaudeDesktopTaskId};
 use crate::snapshot_client::{RelayTokenAuthorizationRejected, UploadRefused};
 use crate::snapshots::SnapshotSource;
 use anyhow::Result;
@@ -216,10 +216,13 @@ pub(super) fn read(
     // Keyed by canonical bytes: sorted, and a row seen twice (one account in
     // two desktop folders) is kept once. The body budget is checked as rows
     // are kept, so an oversized read stops early.
-    let mut rows: BTreeMap<Vec<u8>, (Task, bool)> = BTreeMap::new();
+    let mut rows: BTreeMap<Vec<u8>, Task> = BTreeMap::new();
     let mut kept_bytes = 0;
     let mut lists = 0;
+    // The default folder is a candidate even when absent; count those read.
+    let mut desktop_folders = 0;
     for root in &discovery.roots {
+        desktop_folders += usize::from(root.is_dir());
         let store = root.join(SESSIONS_DIR);
         for account in sub_dirs(&store)? {
             for organization in sub_dirs(&account)? {
@@ -230,11 +233,11 @@ pub(super) fn read(
                 lists += 1;
                 let owner = crate::snapshots::claude_desktop_folder_owner(&store, &path);
                 for task in &tasks {
-                    let (row, without_id) = row(task, &owner, home, names_on, key);
+                    let row = row(task, &owner, home, names_on, key);
                     let bytes = serde_json::to_vec(&row).map_err(|_| "encode_failed")?;
                     if let Entry::Vacant(slot) = rows.entry(bytes) {
                         kept_bytes += slot.key().len() + 1;
-                        slot.insert((row, without_id));
+                        slot.insert(row);
                     }
                     if kept_bytes > BODY_BUDGET_BYTES {
                         return Err("budget_exceeded");
@@ -250,11 +253,15 @@ pub(super) fn read(
         machine_id: machine_id.to_string(),
         names_withheld: !names_on,
         coverage: Coverage {
-            desktop_folders: discovery.roots.len(),
+            desktop_folders,
             lists,
-            tasks_without_id: rows.values().filter(|(_, without_id)| *without_id).count(),
+            // Counted on the rows sent, so read order never changes it.
+            tasks_without_id: rows
+                .values()
+                .filter(|row| row.task_id.is_none() && row.schedule_definition_id.is_none())
+                .count(),
         },
-        tasks: rows.into_values().map(|(row, _)| row).collect(),
+        tasks: rows.into_values().collect(),
     })
 }
 
@@ -300,30 +307,37 @@ fn read_list(path: &Path) -> Result<Option<Vec<Map<String, Value>>>, &'static st
     Ok(Some(list.tasks))
 }
 
-/// One row, and whether its id was missing or invalid.
+/// One row. The readable id goes only while names are on and when it does
+/// not look like a credential; the keyed id needs only a valid id and key.
 fn row(
     task: &Map<String, Value>,
     owner: &(Option<String>, Option<String>),
     home: &Path,
     names_on: bool,
     key: Option<&[u8]>,
-) -> (Task, bool) {
+) -> Task {
     let text = |key: &str| task.get(key).and_then(Value::as_str);
-    let id = text("id").filter(|id| is_claude_desktop_task_id(id));
+    let id = text("id").and_then(ClaudeDesktopTaskId::new);
     let named = |value: Option<String>| value.filter(|_| names_on);
     let cwd = text("cwd");
-    let row = Task {
+    Task {
         scheduler_kind: "claude_scheduled",
         account_identifier_hash: owner.0.clone(),
         organization_identifier_hash: owner.1.clone(),
         schedule_definition_id: id
+            .as_ref()
             .zip(key)
-            .and_then(|(id, key)| opaque_hmac_id(key, "claude_desktop_task", id)),
-        task_id: named(id.map(str::to_string)),
+            .and_then(|(id, key)| opaque_hmac_id(key, "claude_desktop_task", id.as_str())),
+        task_id: named(
+            id.as_ref()
+                .map(|id| id.as_str().to_string())
+                .filter(|id| !scan::sensitive_text(id)),
+        ),
         display_name: named(
             text("displayName").and_then(|name| scan::checked(name, scan::NAME_CHARS)),
         ),
         description: id
+            .as_ref()
             .filter(|_| names_on)
             .zip(text("filePath"))
             .and_then(|(id, file)| description(home, id, file)),
@@ -345,18 +359,17 @@ fn row(
         created_at: task.get("createdAt").and_then(epoch_ms),
         last_run_at: text("lastRunAt").and_then(instant),
         last_scheduled_for: text("lastScheduledFor").and_then(instant),
-    };
-    (row, id.is_none())
+    }
 }
 
 /// The `description` of the task's own `SKILL.md`, at the path derived from
 /// the id, and only when the list names that same path.
-fn description(home: &Path, id: &str, file_path: &str) -> Option<String> {
+fn description(home: &Path, id: &ClaudeDesktopTaskId, file_path: &str) -> Option<String> {
     let derived = home
         .join(".claude/scheduled-tasks")
-        .join(id)
+        .join(id.as_str())
         .join("SKILL.md");
-    if matches!(id, "." | "..") || derived.to_str() != Some(file_path) {
+    if matches!(id.as_str(), "." | "..") || derived.to_str() != Some(file_path) {
         return None;
     }
     let mut head = vec![0u8; scan::LIMITS.head_bytes];
@@ -396,12 +409,9 @@ fn token(value: &str, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
 /// The folder's own name, never a path or home-relative form, and not one
 /// that looks like a link, an email address or a credential.
 fn folder_label(cwd: &Path) -> Option<String> {
-    workspace_label(cwd).filter(|label| {
-        !label.starts_with('~')
-            && label.chars().count() <= 200
-            && scan::plain_text(label)
-            && !scan::sensitive_text(label)
-    })
+    workspace_label(cwd)
+        .and_then(|label| scan::checked(&label, 200))
+        .filter(|label| !label.starts_with('~'))
 }
 
 fn epoch_ms(value: &Value) -> Option<String> {
@@ -413,13 +423,17 @@ fn instant(value: &str) -> Option<String> {
     utc_seconds(OffsetDateTime::parse(value, &Rfc3339).ok()?)
 }
 
-/// UTC, whole seconds, written with `Z`.
+/// UTC, whole seconds, written with `Z`; None outside the years 1 to 9999
+/// the receiver's calendar holds.
 fn utc_seconds(at: OffsetDateTime) -> Option<String> {
-    at.to_offset(UtcOffset::UTC)
+    let at = at
+        .checked_to_offset(UtcOffset::UTC)?
         .replace_nanosecond(0)
-        .ok()?
-        .format(&Rfc3339)
-        .ok()
+        .ok()?;
+    if !(1..=9999).contains(&at.year()) {
+        return None;
+    }
+    at.format(&Rfc3339).ok()
 }
 
 /// SHA-256 of the body without `scanned_at` and `collector_version`: an
