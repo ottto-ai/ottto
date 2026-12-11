@@ -33,12 +33,10 @@ const COLLECTIONS: [CollectionSpec; 6] = [
     SESSION_FACTS,
 ];
 
-/// The Claude Code source: a marker type, never a value.
-pub(in crate::snapshots) enum Claude {}
+pub(in crate::snapshots) use crate::snapshots::sources::claude::Claude;
 
 impl TailSource for Claude {
     const SOURCE: SnapshotSource = SnapshotSource::ClaudeCode;
-    const REDUCTION_REVISION: u32 = 1;
 
     fn retained_heap(index: &ScanIndex) -> Option<serde_json::Value> {
         claude_request_census::retained_heap(index)

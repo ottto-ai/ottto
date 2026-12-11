@@ -462,9 +462,11 @@ deltas (`ri_diskio_bytesread`/`ri_diskio_byteswritten` from `proc_pid_rusage`)
 across the same window, on every windowed stage record: `source_prepare`,
 `native_collection_page`, `source_finish`, the evidence windows and the
 `offpass_*` stages. Like the CPU delta they are process-wide: concurrent stages
-overlap, so never sum overlapping windows. They are macOS only and absent
-elsewhere, after a failed sample or on a regressing counter. Summed windows
-(`evidence_decode`, `evidence_cross_root`) and point records omit them.
+overlap, so never sum overlapping windows. Only the off-pass rows' added
+`counts.thread_cpu_us` is per thread (below). The disk counters are macOS
+only and absent elsewhere, after a failed sample or on a regressing counter.
+Summed windows (`evidence_decode`, `evidence_cross_root`) and point records
+omit them.
 Energy and wakeup measurements use the same process sample as disk bytes:
 `energy_nj`, `penergy_nj`, `interrupt_wkups`, and `pkg_idle_wkups`.
 They are macOS-only deltas from `RUSAGE_INFO_V6`, omitted when unavailable
@@ -647,13 +649,32 @@ These rows add `counts.count` (completed work units), `counts.cpu_user_us` and
 so are the macOS `disk_read_bytes` / `disk_written_bytes` deltas.
 A CPU or disk sum is `null` if any contributing measurement is unavailable or
 regressing.
+`counts.thread_cpu_us` sits next to those process-wide fields and never
+replaces them. It is the CPU (user+system, µs) of the thread that opened the
+window, between its open and close, from one `clock_gettime`
+(`CLOCK_THREAD_CPUTIME_ID`) read at each end. For `offpass_control_xpc` it adds
+the request's worker thread, which the callback starts and joins; a worker that
+never started adds 0. New rows always carry the key: `null` when the clock is
+unavailable (off macOS and Linux, or a failed read), a reading regresses, or a
+sum overflows. Rows
+from older builds lack it. It does not count other threads a window waits for,
+threads it hands work to, or child processes, so it is a lower bound wherever
+work fans out: the per-home readers of `offpass_codex_quota` and of a manual
+Codex quota refresh under either control row, the saved-slot readers in
+`offpass_agent_status`, the `offpass_mcp_inventory` probe workers, the I/O and
+reaper threads of `offpass_context_composition`, and the Git output reader of
+`offpass_context_footprint`. Rows are inclusive: a window nested on one thread
+also counts in its outer window. Today that is Verify, whose
+`offpass_local_health` upload runs on the control request's thread, so never
+sum `thread_cpu_us` across rows either.
 The timestamp and process endpoints describe the latest completion, with the
 RSS-before endpoint from the first completion; child counters remain cumulative.
 Pending aggregates are in memory only and are lost on process exit.
 `counts.pass_overlap` is `true` when a source pass was active at the window's
 open or close, or started during it; such windows aggregate in their own row,
-and an absent field means clean. Disk and CPU are process-wide, so a flagged
-row's deltas are mixed: the flag does not say how much came from the pass.
+and an absent field means clean. A flagged row's process-wide disk and CPU
+deltas are mixed: the flag does not say how much came from the pass.
+`thread_cpu_us` still covers only the window's own threads.
 A pass here is the ordinary source prepare-to-finish (or outcome) span; Codex
 continuation pages and the narrow prepare/finish edges outside that span are
 not counted, so a window that overlaps only those stays unflagged.
@@ -681,10 +702,13 @@ The `offpass_` prefix selects these CPU-only windows in `StageWindow`; ordinary
 in-pass fields and counts remain unchanged. `source` is the existing source
 slug for source-bound work and `unknown` for shared/mixed work. Off-pass names
 identify owners that run independently of scan passes; they can overlap a pass
-or each other. CPU includes concurrent process work and excludes children;
-never sum these overlapping windows or treat worker wait time as child CPU.
+or each other. The process CPU fields include concurrent process work; neither
+CPU figure counts children. Never sum these overlapping windows or treat worker
+wait time as child CPU.
 Idle accept polls, legacy accept polls and route read waits are not measured as
-separate work units. Panics emit no row, matching other stage windows.
+separate work units. A window whose own thread panics emits no row, matching
+other stage windows. A panicking XPC worker does not: its request counts as
+`other`, with the worker's measured CPU when its clock is readable.
 
 `footprint_samples_over_400` counts the successful samples in that same measure
 above 400 MiB (419,430,400 bytes), a reporting line only: nothing reads it to

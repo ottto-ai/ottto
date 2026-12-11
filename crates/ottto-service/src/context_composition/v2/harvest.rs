@@ -459,22 +459,34 @@ fn set_utility_qos() {
     }
 }
 
-/// CPU time of the calling thread, in microseconds.
+/// CPU time (user+system) of the calling thread, in microseconds: one clock read.
+/// `None` where unsupported, on error, or for an out-of-range value.
 pub(crate) fn thread_cpu_micros() -> Option<u64> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let mut spec = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: clock_gettime writes the struct it is given.
-        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut spec) } != 0 {
+        let mut spec = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: clock_gettime initializes the struct on success.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, spec.as_mut_ptr()) } != 0 {
             return None;
         }
-        Some(spec.tv_sec as u64 * 1_000_000 + spec.tv_nsec as u64 / 1_000)
+        // SAFETY: the call above succeeded.
+        let spec = unsafe { spec.assume_init() };
+        timespec_micros(spec.tv_sec, spec.tv_nsec)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     None
+}
+
+/// Whole microseconds of a clock reading; `None` for a negative or out-of-range part.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn timespec_micros(secs: libc::time_t, nanos: libc::c_long) -> Option<u64> {
+    let nanos = u64::try_from(nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)?;
+    u64::try_from(secs)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(nanos / 1_000)
 }
 
 /// The run slot of a moment: 8-hour UTC slots counted from the epoch.
@@ -2744,6 +2756,32 @@ fn upload_other_scopes(
 pub(super) mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
+
+    /// [regress] Valid clock readings convert exactly as before the range checks;
+    /// negative, out-of-range and overflowing readings are `None`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn thread_clock_conversion_is_unchanged_for_valid_readings() {
+        let valid = [
+            (0, 0),
+            (0, 999),
+            (0, 1_000),
+            (1, 999_999_999),
+            (12_345, 678_901_234),
+            (i64::MAX / 1_000_000, 999_999_999),
+        ];
+        for (secs, nanos) in valid {
+            let before = secs as u64 * 1_000_000 + nanos as u64 / 1_000;
+            assert_eq!(
+                super::timespec_micros(secs, nanos),
+                Some(before),
+                "{secs}.{nanos}"
+            );
+        }
+        for (secs, nanos) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i64::MAX, 0)] {
+            assert_eq!(super::timespec_micros(secs, nanos), None, "{secs}.{nanos}");
+        }
+    }
 
     fn composition_reply(body: &'static str) -> (super::super::upload::UploadResult, bool) {
         use super::super::{

@@ -1069,12 +1069,7 @@ pub(super) fn prepare_sync_source_inner(
     // Due exact refusal re-offers are reserved from the loaded, committed
     // index and saved below before any lease reaches the scan or uploader.
     let reoffer_now = reason_reoffer::now_unix_seconds();
-    let reoffer_scope = reason_reoffer::Scope {
-        index: &index,
-        now: reoffer_now,
-        window_start_unix_seconds: reoffer_now
-            .saturating_sub(receipt_window_days.saturating_mul(86_400)),
-    };
+    let reoffer_scope = reason_reoffer::Scope::for_window(&index, reoffer_now, receipt_window_days);
     if prepare_upload_progress_for_cycle_with_reoffer(
         &mut upload_progress,
         &index,
@@ -1157,13 +1152,14 @@ pub(super) fn prepare_sync_source_inner(
     let _scan_setup = stage_memory::interval(Stage::ScanSetup);
     let reoffer_paths =
         index.activate_reason_reoffer_retries(upload_progress.active_reason_reoffers.clone());
-    let mut cooldowns = upload_progress.reason_reoffer_cooldowns(reoffer_now);
-    if backfill_pending {
-        cooldowns.retain(|_, cooldown| cooldown.input_change_only);
-    }
-    index.activate_reason_reoffer_cooldowns(cooldowns);
-    stale_owed::rearm_held_probe_once(source, &upload_progress, &mut index);
-    upload_progress.reselect_pending_cache_heads(&mut index, cache_observations_enabled);
+    arm_selection(
+        source,
+        &mut index,
+        &mut upload_progress,
+        reoffer_now,
+        backfill_pending,
+        cache_observations_enabled,
+    );
     let mut watcher_hints = crate::snapshot_watcher::take_pending_snapshot_paths(source);
     // Leased unchanged files join the same bounded, revalidated hint queue.
     watcher_hints.paths.extend(reoffer_paths);
@@ -1473,6 +1469,27 @@ pub(super) fn prepare_upload_progress_for_cycle(
         historical_replay_pending,
         None,
     )
+}
+
+/// Arm this pass's selection after the reason re-offer leases are installed:
+/// install the refusal cooldowns computed at `reoffer_now` (a historical replay
+/// keeps only the input-change ones), rearm the held stale probe once, and
+/// reselect pending cache heads. Shared by the ordinary and continuation prepares.
+pub(super) fn arm_selection(
+    source: SnapshotSource,
+    index: &mut ScanIndex,
+    progress: &mut SnapshotUploadProgress,
+    reoffer_now: u64,
+    backfill_pending: bool,
+    cache_observations_enabled: bool,
+) {
+    let mut cooldowns = progress.reason_reoffer_cooldowns(reoffer_now);
+    if backfill_pending {
+        cooldowns.retain(|_, cooldown| cooldown.input_change_only);
+    }
+    index.activate_reason_reoffer_cooldowns(cooldowns);
+    stale_owed::rearm_held_probe_once(source, progress, index);
+    progress.reselect_pending_cache_heads(index, cache_observations_enabled);
 }
 
 /// Ordinary and continuation prepares bind both runtime witnesses together,

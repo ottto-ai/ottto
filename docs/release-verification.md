@@ -293,6 +293,13 @@ digest and counts, never a literal.
   name inside signed bytes is not flagged; it is public through `NOTICE` and
   every signature. A legal name that appears in the license files must be
   tagged `owner+signer:`, because the decoded disk has no per-file exception.
+- The Developer ID provisioning profile at
+  `Ottto.app/Contents/embedded.provisionprofile` must pass Apple's macOS
+  provisioning-profile signature policy and list the verified app signing
+  certificate. The privacy gate permits signer literals only in the team
+  name and matching certificate fields, including the corresponding fields
+  of the DER profile. In the app ZIP, the extracted app must verify to the
+  same leaf as the checked tree.
 - The account's full name, when it equals a listed literal (NFC,
   case-folded), takes that literal's tag and omissions and is still searched
   in its own spelling. Every other machine string (user, home, host, runner,
@@ -482,9 +489,43 @@ design and is scanned again at each later stage.
   `<step>: failed (exit N)`). The notary helper prints only `notary:` lines
   with a fixed archive label and Apple's submission ID and status, each
   checked as a typed field, plus the gate's fixed diagnostics.
+- The packager, the notary helper and the stable release gate also print one
+  `check: name=<check> result=<pass|fail|skipped>` line for each signing step
+  and each check on the signed files that can stop the step, with an optional
+  `reason=` and `detail=`. A failed step therefore names the check that
+  failed, in the `check:` lines before `<step>: failed (exit N)`. A failure
+  outside the named checks is not anonymous either:
+  - a packaging run that stops on a failed step reports
+    `check: name=package-phase result=fail reason=<phase>`. A failed removal
+    of its scratch folders is reported as
+    `check: name=package-cleanup result=fail`: after the phase line, or alone
+    when it is the only failure;
+  - a notary run that fails reports
+    `check: name=notary-phase result=fail reason=<phase>`;
+  - a release gate that fails reports
+    `check: name=release-gate result=fail detail=failures-<count>`, the
+    number of gate issues, or `reason=stopped-early` when it could not
+    finish. The gate's manifest and evidence checks have no line of their
+    own.
+
+  A refusal from `syspolicy_check notary-submission` reports
+  `result=advisory-fail` and packaging continues. Recognized short tool messages
+  are reported as fixed detail tokens. The packager's launch check and the
+  notary helper's post-staple distribution check still stop on failure.
+
+  The packager's Gatekeeper assessments before notarization are recorded in
+  the manifest and stop nothing, so they have no status line. Every field is
+  a fixed token chosen by the script (`scripts/macos_release_status.sh`): a
+  check name, a result, a reason code such as `certificate-not-listed`, a
+  fixed artifact label, a failure count, or the launched app's numeric exit
+  code. No other value read from a manifest or a tool is printed, and a
+  value that is not a plain token is replaced, so no path, host name, signing
+  identity or tool output reaches the log. Writing a status line is best
+  effort and never changes a check's result.
 - The app root reaches `macos_package.sh` through `OTTTO_MACOS_APP_ROOT`.
   Git and Swift run inside the app checkout with relative operands, and
-  signing reads a copy of the committed entitlements from a temporary folder,
+  signing reads a copy of the committed entitlements (and, for Developer ID
+  signing, the committed provisioning profile) from a temporary folder,
   so no child tool gets the checkout path as an operand. The one exception is
   the compiler's prefix map, which must name the checkout to remove it from
   the binaries (SwiftPM passes the compiler absolute source paths itself). In
