@@ -302,19 +302,18 @@ fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
             line
         })
         .collect();
+    let replacement_tool = json!({"name":"mcp__later__run"});
+    let mut replacement = opening[2..6].to_vec();
+    replacement[0]["shapeHash"] = json!("s2");
+    replacement[0]["shape"]["tools"] = json!([replacement_tool.clone()]);
+    replacement[3]["shapeHash"] = json!("s2");
+
+    let mut fresh_replacement = opening.clone();
+    fresh_replacement.splice(2..6, replacement.clone());
     let mut compacted = opening.clone();
-    let mut later_shape = opening[2].clone();
-    later_shape["shape"]["tools"] = json!([{"name":"mcp__later__run"}]);
-    compacted.splice(
-        7..7,
-        [
-            json!({"type":"system","subtype":"compact_boundary",
-                "compactMetadata":{"preTokens":160,"postTokens":80}}),
-            later_shape,
-            opening[3].clone(),
-            opening[5].clone(),
-        ],
-    );
+    let boundary = json!({"type":"system","subtype":"compact_boundary",
+        "compactMetadata":{"preTokens":160,"postTokens":80}});
+    compacted.splice(7..7, std::iter::once(boundary).chain(replacement));
     let dir = crate::test_scratch::ScratchDir::new("claude-image-opening");
     let rows = |name: &str, lines| {
         let path = dir.join(name);
@@ -328,6 +327,10 @@ fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
     assert_eq!(
         owned,
         json!([{"server":"docs","full_count":1,"full_chars":100}])
+    );
+    assert_eq!(
+        rows("fresh-replacement.jsonl", fresh_replacement),
+        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool)}])
     );
     assert_eq!(rows("compacted.jsonl", compacted), owned);
     assert_eq!(rows("copied.jsonl", inherited), Value::Null);

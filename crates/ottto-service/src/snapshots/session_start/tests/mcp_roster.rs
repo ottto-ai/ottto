@@ -209,7 +209,12 @@ fn opaque_blobs_keep_proven_full_rows() {
         state.observe_claude_line(&opening_shape(vec![full.clone()]), 0, None);
         observe_blob(&mut state, "opaque", "user", json!({"type":kind}));
         state.observe_claude_line(&image_request(), 0, None);
-        let wire = finish(state, true, false, true);
+        let mut start = state
+            .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
+            .unwrap();
+        assert!(!start.mcp_roster_rows.complete_for_test(), "{kind}");
+        start.apply_mcp_upload_policy(true);
+        let wire = serde_json::to_value(start).unwrap();
         assert_eq!(
             named(&wire, "docs"),
             &json!({"server":"docs", "full_count":1, "full_chars":json_units(&full)})
@@ -301,11 +306,27 @@ fn the_first_request_alone_seals_the_image_opening() {
         deferred(&mut state, 0, &["mcp__docs__fetch"]);
         state.observe_claude_line(first, 0, None);
         state = round_trip(&state);
+        assert!(state.parts_closed, "request 1's seal survives restore");
+
+        // Resend the request's shape and blob keys with a different tool.
+        // Neither record may stage anything even before response 1 arrives.
+        state.observe_claude_line(
+            &opening_shape(vec![json!({"name":"mcp__replacement__run"})]),
+            0,
+            None,
+        );
+        observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+        assert!(state.claude_shape.is_none());
+        assert!(state.claude_blobs.is_empty());
+
         state.observe_claude_line(second, 0, None);
         let wire = finish(state, true, false, true);
+        assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 1);
+        let row = named(&wire, "docs");
+        assert_eq!(row["full_count"].as_u64(), proven.then_some(1));
         assert_eq!(
-            named(&wire, "docs")["full_count"].as_u64(),
-            proven.then_some(1)
+            row["full_chars"].as_u64(),
+            proven.then(|| json_units(&json!({"name":"mcp__docs__search"})))
         );
     }
 }
@@ -351,8 +372,8 @@ fn incomplete_request_proof_withholds_full_rows() {
     }
 }
 
-/// [regress] Row and name overflow keep the admitted positive full metrics
-/// and clear deferred and late counts without filling in missing full rows.
+/// [regress] Row overflow keeps admitted full metrics and clears deferred
+/// and late counts without filling in missing full rows.
 #[test]
 fn opaque_opening_overflow_keeps_only_admitted_full_metrics() {
     let mut state = new_state();
@@ -387,6 +408,36 @@ fn opaque_opening_overflow_keeps_only_admitted_full_metrics() {
     );
     assert!(rows.iter().all(|row| row.get("late_count").is_none()));
     assert!(named(&wire, "server-000")["full_chars"].as_u64().unwrap() > 0);
+}
+
+/// [regress] A single server can overflow the name limit. Full metrics stay
+/// exact and the deferred and late counts are withheld only after saturation.
+#[test]
+fn opaque_opening_hash_overflow_clears_name_counts() {
+    const HASH_CAP: usize = 4096;
+    for (tool_count, saturated) in [(HASH_CAP - 2, false), (HASH_CAP - 1, true)] {
+        let mut state = new_state();
+        // One overlap is charged in both lists during staging. Deduplication
+        // at commit leaves one slot for a late name even after saturation.
+        deferred(&mut state, 0, &["mcp__docs__pinned_0", "mcp__docs__fetch"]);
+        let tools: Vec<_> = (0..tool_count)
+            .map(|i| json!({"name":format!("mcp__docs__pinned_{i}")}))
+            .collect();
+        let full_chars: u64 = tools.iter().map(json_units).sum();
+        state.observe_claude_line(&opening_shape(tools), 0, None);
+        observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+        state.observe_claude_line(&image_request(), 0, None);
+        deferred(&mut state, 1, &["mcp__docs__late"]);
+
+        let wire = finish(state, true, false, true);
+        assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 1);
+        let row = named(&wire, "docs");
+        assert_eq!(row["full_count"], tool_count);
+        assert_eq!(row["full_chars"], full_chars);
+        assert_eq!(row["deferred_chars"], units("mcp__docs__fetch"));
+        assert_eq!(row["deferred_count"].as_u64(), (!saturated).then_some(1));
+        assert_eq!(row["late_count"].as_u64(), (!saturated).then_some(1));
+    }
 }
 
 /// [regress] The proven shape deduplicates its overlapping opening name and
