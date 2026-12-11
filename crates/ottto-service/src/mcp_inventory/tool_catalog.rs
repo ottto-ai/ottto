@@ -773,6 +773,115 @@ pub(crate) struct Io<'a> {
     pub(crate) post: &'a dyn Fn(&[u8]) -> Result<Option<Value>>,
 }
 
+thread_local! {
+    /// The running inventory pass's [`authority`], read before it loaded
+    /// its credentials (see [`begin_pass`]).
+    static PASS_AUTHORITY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ends the inventory pass's catalog authority with the pass.
+pub(crate) struct Pass(());
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        PASS_AUTHORITY.with(|held| held.set(None));
+    }
+}
+
+/// An inventory pass begins: called before it loads its credentials, so a
+/// stop or account change after this point leaves the pass no permit.
+pub(crate) fn begin_pass(support_dir: &Path) -> Pass {
+    PASS_AUTHORITY.with(|held| held.set(Some(authority(support_dir))));
+    Pass(())
+}
+
+/// The kill switch was found on: the catalog's consent ends (its hashes
+/// stay; a local stop cannot fail), and the inventory pass does nothing.
+pub(crate) fn stop_for_kill_switch(support_dir: &Path) -> Result<()> {
+    let _ = stop(support_dir, false);
+    Ok(())
+}
+
+/// One source's inventory hint, as the catalog sees it: where it was
+/// fetched, under which authority, and when the fetch began.
+pub(crate) struct Inventory<'a> {
+    support_dir: &'a Path,
+    source: SnapshotSource,
+    device: &'a LocalDeviceBinding,
+    identity: &'a str,
+    authority: u64,
+    issued_at: SystemTime,
+}
+
+impl<'a> Inventory<'a> {
+    /// Called just before the hint is fetched.
+    pub(crate) fn new(
+        support_dir: &'a Path,
+        source: SnapshotSource,
+        device: &'a LocalDeviceBinding,
+        identity: &'a str,
+    ) -> Self {
+        let authority = PASS_AUTHORITY
+            .with(std::cell::Cell::get)
+            .unwrap_or_else(|| authority(support_dir));
+        Self {
+            support_dir,
+            source,
+            device,
+            identity,
+            authority,
+            issued_at: SystemTime::now(),
+        }
+    }
+
+    /// The catalog first, before every inventory-only return: it observes
+    /// this hint (an Off revokes it) and, with a permit, reads new openings
+    /// and sends their lists. Claude Code only.
+    pub(crate) fn observe(
+        &self,
+        client: &SnapshotApiClient,
+        relay_token: &str,
+        home: &Path,
+        hint: &ActivityHintResponse,
+    ) {
+        if self.source != SnapshotSource::ClaudeCode {
+            return;
+        }
+        let seen = Seen {
+            support_dir: self.support_dir,
+            source: self.source,
+            device: self.device,
+            identity: self.identity,
+            authority: self.authority,
+        };
+        let outcome = run_tick(client, relay_token, &seen, home, hint, self.issued_at);
+        if outcome.status != "no_permit" {
+            eprintln!("mcp_tool_catalog_metrics {outcome}");
+        }
+    }
+}
+
+/// POST one `mcp_tool_catalog.v1` body (Claude relay token). `Ok(None)` is
+/// HTTP 413: the receiver refused the body's size.
+fn post_catalog(
+    client: &SnapshotApiClient,
+    relay_token: &str,
+    body: &[u8],
+) -> Result<Option<Value>> {
+    use crate::snapshot_client::{relay_sent, relay_token_upload_response};
+    let sent = relay_sent(
+        relay_token,
+        client
+            .relay_token_post("/api/v1/mcp/tool-catalog", relay_token)
+            .set("Content-Type", "application/json")
+            .send_bytes(body),
+    );
+    if matches!(&sent, Err(ureq::Error::Status(413, _))) {
+        return Ok(None);
+    }
+    relay_token_upload_response(sent, "mcp tool catalog").map(Some)
+}
+
 /// The production edges for one inventory tick.
 pub(crate) fn run_tick(
     client: &SnapshotApiClient,
@@ -792,7 +901,7 @@ pub(crate) fn run_tick(
     };
     let post = |body: &[u8]| {
         crate::snapshot_sync::small_source_upload(seen.source, || {
-            client.upload_mcp_tool_catalog(relay_token, body)
+            post_catalog(client, relay_token, body)
         })
     };
     let io = Io {

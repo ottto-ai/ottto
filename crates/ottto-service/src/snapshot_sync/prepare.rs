@@ -744,7 +744,7 @@ pub(super) fn prepare_sync_source_inner(
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
     // The MCP tool-name catalog sees every pass's hint, before any early
     // return: a closed gate or a local stop ends its consent within a pass.
-    crate::mcp_inventory::observe_tool_catalog_hint(
+    crate::mcp_inventory::tool_catalog::observe_hint(
         support_dir,
         source,
         device,

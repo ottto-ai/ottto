@@ -987,7 +987,7 @@ pub(super) fn current_terminal_receipt_policy(
     let issued_at = std::time::SystemTime::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
     if let Some((support_dir, device)) = catalog {
-        crate::mcp_inventory::observe_tool_catalog_hint(
+        crate::mcp_inventory::tool_catalog::observe_hint(
             support_dir,
             source,
             device,

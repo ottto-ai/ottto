@@ -897,7 +897,7 @@ fn install_staged_account_switch(
         }
         // The MCP tool-name catalog's consent ends with the old account,
         // before any credential is written.
-        let _ = crate::mcp_inventory::begin_tool_catalog_credential_change(
+        let _ = crate::mcp_inventory::tool_catalog::begin_credential_change(
             &default_support_dir(),
             false,
         );
@@ -911,8 +911,10 @@ fn install_staged_account_switch(
         )?;
         // Again once the new binding is in: a pass that read the old one
         // after the first stop gets no permit and cannot POST.
-        let _ =
-            crate::mcp_inventory::end_tool_catalog_credential_change(&default_support_dir(), false);
+        let _ = crate::mcp_inventory::tool_catalog::end_credential_change(
+            &default_support_dir(),
+            false,
+        );
         clear_pending_device_credential(
             &FilePendingDeviceCredentialStore::default(),
             &KeychainSecretStore::new(OTTTO_PENDING_RELAY_DEVICE_SECRET_ACCOUNT),
@@ -925,7 +927,7 @@ fn install_staged_account_switch(
     // The MCP tool-name catalog's consent ends with the old account, before
     // any credential is reset.
     let _ =
-        crate::mcp_inventory::begin_tool_catalog_credential_change(&default_support_dir(), false);
+        crate::mcp_inventory::tool_catalog::begin_credential_change(&default_support_dir(), false);
     reset_local_account_files_locked(Some(identity_reservation))?;
     let _ = KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT).delete();
     let _ = KeychainSecretStore::new(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT).delete();
@@ -987,7 +989,8 @@ fn install_staged_account_switch(
         .or_state_poisoned()?;
     // Again once the new binding is in: a pass that read the old one after
     // the first stop gets no permit and cannot POST.
-    let _ = crate::mcp_inventory::end_tool_catalog_credential_change(&default_support_dir(), false);
+    let _ =
+        crate::mcp_inventory::tool_catalog::end_credential_change(&default_support_dir(), false);
     if relay_credentials_persisted {
         request_snapshot_sync_after_device_registration(daemon);
     }
@@ -2009,7 +2012,7 @@ pub(in crate::control) fn auth_reset(
         // The MCP tool-name catalog's consent ends; forgetting this Mac
         // also deletes its whole record, refused hashes included. It stops
         // again once the old credentials are gone (below).
-        crate::mcp_inventory::begin_tool_catalog_credential_change(
+        crate::mcp_inventory::tool_catalog::begin_credential_change(
             &default_support_dir(),
             forget_installation,
         )
@@ -2046,7 +2049,7 @@ pub(in crate::control) fn auth_reset(
         // The old credentials are gone: a pass that read them after the
         // first stop gets no permit and cannot POST, and a record it wrote
         // is deleted again on forget.
-        crate::mcp_inventory::end_tool_catalog_credential_change(
+        crate::mcp_inventory::tool_catalog::end_credential_change(
             &default_support_dir(),
             forget_installation,
         )

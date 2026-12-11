@@ -858,7 +858,7 @@ fn the_context_composition_worker_never_touches_the_catalog() {
         })
         .collect();
     assert_eq!(mentions.len(), 1, "{mentions:#?}");
-    assert!(mentions[0].ends_with("crate::mcp_inventory::tool_catalog_off_in_this_process();"));
+    assert!(mentions[0].ends_with("crate::mcp_inventory::tool_catalog::off_in_this_process();"));
     let harvest = std::fs::read_to_string(root.join("context_composition/v2/harvest.rs")).unwrap();
     let body = &harvest[harvest
         .find("pub fn run_context_composition_worker()")
@@ -871,6 +871,6 @@ fn the_context_composition_worker_never_touches_the_catalog() {
         .unwrap();
     assert_eq!(
         first_statement,
-        "crate::mcp_inventory::tool_catalog_off_in_this_process();"
+        "crate::mcp_inventory::tool_catalog::off_in_this_process();"
     );
 }

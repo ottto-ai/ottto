@@ -2084,7 +2084,7 @@ fn require_cloud_session_success(
 pub(crate) struct UploadRefused;
 
 #[expect(clippy::result_large_err, reason = "preserve ureq's send result")]
-fn relay_sent(
+pub(crate) fn relay_sent(
     token: &str,
     result: std::result::Result<ureq::Response, ureq::Error>,
 ) -> std::result::Result<ureq::Response, ureq::Error> {
@@ -2097,7 +2097,7 @@ fn relay_sent(
 /// A relay-token upload's outcome. A 401/403 surfaces as a relay-authorization
 /// error so the caller can refresh credentials; 400/422 means the `label`
 /// contract drifted.
-fn relay_token_upload_response(
+pub(crate) fn relay_token_upload_response(
     sent: std::result::Result<ureq::Response, ureq::Error>,
     label: &str,
 ) -> Result<Value> {
@@ -2907,21 +2907,6 @@ impl SnapshotApiClient {
         relay_token_upload_response(sent, "mcp inventory")
     }
 
-    /// POST one `mcp_tool_catalog.v1` body (Claude relay token). `Ok(None)`
-    /// is HTTP 413: the receiver refused the body's size.
-    pub fn upload_mcp_tool_catalog(&self, relay_token: &str, body: &[u8]) -> Result<Option<Value>> {
-        let sent = relay_sent(
-            relay_token,
-            self.relay_token_post("/api/v1/mcp/tool-catalog", relay_token)
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-        );
-        if matches!(&sent, Err(ureq::Error::Status(413, _))) {
-            return Ok(None);
-        }
-        relay_token_upload_response(sent, "mcp tool catalog").map(Some)
-    }
-
     pub fn upload_context_footprint(&self, relay_token: &str, request: &Value) -> Result<Value> {
         let sent = relay_sent(
             relay_token,
@@ -2946,7 +2931,7 @@ impl SnapshotApiClient {
 
     /// A POST with the source-scoped relay token; see
     /// `relay_token_upload_response` for its outcome.
-    fn relay_token_post(&self, path: &str, relay_token: &str) -> ureq::Request {
+    pub(crate) fn relay_token_post(&self, path: &str, relay_token: &str) -> ureq::Request {
         self.agent
             .post(&self.api_url(path))
             .set("Accept", "application/json")

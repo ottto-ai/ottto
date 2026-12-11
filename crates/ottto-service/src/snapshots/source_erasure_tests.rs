@@ -74,7 +74,7 @@ impl Fixture {
             crate::active_sessions::active_session_cache_path(&self.support, source),
             detected_uses_cache_path(&self.support, source),
             crate::mcp_inventory::cache_path(&self.support, source),
-            crate::mcp_inventory::tool_catalog_record_path(&self.support, source),
+            crate::mcp_inventory::tool_catalog::record_path(&self.support, source),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             for path in [path.with_extension("json.tmp"), path] {

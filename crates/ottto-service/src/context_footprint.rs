@@ -415,7 +415,7 @@ fn harvest_source(
         Ok(hint) => {
             // The MCP tool-name catalog sees every Claude hint: an Off it
             // shows ends catalog consent.
-            crate::mcp_inventory::observe_tool_catalog_hint(
+            crate::mcp_inventory::tool_catalog::observe_hint(
                 support_dir,
                 SnapshotSource::ClaudeCode,
                 device,
