@@ -423,37 +423,52 @@ pub(super) fn run_codex_home_command(
 /// path, never the first `security` found on the command search path.
 const SYSTEM_KEYCHAIN_TOOL: &str = "/usr/bin/security";
 
-/// The system keychain tool, or `None` on a machine without one.
-pub(super) fn system_keychain_tool() -> Option<PathBuf> {
-    let path = Path::new(SYSTEM_KEYCHAIN_TOOL);
-    path.is_file().then(|| path.to_path_buf())
+/// Where the keychain tool comes from. The daemon always uses the system copy;
+/// unit tests put a fake `security` on the command search path instead.
+#[derive(Clone, Copy)]
+pub(super) enum KeychainToolSource {
+    System,
+    SearchPath,
 }
 
-/// The keychain tool to run. Unit tests put a fake `security` on the command
-/// search path instead of the system copy.
+const KEYCHAIN_TOOL_SOURCE: KeychainToolSource = if cfg!(test) {
+    KeychainToolSource::SearchPath
+} else {
+    KeychainToolSource::System
+};
+
+pub(super) fn keychain_tool_path_from(source: KeychainToolSource) -> Option<PathBuf> {
+    match source {
+        KeychainToolSource::System => {
+            let path = Path::new(SYSTEM_KEYCHAIN_TOOL);
+            path.is_file().then(|| path.to_path_buf())
+        }
+        KeychainToolSource::SearchPath => crate::command_env::executable_path("security"),
+    }
+}
+
+/// The keychain tool to run, or `None` on a machine without one.
 pub(super) fn keychain_tool_path() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        crate::command_env::executable_path("security")
-    }
-    #[cfg(not(test))]
-    {
-        system_keychain_tool()
-    }
+    keychain_tool_path_from(KEYCHAIN_TOOL_SOURCE)
 }
 
-/// Runs the keychain tool from [`keychain_tool_path`] the same way
-/// [`run_command_capture`] runs a program found on the search path.
-pub(super) fn run_keychain_tool_capture(args: &[&str], timeout: Duration) -> CommandOutput {
-    let Some(program_path) = keychain_tool_path() else {
-        return command_not_found();
-    };
-    let mut command = program_command(program_path, args);
+/// The keychain tool command, built the same way [`run_command_capture`]
+/// builds a program found on the search path.
+pub(super) fn keychain_tool_command(source: KeychainToolSource, args: &[&str]) -> Option<Command> {
+    let mut command = program_command(keychain_tool_path_from(source)?, args);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    run_prepared_command_capture(command, timeout)
+    Some(command)
+}
+
+/// Runs the keychain tool from [`keychain_tool_path`].
+pub(super) fn run_keychain_tool_capture(args: &[&str], timeout: Duration) -> CommandOutput {
+    match keychain_tool_command(KEYCHAIN_TOOL_SOURCE, args) {
+        Some(command) => run_prepared_command_capture(command, timeout),
+        None => command_not_found(),
+    }
 }
 
 fn command_not_found() -> CommandOutput {

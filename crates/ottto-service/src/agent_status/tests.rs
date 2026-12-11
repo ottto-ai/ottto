@@ -17401,11 +17401,12 @@ fn durable_status_writes_keep_fsync_and_count_as_durable() {
 }
 
 /// [regress] The daemon runs the system keychain tool by absolute path, never
-/// a `security` placed earlier on the command search path; only unit tests
+/// a `security` placed first on the command search path; only unit tests
 /// resolve it through the search path.
 #[test]
 #[serial]
 fn keychain_tool_is_the_system_copy_not_a_search_path_one() {
+    use super::collect::{keychain_tool_command, KeychainToolSource};
     let scratch = crate::test_scratch::ScratchDir::new("keychain-tool-path");
     let bin = scratch.join("bin");
     fs::create_dir_all(&bin).expect("create command dir");
@@ -17416,10 +17417,19 @@ fn keychain_tool_is_the_system_copy_not_a_search_path_one() {
     fs::set_permissions(&fake, permissions).expect("chmod fake security");
     let _command_guard =
         EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", bin.as_os_str().to_os_string());
+    let program = |source| {
+        keychain_tool_command(source, &["find-generic-password"])
+            .map(|command| PathBuf::from(command.get_program()))
+    };
 
+    // Unit tests' seam: the fake on the search path.
+    assert_eq!(program(KeychainToolSource::SearchPath), Some(fake.clone()));
     assert_eq!(keychain_tool_path(), Some(fake.clone()));
-    let system = super::collect::system_keychain_tool();
-    assert_ne!(system.as_deref(), Some(fake.as_path()));
-    let expected = Path::new("/usr/bin/security");
-    assert_eq!(system, expected.is_file().then(|| expected.to_path_buf()));
+    // The daemon's command runs the system copy even with the fake first on
+    // the search path, and nothing at all on a machine without one.
+    let system = Path::new("/usr/bin/security");
+    assert_eq!(
+        program(KeychainToolSource::System),
+        system.is_file().then(|| system.to_path_buf())
+    );
 }
