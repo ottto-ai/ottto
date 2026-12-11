@@ -1140,6 +1140,23 @@ pub(in crate::snapshots) fn claude_desktop_original_identity(
     })
 }
 
+/// The account and organization hashes a file under `store_dir`
+/// (`<account>/<org>/…`) belongs to, by the session records' rule: a folder
+/// name that is not a canonical id gives none.
+pub(crate) fn claude_desktop_folder_owner(
+    store_dir: &Path,
+    path: &Path,
+) -> (Option<String>, Option<String>) {
+    claude_desktop_original_identity(store_dir, path)
+        .map(|identity| {
+            (
+                identity.account_identifier_hash,
+                identity.provider_workspace_hash,
+            )
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 pub(in crate::snapshots) fn load_claude_desktop_session_title(
     path: &Path,

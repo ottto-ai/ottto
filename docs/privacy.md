@@ -286,7 +286,7 @@ one display label: either a sanitized prompt prefix of at most 96 bytes or an
 allowlisted skill name of at most 64 bytes. New daemons default this capability
 off with older backends. Turning off the existing setting strips these labels
 and session titles before upload while preserving opaque grouping identifiers.
-The daemon does not upload a full prompt, response, scheduled-task definition,
+The daemon does not upload a full prompt, response, scheduled-task prompt,
 definition path, transcript path, or HMAC key. Path-like prompt fragments are
 replaced with `[path]`. Provider schedule inventory is bounded, cached for six
 hours, and reprocesses only files whose size or modification time changed.
@@ -303,7 +303,8 @@ whether the app ran the session as one of its own scheduled tasks
 a scheduled task of the Claude desktop app, with or without a tenant key. Only
 with a valid tenant key, and when the app's records for the run agree on one
 valid task id, it also uploads a tenant-keyed HMAC of that id, so runs of one
-task can be grouped. The task id itself stays on the Mac. The update does not
+task can be grouped. The run's upload never carries the task id itself (the
+task list below sends it only while Readable labels is explicitly on). The update does not
 re-send past runs; a run the daemon reads again for another reason, such as
 new activity, can gain these facts then. A Codex thread that Codex marks `agent_created_thread`
 is stated as an agent launch, with no parent unless the delegation wrapper
@@ -495,6 +496,26 @@ when turned on again); removing a Claude account
 from Ottto drops that account folder's entries at once and stops a scan in
 progress from uploading it; logging out stops a scan in progress; uninstall
 deletes it. The context read's opt-outs above turn this off too.
+
+Claude desktop scheduled task lists: in the same pass and under the same
+switches, when the server asks for them, the daemon reads every
+`claude-code-sessions/<account>/<organization>/scheduled-tasks.json` in the
+Claude desktop app's data folders and uploads one list per Mac: each task's
+schedule (a cron expression of digits and `* / , -`, a named form such as
+`@daily`, or a one-time fire time), whether it is on, model, permission mode,
+whether an agent created it, creation, last run and last scheduled times, its
+folder as the workspace hash sessions use, the list folder's account and
+organization hashes and, while session attribution is on, the tenant-keyed HMAC
+id above. The task id, name (up to 128 characters), description (up to 200,
+from the front matter of the task's own `~/.claude/scheduled-tasks/<id>/SKILL.md`
+when the list names that file) and folder name go only while Readable labels is
+explicitly on, and the server hides them again when that setting is off. A value
+that looks like a path, a link, an email address or a credential is not sent.
+The task's prompt, file paths, folder paths and session ids stay on the Mac. It
+uploads when the list changes and an unchanged list at most weekly; if the app's
+data folders cannot all be listed or any list cannot be read whole, nothing is
+sent and the server keeps the previous list. `memory_inventory.json` also keeps
+the last accepted list's digest, destination hash and time.
 
 Codex daily usage totals: this reader is off until you turn on **Compare with
 OpenAI's reported usage** in Ottto's web Settings > Data & privacy and this Mac
