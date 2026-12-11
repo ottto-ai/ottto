@@ -383,8 +383,9 @@ namespace in list order. A split across several MCP namespaces requires
 calibrated schema forms in every namespace. A sole MCP namespace can try a
 rendering outside those forms. Its count must still match exactly, and each
 builtin section must use calibrated forms. The row and grouped counts must
-fit the receiver's signed integer range. Both tool evidence and its whole-input proof must be observed in the same
-read. A restored checkpoint can still supply the ordinary roster fields.
+fit the receiver's signed integer range. The whole-input proof is made on the
+read that sees both halves. A v3 roster fact carries proved row counts across
+Tail and restart when its binding matches the restored sealed opening.
 Local source-pass diagnostics count unavailable renderings, exact matches,
 and drift without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
@@ -612,7 +613,12 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   while a row holds them (an open Codex start whose deferred block was counted, or one sealed
   with its token group; a start sealed with a reason drops them). Rollback floor for version 2:
   0.1.279 (the first build that writes and reads it); an older build holds a file whose roster fact is
-  version 2 like any newer fact, and continues from its checkpoint after upgrading again. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
+  version 2 like any newer fact, and continues from its checkpoint after upgrading again.
+  Version 3 adds the proof flag, a 32-byte binding to the sealed opening, and one
+  full-token varint per row after the base roster and deferred-token slots. A
+  missing or mismatched opening drops the full-token counts. V1 and v2 contain
+  no full-token proof. A reader that supports only v1 and v2 holds v3 files
+  through the same future-fact path. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.
