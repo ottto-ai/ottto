@@ -708,7 +708,7 @@ fn mcp_record(mut value: Value) -> String {
 /// instructions delta, the request shape (a built-in tool, an MCP tool in
 /// full, a deferred MCP tool and a deferred built-in tool), its system blob
 /// with the matching instructions section, and the request record.
-fn mcp_request_one() -> String {
+fn mcp_request_one_records() -> [Value; 5] {
     let opaque_tool = format!("mcp__{MCP_OPAQUE}__ping");
     let system = format!(
         "intro\n# Environment\n\n{MCP_INSTRUCTIONS_PREAMBLE}{}\n\n{}\n",
@@ -731,9 +731,13 @@ fn mcp_request_one() -> String {
             "content": [{"type": "text", "text": system}]}}),
         json!({"type": "api-request", "shapeHash": "mcp-shape", "tail": ["mcp-blob"]}),
     ]
-    .into_iter()
-    .map(mcp_record)
-    .collect()
+}
+
+fn mcp_request_one() -> String {
+    mcp_request_one_records()
+        .into_iter()
+        .map(mcp_record)
+        .collect()
 }
 
 /// A deferred tool delta after response 1: a server that arrives late.
@@ -760,6 +764,84 @@ fn assert_mcp_start_measured(items: &[SnapshotItem]) {
     let tools = start.start_chars_tools.unwrap_or_default();
     assert!(tools > mcp && mcp > 0);
     assert_eq!(start.start_mcp_servers_method, Some("mcp_servers_v1"));
+}
+
+/// The first pass ends with the image before any request or response. Only
+/// the retained state or the committed head and facts can supply its proof
+/// to the second pass, which starts at the request record.
+#[cfg(unix)]
+#[test]
+fn claude_mcp_image_session_start() {
+    use super::state_v2_money_tests::{routed, second_account};
+    use crate::snapshots::e2_pipeline_scan_fixture::tail_counter_for_test;
+    use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, Mode};
+
+    let name = "claude_mcp_image_session_start";
+    if !supported(name) {
+        return;
+    }
+    with_e2(|| {
+        let mut c = corpus(name);
+        let [deferred, instructions, mut shape, system, mut request] = mcp_request_one_records();
+        shape["shape"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"mcp__search__run","description":"Search."}));
+        let image = json!({"type":"api-request-blob", "hash":"image",
+            "message":{"role":"user","content":[{"type":"image"}]}});
+        let prefix = [deferred, instructions, shape, system, image]
+            .into_iter()
+            .map(mcp_record)
+            .collect::<String>();
+        let path = c.root(ROOT, &prefix);
+        input_clock(&path);
+        let mut disk = Disk::new(&c);
+        let (scanner, prior) = warm_claude(&c, &disk);
+        request["tail"] = json!(["mcp-blob", "image"]);
+        append(&path, &(mcp_record(request) + &line(ROOT, "r1", AT, 10)));
+        c.evidence(
+            &[api("r1", 10, 100), api("side", 5, 50)],
+            &[trace("side", "")],
+        );
+        second_account(&c, &path);
+        append(&path, &line(ROOT, "gap", AT, 7));
+        input_clock(&path);
+
+        let restart = disk.owner(SnapshotSource::ClaudeCode);
+        let hits = tail_counter_for_test("tail_db_loads", "hit");
+        let mut pages = claude_pages(
+            &c,
+            &scanner,
+            &restart,
+            [prior.clone(), prior.clone(), prior],
+            (0, 1, 0),
+        );
+        assert_eq!(tail_counter_for_test("tail_db_loads", "hit") - hits, 1);
+        finish_claude_pages(&c, &mut pages);
+        let body = compare_claude_uploads(&pages);
+        let [mut ram, cold, mut disk] = pages
+            .each_ref()
+            .map(|page| routed(page, SnapshotUploadPolicy::default()));
+        ram.mode = Mode::Ram;
+        disk.mode = Mode::DiskRestore;
+        money_oracle::assert_equivalent(&cold, &ram);
+        money_oracle::assert_equivalent(&cold, &disk);
+
+        let start = body.items[0].session_start.as_deref().unwrap();
+        assert!(start.start_parts_method.is_none());
+        assert!(start.start_chars_mcp_schemas.is_none());
+        assert!(start.start_chars_tools.is_none());
+        let wire = serde_json::to_value(start).unwrap();
+        let rows = wire["start_mcp_servers"].as_array().unwrap();
+        let row = |name: &str| rows.iter().find(|row| row["server"] == name).unwrap();
+        assert_eq!(row("search")["full_count"], 1);
+        assert!(row("search")["full_chars"].as_u64().unwrap() > 0);
+        assert!(row("search").get("instructions_chars").is_none());
+        assert_eq!(row("docs")["full_count"], 1);
+        assert_eq!(row("docs")["deferred_count"], 1);
+        assert!(row("docs")["instructions_chars"].as_u64().unwrap() > 0);
+        receipt(name, &[body]);
+    });
 }
 
 /// A row's corpus before its warm page: the root transcript (returned) and

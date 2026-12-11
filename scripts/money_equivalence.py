@@ -45,6 +45,7 @@ HEAD_ONLY_FIXTURES = (
     "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
     "claude_copy_decision_rows",
     "claude_mcp_session_start",
+    "claude_mcp_image_session_start",
     "codex_gpt_6_2_long_context",
     "claude_status_s01_default_only",
     "claude_status_s02_lexical_tie",

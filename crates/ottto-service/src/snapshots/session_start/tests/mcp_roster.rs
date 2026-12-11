@@ -161,6 +161,326 @@ fn mixed_claude_request_keeps_full_deferred_instructions_and_late_after_restart(
     assert_eq!(named(&wire, "late")["late_count"], 2);
 }
 
+fn observe_blob(state: &mut SessionStartState, hash: &str, role: &str, item: Value) {
+    state.observe_claude_line(
+        &json!({"type":"api-request-blob", "hash":hash,
+            "message":{"role":role, "content":[item]}}),
+        0,
+        None,
+    );
+}
+
+fn image_request() -> Value {
+    json!({"type":"api-request", "shapeHash":"opening", "tail":["opaque"]})
+}
+
+fn image_opening() -> SessionStartState {
+    let mut state = new_state();
+    state.observe_claude_line(
+        &opening_shape(vec![json!({"name":"mcp__docs__search"})]),
+        0,
+        None,
+    );
+    observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+    state
+}
+
+fn assert_full_fields_absent(wire: &Value) {
+    for row in wire["start_mcp_servers"].as_array().unwrap() {
+        assert!(row.get("full_count").is_none(), "{wire}");
+        assert!(row.get("full_chars").is_none(), "{wire}");
+    }
+}
+
+/// [regress] A user image or document leaves positive full metrics and
+/// attachment sizes, while the whole request's size breakdown stays unknown.
+#[test]
+fn opaque_blobs_keep_proven_full_rows() {
+    let full = json!({"name":"mcp__docs__search","description":"Search the docs."});
+    let instructions = "## Calendar\nUse the list tool.";
+    for kind in ["image", "document"] {
+        let mut state = new_state();
+        attach(
+            &mut state,
+            0,
+            json!({"type":"mcp_instructions_delta",
+                "addedNames":["Calendar"], "addedBlocks":[instructions]}),
+        );
+        state.observe_claude_line(&opening_shape(vec![full.clone()]), 0, None);
+        observe_blob(&mut state, "opaque", "user", json!({"type":kind}));
+        state.observe_claude_line(&image_request(), 0, None);
+        let wire = finish(state, true, false, true);
+        assert_eq!(
+            named(&wire, "docs"),
+            &json!({"server":"docs", "full_count":1, "full_chars":json_units(&full)})
+        );
+        assert_eq!(
+            named(&wire, "Calendar"),
+            &json!({"server":"Calendar", "instructions_chars":units(instructions)})
+        );
+        assert!(wire.get("start_parts_method").is_none());
+        assert!(wire.get("start_chars_mcp_schemas").is_none());
+        assert!(wire.get("start_chars_tools").is_none());
+    }
+
+    // An empty roster with an image is incomplete.
+    let mut empty = new_state();
+    empty.observe_claude_line(&opening_shape(vec![]), 0, None);
+    observe_blob(&mut empty, "opaque", "user", json!({"type":"image"}));
+    empty.observe_claude_line(&image_request(), 0, None);
+    assert!(finish(empty, true, false, true)
+        .get("start_mcp_servers")
+        .is_none());
+}
+
+/// [regress] The fingerprint still stops folding at the first unmeasurable
+/// blob, even when shape proof reads the rest of the tail.
+#[test]
+fn an_image_preserves_the_config_fingerprint_cutoff() {
+    let mut state = image_opening();
+    for (hash, text) in [("before", "Sample"), ("after", "Ignored")] {
+        observe_blob(
+            &mut state,
+            hash,
+            "user",
+            json!({"type":"text", "text":format!("{CLAUDE_INSTRUCTIONS_PREFIX} {text}")}),
+        );
+    }
+    let mut request = image_request();
+    request["tail"] = json!(["before", "opaque", "after"]);
+    state.observe_claude_line(&request, 0, None);
+    let start = state
+        .finish(
+            true,
+            None,
+            CLAUDE_PARTS_METHOD,
+            None,
+            Some(&[0x5a; 32]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        start.start_config_fingerprint.as_deref(),
+        Some("01dd5577cd532caf")
+    );
+}
+
+/// [regress] An admission failure fences the tools too, even when the
+/// requested key is still retained and every referenced blob is available.
+#[test]
+fn a_failed_shape_or_blob_charge_refuses_full_rows() {
+    for failed_shape in [true, false] {
+        let mut state = image_opening();
+        deferred(&mut state, 0, &["mcp__docs__fetch"]);
+        // The admitted shape and image are already held. Nothing more fits.
+        state.held_bytes = MAX_HELD_COLLECTION_BYTES - root_bytes();
+        if failed_shape {
+            let mut replacement = opening_shape(vec![json!({"name":"mcp__new__search"})]);
+            replacement["shapeHash"] = json!("replacement");
+            state.observe_claude_line(&replacement, 0, None);
+        } else {
+            observe_blob(&mut state, "refused", "user", json!({"type":"image"}));
+        }
+        assert!(state.parts_unmeasurable);
+        state.observe_claude_line(&image_request(), 0, None);
+        let wire = finish(state, true, false, true);
+        assert_full_fields_absent(&wire);
+        assert!(wire.get("start_parts_method").is_none());
+    }
+}
+
+/// [regress] Request 1 seals once, even when another request names the same
+/// shape before the first response.
+#[test]
+fn the_first_request_alone_seals_the_image_opening() {
+    let valid = image_request();
+    let mut refused = image_request();
+    refused["base"] = Value::Null;
+    for (first, second, proven) in [(&valid, &refused, true), (&refused, &valid, false)] {
+        let mut state = image_opening();
+        deferred(&mut state, 0, &["mcp__docs__fetch"]);
+        state.observe_claude_line(first, 0, None);
+        state = round_trip(&state);
+        state.observe_claude_line(second, 0, None);
+        let wire = finish(state, true, false, true);
+        assert_eq!(
+            named(&wire, "docs")["full_count"].as_u64(),
+            proven.then_some(1)
+        );
+    }
+}
+
+/// [regress] The full array is withheld unless every reference and the
+/// request shape are bound to a fresh opening.
+#[test]
+fn incomplete_request_proof_withholds_full_rows() {
+    for (case, tail) in [
+        ("assistant role", json!(["opaque", "assistant"])),
+        ("missing blob", json!(["opaque", "missing"])),
+        ("non-string key", json!(["opaque", 17])),
+        ("non-array tail", json!("opaque")),
+        ("base present", json!(["opaque"])),
+        ("no shape", json!(["opaque"])),
+        ("wrong shape key", json!(["opaque"])),
+    ] {
+        let mut state = if case == "no shape" {
+            let mut state = new_state();
+            observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+            state
+        } else {
+            image_opening()
+        };
+        deferred(&mut state, 0, &["mcp__docs__fetch"]);
+        observe_blob(
+            &mut state,
+            "assistant",
+            "assistant",
+            json!({"type":"text","text":"Prior turn"}),
+        );
+        let mut request = image_request();
+        request["tail"] = tail;
+        match case {
+            "base present" => request["base"] = Value::Null,
+            "wrong shape key" => request["shapeHash"] = json!("different"),
+            _ => {}
+        }
+        state.observe_claude_line(&request, 0, None);
+        let wire = finish(state, true, false, true);
+        assert_full_fields_absent(&wire);
+        assert!(wire.get("start_parts_method").is_none(), "{case}");
+    }
+}
+
+/// [regress] Row and name overflow keep the admitted positive full metrics
+/// and clear deferred and late counts without filling in missing full rows.
+#[test]
+fn opaque_opening_overflow_keeps_only_admitted_full_metrics() {
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__dropped__fetch"]);
+    let instructions = "a".repeat(300);
+    attach(
+        &mut state,
+        0,
+        json!({"type":"mcp_instructions_delta",
+            "addedNames":["dropped"], "addedBlocks":[instructions]}),
+    );
+    let mut tools: Vec<Value> = (0..256)
+        .map(|i| json!({"name":format!("mcp__server-{i:03}__run")}))
+        .collect();
+    tools.push(json!({"name":"mcp__dropped__pinned"}));
+    state.observe_claude_line(&opening_shape(tools), 0, None);
+    observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+    state.observe_claude_line(&image_request(), 0, None);
+    deferred(&mut state, 1, &["mcp__server-000__late"]);
+    let wire = finish(state, true, false, true);
+    let dropped = named(&wire, "dropped");
+    assert_eq!(dropped["deferred_chars"], units("mcp__dropped__fetch"));
+    assert!(dropped.get("deferred_count").is_none());
+    assert!(dropped.get("full_count").is_none());
+    assert!(dropped.get("full_chars").is_none());
+    let rows = wire["start_mcp_servers"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| row["full_count"].as_u64())
+            .sum::<u64>(),
+        255
+    );
+    assert!(rows.iter().all(|row| row.get("late_count").is_none()));
+    assert!(named(&wire, "server-000")["full_chars"].as_u64().unwrap() > 0);
+}
+
+/// [regress] The proven shape deduplicates its overlapping opening name and
+/// leaves the genuinely deferred name in the catalog. Built-ins do not get a row.
+#[test]
+fn proven_image_shape_preserves_deferred_and_late_tool_evidence() {
+    let (mut state, catalog) = mcp_roster::with_catalog_sink(|| {
+        let mut state = new_state();
+        deferred(
+            &mut state,
+            0,
+            &[
+                "mcp__docs__search",
+                "mcp__docs__search",
+                "mcp__docs__fetch",
+                "mcp__names__fetch",
+            ],
+        );
+        state.observe_claude_line(
+            &opening_shape(vec![
+                json!({"name":"mcp__docs__search"}),
+                json!({"name":"mcp__docs__fetch","defer_loading":true}),
+                json!({"name":"ToolSearch"}),
+            ]),
+            0,
+            None,
+        );
+        observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+        state.observe_claude_line(&image_request(), 0, None);
+        state
+    });
+    let lists = state.mcp_catalog_lists(catalog).unwrap();
+    assert_eq!(lists.len(), 2);
+    assert!(lists.iter().any(|list| {
+        list.as_ref()
+            .is_ok_and(|list| list.tool_names == ["mcp__docs__fetch"])
+    }));
+    assert!(lists.iter().all(Result::is_ok));
+    deferred(
+        &mut state,
+        1,
+        &["mcp__docs__search", "mcp__docs__new", "mcp__late__new"],
+    );
+    let wire = finish(state, true, false, true);
+    assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        named(&wire, "docs"),
+        &json!({"server":"docs", "full_count":1,
+            "full_chars":json_units(&json!({"name":"mcp__docs__search"})),
+            "deferred_count":1, "deferred_chars":units("mcp__docs__fetch"), "late_count":1})
+    );
+    assert_eq!(
+        named(&wire, "names"),
+        &json!({"server":"names", "deferred_count":1, "deferred_chars":units("mcp__names__fetch")})
+    );
+    assert_eq!(
+        named(&wire, "late"),
+        &json!({"server":"late", "late_count":1})
+    );
+}
+
+/// [format] Shorter grown arrays pad to the appended slot. Stored refusals
+/// remain refused, and new blobs keep their opaque count through the codec.
+#[test]
+fn claude_blob_growth_preserves_the_shape_and_fails_closed_for_legacy_images() {
+    use crate::durable_tail_codec::{grown_bytes_for_test, Shape};
+    use sha2::{Digest, Sha256};
+
+    let mut shape = Shape::default();
+    ClaudeBlob::shape(&mut shape);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(shape.text())),
+        "451764f2e23f8d6455ca47bf8befc212f804c5a6559a5f4301111a2eb436a64b"
+    );
+    let mut old_bytes = grown_bytes_for_test(&[0u64; PARTS], PARTS);
+    old_bytes.push(1); // The old writer marked an image blob unmeasurable.
+    let mut decoder = Dec::new(&old_bytes);
+    let old_blob = ClaudeBlob::take(&mut decoder).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(old_blob.parts[BLOB_OPAQUE], 0);
+    assert!(old_blob.unmeasurable);
+
+    let mut state = image_opening();
+    let key = ClaudeRequestKey::blob("opaque");
+    let restored = round_trip(&state);
+    assert_eq!(restored.claude_blobs[&key].parts[BLOB_OPAQUE], 1);
+    assert!(!restored.claude_blobs[&key].unmeasurable);
+
+    state.claude_blobs.insert(key, old_blob);
+    deferred(&mut state, 0, &["mcp__docs__fetch"]);
+    state.observe_claude_line(&image_request(), 0, None);
+    assert_full_fields_absent(&finish(state, true, false, true));
+}
+
 /// [behaviour] Unknown request-1 columns stay absent, a measured zero
 /// remains present, and previously indexed or copied starts send no roster.
 #[test]
