@@ -90,7 +90,7 @@ pub(in crate::snapshots) const SUPPORTED_MODELS: [&str; 8] = [
     "gpt-5.6-luna",
     "gpt-6.2-astra",
 ];
-pub(in crate::snapshots) const SUPPORTED_ORIGINATOR: &str = "codex_exec";
+pub(super) const CODEX_EXEC_ORIGINATOR: &str = "codex_exec";
 pub(in crate::snapshots) const SUPPORTED_PROVIDER: &str = "openai";
 
 pub(super) fn model_name<'a>(models: &[&'a str], index: u8) -> Option<&'a str> {

@@ -426,6 +426,9 @@ Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
 unfamiliar model index in an open start fact as unsupported.
+The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
+a logged System copy. Tested `codex_exec` versions may fall back to the
+System text in session metadata.
 
 ## Codex sidecar facts
 
@@ -1228,7 +1231,9 @@ of ottto.net, www.ottto.net or app.ottto.net and a loopback Host with the
 listener's port. Probes return their existing identity and detailed health
 replies with that same Origin/Host boundary, without a token.
 Other probe callers receive only liveness/version. Duplicate Host, Origin and Authorization
-headers are refused.
+headers are refused. The OTLP routes refuse any request that carries an Origin header, on
+every relay listener, before export capture and successful-export bookkeeping. The exporter
+settings Ottto manages send no Origin header.
 
 Local health events retain only the latest observation per Upload, SetupRead and
 SnapshotSync family, per Verify source, and per ScanIndex source/reason/polarity.
