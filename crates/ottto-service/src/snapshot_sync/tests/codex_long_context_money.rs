@@ -191,8 +191,10 @@ fn codex_mcp_full_tokens() {
     let input = text_tokens + 48 + 64 + 30 + 36 + 8 + 32;
     let mut thread = (0, 0, 0);
     let model = "gpt-5.6-sol";
+    let world = json!({"type":"world_state","timestamp":opened,
+        "payload":{"full":true,"state":{"tools":{}}}});
     let contents = format!(
-        "{header}\n{additional}\n{}\n{}\n{}",
+        "{header}\n{additional}\n{}\n{}\n{world}\n{}",
         message("developer", base, kind),
         message("user", prompt, "user.text"),
         codex_model_turn(model, "turn-1", (input, 0, 2), &mut thread)
@@ -214,7 +216,11 @@ fn codex_mcp_full_tokens() {
         .find(|item| item["source_session_id"] == ROOT)
         .expect("the opening session is emitted");
     let start = &snapshot["session_start"];
-    assert_eq!(start["start_tokens_method"], "o200k_base_v1");
+    assert_eq!(
+        start["start_tokens_method"], "o200k_base_v1",
+        "request-1 measurement unavailable: {}",
+        start["start_tokens_unavailable"]
+    );
     let servers = start["start_mcp_servers"].as_array().unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0]["server"], "mcp__hub");
