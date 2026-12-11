@@ -1233,7 +1233,9 @@ of ottto.net, www.ottto.net or app.ottto.net and a loopback Host with the
 listener's port. Probes return their existing identity and detailed health
 replies with that same Origin/Host boundary, without a token.
 Other probe callers receive only liveness/version. Duplicate Host, Origin and Authorization
-headers are refused.
+headers are refused. The OTLP routes refuse any request that carries an Origin header, on
+every relay listener, before export capture and successful-export bookkeeping. The exporter
+settings Ottto manages send no Origin header.
 
 Local health events retain only the latest observation per Upload, SetupRead and
 SnapshotSync family, per Verify source, and per ScanIndex source/reason/polarity.
