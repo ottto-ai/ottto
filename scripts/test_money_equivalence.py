@@ -1338,7 +1338,8 @@ class StatusFixtureCatalogTests(unittest.TestCase):
             "claude_listed_witness_placement",
             "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
             "claude_copy_decision_rows", "claude_mcp_session_start",
-            "codex_gpt_6_2_long_context"))
+            "codex_gpt_6_2_long_context", "codex_desktop_root_start",
+            "codex_desktop_subagent_start"))
         self.assertEqual(len(require_disjoint_head_only()), len(registered))
 
     def test_status_catalog_rejects_missing_duplicate_extra_and_unexecuted(self):

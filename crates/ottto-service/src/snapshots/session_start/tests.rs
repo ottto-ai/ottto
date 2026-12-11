@@ -1937,21 +1937,29 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     .unwrap_or_else(|| panic!("{name}: no session_start"))
 }
 
-#[test]
-fn desktop_subagent_with_encrypted_first_input_keeps_its_input_refusal() {
-    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-subagent");
-    let mut rows = counted_codex_rows(CODEX_SESSION, "Codex Desktop");
+pub(crate) fn add_desktop_subagent_input(rows: &mut Vec<Value>) {
     rows[0]["payload"]["thread_source"] = json!("subagent");
     rows[0]["payload"]["source"] = json!({"subagent": {
         "thread_spawn": {"parent_thread_id": "root", "agent_path": "/root/worker", "depth": 1}
     }});
+    let model_output = rows
+        .iter()
+        .position(|row| row["payload"]["type"] == "reasoning")
+        .expect("fixture has a first response");
     rows.insert(
-        5,
+        model_output,
         json!({"type": "response_item", "payload": {
             "type": "agent_message", "author": "/root", "recipient": "/root/worker",
             "content": [{"type": "encrypted_content", "encrypted_content": "QUJDREVGR0g="}]
         }}),
     );
+}
+
+#[test]
+fn desktop_subagent_with_encrypted_first_input_keeps_its_input_refusal() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-subagent");
+    let mut rows = counted_codex_rows(CODEX_SESSION, "Codex Desktop");
+    add_desktop_subagent_input(&mut rows);
     let start = parse_codex_start(&dir, CODEX_SESSION, rows);
     assert_eq!(start.first_request_uncached_input_tokens, Some(200));
     assert_eq!(start.start_tokens_unavailable, Some("input_not_supported"));
@@ -1961,9 +1969,7 @@ fn desktop_subagent_with_encrypted_first_input_keeps_its_input_refusal() {
 
 /// The observed Desktop opening layout, with synthetic text and tool definitions
 /// that preserve the measured part sizes and namespace section lengths.
-#[test]
-fn desktop_root_opening_matches_request_one_with_zero_residual() {
-    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-opening");
+pub(crate) fn desktop_root_rows(session: &str) -> (Vec<Value>, u64) {
     let system = " x".repeat(5_410);
     let env = " x".repeat(100);
     let count = |text: &str| crate::start_token_meter::count_for_test(text).unwrap();
@@ -2031,11 +2037,13 @@ fn desktop_root_opening_matches_request_one_with_zero_residual() {
         .map(|(_, tokens)| tokens as u64 + 5)
         .sum();
     let input = 28_934;
-    let mut rows = counted_codex_rows(CODEX_SESSION, "Codex Desktop");
+    let mut rows = counted_codex_rows(session, "Codex Desktop");
+    rows[0]["payload"]["source"] = json!("vscode");
+    rows[0]["payload"]["thread_source"] = json!("user");
     rows[0]["payload"]["cli_version"] = json!("0.171.0-pre");
     rows[0]["payload"]["base_instructions"]["text"] = json!(system);
     rows[4]["payload"]["state"]["tools"] = json!({"mcp__hub": "Read docs."});
-    rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
+    rows[7] = codex_native_usage(session, input, 0);
     rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
     rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
     rows.splice(2..4, messages);
@@ -2046,8 +2054,15 @@ fn desktop_root_opening_matches_request_one_with_zero_residual() {
         }}),
     );
 
+    (rows, message_tokens + namespace_tokens + 30)
+}
+
+#[test]
+fn desktop_root_opening_matches_request_one_with_zero_residual() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-opening");
+    let (rows, framing) = desktop_root_rows(CODEX_SESSION);
     let start = parse_codex_start(&dir, CODEX_SESSION, rows);
-    assert_eq!(start.first_request_uncached_input_tokens, Some(input));
+    assert_eq!(start.first_request_uncached_input_tokens, Some(28_934));
     assert_eq!(start.start_tokens_unavailable, None);
     assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
     let parts = [
@@ -2061,10 +2076,7 @@ fn desktop_root_opening_matches_request_one_with_zero_residual() {
     ]
     .map(Option::unwrap);
     assert_eq!(parts, [5_410, 507, 8_666, 933, 655, 828, 2_241]);
-    assert_eq!(
-        parts.iter().sum::<u64>() + message_tokens + namespace_tokens + 30,
-        input
-    );
+    assert_eq!(parts.iter().sum::<u64>() + framing, 28_934);
 }
 
 /// [regress] The owned-row fold counts one whole opening, including builtins,

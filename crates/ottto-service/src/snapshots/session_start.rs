@@ -2945,5 +2945,8 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
 mod tests;
 
 #[cfg(test)]
+pub(crate) use tests::{add_desktop_subagent_input, desktop_root_rows};
+
+#[cfg(test)]
 #[path = "session_start/tests/mcp_roster.rs"]
 mod mcp_roster_tests;
