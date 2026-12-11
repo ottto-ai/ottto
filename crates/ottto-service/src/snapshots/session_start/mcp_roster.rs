@@ -1404,6 +1404,12 @@ impl SessionStartState {
 mod tests {
     use super::*;
 
+    impl LocalRosterRows {
+        pub(in crate::snapshots::session_start) fn complete_for_test(&self) -> bool {
+            self.complete
+        }
+    }
+
     /// [format] Only readable labels leave the Mac. These are the shared
     /// admission test cases, including the boundary and synthetic IDs.
     #[test]
