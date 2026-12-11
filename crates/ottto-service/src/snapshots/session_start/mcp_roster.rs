@@ -1668,8 +1668,13 @@ mod tests {
         assert_eq!(size(&sealed), (179_719, true));
         sealed.full_tokens_proven = true;
         for row in &mut sealed.rows.rows {
-            row.metrics.deferred_tokens = Some(u64::MAX - 1);
-            row.metrics.full_tokens = Some(i32::MAX as u64);
+            // The legacy slots reserve zero, so MAX - 1 is the largest
+            // count they can round-trip with the same ten-byte encoding.
+            row.metrics = Metrics {
+                deferred_tokens: Some(u64::MAX - 1),
+                full_tokens: Some(i32::MAX as u64),
+                ..Metrics::from_fields([Some(u64::MAX - 1); 6])
+            };
         }
         let v3 = Enc::count_write(usize::MAX, |e| sealed.put_full_fact(e, &[7; 32])).unwrap();
         // One proof flag and digest, and at most 10 deferred and 5 full bytes per row.
