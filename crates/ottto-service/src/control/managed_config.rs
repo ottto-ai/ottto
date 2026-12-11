@@ -1697,10 +1697,13 @@ fn mask_url_userinfo(line: &str) -> String {
     while let Some(index) = rest.find("://") {
         let (head, tail) = rest.split_at(index + "://".len());
         out.push_str(head);
+        // Commas and apostrophes are valid userinfo characters, so
+        // only the URL path/query/fragment start, a double quote (the string
+        // end in TOML and in the rendered env lines) or whitespace ends it.
+        // A stray `@` later in an unquoted run only over-masks.
         let authority_end = tail
             .find(|character: char| {
-                character.is_whitespace()
-                    || matches!(character, '/' | '?' | '#' | '"' | '\'' | ',' | '}' | ']')
+                character.is_whitespace() || matches!(character, '/' | '?' | '#' | '"')
             })
             .unwrap_or(tail.len());
         match tail[..authority_end].rfind('@') {
@@ -1726,18 +1729,52 @@ fn toml_section_name(trimmed: &str) -> Option<&str> {
     })
 }
 
-/// Codex config line redaction: every entry inside a table whose name
-/// contains "headers" is masked (header names need not look secret), except
-/// Ottto's own relay header.
-fn redact_codex_config_line(line: &str, inside_headers_section: bool) -> String {
-    let force_value = inside_headers_section
-        && toml_section_name(line.trim()).is_none()
-        && !is_ottto_codex_relay_header_entry(line);
-    redact_managed_config_line_with(line, force_value)
+/// Line-by-line Codex config redaction with the TOML context a single line
+/// lacks: every entry inside a table whose name contains "headers" is masked
+/// (header names need not look secret), except Ottto's own relay header, and
+/// every continuation line of a multiline string is masked whole.
+#[derive(Default)]
+struct CodexPreviewRedactor {
+    inside_headers_section: bool,
+    open_multiline: Option<&'static str>,
 }
 
-fn is_headers_section(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("headers")
+impl CodexPreviewRedactor {
+    /// Track the table a line opens without emitting it (text before a fence,
+    /// or skipped non-otel tables).
+    fn observe(&mut self, line: &str) {
+        if self.open_multiline.is_none()
+            && let Some(name) = toml_section_name(line.trim())
+        {
+            self.inside_headers_section = name.to_ascii_lowercase().contains("headers");
+        }
+    }
+
+    /// Redact the full line, then cap it, so a cut never splits a secret from
+    /// the context that marks it.
+    fn redact(&mut self, line: &str) -> String {
+        if let Some(delimiter) = self.open_multiline {
+            if line.contains(delimiter) {
+                self.open_multiline = None;
+            }
+            return "…redacted…".to_string();
+        }
+        let trimmed = line.trim();
+        let is_entry = toml_section_name(trimmed).is_none() && !trimmed.starts_with('#');
+        self.observe(line);
+        let force_value =
+            self.inside_headers_section && is_entry && !is_ottto_codex_relay_header_entry(line);
+        self.open_multiline = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|delimiter| is_entry && line.matches(*delimiter).count() % 2 == 1);
+        cap_preview_line(redact_managed_config_line_with(line, force_value))
+    }
+}
+
+fn cap_preview_line(line: String) -> String {
+    line.chars()
+        .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
+        .collect()
 }
 
 /// Redacted preview of the Ottto-managed fence region for the scan payload.
@@ -1782,11 +1819,8 @@ pub(super) fn claude_managed_config_preview(body: Option<&str>) -> Option<serde_
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        let line: String = format!("{key} = \"{rendered}\"")
-            .chars()
-            .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-            .collect();
-        lines.push(redact_managed_config_line(&line));
+        let line = format!("{key} = \"{rendered}\"");
+        lines.push(cap_preview_line(redact_managed_config_line(&line)));
     }
     if lines.is_empty() {
         return None;
@@ -1812,16 +1846,21 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
     }
     let mut lines: Vec<String> = Vec::new();
     let mut inside_otel_section = false;
-    let mut inside_headers_section = false;
+    let mut redactor = CodexPreviewRedactor::default();
     for line in body.lines() {
         if lines.len() >= MANAGED_CONFIG_PREVIEW_MAX_LINES {
             break;
         }
+        if redactor.open_multiline.is_some() {
+            // Rest of a multiline string opened on an emitted line.
+            lines.push(redactor.redact(line));
+            continue;
+        }
         let trimmed = line.trim();
         if let Some(name) = toml_section_name(trimmed) {
             inside_otel_section = name == "otel" || name.starts_with("otel.");
-            inside_headers_section = is_headers_section(name);
             if !inside_otel_section {
+                redactor.observe(line);
                 continue;
             }
         } else if !inside_otel_section && !trimmed.starts_with("otel.") {
@@ -1830,11 +1869,7 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
         if trimmed.is_empty() {
             continue;
         }
-        let capped: String = line
-            .chars()
-            .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-            .collect();
-        lines.push(redact_codex_config_line(&capped, inside_headers_section));
+        lines.push(redactor.redact(line));
     }
     if lines.is_empty() {
         return None;
@@ -1853,20 +1888,16 @@ pub(super) fn managed_config_preview(
 ) -> Option<serde_json::Value> {
     let body = body?;
     let lines = crate::agent_configs::fence::extract_fence_lines(body)?;
-    let mut inside_headers_section = false;
+    // Fence markers are TOML comments: fenced entries still belong to the
+    // table that was open before the fence.
+    let mut redactor = CodexPreviewRedactor::default();
+    body.lines()
+        .take_while(|line| line.trim() != crate::agent_configs::fence::FENCE_START)
+        .for_each(|line| redactor.observe(line));
     let redacted: Vec<String> = lines
         .iter()
         .take(MANAGED_CONFIG_PREVIEW_MAX_LINES)
-        .map(|line| {
-            if let Some(name) = toml_section_name(line.trim()) {
-                inside_headers_section = is_headers_section(name);
-            }
-            let capped: String = line
-                .chars()
-                .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-                .collect();
-            redact_codex_config_line(&capped, inside_headers_section)
-        })
+        .map(|line| redactor.redact(line))
         .collect();
     Some(json!({
         "path": path_label,

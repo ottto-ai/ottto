@@ -312,6 +312,65 @@ fn codex_managed_config_preview_masks_short_and_unmarked_secrets() {
 }
 
 #[test]
+fn codex_managed_config_preview_masks_secrets_needing_line_context() {
+    let password = format!("pw{}", "9876");
+    let odd_password = format!("p,w'{}", "55");
+    let tenant = format!("tenant{}", "xyz789");
+    // The `@` lands exactly at the 240-character preview cut, the password
+    // just before it.
+    let head = "exporter = { protocol = \"binary\", service = \"";
+    let tail = format!("\", endpoint = \"https://alice:{password}");
+    let pad = " ".repeat(240 - head.len() - tail.len());
+    let long_line = format!("{head}{pad}{tail}@collector.example/v1/logs\" }}");
+    assert_eq!(long_line.find('@'), Some(240));
+    let entries = format!(
+        concat!(
+            "{long_line}\n",
+            "endpoint = \"https://bob:{odd_password}@collector.example/v1/logs\"\n",
+            "[otel.exporter.\"otlp-http\".headers]\n",
+            "x-tenant = \"\"\"\n",
+            "{tenant}\"\"\"\n",
+            "\"X-Ottto-Local-Relay\" = \"codex\"\n",
+        ),
+        long_line = long_line,
+        odd_password = odd_password,
+        tenant = tenant,
+    );
+    let unfenced = format!("[otel]\n{entries}");
+    // A fence opened inside a headers table: its entries belong to it.
+    let fenced = format!(
+        "[otel.exporter.\"otlp-http\".headers]\n# ottto:start\nx-tenant = \"{tenant}\"\n# ottto:end\n"
+    );
+    let fenced_long = format!("# ottto:start\n[otel]\n{entries}# ottto:end\n");
+    for body in [&unfenced, &fenced, &fenced_long] {
+        let preview = super::codex_managed_config_preview(Some(body.as_str()))
+            .expect("otel config yields a preview");
+        let lines = preview_lines(&preview);
+        let joined = lines.join("\n");
+        for secret in [&password, &odd_password, &tenant] {
+            assert!(
+                !joined.contains(secret.as_str()),
+                "leaked {secret}: {joined}"
+            );
+        }
+        assert!(!joined.contains("alice") && !joined.contains("bob"));
+        assert!(lines.iter().all(|line| line.chars().count() <= 240));
+    }
+    let lines = preview_lines(&super::codex_managed_config_preview(Some(&unfenced)).unwrap());
+    for expected in [
+        "x-tenant = …redacted…",
+        "…redacted…",
+        "\"X-Ottto-Local-Relay\" = \"codex\"",
+    ] {
+        assert!(lines.iter().any(|line| line == expected), "{expected}");
+    }
+    assert_eq!(
+        preview_lines(&super::codex_managed_config_preview(Some(&fenced)).unwrap()),
+        vec!["# ottto:start", "x-tenant = …redacted…", "# ottto:end"]
+    );
+}
+
+#[test]
 fn managed_config_preview_keeps_ottto_relay_lines_unchanged() {
     let block = super::render_codex_relay_toml_block_for_base("http://127.0.0.1:4319");
     let body = format!("# ottto:start\n{block}\n# ottto:end\n");
