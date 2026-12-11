@@ -301,7 +301,7 @@ jobs:
       # Pinned binary with the action's per-version SHA-256; no unverified
       # cargo-install fallback.
       - name: Install shellcheck and cargo-about
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: shellcheck@0.11.0,cargo-about@0.9.2
           fallback: none
@@ -359,7 +359,7 @@ jobs:
 
       # cargo audit reads only the lockfiles, so the runner OS does not matter.
       - name: Install cargo-audit
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit@0.22.2
           fallback: none
