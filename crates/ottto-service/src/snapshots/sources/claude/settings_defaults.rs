@@ -341,7 +341,7 @@ pub(crate) fn load_claude_settings_defaults(
 }
 
 /// Read one Claude Code settings file into JSON; `None` for any failure.
-fn load_claude_settings_document(path: &Path) -> Option<Value> {
+pub(crate) fn load_claude_settings_document(path: &Path) -> Option<Value> {
     match read_claude_settings_document(path) {
         ClaudeSettingsDocument::Parsed(document) => Some(document),
         ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Failed => None,

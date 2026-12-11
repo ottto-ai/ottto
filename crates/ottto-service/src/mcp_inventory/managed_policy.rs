@@ -29,8 +29,8 @@
 //! it never enables a server. Nothing here is logged.
 
 use super::{
-    claude_project_settings, get_disabled_servers, load_json, ConfiguredServer, ServerSource,
-    Transport,
+    claude_project_settings, get_disabled_servers, load_json, load_project_json, ConfiguredServer,
+    ServerSource, Transport,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -306,7 +306,7 @@ impl ClaudeMcpPolicy {
             .map(|dir| claude_project_settings(dir))
             .unwrap_or_default()
             .iter()
-            .filter_map(|path| load_json(path))
+            .filter_map(|path| load_project_json(path))
         {
             let denied = rules(&settings, "deniedMcpServers").unwrap_or_default();
             if rejected(&get_disabled_servers(&settings)) || denies(&denied) {
@@ -508,3 +508,6 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
     p[pi..].iter().all(|c| *c == '*')
 }
+
+#[cfg(test)]
+mod tests;

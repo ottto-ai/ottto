@@ -983,6 +983,17 @@ pub(crate) enum GitOutputError {
     TimedOut,
 }
 
+/// `git -C <dir> <args>` with the folder's own `core.fsmonitor` turned off:
+/// reading the index must never run a command that folder's config names.
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "core.fsmonitor=false", "-C"])
+        .arg(dir)
+        .args(args);
+    command
+}
+
 /// Successful git stdout, read while git runs so output over the pipe buffer
 /// cannot stall it. Reading stops past `max_bytes` (git then gets SIGPIPE).
 /// On timeout the child is killed and reaped; a reader still held open by a
@@ -992,13 +1003,8 @@ pub(crate) fn git_stdout_capped(
     args: &[&str],
     max_bytes: usize,
 ) -> Result<Vec<u8>, GitOutputError> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let mut command = git_command(dir, args);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| GitOutputError::Failed)?;
     let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
     fn stop(

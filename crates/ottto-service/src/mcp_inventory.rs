@@ -23,7 +23,7 @@ use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
-use crate::snapshots::SnapshotSource;
+use crate::snapshots::{load_claude_settings_document as load_project_json, SnapshotSource};
 use crate::upload_policy::remembered_policy;
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
@@ -541,7 +541,7 @@ fn claude_project_settings(project_dir: &Path) -> Vec<PathBuf> {
 fn claude_loading_env(settings_files: &[PathBuf]) -> ClaudeLoadingEnv {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     for settings in settings_files {
-        let Some(value) = load_json(settings) else {
+        let Some(value) = load_project_json(settings) else {
             continue;
         };
         let Some(env) = value.get("env").and_then(Value::as_object) else {
@@ -911,13 +911,15 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                         servers.insert(name.clone(), server);
                     }
                 }
-                if let Some(dot_mcp) = load_json(&Path::new(project_dir).join(".mcp.json")) {
+                // Project files: a non-regular or oversized one reads as missing.
+                if let Some(dot_mcp) = load_project_json(&Path::new(project_dir).join(".mcp.json"))
+                {
                     let approvals: Vec<&Value> =
                         user_settings.iter().chain([project_cfg]).collect();
                     let project_settings: Vec<Value> =
                         claude_project_settings(Path::new(project_dir))
                             .iter()
-                            .filter_map(|path| load_json(path))
+                            .filter_map(|path| load_project_json(path))
                             .collect();
                     for (name, cfg) in mcp_servers_block(&dot_mcp) {
                         let Some(mut server) =
@@ -1022,7 +1024,7 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                 // No cwd here: a server off in any project is treated as off.
                 disabled_names.extend(get_disabled_servers(project_cfg));
                 for settings in claude_project_settings(Path::new(project_dir)) {
-                    if let Some(value) = load_json(&settings) {
+                    if let Some(value) = load_project_json(&settings) {
                         disabled_names.extend(get_disabled_servers(&value));
                     }
                 }

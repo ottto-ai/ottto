@@ -1378,6 +1378,53 @@ fn capped_git_output_drains_large_output_and_refuses_over_cap() {
     fs::remove_dir_all(repo).unwrap();
 }
 
+#[test]
+fn git_probes_turn_off_the_folders_fsmonitor() {
+    let command = git_command(Path::new("/repo"), &["ls-files", "-z"]);
+    let argv: Vec<&std::ffi::OsStr> = command.get_args().collect();
+    assert_eq!(
+        argv,
+        [
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            "/repo",
+            "ls-files",
+            "-z"
+        ]
+    );
+
+    // A folder whose own config names an fsmonitor command: plain git runs
+    // it while reading the index; the daemon's probe does not.
+    let repo = init_git_repo("git-fsmonitor");
+    let marker = repo.join("fsmonitor-ran");
+    let hook = repo.join("fsmonitor-hook");
+    let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    test_scratch::write_executable(&hook, script.as_bytes(), 0o755);
+    run_git(&repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    let plain = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["ls-files", "-z"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(
+        marker.exists(),
+        "plain git ls-files runs the folder's fsmonitor"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let listed = git_stdout_capped(&repo, &["ls-files", "-z"], GIT_STDOUT_MAX_BYTES).unwrap();
+    assert_eq!(listed, b"README.md\0");
+    assert_eq!(
+        git_stdout(&repo, &["rev-parse", "--is-inside-work-tree"]).as_deref(),
+        Some("true")
+    );
+    assert!(!marker.exists(), "the probe never runs the fsmonitor");
+    fs::remove_dir_all(repo).unwrap();
+}
+
 fn context_markdown_with_mcp_tools(count: usize) -> String {
     let mut markdown = String::from(
         "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### MCP Tools\n| Tool | Server | Tokens |\n|---|---|---:|\n",
