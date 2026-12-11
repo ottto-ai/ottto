@@ -862,17 +862,18 @@ impl McpRoster {
                     && str_at(namespace, "name").is_some_and(|name| name.starts_with("mcp__"))
             })
             .count();
+        if mcp_count == 0 {
+            self.invalidate_codex_tools();
+            return;
+        }
         let counts = self
             .opening_tools
             .as_mut()
-            .filter(|_| mcp_count > 0)
             .and_then(|tools| tools.count(raw?, namespaces.len(), mcp_count));
-        if self.opening_tools.is_some() && mcp_count > 0 && counts.is_none() {
+        if counts.is_none() && self.opening_tools.is_some() {
             crate::local_resource_diagnostics::pass_outcomes(|counts| {
                 counts.codex_mcp_full_tokens_unavailable += 1;
             });
-        }
-        if counts.is_none() && self.opening_tools.is_some() {
             self.invalidate_codex_tools();
         }
         for (offset, namespace) in namespaces.iter().enumerate() {

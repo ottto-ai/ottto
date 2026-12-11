@@ -341,6 +341,28 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
     }
 }
 
+/// [regress] An eligible pre-list prefix writes v4 until a copied
+/// header makes the opening ineligible.
+#[test]
+fn copied_codex_opening_drops_the_pending_roster_before_the_list() {
+    let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
+    codex.session_start.enable_mcp_roster();
+    for (id, expected) in [
+        ("00000000-0000-4000-8000-000000000001", 4),
+        ("00000000-0000-4000-8000-000000000002", 1),
+    ] {
+        crate::snapshots::apply_codex_line(
+            &serde_json::json!({"type": "session_meta", "payload": {
+                "id": id, "model_provider": "openai", "originator": "codex_exec"
+            }}),
+            &mut codex,
+        );
+        let facts = crate::snapshots::tail_source::fact_pages(&codex).unwrap();
+        let (_, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+        assert_eq!(data[..2], [6, expected]);
+    }
+}
+
 /// `name` with 3 responses committed, plus one session-fact page at `page`,
 /// as a later build stores it.
 fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -> String {

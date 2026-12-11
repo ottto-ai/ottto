@@ -308,17 +308,31 @@ fn assert_codex_preseal_checkpoints(name: &str, opening: &str, first_usage: (u64
         assert_codex_checkpoint(name, boundary, complete, split, &growth, Some(expected));
     }
 
-    if name == "codex_mcp_full_tokens" {
-        let identical: Value = serde_json::from_str(&opening[..after_header]).unwrap();
-        let mut instructions = identical.clone();
-        instructions["payload"]["base_instructions"]["text"] = json!("Use different instructions.");
-        let mut fork = identical.clone();
-        fork["payload"]["forked_from_id"] = json!("00000000-0000-4000-8000-000000000002");
-        for (boundary, header, tokens) in [
-            ("identical_header", identical, Some(expected)),
-            ("conflicting_instructions", instructions, None),
-            ("conflicting_fork", fork, None),
-        ] {
+    let identical: Value = serde_json::from_str(&opening[..after_header]).unwrap();
+    let mut instructions = identical.clone();
+    instructions["payload"]["base_instructions"]["text"] = json!("Use different instructions.");
+    let mut fork = identical.clone();
+    fork["payload"]["forked_from_id"] = json!("00000000-0000-4000-8000-000000000002");
+    for (boundary, header, tokens) in [
+        ("identical_header", identical, Some(expected)),
+        ("conflicting_instructions", instructions.clone(), None),
+        ("conflicting_fork", fork, None),
+    ] {
+        let wrapped = json!({"session_meta": {"payload": header["payload"]}});
+        let complete = format!(
+            "{}{wrapped}\n{}",
+            &opening[..after_tools],
+            &opening[after_tools..]
+        );
+        assert_codex_checkpoint(
+            name,
+            &format!("wrapped_{boundary}"),
+            &complete,
+            after_tools,
+            &growth,
+            tokens,
+        );
+        if name == "codex_mcp_full_tokens" {
             let complete = format!(
                 "{}{header}\n{}",
                 &opening[..after_tools],
@@ -326,6 +340,25 @@ fn assert_codex_preseal_checkpoints(name: &str, opening: &str, first_usage: (u64
             );
             assert_codex_checkpoint(name, boundary, &complete, after_tools, &growth, tokens);
         }
+    }
+    if name == "codex_mcp_full_tokens" {
+        instructions["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        let complete = format!(
+            "{}{instructions}\n{}",
+            &opening[..after_tools],
+            &opening[after_tools..]
+        );
+        assert_codex_checkpoint(
+            name,
+            "conflicting_header_without_id",
+            &complete,
+            after_tools,
+            &growth,
+            None,
+        );
     }
 }
 
@@ -354,7 +387,10 @@ fn assert_codex_checkpoint(
         .collect();
     index.record_accepted_snapshot_fingerprints(&accepted);
     let prior = disk.commit(&scanner.cache, source, &mut index);
-    if boundary == "after_tools" {
+    if matches!(
+        boundary,
+        "after_header" | "after_pre_list_message" | "after_tools"
+    ) {
         assert!(warm.snapshots.is_empty(), "unsealed opening sends nothing");
         let (_, abandoned, _) = other_page(&c, &disk.owner(source), source, prior.clone());
         assert!(

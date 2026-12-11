@@ -1382,12 +1382,20 @@ impl SessionStartState {
     pub(in crate::snapshots) fn note_codex_session_meta(&mut self, row: &Value) {
         if let Some(meta) = row.get("payload") {
             self.note_client_version(str_at(meta, "cli_version"));
-            self.fence_repeated_codex_tools_header(meta);
         }
         if self.frozen {
             return;
         }
         self.feed_codex_prelude(row, &[]);
+        if matches!(self.codex_tokens, CodexStartTokens::Open(_))
+            && self
+                .codex_prelude
+                .as_ref()
+                .is_some_and(|parser| parser.prelude().is_fork)
+            && let Some(roster) = &mut self.mcp_roster
+        {
+            roster.invalidate_codex_tools();
+        }
     }
 
     /// Feeds the one Codex prelude parser and folds the

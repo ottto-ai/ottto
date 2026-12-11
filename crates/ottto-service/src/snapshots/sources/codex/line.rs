@@ -209,6 +209,11 @@ pub(in crate::snapshots) fn apply_codex_line_with_raw(
     raw: Option<&str>,
 ) {
     apply_codex_envelope_line(value, accumulator);
+    if let Some(meta) = codex_session_meta_payload(value) {
+        accumulator
+            .session_start
+            .fence_repeated_codex_tools_header(meta);
+    }
     if string_eq_at(value, &["type"], "session_meta") {
         accumulator.session_start.note_codex_session_meta(value);
     }

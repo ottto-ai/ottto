@@ -920,14 +920,11 @@ impl Fact {
             Self::CodexPrelude if acc.session_start.has_sealed_codex_start() => {
                 CODEX_PRELUDE_EXTENSION_VERSION
             }
-            Self::McpServers => {
-                let fact = acc.session_start.mcp_roster_fact();
-                e.varint(fact.version())?;
-                return acc.session_start.put_mcp_roster(e, fact);
-            }
             _ => FACT_VERSION,
         };
-        e.varint(version)?;
+        if self != Self::McpServers {
+            e.varint(version)?;
+        }
         match self {
             Self::Title => acc.title.put(e),
             Self::FirstPrompt => {
@@ -953,7 +950,11 @@ impl Fact {
             }
             Self::OpeningSettings => acc.session_start.put_opening_fact(e),
             Self::AgentLabel => acc.codex_agent_label.put(e),
-            Self::McpServers => unreachable!("roster tag and body are written together"),
+            Self::McpServers => {
+                let fact = acc.session_start.mcp_roster_fact();
+                e.varint(fact.version())?;
+                acc.session_start.put_mcp_roster(e, fact)
+            }
             Self::CodexPrelude => {
                 acc.session_start.put_codex_prelude_fact(e)?;
                 acc.session_start.put_sealed_codex_start(e)

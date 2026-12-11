@@ -263,20 +263,19 @@ impl Tool<'_> {
 impl SessionStartState {
     /// A repeated header can arrive on either side of a checkpoint. Its
     /// opening metadata must agree before the provisional tools can prove.
-    pub(super) fn fence_repeated_codex_tools_header(&mut self, meta: &Value) {
+    pub(in crate::snapshots) fn fence_repeated_codex_tools_header(&mut self, meta: &Value) {
         let (Some(prelude), super::CodexStartTokens::Open(open), Some(roster)) =
             (&self.codex_prelude, self.codex_tokens, &mut self.mcp_roster)
         else {
             return;
         };
         let repeated = str_at(meta, "id").or_else(|| str_at(meta, "session_id"));
-        let same_session = prelude
-            .session_id()
-            .zip(repeated)
-            .is_some_and(|(first, next)| {
+        let same_session = repeated.is_none_or(|next| {
+            prelude.session_id().is_some_and(|first| {
                 crate::snapshots::resolve_codex_identity(first)
                     == crate::snapshots::resolve_codex_identity(next)
-            });
+            })
+        });
         if same_session
             && (super::base_instructions(meta).map(super::codex_system_digest)
                 != open.metadata.map(|text| text.digest)
