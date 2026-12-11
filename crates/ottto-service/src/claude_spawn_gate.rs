@@ -305,14 +305,12 @@ pub(crate) fn empty_working_dir() -> std::io::Result<EmptyWorkingDir> {
     Ok(EmptyWorkingDir { path })
 }
 
+/// Created owner-only in the `mkdir` itself, so nothing else is ever chmodded.
 fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(path)?;
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }
 
 /// The one fixed folder, inside the support folder, that the `/context` read
@@ -450,9 +448,21 @@ fn check_fixed_empty_dir(path: &Path) -> Result<DirId, FixedEmptyDirRefusal> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         if metadata.mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            // Repaired through a handle to this same folder, never by path.
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(path)
+                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+            let opened = dir
+                .metadata()
+                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+            if dir_id(&opened) != dir_id(&metadata) {
+                return Err(FixedEmptyDirRefusal::Unavailable);
+            }
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
         }
     }
