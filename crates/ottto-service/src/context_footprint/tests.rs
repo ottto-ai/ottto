@@ -1395,18 +1395,20 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
             "-z"
         ]
     );
-    let envs: Vec<_> = command.get_envs().collect();
+    let envs: BTreeMap<_, _> = command.get_envs().collect();
+    let os = std::ffi::OsStr::new;
     assert_eq!(
         envs,
-        [(
-            std::ffi::OsStr::new("GIT_NO_LAZY_FETCH"),
-            Some(std::ffi::OsStr::new("1"))
-        )]
+        BTreeMap::from([
+            (os("GIT_ALLOW_PROTOCOL"), Some(os(""))),
+            (os("GIT_NO_LAZY_FETCH"), Some(os("1"))),
+        ])
     );
 
     // A folder whose own config names an fsmonitor command: plain git runs
     // it while reading the index; the daemon's probe does not. The fixture's
-    // git ignores host config; the hook names its marker from its own path.
+    // git ignores host config; the hook is named relative to the worktree
+    // and names its marker from its own path, so no temp path reaches a shell.
     let repo = temp_dir("git-fsmonitor");
     let git = |args: &[&str]| {
         let output = Command::new("git")
@@ -1425,7 +1427,7 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
     let hook = repo.join("fsmonitor-hook");
     let marker = repo.join("fsmonitor-hook.ran");
     test_scratch::write_executable(&hook, b"#!/bin/sh\ntouch \"$0.ran\"\n", 0o755);
-    git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    git(&["config", "core.fsmonitor", "./fsmonitor-hook"]);
     git(&["ls-files", "-z"]);
     assert!(
         marker.exists(),

@@ -11,8 +11,8 @@ use std::time::Duration;
 /// never exhausts memory or blocks discovery and the policy pass. Such a
 /// `.mcp.json` declares nothing; such a settings file may hold a veto, so its
 /// project's servers are not started. An empty, malformed or non-UTF-8
-/// settings file is skipped, as Claude Code skips it, and an ordinary project
-/// still works.
+/// settings file is skipped, as Claude Code skips it, a `.claude` that is a
+/// file holds no settings, and an ordinary project still works.
 #[test]
 fn project_config_files_are_read_bounded() {
     let home = ScratchDir::new("ottto-mcp-project-config");
@@ -22,10 +22,15 @@ fn project_config_files_are_read_bounded() {
     let vetoed = home.join("vetoed");
     let empty = home.join("empty");
     let broken = home.join("broken");
-    let all = [&endless, &piped, &normal, &vetoed, &empty, &broken];
+    let dotfile = home.join("dotfile");
+    let all = [
+        &endless, &piped, &normal, &vetoed, &empty, &broken, &dotfile,
+    ];
     for dir in all {
         fs::create_dir_all(dir.join(".claude")).expect("create project dir");
     }
+    fs::remove_dir(dotfile.join(".claude")).expect("remove .claude folder");
+    fs::write(dotfile.join(".claude"), "").expect("write .claude file");
     symlink("/dev/zero", endless.join(".mcp.json")).expect("link .mcp.json");
     symlink("/dev/zero", endless.join(".claude").join("settings.json"))
         .expect("link settings.json");
@@ -50,6 +55,7 @@ fn project_config_files_are_read_bounded() {
         (&vetoed, "vetoed"),
         (&empty, "empty"),
         (&broken, "broken"),
+        (&dotfile, "dotfile"),
     ];
     for (dir, name) in named {
         fs::write(
@@ -100,6 +106,7 @@ fn project_config_files_are_read_bounded() {
         rows,
         vec![
             ("broken", false, Some(broken.as_path())),
+            ("dotfile", false, Some(dotfile.as_path())),
             ("empty", false, Some(empty.as_path())),
             ("normal", false, Some(normal.as_path())),
             ("vetoed", true, Some(vetoed.as_path())),

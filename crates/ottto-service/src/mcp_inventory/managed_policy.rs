@@ -314,6 +314,8 @@ impl ClaudeMcpPolicy {
             let settings = match read_claude_settings_document(&path) {
                 ClaudeSettingsDocument::Parsed(settings) => settings,
                 ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
+                // A `.claude` that is a file holds no settings file.
+                ClaudeSettingsDocument::Failed if settings_absent(&path) => continue,
                 ClaudeSettingsDocument::Failed => return true,
             };
             let denied = rules(&settings, "deniedMcpServers").unwrap_or_default();
@@ -515,6 +517,16 @@ fn glob(pattern: &str, text: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '*')
+}
+
+/// The settings path does not exist: absent, or a parent is not a folder.
+fn settings_absent(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    })
 }
 
 #[cfg(test)]
