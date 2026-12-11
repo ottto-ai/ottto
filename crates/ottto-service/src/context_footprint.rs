@@ -983,14 +983,17 @@ pub(crate) enum GitOutputError {
     TimedOut,
 }
 
-/// `git -C <dir> <args>` with the folder's own `core.fsmonitor` turned off:
-/// reading the index must never run a command that folder's config names.
+/// `git -C <dir> <args>` that only reads local state: the folder's own
+/// `core.fsmonitor` is off (an empty value, which older git also reads as
+/// off), and no transport runs, so a missing object is never fetched.
+/// Reading the index must never run a command that folder's config names.
 fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
-        .args(["-c", "core.fsmonitor=false", "-C"])
+        .args(["-c", "core.fsmonitor=", "-c", "protocol.allow=never", "-C"])
         .arg(dir)
-        .args(args);
+        .args(args)
+        .env("GIT_NO_LAZY_FETCH", "1");
     command
 }
 

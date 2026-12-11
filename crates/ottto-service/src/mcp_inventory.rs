@@ -824,15 +824,16 @@ fn mcp_servers_block(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
 /// They are ordinary configured servers: the agent's own normalizer parses
 /// them, a relative `cwd` resolves against the plugin `root`, and the harvest
 /// probes them. Claude Code substitutes `${CLAUDE_PLUGIN_ROOT}` with the root.
+/// The file is read bounded: a local plugin can live in a project folder.
 fn plugin_servers(
     file: &Path,
     root: &Path,
     prefix: &str,
     normalize: fn(&str, &Value, Option<&Path>) -> Option<ConfiguredServer>,
 ) -> Vec<ConfiguredServer> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
+    let bytes = crate::snapshots::read_bounded_settings_file(file).unwrap_or_default();
+    // Unreadable or not UTF-8: empty, which declares nothing.
+    let text = String::from_utf8(bytes).unwrap_or_default();
     // Claude Code substitutes the plugin root for this token; a root that is
     // not valid inside a JSON string fails to parse and declares nothing.
     let text = text.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
@@ -911,7 +912,6 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                         servers.insert(name.clone(), server);
                     }
                 }
-                // Project files: a non-regular or oversized one reads as missing.
                 if let Some(dot_mcp) = load_project_json(&Path::new(project_dir).join(".mcp.json"))
                 {
                     let approvals: Vec<&Value> =

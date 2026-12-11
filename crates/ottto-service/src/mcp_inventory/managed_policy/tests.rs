@@ -107,3 +107,26 @@ fn project_config_files_are_read_bounded() {
     );
     assert_eq!(enable_tool_search.as_deref(), Some("true"));
 }
+
+/// The byte cap: a settings file of exactly 1 MiB is read; one byte more is
+/// refused as unreadable, not as malformed.
+#[test]
+fn project_settings_cap_is_exactly_one_mebibyte() {
+    use crate::snapshots::{read_claude_settings_document, ClaudeSettingsDocument};
+
+    const CAP: usize = 1024 * 1024;
+    let dir = ScratchDir::new("ottto-mcp-settings-cap");
+    let path = dir.join("settings.json");
+    let document = |len: usize| format!("{{\"k\":\"{}\"}}", "x".repeat(len - 8));
+    fs::write(&path, document(CAP)).expect("write cap-sized settings");
+    assert_eq!(fs::metadata(&path).unwrap().len(), CAP as u64);
+    assert!(matches!(
+        read_claude_settings_document(&path),
+        ClaudeSettingsDocument::Parsed(_)
+    ));
+    fs::write(&path, document(CAP + 1)).expect("write oversized settings");
+    assert!(matches!(
+        read_claude_settings_document(&path),
+        ClaudeSettingsDocument::Failed
+    ));
+}
