@@ -419,25 +419,86 @@ pub(super) fn run_codex_home_command(
     run_prepared_command_capture(command, timeout)
 }
 
+/// macOS's keychain tool. The daemon runs the system copy by this absolute
+/// path, never the first `security` found on the command search path.
+const SYSTEM_KEYCHAIN_TOOL: &str = "/usr/bin/security";
+
+/// Where the keychain tool comes from. The daemon always uses the system copy;
+/// unit tests put a fake `security` on the command search path instead.
+#[derive(Clone, Copy)]
+pub(super) enum KeychainToolSource {
+    System,
+    SearchPath,
+}
+
+const KEYCHAIN_TOOL_SOURCE: KeychainToolSource = if cfg!(test) {
+    KeychainToolSource::SearchPath
+} else {
+    KeychainToolSource::System
+};
+
+pub(super) fn keychain_tool_path_from(source: KeychainToolSource) -> Option<PathBuf> {
+    match source {
+        KeychainToolSource::System => {
+            let path = Path::new(SYSTEM_KEYCHAIN_TOOL);
+            path.is_file().then(|| path.to_path_buf())
+        }
+        KeychainToolSource::SearchPath => crate::command_env::executable_path("security"),
+    }
+}
+
+/// The keychain tool to run, or `None` on a machine without one.
+pub(super) fn keychain_tool_path() -> Option<PathBuf> {
+    keychain_tool_path_from(KEYCHAIN_TOOL_SOURCE)
+}
+
+/// The keychain tool command, built the same way [`run_command_capture`]
+/// builds a program found on the search path.
+pub(super) fn keychain_tool_command(source: KeychainToolSource, args: &[&str]) -> Option<Command> {
+    let mut command = program_command(keychain_tool_path_from(source)?, args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Some(command)
+}
+
+/// Runs the keychain tool from [`keychain_tool_path`].
+pub(super) fn run_keychain_tool_capture(args: &[&str], timeout: Duration) -> CommandOutput {
+    match keychain_tool_command(KEYCHAIN_TOOL_SOURCE, args) {
+        Some(command) => run_prepared_command_capture(command, timeout),
+        None => command_not_found(),
+    }
+}
+
+fn command_not_found() -> CommandOutput {
+    CommandOutput {
+        command_found: false,
+        success: false,
+        status_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+fn program_command(program_path: PathBuf, args: &[&str]) -> Command {
+    let mut command = Command::new(program_path);
+    command.args(args);
+    if let Some(path_env) = crate::command_env::path_env() {
+        command.env("PATH", path_env);
+    }
+    command
+}
+
 pub(super) fn run_command_capture_with_exact_env(
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> CommandOutput {
     let Some(program_path) = crate::command_env::executable_path(program) else {
-        return CommandOutput {
-            command_found: false,
-            success: false,
-            status_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-        };
+        return command_not_found();
     };
-    let mut command = Command::new(program_path);
-    command.args(args);
-    if let Some(path_env) = crate::command_env::path_env() {
-        command.env("PATH", path_env);
-    }
+    let mut command = program_command(program_path, args);
     if program == "pi" && args == ["--list-models"] {
         command.envs(crate::command_env::provider_env());
     }

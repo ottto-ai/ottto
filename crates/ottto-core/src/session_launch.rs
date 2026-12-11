@@ -107,6 +107,7 @@ pub fn execute_launch_plan(plan: &SessionLaunchExecPlanV1) -> Reason {
         .env("USER", &user.name)
         .env("LOGNAME", user.name)
         .env("PWD", cwd)
+        .env_remove(crate::OTTTO_CONTROL_TOKEN_ENV)
         .env_remove("OTTTO_CONTROL_TOKEN");
     let _ = command.exec();
     Reason::ExecFailed
@@ -160,9 +161,9 @@ mod tests {
         let user = launch_user().unwrap();
         let plan = SessionLaunchExecPlanV1 {
             program: Some("/bin/sh".into()),
-            argv: Some(vec!["-c".into(), "test \"$HOME\" = \"$EXPECTED_HOME\" && test \"$USER\" = \"$EXPECTED_USER\" && test \"$LOGNAME\" = \"$EXPECTED_USER\" && test -z \"${ANTHROPIC_API_KEY+x}\" && test -z \"${OTTTO_CONTROL_TOKEN+x}\" && test \"$(pwd -P)\" = \"$EXPECTED_CWD\"".into()]),
+            argv: Some(vec!["-c".into(), format!("test \"$HOME\" = \"$EXPECTED_HOME\" && test \"$USER\" = \"$EXPECTED_USER\" && test \"$LOGNAME\" = \"$EXPECTED_USER\" && test -z \"${{ANTHROPIC_API_KEY+x}}\" && test -z \"${{OTTTO_CONTROL_TOKEN+x}}\" && test -z \"${{{}+x}}\" && test \"$(pwd -P)\" = \"$EXPECTED_CWD\"", crate::OTTTO_CONTROL_TOKEN_ENV)]),
             cwd: Some(root.to_string_lossy().into_owned()), cwd_dev: Some(metadata.dev()), cwd_ino: Some(metadata.ino()),
-            env_unset: Some(vec!["ANTHROPIC_API_KEY".into(), "OTTTO_CONTROL_TOKEN".into()]),
+            env_unset: Some(vec!["ANTHROPIC_API_KEY".into()]),
             env_set: Some(BTreeMap::from([
                 ("HOME".into(), "/wrong-home".into()), ("USER".into(), "wrong-user".into()), ("LOGNAME".into(), "wrong-user".into()),
                 ("EXPECTED_HOME".into(), user.home.to_string_lossy().into_owned()), ("EXPECTED_USER".into(), user.name),
@@ -174,6 +175,7 @@ mod tests {
             .args(["session_launch::tests::executor_uses_passwd_identity_scrubs_secrets_and_rejects_changed_folder", "--exact"])
             .env("OTTTO_SYNTHETIC_LAUNCH_PLAN", serde_json::to_string(&plan).unwrap())
             .env("ANTHROPIC_API_KEY", "synthetic-key").env("OTTTO_CONTROL_TOKEN", "synthetic-token")
+            .env(crate::OTTTO_CONTROL_TOKEN_ENV, "synthetic-token")
             .output().unwrap()
         };
         let result = run();

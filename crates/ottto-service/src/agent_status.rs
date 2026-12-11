@@ -581,10 +581,12 @@ use collect::default_codex_home;
 use collect::executable_exists;
 pub(crate) use collect::home_dir;
 use collect::home_path;
+use collect::keychain_tool_path;
 use collect::not_installed_snapshot;
 use collect::plan_observation_from_snapshot_account;
 use collect::run_codex_home_command;
 use collect::run_command_capture;
+use collect::run_keychain_tool_capture;
 #[cfg(test)]
 use collect::single_agent_status_collection;
 #[cfg(test)]
