@@ -1756,15 +1756,6 @@ fn cap_preview_line(line: String) -> String {
         .collect()
 }
 
-/// A short run of `[A-Za-z0-9._-]`.
-fn is_safe_preview_scalar(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
 /// Whether a Claude Code setting's value may be shown: switches, exporter and
 /// protocol kinds must be one of their supported values and the timeout a
 /// number. Anything else (for example a token pasted into a switch) is
@@ -1790,10 +1781,15 @@ fn is_known_claude_setting_value(setting: &str, value: &str) -> bool {
 
 /// `scheme://host[:port]` of an endpoint, followed by `/…` when a path,
 /// query or fragment was present (never shown). Only `http`, `https`,
-/// `grpc` and `grpcs`. The authority ends at the first `/`, `?` or `#`, so an
-/// `@` after it is never read as userinfo; userinfo inside it is dropped.
-/// `None` (redact the whole value) for anything else.
+/// `grpc` and `grpcs`, and only values made of plain URL characters (no
+/// backslash, whitespace, control or non-ASCII characters). The authority
+/// ends at the first `/`, `?` or `#`, so an `@` after it is never read as
+/// userinfo; userinfo inside it is dropped. `None` (redact the whole value)
+/// for anything else.
 fn preview_endpoint(value: &str) -> Option<String> {
+    if !value.bytes().all(is_plain_url_byte) {
+        return None;
+    }
     let (scheme, rest) = value.split_once("://")?;
     if !matches!(scheme, "http" | "https" | "grpc" | "grpcs") {
         return None;
@@ -1811,19 +1807,43 @@ fn preview_endpoint(value: &str) -> Option<String> {
     Some(format!("{scheme}://{host_port}{tail}"))
 }
 
-/// `host[:port]` where host is `localhost`, a dotted name or IPv4 address
-/// (labels over 32 characters masked) or a bracketed IPv6 address, and the
-/// port is numeric.
+/// RFC 3986 unreserved and reserved characters, plus `%`.
+fn is_plain_url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'['
+                | b']'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'%'
+        )
+}
+
+/// `host[:port]` where host is `localhost`, an IPv4 address, a bracketed
+/// IPv6 address or a dotted name of `[a-z0-9-]` labels (labels of 32 bytes
+/// or more masked), and the port is numeric.
 fn preview_authority(authority: &str) -> Option<String> {
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let (address, after) = bracketed.split_once(']')?;
-        let ipv6 = address.contains(':')
-            && address
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'));
-        if !ipv6 {
-            return None;
-        }
+        address.parse::<std::net::Ipv6Addr>().ok()?;
         let port = match after {
             "" => None,
             _ => Some(after.strip_prefix(':')?),
@@ -1844,25 +1864,23 @@ fn preview_authority(authority: &str) -> Option<String> {
 }
 
 fn preview_host_name(host: &str) -> Option<String> {
-    if host == "localhost" {
+    if host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok() {
         return Some(host.to_string());
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let valid = labels.len() >= 2
-        && labels.iter().all(|label| {
+    let valid = host.split('.').count() >= 2
+        && host.split('.').all(|label| {
             !label.is_empty()
                 && label
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
         });
     valid.then(|| {
-        labels
-            .iter()
+        host.split('.')
             .map(|label| {
-                if label.len() > 32 {
+                if label.len() >= 32 {
                     PREVIEW_REDACTED
                 } else {
-                    *label
+                    label
                 }
             })
             .collect::<Vec<_>>()
@@ -1898,7 +1916,6 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
 /// Codex `otel` settings whose values may be shown, by exact key path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodexOtelSetting {
-    Environment,
     LogUserPrompt,
     ExporterKind,
     Protocol,
@@ -1908,7 +1925,6 @@ enum CodexOtelSetting {
 fn codex_otel_setting(path: &[&str]) -> Option<CodexOtelSetting> {
     use CodexOtelSetting::*;
     Some(match path {
-        ["otel", "environment"] => Environment,
         ["otel", "log_user_prompt"] => LogUserPrompt,
         ["otel", "exporter" | "trace_exporter" | "metrics_exporter"] => ExporterKind,
         // Single-key endpoint form of older configs.
@@ -1926,14 +1942,15 @@ fn codex_otel_setting(path: &[&str]) -> Option<CodexOtelSetting> {
 
 /// Fail-closed preview of Codex config lines. Unfenced, it covers the
 /// `[otel]`/`[otel.*]` tables and root `otel.*` keys; fenced, every line
-/// between the markers. Table headers are kept, comments dropped, key
-/// segments shown when they are short plain words, and values redacted
+/// between the markers. Table headers are kept, comments dropped, known
+/// `otel` key names shown and other names masked, and values redacted
 /// unless the exact key path is a safe setting with a supported value.
 /// Inside the fence, Ottto's exact generated lines keep their existing
 /// rendering. Continuation lines of multi-line strings, arrays and inline
-/// tables are redacted whole. Lines outside the shown region are only lexed
-/// (no key parsing or allocation), and shown lines stop at the preview's own
-/// line and byte budget, checked before a line is parsed.
+/// tables are redacted whole. Key-value lines outside the shown region are
+/// only lexed; table headers there (up to 240 bytes) are parsed to track the
+/// current table. Shown lines stop at the preview's own line and byte budget,
+/// checked before a line is parsed.
 fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
     let budget = MANAGED_CONFIG_PREVIEW_MAX_LINES * MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH;
     let mut lines: Vec<String> = Vec::new();
@@ -2140,19 +2157,31 @@ fn is_otel_path(path: &[TomlKeySegment<'_>]) -> bool {
         .is_some_and(|segment| !segment.escaped && segment.text == "otel")
 }
 
-/// Key path as written, with every segment that is not a short plain word
-/// (`[A-Za-z0-9_-]`, at most 32 characters, no escapes) masked.
+/// Codex `otel` key and table names the preview shows; any other segment,
+/// including custom header names, is masked.
+const CODEX_OTEL_PREVIEW_NAMES: [&str; 14] = [
+    "otel",
+    "environment",
+    "log_user_prompt",
+    "exporter",
+    "trace_exporter",
+    "metrics_exporter",
+    "otlp-http",
+    "otlp-grpc",
+    "statsig",
+    "endpoint",
+    "protocol",
+    "headers",
+    "exporter_otlp_endpoint",
+    "exporter_otlp_headers",
+];
+
+/// Key path as written, with every segment that is not a known Codex `otel`
+/// name masked.
 fn render_toml_key_path(path: &[TomlKeySegment<'_>]) -> String {
     path.iter()
         .map(|segment| {
-            let plain = !segment.escaped
-                && !segment.text.is_empty()
-                && segment.text.len() <= 32
-                && segment
-                    .text
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-            if plain {
+            if !segment.escaped && CODEX_OTEL_PREVIEW_NAMES.contains(&segment.text) {
                 segment.raw.to_string()
             } else {
                 format!("\"{PREVIEW_REDACTED}\"")
@@ -2182,9 +2211,6 @@ fn codex_preview_value(setting: CodexOtelSetting, value: &str) -> Option<String>
             return matches!(content, "true" | "false").then(|| content.to_string());
         }
         (CodexOtelSetting::LogUserPrompt, Some(_)) | (_, None) => return None,
-        (CodexOtelSetting::Environment, Some(_)) => {
-            is_safe_preview_scalar(content, 24).then(|| content.to_string())?
-        }
         (CodexOtelSetting::ExporterKind, Some(_)) => {
             matches!(content, "none" | "otlp-http" | "otlp-grpc" | "statsig")
                 .then(|| content.to_string())?
@@ -2382,13 +2408,38 @@ pub(super) fn managed_config_preview(
     body: Option<&str>,
 ) -> Option<serde_json::Value> {
     let body = body?;
-    crate::agent_configs::fence::extract_fence_lines(body)?;
+    if !has_complete_fence(body) {
+        return None;
+    }
     Some(json!({
         "path": path_label,
         "exists": true,
         "captured_at": current_rfc3339(),
         "lines": codex_preview_lines(body, true),
     }))
+}
+
+/// Exactly one complete `# ottto:start` / `# ottto:end` pair, the same rule
+/// as `extract_fence_lines`, without copying the fenced lines.
+fn has_complete_fence(body: &str) -> bool {
+    let mut inside = false;
+    let mut found = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == FENCE_START {
+            if found || inside {
+                return false;
+            }
+            inside = true;
+        } else if trimmed == FENCE_END {
+            if !inside {
+                return false;
+            }
+            inside = false;
+            found = true;
+        }
+    }
+    found && !inside
 }
 
 pub(super) fn read_optional_to_string(path: &PathBuf) -> Option<String> {
