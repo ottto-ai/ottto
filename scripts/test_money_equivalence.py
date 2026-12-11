@@ -1104,11 +1104,11 @@ class StepTraceTests(unittest.TestCase):
 class RequiredStepTraceTests(unittest.TestCase):
     def test_the_required_list_is_every_fixed_and_scheduling_cycle(self):
         required = money_equivalence.REQUIRED_STEP_TRACES
-        self.assertEqual(len(required), 900)
-        self.assertTrue({"ordinary_prepare_claude", "ordinary_prepare_codex",
-                         "ordinary_prepare_pi"} <= required)
-        self.assertNotIn("codex_continuation_prepare", required)
-        self.assertIn("codex_continuation_prepare", money_equivalence.HEAD_ONLY_STEP_TRACES)
+        self.assertEqual(len(required), 897)
+        head_only = {"codex_continuation_prepare", "ordinary_prepare_claude",
+                     "ordinary_prepare_codex", "ordinary_prepare_pi"}
+        self.assertFalse(head_only & required)
+        self.assertEqual(money_equivalence.HEAD_ONLY_STEP_TRACES, head_only)
         self.assertEqual(sum(name.startswith("schedule_") for name in required), 848)
         self.assertFalse({name for name in required if name.startswith("c11_")})
         # Each scheduling run is listed at its full length, and each result row once per run.
