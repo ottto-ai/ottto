@@ -749,61 +749,19 @@ impl OwnedSourceScan {
         }
         index.activate_quarantine_witness(source);
         let backfill_window_days = effective_backfill_window_days(requested_backfill_window_days);
-        let codex_title_metadata = if source == SnapshotSource::Codex {
-            let mut metadata = carry_cache.map_or_else(
-                || CodexTitleMetadata::load_from_roots(roots),
-                |(cache, scope)| {
-                    cache.with_codex_sidecars(scope, |facts| {
-                        CodexTitleMetadata::load_reused(roots, facts)
-                    })
-                },
-            );
-            metadata.scope_created_thread_census(index, roots);
-            metadata.record_stage_fields();
-            metadata
-        } else {
-            CodexTitleMetadata::default()
-        };
-        let claude_identity_census_was_complete = index.claude_desktop_identity_census_complete;
-        let claude_sidecar_was_incomplete = source == SnapshotSource::ClaudeCode
-            && (index
-                .claude_desktop_store_retry_not_before_unix_seconds
-                .is_some()
-                || index.claude_desktop_store_cursor.is_some()
-                || index.claude_desktop_store_sweep_had_errors);
-        let mut claude_title_metadata = if source == SnapshotSource::ClaudeCode {
-            let mut load = |facts: &mut _| {
-                ClaudeTitleMetadata::load_from_roots_reusing(roots, index, collected_at, facts)
-            };
-            if let Some((cache, _)) = carry_cache {
-                cache.with_desktop_titles(load)
-            } else {
-                load(&mut Default::default())
-            }
-        } else {
-            ClaudeTitleMetadata::default()
-        };
-        if source == SnapshotSource::ClaudeCode
-            && !claude_identity_census_was_complete
-            && !claude_title_metadata.original_identity_census_incomplete
-        {
-            // Attribute the existing account-held retry reads to their recovered
-            // metadata proof. This does not select, rearm or authorize any file.
-            claude_title_metadata.note_completed_account_holds(index);
-        }
-        let state_census_complete =
-            source != SnapshotSource::Codex || !codex_title_metadata.state_census_incomplete;
-        let sidecar_census_complete = match source {
-            SnapshotSource::Codex => !codex_title_metadata.sidecar_census_incomplete,
-            SnapshotSource::ClaudeCode => !claude_title_metadata.sidecar_census_incomplete,
-            SnapshotSource::Pi => true,
-        };
-        let sidecar_restart = (claude_sidecar_was_incomplete && sidecar_census_complete)
-            || (source == SnapshotSource::ClaudeCode
-                && claude_identity_census_was_complete
-                && claude_title_metadata.original_identity_census_incomplete);
+        let sources::SelectionMetadata {
+            claude: claude_title_metadata,
+            codex: codex_title_metadata,
+            sidecar_restart,
+        } = sources::with_codec!(source, S =>
+            S::selection_metadata(roots, index, collected_at, carry_cache)
+        );
+        let state_census_complete = !codex_title_metadata.state_census_incomplete;
+        let sidecar_census_complete = !codex_title_metadata.sidecar_census_incomplete
+            && !claude_title_metadata.sidecar_census_incomplete;
+        // A previously incomplete Claude sidecar either remains incomplete or
+        // requests a restart on completion. Both cases already veto idle.
         let healthy = !sidecar_restart
-            && !claude_sidecar_was_incomplete
             && state_census_complete
             && sidecar_census_complete
             && !claude_title_metadata.original_identity_census_incomplete;

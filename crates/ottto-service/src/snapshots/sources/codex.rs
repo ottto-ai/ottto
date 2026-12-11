@@ -2,6 +2,16 @@
 //! usage readers of one rollout line, the recovery capture settlement, the
 //! rollout header checks and the sidecar title metadata rows.
 
+use super::claude::ClaudePrepare;
+use super::SelectionMetadata;
+use crate::codex_prelude_footprint::CodexPreludeFeed;
+use crate::context_footprint::CwdProjection;
+use crate::snapshots::sampled_scan::SharedCache;
+use crate::snapshots::{ClaudeTitleMetadata, CodexTitleMetadata, OwnedSourceScan, ScanIndex};
+use crate::transcript_acquisition::Scope;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 pub(in crate::snapshots) mod config_defaults;
 pub(in crate::snapshots) mod counting;
 pub(crate) mod dictionary_slots;
@@ -19,6 +29,42 @@ pub(in crate::snapshots) mod tests;
 
 /// The Codex source: a marker type, never a value.
 pub(in crate::snapshots) enum Codex {}
+
+impl Codex {
+    pub(in crate::snapshots) const CLAUDE_PREPARE: Option<ClaudePrepare> = None;
+
+    pub(in crate::snapshots) fn selection_metadata(
+        roots: &[PathBuf],
+        index: &mut ScanIndex,
+        _collected_at: &str,
+        carry_cache: Option<(&SharedCache, &Scope)>,
+    ) -> SelectionMetadata {
+        let mut metadata = carry_cache.map_or_else(
+            || CodexTitleMetadata::load_from_roots(roots),
+            |(cache, scope)| {
+                cache.with_codex_sidecars(scope, |facts| {
+                    CodexTitleMetadata::load_reused(roots, facts)
+                })
+            },
+        );
+        metadata.scope_created_thread_census(index, roots);
+        metadata.record_stage_fields();
+        SelectionMetadata {
+            claude: ClaudeTitleMetadata::default(),
+            codex: metadata,
+            sidecar_restart: false,
+        }
+    }
+
+    pub(in crate::snapshots) fn attach_observer(
+        scan: OwnedSourceScan,
+        _cwds: &Arc<CwdProjection>,
+        preludes: &Arc<CodexPreludeFeed>,
+        roots: &[PathBuf],
+    ) -> OwnedSourceScan {
+        scan.with_line_observer("codex_prelude", preludes.observer(roots))
+    }
+}
 
 mod native_lines {
     use super::Codex;
