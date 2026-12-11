@@ -307,8 +307,8 @@ fn read_list(path: &Path) -> Result<Option<Vec<Map<String, Value>>>, &'static st
     Ok(Some(list.tasks))
 }
 
-/// One row. The readable id goes only while names are on and when it does
-/// not look like a credential; the keyed id needs only a valid id and key.
+/// One row. The readable id goes only while names are on and when the text
+/// filter keeps it unchanged; the keyed id needs only a valid id and key.
 fn row(
     task: &Map<String, Value>,
     owner: &(Option<String>, Option<String>),
@@ -330,11 +330,13 @@ fn row(
             .and_then(|(id, key)| opaque_hmac_id(key, "claude_desktop_task", id.as_str())),
         task_id: named(
             id.as_ref()
-                .map(|id| id.as_str().to_string())
-                .filter(|id| !scan::sensitive_text(id)),
+                .and_then(|id| scan::checked(id.as_str(), 128).filter(|text| text == id.as_str())),
         ),
+        // Checked again after the cut, which can end a word credential-shaped.
         display_name: named(
-            text("displayName").and_then(|name| scan::checked(name, scan::NAME_CHARS)),
+            text("displayName")
+                .and_then(|name| scan::checked(name, scan::NAME_CHARS))
+                .filter(|name| !scan::sensitive_text(name)),
         ),
         description: id
             .as_ref()
@@ -374,7 +376,10 @@ fn description(home: &Path, id: &ClaudeDesktopTaskId, file_path: &str) -> Option
     }
     let mut head = vec![0u8; scan::LIMITS.head_bytes];
     let (length, whole) = scan::read_head(&derived, &mut head)?;
-    scan::parse_frontmatter(&head[..length], whole).description
+    // Checked again after the cut, which can end a word credential-shaped.
+    scan::parse_frontmatter(&head[..length], whole)
+        .description
+        .filter(|description| !scan::sensitive_text(description))
 }
 
 /// Exactly one of `cronExpression` (five numeric fields or a named form, as
@@ -407,9 +412,11 @@ fn token(value: &str, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
 }
 
 /// The folder's own name, never a path or home-relative form, and not one
-/// that looks like a link, an email address or a credential.
+/// that looks like a link, an email address or a credential. A name over 200
+/// characters is not sent: a cut could end a word credential-shaped.
 fn folder_label(cwd: &Path) -> Option<String> {
     workspace_label(cwd)
+        .filter(|label| label.chars().count() <= 200)
         .and_then(|label| scan::checked(&label, 200))
         .filter(|label| !label.starts_with('~'))
 }

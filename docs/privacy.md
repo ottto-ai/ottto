@@ -458,8 +458,8 @@ changes (an unchanged result at most weekly); setting
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
 Claude Code auto memory folders: while Claude is on for this Mac, the server
-asks for it and the context read above is not turned off, at most every six
-hours the daemon lists the auto memory folders (`projects/*/memory`) in
+asks for it and the context read's local opt-outs above are not set, at most
+every six hours the daemon lists the auto memory folders (`projects/*/memory`) in
 `~/.claude` and in every Claude account folder registered with Ottto. It reads
 file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
 is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
@@ -495,37 +495,49 @@ snapshot and memory inventory uploads stay off until it is deleted, even
 when turned on again); removing a Claude account
 from Ottto drops that account folder's entries at once and stops a scan in
 progress from uploading it; logging out stops a scan in progress; uninstall
-deletes it. A request already being sent when one of these lands is not
-recalled, but nothing is saved after it. The context read's opt-outs above
-turn this off too.
+deletes it. A stop during an upload keeps the Mac from updating its upload
+receipt once the daemon sees the stop; a request already under way may still
+reach the server. The organization's local upload setting also decides whether
+the server accepts it. Turning off the organization's MCP inventory harvesting
+setting does not stop it: auto memory inventory can still be collected and
+accepted.
 
 Claude desktop scheduled task lists: in the same pass and under the same
-switches (and the organization's harvest opt-out), when the server asks for
-them, the daemon reads every
+switches, when the server asks for them, the daemon reads every
 `claude-code-sessions/<account>/<organization>/scheduled-tasks.json` in the
-Claude desktop app's data folders and uploads one list per Mac: each task's
+Claude desktop app's data folders and uploads one list per Mac. Turning off the
+organization's MCP inventory harvesting setting stops this once the Mac sees it.
+Each task's
 schedule (a cron expression of digits and `* / , -`, a named form such as
 `@daily`, or a one-time fire time), whether it is on, model, permission mode,
 whether an agent created it, creation, last run and last scheduled times, its
 folder as the workspace hash sessions use, the list folder's account and
 organization hashes and, while session attribution is on with a valid tenant
-key and the task has a valid id, the tenant-keyed HMAC id above. The task id, name (up to 128 characters), description (up to 200,
-from the front matter of the task's own `~/.claude/scheduled-tasks/<id>/SKILL.md`
-when the list names that file) and folder name go only while Readable labels is
+key and the task has a valid id, the tenant-keyed HMAC id above are sent. The
+task id, name (up to 128 characters), description (up to 200, from the front
+matter of the task's own `~/.claude/scheduled-tasks/<id>/SKILL.md` when the
+list names that file) and folder name go only while Readable labels is
 explicitly on, and the server hides them again when that setting is off. A task
 id, name, description or folder name that looks like a path, a link, an email
-address or a credential is not sent.
-The task's prompt, file paths, folder paths and session ids stay on the Mac. It
-uploads when the list changes and an unchanged list at most weekly; if the app's
-data folders cannot all be listed or any list cannot be read whole, nothing is
-sent and the server keeps the previous list; that includes a list file that is
-a link, a cloud placeholder or on a network volume (a link in a parent folder
-is followed). The lists follow the desktop app's folders, not the Claude
-accounts added to Ottto, so removing an account from Ottto does not stop them.
-The pass runs only once Claude Code has been used in a working folder since the
-daemon started. A stop that lands while a list is being sent cannot recall that
-request, but nothing is saved after it. `memory_inventory.json` also keeps
-the last accepted list's digest, destination hash and time.
+address or a credential is not sent, nor is a folder name over 200 characters.
+The task's prompt, file paths, folder paths and session ids stay on the Mac.
+Rows that would be sent byte for byte the same are sent once, even from
+different folders. The pass runs at most every six hours (sooner after the
+destination changes or Readable labels is turned off) and only after the
+daemon, since it started, has seen a recently changed Claude Code transcript
+that names a working folder (the session can be older than the daemon). It
+uploads a list that changed; an unchanged list the server accepted for the same
+destination is sent again weekly. If the app's data folders cannot all be
+listed or any list cannot be read whole, nothing is sent and the server keeps
+the previous list; that includes a list file that is a link, a cloud
+placeholder or on a network volume. Linked account and organization folders
+are skipped, and links in parent folders, also on the `SKILL.md` path, can be
+followed. The lists follow the desktop app's folders, not the Claude accounts
+added to Ottto, so removing an account from Ottto does not stop them. A stop
+during an upload keeps the Mac from updating its upload receipt once the
+daemon sees the stop; a request already under way may still reach the server.
+`memory_inventory.json` also keeps the last accepted list's digest,
+destination hash and time.
 
 Codex daily usage totals: this reader is off until you turn on **Compare with
 OpenAI's reported usage** in Ottto's web Settings > Data & privacy and this Mac

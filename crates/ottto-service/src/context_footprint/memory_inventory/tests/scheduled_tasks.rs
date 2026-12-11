@@ -301,7 +301,8 @@ fn a_task_folder_hashes_like_a_run_in_it() {
 }
 
 /// Where a task pass posts: a stub receiver answering with a status line
-/// and body, an address nothing listens on, or nowhere (any upload panics).
+/// and body, one that closes the connection unanswered, or nowhere (any
+/// upload panics).
 enum Receiver {
     Answer(&'static str, &'static str),
     Closed,
@@ -358,10 +359,13 @@ fn task_pass_hooked(
         Receiver::Closed => {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
-            drop(listener);
+            let server = std::thread::spawn(move || {
+                drop(listener.accept());
+                None
+            });
             (
                 SnapshotApiClient::new(format!("http://{address}")),
-                None,
+                Some((address, server)),
                 true,
             )
         }
@@ -411,7 +415,8 @@ fn task_pass_hooked(
 
 /// [behaviour] Posts only on a changed body (at the next ceiling), a week on
 /// or for a new destination; only `{"accepted": true}` saves; a refusal, an
-/// unknown answer, a failed request or a refused connection saves nothing,
+/// unknown answer, a failed request or a connection closed unanswered saves
+/// nothing,
 /// so the next pass posts a fresh scan; with no contract, or with the org's
 /// harvest opt-out off, nothing is read or written.
 #[test]
@@ -739,26 +744,74 @@ fn a_time_outside_the_receivers_years_is_null() {
     }
 }
 
-/// [behaviour] A credential-shaped task id is never sent readable, while its
-/// keyed id still goes; an absent default desktop folder is not counted.
+/// [behaviour] A credential-shaped task id (a known prefix, or a device
+/// secret's shape with an all-letter suffix) is never sent readable, while
+/// its keyed id still goes; an absent default desktop folder is not counted.
 #[test]
 fn a_credential_shaped_task_id_goes_only_keyed() {
     let tree = Tree::new("tasks-sensitive-id");
-    let id = "ghp_example0123456789";
+    let ids = ["ghp_example0123456789", "otdev_examplesecret"];
     write_list(
         &list_dir(&tree, "Claude-Second", "claude-code-sessions"),
-        json!([{"id": id}]),
+        json!([{"id": ids[0]}, {"id": ids[1]}]),
     );
     let body = wire(&read_body(&tree, true, Some(&KEY)).unwrap());
     assert_eq!(
         body["coverage"],
         json!({"desktop_folders": 1, "lists": 1, "tasks_without_id": 0})
     );
-    assert_eq!(body["tasks"][0]["task_id"], Value::Null);
-    assert_eq!(
-        body["tasks"][0]["schedule_definition_id"],
-        opaque_hmac_id(&KEY, "claude_desktop_task", id).unwrap()
+    let mut keyed: Vec<Value> = body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            assert_eq!(row["task_id"], Value::Null);
+            row["schedule_definition_id"].clone()
+        })
+        .collect();
+    keyed.sort_by_key(Value::to_string);
+    let mut expected: Vec<Value> = ids
+        .iter()
+        .map(|id| json!(opaque_hmac_id(&KEY, "claude_desktop_task", id).unwrap()))
+        .collect();
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(keyed, expected);
+}
+
+/// [regress] A name, description or folder name whose credential-shaped
+/// word straddles the length limit is not sent: the cut would leave that word
+/// bare.
+#[test]
+fn a_cut_never_leaves_a_credential_shaped_word() {
+    let tree = Tree::new("tasks-cut");
+    // Not credential-shaped whole (an all-letter part), but credential-shaped
+    // once the part after the limit is cut.
+    let word = "a1b2c3d4-e5f6g7h8-i9j0k1l2";
+    let full = format!("{word}-word");
+    assert!(!super::super::scan::sensitive_text(&full) && super::super::scan::sensitive_text(word));
+    let name = format!(
+        "{} {full}",
+        "n".repeat(super::super::scan::NAME_CHARS - word.len() - 1)
     );
+    let folder = format!("{} {full}", "f".repeat(200 - word.len() - 1));
+    let cwd = format!("/Users/example/{folder}");
+    let skill = tree
+        .home
+        .join(".claude/scheduled-tasks/example-ping/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    let description = format!("{} {full}", "d".repeat(200 - word.len() - 1));
+    fs::write(&skill, format!("---\ndescription: {description}\n---\n")).unwrap();
+    write_list(
+        &list_dir(&tree, "Claude", "claude-code-sessions"),
+        json!([{"id": "example-ping", "displayName": name, "cwd": cwd,
+                "filePath": skill.to_str().unwrap()}]),
+    );
+    let body = wire(&read_body(&tree, true, None).unwrap());
+    let row = &body["tasks"][0];
+    assert_eq!(row["task_id"], "example-ping");
+    assert_eq!(row["display_name"], Value::Null);
+    assert_eq!(row["description"], Value::Null);
+    assert_eq!(row["workspace_label"], Value::Null);
 }
 
 fn no_registry() -> Result<Vec<RootSpec>> {
