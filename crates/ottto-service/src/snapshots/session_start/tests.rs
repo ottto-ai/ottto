@@ -1966,9 +1966,11 @@ fn desktop_root_opening_matches_request_one_with_zero_residual() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-opening");
     let system = " x".repeat(5_410);
     let env = " x".repeat(100);
-    let deferred = "<tools>\nDeferred tool namespaces:\n- mcp__hub: Read docs.\n</tools>";
     let count = |text: &str| crate::start_token_meter::count_for_test(text).unwrap();
-    let deferred = format!("{deferred}{}", " x".repeat(933 - count(deferred) as usize));
+    let deferred_block = |padding: &str| {
+        format!("<tools>\nDeferred tool namespaces:\n- mcp__hub: Read docs. x{padding}\n</tools>")
+    };
+    let deferred = deferred_block(&" x".repeat(933 - count(&deferred_block("")) as usize));
     let messages = [
         codex_message(
             "developer",
@@ -2015,8 +2017,10 @@ fn desktop_root_opening_matches_request_one_with_zero_residual() {
                     "## {name}\n\n// {description}\nnamespace {name} {{\n\n// Run.\ntype run = () => any;\n\n}} // namespace {name}"
                 )
             };
-            let padding = " x".repeat(tokens - count(&section("Tools.")) as usize);
-            let description = format!("Tools.{padding}");
+            // Include the first padding word when measuring the punctuation boundary.
+            let seed = "Tools. x";
+            let padding = " x".repeat(tokens - count(&section(seed)) as usize);
+            let description = format!("{seed}{padding}");
             assert_eq!(count(&section(&description)), tokens as u64, "{name}");
             json!({"type": "namespace", "name": name, "description": description,
                 "tools": [{"type": "function", "name": "run", "description": "Run."}]})
