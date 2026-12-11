@@ -47,6 +47,8 @@ HEAD_ONLY_FIXTURES = (
     "claude_mcp_session_start",
     "claude_mcp_image_session_start",
     "codex_gpt_6_2_long_context",
+    "codex_desktop_root_start",
+    "codex_desktop_subagent_start",
     "claude_status_s01_default_only",
     "claude_status_s02_lexical_tie",
     "claude_status_s03_health_first",

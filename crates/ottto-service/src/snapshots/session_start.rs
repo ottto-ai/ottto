@@ -2250,10 +2250,13 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
     if str_at(meta, "model_provider") != Some(codex_tokens::SUPPORTED_PROVIDER) {
         open.reason = worst(open.reason, Reason::ProviderNotSupported);
     }
-    if originator != Some(codex_tokens::SUPPORTED_ORIGINATOR) {
+    if !matches!(
+        originator,
+        Some(codex_tokens::CODEX_EXEC_ORIGINATOR | "Codex Desktop")
+    ) {
         open.reason = worst(open.reason, Reason::OriginatorGated);
     }
-    open.metadata_tested = originator == Some(codex_tokens::SUPPORTED_ORIGINATOR)
+    open.metadata_tested = originator == Some(codex_tokens::CODEX_EXEC_ORIGINATOR)
         && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested);
     // The meter runs only past these gates; a fork sends `not_fresh_start`.
     open.counting = open.reason.is_none() && !fork;
@@ -2972,6 +2975,9 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{add_desktop_subagent_input, desktop_root_rows};
 
 #[cfg(test)]
 #[path = "session_start/tests/mcp_roster.rs"]

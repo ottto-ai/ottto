@@ -431,6 +431,9 @@ Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
 unfamiliar model index in an open start fact as unsupported.
+The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
+a logged System copy. Tested `codex_exec` versions may fall back to the
+System text in session metadata.
 
 ## Codex sidecar facts
 
