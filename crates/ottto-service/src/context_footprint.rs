@@ -118,10 +118,18 @@ impl ClaudeFolderTrust {
             files_unreadable: 0,
         };
         for file in files {
-            if matches!(fs::metadata(&file), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-            {
-                trust.files_missing += 1;
-                continue;
+            match fs::metadata(&file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    trust.files_missing += 1;
+                    continue;
+                }
+                // Only a regular file of bounded size is read: a pipe would
+                // block the cycle and a huge file would hold its memory.
+                Ok(metadata) if metadata.is_file() && metadata.len() <= TRUST_FILE_MAX_BYTES => {}
+                _ => {
+                    trust.files_unreadable += 1;
+                    continue;
+                }
             }
             let Some(config) = crate::mcp_inventory::load_json(&file) else {
                 trust.files_unreadable += 1;
@@ -153,9 +161,13 @@ impl ClaudeFolderTrust {
         if folder.ancestors().any(|candidate| self.counts(candidate)) {
             return ContextRoute::Workspace;
         }
-        // A linked git worktree shares its main checkout's trust.
+        // A linked git worktree shares its main checkout's trust, once the
+        // main checkout itself lists it: the folder's own git metadata alone
+        // could name any checkout.
         let main = repository_main_checkout(&folder).and_then(|main| fs::canonicalize(main).ok());
-        if main.is_some_and(|main| main != folder && self.counts(&main)) {
+        if main.is_some_and(|main| {
+            main != folder && self.counts(&main) && listed_worktree(&main, &folder)
+        }) {
             ContextRoute::Workspace
         } else {
             ContextRoute::EmptyFolder
@@ -165,6 +177,29 @@ impl ClaudeFolderTrust {
     fn counts(&self, folder: &Path) -> bool {
         self.trusted.contains(folder) && !self.home.starts_with(folder)
     }
+}
+
+/// Larger than any `.claude.json` seen in practice; a bigger file is skipped.
+const TRUST_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether the git worktree holding `folder` is one that `main`'s own
+/// repository lists (`git worktree list`, read from the main checkout).
+fn listed_worktree(main: &Path, folder: &Path) -> bool {
+    let Some(toplevel) = git_toplevel(folder).and_then(|toplevel| fs::canonicalize(toplevel).ok())
+    else {
+        return false;
+    };
+    let Ok(listing) = git_stdout_capped(
+        main,
+        &["worktree", "list", "--porcelain"],
+        GIT_STDOUT_MAX_BYTES,
+    ) else {
+        return false;
+    };
+    String::from_utf8_lossy(&listing)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|listed| fs::canonicalize(listed).is_ok_and(|listed| listed == toplevel))
 }
 
 // One MCP-enabled capture may use its full cold-start allowance while every

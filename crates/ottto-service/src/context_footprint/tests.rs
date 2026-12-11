@@ -799,10 +799,24 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     fs::create_dir_all(&empty_slot).unwrap();
     write_claude_json(&slot, &[(&repo, true)]);
     fs::write(broken_slot.join(".claude.json"), "not json").unwrap();
-    let slots = [slot.clone(), broken_slot.clone(), empty_slot, slot.clone()];
+    // A slot whose `.claude.json` is a pipe is skipped, never opened.
+    let pipe_slot = dir.join("pipe-slot");
+    fs::create_dir_all(&pipe_slot).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(pipe_slot.join(".claude.json"))
+        .status()
+        .unwrap()
+        .success());
+    let slots = [
+        slot.clone(),
+        broken_slot.clone(),
+        empty_slot,
+        pipe_slot,
+        slot.clone(),
+    ];
     assert_eq!(
         trust_route_with_slots(&home, &slots, &nested),
-        (Workspace, (2, 1, 1))
+        (Workspace, (2, 1, 2))
     );
     assert_eq!(trust_route(&home, &nested).0, EmptyFolder);
     write_claude_json(&slot, &[(&repo, false)]);
@@ -844,6 +858,24 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     assert_eq!(trust_route(&home, &worktree.join("sub")).0, Workspace);
     let other = init_git_repo("context-trust-other");
     assert_eq!(trust_route(&home, &other).0, EmptyFolder);
+    // A folder whose own git metadata claims the trusted repository, but
+    // which that repository does not list as a worktree, is not trusted.
+    let forged = outside.join("forged");
+    let forged_gitdir = forged.join("meta");
+    fs::create_dir_all(&forged_gitdir).unwrap();
+    fs::write(forged.join(".git"), "gitdir: meta\n").unwrap();
+    fs::write(forged_gitdir.join("HEAD"), "ref: refs/heads/trust-test\n").unwrap();
+    fs::write(
+        forged_gitdir.join("commondir"),
+        format!("{}\n", main.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(
+        repository_main_checkout(&forged).and_then(|path| path.canonicalize().ok()),
+        Some(main.clone()),
+        "the forged metadata names the trusted checkout"
+    );
+    assert_eq!(trust_route(&home, &forged).0, EmptyFolder);
     write_claude_json(&home, &[(&worktree, false)]);
     assert_eq!(trust_route(&home, &worktree).0, EmptyFolder);
 
