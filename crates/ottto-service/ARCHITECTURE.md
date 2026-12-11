@@ -371,7 +371,12 @@ Otherwise an empty roster sends neither key. Item-size shedding drops the empty
 pair like any roster. Two cases still read as empty because the roster fact
 keeps no bit for them: a Codex tool section first seen after the opening, and a
 Claude MCP tool sent only as a deferred entry of the request shape with no
-deferred-tools text, tool addition or attachment. A Codex row also carries
+deferred-tools text, tool addition or attachment. Claude Code's full tool
+rows can also come from a matching request-1 shape when every tail blob is
+present, none is an assistant message, and the request has no base. Images
+and documents still leave the request's size breakdown unknown. In that
+case, instruction sizes come only from attachments, and only servers with
+observed full definitions carry full counts and sizes. A Codex row also carries
 `deferred_tokens`: the tokens of the start's one count of its request-1
 deferred block that lie wholly inside the row's namespace line (the line
 `deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token
@@ -426,6 +431,9 @@ Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
 unfamiliar model index in an open start fact as unsupported.
+The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
+a logged System copy. Tested `codex_exec` versions may fall back to the
+System text in session metadata.
 
 ## Codex sidecar facts
 

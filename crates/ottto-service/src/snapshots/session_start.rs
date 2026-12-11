@@ -89,6 +89,8 @@ enum Part {
     Other,
 }
 const PARTS: usize = 11;
+/// Blob-only count of image and document items whose size is unknown.
+const BLOB_OPAQUE: usize = PARTS;
 
 impl Part {
     /// "Yours": the configuration text a user controls. Feeds the start
@@ -254,9 +256,16 @@ fn node_bytes<V>() -> usize {
         + 11 * (std::mem::size_of::<String>() + std::mem::size_of::<V>())
 }
 
+/// Keep opening admission at the same boundary after adding the blob-only
+/// slot. Its extra space is bounded by the existing blob admission limit
+/// and is included in the structural heap accounting.
+fn blob_node_charge() -> usize {
+    node_bytes::<ClaudeBlob>() - 11 * std::mem::size_of::<u64>()
+}
+
 /// The empty root each map is charged even before its first entry.
 fn root_bytes() -> usize {
-    node_bytes::<OpeningFileState>() + node_bytes::<OpeningCall>() + node_bytes::<ClaudeBlob>()
+    node_bytes::<OpeningFileState>() + node_bytes::<OpeningCall>() + blob_node_charge()
 }
 
 fn file_bytes(key: &str, file: &OpeningFileState) -> usize {
@@ -277,7 +286,7 @@ fn call_bytes(id: &str, call: &OpeningCall) -> usize {
 /// A blob entry: its node plus its inline key, charged in full (the node
 /// estimate already holds a `String`-sized key slot).
 fn blob_bytes() -> usize {
-    node_bytes::<ClaudeBlob>() + std::mem::size_of::<ClaudeRequestKey>()
+    blob_node_charge() + std::mem::size_of::<ClaudeRequestKey>()
 }
 
 /// A Claude `api-request-shape` or `api-request-blob` key (`shapeHash`, blob
@@ -490,7 +499,8 @@ impl OpeningRequest {
 /// holds message text.
 #[derive(Debug, Clone, Default)]
 struct ClaudeBlob {
-    parts: [u64; PARTS],
+    parts: [u64; PARTS + 1],
+    // Assistant history, or a legacy blob refused by its writer.
     unmeasurable: bool,
     config_digest: Option<ConfigDigest>,
 }
@@ -591,7 +601,7 @@ crate::durable_tail_codec::durable_struct!(OpeningRequest {
 });
 crate::heap_layout_bound::fields!(ClaudeBlob; parts, unmeasurable, config_digest);
 crate::durable_tail_codec::durable_struct!(ClaudeBlob {
-    G parts: [u64; PARTS],
+    G parts: [u64; PARTS + 1],
     N unmeasurable: bool,
     // A reversible rolling digest of instruction text: content, never
     // in a record body; stored with the opening-settings session fact.
@@ -1126,9 +1136,9 @@ impl SessionStartState {
                 self.claude_blob(value)
             }
             Some("api-request") if responses == 0 && !self.parts_closed => {
-                self.claude_request(value);
+                let shape_proven = self.claude_request(value);
                 if let Some(roster) = &mut self.mcp_roster {
-                    roster.finish_shape(self.mcp_schemas.is_some());
+                    roster.finish_shape(shape_proven);
                 }
             }
             Some("assistant") if responses >= 1 => {
@@ -1289,32 +1299,53 @@ impl SessionStartState {
                     let digest = blob.config_digest.get_or_insert_with(ConfigDigest::default);
                     blob.parts[Part::McpNames as usize] += json_units_digest(tool, Some(digest));
                 }
-                (Some("image" | "document"), _) => blob.unmeasurable = true,
+                (Some("image" | "document"), _) => blob.parts[BLOB_OPAQUE] += 1,
                 _ => blob.parts[Part::Other as usize] += json_units(item),
             }
         }
         self.claude_blobs.insert(key, blob);
     }
 
-    /// The first `api-request`: request 1's tail of measured blobs.
-    fn claude_request(&mut self, value: &Value) {
+    /// A fresh request binds the staged tools even if a user blob's size
+    /// is unknown. Check the whole tail before committing any roster row.
+    fn request_one_shape_proven(&self, value: &Value, tail: Option<&[Value]>) -> bool {
+        if self.parts_unmeasurable || value.get("base").is_some() {
+            return false;
+        }
+        let (Some((key, ..)), Some(tail)) = (self.claude_shape, tail) else {
+            return false;
+        };
+        str_at(value, "shapeHash").map(ClaudeRequestKey::shape) == Some(key)
+            && tail.iter().all(|hash| {
+                hash.as_str()
+                    .and_then(|hash| self.claude_blobs.get(&ClaudeRequestKey::blob(hash)))
+                    .is_some_and(|blob| !blob.unmeasurable)
+            })
+    }
+
+    /// The first `api-request`: prove the tools and measure what the tail allows.
+    fn claude_request(&mut self, value: &Value) -> bool {
+        let tail = value
+            .get("tail")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice);
+        let shape_proven = self.request_one_shape_proven(value, tail);
         self.parts_closed = true;
         let shape = self.claude_shape.take();
         // Kept below only when request 1 measures in full.
         let mcp_schemas = self.mcp_schemas.take();
         let blobs = std::mem::take(&mut self.claude_blobs);
         self.recount_held();
-        let tail = value.get("tail").and_then(Value::as_array);
         let (Some((shape_key, system, tools)), Some(tail)) = (shape, tail) else {
             self.parts_unmeasurable = true;
-            return;
+            return shape_proven;
         };
         // A `base` continues an earlier request: history was copied in.
         if value.get("base").is_some()
             || str_at(value, "shapeHash").map(ClaudeRequestKey::shape) != Some(shape_key)
         {
             self.parts_unmeasurable = true;
-            return;
+            return shape_proven;
         }
         self.parts[Part::System as usize] += system;
         self.parts[Part::Tools as usize] += tools;
@@ -1323,8 +1354,8 @@ impl SessionStartState {
                 .as_str()
                 .and_then(|hash| blobs.get(&ClaudeRequestKey::blob(hash)))
             {
-                Some(blob) if !blob.unmeasurable => {
-                    for (total, part) in self.parts.iter_mut().zip(blob.parts) {
+                Some(blob) if !blob.unmeasurable && blob.parts[BLOB_OPAQUE] == 0 => {
+                    for (total, part) in self.parts.iter_mut().zip(&blob.parts[..PARTS]) {
                         *total += part;
                     }
                     if let Some(digest) = blob.config_digest {
@@ -1333,11 +1364,12 @@ impl SessionStartState {
                 }
                 _ => {
                     self.parts_unmeasurable = true;
-                    return;
+                    return shape_proven;
                 }
             }
         }
         self.mcp_schemas = mcp_schemas.filter(|_| !self.parts_unmeasurable);
+        shape_proven
     }
 
     fn claude_tool_uses(&mut self, value: &Value, response: u8, cwd: Option<&Path>) {
@@ -2218,10 +2250,13 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
     if str_at(meta, "model_provider") != Some(codex_tokens::SUPPORTED_PROVIDER) {
         open.reason = worst(open.reason, Reason::ProviderNotSupported);
     }
-    if originator != Some(codex_tokens::SUPPORTED_ORIGINATOR) {
+    if !matches!(
+        originator,
+        Some(codex_tokens::CODEX_EXEC_ORIGINATOR | "Codex Desktop")
+    ) {
         open.reason = worst(open.reason, Reason::OriginatorGated);
     }
-    open.metadata_tested = originator == Some(codex_tokens::SUPPORTED_ORIGINATOR)
+    open.metadata_tested = originator == Some(codex_tokens::CODEX_EXEC_ORIGINATOR)
         && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested);
     // The meter runs only past these gates; a fork sends `not_fresh_start`.
     open.counting = open.reason.is_none() && !fork;
@@ -2940,6 +2975,9 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{add_desktop_subagent_input, desktop_root_rows};
 
 #[cfg(test)]
 #[path = "session_start/tests/mcp_roster.rs"]
