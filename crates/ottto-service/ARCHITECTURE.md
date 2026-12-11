@@ -1004,7 +1004,7 @@ folder taken from transcripts only when the user trusted it in Claude Code. Once
 `~/.claude.json` and from each registered Claude config slot's `.claude.json`
 (`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
 64 MiB; a slot's file counts only when it and its folder are the user's and not group- or
-world-writable, and a file that fails to parse reuses its previous cycle's answers once. A
+world-writable, and a file that fails to parse grants nothing that cycle. A
 workspace whose resolved path, or a folder above it (never the home folder or above), has
 `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose main
 checkout has it, is read exactly as before, inside it, hooks on (`counter_source`

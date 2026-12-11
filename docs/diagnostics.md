@@ -1368,9 +1368,9 @@ counts, with no paths or values:
 - `trust_files_read`, `trust_files_missing`, `trust_files_skipped` (this
   cycle): Claude Code `.claude.json` files (the default one and one per
   registered Claude account folder) read for folder trust, absent, or skipped:
-  unreadable, not a regular file, over 64 MiB, not valid JSON (its previous
-  cycle's answers are used once), or an account folder's file that is not
-  yours alone to write.
+  unreadable, not a regular file, over 64 MiB, not valid JSON, or an account
+  folder's file that is not yours alone to write. A skipped file grants no
+  trust that cycle.
 - `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
   selections, counted before each read starts (a read refused before Claude
   Code starts still counts): workspaces routed to a read inside the folder

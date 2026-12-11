@@ -8,17 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 /// Larger than any `.claude.json` seen in practice; a bigger file is skipped.
 const TRUST_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A `.git` file or a worktree's `gitdir` record holds one path.
 const GIT_LINK_MAX_BYTES: u64 = 64 * 1024;
-
-/// Each file's trusted folders from its last good parse. A file that cannot
-/// be parsed in a cycle (for example while Claude Code rewrites it) keeps
-/// those answers for that one cycle; then they are dropped.
-static LAST_GOOD: Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>> = Mutex::new(BTreeMap::new());
 
 /// The folders the user trusted in Claude Code, read once per cycle. Trust is
 /// the user's answer about a folder under whichever account they gave it, so
@@ -43,7 +37,6 @@ pub(super) struct ClaudeFolderTrust {
 enum TrustFile {
     Missing,
     Skipped,
-    Unparsed,
     Read(BTreeSet<PathBuf>),
 }
 
@@ -62,34 +55,17 @@ impl ClaudeFolderTrust {
             files_missing: 0,
             files_skipped: 0,
         };
-        let mut last_good = LAST_GOOD.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut good = BTreeMap::new();
         for (file, slot_dir) in files {
-            let folders = match read_trust_file(&file, slot_dir) {
-                TrustFile::Missing => {
-                    trust.files_missing += 1;
-                    continue;
-                }
-                TrustFile::Skipped => {
-                    trust.files_skipped += 1;
-                    continue;
-                }
-                TrustFile::Unparsed => {
-                    trust.files_skipped += 1;
-                    match last_good.remove(&file) {
-                        Some(folders) => folders,
-                        None => continue,
-                    }
-                }
+            match read_trust_file(&file, slot_dir) {
+                TrustFile::Missing => trust.files_missing += 1,
+                // Including a file that does not parse: it grants nothing.
+                TrustFile::Skipped => trust.files_skipped += 1,
                 TrustFile::Read(folders) => {
                     trust.files_read += 1;
-                    good.insert(file, folders.clone());
-                    folders
+                    trust.trusted.extend(folders);
                 }
-            };
-            trust.trusted.extend(folders);
+            }
         }
-        *last_good = good;
         trust
     }
 
@@ -135,7 +111,7 @@ fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
         }
     }
     let Some(config) = crate::mcp_inventory::parse_json(&bytes) else {
-        return TrustFile::Unparsed;
+        return TrustFile::Skipped;
     };
     TrustFile::Read(
         config

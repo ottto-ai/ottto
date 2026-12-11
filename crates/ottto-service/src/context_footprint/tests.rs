@@ -790,10 +790,8 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     write_claude_json(&home, &[(&repo, true)]);
     assert_eq!(trust_route(&home, &repo), (Workspace, (1, 0, 0)));
     assert_eq!(trust_route(&home, &nested), (Workspace, (1, 0, 0)));
-    // A file that cannot be parsed keeps its last good answers for one cycle
-    // (Claude Code may be rewriting it), then counts for nothing.
+    // A file that stops parsing grants nothing, even right after a good read.
     fs::write(home.join(".claude.json"), "{\"projects\"").unwrap();
-    assert_eq!(trust_route(&home, &repo), (Workspace, (0, 0, 1)));
     assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
     // A missing key, or an answer that is not `true`, is not trust.
     write_claude_json(&home, &[(&nested, true)]);
