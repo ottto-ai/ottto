@@ -3,6 +3,44 @@
 use super::super::*;
 use crate::snapshots::{add_desktop_subagent_input, desktop_root_rows};
 
+fn differing_paths(left: &[u8], right: &[u8]) -> Vec<String> {
+    fn visit(left: Option<&Value>, right: Option<&Value>, path: &str, out: &mut Vec<String>) {
+        if left == right {
+            return;
+        }
+        match (left, right) {
+            (Some(Value::Object(left)), Some(Value::Object(right))) => {
+                let keys = left.keys().chain(right.keys()).collect::<BTreeSet<_>>();
+                for key in keys {
+                    let segment = key.replace('~', "~0").replace('/', "~1");
+                    visit(
+                        left.get(key),
+                        right.get(key),
+                        &format!("{path}/{segment}"),
+                        out,
+                    );
+                }
+            }
+            (Some(Value::Array(left)), Some(Value::Array(right))) => {
+                for index in 0..left.len().max(right.len()) {
+                    visit(
+                        left.get(index),
+                        right.get(index),
+                        &format!("{path}/{index}"),
+                        out,
+                    );
+                }
+            }
+            _ => out.push(path.to_owned()),
+        }
+    }
+    let left: Value = serde_json::from_slice(left).unwrap();
+    let right: Value = serde_json::from_slice(right).unwrap();
+    let mut paths = Vec::new();
+    visit(Some(&left), Some(&right), "", &mut paths);
+    paths
+}
+
 fn desktop_start_receipt(name: &str, mut rows: Vec<Value>, check: impl FnOnce(&Value)) {
     let first_at = "2026-10-27T06:59:00Z";
     rows[0]["payload"]["timestamp"] = json!(first_at);
@@ -52,13 +90,13 @@ fn desktop_start_receipt(name: &str, mut rows: Vec<Value>, check: impl FnOnce(&V
     assert_eq!(modes, (0, 1, 0));
 
     let raw = other_wire(source, &tail);
+    let cold = other_wire(source, &full);
+    let restart = other_wire(source, &restored);
     assert!(
-        raw == other_wire(source, &full),
-        "cold Full envelope differs"
-    );
-    assert!(
-        raw == other_wire(source, &restored),
-        "restarted envelope differs"
+        raw == cold && cold == restart,
+        "envelope differs: Tail vs cold Full paths {:?}; restore vs cold Full paths {:?}",
+        differing_paths(&raw, &cold),
+        differing_paths(&restart, &cold)
     );
     let wire: Value = serde_json::from_slice(&raw).unwrap();
     let snapshots = wire["snapshots"].as_array().unwrap();
