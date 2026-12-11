@@ -1365,13 +1365,17 @@ counts, with no paths or values:
   trusted in Claude Code still run. Nothing in the folder is changed; every
   later cycle stops the same way until it is an empty folder owned by you
   again (empty it, or remove it and the next cycle recreates it).
-- `trust_files_read`, `trust_files_missing`, `trust_files_unreadable` (this
+- `trust_files_read`, `trust_files_missing`, `trust_files_skipped` (this
   cycle): Claude Code `.claude.json` files (the default one and one per
-  registered Claude account folder) read for folder trust, absent, or present
-  but unreadable or not valid JSON (skipped).
-- `trusted_workspaces`, `empty_folder_workspaces` (this cycle): workspaces read
-  inside the folder because you trusted it in Claude Code, and workspaces read
-  from the empty folder.
+  registered Claude account folder) read for folder trust, absent, or skipped:
+  unreadable, not a regular file, over 64 MiB, not valid JSON (its previous
+  cycle's answers are used once), or an account folder's file that is not
+  yours alone to write.
+- `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
+  selections, counted before each read starts (a read refused before Claude
+  Code starts still counts): workspaces routed to a read inside the folder
+  because you trusted it in Claude Code, and workspaces routed to the empty
+  folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and

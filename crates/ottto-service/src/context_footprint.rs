@@ -4,14 +4,20 @@
 //! footprint Claude Code reports from `/context`: category totals plus memory
 //! files, skills, custom agents, and MCP tool token costs. Every MCP tool row
 //! the parser admits is kept, with no row limit; MCP servers load only in the
-//! one sampled workspace per cycle. Claude Code runs in one fixed, empty
-//! folder with the workspace added (`--add-dir`), so none of the workspace's
-//! own settings, hooks or helper commands run.
+//! one sampled workspace per cycle. A workspace the user trusted in Claude
+//! Code is read inside it, exactly as before, its own settings and hooks
+//! included. Any other workspace is read from one fixed, empty folder with the
+//! workspace added (`--add-dir`) and hooks off, so its own settings, hooks and
+//! helper commands do not run; hooks the organization manages (managed
+//! settings, or plugins it force-enables) can still run there, as in any
+//! Claude Code session.
 //! It is intentionally separate from
 //! `AgentContextStatus`/`context_live`, which reflects active session load from
 //! statusLine `context_window`.
 
+mod folder_trust;
 mod memory_inventory;
+use folder_trust::ClaudeFolderTrust;
 pub(crate) use memory_inventory::{
     end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
@@ -82,129 +88,6 @@ impl ContextRoute {
             Self::EmptyFolder => "claude_code_context_add_dir_v1",
         }
     }
-}
-
-/// The folders the user trusted in Claude Code, read once per cycle. Trust is
-/// the user's answer about a folder under whichever account they gave it, so
-/// the default login's `~/.claude.json` and the `.claude.json` of every
-/// Claude config slot Ottto registered all count, each read at most once. A
-/// folder counts when it, or a folder above it, has
-/// `hasTrustDialogAccepted: true`, or when it is a git worktree whose main
-/// checkout has; this is the rule Claude Code applies to its own working
-/// folder, which it keys by its resolved (symlink-free) path. A file that
-/// cannot be read or parsed is skipped; a folder no file trusts counts as
-/// never trusted.
-struct ClaudeFolderTrust {
-    trusted: BTreeSet<PathBuf>,
-    /// Claude Code never keeps the home folder's trust past one session, so
-    /// neither it nor a folder above it counts.
-    home: PathBuf,
-    /// Files read, absent, and present but unreadable or not valid JSON.
-    files_read: usize,
-    files_missing: usize,
-    files_unreadable: usize,
-}
-
-impl ClaudeFolderTrust {
-    fn load(home: &Path, slot_config_dirs: &[PathBuf]) -> Self {
-        let files: BTreeSet<PathBuf> = std::iter::once(home.join(".claude.json"))
-            .chain(slot_config_dirs.iter().map(|dir| dir.join(".claude.json")))
-            .collect();
-        let mut trust = Self {
-            trusted: BTreeSet::new(),
-            home: fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()),
-            files_read: 0,
-            files_missing: 0,
-            files_unreadable: 0,
-        };
-        for file in files {
-            match fs::metadata(&file) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    trust.files_missing += 1;
-                    continue;
-                }
-                // Only a regular file of bounded size is read: a pipe would
-                // block the cycle and a huge file would hold its memory.
-                Ok(metadata) if metadata.is_file() && metadata.len() <= TRUST_FILE_MAX_BYTES => {}
-                _ => {
-                    trust.files_unreadable += 1;
-                    continue;
-                }
-            }
-            let Some(config) = crate::mcp_inventory::load_json(&file) else {
-                trust.files_unreadable += 1;
-                continue;
-            };
-            trust.files_read += 1;
-            if let Some(projects) = config.get("projects").and_then(Value::as_object) {
-                trust.trusted.extend(
-                    projects
-                        .iter()
-                        .filter(|(_, project)| crate::mcp_inventory::project_trusted(project))
-                        .map(|(folder, _)| PathBuf::from(folder))
-                        .filter(|folder| folder.is_absolute()),
-                );
-            }
-        }
-        trust
-    }
-
-    fn route(&self, workspace: &Path) -> ContextRoute {
-        if self.trusted.is_empty() {
-            return ContextRoute::EmptyFolder;
-        }
-        // Claude Code keys a folder by its resolved path, as its working
-        // folder reports it; a path that does not resolve is not trusted.
-        let Ok(folder) = fs::canonicalize(workspace) else {
-            return ContextRoute::EmptyFolder;
-        };
-        if folder.ancestors().any(|candidate| self.counts(candidate)) {
-            return ContextRoute::Workspace;
-        }
-        // A linked git worktree shares its main checkout's trust, once the
-        // main checkout itself lists it: the folder's own git metadata alone
-        // could name any checkout.
-        let main = repository_main_checkout(&folder).and_then(|main| fs::canonicalize(main).ok());
-        if main.is_some_and(|main| {
-            main != folder && self.counts(&main) && listed_worktree(&main, &folder)
-        }) {
-            ContextRoute::Workspace
-        } else {
-            ContextRoute::EmptyFolder
-        }
-    }
-
-    fn counts(&self, folder: &Path) -> bool {
-        self.trusted.contains(folder) && !self.home.starts_with(folder)
-    }
-}
-
-/// Larger than any `.claude.json` seen in practice; a bigger file is skipped.
-const TRUST_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Whether `folder` (resolved) lies in a git worktree that `main`'s own
-/// repository lists (`git worktree list`, read from the main checkout). The
-/// folder's reported toplevel must also contain it: its own git config could
-/// otherwise report a listed worktree elsewhere.
-fn listed_worktree(main: &Path, folder: &Path) -> bool {
-    let Some(toplevel) = git_toplevel(folder).and_then(|toplevel| fs::canonicalize(toplevel).ok())
-    else {
-        return false;
-    };
-    if !folder.starts_with(&toplevel) {
-        return false;
-    }
-    let Ok(listing) = git_stdout_capped(
-        main,
-        &["worktree", "list", "--porcelain"],
-        GIT_STDOUT_MAX_BYTES,
-    ) else {
-        return false;
-    };
-    String::from_utf8_lossy(&listing)
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .any(|listed| fs::canonicalize(listed).is_ok_and(|listed| listed == toplevel))
 }
 
 // One MCP-enabled capture may use its full cold-start allowance while every
@@ -708,10 +591,10 @@ fn harvest_recent_workspaces(
         Vec::new()
     });
     let trust = ClaudeFolderTrust::load(home, &slot_config_dirs);
-    if trust.files_unreadable > 0 {
+    if trust.files_skipped > 0 {
         eprintln!(
-            "context footprint trust: skipped {} unreadable Claude Code account file(s)",
-            trust.files_unreadable
+            "context footprint trust: skipped {} Claude Code account file(s)",
+            trust.files_skipped
         );
     }
     let mut trusted_workspaces = 0usize;
@@ -802,7 +685,7 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_unreadable={} trusted_workspaces={} empty_folder_workspaces={} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
@@ -811,7 +694,7 @@ fn harvest_recent_workspaces(
         probe_folder,
         trust.files_read,
         trust.files_missing,
-        trust.files_unreadable,
+        trust.files_skipped,
         trusted_workspaces,
         empty_folder_workspaces,
         projection.metrics()

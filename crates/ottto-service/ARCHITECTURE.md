@@ -1000,12 +1000,18 @@ The Companion session list uses local titles and workspace labels before upload 
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
 folder taken from transcripts only when the user trusted it in Claude Code. Once per cycle the
-`/context` footprint read (`context_footprint::ClaudeFolderTrust`) reads `projects` from
+`/context` footprint read (`context_footprint::folder_trust`) reads `projects` from
 `~/.claude.json` and from each registered Claude config slot's `.claude.json`
-(`mcp_inventory::load_json`, `project_trusted`; unreadable files skipped). A workspace whose
-resolved path, a folder above it (never the home folder or above), or whose git main checkout
-has `hasTrustDialogAccepted: true` in any of them is read exactly as before, inside it, hooks on
-(`counter_source` `claude_code_context_v1`). Any other workspace starts in one fixed, empty,
+(`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
+64 MiB; a slot's file counts only when it and its folder are the user's and not group- or
+world-writable, and a file that fails to parse reuses its previous cycle's answers once. A
+workspace whose resolved path, or a folder above it (never the home folder or above), has
+`hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose main
+checkout has it, is read exactly as before, inside it, hooks on (`counter_source`
+`claude_code_context_v1`). A worktree counts only when its `.git` file names a record directly
+in the main checkout's `.git/worktrees/`, that record's `gitdir` names the worktree's `.git` by
+its exact resolved path, and the main checkout's `git worktree list --porcelain -z` holds a
+complete, non-prunable record for exactly that worktree root. Any other workspace starts in one fixed, empty,
 owner-only folder, `<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`:
 one run at a time, refused when it is a link, not a directory, not this user's or not empty,
 emptied once each run's Claude process settles), passes the (absolute) workspace with

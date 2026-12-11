@@ -452,9 +452,13 @@ most recently used workspace. Print mode skips Claude Code's folder-trust
 prompt, so the daemon follows the answer you gave in Claude Code itself: once
 per pass it reads `projects` from `~/.claude.json` and from the `.claude.json`
 of each Claude account folder registered with Ottto (trust is your answer
-about a folder, whichever account you gave it under; a file that cannot be read
-is skipped). A workspace you trusted there (the folder, a folder above it other
-than your home folder, or, for a git worktree, its main checkout) is read
+about a folder, whichever account you gave it under). A file that cannot be
+read is skipped; one that cannot be parsed keeps its previous pass's answers
+for one pass; an account folder's file is used only when it and the folder are
+yours and writable by no one else. A workspace you trusted there (the folder, a
+folder above it other than your home folder, or, for a git worktree that its
+main checkout's own git records list and that links back to it, that main
+checkout) is read
 exactly as before, inside the workspace with its own settings and hooks, as in
 your own Claude Code sessions there: hook output is part of what a session
 there starts with. Any other workspace, or every workspace when no file says

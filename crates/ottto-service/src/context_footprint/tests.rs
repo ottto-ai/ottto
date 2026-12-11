@@ -734,9 +734,19 @@ fn write_claude_json(config_dir: &Path, projects: &[(&Path, bool)]) {
         json!({"numStartups": 3, "projects": projects}).to_string(),
     )
     .unwrap();
+    // Only this user may write it, whatever the umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            config_dir.join(".claude.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
 }
 
-/// The route and the (read, missing, unreadable) file counts.
+/// The route and the (read, missing, skipped) file counts.
 fn trust_route(home: &Path, workspace: &Path) -> (ContextRoute, (usize, usize, usize)) {
     trust_route_with_slots(home, &[], workspace)
 }
@@ -749,11 +759,7 @@ fn trust_route_with_slots(
     let trust = ClaudeFolderTrust::load(home, slots);
     (
         trust.route(workspace),
-        (
-            trust.files_read,
-            trust.files_missing,
-            trust.files_unreadable,
-        ),
+        (trust.files_read, trust.files_missing, trust.files_skipped),
     )
 }
 
@@ -763,7 +769,9 @@ fn trust_route_with_slots(
 /// that cannot be read, reads from the empty folder.
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("context-trust").canonicalize().unwrap();
     let home = dir.join("home");
     let outside = dir.join("outside");
@@ -782,6 +790,11 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     write_claude_json(&home, &[(&repo, true)]);
     assert_eq!(trust_route(&home, &repo), (Workspace, (1, 0, 0)));
     assert_eq!(trust_route(&home, &nested), (Workspace, (1, 0, 0)));
+    // A file that cannot be parsed keeps its last good answers for one cycle
+    // (Claude Code may be rewriting it), then counts for nothing.
+    fs::write(home.join(".claude.json"), "{\"projects\"").unwrap();
+    assert_eq!(trust_route(&home, &repo), (Workspace, (0, 0, 1)));
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
     // A missing key, or an answer that is not `true`, is not trust.
     write_claude_json(&home, &[(&nested, true)]);
     assert_eq!(trust_route(&home, &repo).0, EmptyFolder);
@@ -794,14 +807,16 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     let slot = dir.join("slot");
     let broken_slot = dir.join("broken-slot");
     let empty_slot = dir.join("empty-slot");
-    fs::create_dir_all(&slot).unwrap();
-    fs::create_dir_all(&broken_slot).unwrap();
-    fs::create_dir_all(&empty_slot).unwrap();
+    for slot_dir in [&slot, &broken_slot, &empty_slot] {
+        fs::create_dir_all(slot_dir).unwrap();
+        fs::set_permissions(slot_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     write_claude_json(&slot, &[(&repo, true)]);
     fs::write(broken_slot.join(".claude.json"), "not json").unwrap();
     // A slot whose `.claude.json` is a pipe is skipped, never opened.
     let pipe_slot = dir.join("pipe-slot");
     fs::create_dir_all(&pipe_slot).unwrap();
+    fs::set_permissions(&pipe_slot, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(Command::new("mkfifo")
         .arg(pipe_slot.join(".claude.json"))
         .status()
@@ -821,6 +836,36 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     assert_eq!(trust_route(&home, &nested).0, EmptyFolder);
     write_claude_json(&slot, &[(&repo, false)]);
     assert_eq!(trust_route_with_slots(&home, &slots, &repo).0, EmptyFolder);
+    // A slot file is used only when it and its folder are this user's and
+    // writable by no one else, and the file is not a link.
+    let shared_dir = dir.join("shared-slot");
+    let shared_file = dir.join("shared-file-slot");
+    let linked_file = dir.join("linked-file-slot");
+    for unsafe_slot in [&shared_dir, &shared_file, &linked_file] {
+        fs::create_dir_all(unsafe_slot).unwrap();
+        fs::set_permissions(unsafe_slot, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_claude_json(&shared_dir, &[(&repo, true)]);
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o770)).unwrap();
+    write_claude_json(&shared_file, &[(&repo, true)]);
+    fs::set_permissions(
+        shared_file.join(".claude.json"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    let trusting = dir.join("trusting");
+    fs::create_dir_all(&trusting).unwrap();
+    write_claude_json(&trusting, &[(&repo, true)]);
+    std::os::unix::fs::symlink(
+        trusting.join(".claude.json"),
+        linked_file.join(".claude.json"),
+    )
+    .unwrap();
+    let unsafe_slots = [shared_dir, shared_file, linked_file];
+    assert_eq!(
+        trust_route_with_slots(&home, &unsafe_slots, &repo),
+        (EmptyFolder, (1, 0, 3))
+    );
 
     // Claude Code keys its working folder by the resolved path: a link to a
     // trusted folder resolves to it; a key written through a link never
@@ -876,6 +921,23 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
         "the forged metadata names the trusted checkout"
     );
     assert_eq!(trust_route(&home, &forged).0, EmptyFolder);
+    // Still not when the trusted repository reads per-worktree config and the
+    // forged folder's own `config.worktree` points git at a listed worktree.
+    run_git(&main, &["config", "extensions.worktreeConfig", "true"]);
+    fs::write(
+        forged_gitdir.join("config.worktree"),
+        format!("[core]\n\tworktree = {}\n", worktree.display()),
+    )
+    .unwrap();
+    assert_eq!(trust_route(&home, &forged).0, EmptyFolder);
+    // Nor a folder whose `.git` file names the listed worktree's own record:
+    // that record points back at the real worktree, not at this folder.
+    let borrowed = outside.join("borrowed");
+    fs::create_dir_all(&borrowed).unwrap();
+    let admin = fs::read_to_string(worktree.join(".git")).unwrap();
+    fs::write(borrowed.join(".git"), &admin).unwrap();
+    assert_eq!(trust_route(&home, &borrowed).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &worktree).0, Workspace);
     write_claude_json(&home, &[(&worktree, false)]);
     assert_eq!(trust_route(&home, &worktree).0, EmptyFolder);
 
@@ -887,6 +949,28 @@ fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
     let _ = fs::remove_dir_all(&main);
     let _ = fs::remove_dir_all(&other);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Only complete, live records count; a path is matched whole, so a newline in
+/// a listed path cannot make another path appear listed.
+#[test]
+fn worktree_listing_matches_complete_live_records_only() {
+    use super::folder_trust::live_worktree_listed;
+    let listing = b"worktree /repo\0HEAD 1\0branch refs/heads/main\0\0\
+worktree /wt\0HEAD 2\0detached\0\0\
+worktree /stale\0HEAD 3\0prunable gitdir file points to non-existent location\0\0\
+worktree /odd\n/trusted\0HEAD 4\0\0\
+worktree /tail\0HEAD 5\0";
+    assert!(live_worktree_listed(listing, "/repo"));
+    assert!(live_worktree_listed(listing, "/wt"));
+    assert!(!live_worktree_listed(listing, "/stale"));
+    assert!(!live_worktree_listed(listing, "/trusted"));
+    assert!(live_worktree_listed(listing, "/odd\n/trusted"));
+    assert!(
+        !live_worktree_listed(listing, "/tail"),
+        "an unfinished record"
+    );
+    assert!(!live_worktree_listed(listing, "/w"));
 }
 
 /// A trusted folder is read exactly as before (inside it, hooks on, no added

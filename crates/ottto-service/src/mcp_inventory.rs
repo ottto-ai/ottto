@@ -636,9 +636,13 @@ fn agent_source_for(source: SnapshotSource) -> &'static str {
 // Config discovery
 // ---------------------------------------------------------------------------
 
-pub(crate) fn load_json(path: &Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn load_json(path: &Path) -> Option<Value> {
+    parse_json(&std::fs::read(path).ok()?)
+}
+
+/// The JSON value of a config file's bytes, as every reader here parses it.
+pub(crate) fn parse_json(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice(bytes).ok()
 }
 
 /// Normalize one Claude Code MCP server config block into a [`Transport`].
