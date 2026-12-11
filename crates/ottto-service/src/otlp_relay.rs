@@ -845,6 +845,10 @@ fn handle_client_at(
     // OTLP exporters send no Origin; browsers send one on every cross-origin
     // POST. Refuse before admission, so nothing is stored or counted.
     if request.headers.contains_key("origin") {
+        relay_log!(
+            "local OTLP relay refused a request: origin_refused {}",
+            request.path
+        );
         return write_json_response(
             &mut stream,
             403,
