@@ -1711,7 +1711,7 @@ fn claude_preview_line(key: &str, value: &str) -> String {
     } else if key == "OTEL_RESOURCE_ATTRIBUTES" {
         let is_ottto = value
             .strip_prefix(OTTTO_CLAUDE_RESOURCE_ATTRIBUTES_PREFIX)
-            .is_some_and(|machine_id| is_safe_preview_scalar(machine_id, false, 64));
+            .is_some_and(|machine_id| is_safe_preview_scalar(machine_id, 64));
         if is_ottto {
             // Ottto's own line keeps the rendering it always had.
             return redact_managed_config_line(&format!("{key} = \"{value}\""));
@@ -1720,7 +1720,7 @@ fn claude_preview_line(key: &str, value: &str) -> String {
     } else if key == "OTEL_EXPORTER_OTLP_HEADERS" {
         None
     } else {
-        Some(value.to_string()).filter(|value| is_safe_preview_scalar(value, true, 32))
+        Some(value.to_string()).filter(|value| is_known_setting_value(key, value))
     };
     match shown {
         Some(shown) => format!("{key} = \"{shown}\""),
@@ -1738,16 +1738,44 @@ fn cap_preview_line(line: String) -> String {
         .collect()
 }
 
-/// A setting value safe to show: `true`/`false` or a short run of
-/// `[A-Za-z0-9._-]` (plus `/` for protocol names such as `http/protobuf`).
-fn is_safe_preview_scalar(value: &str, allow_slash: bool, max_len: usize) -> bool {
+/// A short run of `[A-Za-z0-9._-]`.
+fn is_safe_preview_scalar(value: &str, max_len: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_len
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'.' | b'_' | b'-')
-                || (allow_slash && byte == b'/')
-        })
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Whether a safe setting's value may be shown: switches, exporter and
+/// protocol kinds must be one of their supported values, the timeout a
+/// number, and the free-form Codex environment name a short word. Anything
+/// else (for example a token pasted into a switch) is redacted.
+fn is_known_setting_value(setting: &str, value: &str) -> bool {
+    match setting {
+        "environment" => is_safe_preview_scalar(value, 24),
+        "log_user_prompt" => matches!(value, "true" | "false"),
+        "exporter" | "trace_exporter" | "metrics_exporter" => {
+            matches!(value, "none" | "otlp-http" | "otlp-grpc" | "statsig")
+        }
+        "protocol" => matches!(
+            value,
+            "binary" | "json" | "grpc" | "http/protobuf" | "http/json"
+        ),
+        "CLAUDE_CODE_ENABLE_TELEMETRY" | "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" => {
+            matches!(value, "0" | "1" | "true" | "false")
+        }
+        "CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS" => {
+            !value.is_empty() && value.len() <= 7 && value.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        "OTEL_METRICS_EXPORTER" | "OTEL_LOGS_EXPORTER" | "OTEL_TRACES_EXPORTER" => {
+            matches!(value, "otlp" | "console" | "prometheus" | "none")
+        }
+        "OTEL_EXPORTER_OTLP_PROTOCOL" | "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL" => {
+            matches!(value, "grpc" | "http/protobuf" | "http/json")
+        }
+        _ => false,
+    }
 }
 
 /// `scheme://host[:port]/path` of an endpoint value, without userinfo, query
@@ -1770,6 +1798,13 @@ fn preview_endpoint(value: &str) -> Option<String> {
         Some(_) => return None,
         None => (None, value),
     };
+    // An `@` after a `?` or `#` is either userinfo holding those characters
+    // or text in the query or fragment; neither split is safe to show.
+    if let (Some(at), Some(delimiter)) = (rest.rfind('@'), rest.find(['?', '#']))
+        && at > delimiter
+    {
+        return None;
+    }
     let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -1889,7 +1924,7 @@ fn codex_otel_preview_lines(body: &str) -> Vec<String> {
         let counted = if continuation {
             emitting_continuation
         } else {
-            in_otel
+            in_otel || (table.is_none() && is_root_otel_candidate(line))
         };
         if counted && region_bytes + line.len() > budget {
             lines.push(PREVIEW_TRUNCATED.to_string());
@@ -1994,6 +2029,15 @@ fn codex_otel_preview_lines(body: &str) -> Vec<String> {
     lines
 }
 
+/// Cheap check, before any parsing, for a root line that may assign under
+/// `otel` (`otel.x`, `"otel".x`, `'otel'.x`).
+fn is_root_otel_candidate(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    ["otel", "\"otel\"", "'otel'"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
 fn is_otel_path(path: &[TomlKeySegment]) -> bool {
     path.first()
         .is_some_and(|segment| !segment.escaped && segment.text == "otel")
@@ -2017,7 +2061,7 @@ fn codex_preview_value(key_path: &[TomlKeySegment], value: &str) -> Option<Strin
     let shown = if key == "endpoint" {
         quote?;
         preview_endpoint(content)?
-    } else if is_safe_preview_scalar(content, key == "protocol", 32) {
+    } else if is_known_setting_value(key, content) {
         content.to_string()
     } else {
         return None;
@@ -2070,9 +2114,9 @@ fn parse_toml_key(text: &str, terminator: u8) -> Option<(Vec<TomlKeySegment>, us
             index = end + 1;
         } else {
             let start = index;
+            // TOML bare keys: ASCII letters, digits, `_` and `-` only.
             while index < bytes.len()
-                && !matches!(bytes[index], b' ' | b'\t' | b'.' | b'"' | b'\'' | b'#')
-                && bytes[index] != terminator
+                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'-'))
             {
                 index += 1;
             }

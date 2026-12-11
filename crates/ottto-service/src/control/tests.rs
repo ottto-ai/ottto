@@ -426,14 +426,10 @@ fn codex_otel_preview_endpoint_drops_userinfo_query_and_fragment() {
             format!("https://alice:a/{password}@c.example/v1"),
             Some("https://c.example/v1"),
         ),
-        (
-            format!("https://alice:a?{password}@c.example"),
-            Some("https://c.example"),
-        ),
-        (
-            format!("https://alice:a#{password}@c.example:4318"),
-            Some("https://c.example:4318"),
-        ),
+        // An `@` after `?` or `#` is ambiguous: the whole value is hidden.
+        (format!("https://alice:a?{password}@c.example"), None),
+        (format!("https://alice:a#{password}@c.example:4318"), None),
+        (format!("https://c.example/v1?token=team@{signature}"), None),
         (
             format!("alice:{password}@c.example:4318"),
             Some("c.example:4318"),
@@ -527,6 +523,51 @@ fn codex_otel_preview_stops_at_its_line_and_byte_budget() {
 
     let long = format!("[otel]\nenvironment = \"{}\"\n", "a".repeat(20_000));
     assert_eq!(codex_preview(&long), vec!["[otel]", "…truncated…"]);
+}
+
+#[test]
+fn preview_shows_only_supported_values_for_safe_settings() {
+    let token = "0123456789abcdef".repeat(2);
+    let codex = codex_preview(&format!(
+        concat!(
+            "[otel]\n",
+            "log_user_prompt = \"{token}\"\n",
+            "environment = \"{token}\"\n",
+            "exporter = \"{token}\"\n",
+            "protocol = \"{token}\"\n",
+        ),
+        token = token,
+    ));
+    assert_hidden(&codex, &[&token]);
+    let claude = claude_preview(&[
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", token.as_str()),
+        ("CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS", token.as_str()),
+        ("OTEL_LOGS_EXPORTER", token.as_str()),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", token.as_str()),
+    ]);
+    assert_hidden(&claude, &[&token]);
+    assert!(
+        claude.iter().all(|line| line.ends_with("= …redacted…")),
+        "{claude:?}"
+    );
+}
+
+#[test]
+fn codex_otel_preview_does_not_echo_malformed_table_headers() {
+    let password = short_secret("hdk");
+    let lines = codex_preview(&format!(
+        "[otel]\n[otel.endpoint=https://alice:{password}@collector]\nenvironment = \"prod\"\n"
+    ));
+    assert_hidden(&lines, &[&password]);
+    assert_eq!(lines, vec!["[otel]", "…redacted…"]);
+}
+
+#[test]
+fn codex_otel_preview_budget_covers_root_otel_keys() {
+    let long_value = format!("otel.environment = \"{}\"\n", "a".repeat(20_000));
+    assert_eq!(codex_preview(&long_value), vec!["…truncated…"]);
+    let long_key = format!("otel.{}x = 1\n", "a.".repeat(10_000));
+    assert_eq!(codex_preview(&long_key), vec!["…truncated…"]);
 }
 
 #[test]
