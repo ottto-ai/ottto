@@ -10,15 +10,20 @@ use std::time::Duration;
 /// `.mcp.json` or settings file that links to an endless device or is a pipe
 /// never exhausts memory or blocks discovery and the policy pass. Such a
 /// `.mcp.json` declares nothing; such a settings file may hold a veto, so its
-/// project's servers are not started. An ordinary project still works.
+/// project's servers are not started. An empty, malformed or non-UTF-8
+/// settings file is skipped, as Claude Code skips it, and an ordinary project
+/// still works.
 #[test]
-fn project_config_that_is_not_a_regular_file_reads_as_missing() {
+fn project_config_files_are_read_bounded() {
     let home = ScratchDir::new("ottto-mcp-project-config");
     let endless = home.join("endless");
     let piped = home.join("piped");
     let normal = home.join("normal");
     let vetoed = home.join("vetoed");
-    for dir in [&endless, &piped, &normal, &vetoed] {
+    let empty = home.join("empty");
+    let broken = home.join("broken");
+    let all = [&endless, &piped, &normal, &vetoed, &empty, &broken];
+    for dir in all {
         fs::create_dir_all(dir.join(".claude")).expect("create project dir");
     }
     symlink("/dev/zero", endless.join(".mcp.json")).expect("link .mcp.json");
@@ -33,7 +38,20 @@ fn project_config_that_is_not_a_regular_file_reads_as_missing() {
     };
     mkfifo(piped.join(".mcp.json"));
     mkfifo(vetoed.join(".claude").join("settings.local.json"));
-    for (dir, name) in [(&normal, "normal"), (&vetoed, "vetoed")] {
+    fs::write(empty.join(".claude").join("settings.local.json"), "").expect("write empty");
+    fs::write(broken.join(".claude").join("settings.json"), "{ // x\n}").expect("write broken");
+    fs::write(
+        broken.join(".claude").join("settings.local.json"),
+        b"{\"env\": {\"X\": \"\xff\"}}",
+    )
+    .expect("write non-UTF-8");
+    let named = [
+        (&normal, "normal"),
+        (&vetoed, "vetoed"),
+        (&empty, "empty"),
+        (&broken, "broken"),
+    ];
+    for (dir, name) in named {
         fs::write(
             dir.join(".mcp.json"),
             json!({ "mcpServers": { name: {"command": "uvx", "args": [name]} } }).to_string(),
@@ -45,9 +63,9 @@ fn project_config_that_is_not_a_regular_file_reads_as_missing() {
         json!({ "env": { "ENABLE_TOOL_SEARCH": "true" } }).to_string(),
     )
     .expect("write settings.json");
-    let approved =
-        json!({ "hasTrustDialogAccepted": true, "enabledMcpjsonServers": ["normal", "vetoed"] });
-    let projects: Map<String, Value> = [&endless, &piped, &normal, &vetoed]
+    let names: Vec<&str> = named.iter().map(|(_, name)| *name).collect();
+    let approved = json!({ "hasTrustDialogAccepted": true, "enabledMcpjsonServers": names });
+    let projects: Map<String, Value> = all
         .iter()
         .map(|dir| (dir.to_string_lossy().into_owned(), approved.clone()))
         .collect();
@@ -81,6 +99,8 @@ fn project_config_that_is_not_a_regular_file_reads_as_missing() {
     assert_eq!(
         rows,
         vec![
+            ("broken", false, Some(broken.as_path())),
+            ("empty", false, Some(empty.as_path())),
             ("normal", false, Some(normal.as_path())),
             ("vetoed", true, Some(vetoed.as_path())),
         ]

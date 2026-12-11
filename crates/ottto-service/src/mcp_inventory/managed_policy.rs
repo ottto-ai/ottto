@@ -308,11 +308,12 @@ impl ClaudeMcpPolicy {
             .unwrap_or_default()
         {
             // A project settings file that is present but cannot be read (not
-            // a regular file, oversized or malformed) may hold a veto: the
-            // server is not started.
+            // a regular file, oversized or an I/O error) may hold a veto: the
+            // server is not started. An empty or malformed one is skipped, as
+            // Claude Code skips it.
             let settings = match read_claude_settings_document(&path) {
                 ClaudeSettingsDocument::Parsed(settings) => settings,
-                ClaudeSettingsDocument::Missing => continue,
+                ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
                 ClaudeSettingsDocument::Failed => return true,
             };
             let denied = rules(&settings, "deniedMcpServers").unwrap_or_default();

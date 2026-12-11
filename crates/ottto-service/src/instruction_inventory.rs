@@ -127,7 +127,9 @@ pub(crate) fn resolve_claude_mode(settings_files: &[&Path]) -> ClaudeInstruction
     for path in settings_files {
         match read_claude_settings_document(path) {
             ClaudeSettingsDocument::Missing => {}
-            ClaudeSettingsDocument::Failed => return ClaudeInstructionMode::Unknown,
+            ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Malformed => {
+                return ClaudeInstructionMode::Unknown
+            }
             ClaudeSettingsDocument::Parsed(document) => {
                 if !collect_mode_values(&document, &mut values) {
                     return ClaudeInstructionMode::Unknown;

@@ -345,16 +345,20 @@ pub(crate) fn load_claude_settings_defaults(
 pub(crate) fn load_claude_settings_document(path: &Path) -> Option<Value> {
     match read_claude_settings_document(path) {
         ClaudeSettingsDocument::Parsed(document) => Some(document),
-        ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Failed => None,
+        ClaudeSettingsDocument::Missing
+        | ClaudeSettingsDocument::Failed
+        | ClaudeSettingsDocument::Malformed => None,
     }
 }
 
-/// One Claude Code settings file: absent, present but not usable (unreadable,
-/// not a regular file, oversized or malformed), or parsed.
+/// One Claude Code settings file: absent, present but not readable (not a
+/// regular file, oversized, or an I/O error), read but not valid JSON (empty,
+/// not UTF-8 or malformed), or parsed.
 #[derive(Debug)]
 pub(crate) enum ClaudeSettingsDocument {
     Missing,
     Failed,
+    Malformed,
     Parsed(Value),
 }
 
@@ -388,8 +392,12 @@ pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocume
     let mut raw = String::new();
     let mut reader = BufReader::new(file.take(MAX_CLAUDE_SETTINGS_FILE_BYTES + 1));
     for line in reader.by_ref().lines() {
-        let Ok(line) = line else {
-            return ClaudeSettingsDocument::Failed;
+        let line = match line {
+            Ok(line) => line,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return ClaudeSettingsDocument::Malformed
+            }
+            Err(_) => return ClaudeSettingsDocument::Failed,
         };
         raw.push_str(line.as_str());
         raw.push('\n');
@@ -399,7 +407,7 @@ pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocume
     }
     match serde_json::from_str::<Value>(&raw) {
         Ok(document) => ClaudeSettingsDocument::Parsed(document),
-        Err(_) => ClaudeSettingsDocument::Failed,
+        Err(_) => ClaudeSettingsDocument::Malformed,
     }
 }
 
