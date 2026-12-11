@@ -442,7 +442,7 @@ impl OwnedJsonlParser {
 
     /// Run `drive` with the parser's one line sink (observer, tier replay,
     /// usage-shape counters, `apply_line`).
-    fn with_line_sink<T>(
+    pub(in crate::snapshots) fn with_line_sink<T>(
         &mut self,
         mut observe: impl FnMut(&Value),
         drive: impl FnOnce(&mut ParserReader, LineSink<'_>) -> T,
@@ -1343,7 +1343,7 @@ impl<R: BufRead> BoundedJsonlReader<R> {
         self.step_lines_with_raw(|value, _| on_value(value), on_line)
     }
 
-    fn step_lines_with_raw(
+    pub(in crate::snapshots) fn step_lines_with_raw(
         &mut self,
         on_value: impl FnMut(&Value, &str),
         on_line: Option<line_delivery::LineTap<'_>>,
