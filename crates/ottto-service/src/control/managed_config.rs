@@ -1594,11 +1594,32 @@ const MANAGED_CONFIG_PREVIEW_MAX_LINES: usize = 40;
 
 const MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH: usize = 240;
 
+/// Words that mark a line as carrying a credential. Checked over the whole
+/// line, so a marker inside an inline table (`headers = { ... }`) or a Basic
+/// credential in the value counts, not only the text before the delimiter.
+const MANAGED_CONFIG_SECRET_MARKERS: [&str; 7] = [
+    "key",
+    "token",
+    "secret",
+    "header",
+    "authorization",
+    "basic",
+    "password",
+];
+
 /// Mask token-shaped content in one managed-config line. Never trusts a
-/// specific format: long opaque character runs, anything after "bearer", and
-/// values of secret-bearing keys (key/token/secret/header/authorization) are
-/// all replaced. The backend re-sanitizes on ingest as defense-in-depth.
+/// specific format: URL userinfo, long opaque character runs, anything after
+/// "bearer", and the whole value of any line that mentions a secret marker
+/// (key/token/secret/header/authorization/basic/password) are all replaced.
+/// The backend re-sanitizes on ingest as defense-in-depth.
 fn redact_managed_config_line(line: &str) -> String {
+    redact_managed_config_line_with(line, false)
+}
+
+/// `force_value` masks the value after the first delimiter even without a
+/// marker word (entries of a TOML `headers` table).
+fn redact_managed_config_line_with(line: &str, force_value: bool) -> String {
+    let line = mask_url_userinfo(line);
     let mut redacted = String::new();
     let mut token = String::new();
     fn flush(token: &mut String, out: &mut String) {
@@ -1630,16 +1651,93 @@ fn redact_managed_config_line(line: &str) -> String {
         redacted.push_str(" …redacted…");
     }
     if let Some(delimiter_index) = redacted.find(['=', ':']) {
-        let key = redacted[..delimiter_index].to_ascii_lowercase();
-        if ["key", "token", "secret", "header", "authorization"]
-            .iter()
-            .any(|marker| key.contains(marker))
+        // Ottto's own Codex relay header is not a secret; leave it out of the
+        // marker check so Ottto's exporter lines keep rendering in full.
+        let lowered = redacted
+            .to_ascii_lowercase()
+            .replace(&ottto_codex_relay_inline_headers(), "");
+        if force_value
+            || MANAGED_CONFIG_SECRET_MARKERS
+                .iter()
+                .any(|marker| lowered.contains(marker))
         {
             let delimiter = redacted[delimiter_index..].chars().next().unwrap_or('=');
             redacted = format!("{}{delimiter} …redacted…", &redacted[..delimiter_index]);
         }
     }
     redacted
+}
+
+/// Lowercased `headers = { "x-ottto-local-relay" = "codex" }`, the inline
+/// headers table Ottto writes on its own Codex exporter lines.
+fn ottto_codex_relay_inline_headers() -> String {
+    format!(
+        "headers = {{ \"{}\" = \"{}\" }}",
+        crate::otlp_relay::LOCAL_RELAY_HEADER,
+        crate::otlp_relay::CODEX_RELAY_SOURCE
+    )
+    .to_ascii_lowercase()
+}
+
+/// True for Ottto's own relay header entry inside a TOML headers table.
+fn is_ottto_codex_relay_header_entry(line: &str) -> bool {
+    let Some((key, value)) = line.split_once('=') else {
+        return false;
+    };
+    key.trim()
+        .trim_matches('"')
+        .eq_ignore_ascii_case(crate::otlp_relay::LOCAL_RELAY_HEADER)
+        && value.trim().trim_matches('"') == crate::otlp_relay::CODEX_RELAY_SOURCE
+}
+
+/// Replace the userinfo of every `scheme://user:pass@host` URL in the line.
+fn mask_url_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(index) = rest.find("://") {
+        let (head, tail) = rest.split_at(index + "://".len());
+        out.push_str(head);
+        let authority_end = tail
+            .find(|character: char| {
+                character.is_whitespace()
+                    || matches!(character, '/' | '?' | '#' | '"' | '\'' | ',' | '}' | ']')
+            })
+            .unwrap_or(tail.len());
+        match tail[..authority_end].rfind('@') {
+            Some(at) => {
+                out.push_str("…redacted…@");
+                rest = &tail[at + 1..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Table name of a TOML `[name]` or `[[name]]` header line.
+fn toml_section_name(trimmed: &str) -> Option<&str> {
+    trimmed.starts_with('[').then(|| {
+        trimmed
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim()
+            .trim_matches('"')
+    })
+}
+
+/// Codex config line redaction: every entry inside a table whose name
+/// contains "headers" is masked (header names need not look secret), except
+/// Ottto's own relay header.
+fn redact_codex_config_line(line: &str, inside_headers_section: bool) -> String {
+    let force_value = inside_headers_section
+        && toml_section_name(line.trim()).is_none()
+        && !is_ottto_codex_relay_header_entry(line);
+    redact_managed_config_line_with(line, force_value)
+}
+
+fn is_headers_section(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("headers")
 }
 
 /// Redacted preview of the Ottto-managed fence region for the scan payload.
@@ -1714,18 +1812,15 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
     }
     let mut lines: Vec<String> = Vec::new();
     let mut inside_otel_section = false;
+    let mut inside_headers_section = false;
     for line in body.lines() {
         if lines.len() >= MANAGED_CONFIG_PREVIEW_MAX_LINES {
             break;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            let name = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .trim_matches('"');
+        if let Some(name) = toml_section_name(trimmed) {
             inside_otel_section = name == "otel" || name.starts_with("otel.");
+            inside_headers_section = is_headers_section(name);
             if !inside_otel_section {
                 continue;
             }
@@ -1739,7 +1834,7 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
             .chars()
             .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
             .collect();
-        lines.push(redact_managed_config_line(&capped));
+        lines.push(redact_codex_config_line(&capped, inside_headers_section));
     }
     if lines.is_empty() {
         return None;
@@ -1758,15 +1853,19 @@ pub(super) fn managed_config_preview(
 ) -> Option<serde_json::Value> {
     let body = body?;
     let lines = crate::agent_configs::fence::extract_fence_lines(body)?;
+    let mut inside_headers_section = false;
     let redacted: Vec<String> = lines
         .iter()
         .take(MANAGED_CONFIG_PREVIEW_MAX_LINES)
         .map(|line| {
+            if let Some(name) = toml_section_name(line.trim()) {
+                inside_headers_section = is_headers_section(name);
+            }
             let capped: String = line
                 .chars()
                 .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
                 .collect();
-            redact_managed_config_line(&capped)
+            redact_codex_config_line(&capped, inside_headers_section)
         })
         .collect();
     Some(json!({
