@@ -272,3 +272,195 @@ fn desktop_openings_reconcile_all_input_tokens() {
         assert!(!opening.reconciles(parts, false, first_turn + 1), "{label}");
     }
 }
+
+const BUILTIN_SCHEMA_VECTORS: &str = include_str!("../tests/fixtures/codex-built-in-schemas.jsonl");
+
+#[test]
+fn builtin_schema_vectors_match_pinned_sections_and_counts() {
+    let sections = [
+        (
+            "VE",
+            43,
+            "## collaboration
+
+// desc a
+namespace collaboration {
+
+// desc b
+type followup_task = (_: {
+// desc c
+message: string,
+// desc d
+target: string,
+}) => any;
+
+} // namespace collaboration",
+        ),
+        (
+            "VA",
+            59,
+            "## functions
+
+// desc a
+namespace functions {
+
+// desc b
+type request_user_input_async = (_: {
+// desc c
+questions: {
+    // desc d
+    options?: string[],
+    // desc e
+    title: string,
+    }[],
+}) => any;
+
+} // namespace functions",
+        ),
+        (
+            "VN",
+            100,
+            "## functions
+
+// desc a
+namespace functions {
+
+// desc b
+type request_user_input = (_: {
+// desc c
+questions: {
+    // desc d
+    header: string,
+    // desc e
+    id: string,
+    // desc f
+    options: {
+        // desc g
+        description: string,
+        // desc h
+        label: string,
+        }[],
+    // desc i
+    question: string,
+    }[],
+}) => any;
+
+} // namespace functions",
+        ),
+    ];
+    assert_eq!(BUILTIN_SCHEMA_VECTORS.lines().count(), sections.len());
+    crate::start_token_meter::with_test_lend(|| {
+        for (raw, (label, tokens, expected)) in BUILTIN_SCHEMA_VECTORS.lines().zip(sections) {
+            let mut rendered = String::new();
+            serde_json::from_str::<Namespace<'_>>(raw)
+                .unwrap()
+                .render(&mut rendered, RenderPolicy::Builtin)
+                .unwrap_or_else(|| panic!("could not render {label}"));
+            assert_eq!(rendered, expected, "{label}");
+            assert_eq!(
+                crate::start_token_meter::count(&rendered),
+                Some(tokens),
+                "{label}"
+            );
+            let request = format!(r#"{{"payload":{{"tools":[{raw},{FUNCTION}]}}}}"#);
+            assert_eq!(
+                OpeningTools::default().count(&request, 2, 1),
+                Some(vec![tokens + 5, 54]),
+                "{label}"
+            );
+        }
+    });
+}
+
+#[test]
+fn builtin_schema_exceptions_refuse_unproven_shapes_and_count_unavailable() {
+    let mut vectors = BUILTIN_SCHEMA_VECTORS.lines();
+    let encrypted = vectors.next().unwrap();
+    let array = vectors.next().unwrap();
+    // A plain nested object does not introduce the indented item grammar.
+    let deep_encrypted = encrypted
+        .replace(
+            r#""properties":{"message":"#,
+            r#""properties":{"outer":{"type":"object","properties":{"message":"#,
+        )
+        .replace(
+            r#"},"required":["target","message"]"#,
+            r#"}}},"required":["outer"]"#,
+        );
+    // Close only the outer properties at the root's required field.
+    let deep_array = array
+        .replace(
+            r#""properties":{"questions":"#,
+            r#""properties":{"outer":{"type":"object","properties":{"questions":"#,
+        )
+        .replace(
+            r#"},"required":["questions"]"#,
+            r#"}}},"required":["outer"]"#,
+        );
+    let plain_mcp = PARAMETERLESS.replace(r#""name":"local""#, r#""name":"mcp__second""#);
+    let scenarios = [
+        (deep_encrypted, 1),
+        (deep_array, 1),
+        (
+            encrypted.replace(r#""encrypted":true"#, r#""encrypted":false"#),
+            1,
+        ),
+        (
+            encrypted.replace(r#""encrypted":true"#, r#""encrypted":true,"title":"extra""#),
+            1,
+        ),
+        (
+            array.replace(
+                r#""description":"desc c""#,
+                r#""description":"desc c","title":"extra""#,
+            ),
+            1,
+        ),
+        (
+            array.replace(
+                r#""description":"desc d""#,
+                r#""description":"desc d","maxItems":2"#,
+            ),
+            1,
+        ),
+        (
+            encrypted.replace(r#""name":"collaboration""#, r#""name":"mcp__encrypted""#),
+            2,
+        ),
+        (
+            array.replace(r#""name":"functions""#, r#""name":"mcp__array""#),
+            2,
+        ),
+    ];
+    use crate::local_resource_diagnostics::{pass_ended, pass_outcomes, source_prepare};
+    crate::start_token_meter::with_test_lend(|| {
+        source_prepare(
+            "codex",
+            || {
+                for (index, (raw, mcp_count)) in scenarios.into_iter().enumerate() {
+                    let mcp = if mcp_count == 1 { FUNCTION } else { &plain_mcp };
+                    let request = format!(
+                        r#"{{"type":"response_item","payload":{{"type":"additional_tools","role":"developer","tools":[{raw},{mcp}]}}}}"#
+                    );
+                    let value: Value = serde_json::from_str(&request).unwrap();
+                    assert_eq!(
+                        OpeningTools::default().count(&request, 2, mcp_count),
+                        None,
+                        "case {index}"
+                    );
+                    let mut start = SessionStartState::default();
+                    start.enable_mcp_roster();
+                    start.mcp_roster.as_mut().unwrap().begin_codex_tools();
+                    start.observe_codex_line_with_raw(&value, None, Some(&request));
+                    let mut unavailable = 0;
+                    pass_outcomes(|outcomes| {
+                        unavailable = outcomes.codex_mcp_full_tokens_unavailable
+                    });
+                    assert_eq!(unavailable, index as u64 + 1, "case {index}");
+                }
+            },
+            |_| false,
+        );
+        pass_ended("codex");
+    });
+}

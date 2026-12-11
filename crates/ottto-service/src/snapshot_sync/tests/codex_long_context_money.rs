@@ -1,5 +1,5 @@
 // Included into `money_equivalence_tests` by `claude_tail_money_tests.rs`:
-// synthetic Codex rollout rows and the GPT-6.2 long-context receipt.
+// synthetic Codex rollout builders and emitted-body receipts.
 
 /// Turns on the native path with `tokens` of uncached input and two of output.
 fn codex_rows(turn: &str, tokens: u64) -> String {
@@ -143,6 +143,88 @@ fn codex_gpt_6_2_long_context() {
             raw: a,
             source,
             items: tail.snapshots.clone(),
+        }],
+    );
+}
+
+/// [money] A fresh counted Codex opening sends the proved MCP token count
+/// through scan finalization, upload policy, and canonical wire encoding.
+#[test]
+fn codex_mcp_full_tokens() {
+    let name = "codex_mcp_full_tokens";
+    if !supported(name) {
+        return;
+    }
+    let source = SnapshotSource::Codex;
+    let opened = "2026-10-27T07:00:00Z";
+    let base = "You are a coding agent.";
+    let prompt = "fix the failing test";
+    let kind = crate::codex_prelude_footprint::BASE_INSTRUCTIONS_KIND;
+    let header = json!({"type":"session_meta","timestamp":opened,"payload":{
+        "id":ROOT,"timestamp":opened,"cwd":"/synthetic/codex","cli_version":"0.171.0",
+        "originator":"codex_exec","model_provider":"openai","base_instructions":{"text":base}
+    }});
+    let message = |role, text, content_kind| {
+        json!({"type":"response_item","timestamp":opened,"payload":{"type":"message","role":role,
+            "content":[{"type":"input_text","text":text}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":[content_kind]}}})
+    };
+
+    // Keep the fixture's property order, including inside array items.
+    let mut builtins =
+        include_str!("../../snapshots/session_start/tests/fixtures/codex-built-in-schemas.jsonl")
+            .lines();
+    let encrypted = builtins.next().unwrap();
+    let array = builtins.next().unwrap();
+    let multiline = r#"{"type":"namespace","name":"local","tools":[{"type":"custom","name":"tool","description":"Run.\nSecond line.","format":{"type":"grammar","syntax":"lark","definition":"start: WORD"}}]}"#;
+    let mcp = r#"{"type":"namespace","name":"mcp__hub","description":"Tools.","tools":[{"type":"function","name":"run","description":"Run."}]}"#;
+    let additional = format!(
+        r#"{{"type":"response_item","timestamp":"{opened}","payload":{{"type":"additional_tools","role":"developer","tools":[{encrypted},{array},{multiline},{mcp}]}}}}"#
+    );
+
+    let text_tokens: u64 = [base, prompt]
+        .into_iter()
+        .map(|text| crate::start_token_meter::count_for_test(text).unwrap())
+        .sum();
+    // Independent section counts (with framing) from the pinned renderer
+    // vectors, plus two input messages and the request framing.
+    let input = text_tokens + 48 + 64 + 30 + 36 + 8 + 32;
+    let mut thread = (0, 0, 0);
+    let model = "gpt-5.6-sol";
+    let contents = format!(
+        "{header}\n{additional}\n{}\n{}\n{}",
+        message("developer", base, kind),
+        message("user", prompt, "user.text"),
+        codex_model_turn(model, "turn-1", (input, 0, 2), &mut thread)
+    );
+    let c = corpus(name);
+    let path = c.root.join("rollout.jsonl");
+    std::fs::write(&path, contents).unwrap();
+    input_clock(&path);
+    save_inputs(&c);
+
+    let (_, scan, modes) = other_page(&c, &E2ScanFixture::default(), source, ScanIndex::default());
+    assert_eq!(modes, (1, 0, 0), "fresh rollout reads from byte zero");
+    let raw = other_wire(source, &scan);
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    let snapshot = body["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source_session_id"] == ROOT)
+        .expect("the opening session is emitted");
+    let start = &snapshot["session_start"];
+    assert_eq!(start["start_tokens_method"], "o200k_base_v1");
+    let servers = start["start_mcp_servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["server"], "mcp__hub");
+    assert_eq!(servers[0]["full_tokens"], 36);
+    receipt(
+        name,
+        &[ReceiptBody {
+            raw,
+            source,
+            items: scan.snapshots,
         }],
     );
 }

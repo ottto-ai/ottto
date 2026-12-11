@@ -39,11 +39,8 @@ impl RenderPolicy {
         .then_some(())
     }
 
-    fn schema_policy(self) -> Self {
-        match self {
-            Self::Builtin => Self::Strict,
-            policy => policy,
-        }
+    fn schema_description(self, text: &str) -> Option<()> {
+        (self.allows_unproven() || !text.contains(['\r', '\n'])).then_some(())
     }
 }
 
@@ -235,7 +232,7 @@ impl Tool<'_> {
         match (kind, strict, parameters, format) {
             (ToolKind::Function, _, Some(schema), None) => {
                 write!(out, "type {name} = (_: ").ok()?;
-                schema::render(out, schema, policy.schema_policy())?;
+                schema::render(out, schema, policy)?;
                 writeln!(out, ") => any;\n").ok()
             }
             (ToolKind::Function, _, None, None) => writeln!(out, "type {name} = () => any;\n").ok(),
