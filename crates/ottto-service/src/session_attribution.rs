@@ -1163,10 +1163,23 @@ pub(crate) fn drop_superseded_scheduler_match(
 /// app's per-session store.
 pub const CLAUDE_DESKTOP_SCHEDULED_SOURCE_VERSION: &str = "claude_desktop_task:v1";
 
-/// The launch fact for a session the Claude desktop app ran as one of its own
-/// scheduled tasks (`scheduledTaskId` in its store): a provider-owned artifact.
-/// No scheduler kind or schedule id is stated yet.
+/// A Claude desktop scheduled task id the daemon keys: the exact JSON string,
+/// 1-128 ASCII letters, digits, `-`, `_` or `.`. Any other id keeps the
+/// scheduled marker without an id.
+pub(crate) fn is_claude_desktop_task_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// The launch facts for a session the Claude desktop app ran as one of its
+/// own scheduled tasks (`scheduledTaskId` in its store): provider-owned
+/// artifacts. The schedule id is a tenant-keyed HMAC of the task id, stated
+/// only with an attribution key and an agreed valid id.
 pub fn claude_desktop_scheduled_task_facts(
+    attribution_context: Option<&SessionAttributionContext>,
+    task_id: Option<&str>,
     source_session_id: &str,
     observed_at: &str,
 ) -> Vec<SessionAttributionFact> {
@@ -1184,6 +1197,28 @@ pub fn claude_desktop_scheduled_task_facts(
         "direct",
         &evidence_context,
     );
+    push_fact(
+        &mut facts,
+        "scheduler_kind",
+        "claude_scheduled",
+        "provider_artifact",
+        "direct",
+        &evidence_context,
+    );
+    if let Some(schedule_id) = task_id
+        .filter(|id| is_claude_desktop_task_id(id))
+        .zip(attribution_context)
+        .and_then(|(id, context)| context.opaque_id("claude_desktop_task", id))
+    {
+        push_fact(
+            &mut facts,
+            "schedule_definition_id",
+            &schedule_id,
+            "provider_artifact",
+            "direct",
+            &evidence_context,
+        );
+    }
     facts
 }
 
@@ -1723,7 +1758,8 @@ mod tests {
                 &context,
             );
         }
-        let stated = claude_desktop_scheduled_task_facts("session-x", "2026-11-23T00:00:00Z");
+        let stated =
+            claude_desktop_scheduled_task_facts(None, None, "session-x", "2026-11-23T00:00:00Z");
         let mut grouping = matched.clone();
         drop_superseded_scheduler_match(&stated, &mut grouping);
         assert_eq!(
@@ -1738,17 +1774,59 @@ mod tests {
         assert_eq!(unstated, matched);
     }
 
-    /// [behaviour] The desktop app's own scheduled task is one direct,
-    /// provider-artifact launch fact, with no scheduler kind or schedule id.
+    /// [behaviour] The desktop app's own scheduled task states its origin and
+    /// scheduler kind as direct provider artifacts, and a schedule id only for
+    /// a valid task id under an attribution key: the tenant-keyed HMAC of the
+    /// exact id bytes in the Claude desktop task domain.
     #[test]
-    fn claude_desktop_scheduled_task_facts_state_a_provider_scheduled_task() {
-        let facts = claude_desktop_scheduled_task_facts("session-task", "2026-11-23T00:00:00Z");
-        assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].field, "origin_kind");
-        assert_eq!(facts[0].value, "provider_scheduled_task");
-        assert_eq!(facts[0].evidence.kind, "provider_artifact");
-        assert_eq!(facts[0].evidence.strength, "direct");
-        assert_eq!(facts[0].evidence.source_version, "claude_desktop_task:v1");
+    fn claude_desktop_scheduled_task_facts_state_kind_and_keyed_task_id() {
+        let key = [7_u8; 32];
+        let context = SessionAttributionContext {
+            key: Zeroizing::new(key.to_vec()),
+            provider_schedules: ProviderScheduleInventory::default(),
+            external_schedulers:
+                crate::external_scheduler_attribution::ExternalSchedulerInventory::default(),
+            launch_events: crate::launch_events::LaunchEventInventory::default(),
+        };
+        let keyed = opaque_hmac_id(&key, "claude_desktop_task", "nightly-report").unwrap();
+        let too_long = "a".repeat(129);
+        for (context, task_id, schedule_id) in [
+            (Some(&context), Some("nightly-report"), Some(keyed.as_str())),
+            (None, Some("nightly-report"), None),
+            (Some(&context), None, None),
+            (Some(&context), Some(" nightly-report"), None),
+            (Some(&context), Some("nightly report"), None),
+            (Some(&context), Some("nightly/report"), None),
+            (Some(&context), Some(too_long.as_str()), None),
+        ] {
+            let facts = claude_desktop_scheduled_task_facts(
+                context,
+                task_id,
+                "session-task",
+                "2026-11-23T00:00:00Z",
+            );
+            let mut expected = vec![
+                ("origin_kind", "provider_scheduled_task"),
+                ("scheduler_kind", "claude_scheduled"),
+            ];
+            expected.extend(schedule_id.map(|id| ("schedule_definition_id", id)));
+            assert_eq!(
+                facts
+                    .iter()
+                    .map(|fact| (fact.field.as_str(), fact.value.as_str()))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{task_id:?}"
+            );
+            for fact in &facts {
+                assert_eq!(fact.evidence.kind, "provider_artifact");
+                assert_eq!(fact.evidence.strength, "direct");
+                assert_eq!(fact.evidence.source_version, "claude_desktop_task:v1");
+            }
+        }
+        assert!(is_claude_desktop_task_id(&"a".repeat(128)));
+        assert!(is_claude_desktop_task_id("Nightly_report.v2-1"));
+        assert!(!is_claude_desktop_task_id(""));
     }
 
     /// [behaviour] A Remote Control session driven from the phone reaches

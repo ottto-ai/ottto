@@ -296,8 +296,10 @@ with `sideSession: true`). That session gets the starting session's transcript
 id as its parent. A task an agent suggested and the person clicked has no
 `sideSession`, and it gets no parent or agent launch fact. The second is
 whether the app ran the session as one of its own scheduled tasks
-(`scheduledTaskId`). Only the fact that it was a scheduled task is uploaded,
-never the task id. A Codex thread that Codex marks `agent_created_thread`
+(`scheduledTaskId`). The daemon uploads that the run was a scheduled task of
+the Claude desktop app and a tenant-keyed HMAC of the task id, so runs of one
+task can be grouped. This applies to runs read after the update; earlier runs
+keep what they uploaded. A Codex thread that Codex marks `agent_created_thread`
 is stated as an agent launch, with no parent unless the delegation wrapper
 below supplies one. This applies to such threads read after the update; an
 ended thread uploaded before it keeps what it uploaded.

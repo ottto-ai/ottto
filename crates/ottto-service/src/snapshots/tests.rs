@@ -13600,6 +13600,7 @@ fn desktop_spawn_entry_raw(
         spawned_from_desktop_session_id: spawned_from.map(str::to_string),
         spawned_from_unresolved: false,
         scheduled_task: false,
+        scheduled_task_id: None,
     }
 }
 

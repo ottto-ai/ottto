@@ -153,3 +153,90 @@ fn old_incomplete_fingerprint_reselects_once_on_upgrade() {
         CandidateDecision::Skip
     );
 }
+
+/// Metadata from one store record per `(cli session, scheduledTaskId JSON)`,
+/// read by the store's own parser.
+fn scheduled_metadata(records: &[(&str, &str)]) -> ClaudeTitleMetadata {
+    let scratch = crate::test_scratch::ScratchDir::new("desktop-scheduled");
+    let mut index = ScanIndex::default();
+    for (position, (session, task_id)) in records.iter().enumerate() {
+        let path = scratch.join(format!("local_{position}.json"));
+        fs::write(
+            &path,
+            format!(r#"{{"cliSessionId":"{session}","scheduledTaskId":{task_id}}}"#),
+        )
+        .unwrap();
+        let entry = load_claude_desktop_session_title(&path, None, None)
+            .unwrap()
+            .unwrap();
+        index
+            .claude_desktop_title_files
+            .insert(local_index_key(&path), entry);
+    }
+    ClaudeTitleMetadata::from_durable_index(&index, false)
+}
+
+/// [behaviour] A scheduled run keeps its task id only when it is valid,
+/// byte-exact, and every store record with the marker agrees on it; any
+/// other record keeps the scheduled marker alone.
+#[test]
+fn scheduled_task_id_is_one_agreed_valid_id() {
+    let metadata = scheduled_metadata(&[
+        ("valid", r#""nightly-report""#),
+        ("padded", r#"" nightly-report""#),
+        ("spaced", r#""nightly report""#),
+        ("agreed", r#""nightly-report""#),
+        ("agreed", r#""nightly-report""#),
+        ("conflict", r#""nightly-report""#),
+        ("conflict", r#""weekly-report""#),
+        ("partial", r#""nightly-report""#),
+        ("partial", r#"" nightly-report ""#),
+        ("mixed", r#""nightly-report""#),
+        ("mixed", "null"),
+        ("none", "null"),
+    ]);
+    for (session, scheduled, task_id) in [
+        ("valid", true, Some("nightly-report")),
+        ("padded", true, None),
+        ("spaced", true, None),
+        ("agreed", true, Some("nightly-report")),
+        ("conflict", true, None),
+        ("partial", true, None),
+        ("mixed", true, Some("nightly-report")),
+        ("none", false, None),
+    ] {
+        assert_eq!(metadata.scheduled_task(session), scheduled, "{session}");
+        assert_eq!(metadata.scheduled_task_id(session), task_id, "{session}");
+    }
+}
+
+/// [behaviour] The task id never enters the sidecar fingerprint: a scheduled
+/// run with or without an id, and an unscheduled run, keep the digests the
+/// build before the id had, so no accepted run is selected again.
+#[test]
+fn scheduled_task_id_leaves_the_sidecar_fingerprint_unchanged() {
+    const SCHEDULED: &str = "bb2580d94a84f6838765380c7cbabf6790f474cdf75b831b870e45567dcd2e19";
+    const PLAIN: &str = "7b6788aaa511da18f4ffd727a9456eefe73c7e9f194f8dbd60cf182dbdd17a37";
+    for task_id in [r#""nightly-report""#, r#"" nightly-report""#] {
+        let metadata = scheduled_metadata(&[("scheduled-run", task_id), ("plain-run", "null")]);
+        assert_eq!(
+            metadata.session_sidecar_fingerprint("scheduled-run"),
+            SCHEDULED
+        );
+        assert_eq!(metadata.session_sidecar_fingerprint("plain-run"), PLAIN);
+    }
+}
+
+/// [format] A saved marker-only row and a row with a task id decode and save
+/// back to the same bytes; a marker-only row gains no new key.
+#[test]
+fn scheduled_index_rows_decode_and_resave_unchanged() {
+    for row in [
+        r#"{"cli_session_id":"scheduled-run","user_set":false,"scheduled_task":true}"#,
+        r#"{"cli_session_id":"scheduled-run","user_set":false,"scheduled_task":true,"scheduled_task_id":"nightly-report"}"#,
+    ] {
+        let entry: ClaudeDesktopTitleIndexEntry = serde_json::from_str(row).unwrap();
+        assert!(entry.scheduled_task);
+        assert_eq!(serde_json::to_string(&entry).unwrap(), row);
+    }
+}

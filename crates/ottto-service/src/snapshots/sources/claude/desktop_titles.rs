@@ -20,6 +20,7 @@ pub(in crate::snapshots) struct DesktopSessionFileFacts {
     spawned_from_desktop_session_id: Option<String>,
     spawned_from_unresolved: bool,
     scheduled_task: bool,
+    scheduled_task_id: Option<String>,
 }
 
 /// Claude Code sidecar title metadata read from the Claude desktop app's
@@ -56,6 +57,9 @@ pub(in crate::snapshots) struct ClaudeTitleMetadata {
     /// Transcript ids of sessions the desktop app ran as one of its own
     /// scheduled tasks (`scheduledTaskId` in the store).
     pub(in crate::snapshots) scheduled_tasks: BTreeSet<String>,
+    /// Scheduled transcript id -> the task id every one of its store records
+    /// agrees on; `None` when a record has no valid id or they disagree.
+    scheduled_task_ids: BTreeMap<String, Option<String>>,
     /// This cycle's existing held retries with recovered proof; counts only.
     pub(in crate::snapshots) recovered_account_holds: BTreeSet<String>,
     pub(in crate::snapshots) legacy_sidecar_fingerprint: String,
@@ -102,9 +106,13 @@ pub(in crate::snapshots) struct ClaudeDesktopTitleIndexEntry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(in crate::snapshots) spawned_from_unresolved: bool,
     /// The app ran this session as one of its scheduled tasks
-    /// (`scheduledTaskId`). Only the marker is kept, never the task id.
+    /// (`scheduledTaskId`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(in crate::snapshots) scheduled_task: bool,
+    /// The scheduled task's id, kept only when it is a valid task id. It is
+    /// uploaded only as a tenant-keyed HMAC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::snapshots) scheduled_task_id: Option<String>,
 }
 
 /// Directory identity is original only for a native, unimported session. Desktop's
@@ -244,6 +252,11 @@ impl ClaudeTitleMetadata {
     /// The desktop app ran this session as one of its own scheduled tasks.
     pub(in crate::snapshots) fn scheduled_task(&self, source_session_id: &str) -> bool {
         self.scheduled_tasks.contains(source_session_id)
+    }
+
+    /// The task id all of this session's scheduled store records agree on.
+    pub(in crate::snapshots) fn scheduled_task_id(&self, source_session_id: &str) -> Option<&str> {
+        self.scheduled_task_ids.get(source_session_id)?.as_deref()
     }
 
     pub(in crate::snapshots) fn spawn_lineage(
@@ -563,6 +576,15 @@ impl ClaudeTitleMetadata {
                 metadata
                     .scheduled_tasks
                     .insert(entry.cli_session_id.clone());
+                metadata
+                    .scheduled_task_ids
+                    .entry(entry.cli_session_id.clone())
+                    .and_modify(|agreed| {
+                        if *agreed != entry.scheduled_task_id {
+                            *agreed = None;
+                        }
+                    })
+                    .or_insert_with(|| entry.scheduled_task_id.clone());
             }
             if let Some(original_identity) = &entry.original_identity {
                 metadata
@@ -1207,8 +1229,14 @@ fn load_desktop_session_file_facts(path: &Path) -> Result<Option<DesktopSessionF
     let spawned_from_desktop_session_id =
         lineage_id_at(&["spawnedFrom", "sessionId"]).filter(|_| opened_by_agent);
     let spawned_from_unresolved = opened_by_agent && spawned_from_desktop_session_id.is_none();
-    // The app's own scheduled task. Only the marker is kept, never the id.
+    // The app's own scheduled task. The id is kept only when valid, read
+    // byte-exact: a padded or otherwise invalid id keeps the marker alone.
     let scheduled_task = string_at(&value, &["scheduledTaskId"]).is_some();
+    let scheduled_task_id = value
+        .get("scheduledTaskId")
+        .and_then(Value::as_str)
+        .filter(|id| crate::session_attribution::is_claude_desktop_task_id(id))
+        .map(str::to_string);
     Ok(Some(DesktopSessionFileFacts {
         cli_session_id,
         title,
@@ -1219,6 +1247,7 @@ fn load_desktop_session_file_facts(path: &Path) -> Result<Option<DesktopSessionF
         spawned_from_desktop_session_id,
         spawned_from_unresolved,
         scheduled_task,
+        scheduled_task_id,
     }))
 }
 
@@ -1234,9 +1263,9 @@ fn is_claude_desktop_session_id(value: &str) -> bool {
 
 crate::heap_layout_bound::fields!(ClaudeDesktopIdentityEvidence; account_identifier_hash, provider_workspace_hash, source_created_at, imported);
 crate::heap_layout_bound::fields!(ClaudeDesktopSpawnLineage; parent_session_id);
-crate::heap_layout_bound::fields!(ClaudeDesktopTitleIndexEntry; cli_session_id, title, user_set, account_identifier_hash, original_identity, desktop_session_id, spawned_from_desktop_session_id, spawned_from_unresolved, scheduled_task);
+crate::heap_layout_bound::fields!(ClaudeDesktopTitleIndexEntry; cli_session_id, title, user_set, account_identifier_hash, original_identity, desktop_session_id, spawned_from_desktop_session_id, spawned_from_unresolved, scheduled_task, scheduled_task_id);
 crate::heap_layout_bound::fields!(ClaudeTitleCandidate; title, user_set);
-crate::heap_layout_bound::fields!(ClaudeTitleMetadata; titles, account_identifier_hashes, original_identity_evidence, spawn_lineage, scheduled_tasks, recovered_account_holds, legacy_sidecar_fingerprint, sidecar_census_incomplete, original_identity_census_incomplete);
+crate::heap_layout_bound::fields!(ClaudeTitleMetadata; titles, account_identifier_hashes, original_identity_evidence, spawn_lineage, scheduled_tasks, scheduled_task_ids, recovered_account_holds, legacy_sidecar_fingerprint, sidecar_census_incomplete, original_identity_census_incomplete);
 
 impl DesktopSessionFileFacts {
     fn into_entry(
@@ -1258,10 +1287,11 @@ impl DesktopSessionFileFacts {
             spawned_from_desktop_session_id: self.spawned_from_desktop_session_id,
             spawned_from_unresolved: self.spawned_from_unresolved,
             scheduled_task: self.scheduled_task,
+            scheduled_task_id: self.scheduled_task_id,
         }
     }
 }
-crate::heap_layout_bound::fields!(DesktopSessionFileFacts; cli_session_id, title, user_set, imported, source_created_at, desktop_session_id, spawned_from_desktop_session_id, spawned_from_unresolved, scheduled_task);
+crate::heap_layout_bound::fields!(DesktopSessionFileFacts; cli_session_id, title, user_set, imported, source_created_at, desktop_session_id, spawned_from_desktop_session_id, spawned_from_unresolved, scheduled_task, scheduled_task_id);
 
 #[cfg(all(test, unix))]
 mod reuse_tests;
