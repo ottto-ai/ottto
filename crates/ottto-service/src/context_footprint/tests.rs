@@ -1397,13 +1397,21 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
     );
     let envs: BTreeMap<_, _> = command.get_envs().collect();
     let os = std::ffi::OsStr::new;
+    let set: BTreeMap<_, _> = envs
+        .iter()
+        .filter_map(|(name, value)| Some((*name, (*value)?)))
+        .collect();
     assert_eq!(
-        envs,
+        set,
         BTreeMap::from([
-            (os("GIT_ALLOW_PROTOCOL"), Some(os(""))),
-            (os("GIT_NO_LAZY_FETCH"), Some(os("1"))),
+            (os("GIT_ALLOW_PROTOCOL"), os("")),
+            (os("GIT_NO_LAZY_FETCH"), os("1")),
         ])
     );
+    // Config the daemon's environment would inject is never passed on.
+    for name in GIT_CONFIG_ENV {
+        assert_eq!(envs.get(os(name)), Some(&None), "{name}");
+    }
 
     // A folder whose own config names an fsmonitor command: plain git runs
     // it while reading the index; the daemon's probe does not. The fixture's

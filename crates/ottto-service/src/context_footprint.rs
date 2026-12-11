@@ -987,8 +987,10 @@ pub(crate) enum GitOutputError {
 /// `core.fsmonitor` is off (an empty value, which older git also reads as
 /// off), and no transport runs, so a missing object is never fetched. An
 /// empty `GIT_ALLOW_PROTOCOL` overrides any `protocol.*` config, including on
-/// git versions that ignore `GIT_NO_LAZY_FETCH`. Reading the index must never
-/// run a command that folder's config names.
+/// git versions that ignore `GIT_NO_LAZY_FETCH`. Config the daemon's own
+/// environment injects (`GIT_CONFIG*`) is not passed on, so every probe reads
+/// the same config. Reading the index must never run a command that folder's
+/// config names.
 fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
@@ -997,8 +999,27 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1");
+    for name in GIT_CONFIG_ENV {
+        command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("GIT_CONFIG_KEY_") || text.starts_with("GIT_CONFIG_VALUE_") {
+            command.env_remove(&name);
+        }
+    }
     command
 }
+
+/// Environment variables through which git takes config from its caller.
+const GIT_CONFIG_ENV: [&str; 6] = [
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
 
 /// Successful git stdout, read while git runs so output over the pipe buffer
 /// cannot stall it. Reading stops past `max_bytes` (git then gets SIGPIPE).
