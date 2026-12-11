@@ -273,7 +273,9 @@ fn listed_worktree(main: &Path, root: &Path) -> bool {
 pub(super) fn live_worktree_listed(listing: &[u8], root: &str) -> bool {
     let mut path: Option<&[u8]> = None;
     let mut prunable = false;
-    for field in listing.split(|byte| *byte == 0) {
+    let fields: Vec<&[u8]> = listing.split(|byte| *byte == 0).collect();
+    // The part after the last NUL is not a finished field.
+    for &field in &fields[..fields.len().saturating_sub(1)] {
         if field.is_empty() {
             if path == Some(root.as_bytes()) && !prunable {
                 return true;
