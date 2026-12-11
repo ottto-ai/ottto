@@ -137,3 +137,28 @@ fn project_settings_cap_is_exactly_one_mebibyte() {
         ClaudeSettingsDocument::Failed
     ));
 }
+
+/// Every refused project config file has a logged reason and never a path;
+/// a path that cannot exist is not a refusal.
+#[test]
+fn refused_project_config_names_its_reason() {
+    use super::super::project_config::refused;
+
+    let dir = ScratchDir::new("ottto-mcp-config-refused");
+    let oversized = dir.join("oversized.json");
+    fs::write(&oversized, vec![b' '; 1024 * 1024 + 1]).expect("write oversized");
+    let pipe = dir.join("pipe.json");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+    let dotfile = dir.join(".claude");
+    fs::write(&dotfile, "").expect("write .claude file");
+
+    assert_eq!(refused(&oversized), Some("oversized"));
+    assert_eq!(refused(&pipe), Some("not_regular"));
+    assert_eq!(refused(&dir), Some("not_regular"));
+    assert_eq!(refused(&dir.join("missing.json")), None);
+    assert_eq!(refused(&dotfile.join("settings.json")), None);
+}

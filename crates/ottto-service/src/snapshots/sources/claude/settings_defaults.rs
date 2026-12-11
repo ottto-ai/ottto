@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// Defensive size ceiling for a Claude Code settings file. Real settings files
 /// are a few KiB; anything larger is not a config file we should be parsing.
-const MAX_CLAUDE_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CLAUDE_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Smallest auto-compact window Claude Code accepts; a smaller or non-integer
 /// value is ignored by Claude Code as if unset, and so here.
@@ -342,7 +342,7 @@ pub(crate) fn load_claude_settings_defaults(
 }
 
 /// Read one Claude Code settings file into JSON; `None` for any failure.
-pub(crate) fn load_claude_settings_document(path: &Path) -> Option<Value> {
+fn load_claude_settings_document(path: &Path) -> Option<Value> {
     match read_claude_settings_document(path) {
         ClaudeSettingsDocument::Parsed(document) => Some(document),
         ClaudeSettingsDocument::Missing

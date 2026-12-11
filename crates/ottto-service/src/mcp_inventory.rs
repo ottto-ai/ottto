@@ -23,10 +23,11 @@ use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
-use crate::snapshots::{load_claude_settings_document as load_project_json, SnapshotSource};
+use crate::snapshots::SnapshotSource;
 use crate::upload_policy::remembered_policy;
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
+use project_config::load as load_project_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -824,16 +825,13 @@ fn mcp_servers_block(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
 /// They are ordinary configured servers: the agent's own normalizer parses
 /// them, a relative `cwd` resolves against the plugin `root`, and the harvest
 /// probes them. Claude Code substitutes `${CLAUDE_PLUGIN_ROOT}` with the root.
-/// The file is read bounded: a local plugin can live in a project folder.
 fn plugin_servers(
     file: &Path,
     root: &Path,
     prefix: &str,
     normalize: fn(&str, &Value, Option<&Path>) -> Option<ConfiguredServer>,
 ) -> Vec<ConfiguredServer> {
-    let bytes = crate::snapshots::read_bounded_settings_file(file).unwrap_or_default();
-    // Unreadable or not UTF-8: empty, which declares nothing.
-    let text = String::from_utf8(bytes).unwrap_or_default();
+    let text = project_config::text(file);
     // Claude Code substitutes the plugin root for this token; a root that is
     // not valid inside a JSON string fails to parse and declares nothing.
     let text = text.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
@@ -1203,6 +1201,7 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+mod project_config;
 pub(crate) mod tool_catalog;
 
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
@@ -2307,6 +2306,7 @@ fn spawn_inventory_sync(feed: Option<Arc<CodexVersionFeed>>) -> Result<()> {
                     crate::snapshot_sync::safe_error(&error)
                 );
             }
+            project_config::log_refused();
             std::thread::sleep(MCP_HARVEST_INTERVAL);
         })
         .map_err(|error| anyhow!("spawn mcp inventory sync: {error}"))?;
