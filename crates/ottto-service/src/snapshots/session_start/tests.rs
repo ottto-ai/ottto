@@ -281,6 +281,61 @@ fn mcp_schemas_count_only_mcp_tools_sent_in_full() {
     );
 }
 
+/// [regress] A copied opening supplies no roster. Compaction and a later
+/// shape in an owned session leave the original image opening's row intact.
+#[test]
+fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
+    let mut opening = claude_mcp_fixture_lines();
+    opening[3]["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"image"}));
+    let inherited: Vec<Value> = opening
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, mut line)| {
+            if i < 7 {
+                line["forkedFrom"] =
+                    json!({"sessionId":"original", "messageUuid":format!("original-{i}")});
+            }
+            line
+        })
+        .collect();
+    let replacement_tool = json!({"name":"mcp__later__run"});
+    let mut replacement = opening[2..6].to_vec();
+    replacement[0]["shapeHash"] = json!("s2");
+    replacement[0]["shape"]["tools"] = json!([replacement_tool.clone()]);
+    replacement[3]["shapeHash"] = json!("s2");
+
+    let mut fresh_replacement = opening.clone();
+    fresh_replacement.splice(2..6, replacement.clone());
+    let mut compacted = opening.clone();
+    let boundary = json!({"type":"system","subtype":"compact_boundary",
+        "compactMetadata":{"preTokens":160,"postTokens":80}});
+    compacted.splice(7..7, std::iter::once(boundary).chain(replacement));
+    let dir = crate::test_scratch::ScratchDir::new("claude-image-opening");
+    let rows = |name: &str, lines| {
+        let path = dir.join(name);
+        write_lines(&path, serde_json::from_str(CLAUDE_COMMON).unwrap(), lines);
+        let items = parse_claude(&path, None);
+        let mut start = items[0].session_start.as_deref().unwrap().clone();
+        start.apply_mcp_upload_policy(true);
+        serde_json::to_value(start).unwrap()["start_mcp_servers"].clone()
+    };
+    let owned = rows("owned.jsonl", opening);
+    assert_eq!(
+        owned,
+        json!([{"server":"docs","full_count":1,"full_chars":100}])
+    );
+    assert_eq!(
+        rows("fresh-replacement.jsonl", fresh_replacement),
+        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool)}])
+    );
+    assert_eq!(rows("compacted.jsonl", compacted), owned);
+    assert_eq!(rows("copied.jsonl", inherited), Value::Null);
+}
+
 /// Unknown, never 0, when request 1 is not fully recorded: no shape record,
 /// or no request record.
 #[test]
