@@ -363,12 +363,12 @@ fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -
 }
 
 /// [format] An unknown fact version or kind holds the file as a newer
-/// build's: roster version 4 and kind 7.
+/// build's: roster version 5 and kind 7.
 #[test]
 fn other_unknown_facts_still_hold() {
     let mut route = route();
     for (name, page, bytes) in [
-        ("v4.jsonl", 6, &[6, 4, 0, 0, 0, 0, 0][..]),
+        ("v5.jsonl", 6, &[6, 5, 0, 0, 0, 0, 0][..]),
         ("kind7.jsonl", 7, &[7, 1, 0][..]),
     ] {
         let key = committed_with_fact(&mut route, name, page, bytes);

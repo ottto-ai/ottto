@@ -1,5 +1,6 @@
 //! Render request-one Codex tool namespaces for the exact input-token check.
 
+use crate::durable_tail_codec::{Corrupt, Dec, Enc, Refuse};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -104,6 +105,21 @@ impl OpeningTools {
 
     pub(super) fn counted(&self) -> bool {
         self.tokens.is_some()
+    }
+
+    pub(super) fn put_count(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
+        e.varint(self.messages)?;
+        e.varint(
+            self.tokens
+                .ok_or(Refuse::NonEmpty("OpeningTools.uncounted"))?,
+        )
+    }
+
+    pub(super) fn take_count(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
+        Ok(Self {
+            messages: d.varint()?,
+            tokens: Some(d.varint()?),
+        })
     }
 
     /// A logged base-instructions message was counted with the other
@@ -258,8 +274,12 @@ impl SessionStartState {
         raw: Option<&str>,
     ) {
         let opening = self.codex_requests == 0 && !self.codex_input_closed();
+        let open = match &mut self.codex_tokens {
+            super::CodexStartTokens::Open(open) => Some(open),
+            _ => None,
+        };
         let lines = match &mut self.mcp_roster {
-            Some(roster) => roster.observe_codex(value, opening, raw),
+            Some(roster) => roster.observe_codex(value, opening, raw, open),
             None => Vec::new(),
         };
         if self.frozen {

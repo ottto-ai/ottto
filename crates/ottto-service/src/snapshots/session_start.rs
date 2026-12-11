@@ -46,7 +46,9 @@ pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, Catalog
 pub(crate) use mcp_roster::McpServerRow;
 pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
-pub(super) use mcp_roster::{MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_TOKENS_VERSION};
+pub(super) use mcp_roster::{
+    MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_OPEN_TOKENS_VERSION, MCP_SERVER_TOKENS_VERSION,
+};
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
 /// `start_config_fingerprint`: the first 16 hex digits of
@@ -816,85 +818,6 @@ impl SessionStartState {
     /// sealed start kept opaque.
     pub(in crate::snapshots) fn has_sealed_codex_start(&self) -> bool {
         self.codex_sealed_start.is_some() || self.codex_tokens.stored()
-    }
-
-    /// The sealed start's extension, byte for byte, after the prelude fact's
-    /// version 1 fields.
-    pub(in crate::snapshots) fn put_sealed_codex_start(
-        &self,
-        e: &mut crate::durable_tail_codec::Enc<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Refuse> {
-        use crate::durable_tail_codec::Enc;
-        if let Some(sealed) = &self.codex_sealed_start {
-            return e.len_prefixed(&sealed.extension);
-        }
-        if !self.codex_tokens.stored() {
-            return Ok(());
-        }
-        let extension = Enc::count_write(usize::MAX, |e| {
-            e.varint(CODEX_START_EXTENSION_LAYOUT)?;
-            self.codex_tokens.put_header(e)?;
-            let state = Enc::count_write(usize::MAX, |e| self.codex_tokens.put_state(e))?;
-            e.len_prefixed(&state)
-        })?;
-        e.len_prefixed(&extension)
-    }
-
-    /// Restores a version 2 prelude fact's extension. A sealed start is kept
-    /// with its bytes, whatever this build later reads in the prelude; a
-    /// provisional one is dropped, so the fact is written back as version 1
-    /// and this build's own reading of the prelude stands. A header outside
-    /// its rules, or a layout 1 extension with bytes after its token state,
-    /// is corrupt.
-    pub(in crate::snapshots) fn take_codex_prelude_extension(
-        &mut self,
-        extension: &[u8],
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        use crate::durable_tail_codec::{Corrupt, Dec, Durable};
-        let mut d = Dec::new(extension);
-        let layout = d.varint()?;
-        let (seal, request1) = (d.raw(1)?[0], d.raw(1)?[0]);
-        if layout == 0 || !matches!((seal, request1), (0, 0) | (1, 1) | (1, 2)) {
-            return Err(Corrupt);
-        }
-        let first_request = if bool::take(&mut d)? {
-            Some(FirstRequestParts {
-                uncached_input: Durable::take(&mut d)?,
-                cache_read: Durable::take(&mut d)?,
-                cache_write_5m: Durable::take(&mut d)?,
-                cache_write_1h: Durable::take(&mut d)?,
-            })
-        } else {
-            None
-        };
-        if first_request.is_some() != (request1 == 1) {
-            return Err(Corrupt);
-        }
-        if layout == CODEX_START_EXTENSION_LAYOUT {
-            // This build's own layout: its token state, open or sealed.
-            let state = d.len_prefixed()?;
-            d.finish()?;
-            if first_request.is_some_and(|first| {
-                first.cache_write_5m.is_some() || first.cache_write_1h.is_some()
-            }) {
-                return Err(Corrupt);
-            }
-            let breakdown = first_request.map(|first| codex_tokens::Breakdown {
-                uncached_input: first.uncached_input,
-                cache_read: first.cache_read,
-            });
-            self.codex_tokens = CodexStartTokens::take_state(seal, breakdown, state)?;
-            self.codex_sealed_start = None;
-            return Ok(());
-        }
-        // A later layout: a sealed start is kept with its bytes and its
-        // breakdown; a provisional one is dropped (the start stays as its
-        // version 1 fields leave it).
-        self.codex_sealed_start = (seal == 1).then(|| SealedCodexStart {
-            extension: extension.to_vec(),
-            first_request,
-        });
-        Ok(())
     }
 
     /// Replaces the start's token state (tests: a start as a non-counting
@@ -1731,15 +1654,17 @@ impl SessionStartState {
             codex_tokens::Outcome::Reason(reason) => reason as usize,
         });
         let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
-        if let (Some(roster), codex_tokens::Outcome::Group(parts), Some(first_turn)) =
-            (&mut self.mcp_roster, sealed.outcome, first_turn)
-        {
-            if !open.meter_failed {
+        if let Some(roster) = &mut self.mcp_roster {
+            if let (codex_tokens::Outcome::Group(parts), Some(first_turn), false) =
+                (sealed.outcome, first_turn, open.meter_failed)
+            {
                 roster.prove_codex_tools(
                     parts,
                     sealed.system_source == codex_tokens::SystemSource::Metadata,
                     first_turn,
                 );
+            } else {
+                roster.invalidate_codex_tools();
             }
         }
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
@@ -1753,6 +1678,7 @@ impl SessionStartState {
     fn drop_mcp_line_tokens(&mut self) {
         if let Some(roster) = &mut self.mcp_roster {
             roster.clear_line_tokens();
+            roster.invalidate_codex_tools();
         }
     }
 
@@ -2032,7 +1958,7 @@ impl SessionStartState {
         device_salt: Option<&[u8; 32]>,
         counted_sizes: Option<[Option<u64>; 3]>,
     ) -> Option<SnapshotSessionStart> {
-        let mcp_full_tokens_bindable = self.mcp_roster_fact().1.is_some();
+        let mcp_full_tokens_bindable = self.mcp_roster_fact().0 == MCP_SERVER_FULL_TOKENS_VERSION;
         let matching_incomplete = self.file_matching_incomplete();
         let parts = if method == CODEX_PARTS_METHOD {
             self.codex_parts()

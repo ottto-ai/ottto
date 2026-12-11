@@ -267,4 +267,72 @@ fn codex_start_receipt(
     );
     check(start);
     receipt(name, &[ReceiptBody::new(raw, source, tail.snapshots)]);
+    if matches!(name, "codex_mcp_full_tokens" | "codex_desktop_root_start") {
+        assert_codex_preseal_checkpoints(name, opening, first_usage);
+    }
+}
+
+/// Exercise both boundaries without changing the existing receipt inputs.
+fn assert_codex_preseal_checkpoints(name: &str, opening: &str, first_usage: (u64, u64, u64)) {
+    let source = SnapshotSource::Codex;
+    let tools = opening.find("\"type\":\"additional_tools\"").unwrap();
+    let after_tools = tools + opening[tools..].find('\n').unwrap() + 1;
+    let usage = opening.find("\"type\":\"token_count\"").unwrap();
+    let before_seal = opening[..usage].rfind('\n').unwrap() + 1;
+    assert!(after_tools < before_seal);
+    let mut thread = first_usage;
+    let growth = codex_model_turn("gpt-5.6-sol", "turn-2", (300, 0, 5), &mut thread);
+    for (boundary, split) in [("after_tools", after_tools), ("before_seal", before_seal)] {
+        let c = corpus(&format!("{name}-{boundary}"));
+        let mut disk = Disk::with_route(&c, source);
+        let path = c.root.join("rollout.jsonl");
+        std::fs::write(&path, &opening[..split]).unwrap();
+        input_clock(&path);
+        let scanner = E2ScanFixture::default();
+        disk.begin(&scanner, source);
+        let (mut index, warm, modes) = other_page(&c, &scanner, source, ScanIndex::default());
+        assert_eq!(modes, (1, 0, 0), "{boundary}");
+        if boundary == "after_tools" {
+            assert!(warm.snapshots.is_empty(), "unsealed opening sends nothing");
+        }
+        let accepted = warm
+            .snapshots
+            .iter()
+            .map(|item| item.snapshot_fingerprint.clone())
+            .collect();
+        index.record_accepted_snapshot_fingerprints(&accepted);
+        let prior = disk.commit(&scanner.cache, source, &mut index);
+        if boundary == "after_tools" {
+            let (_, abandoned, _) = other_page(&c, &disk.owner(source), source, prior.clone());
+            assert!(
+                abandoned.snapshots.is_empty(),
+                "abandoned opening sends nothing"
+            );
+        }
+        append(&path, &opening[split..]);
+        append(&path, &growth);
+        input_clock(&path);
+        let restart = disk.owner(source);
+        let (_, tail, modes) = other_page(&c, &scanner, source, prior.clone());
+        assert_eq!(modes, (0, 1, 0), "{boundary}: retained Tail");
+        let (_, full, modes) = other_page(&c, &E2ScanFixture::default(), source, prior.clone());
+        assert_eq!(modes, (1, 0, 0), "{boundary}: cold Full");
+        let (_, restored, modes) = other_page(&c, &restart, source, prior);
+        assert_eq!(modes, (0, 1, 0), "{boundary}: restarted Tail");
+        let cold = other_wire(source, &full);
+        let wire: Value = serde_json::from_slice(&cold).unwrap();
+        assert!(wire["snapshots"][0]["session_start"]["start_mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["full_tokens"].as_u64().is_some()));
+        assert!(
+            other_wire(source, &tail) == cold,
+            "{boundary}: retained Tail differs"
+        );
+        assert!(
+            other_wire(source, &restored) == cold,
+            "{boundary}: restarted Tail differs"
+        );
+    }
 }
