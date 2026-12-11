@@ -103,16 +103,6 @@ impl TasksOutcome {
     }
 }
 
-/// What one read needs besides the desktop folders.
-pub(super) struct Inputs<'a> {
-    pub(super) home: &'a Path,
-    pub(super) names_on: bool,
-    /// The attribution key: no schedule id without it.
-    pub(super) key: Option<&'a [u8]>,
-    pub(super) machine_id: &'a str,
-    pub(super) scanned_at: &'a str,
-}
-
 /// Reads, and posts when the body changed for this destination or the last
 /// accepted one is a week old. Only `{"accepted": true}` settles the digest;
 /// every later pass reads again (a retry is never a stored body).
@@ -132,13 +122,8 @@ pub(super) fn run(
         hint.session_attribution_hmac_key_version.as_deref(),
     );
     let scanned_at = rfc3339(now);
-    let mut body = match read(&Inputs {
-        home: pass.home,
-        names_on,
-        key: key.as_deref().map(Vec::as_slice),
-        machine_id: pass.machine_id,
-        scanned_at: &scanned_at,
-    }) {
+    let key = key.as_deref().map(Vec::as_slice);
+    let mut body = match read(pass.home, names_on, key, pass.machine_id, &scanned_at) {
         Ok(body) => body,
         Err(status) => return TasksOutcome::status(status),
     };
@@ -179,13 +164,7 @@ pub(super) fn run(
         }
         Ok(status) => status,
         Err(error) if error.is::<UploadRefused>() => "source_disabled",
-        Err(error)
-            if error
-                .downcast_ref::<RelayTokenAuthorizationRejected>()
-                .is_some() =>
-        {
-            "unauthorized"
-        }
+        Err(error) if error.is::<RelayTokenAuthorizationRejected>() => "unauthorized",
         Err(_) => "failed",
     };
     outcome
@@ -210,24 +189,27 @@ fn post(
         pass.client
             .upload_scheduled_task_inventory(&relay_token, payload)
     })?;
-    let reason = answer.get("reason");
-    Ok(
-        match (
-            answer.get("accepted").and_then(Value::as_bool),
-            reason.and_then(Value::as_str),
-        ) {
-            (Some(true), None) if reason.is_none() => "uploaded",
-            (Some(false), Some("older_scan")) => "older_scan",
-            (Some(false), Some("local_uploads_disabled")) => "source_disabled",
-            _ => "not_accepted",
-        },
-    )
+    // `{"accepted": true}` with no `reason` key is the one accepted answer.
+    let accepted = answer.get("accepted").and_then(Value::as_bool);
+    Ok(match (accepted, answer.get("reason").map(Value::as_str)) {
+        (Some(true), None) => "uploaded",
+        (Some(false), Some(Some("older_scan"))) => "older_scan",
+        (Some(false), Some(Some("local_uploads_disabled"))) => "source_disabled",
+        _ => "not_accepted",
+    })
 }
 
 /// The Mac's body, or the closed status word for why nothing is sent this
 /// pass: discovery capped or failed, or a list that could not be read whole.
-pub(super) fn read(input: &Inputs<'_>) -> Result<Body, &'static str> {
-    let discovery = crate::claude_desktop::discover_support_roots(input.home);
+/// No schedule id without the attribution `key`.
+pub(super) fn read(
+    home: &Path,
+    names_on: bool,
+    key: Option<&[u8]>,
+    machine_id: &str,
+    scanned_at: &str,
+) -> Result<Body, &'static str> {
+    let discovery = crate::claude_desktop::discover_support_roots(home);
     if discovery.capped || discovery.error {
         return Err("discovery_incomplete");
     }
@@ -248,7 +230,7 @@ pub(super) fn read(input: &Inputs<'_>) -> Result<Body, &'static str> {
                 lists += 1;
                 let owner = crate::snapshots::claude_desktop_folder_owner(&store, &path);
                 for task in &tasks {
-                    let (row, without_id) = row(task, &owner, input);
+                    let (row, without_id) = row(task, &owner, home, names_on, key);
                     let bytes = serde_json::to_vec(&row).map_err(|_| "encode_failed")?;
                     if let Entry::Vacant(slot) = rows.entry(bytes) {
                         kept_bytes += slot.key().len() + 1;
@@ -263,10 +245,10 @@ pub(super) fn read(input: &Inputs<'_>) -> Result<Body, &'static str> {
     }
     Ok(Body {
         schema: SCHEMA,
-        scanned_at: input.scanned_at.to_string(),
+        scanned_at: scanned_at.to_string(),
         collector_version: ottto_core::compiled_release_version(),
-        machine_id: input.machine_id.to_string(),
-        names_withheld: !input.names_on,
+        machine_id: machine_id.to_string(),
+        names_withheld: !names_on,
         coverage: Coverage {
             desktop_folders: discovery.roots.len(),
             lists,
@@ -322,27 +304,29 @@ fn read_list(path: &Path) -> Result<Option<Vec<Map<String, Value>>>, &'static st
 fn row(
     task: &Map<String, Value>,
     owner: &(Option<String>, Option<String>),
-    input: &Inputs<'_>,
+    home: &Path,
+    names_on: bool,
+    key: Option<&[u8]>,
 ) -> (Task, bool) {
     let text = |key: &str| task.get(key).and_then(Value::as_str);
     let id = text("id").filter(|id| is_claude_desktop_task_id(id));
-    let named = |value: Option<String>| value.filter(|_| input.names_on);
+    let named = |value: Option<String>| value.filter(|_| names_on);
     let cwd = text("cwd");
     let row = Task {
         scheduler_kind: "claude_scheduled",
         account_identifier_hash: owner.0.clone(),
         organization_identifier_hash: owner.1.clone(),
         schedule_definition_id: id
-            .zip(input.key)
+            .zip(key)
             .and_then(|(id, key)| opaque_hmac_id(key, "claude_desktop_task", id)),
         task_id: named(id.map(str::to_string)),
         display_name: named(
             text("displayName").and_then(|name| scan::checked(name, scan::NAME_CHARS)),
         ),
         description: id
-            .filter(|_| input.names_on)
+            .filter(|_| names_on)
             .zip(text("filePath"))
-            .and_then(|(id, file)| description(input.home, id, file)),
+            .and_then(|(id, file)| description(home, id, file)),
         schedule: schedule(task),
         enabled: task.get("enabled").and_then(Value::as_bool),
         model: text("model")

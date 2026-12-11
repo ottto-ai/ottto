@@ -2,7 +2,7 @@
 //! upload deadline, the workspace hash and the wire fixtures.
 
 use super::super::scheduled_tasks::{
-    digest, read, Body, Coverage, Inputs, Schedule, Task, SCHEMA as TASKS_SCHEMA,
+    digest, read, Body, Coverage, Schedule, Task, SCHEMA as TASKS_SCHEMA,
 };
 use super::*;
 use crate::session_attribution::opaque_hmac_id;
@@ -100,13 +100,13 @@ fn three_tasks(tree: &Tree) -> Value {
 }
 
 fn read_body(tree: &Tree, names_on: bool, key: Option<&[u8]>) -> Result<Body, &'static str> {
-    read(&Inputs {
-        home: &tree.home,
+    read(
+        &tree.home,
         names_on,
         key,
-        machine_id: "machine-a",
-        scanned_at: "2026-12-11T10:35:00Z",
-    })
+        "machine-a",
+        "2026-12-11T10:35:00Z",
+    )
 }
 
 fn wire(body: &Body) -> Value {
