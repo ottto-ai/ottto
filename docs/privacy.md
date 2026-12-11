@@ -34,7 +34,8 @@ returns the relay secret, account ids, or hardware UUID. Duplicate Host, Origin
 and Authorization headers are refused. Origin and Host checks are browser
 boundaries; they do not replace control-command token authorization. The OTLP
 routes (`/v1/logs`, `/v1/metrics`, `/v1/traces`) refuse any request that
-carries an Origin header and store nothing from it; OTLP exporters send none.
+carries an Origin header and store nothing from it. The exporter settings
+Ottto manages send no Origin header.
 
 ## Device Details
 

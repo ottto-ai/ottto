@@ -1169,6 +1169,17 @@ fn otlp_routes_refuse_requests_that_carry_an_origin_header() {
     }
 }
 
+/// [invariant] The Origin refusal log line is due on the first refusal, then
+/// at most once per 60 seconds; a clock that moved back logs again.
+#[test]
+fn origin_refusal_log_is_due_first_then_once_per_minute() {
+    assert!(origin_refusal_log_due(0, 1_000));
+    assert!(!origin_refusal_log_due(1_000, 1_000));
+    assert!(!origin_refusal_log_due(1_000, 1_059));
+    assert!(origin_refusal_log_due(1_000, 1_060));
+    assert!(origin_refusal_log_due(1_000, 999));
+}
+
 #[test]
 fn retired_forward_reports_local_failures_with_non_retryable_statuses() {
     let support_dir = crate::test_scratch::ScratchDir::new("relay-retired-failures");

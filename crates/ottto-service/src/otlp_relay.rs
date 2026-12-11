@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
@@ -842,13 +842,16 @@ fn handle_client_at(
         );
     }
 
-    // OTLP exporters send no Origin; browsers send one on every cross-origin
-    // POST. Refuse before admission, so nothing is stored or counted.
+    // The exporter settings Ottto manages send no Origin; browsers send one on
+    // every cross-origin POST. This runs before export capture and before
+    // successful-export bookkeeping. The log line is bounded per process.
     if request.headers.contains_key("origin") {
-        relay_log!(
-            "local OTLP relay refused a request: origin_refused {}",
-            request.path
-        );
+        if origin_refusal_log_claimed() {
+            relay_log!(
+                "local OTLP relay refused a request: origin_refused {}",
+                request.path
+            );
+        }
         return write_json_response(
             &mut stream,
             403,
@@ -887,6 +890,24 @@ fn handle_client_at(
         response.content_type,
         &response.body,
     )
+}
+
+/// Unix second of the last `origin_refused` log line; 0 before the first.
+static LAST_ORIGIN_REFUSAL_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// Claim the `origin_refused` log line: at most one per 60 seconds per
+/// process, and the first refusal after start always logs.
+fn origin_refusal_log_claimed() -> bool {
+    let now = OffsetDateTime::now_utc().unix_timestamp().max(1) as u64;
+    let last = LAST_ORIGIN_REFUSAL_LOG.load(Ordering::Relaxed);
+    origin_refusal_log_due(last, now)
+        && LAST_ORIGIN_REFUSAL_LOG
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+fn origin_refusal_log_due(last: u64, now: u64) -> bool {
+    last == 0 || now < last || now - last >= 60
 }
 
 struct LocalExportResponse {
