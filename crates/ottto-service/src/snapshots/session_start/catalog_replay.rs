@@ -15,9 +15,7 @@ use crate::snapshots::scan::lines::parser::JsonlReaderStep;
 use crate::snapshots::sources::claude::line::{
     claude_fork_line_provenance, ClaudeForkLineProvenance,
 };
-use crate::snapshots::{
-    apply_claude_code_line, rfc3339_unix_nanos, OwnedJsonlParser, SnapshotSource,
-};
+use crate::snapshots::{rfc3339_unix_nanos, OwnedJsonlParser, SnapshotSource};
 use serde_json::Value;
 use std::fs::File;
 use std::ops::Range;
@@ -137,14 +135,10 @@ pub(crate) fn replay_claude_opening(
     let (true, Some(birth)) = (listed, birth) else {
         return Ok((CatalogOpening::OutsideWindow, 0));
     };
-    let mut parser = OwnedJsonlParser::new(
-        file,
-        path,
-        SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
-        None,
-    )
-    .map_err(std::io::Error::other)?;
+    // The scan's own Claude open: the roster on, the birth read from this
+    // opened file's metadata; no other read.
+    let mut parser = OwnedJsonlParser::open_plain(file, path, SnapshotSource::ClaudeCode, None)
+        .map_err(std::io::Error::other)?;
     parser.reader.set_extent_limit(metadata.len());
     let mut region = Region::default();
     let (closed, sink) = with_catalog_sink(|| -> std::io::Result<Option<bool>> {
