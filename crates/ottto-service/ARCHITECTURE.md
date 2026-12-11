@@ -387,7 +387,7 @@ fit the receiver's signed integer range. The whole-input proof is made on the
 read that sees both halves. A v3 roster fact carries proved row counts across
 Tail and restart when its binding matches the restored sealed opening.
 Local source-pass diagnostics count unavailable renderings, exact matches,
-and drift without logging tool definitions. A Full re-read whose meter fails and that
+drift and restored binding mismatches without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
 the block on that read. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still
@@ -616,9 +616,13 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   version 2 like any newer fact, and continues from its checkpoint after upgrading again.
   Version 3 adds the proof flag, a 32-byte binding to the sealed opening, and one
   full-token varint per row after the base roster and deferred-token slots. A
-  missing or mismatched opening drops the full-token counts. V1 and v2 contain
-  no full-token proof. A reader that supports only v1 and v2 holds v3 files
-  through the same future-fact path. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
+  missing or mismatched opening drops the full-token counts after all fact
+  pages load. Malformed proof flags and full-token slots are corrupt.
+  V1 and v2 contain no full-token proof. A reader that supports only v1 and v2
+  holds v3 files through the same future-fact path. If a v3 file becomes the
+  first member of a continuous Codex group, group boot returns unavailable
+  and the census can stay pending until re-upgrade. Other files can progress.
+  V3 rollback floor: decided at cut. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
   extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.

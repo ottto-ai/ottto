@@ -851,8 +851,8 @@ fn read_shared_page(
 /// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
 /// later build writes for a start it counted: this build keeps a sealed
 /// start's extension and writes it back unchanged as v2, and writes v1
-/// otherwise. The MCP servers roster accepts v1 and v2, which appends each
-/// row's Codex `deferred_tokens` and is written only when a row holds them.
+/// otherwise. The MCP servers roster accepts v1, v2 with deferred tokens,
+/// and v3 with full-tool tokens bound to a sealed Codex opening.
 /// The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
 /// its source never sets is never stored (the Codex agent label and prelude on
 /// Claude).
@@ -911,17 +911,20 @@ impl Fact {
 
     fn put(self, acc: &SnapshotAccumulator, e: &mut Enc<'_>) -> Result<(), Refuse> {
         e.varint(self as u64)?;
-        e.varint(match self {
-            Self::Workspace if acc.repository_binding.is_some() => WORKSPACE_BINDING_VERSION,
+        let (version, binding) = match self {
+            Self::Workspace if acc.repository_binding.is_some() => {
+                (WORKSPACE_BINDING_VERSION, None)
+            }
             Self::OpeningSettings if acc.session_start.has_mcp_schemas() => {
-                OPENING_MCP_SCHEMAS_VERSION
+                (OPENING_MCP_SCHEMAS_VERSION, None)
             }
             Self::CodexPrelude if acc.session_start.has_sealed_codex_start() => {
-                CODEX_PRELUDE_EXTENSION_VERSION
+                (CODEX_PRELUDE_EXTENSION_VERSION, None)
             }
-            Self::McpServers => acc.session_start.mcp_roster_fact_version(),
-            _ => FACT_VERSION,
-        })?;
+            Self::McpServers => acc.session_start.mcp_roster_fact(),
+            _ => (FACT_VERSION, None),
+        };
+        e.varint(version)?;
         match self {
             Self::Title => acc.title.put(e),
             Self::FirstPrompt => {
@@ -947,7 +950,7 @@ impl Fact {
             }
             Self::OpeningSettings => acc.session_start.put_opening_fact(e),
             Self::AgentLabel => acc.codex_agent_label.put(e),
-            Self::McpServers => acc.session_start.put_mcp_roster(e),
+            Self::McpServers => acc.session_start.put_mcp_roster(e, binding.as_ref()),
             Self::CodexPrelude => {
                 acc.session_start.put_codex_prelude_fact(e)?;
                 acc.session_start.put_sealed_codex_start(e)

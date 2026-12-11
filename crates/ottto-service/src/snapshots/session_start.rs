@@ -2000,6 +2000,7 @@ impl SessionStartState {
         device_salt: Option<&[u8; 32]>,
         counted_sizes: Option<[Option<u64>; 3]>,
     ) -> Option<SnapshotSessionStart> {
+        let mcp_full_tokens_bindable = self.mcp_roster_fact().1.is_some();
         let matching_incomplete = self.file_matching_incomplete();
         let parts = if method == CODEX_PARTS_METHOD {
             self.codex_parts()
@@ -2179,7 +2180,8 @@ impl SessionStartState {
                 start.counted_request_50_context_tokens,
             ] = counted_sizes.unwrap_or_default();
         }
-        if let Some(roster) = self.mcp_roster {
+        if let Some(mut roster) = self.mcp_roster {
+            roster.require_full_tokens_binding(mcp_full_tokens_bindable);
             (start.mcp_roster_rows, start.mcp_roster_changed) = roster.into_rows(
                 start.start_chars_mcp_schemas.is_some(),
                 start.start_chars_mcp_instructions,

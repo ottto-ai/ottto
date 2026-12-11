@@ -316,18 +316,29 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
         read_fact_page(7, data, &mut restored),
         Err(ReconstructCause::INCOMPATIBLE)
     ));
-    // Codex row tokens make it version 2, which round-trips.
-    let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
-    codex
-        .session_start
-        .push_codex_roster_row_for_test("mcp__docs", 23, Some(8));
-    let facts = fact_pages(&codex).unwrap();
-    let (kind, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
-    assert_eq!(data[..2], [6, 2]);
-    let mut restored = SnapshotAccumulator::new(SnapshotSource::Codex);
-    read_fact_page(*kind, data, &mut restored).unwrap();
-    assert!(restored.session_start.has_mcp_roster_tokens());
-    assert_eq!(fact_pages(&restored).unwrap(), facts);
+    // Exact v1/v2 fact bytes from the reader/writer on main. Changing
+    // v3 admission must preserve both the legacy tag and the body.
+    for (tokens, version) in [(None, 1), (Some(8), 2)] {
+        let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
+        codex
+            .session_start
+            .push_codex_roster_row_for_test("mcp__docs", 23, tokens);
+        let facts = fact_pages(&codex).unwrap();
+        let (kind, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+        let mut legacy = b"\x06\x01\x01\x09mcp__docs\0\0\0\x18\0\0\0\0\0\0".to_vec();
+        legacy[1] = version;
+        if let Some(tokens) = tokens {
+            legacy.push(tokens as u8 + 1);
+        }
+        assert_eq!(*data, legacy);
+        let mut restored = SnapshotAccumulator::new(SnapshotSource::Codex);
+        read_fact_page(*kind, data, &mut restored).unwrap();
+        assert_eq!(
+            restored.session_start.has_mcp_roster_tokens(),
+            tokens.is_some()
+        );
+        assert_eq!(fact_pages(&restored).unwrap(), facts);
+    }
 }
 
 /// `name` with 3 responses committed, plus one session-fact page at `page`,

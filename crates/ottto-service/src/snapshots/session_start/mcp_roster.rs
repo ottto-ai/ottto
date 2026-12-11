@@ -226,6 +226,8 @@ pub(super) struct McpRoster {
     // carry full token counts in a version 3 fact.
     opening_tools: Option<OpeningTools>,
     full_tokens_proven: bool,
+    /// Discarded after all fact pages have loaded and the opening is known.
+    pending_full_tokens_binding: Option<[u8; 32]>,
 }
 
 impl PartialEq for McpRoster {
@@ -261,7 +263,7 @@ struct StagedName {
 }
 
 crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, metrics);
-crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven);
+crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven, pending_full_tokens_binding);
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
@@ -542,28 +544,31 @@ impl McpRoster {
         Ok(())
     }
 
-    fn take_full_fact(d: &mut Dec<'_>, binding: Option<[u8; 32]>) -> Result<Self, Corrupt> {
+    fn take_full_fact(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
         let mut roster = Self::take(d)?;
         roster.take_deferred_tokens(d)?;
-        let proven = bool::take(d)?;
-        let stored_binding = d.raw(32)?;
-        let matches_opening =
-            proven && binding.is_some_and(|binding| binding.as_slice() == stored_binding);
+        if !bool::take(d)? {
+            return Err(Corrupt);
+        }
+        roster.pending_full_tokens_binding = Some(d.raw(32)?.try_into().map_err(|_| Corrupt)?);
+        let mut has_full_tokens = false;
         for row in &mut roster.rows.rows {
             let tokens = d.varint()?.checked_sub(1);
-            if matches_opening {
-                row.metrics.full_tokens = tokens;
-                row.metrics.validate_full_tokens();
+            row.metrics.full_tokens = tokens;
+            if row.metrics.valid_full_tokens() != tokens {
+                return Err(Corrupt);
             }
+            has_full_tokens |= tokens.is_some();
         }
-        roster.full_tokens_proven = matches_opening
-            && roster
-                .rows
-                .rows
-                .iter()
-                .any(|row| row.metrics.full_tokens.is_some());
+        if !has_full_tokens {
+            return Err(Corrupt);
+        }
         roster.stored = roster.digest();
         Ok(roster)
+    }
+
+    pub(super) fn require_full_tokens_binding(&mut self, bindable: bool) {
+        self.full_tokens_proven &= bindable;
     }
 
     /// The row's index. A tool spelling replaces an instruction display name.
@@ -1348,6 +1353,7 @@ impl Durable for McpRoster {
             stored: None,
             opening_tools: None,
             full_tokens_proven: false,
+            pending_full_tokens_binding: None,
         };
         roster.stored = roster.digest();
         Ok(roster)
@@ -1375,8 +1381,7 @@ impl SessionStartState {
     }
 
     /// Bind the per-row proof to the same sealed opening the request used.
-    /// The digest is recomputed from existing state, with no extra resident
-    /// field. Fact pages restore the Codex prelude before the roster.
+    /// The digest is recomputed from the sealed state and the prelude identity.
     fn mcp_full_tokens_binding(&self) -> Option<[u8; 32]> {
         let CodexStartTokens::Sealed(sealed) = self.codex_tokens else {
             return None;
@@ -1401,32 +1406,57 @@ impl SessionStartState {
         Some(hash.finalize().into())
     }
 
-    pub(in crate::snapshots) fn mcp_roster_fact_version(&self) -> u64 {
+    /// The tag and body writer share one version and binding decision.
+    pub(in crate::snapshots) fn mcp_roster_fact(&self) -> (u64, Option<[u8; 32]>) {
         if self
             .mcp_roster
             .as_deref()
             .is_some_and(McpRoster::has_proven_full_tokens)
-            && self.mcp_full_tokens_binding().is_some()
+            && let Some(binding) = self.mcp_full_tokens_binding()
         {
-            MCP_SERVER_FULL_TOKENS_VERSION
+            (MCP_SERVER_FULL_TOKENS_VERSION, Some(binding))
         } else if self.has_mcp_roster_tokens() {
-            MCP_SERVER_TOKENS_VERSION
+            (MCP_SERVER_TOKENS_VERSION, None)
         } else {
-            1
+            (1, None)
         }
     }
 
-    pub(in crate::snapshots) fn put_mcp_roster(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
+    pub(in crate::snapshots) fn put_mcp_roster(
+        &self,
+        e: &mut Enc<'_>,
+        binding: Option<&[u8; 32]>,
+    ) -> Result<(), Refuse> {
         let roster = self
             .mcp_roster
             .as_deref()
             .ok_or(Refuse::NonEmpty("SessionStartState.mcp_roster"))?;
-        if roster.has_proven_full_tokens()
-            && let Some(binding) = self.mcp_full_tokens_binding()
-        {
-            roster.put_full_fact(e, &binding)
-        } else {
-            roster.put_fact(e)
+        match binding {
+            Some(binding) => roster.put_full_fact(e, binding),
+            None => roster.put_fact(e),
+        }
+    }
+
+    /// Finalize decoded v3 proof only after the roster and prelude loaded.
+    pub(in crate::snapshots) fn validate_restored_mcp_full_tokens(&mut self) {
+        let Some(binding) = self
+            .mcp_roster
+            .as_mut()
+            .and_then(|roster| roster.pending_full_tokens_binding.take())
+        else {
+            return;
+        };
+        let matches_opening = self.mcp_full_tokens_binding() == Some(binding);
+        if let Some(roster) = &mut self.mcp_roster {
+            roster.full_tokens_proven = matches_opening;
+            if !matches_opening {
+                for row in &mut roster.rows.rows {
+                    row.metrics.full_tokens = None;
+                }
+                crate::local_resource_diagnostics::pass_outcomes(|counts| {
+                    counts.codex_mcp_full_tokens_binding_mismatch += 1;
+                });
+            }
         }
     }
 
@@ -1438,9 +1468,7 @@ impl SessionStartState {
         let roster = match version {
             1 => McpRoster::take_fact(d, false)?,
             MCP_SERVER_TOKENS_VERSION => McpRoster::take_fact(d, true)?,
-            MCP_SERVER_FULL_TOKENS_VERSION => {
-                McpRoster::take_full_fact(d, self.mcp_full_tokens_binding())?
-            }
+            MCP_SERVER_FULL_TOKENS_VERSION => McpRoster::take_full_fact(d)?,
             _ => return Err(Corrupt),
         };
         self.mcp_roster = Some(Box::new(roster));
@@ -1680,9 +1708,10 @@ mod tests {
         // One proof flag and digest, and at most 10 deferred and 5 full bytes per row.
         assert_eq!(v3.len(), 179_719 + 33 + MAX_ROWS * 15);
         let mut decoder = Dec::new(&v3);
-        let restored = McpRoster::take_full_fact(&mut decoder, Some([7; 32])).unwrap();
+        let restored = McpRoster::take_full_fact(&mut decoder).unwrap();
         decoder.finish().unwrap();
-        assert!(restored.full_tokens_proven);
+        assert_eq!(restored.pending_full_tokens_binding, Some([7; 32]));
+        assert!(!restored.full_tokens_proven);
         assert_eq!(restored.rows.rows, sealed.rows.rows);
         let shape = roster.staged.as_mut().unwrap();
         shape.rows[0].name.push('x');
@@ -1794,11 +1823,19 @@ mod tests {
         let legacy = Enc::count_write(usize::MAX, |e| roster.put_fact(e)).unwrap();
         let digest = roster.digest();
         start.mcp_roster = Some(Box::new(roster));
-        let v3 = Enc::count_write(usize::MAX, |e| start.put_mcp_roster(e)).unwrap();
-        assert_eq!(
-            start.mcp_roster_fact_version(),
-            MCP_SERVER_FULL_TOKENS_VERSION
-        );
+        let (version, binding) = start.mcp_roster_fact();
+        let v3 =
+            Enc::count_write(usize::MAX, |e| start.put_mcp_roster(e, binding.as_ref())).unwrap();
+        assert_eq!(version, MCP_SERVER_FULL_TOKENS_VERSION);
+        for slot in [legacy.len(), legacy.len() + 33] {
+            let mut invalid = v3.clone();
+            invalid[slot] = 0;
+            assert!(McpRoster::take_full_fact(&mut Dec::new(&invalid)).is_err());
+        }
+        let mut invalid = v3[..legacy.len() + 33].to_vec();
+        // Full slot 302 represents 301 tokens against a 100-character row.
+        invalid.extend([0xae, 0x02]);
+        assert!(McpRoster::take_full_fact(&mut Dec::new(&invalid)).is_err());
 
         let mut other = sealed;
         other.proof.blocks = 1;
@@ -1807,10 +1844,14 @@ mod tests {
             (MCP_SERVER_FULL_TOKENS_VERSION, &v3, other, None),
             (MCP_SERVER_TOKENS_VERSION, &legacy, sealed, None),
         ] {
-            start.codex_tokens = CodexStartTokens::Sealed(opening);
+            // The roster can load before the sealed prelude.
+            start.codex_tokens = CodexStartTokens::Unknown;
             let mut decoder = Dec::new(bytes);
             start.take_mcp_roster(&mut decoder, version).unwrap();
             decoder.finish().unwrap();
+            assert!(!start.mcp_roster.as_ref().unwrap().full_tokens_proven);
+            start.codex_tokens = CodexStartTokens::Sealed(opening);
+            start.validate_restored_mcp_full_tokens();
             let candidate = start.mcp_roster.take().unwrap();
             assert_eq!(candidate.full_tokens_proven, expected.is_some());
             assert_eq!(candidate.stored, digest);
