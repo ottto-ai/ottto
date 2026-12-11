@@ -998,18 +998,24 @@ that read its settings; it never refuses a body, and hashes are computed afterwa
 sent.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
-The daemon never starts Claude Code inside a folder taken from transcripts: print mode skips
-Claude Code's folder-trust prompt, so the folder's own settings (hooks, helper commands,
-environment, `.mcp.json`) would run unattended. The `/context` footprint read
-(`context_footprint`) starts in one fixed, empty, owner-only folder,
-`<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time,
-refused when it is a link, not a directory, not this user's or not empty, emptied once each
-run's Claude process settles), passes the (absolute) workspace with `--add-dir`, turns hooks
-and the OpenTelemetry exporters off with `--settings`, reuses Verify's reserved `--session-id`
-(`internal_session`, dropped by the local relay), and sets
-`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count.
-A refused folder shows as `probe_folder` in the cycle's metrics line.
-Its captures carry `counter_source` `claude_code_context_add_dir_v1`.
+Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
+folder taken from transcripts only when the user trusted it in Claude Code. Once per cycle the
+`/context` footprint read (`context_footprint::ClaudeFolderTrust`) reads `projects` from
+`~/.claude.json` and from each registered Claude config slot's `.claude.json`
+(`mcp_inventory::load_json`, `project_trusted`; unreadable files skipped). A workspace whose
+resolved path, a folder above it (never the home folder or above), or whose git main checkout
+has `hasTrustDialogAccepted: true` in any of them is read exactly as before, inside it, hooks on
+(`counter_source` `claude_code_context_v1`). Any other workspace starts in one fixed, empty,
+owner-only folder, `<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`:
+one run at a time, refused when it is a link, not a directory, not this user's or not empty,
+emptied once each run's Claude process settles), passes the (absolute) workspace with
+`--add-dir`, turns hooks off with `--settings`, and sets
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count
+(`counter_source` `claude_code_context_add_dir_v1`). Both reads turn the OpenTelemetry exporters
+off with `--settings`, pass `--no-session-persistence`, and reuse Verify's reserved
+`--session-id` (`internal_session`, dropped by the local relay). A refused folder shows as
+`probe_folder`, and the trust files and routes as `trust_files_*`, `trusted_workspaces` and
+`empty_folder_workspaces`, in the cycle's metrics line.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops
 nothing, so nothing already sent is re-sent. User-facing detail: [docs/privacy.md](../../docs/privacy.md).
