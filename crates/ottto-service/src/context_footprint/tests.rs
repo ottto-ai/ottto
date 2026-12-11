@@ -72,7 +72,8 @@ use crate::claude_spawn_gate::test_support::{set_probe_fault, ProbeFault, ProbeF
 #[cfg(unix)]
 fn probe_context(fixture: &ProbeFixture, timeout: Duration) -> Result<String> {
     let mut command = fixture.command();
-    configure_claude_context_command(&mut command, false);
+    let root = &fixture.fake.root;
+    configure_claude_context_command(&mut command, root, root, false);
     capture_claude_context(command, &ottto_core::ClaudeConfigDirSlot::Default, timeout)
 }
 
@@ -80,7 +81,8 @@ fn probe_context(fixture: &ProbeFixture, timeout: Duration) -> Result<String> {
 fn only_the_sampled_mcp_run_waits_for_mcp_servers() {
     for sampled in [false, true] {
         let mut command = Command::new("claude");
-        let timeout = configure_claude_context_command(&mut command, sampled);
+        let timeout =
+            configure_claude_context_command(&mut command, Path::new("/"), Path::new("/"), sampled);
         let nonblocking: Vec<_> = command
             .get_envs()
             .filter(|(key, _)| *key == "MCP_CONNECTION_NONBLOCKING")
@@ -102,9 +104,10 @@ fn only_the_sampled_mcp_run_waits_for_mcp_servers() {
 fn probe_context_drains_large_complete_output_and_preserves_modes() {
     let payload = json!({"result":"λ".repeat(600_000),"is_error":false}).to_string();
     let fixture = ProbeFixture::new("probe-context-fidelity", "output", payload.as_bytes(), 0);
+    let root = &fixture.fake.root;
     for sampled in [false, true] {
         let mut command = fixture.command();
-        configure_claude_context_command(&mut command, sampled);
+        configure_claude_context_command(&mut command, root, root, sampled);
         assert_eq!(
             capture_claude_context(
                 command,
@@ -115,8 +118,10 @@ fn probe_context_drains_large_complete_output_and_preserves_modes() {
             payload
         );
         let arguments = fs::read_to_string(fixture.fake.root.join("arguments")).unwrap();
-        assert!(arguments
-            .starts_with("\n-p\n/context\n--no-session-persistence\n--output-format\njson\n"));
+        assert!(arguments.starts_with(
+            "\n-p\n/context\n--no-session-persistence\n--output-format\njson\n--settings\n{\"disableAllHooks\":true}\n"
+        ));
+        assert!(arguments.ends_with(&format!("\n--add-dir\n{}\n", root.display())));
         assert_eq!(arguments.contains("--strict-mcp-config"), !sampled);
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
     }
@@ -389,11 +394,12 @@ fn context_run_waits_inside_the_quiet_window() {
         path: crate::command_env::path_env(),
         provider: BTreeMap::new(),
     };
+    let support = fake.root.join("support");
     fake.default_login_expires_in(time::Duration::hours(1));
-    run_claude_context(&workspace, &env, false).expect("admitted an hour out");
+    run_claude_context(&workspace, &env, false, &support).expect("admitted an hour out");
     assert_eq!(fake.spawns().len(), 1);
     fake.default_login_expires_in(time::Duration::minutes(10));
-    let error = run_claude_context(&workspace, &env, false).expect_err("refused");
+    let error = run_claude_context(&workspace, &env, false, &support).expect_err("refused");
     assert!(error.downcast_ref::<ClaudeContextRefused>().is_some());
     assert_eq!(fake.spawns().len(), 1, "the refused run never started");
     // The started run is logged as a possible Anthropic contact (at
@@ -410,6 +416,203 @@ fn context_run_waits_inside_the_quiet_window() {
         ("anthropic", "schedule", "ok", 0)
     );
     assert_eq!(next_context_cycle_delay(true), Duration::from_secs(30 * 60));
+    let _ = fs::remove_dir_all(workspace);
+}
+
+/// A fake `claude` that records its working folder, the CLAUDE.md variable and
+/// every argument, writes into its working folder, and prints `output`.
+#[cfg(unix)]
+fn fixed_folder_fake(fake: &crate::claude_spawn_gate::test_support::FakeClaudeEnv, output: &str) {
+    fs::write(fake.root.join("output"), output).unwrap();
+    test_scratch::write_executable(
+        &fake.root.join("bin/claude"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo fixture; exit 0; fi\n{{\nprintf 'cwd=%s\\n' \"$(pwd -P)\"\nprintf 'claude_md=%s\\n' \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\"\nfor arg in \"$@\"; do printf 'arg=%s\\n' \"$arg\"; done\n}} >> '{log}'\n: > written-by-run\n/bin/mkdir -p .claude && : > .claude/settings.local.json\n/bin/cat '{output}'\n",
+            log = fake.root.join("probe-log").display(),
+            output = fake.root.join("output").display(),
+        )
+        .as_bytes(),
+        0o755,
+    );
+}
+
+/// The recorded runs, each as its lines.
+#[cfg(unix)]
+fn fixed_folder_runs(
+    fake: &crate::claude_spawn_gate::test_support::FakeClaudeEnv,
+) -> Vec<Vec<String>> {
+    let mut runs: Vec<Vec<String>> = Vec::new();
+    for line in fs::read_to_string(fake.root.join("probe-log"))
+        .unwrap_or_default()
+        .lines()
+    {
+        if line.starts_with("cwd=") {
+            runs.push(Vec::new());
+        }
+        runs.last_mut().unwrap().push(line.to_string());
+    }
+    runs
+}
+
+#[cfg(unix)]
+fn fake_spawn_env() -> SpawnEnv {
+    SpawnEnv {
+        path: crate::command_env::path_env(),
+        provider: BTreeMap::new(),
+    }
+}
+
+/// The `/context` read runs in one fixed, empty, owner-only folder inside the
+/// support folder, names the workspace with `--add-dir`, turns hooks off,
+/// asks for the workspace's CLAUDE.md files, saves no session, and leaves the
+/// folder empty again after every run.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn context_read_starts_in_the_fixed_empty_folder_with_the_workspace_added() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-fixed-cwd");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(&fake, "{}");
+    let support = fake.root.join("support");
+    let workspace = temp_dir("context-fixed-cwd-workspace");
+    fs::create_dir_all(workspace.join(".claude")).unwrap();
+    fs::write(
+        workspace.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+    )
+    .unwrap();
+    let fixed = support.join(crate::claude_spawn_gate::FIXED_EMPTY_DIR_NAME);
+    for sampled in [true, false] {
+        assert_eq!(
+            run_claude_context(&workspace, &fake_spawn_env(), sampled, &support).unwrap(),
+            "{}"
+        );
+        // Whatever the run wrote is gone; the folder itself stays for reuse.
+        let metadata = fs::symlink_metadata(&fixed).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert!(fs::read_dir(&fixed).unwrap().next().is_none());
+    }
+    let runs = fixed_folder_runs(&fake);
+    assert_eq!(runs.len(), 2);
+    let cwd = format!("cwd={}", fixed.canonicalize().unwrap().display());
+    for (run, sampled) in runs.iter().zip([true, false]) {
+        assert_eq!(run[0], cwd);
+        assert_eq!(run[1], "claude_md=1");
+        let args: Vec<&str> = run[2..]
+            .iter()
+            .map(|line| line.strip_prefix("arg=").unwrap())
+            .collect();
+        let after = |flag: &str| {
+            args.iter()
+                .position(|arg| *arg == flag)
+                .map(|index| args[index + 1])
+        };
+        assert_eq!(&args[..2], ["-p", "/context"]);
+        assert!(args.contains(&"--no-session-persistence"));
+        assert_eq!(after("--settings"), Some(r#"{"disableAllHooks":true}"#));
+        assert_eq!(
+            &args[args.len() - 2..],
+            ["--add-dir", &*workspace.to_string_lossy()]
+        );
+        assert_eq!(args.contains(&"--strict-mcp-config"), !sampled);
+    }
+    // The workspace itself is never written to.
+    assert!(!workspace.join("written-by-run").exists());
+    assert!(!workspace.join(".claude/settings.local.json").exists());
+    let _ = fs::remove_dir_all(workspace);
+}
+
+/// A fixed folder that is a link, not a folder, not empty or held by another
+/// run is refused: nothing starts and nothing in it is changed.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn context_read_refuses_an_unsafe_fixed_folder_without_starting() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-fixed-refused");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(&fake, "{}");
+    let support = fake.root.join("support");
+    let workspace = temp_dir("context-fixed-refused-workspace");
+    let fixed = support.join(crate::claude_spawn_gate::FIXED_EMPTY_DIR_NAME);
+    let elsewhere = fake.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let refusal = |expected: &str| {
+        let error = run_claude_context(&workspace, &fake_spawn_env(), false, &support)
+            .expect_err("refused");
+        let refused = error
+            .downcast_ref::<ClaudeContextFolderRefused>()
+            .expect("folder refusal");
+        assert_eq!(refused.0.code(), expected);
+        assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
+    };
+
+    std::os::unix::fs::symlink(&elsewhere, &fixed).unwrap();
+    refusal("symlink");
+    assert!(fs::symlink_metadata(&fixed)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    fs::remove_file(&fixed).unwrap();
+
+    fs::write(&fixed, "not a folder").unwrap();
+    refusal("not_a_directory");
+    assert_eq!(fs::read_to_string(&fixed).unwrap(), "not a folder");
+    fs::remove_file(&fixed).unwrap();
+
+    fs::create_dir(&fixed).unwrap();
+    fs::create_dir(fixed.join(".claude")).unwrap();
+    fs::write(fixed.join(".claude/settings.json"), "{}").unwrap();
+    refusal("not_empty");
+    assert_eq!(
+        fs::read_to_string(fixed.join(".claude/settings.json")).unwrap(),
+        "{}"
+    );
+    fs::remove_dir_all(fixed.join(".claude")).unwrap();
+
+    let held = crate::claude_spawn_gate::fixed_empty_working_dir(&support).unwrap();
+    refusal("in_use");
+    drop(held);
+
+    // Once the folder is usable again the next run starts.
+    run_claude_context(&workspace, &fake_spawn_env(), false, &support).unwrap();
+    assert_eq!(fixed_folder_runs(&fake).len(), 1);
+    assert!(fs::read_to_string(elsewhere.join("written-by-run")).is_err());
+    let _ = fs::remove_dir_all(workspace);
+}
+
+/// Captures from the fixed folder carry their own counter source, which the
+/// upload sends.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn context_capture_marks_and_sends_the_add_dir_method() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-marker");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(
+        &fake,
+        &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)", "is_error": false})
+            .to_string(),
+    );
+    let workspace = temp_dir("context-marker-workspace");
+    let mut request = build_request_for_workspace(
+        &workspace,
+        "machine-a",
+        &fake_spawn_env(),
+        false,
+        None,
+        false,
+        &fake.root.join("home"),
+        &fake.root.join("support"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(CONTEXT_COUNTER_SOURCE, "claude_code_context_add_dir_v1");
+    assert_eq!(request.counter_source, CONTEXT_COUNTER_SOURCE);
+    let body = upload_and_capture_body(&mut request, "context-marker-upload");
+    let sent: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(sent["counter_source"], CONTEXT_COUNTER_SOURCE);
     let _ = fs::remove_dir_all(workspace);
 }
 

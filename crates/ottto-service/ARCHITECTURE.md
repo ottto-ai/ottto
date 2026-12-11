@@ -998,6 +998,15 @@ that read its settings; it never refuses a body, and hashes are computed afterwa
 sent.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
+The daemon never starts Claude Code inside a folder taken from transcripts: print mode skips
+Claude Code's folder-trust prompt, so the folder's own settings (hooks, helper commands,
+environment, `.mcp.json`) would run unattended. The `/context` footprint read
+(`context_footprint`) starts in one fixed, empty, owner-only folder,
+`<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time,
+refused when it is a link, not a directory, not this user's or not empty, emptied after each
+run), passes the workspace with `--add-dir`, turns hooks off with `--settings`, and sets
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count.
+Its captures carry `counter_source` `claude_code_context_add_dir_v1`.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops
 nothing, so nothing already sent is re-sent. User-facing detail: [docs/privacy.md](../../docs/privacy.md).

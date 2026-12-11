@@ -301,13 +301,136 @@ pub(crate) fn empty_working_dir() -> std::io::Result<EmptyWorkingDir> {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
-    std::fs::create_dir(&path)?;
+    create_owner_only_dir(&path)?;
+    Ok(EmptyWorkingDir { path })
+}
+
+fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
-    Ok(EmptyWorkingDir { path })
+    Ok(())
+}
+
+/// The one fixed folder, inside the support folder, that the `/context` read
+/// starts Claude Code in. Fixed rather than fresh per run: Claude Code keeps a
+/// small per-folder entry in its own config for every folder it starts in.
+pub(crate) const FIXED_EMPTY_DIR_NAME: &str = "claude-empty-cwd";
+
+/// Why the fixed folder was not used for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedEmptyDirRefusal {
+    NotADirectory,
+    Symlink,
+    #[cfg(unix)]
+    NotOwned,
+    NotEmpty,
+    InUse,
+    Unavailable,
+}
+
+impl FixedEmptyDirRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::NotADirectory => "not_a_directory",
+            Self::Symlink => "symlink",
+            #[cfg(unix)]
+            Self::NotOwned => "not_owned",
+            Self::NotEmpty => "not_empty",
+            Self::InUse => "in_use",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+static FIXED_EMPTY_DIR_IN_USE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The fixed folder, checked empty and owner-only for one run. One run holds
+/// it at a time; drop removes anything the run left inside, so it stays empty.
+pub(crate) struct FixedEmptyDir {
+    path: std::path::PathBuf,
+}
+
+impl FixedEmptyDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for FixedEmptyDir {
+    fn drop(&mut self) {
+        // The folder was empty when this run took it, so whatever is inside
+        // now was written during the run. Links are removed, never followed.
+        if let Ok(entries) = std::fs::read_dir(&self.path) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    std::fs::remove_dir_all(&child)
+                } else {
+                    std::fs::remove_file(&child)
+                };
+            }
+        }
+        FIXED_EMPTY_DIR_IN_USE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Takes `<support_dir>/claude-empty-cwd` for one run, creating it (owner-only)
+/// when missing. Refuses, and never changes or removes anything, when the path
+/// is a link, not a directory, not owned by this user or not empty, or while
+/// another run holds it.
+pub(crate) fn fixed_empty_working_dir(
+    support_dir: &Path,
+) -> Result<FixedEmptyDir, FixedEmptyDirRefusal> {
+    use std::sync::atomic::Ordering;
+    if FIXED_EMPTY_DIR_IN_USE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(FixedEmptyDirRefusal::InUse);
+    }
+    let path = support_dir.join(FIXED_EMPTY_DIR_NAME);
+    let checked = check_fixed_empty_dir(&path);
+    if checked.is_err() {
+        FIXED_EMPTY_DIR_IN_USE.store(false, Ordering::Release);
+    }
+    checked.map(|()| FixedEmptyDir { path })
+}
+
+fn check_fixed_empty_dir(path: &Path) -> Result<(), FixedEmptyDirRefusal> {
+    match create_owner_only_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(FixedEmptyDirRefusal::Unavailable),
+    }
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+    if metadata.file_type().is_symlink() {
+        return Err(FixedEmptyDirRefusal::Symlink);
+    }
+    if !metadata.is_dir() {
+        return Err(FixedEmptyDirRefusal::NotADirectory);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(FixedEmptyDirRefusal::NotOwned);
+        }
+        if metadata.mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        }
+    }
+    let mut entries = std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+    if entries.next().is_some() {
+        return Err(FixedEmptyDirRefusal::NotEmpty);
+    }
+    Ok(())
 }
 
 /// Ownership for the Unix MCP/context probes only. Verify retains its existing

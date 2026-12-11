@@ -437,12 +437,22 @@ between two checks is not noticed.
 Claude Code context read: while Claude is on for this Mac and unless the server
 has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
 expiry) the daemon runs `claude -p /context --no-session-persistence
---output-format json` on Claude Code's default sign-in, in each of up to 12
+--output-format json --settings '{"disableAllHooks":true}' --add-dir
+<workspace>` on Claude Code's default sign-in, for each of up to 12
 workspaces used in the last 14 days; `/context` is a local command that sends
 no prompt (Claude Code may still contact Anthropic while starting), no session
 is saved, and `--strict-mcp-config` keeps MCP servers from starting except in
-the most recently used workspace. Its upload includes the model, token totals per
-context category and, while Readable labels is on, the memory files, skills,
+the run for the most recently used workspace. Claude Code runs in one fixed,
+empty folder only you can open (`<support>/claude-empty-cwd`), not in the
+workspace, so the workspace's own Claude Code settings (hooks, helper commands
+such as `apiKeyHelper`, environment settings, `.mcp.json` servers) are not
+applied; skills, commands, subagents and, with
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, CLAUDE.md files still load
+from the added workspace. Hooks are off for the run. Anything the run writes in
+that folder is removed afterwards; if the folder is a link, not a folder, not
+yours or not empty, that pass is skipped and nothing in it is changed. Its upload
+(`counter_source` `claude_code_context_add_dir_v1`) includes the model, token
+totals per context category and, while Readable labels is on, the memory files, skills,
 custom agents and MCP tools it lists with their token counts, when the result
 changes (an unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
