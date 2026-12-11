@@ -238,8 +238,6 @@ class Ottto < Formula
     run [
       opt_bin/"ottto-service",
       "serve",
-      "--socket",
-      "#{Dir.home}/Library/Application Support/Ottto/ottto-service.sock",
     ]
     keep_alive true
     environment_variables PATH: std_service_path_env, MallocLargeCache: "0", MallocSpaceEfficient: "1"
