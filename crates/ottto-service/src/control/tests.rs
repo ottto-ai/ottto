@@ -312,7 +312,7 @@ fn codex_otel_preview_shows_allowlisted_safe_settings() {
             "trace_exporter = \"none\"",
             "metrics_exporter = 'otlp-http'",
             "[otel.exporter.\"otlp-http\"]",
-            "endpoint = \"https://collector.example:4318/v1/logs\"",
+            "endpoint = \"https://collector.example:4318/…\"",
             "protocol = \"binary\"",
             "[otel.exporter.otlp-grpc]",
             "endpoint = \"http://[::1]:4317\"",
@@ -388,7 +388,7 @@ fn codex_otel_preview_masks_multiline_values_whole() {
             "list = [\n",
             "  \"{secret}\", # ]\n",
             "]\n",
-            "protocol = \"grpc\"\n",
+            "protocol = \"binary\"\n",
         ),
         secret = secret,
     ));
@@ -408,7 +408,7 @@ fn codex_otel_preview_masks_multiline_values_whole() {
             "list = …redacted…",
             "…redacted…",
             "…redacted…",
-            "protocol = \"grpc\"",
+            "protocol = \"binary\"",
         ]
     );
 }
@@ -417,39 +417,57 @@ fn codex_otel_preview_masks_multiline_values_whole() {
 fn codex_otel_preview_endpoint_drops_userinfo_query_and_fragment() {
     let password = short_secret("pw");
     let signature = short_secret("sig");
+    let long_label = "l".repeat(40);
     let endpoints = [
         (
             format!("https://alice:{password}@c.example/v1"),
-            Some("https://c.example/v1"),
+            Some("https://c.example/…".to_string()),
         ),
-        (
-            format!("https://alice:a/{password}@c.example/v1"),
-            Some("https://c.example/v1"),
-        ),
-        // An `@` after `?` or `#` is ambiguous: the whole value is hidden.
+        // The authority ends at the first `/`, `?` or `#`: what is left of
+        // it is not a host, so the whole value is hidden.
+        (format!("https://alice:a/{password}@c.example/v1"), None),
         (format!("https://alice:a?{password}@c.example"), None),
         (format!("https://alice:a#{password}@c.example:4318"), None),
-        (format!("https://c.example/v1?token=team@{signature}"), None),
+        (format!("https://alice:{password}"), None),
+        // An `@` after the authority is never userinfo.
         (
-            format!("alice:{password}@c.example:4318"),
-            Some("c.example:4318"),
+            format!("https://c.example/v1?token=team@{signature}"),
+            Some("https://c.example/…".to_string()),
         ),
         (
             format!("https://c.example/v1/logs?sig={signature}"),
-            Some("https://c.example/v1/logs"),
+            Some("https://c.example/…".to_string()),
         ),
         (
-            format!("https://c.example/v1#{signature}"),
-            Some("https://c.example/v1"),
+            format!("https://c.example#{signature}"),
+            Some("https://c.example/…".to_string()),
         ),
-        (format!("https://alice:{password}"), None),
+        // No scheme, an unsupported scheme, or an unparsed host.
+        (format!("alice:{password}@c.example:4318"), None),
         (format!("alice:{password}://c.example"), None),
+        (format!("ftp://c.example/{password}"), None),
+        (format!("https://{password}"), None),
+        ("https://[abcd]:4318".to_string(), None),
+        // Supported shapes.
+        (
+            "grpcs://localhost:4317".to_string(),
+            Some("grpcs://localhost:4317".to_string()),
+        ),
+        (
+            "http://[::1]:4317/".to_string(),
+            Some("http://[::1]:4317/".to_string()),
+        ),
+        (
+            format!("https://{long_label}.c.example"),
+            Some("https://…redacted….c.example".to_string()),
+        ),
     ];
     for (endpoint, expected) in endpoints {
         let lines = codex_preview(&format!(
             "[otel.exporter.\"otlp-http\"]\nendpoint = \"{endpoint}\"\n"
         ));
         assert_hidden(&lines, &[&password, &signature]);
+        assert!(!lines[1].contains(&long_label), "{endpoint}");
         let expected = expected.map_or("endpoint = …redacted…".to_string(), |shown| {
             format!("endpoint = \"{shown}\"")
         });
@@ -615,10 +633,129 @@ fn claude_preview_redacts_user_values_outside_the_allowlist() {
         vec![
             "CLAUDE_CODE_ENABLE_TELEMETRY = \"1\"",
             "OTEL_EXPORTER_OTLP_PROTOCOL = …redacted…",
-            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = \"https://c.example:4318/v1/logs\"",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = \"https://c.example:4318/…\"",
             "OTEL_EXPORTER_OTLP_HEADERS = …redacted…",
             "OTEL_RESOURCE_ATTRIBUTES = …redacted…",
         ]
+    );
+}
+
+#[test]
+fn codex_fence_shows_only_ottto_lines_in_full() {
+    let secret = short_secret("fnc");
+    let password = short_secret("fpw");
+    let signature = short_secret("fsg");
+    let lines = codex_preview(&format!(
+        concat!(
+            "# ottto:start\n",
+            "otel.environment = \"prod\"\n",
+            "otel.exporter.\"otlp-http\" = {{ endpoint = \"https://api.vendor.example/v1/logs\", headers = {{ \"x-vendor-team\" = \"{secret}\" }} }}\n",
+            "otel.metrics_exporter.\"otlp-http\" = {{ endpoint = \"http://127.0.0.1:4319/v1/metrics\", protocol = \"binary\", headers = {{ \"X-Ottto-Local-Relay\" = \"{secret}\" }} }}\n",
+            "[otel.exporter.\"otlp-http\".headers]\n",
+            "\"x-team\" = \"{secret}\"\n",
+            "# old key {secret}\n",
+            "[otel.trace_exporter.\"otlp-http\"]\n",
+            "endpoint = \"https://bob:{password}@c.example/v1/traces?sig={signature}\"\n",
+            "# ottto:end\n",
+            "after = \"{secret}\"\n",
+        ),
+        secret = secret,
+        password = password,
+        signature = signature,
+    ));
+    assert_hidden(&lines, &[&secret, &password, &signature]);
+    assert_eq!(
+        lines,
+        vec![
+            "# ottto:start",
+            "otel.environment = \"prod\"",
+            "otel.exporter.\"otlp-http\" = …redacted…",
+            "otel.metrics_exporter.\"otlp-http\" = …redacted…",
+            "[otel.exporter.\"otlp-http\".headers]",
+            "\"x-team\" = …redacted…",
+            "[otel.trace_exporter.\"otlp-http\"]",
+            "endpoint = \"https://c.example/…\"",
+            "# ottto:end",
+        ]
+    );
+}
+
+#[test]
+fn codex_otel_preview_masks_unplain_key_and_table_names() {
+    let secret = short_secret("nam");
+    let long_name = "n".repeat(40);
+    let lines = codex_preview(&format!(
+        concat!(
+            "[otel.exporter.\"team {secret}\"]\n",
+            "\"key {secret}\" = 1\n",
+            "\"{long_name}\".protocol = \"binary\"\n",
+            "[otel.exporter.\"{long_name}\"]\n",
+        ),
+        secret = secret,
+        long_name = long_name,
+    ));
+    assert_hidden(&lines, &[&secret, &long_name]);
+    assert_eq!(
+        lines,
+        vec![
+            "[otel.exporter.\"…redacted…\"]",
+            "\"…redacted…\" = …redacted…",
+            "\"…redacted…\".protocol = …redacted…",
+            "[otel.exporter.\"…redacted…\"]",
+        ]
+    );
+}
+
+#[test]
+fn codex_otel_preview_shows_environment_only_at_its_setting_path() {
+    let lines = codex_preview(concat!(
+        "[otel]\n",
+        "environment = \"prod\"\n",
+        "[otel.exporter.\"otlp-http\"]\n",
+        "environment = \"prod\"\n",
+        "[otel.custom]\n",
+        "environment = \"prod\"\n",
+    ));
+    assert_eq!(
+        lines,
+        vec![
+            "[otel]",
+            "environment = \"prod\"",
+            "[otel.exporter.\"otlp-http\"]",
+            "environment = …redacted…",
+            "[otel.custom]",
+            "environment = …redacted…",
+        ]
+    );
+}
+
+#[test]
+fn claude_preview_verifies_ottto_shapes_before_showing_them() {
+    let edited = format!(
+        "service.name=claude-code,ottto.source=claude_code,ottto.machine_id={}",
+        short_secret("mid")
+    );
+    let extended = format!(
+        "service.name=claude-code,ottto.source=claude_code,ottto.machine_id=otm_{},team=x",
+        "0123456789abcdef".repeat(2)
+    );
+    let lines = claude_preview(&[
+        (
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "http://127.0.0.1:43119/v1/logs",
+        ),
+        ("OTEL_RESOURCE_ATTRIBUTES", edited.as_str()),
+    ]);
+    assert_eq!(
+        lines,
+        vec![
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = \"http://127.0.0.1:43119/…\"",
+            "OTEL_RESOURCE_ATTRIBUTES = …redacted…",
+        ]
+    );
+    assert_eq!(
+        claude_preview(&[("OTEL_RESOURCE_ATTRIBUTES", extended.as_str())]),
+        vec!["OTEL_RESOURCE_ATTRIBUTES = …redacted…"]
     );
 }
 
