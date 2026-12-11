@@ -241,10 +241,30 @@ fn reads_every_desktop_list_and_skips_an_incomplete_read() {
 
     let list =
         list_dir(&tree, "Claude-Second", "claude-code-sessions").join("scheduled-tasks.json");
+    let mail = json!([{"id": "example-mail", "cwd": "/Users/example/person@example.com"}]);
+    write_list(list.parent().unwrap(), mail);
+    let body = wire(&read_body(&tree, true, None).unwrap());
+    let row = body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["task_id"] == "example-mail");
+    assert_eq!(
+        row.unwrap()["workspace_label"],
+        Value::Null,
+        "an email-shaped folder name"
+    );
     fs::write(&list, "{\"scheduledTasks\": [").unwrap();
     assert_eq!(read_body(&tree, true, None).err(), Some("list_unreadable"));
     fs::write(&list, vec![b' '; BODY_BUDGET_BYTES + 1]).unwrap();
     assert_eq!(read_body(&tree, true, None).err(), Some("budget_exceeded"));
+    let many: Vec<Value> = (0..4_000).map(|n| json!({"id": format!("t{n}")})).collect();
+    write_list(list.parent().unwrap(), Value::Array(many));
+    assert_eq!(
+        read_body(&tree, true, None).err(),
+        Some("budget_exceeded"),
+        "a small list whose rows outgrow the body"
+    );
     fs::remove_file(&list).unwrap();
     assert!(read_body(&tree, true, None).is_ok());
     for sibling in 0..crate::claude_desktop::MAX_ROOTS {

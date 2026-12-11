@@ -509,8 +509,9 @@ organization hashes and, while session attribution is on, the tenant-keyed HMAC
 id above. The task id, name (up to 128 characters), description (up to 200,
 from the front matter of the task's own `~/.claude/scheduled-tasks/<id>/SKILL.md`
 when the list names that file) and folder name go only while Readable labels is
-explicitly on, and the server hides them again when that setting is off. A value
-that looks like a path, a link, an email address or a credential is not sent.
+explicitly on, and the server hides them again when that setting is off. A name,
+description or folder name that looks like a path, a link, an email address or a
+credential is not sent.
 The task's prompt, file paths, folder paths and session ids stay on the Mac. It
 uploads when the list changes and an unchanged list at most weekly; if the app's
 data folders cannot all be listed or any list cannot be read whole, nothing is

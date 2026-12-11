@@ -17,6 +17,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -230,7 +231,11 @@ pub(super) fn read(input: &Inputs<'_>) -> Result<Body, &'static str> {
     if discovery.capped || discovery.error {
         return Err("discovery_incomplete");
     }
-    let mut rows = Vec::new();
+    // Keyed by canonical bytes: sorted, and a row seen twice (one account in
+    // two desktop folders) is kept once. The body budget is checked as rows
+    // are kept, so an oversized read stops early.
+    let mut rows: BTreeMap<Vec<u8>, (Task, bool)> = BTreeMap::new();
+    let mut kept_bytes = 0;
     let mut lists = 0;
     for root in &discovery.roots {
         let store = root.join(SESSIONS_DIR);
@@ -245,15 +250,17 @@ pub(super) fn read(input: &Inputs<'_>) -> Result<Body, &'static str> {
                 for task in &tasks {
                     let (row, without_id) = row(task, &owner, input);
                     let bytes = serde_json::to_vec(&row).map_err(|_| "encode_failed")?;
-                    rows.push((bytes, row, without_id));
+                    if let Entry::Vacant(slot) = rows.entry(bytes) {
+                        kept_bytes += slot.key().len() + 1;
+                        slot.insert((row, without_id));
+                    }
+                    if kept_bytes > BODY_BUDGET_BYTES {
+                        return Err("budget_exceeded");
+                    }
                 }
             }
         }
     }
-    // Canonical order; a row seen twice (one account in two desktop
-    // folders) is sent once.
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
-    rows.dedup_by(|later, kept| later.0 == kept.0);
     Ok(Body {
         schema: SCHEMA,
         scanned_at: input.scanned_at.to_string(),
@@ -263,9 +270,9 @@ pub(super) fn read(input: &Inputs<'_>) -> Result<Body, &'static str> {
         coverage: Coverage {
             desktop_folders: discovery.roots.len(),
             lists,
-            tasks_without_id: rows.iter().filter(|row| row.2).count(),
+            tasks_without_id: rows.values().filter(|(_, without_id)| *without_id).count(),
         },
-        tasks: rows.into_iter().map(|(_, row, _)| row).collect(),
+        tasks: rows.into_values().map(|(row, _)| row).collect(),
     })
 }
 
@@ -402,10 +409,14 @@ fn token(value: &str, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
     (1..=max).contains(&value.len()) && value.bytes().all(allowed)
 }
 
-/// The folder's own name, never a path or home-relative form.
+/// The folder's own name, never a path or home-relative form, and not one
+/// that looks like a link, an email address or a credential.
 fn folder_label(cwd: &Path) -> Option<String> {
     workspace_label(cwd).filter(|label| {
-        !label.starts_with('~') && label.chars().count() <= 200 && scan::plain_text(label)
+        !label.starts_with('~')
+            && label.chars().count() <= 200
+            && scan::plain_text(label)
+            && !scan::sensitive_text(label)
     })
 }
 
