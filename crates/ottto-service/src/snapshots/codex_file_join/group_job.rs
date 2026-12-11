@@ -1320,7 +1320,7 @@ fn apply_live_eof_record(active: &mut OwnedActiveFile) {
         {
             join.set_record_start(offset);
         }
-        parser.with_line_sink(|_| {}, |reader, sink| reader.apply_sealed_fragment(sink))
+        parser.apply_sealed_fragment()
     };
     if applied {
         cursor::mark_eof_applied(active);

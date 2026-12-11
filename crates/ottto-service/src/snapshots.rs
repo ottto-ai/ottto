@@ -1247,9 +1247,11 @@ pub(crate) use usage::cache_observations::upload::{
     cache_state_from_echo, cache_state_from_patch, prepare_cache_observations,
 };
 
+#[cfg(test)]
+use sources::codex::line::apply_codex_line;
 use sources::codex::line::{
-    apply_codex_line, codex_extract_quota_window_selectors, codex_first_user_prompt,
-    codex_plan_window_bucket, codex_transcript_title,
+    codex_extract_quota_window_selectors, codex_first_user_prompt, codex_plan_window_bucket,
+    codex_transcript_title,
 };
 
 pub(crate) use sources::claude::line::session_artifact_accepted;

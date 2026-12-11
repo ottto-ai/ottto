@@ -39,6 +39,7 @@ use std::io;
 use std::path::Path;
 
 mod catalog_replay;
+mod codex_full_tools;
 mod mcp_roster;
 
 pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
@@ -1442,15 +1443,24 @@ impl SessionStartState {
         let digest = &mut self.config_digest;
         let tokens = &mut self.codex_tokens;
         let mut line_tokens = Vec::new();
+        let mut duplicate_system = false;
         parser.observe_with(row, |kind, text| {
             if codex_part(kind).is_some_and(Part::is_config) {
                 fold_digest(&mut *digest, text.as_bytes());
             }
             if let CodexStartTokens::Open(open) = tokens {
+                // The existing meter coalesces identical System copies. A
+                // whole-request proof cannot use the coalesced text as input.
+                duplicate_system |= kind == BlockKind::BaseInstructions
+                    && !open.input_closed
+                    && open.logged.is_some();
                 count_codex_block(open, kind, text, lines, &mut line_tokens);
             }
         });
         if let Some(roster) = &mut self.mcp_roster {
+            if duplicate_system {
+                roster.invalidate_codex_tools();
+            }
             for (row, tokens) in line_tokens {
                 roster.set_line_tokens(row, tokens);
             }
@@ -1461,73 +1471,6 @@ impl SessionStartState {
         self.codex_prelude
             .as_ref()
             .is_some_and(|parser| parser.prelude().input_closed)
-    }
-
-    /// One owned Codex line.
-    pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
-        let opening = self.codex_requests == 0 && !self.codex_input_closed();
-        let lines = match &mut self.mcp_roster {
-            Some(roster) => roster.observe_codex(value, opening),
-            None => Vec::new(),
-        };
-        if self.frozen {
-            return;
-        }
-        // `session_meta` rows reach the parser before ownership.
-        if str_at(value, "type") != Some("session_meta") {
-            self.feed_codex_prelude(value, &lines);
-        }
-        let Some(payload) = value.get("payload") else {
-            return;
-        };
-        match (str_at(value, "type"), str_at(payload, "type")) {
-            (Some("response_item"), Some("additional_tools")) if !self.codex_input_closed() => {
-                self.codex_tools_logged = true;
-                self.parts[Part::Tools as usize] += payload
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(json_units)
-                    .sum::<u64>();
-            }
-            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
-                let response = self.codex_requests + 1;
-                if response <= 2 {
-                    self.response_tool_calls[usize::from(response - 1)] += 1;
-                    if let (Some(id), Some(name)) =
-                        (str_at(payload, "call_id"), str_at(payload, "name"))
-                    {
-                        self.open_call(id, response, name);
-                        self.last_codex_call = self.calls.contains_key(id).then(|| id.to_string());
-                    }
-                }
-            }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                if let Some(id) = str_at(payload, "call_id") {
-                    let output = payload.get("output");
-                    self.answer_call(
-                        id,
-                        tool_output_units(output),
-                        codex_output_truncated(output),
-                    );
-                }
-            }
-            (Some("event_msg"), Some("exec_command_end")) => {
-                if let Some(id) = str_at(payload, "call_id").map(str::to_string) {
-                    self.codex_parsed_command(&id, payload, cwd);
-                }
-            }
-            (Some("event_msg"), Some("item_completed")) => {
-                let item = payload.get("item").unwrap_or(&Value::Null);
-                if str_at(item, "type") == Some("CommandExecution") {
-                    if let Some(id) = self.last_codex_call.clone() {
-                        self.codex_parsed_command(&id, item, cwd);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     fn codex_parsed_command(&mut self, call_id: &str, record: &Value, cwd: Option<&Path>) {
@@ -1663,6 +1606,9 @@ impl SessionStartState {
             };
             let mut open = open_codex_tokens(payload, fork);
             open.prior = prior;
+            if let Some(roster) = self.mcp_roster.as_deref_mut().filter(|_| open.counting) {
+                roster.begin_codex_tools();
+            }
             self.codex_tokens = CodexStartTokens::Open(open);
             return;
         }
@@ -1752,6 +1698,17 @@ impl SessionStartState {
             codex_tokens::Outcome::Reason(reason) => reason as usize,
         });
         let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
+        if let (Some(roster), codex_tokens::Outcome::Group(parts), Some(first_turn)) =
+            (&mut self.mcp_roster, sealed.outcome, first_turn)
+        {
+            if !open.meter_failed {
+                roster.prove_codex_tools(
+                    parts,
+                    sealed.system_source == codex_tokens::SystemSource::Metadata,
+                    first_turn,
+                );
+            }
+        }
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
         if !group {
             self.drop_mcp_line_tokens();

@@ -67,11 +67,11 @@ impl Codex {
 }
 
 mod native_lines {
-    use super::Codex;
+    use super::{line::apply_codex_line_with_raw, Codex};
     use crate::snapshots::{
-        apply_codex_line, claude_request_census, codex_archive_path, codex_total_usage,
-        CodexTitleMetadata, FinishCapture, FinishFacts, FinishInputs, NativeLines,
-        SnapshotAccumulator, UsageEvidence, UsageShape,
+        claude_request_census, codex_archive_path, codex_total_usage, CodexTitleMetadata,
+        FinishCapture, FinishFacts, FinishInputs, NativeLines, SnapshotAccumulator, UsageEvidence,
+        UsageShape,
     };
     use serde_json::Value;
     use std::fs::File;
@@ -122,11 +122,12 @@ mod native_lines {
         /// at finish.
         fn apply_line(
             value: &Value,
+            raw: &str,
             acc: &mut SnapshotAccumulator,
             evidence: &mut UsageEvidence<'_>,
         ) {
             evidence.observe(value, Self::usage_shape(value));
-            apply_codex_line(value, acc);
+            apply_codex_line_with_raw(value, acc, Some(raw));
         }
 
         fn finish_facts(

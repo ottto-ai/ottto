@@ -148,7 +148,7 @@ pub(crate) fn replay_claude_opening(
             }
             let step = parser.with_line_sink(
                 |value| region.observe(value, birth),
-                |reader, sink| reader.step_lines(sink, None),
+                |reader, sink| reader.step_lines_with_raw(sink, None),
             )?;
             if parser.accumulator.claude_response_sequence >= 1 {
                 return Ok(Some(true));

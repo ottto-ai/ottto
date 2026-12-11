@@ -170,6 +170,7 @@ mod native_lines {
         /// A proved inherited fork line is no evidence of this file's usage.
         fn apply_line(
             value: &Value,
+            _raw: &str,
             acc: &mut SnapshotAccumulator,
             evidence: &mut UsageEvidence<'_>,
         ) {

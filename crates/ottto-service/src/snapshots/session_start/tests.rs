@@ -1937,6 +1937,174 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     .unwrap_or_else(|| panic!("{name}: no session_start"))
 }
 
+/// [regress] The owned-row fold counts one whole opening, including builtins,
+/// then adds only the proven full-row tokens to the wire.
+#[test]
+fn codex_full_row_tokens_require_the_exact_first_request() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-full-tokens");
+    let make_start =
+        |name: &str, delta: u64, native: bool, unknown: bool, duplicate_system: bool| {
+            let mut rows = counted_codex_rows(CODEX_SESSION, "codex_exec");
+            let opening = &mut rows[2]["payload"];
+            let block = "<tools>\nDeferred tool namespaces:\n- mcp__late\n</tools>";
+            opening["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"input_text","text":block}));
+            opening["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("tools.deferred_namespaces"));
+            rows[4]["payload"]["state"]["tools"] = json!({"mcp__late":""});
+            let text_tokens: u64 = [
+                "You are a coding agent.",
+                "<permissions>p</permissions>",
+                "fix the failing test",
+                block,
+            ]
+            .into_iter()
+            .map(|text| crate::start_token_meter::count_for_test(text).unwrap())
+            .sum();
+            let namespace = |name: &str| {
+                json!({"type":"namespace","name":name,"description":"Tools.",
+                "tools":[{"type":"function","name":"run","description":"Run."}]})
+            };
+            let mut builtin = namespace("local");
+            if unknown {
+                builtin["tools"][0]["parameters"] = json!({"anyOf":[{"type":"string"}]});
+            }
+            // The first hub namespace takes 31 + 5; the later docs and hub take 31 each.
+            // The builtin section is 22 + 5. The System is in the developer message.
+            let input =
+                text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 31 + 5 + 27 + 31 + delta;
+            rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
+            rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+            rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+            if !native {
+                rows.remove(7);
+            }
+            if duplicate_system {
+                rows.insert(
+                    3,
+                    codex_message(
+                        "developer",
+                        &[(
+                            codex_prelude_footprint::BASE_INSTRUCTIONS_KIND,
+                            "You are a coding agent.",
+                        )],
+                    ),
+                );
+            }
+            rows.insert(
+                2,
+                json!({"type":"response_item","payload":{"type":"additional_tools",
+            "role":"developer","tools":[namespace("mcp__hub"), builtin,
+            namespace("mcp__docs"), namespace("mcp__hub")]}}),
+            );
+            let mut start = parse_codex_start(&dir, name, rows);
+            if native {
+                assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "{name}");
+            }
+            start.apply_mcp_upload_policy(true);
+            let wire = serde_json::to_value(start).unwrap();
+            wire["start_mcp_servers"].as_array().unwrap().clone()
+        };
+    let exact = make_start("exact", 0, true, false, false);
+    let mut prior = exact.clone();
+    for row in &mut prior {
+        let tokens = row.as_object_mut().unwrap().remove("full_tokens");
+        match row["server"].as_str().unwrap() {
+            "mcp__hub" => assert_eq!(tokens, Some(json!(67))),
+            "mcp__docs" => assert_eq!(tokens, Some(json!(31))),
+            "mcp__late" => {
+                assert!(tokens.is_none());
+                assert_eq!(row["deferred_tokens"], 5);
+            }
+            name => panic!("unexpected row {name}"),
+        }
+    }
+    assert_eq!(prior.len(), 3);
+    for (case, rows) in [
+        ("mismatch", make_start("mismatch", 1, true, false, false)),
+        ("unknown", make_start("unknown", 0, true, true, false)),
+        (
+            "duplicate System",
+            make_start("duplicate-system", 0, true, false, true),
+        ),
+        (
+            "no native usage",
+            make_start("no-native", 0, false, false, false),
+        ),
+    ] {
+        assert!(
+            rows.iter().all(|row| row.get("full_tokens").is_none()),
+            "{case}"
+        );
+        if case != "no native usage" {
+            assert_eq!(
+                serde_json::to_vec(&rows).unwrap(),
+                serde_json::to_vec(&prior).unwrap(),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// [regress] An unvalidated description is considered for a sole MCP
+/// namespace. Its independently rendered count still has to match exactly,
+/// and uncertainty in a builtin prevents the proof entirely.
+#[test]
+fn single_mcp_namespace_can_reconcile_a_multiline_description() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-single-mcp");
+    for (name, delta, builtin_unknown, split, expected) in [
+        ("exact", 0, false, false, Some(39)),
+        ("off-by-one", 1, false, false, None),
+        ("unknown-builtin", 0, true, false, None),
+        ("split", 0, false, true, None),
+    ] {
+        let mut rows = counted_codex_rows(CODEX_SESSION, "codex_exec");
+        let opening_tokens: u64 = [
+            "You are a coding agent.",
+            "<permissions>p</permissions>",
+            "fix the failing test",
+        ]
+        .into_iter()
+        .map(|text| crate::start_token_meter::count_for_test(text).unwrap())
+        .sum();
+        let namespace = |name, description| {
+            json!({"type":"namespace","name":name,"description":"Tools.",
+                "tools":[{"type":"function","name":"run","description":description}]})
+        };
+        let mut builtin = namespace("local", "Run.");
+        if builtin_unknown {
+            builtin["tools"][0]["parameters"] = json!({"oneOf":[{"type":"string"}]});
+        }
+        let mut tools = vec![builtin, namespace("mcp__hub", "Run.\nSecond line.")];
+        if split {
+            tools.push(namespace("mcp__docs", "Run."));
+        }
+        let input = opening_tokens + 8 + 31 + 27 + 39 + u64::from(split) * 31 + delta;
+        rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
+        rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+        rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+        rows.insert(
+            2,
+            json!({"type":"response_item","payload":{"type":"additional_tools",
+            "role":"developer","tools":tools}}),
+        );
+        let mut start = parse_codex_start(&dir, name, rows);
+        assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "{name}");
+        start.apply_mcp_upload_policy(true);
+        let wire = serde_json::to_value(start).unwrap();
+        let roster = wire["start_mcp_servers"].as_array().unwrap();
+        let counts: Vec<_> = roster
+            .iter()
+            .filter_map(|row| row["full_tokens"].as_u64())
+            .collect();
+        assert_eq!(counts, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
 /// [behaviour] Each Codex namespace row sends the tokens of its own line
 /// from the start's one count of the deferred block: a token across the
 /// line's end (`.\n`) is in the block's count and in no row's, a name with no

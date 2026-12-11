@@ -1,6 +1,7 @@
 //! Per-server evidence from the owned transcript. Only the upload policy turns
 //! these local rows into readable labels or groups.
 
+use super::codex_full_tools::OpeningTools;
 use super::{mcp_roster, str_at, units, SessionStartState, SnapshotSessionStart};
 use crate::composition_kinds::split_mcp_name;
 use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, Refuse, Shape};
@@ -37,6 +38,9 @@ pub(crate) struct Metrics {
     full_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     full_chars: Option<u64>,
+    /// Codex opening namespace tokens, present only after whole-input reconciliation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deferred_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,6 +63,7 @@ impl Metrics {
         let Self {
             full_count,
             full_chars,
+            full_tokens: _,
             deferred_count,
             deferred_chars,
             deferred_tokens: _,
@@ -81,6 +86,7 @@ impl Metrics {
         Self {
             full_count,
             full_chars,
+            full_tokens: None,
             deferred_count,
             deferred_chars,
             deferred_tokens: None,
@@ -93,6 +99,17 @@ impl Metrics {
     /// line: present, or there is no line.
     fn tokens_known(&self) -> bool {
         self.deferred_tokens.is_some() || self.deferred_chars.unwrap_or(0) == 0
+    }
+
+    /// Counts outside the receiver's exact integer and row bounds are unknown.
+    fn validate_full_tokens(&mut self) {
+        self.full_tokens = self.full_tokens.filter(|&tokens| {
+            tokens <= i32::MAX as u64
+                && (tokens == 0 || self.full_count.unwrap_or(0) > 0)
+                && self
+                    .full_chars
+                    .is_some_and(|chars| tokens <= chars.saturating_mul(3))
+        });
     }
 
     fn score(&self) -> (u64, u64) {
@@ -114,8 +131,16 @@ impl Metrics {
         } else {
             None
         };
+        let full_tokens = if (self.full_chars.unwrap_or(0) == 0 || self.full_tokens.is_some())
+            && (other.full_chars.unwrap_or(0) == 0 || other.full_tokens.is_some())
+        {
+            sum(self.full_tokens, other.full_tokens)
+        } else {
+            None
+        };
         *self = Self::from_fields(std::array::from_fn(|i| sum(left[i], right[i])));
         self.deferred_tokens = tokens;
+        self.full_tokens = full_tokens;
     }
 }
 
@@ -139,11 +164,13 @@ impl LocalRow {
         let Metrics {
             full_count,
             full_chars,
+            full_tokens,
             ..
         } = self.metrics;
         self.metrics = Metrics {
             full_count,
             full_chars,
+            full_tokens,
             ..Metrics::default()
         };
         full_count.is_some()
@@ -187,6 +214,10 @@ pub(super) struct McpRoster {
     /// Digest of the stored fact this roster was decoded from, never stored
     /// itself. A roster built from byte zero has none.
     stored: Option<u64>,
+    // Pass-local corroboration. The durable roster continues to use versions
+    // 1 and 2, so a checkpoint cannot supply proof of the whole request.
+    opening_tools: Option<OpeningTools>,
+    full_tokens_proven: bool,
 }
 
 impl PartialEq for McpRoster {
@@ -222,12 +253,12 @@ struct StagedName {
 }
 
 crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, metrics);
-crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored);
+crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven);
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
 crate::heap_layout_bound::fields!(LocalRosterRows; rows, complete);
-crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, deferred_count, deferred_chars, deferred_tokens, late_count, instructions_chars });
+crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, full_tokens, deferred_count, deferred_chars, deferred_tokens, late_count, instructions_chars });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
 fn hash64(domain: &[u8], bytes: &[u8]) -> u64 {
@@ -667,6 +698,7 @@ impl McpRoster {
         &mut self,
         value: &'v Value,
         opening: bool,
+        raw: Option<&str>,
     ) -> Vec<NamespaceLine<'v>> {
         use crate::codex_prelude_footprint::{
             classify_response_item, labeled_message, labeled_text, BlockKind, ResponseItem,
@@ -681,6 +713,11 @@ impl McpRoster {
             Some("response_item")
                 if classify_response_item(payload) == ResponseItem::InputMessage =>
             {
+                if opening {
+                    if let Some(tools) = &mut self.opening_tools {
+                        tools.note_message();
+                    }
+                }
                 if let Some((blocks, kinds)) = labeled_message(payload) {
                     for (block, kind) in blocks.iter().zip(kinds) {
                         if let Some((BlockKind::DeferredTools, text)) = labeled_text(block, kind) {
@@ -692,7 +729,7 @@ impl McpRoster {
             Some("response_item")
                 if opening && classify_response_item(payload) == ResponseItem::AdditionalTools =>
             {
-                self.codex_full(payload);
+                self.codex_full(payload, raw);
             }
             _ => {}
         }
@@ -702,13 +739,32 @@ impl McpRoster {
     /// Request 1's tools sent in full (`additional_tools`): each MCP
     /// namespace's tool count and the units of its definition, counted as
     /// the start's tools part counts it.
-    fn codex_full(&mut self, payload: &Value) {
-        for namespace in payload
-            .get("tools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+    fn codex_full(&mut self, payload: &Value, raw: Option<&str>) {
+        let Some(namespaces) = payload.get("tools").and_then(Value::as_array) else {
+            self.opening_tools = None;
+            return;
+        };
+        let mcp_count = namespaces
+            .iter()
+            .filter(|namespace| {
+                str_at(namespace, "type") == Some("namespace")
+                    && str_at(namespace, "name").is_some_and(|name| name.starts_with("mcp__"))
+            })
+            .count();
+        let counts = self
+            .opening_tools
+            .as_mut()
+            .filter(|_| mcp_count > 0)
+            .and_then(|tools| tools.count(raw?, namespaces.len(), mcp_count));
+        if self.opening_tools.is_some() && mcp_count > 0 && counts.is_none() {
+            crate::local_resource_diagnostics::pass_outcomes(|counts| {
+                counts.codex_mcp_full_tokens_unavailable += 1;
+            });
+        }
+        if counts.is_none() {
+            self.opening_tools = None;
+        }
+        for (offset, namespace) in namespaces.iter().enumerate() {
             let name = str_at(namespace, "name").unwrap_or("");
             if str_at(namespace, "type") != Some("namespace") || !name.starts_with("mcp__") {
                 continue;
@@ -723,7 +779,37 @@ impl McpRoster {
             let metrics = &mut self.rows.rows[index].metrics;
             add_to(&mut metrics.full_count, count);
             add_to(&mut metrics.full_chars, super::json_units(namespace));
+            if let Some(counts) = &counts {
+                add_to(&mut metrics.full_tokens, counts[offset]);
+            }
         }
+    }
+
+    pub(super) fn begin_codex_tools(&mut self) {
+        self.opening_tools = Some(OpeningTools::default());
+    }
+
+    pub(super) fn invalidate_codex_tools(&mut self) {
+        self.opening_tools = None;
+    }
+
+    pub(super) fn prove_codex_tools(
+        &mut self,
+        parts: [u64; super::codex_tokens::TOKEN_PARTS],
+        metadata_system: bool,
+        first_turn: u64,
+    ) {
+        let Some(tools) = self.opening_tools.take().filter(OpeningTools::counted) else {
+            return;
+        };
+        self.full_tokens_proven = tools.reconciles(parts, metadata_system, first_turn);
+        crate::local_resource_diagnostics::pass_outcomes(|counts| {
+            if self.full_tokens_proven {
+                counts.codex_mcp_full_tokens_reconciled += 1;
+            } else {
+                counts.codex_mcp_full_tokens_drift += 1;
+            }
+        });
     }
 
     fn codex_world(&mut self, payload: &Value, opening: bool) {
@@ -953,6 +1039,7 @@ impl McpRoster {
             mut rows,
             names_saturated,
             world_tools,
+            full_tokens_proven,
             ..
         } = self;
         rows.complete = !names_saturated
@@ -989,6 +1076,10 @@ impl McpRoster {
                 metrics.deferred_count = None;
                 metrics.late_count = None;
             }
+            if !full_tokens_proven || mcp_names_tokens.is_none() {
+                metrics.full_tokens = None;
+            }
+            metrics.validate_full_tokens();
             if mcp_names_tokens.is_none() || metrics.deferred_chars.unwrap_or(0) == 0 {
                 metrics.deferred_tokens = None;
             }
@@ -1068,6 +1159,8 @@ impl LocalRosterRows {
             add_to(&mut other.servers, 1);
             other.metrics.add(&row.metrics);
         }
+        unnamed.metrics.validate_full_tokens();
+        other.metrics.validate_full_tokens();
         named.extend(
             [unnamed, other]
                 .into_iter()
@@ -1190,6 +1283,8 @@ impl Durable for McpRoster {
             names_saturated: bool::take(d)?,
             world_tools: bool::take(d)?,
             stored: None,
+            opening_tools: None,
+            full_tokens_proven: false,
         };
         roster.stored = roster.digest();
         Ok(roster)
@@ -1477,6 +1572,88 @@ mod tests {
                 ..Metrics::default()
             },
         }
+    }
+
+    /// [format] Mirror the receiver's row-level full-token admission cases.
+    #[test]
+    fn full_token_wire_values_fit_the_receiver_contract() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "tests/fixtures/mcp-start-full-tokens-receiver.json"
+        ))
+        .unwrap();
+        for case in cases.as_array().unwrap() {
+            let mut metrics = Metrics {
+                full_count: case["full_count"].as_u64(),
+                full_chars: case["full_chars"].as_u64(),
+                full_tokens: case["full_tokens"].as_u64(),
+                ..Metrics::default()
+            };
+            metrics.validate_full_tokens();
+            assert_eq!(
+                metrics.full_tokens,
+                case["kept"].as_u64(),
+                "{}",
+                case["case"]
+            );
+        }
+        // Each hidden row fits on its own, but the combined row is too large.
+        let rows = LocalRosterRows {
+            rows: (0..2)
+                .map(|n| LocalRow {
+                    name: format!("unsafe/name{n}"),
+                    metrics: Metrics {
+                        full_count: Some(1),
+                        full_chars: Some(1_000_000_000),
+                        full_tokens: Some(1_500_000_000),
+                        ..Metrics::default()
+                    },
+                })
+                .collect(),
+            complete: false,
+        }
+        .into_wire();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].servers, Some(2));
+        assert_eq!(rows[0].metrics.full_tokens, None);
+    }
+
+    /// [format] The full count is wire-only enrichment. A reader of the
+    /// current roster fact gets the same row without that enrichment.
+    #[test]
+    fn proven_full_tokens_leave_the_roster_fact_and_other_wire_fields_identical() {
+        let mut roster = McpRoster::default();
+        roster.rows.rows.push(LocalRow {
+            name: "mcp__docs".into(),
+            metrics: Metrics {
+                full_count: Some(1),
+                full_chars: Some(100),
+                full_tokens: Some(36),
+                deferred_chars: Some(23),
+                deferred_tokens: Some(8),
+                ..Metrics::default()
+            },
+        });
+        let fact =
+            |roster: &McpRoster| Enc::count_write(usize::MAX, |e| roster.put_fact(e)).unwrap();
+        let before = fact(&roster);
+        roster.full_tokens_proven = true;
+        assert_eq!(fact(&roster), before);
+        let mut decoder = Dec::new(&before);
+        let restored = McpRoster::take_fact(&mut decoder, true).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(fact(&restored), before);
+
+        let packed = |roster: McpRoster| {
+            let (rows, changed) = roster.into_rows(false, None, None, Some(8));
+            assert!(!changed);
+            serde_json::to_string(&rows.into_wire()).unwrap()
+        };
+        let with_tokens = packed(roster);
+        assert!(with_tokens.contains(r#""full_tokens":36,"#));
+        assert_eq!(
+            packed(restored),
+            with_tokens.replace(r#""full_tokens":36,"#, ""),
+        );
     }
 
     /// [format] A roster without row tokens keeps its version 1 fact bytes.

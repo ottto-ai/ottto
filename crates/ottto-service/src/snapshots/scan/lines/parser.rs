@@ -244,7 +244,7 @@ impl ParsedJsonlFile {
 /// The reader `OwnedJsonlParser` owns (named once for `with_line_sink`).
 type ParserReader = BoundedJsonlReader<OpenedInput>;
 /// The parser's one per-line sink, as `with_line_sink` lends it.
-type LineSink<'a> = &'a mut dyn FnMut(&Value);
+type LineSink<'a> = &'a mut dyn FnMut(&Value, &str);
 
 #[derive(Default)]
 struct ParserPending {
@@ -362,7 +362,9 @@ impl OwnedJsonlParser {
             report.malformed_json_line_count + report.invalid_utf8_line_count
         };
         let bad_before = bad(&self.reader.report);
-        let step = self.with_line_sink(observe, |reader, sink| reader.step_lines(sink, on_line));
+        let step = self.with_line_sink(observe, |reader, sink| {
+            reader.step_lines_with_raw(sink, on_line)
+        });
         if bad(&self.reader.report) > bad_before {
             with_codec!(self.source, S => S::bad_row(&mut self.accumulator));
         }
@@ -432,7 +434,10 @@ impl OwnedJsonlParser {
     /// At a genuine unchanged EOF (proved by the caller), apply a
     /// withheld final record through the same line sink as every other line.
     pub(in crate::snapshots) fn apply_sealed_fragment(&mut self) -> bool {
-        self.with_line_sink(|_| {}, |reader, sink| reader.apply_sealed_fragment(sink))
+        self.with_line_sink(
+            |_| {},
+            |reader, sink| reader.apply_sealed_fragment_with_raw(sink),
+        )
     }
 
     /// Run `drive` with the parser's one line sink (observer, tier replay,
@@ -449,12 +454,12 @@ impl OwnedJsonlParser {
             positive_usage_evidence: &mut self.positive_usage_evidence,
         };
         let apply_line = self.apply_line;
-        let mut sink = |value: &Value| {
+        let mut sink = |value: &Value, raw: &str| {
             observe(value);
             if let Some(replay) = accumulator.codex_tier_replay.as_mut() {
                 replay.observe(value);
             }
-            apply_line(value, accumulator, &mut evidence);
+            apply_line(value, raw, accumulator, &mut evidence);
         };
         drive(&mut self.reader, &mut sink)
     }
@@ -842,7 +847,8 @@ pub(in crate::snapshots) fn recognized_usage_shape_was_dropped(
 }
 
 /// The parser's one line callback: a source's `NativeLines::apply_line`.
-pub(in crate::snapshots) type LineFn = fn(&Value, &mut SnapshotAccumulator, &mut UsageEvidence<'_>);
+pub(in crate::snapshots) type LineFn =
+    fn(&Value, &str, &mut SnapshotAccumulator, &mut UsageEvidence<'_>);
 
 /// One source's native line rules, chosen once per file: what an open
 /// prepares, what a bad row notes, how a line is reduced and what usage
@@ -862,7 +868,13 @@ pub(in crate::snapshots) trait NativeLines {
     /// A step read at least one bad (JSON or bytes) row.
     fn bad_row(_acc: &mut SnapshotAccumulator) {}
     /// Observe the line's usage evidence (unless it is a copy) and reduce it.
-    fn apply_line(value: &Value, acc: &mut SnapshotAccumulator, evidence: &mut UsageEvidence<'_>);
+    /// The reader also lends the original JSON for order-sensitive evidence.
+    fn apply_line(
+        value: &Value,
+        raw: &str,
+        acc: &mut SnapshotAccumulator,
+        evidence: &mut UsageEvidence<'_>,
+    );
     /// The source's finish rules, after the PRE seam, with the common
     /// capture taken at the source's phase.
     fn finish_facts(
@@ -1297,10 +1309,15 @@ impl<R: BufRead> BoundedJsonlReader<R> {
     /// Genuine unchanged EOF only (the caller proves it): apply the
     /// withheld final record from the bytes already buffered, exactly as a
     /// read without an extent applies its trailing line. No byte is read.
+    #[cfg(test)]
     pub(in crate::snapshots) fn apply_sealed_fragment(
         &mut self,
         mut on_value: impl FnMut(&Value),
     ) -> bool {
+        self.apply_sealed_fragment_with_raw(|value, _| on_value(value))
+    }
+
+    fn apply_sealed_fragment_with_raw(&mut self, mut on_value: impl FnMut(&Value, &str)) -> bool {
         if self.sealed_fragment.is_none()
             || !apply_physical_line(&self.buf, &mut self.report, None, &mut on_value, false)
         {
@@ -1320,7 +1337,15 @@ impl<R: BufRead> BoundedJsonlReader<R> {
 
     pub(in crate::snapshots) fn step_lines(
         &mut self,
-        on_value: impl FnMut(&Value),
+        mut on_value: impl FnMut(&Value),
+        on_line: Option<line_delivery::LineTap<'_>>,
+    ) -> std::io::Result<JsonlReaderStep> {
+        self.step_lines_with_raw(|value, _| on_value(value), on_line)
+    }
+
+    pub(in crate::snapshots) fn step_lines_with_raw(
+        &mut self,
+        on_value: impl FnMut(&Value, &str),
         on_line: Option<line_delivery::LineTap<'_>>,
     ) -> std::io::Result<JsonlReaderStep> {
         if let Some(kind) = self.failure {
@@ -1350,7 +1375,7 @@ impl<R: BufRead> BoundedJsonlReader<R> {
 
     fn read_step(
         &mut self,
-        mut on_value: impl FnMut(&Value),
+        mut on_value: impl FnMut(&Value, &str),
         on_line: Option<line_delivery::LineTap<'_>>,
     ) -> std::io::Result<JsonlReaderStep> {
         // Where this physical record started.
@@ -1467,14 +1492,16 @@ fn apply_physical_line(
     buf: &[u8],
     report: &mut JsonlReadReport,
     deliver: Option<(u64, u64, line_delivery::LineTap<'_>)>,
-    on_value: &mut impl FnMut(&Value),
+    on_value: &mut impl FnMut(&Value, &str),
     terminal: bool,
 ) -> bool {
     #[cfg(test)]
     codex_zst_refusal_tests::jsonl_parse_attempted();
     let decoded = match jsonl_line_text(buf) {
         JsonlLineText::Blank => Ok(None),
-        JsonlLineText::Text(line) => serde_json::from_str(line).map(Some).map_err(|_| false),
+        JsonlLineText::Text(line) => serde_json::from_str(line)
+            .map(|value| Some((value, line)))
+            .map_err(|_| false),
         JsonlLineText::InvalidUtf8 => Err(true),
     };
     // Unchanged EOF proves no growth, not that a paused writer finished JSON.
@@ -1496,11 +1523,11 @@ fn apply_physical_line(
         }
     };
     if let Some((length, end, tap)) = deliver {
-        let value = value.as_ref();
+        let value = value.as_ref().map(|(value, _)| value);
         tap(length, &line_delivery::PhysicalLine { end, value });
     }
-    if let Some(value) = value {
-        on_value(&value);
+    if let Some((value, line)) = value {
+        on_value(&value, line);
     }
     true
 }
