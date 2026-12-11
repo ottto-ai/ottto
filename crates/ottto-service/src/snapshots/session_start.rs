@@ -38,10 +38,13 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+mod catalog_replay;
 mod codex_full_tools;
 mod mcp_roster;
 
+pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
 pub(crate) use mcp_roster::McpServerRow;
+pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
@@ -674,6 +677,19 @@ impl SessionStartState {
     /// The transcript starts with records copied from another session.
     pub(in crate::snapshots) fn note_inherited_prefix(&mut self) {
         self.inherited_prefix = true;
+    }
+
+    pub(in crate::snapshots) fn inherited_prefix(&self) -> bool {
+        self.inherited_prefix
+    }
+
+    /// The MCP tool-name catalog's lists from `sink` against this roster's
+    /// rows; `None` without a roster or once it saturated.
+    fn mcp_catalog_lists(
+        &self,
+        sink: mcp_roster::CatalogSink,
+    ) -> Option<Vec<Result<CatalogList, CatalogSkip>>> {
+        self.mcp_roster.as_ref()?.catalog_lists(sink)
     }
 
     fn note_client_version(&mut self, version: Option<&str>) {

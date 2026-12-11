@@ -9,7 +9,9 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 const MAX_ROWS: usize = 256;
@@ -316,6 +318,127 @@ fn row_position(rows: &[LocalRow], name: &str, instruction: bool) -> Option<usiz
     })
 }
 
+thread_local! {
+    /// The MCP tool-name catalog's capture: installed only around one
+    /// catalog replay on the replaying thread ([`with_catalog_sink`]), `None`
+    /// everywhere else, so a scan keeps no name.
+    static CATALOG_SINK: RefCell<Option<CatalogSink>> = const { RefCell::new(None) };
+}
+
+/// The opening's deferred names as this roster counts them: each name
+/// `note_claude_tool` adds to a row's `deferred_*`, less each one
+/// `finish_shape` takes off again. Entries are (name hash, row, full name);
+/// a name too long to store is kept as `None` without copying it. Names a
+/// request listed in full while its shape went unmeasured are `unresolved`:
+/// nothing proves they were deferred. An unmeasured shape whose staging
+/// left names or servers out makes every row unresolved.
+#[derive(Debug, Default)]
+pub(super) struct CatalogSink {
+    names: Vec<(u64, usize, Option<String>)>,
+    unresolved: Vec<u64>,
+    all_unresolved: bool,
+}
+
+/// Runs `f` with a fresh catalog sink on this thread and returns what the
+/// rosters `f` drives on this thread captured. The sink is removed on every
+/// exit, unwinding included.
+pub(super) fn with_catalog_sink<T>(f: impl FnOnce() -> T) -> (T, CatalogSink) {
+    struct Remove;
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            CATALOG_SINK.with(|sink| sink.borrow_mut().take());
+        }
+    }
+    CATALOG_SINK.with(|sink| *sink.borrow_mut() = Some(CatalogSink::default()));
+    let remove = Remove;
+    let value = f();
+    let sink = CATALOG_SINK
+        .with(|sink| sink.borrow_mut().take())
+        .unwrap_or_default();
+    drop(remove);
+    (value, sink)
+}
+
+fn catalog_note(hash: u64, row: usize, name: &str) {
+    CATALOG_SINK.with(|sink| {
+        if let Some(sink) = sink.borrow_mut().as_mut() {
+            let kept = (name.len() <= MAX_CATALOG_NAME_CHARS * 4).then(|| name.to_owned());
+            sink.names.push((hash, row, kept));
+        }
+    });
+}
+
+/// Whether a catalog replay is capturing on this thread (never during a
+/// scan).
+fn catalog_active() -> bool {
+    CATALOG_SINK.with(|sink| sink.borrow().is_some())
+}
+
+fn catalog_all_unresolved() {
+    CATALOG_SINK.with(|sink| {
+        if let Some(sink) = sink.borrow_mut().as_mut() {
+            sink.all_unresolved = true;
+        }
+    });
+}
+
+fn catalog_unresolved(hash: u64) {
+    CATALOG_SINK.with(|sink| {
+        if let Some(sink) = sink.borrow_mut().as_mut() {
+            sink.unresolved.push(hash);
+        }
+    });
+}
+
+fn catalog_remove(hash: u64) {
+    CATALOG_SINK.with(|sink| {
+        if let Some(sink) = sink.borrow_mut().as_mut() {
+            sink.names.retain(|(entry, _, _)| *entry != hash);
+        }
+    });
+}
+
+/// One roster row's catalog list: the row's label and its opening deferred
+/// full names, distinct and in byte order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogList {
+    pub(crate) server_name: String,
+    pub(crate) tool_names: Vec<String>,
+    pub(crate) deferred_chars: u64,
+}
+
+/// Why a row's names are not a catalog list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogSkip {
+    /// The names disagree with the row's `deferred_count`/`deferred_chars`.
+    Mismatch,
+    /// The row's label is not a readable start-row label.
+    Unnamed,
+    /// A name fails the label rules; the whole list is withheld.
+    Withheld,
+    /// A name the opening request also listed in full, in a shape that went
+    /// unmeasured: it may not have been deferred.
+    Unresolved,
+}
+
+/// Longest catalog server label, in characters.
+const MAX_CATALOG_LABEL_CHARS: usize = MAX_LABEL_CHARS;
+/// Longest full tool name the receiver stores, in characters.
+const MAX_CATALOG_NAME_CHARS: usize = 512;
+
+fn catalog_server_named(label: &str) -> bool {
+    label.chars().count() <= MAX_CATALOG_LABEL_CHARS
+        && !label.contains(['/', '\\'])
+        && is_named(label)
+}
+
+/// The receiver's full-name rule: at most 512 characters, with a readable
+/// tool segment.
+fn catalog_name_named(name: &str) -> bool {
+    name.chars().count() <= MAX_CATALOG_NAME_CHARS
+        && split_mcp_name(name).is_some_and(|(_, tool)| is_named(tool))
+}
+
 fn add_to(value: &mut Option<u64>, n: u64) {
     let sum = value.get_or_insert(0);
     *sum = sum.saturating_add(n);
@@ -453,6 +576,7 @@ impl McpRoster {
         if opening {
             add_to(&mut metrics.deferred_count, 1);
             add_to(&mut metrics.deferred_chars, units(name));
+            catalog_note(hash, index, name);
         } else {
             add_to(&mut metrics.late_count, 1);
         }
@@ -509,9 +633,21 @@ impl McpRoster {
     }
 
     pub(super) fn finish_shape(&mut self, measured: bool) {
-        let Some(staged) = self.staged.take().filter(|_| measured) else {
+        let Some(staged) = self.staged.take() else {
             return;
         };
+        if !measured {
+            // The counts keep these names; the catalog withholds their rows.
+            if catalog_active() {
+                if staged.names_saturated || staged.servers_over > 0 {
+                    catalog_all_unresolved();
+                }
+                for entry in &staged.names {
+                    catalog_unresolved(entry.hash);
+                }
+            }
+            return;
+        }
         if staged.names_saturated {
             self.saturate();
         }
@@ -546,6 +682,7 @@ impl McpRoster {
                         if let Some(chars) = &mut metrics.deferred_chars {
                             *chars = chars.saturating_sub(entry.chars);
                         }
+                        catalog_remove(entry.hash);
                     }
                 }
                 Err(i) if self.hashes.len() < MAX_HASHES => self.hashes.insert(i, entry.hash),
@@ -820,6 +957,63 @@ impl McpRoster {
         for row in &mut self.rows.rows {
             row.metrics.deferred_tokens = None;
         }
+    }
+
+    /// The catalog lists `sink` captured, by row in row order; `None` when the
+    /// roster saturated (no row's count is exact). Each list is checked
+    /// against its row's `deferred_count` and `deferred_chars`.
+    pub(super) fn catalog_lists(
+        &self,
+        sink: CatalogSink,
+    ) -> Option<Vec<Result<CatalogList, CatalogSkip>>> {
+        if self.names_saturated {
+            return None;
+        }
+        let mut by_row: BTreeMap<usize, Vec<(u64, Option<String>)>> = BTreeMap::new();
+        for (hash, row, name) in sink.names {
+            by_row.entry(row).or_default().push((hash, name));
+        }
+        Some(
+            by_row
+                .into_iter()
+                .map(|(row, names)| {
+                    if sink.all_unresolved
+                        || names.iter().any(|(hash, _)| sink.unresolved.contains(hash))
+                    {
+                        return Err(CatalogSkip::Unresolved);
+                    }
+                    let mut tool_names = names
+                        .into_iter()
+                        .map(|(_, name)| name)
+                        .collect::<Option<Vec<String>>>()
+                        .ok_or(CatalogSkip::Withheld)?;
+                    tool_names.sort_unstable();
+                    tool_names.dedup();
+                    let row = self.rows.rows.get(row).ok_or(CatalogSkip::Mismatch)?;
+                    let deferred_chars = tool_names
+                        .iter()
+                        .map(String::as_str)
+                        .map(units)
+                        .fold(0u64, u64::saturating_add);
+                    if row.metrics.deferred_count != Some(tool_names.len() as u64)
+                        || row.metrics.deferred_chars != Some(deferred_chars)
+                    {
+                        return Err(CatalogSkip::Mismatch);
+                    }
+                    if !catalog_server_named(&row.name) {
+                        return Err(CatalogSkip::Unnamed);
+                    }
+                    if !tool_names.iter().all(|name| catalog_name_named(name)) {
+                        return Err(CatalogSkip::Withheld);
+                    }
+                    Ok(CatalogList {
+                        server_name: row.name.clone(),
+                        tool_names,
+                        deferred_chars,
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// The local rows, and whether they differ from the stored fact this

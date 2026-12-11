@@ -412,6 +412,28 @@ tokens those tool definitions add to every session. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
+MCP tool names at session start: while Readable labels and MCP inventory
+harvesting are on and the Ottto server accepts them, when the daemon starts and
+then every six hours it uploads each new list of MCP tool names that a Claude
+Code session on this Mac deferred when it started (the server name and its tool
+names, no descriptions or schemas), never tied to a session, with the time the
+list was first seen. It reads them from Claude Code's own transcripts at send
+time, only for sessions that started after both settings were seen on since the
+daemon last started. It reads each session's start once, up to the first
+assistant record it can recognise as that session's own (a session whose start
+it cannot read cleanly sends nothing) plus at most one read buffer, and once
+more only if the Ottto server resets its list store. A list goes once per server answer: a list whose answer
+was lost may be sent again, and the server keeps one copy. Locally it keeps only
+fingerprints of the lists the server accepted or refused. Turning either setting
+off deletes the accepted ones and keeps the refused ones, so a refused list is
+not offered again over the same connection while the server's list store is
+unchanged; forgetting this Mac, or connecting it to another account or server,
+clears them. Pausing Claude on this Mac stops it at once, after any upload
+already under way. Turning either setting off stops it at the daemon's next
+check of the server's settings (usually within about five minutes; a long scan
+or a backoff after errors can delay it); a setting turned off and on again
+between two checks is not noticed.
+
 Claude Code context read: while Claude is on for this Mac and unless the server
 has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
 expiry) the daemon runs `claude -p /context --no-session-persistence
@@ -523,7 +545,8 @@ With Readable labels off:
   hidden name. Agent roles outside the providers' built-in set are sent as
   `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
-  input schemas) is not collected, so no MCP server is started for it.
+  input schemas) is not collected, so no MCP server is started for it. Lists
+  of MCP tool names at session start are not uploaded either.
 
 Workspace and repository path hashes still upload: they are the identity keys that
 group a user's sessions, and an unchanged path always gives the same hash.
@@ -551,8 +574,9 @@ Pause in the Ottto app stops that source on this Mac before it saves the pause t
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.
 
-**Forget installation** clears the installation identity and credentials only; all
-collected local data stays.
+**Forget installation** clears the installation identity and credentials, and
+deletes the fingerprints of MCP tool-name lists; all other collected local data
+stays.
 
 **Uninstall** (`ottto uninstall --confirm`) deletes the local state, after an
 optional `--backup-state` export of receipts and first-sweep progress. None of these
