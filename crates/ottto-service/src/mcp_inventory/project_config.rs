@@ -6,8 +6,8 @@
 //! with the count: never a path or any content.
 
 use crate::snapshots::{
-    read_bounded_settings_file, read_claude_settings_document, ClaudeSettingsDocument,
-    MAX_CLAUDE_SETTINGS_FILE_BYTES,
+    parse_claude_settings_bytes, read_bounded_settings_file, ClaudeSettingsDocument,
+    SettingsFileRefusal,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -26,49 +26,43 @@ pub(super) fn load(path: &Path) -> Option<Value> {
     }
 }
 
-/// Read a project config file, counting a refusal. A path under a parent that
-/// is not a folder (a `.claude` file) reads as `Missing`.
+/// Read a project config file. A refusal is counted from the read's own
+/// outcome and reads as `Failed`; a path under a parent that is not a folder
+/// (a `.claude` file) reads as `Missing`.
 pub(super) fn read(path: &Path) -> ClaudeSettingsDocument {
-    match read_claude_settings_document(path) {
-        ClaudeSettingsDocument::Failed if refused(path).is_none() => {
-            ClaudeSettingsDocument::Missing
-        }
-        outcome => outcome,
+    match bytes(path) {
+        Ok(bytes) => parse_claude_settings_bytes(&bytes),
+        Err(true) => ClaudeSettingsDocument::Failed,
+        Err(false) => ClaudeSettingsDocument::Missing,
     }
 }
 
 /// The text of a plugin's MCP file; empty when absent, refused or not UTF-8,
 /// which declares nothing.
 pub(super) fn text(path: &Path) -> String {
-    let bytes = read_bounded_settings_file(path).unwrap_or_else(|outcome| {
-        if matches!(outcome, ClaudeSettingsDocument::Failed) {
-            refused(path);
-        }
-        Vec::new()
-    });
-    String::from_utf8(bytes).unwrap_or_default()
+    String::from_utf8(bytes(path).unwrap_or_default()).unwrap_or_default()
 }
 
-/// Why the bounded reader refused `path`, counted; `None` when the path does
-/// not exist or a parent is not a folder. One `stat`, on refusal only.
-pub(super) fn refused(path: &Path) -> Option<&'static str> {
-    let index = match std::fs::metadata(path) {
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return None;
+/// The bounded bytes of `path`; `Err(true)` when refused (counted),
+/// `Err(false)` when absent or under a parent that is not a folder.
+fn bytes(path: &Path) -> Result<Vec<u8>, bool> {
+    read_bounded_settings_file(path).map_err(|refusal| match refusal {
+        None | Some(SettingsFileRefusal::ParentNotFolder) => false,
+        Some(refusal) => {
+            count(refusal);
+            true
         }
-        Err(_) => 2,
-        Ok(metadata) if !metadata.is_file() => 1,
-        Ok(metadata) if metadata.len() > MAX_CLAUDE_SETTINGS_FILE_BYTES => 0,
-        // Changed or failed between the reader's checks and its read.
-        Ok(_) => 2,
+    })
+}
+
+/// Count one refusal under its logged reason.
+fn count(refusal: SettingsFileRefusal) {
+    let index = match refusal {
+        SettingsFileRefusal::Oversized => 0,
+        SettingsFileRefusal::NotRegular => 1,
+        SettingsFileRefusal::Io | SettingsFileRefusal::ParentNotFolder => 2,
     };
     REFUSED[index].fetch_add(1, Ordering::Relaxed);
-    Some(REASONS[index])
 }
 
 /// Log one line per reason refused since the last call, then reset.

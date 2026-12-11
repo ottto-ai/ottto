@@ -318,11 +318,27 @@ fn capped_entries(
 }
 
 /// Tracked nested AGENTS.md paths in bytewise order, from the index only (no
-/// untracked walk). `None` when git failed, timed out or over-produced.
+/// untracked walk). `None` when git failed, timed out or over-produced, or the
+/// repository is a partial clone: reading its index can fetch a missing
+/// object, and some git versions can run a repository-configured helper to do
+/// it. Reading config runs nothing.
 fn nested_agents_paths(
     toplevel: &Path,
     reasons: &mut BTreeSet<PartialReason>,
 ) -> Option<BTreeSet<String>> {
+    let promisor = crate::context_footprint::git_stdout_capped(
+        toplevel,
+        &[
+            "config",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ],
+        LS_FILES_MAX_BYTES,
+    );
+    // Exit 1: no such setting. Set, or any other outcome: no index read.
+    if promisor != Err(crate::context_footprint::GitOutputError::Exit(1)) {
+        return None;
+    }
     let output = crate::context_footprint::git_stdout_capped(
         toplevel,
         &["ls-files", "-z", "--", "AGENTS.md", ":(glob)**/AGENTS.md"],
@@ -647,6 +663,34 @@ mod tests {
         );
         for dir in [plain, repo] {
             fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A partial clone's index is never read (it could fetch a missing
+    /// object): root files are kept and the list is partial, as for a git
+    /// failure.
+    #[test]
+    fn partial_clone_skips_the_index_read() {
+        let mode = ClaudeInstructionMode::OrAgentsMd;
+        let none = BTreeSet::new();
+        for (name, key, value) in [
+            ("partial-clone", "extensions.partialClone", "origin"),
+            ("promisor-remote", "remote.origin.promisor", "true"),
+        ] {
+            let repo = fixture_repo(name, 10);
+            git(&repo, &["config", key, value]);
+            let block =
+                build_instruction_inventory(&repo, &none, mode, InventoryPaths::Collect).unwrap();
+            assert_eq!(block.files.partial_reasons, vec![PartialReason::GitFailed]);
+            assert!(!block.files.complete);
+            let paths: Vec<&str> = block
+                .files
+                .entries
+                .iter()
+                .map(|entry| entry.relative_path.as_str())
+                .collect();
+            assert!(paths.contains(&"AGENTS.md"), "{paths:?}");
+            assert!(!paths.contains(&"backend/AGENTS.md"), "{paths:?}");
         }
     }
 

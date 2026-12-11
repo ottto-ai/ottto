@@ -138,11 +138,15 @@ fn project_settings_cap_is_exactly_one_mebibyte() {
     ));
 }
 
-/// Every refused project config file has a logged reason and never a path;
-/// a path that cannot exist is not a refusal.
+/// The reader names why it refused a path, and the MCP policy uses that
+/// same outcome: a refusal reads as `Failed` (counted for the log), while a
+/// missing path or one under a `.claude` file reads as `Missing`.
 #[test]
 fn refused_project_config_names_its_reason() {
-    use super::super::project_config::refused;
+    use super::super::project_config::read;
+    use crate::snapshots::{
+        read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileRefusal,
+    };
 
     let dir = ScratchDir::new("ottto-mcp-config-refused");
     let oversized = dir.join("oversized.json");
@@ -153,12 +157,26 @@ fn refused_project_config_names_its_reason() {
         .status()
         .expect("run mkfifo");
     assert!(status.success());
-    let dotfile = dir.join(".claude");
-    fs::write(&dotfile, "").expect("write .claude file");
+    let under_file = dir.join(".claude").join("settings.json");
+    fs::write(dir.join(".claude"), "").expect("write .claude file");
+    let missing = dir.join("missing.json");
 
-    assert_eq!(refused(&oversized), Some("oversized"));
-    assert_eq!(refused(&pipe), Some("not_regular"));
-    assert_eq!(refused(&dir), Some("not_regular"));
-    assert_eq!(refused(&dir.join("missing.json")), None);
-    assert_eq!(refused(&dotfile.join("settings.json")), None);
+    let refusal = |path: &Path| read_bounded_settings_file(path).err();
+    assert_eq!(
+        refusal(&oversized),
+        Some(Some(SettingsFileRefusal::Oversized))
+    );
+    assert_eq!(refusal(&pipe), Some(Some(SettingsFileRefusal::NotRegular)));
+    assert_eq!(refusal(&dir), Some(Some(SettingsFileRefusal::NotRegular)));
+    assert_eq!(
+        refusal(&under_file),
+        Some(Some(SettingsFileRefusal::ParentNotFolder))
+    );
+    assert_eq!(refusal(&missing), Some(None));
+    for path in [&oversized, &pipe] {
+        assert!(matches!(read(path), ClaudeSettingsDocument::Failed));
+    }
+    for path in [&under_file, &missing] {
+        assert!(matches!(read(path), ClaudeSettingsDocument::Missing));
+    }
 }
