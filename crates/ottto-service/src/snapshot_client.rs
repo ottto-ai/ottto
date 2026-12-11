@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod relay_inventory_uploads;
+
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_SESSION_ACCOUNT_VERSION: u64 = 7;
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_EXCLUSIVE_SESSION_ACCOUNT_VERSION: u64 = 8;
 
@@ -2921,32 +2923,6 @@ impl SnapshotApiClient {
                 .send_json(request),
         );
         relay_token_upload_response(sent, "context footprint")
-    }
-
-    /// Upload one `agent_memory_inventory.v1` body (Claude relay token).
-    /// `body` is the already encoded JSON request (the collector sizes and
-    /// digests it once).
-    pub fn upload_agent_memory_inventory(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
-        let sent = relay_sent(
-            relay_token,
-            self.relay_token_post("/api/v1/agent-memory/inventory", relay_token)
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-        );
-        relay_token_upload_response(sent, "memory inventory")
-    }
-
-    /// Upload one `scheduled_task_inventory.v1` body (Claude relay token),
-    /// already encoded. No status is a shed: a refusal or throttle never
-    /// defers the Claude source's snapshot uploads.
-    pub fn upload_scheduled_task_inventory(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
-        let sent = relay_sent(
-            relay_token,
-            self.relay_token_post("/api/v1/scheduled-tasks/inventory", relay_token)
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-        );
-        relay_token_upload_response(sent, "scheduled task list")
     }
 
     /// A POST with the source-scoped relay token; see
