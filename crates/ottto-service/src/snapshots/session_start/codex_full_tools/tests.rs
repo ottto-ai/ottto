@@ -157,7 +157,8 @@ struct CapturedNamespaceVector<'a> {
     tokens: u64,
 }
 
-const CAPTURED_NAMESPACE_VECTORS: &str = include_str!("fixtures/codex-0.172-namespaces.json");
+const CAPTURED_NAMESPACE_VECTORS: &str =
+    include_str!("../tests/fixtures/codex-0.172-namespaces.json");
 
 #[test]
 fn calibrated_namespace_sections_match_their_rendered_text_and_counts() {

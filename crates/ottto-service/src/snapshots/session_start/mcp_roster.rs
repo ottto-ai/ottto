@@ -1577,9 +1577,10 @@ mod tests {
     /// [format] Mirror the receiver's row-level full-token admission cases.
     #[test]
     fn full_token_wire_values_fit_the_receiver_contract() {
-        let cases: Value =
-            serde_json::from_str(include_str!("fixtures/mcp-start-full-tokens-receiver.json"))
-                .unwrap();
+        let cases: Value = serde_json::from_str(include_str!(
+            "tests/fixtures/mcp-start-full-tokens-receiver.json"
+        ))
+        .unwrap();
         for case in cases.as_array().unwrap() {
             let mut metrics = Metrics {
                 full_count: case["full_count"].as_u64(),
