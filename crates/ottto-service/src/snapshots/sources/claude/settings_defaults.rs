@@ -3,7 +3,8 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Defensive size ceiling for a Claude Code settings file. Real settings files
@@ -359,12 +360,23 @@ pub(crate) enum ClaudeSettingsDocument {
 
 /// Read line-by-line to satisfy the streaming guard (no whole-file reads in this
 /// module); settings files are small, so the accumulated string is fine.
+///
+/// Only a regular file up to the size cap is read. The opened file is checked
+/// again and the read itself is capped, so a path swapped for a pipe or device
+/// after the first check, or a file that grows, cannot block or exhaust it.
 pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocument {
-    let opened = fs::metadata(path).and_then(|metadata| {
+    let bounded = |metadata: fs::Metadata| {
         if !metadata.is_file() || metadata.len() > MAX_CLAUDE_SETTINGS_FILE_BYTES {
             return Err(std::io::Error::other("not a bounded settings file"));
         }
-        File::open(path)
+        Ok(())
+    };
+    let opened = fs::metadata(path).and_then(bounded).and_then(|()| {
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        file.metadata().and_then(bounded).map(|()| file)
     });
     let file = match opened {
         Ok(file) => file,
@@ -374,12 +386,16 @@ pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocume
         Err(_) => return ClaudeSettingsDocument::Failed,
     };
     let mut raw = String::new();
-    for line in BufReader::new(file).lines() {
+    let mut reader = BufReader::new(file.take(MAX_CLAUDE_SETTINGS_FILE_BYTES + 1));
+    for line in reader.by_ref().lines() {
         let Ok(line) = line else {
             return ClaudeSettingsDocument::Failed;
         };
         raw.push_str(line.as_str());
         raw.push('\n');
+    }
+    if reader.into_inner().limit() == 0 {
+        return ClaudeSettingsDocument::Failed;
     }
     match serde_json::from_str::<Value>(&raw) {
         Ok(document) => ClaudeSettingsDocument::Parsed(document),

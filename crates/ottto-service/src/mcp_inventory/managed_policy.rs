@@ -29,9 +29,10 @@
 //! it never enables a server. Nothing here is logged.
 
 use super::{
-    claude_project_settings, get_disabled_servers, load_json, load_project_json, ConfiguredServer,
-    ServerSource, Transport,
+    claude_project_settings, get_disabled_servers, load_json, ConfiguredServer, ServerSource,
+    Transport,
 };
+use crate::snapshots::{read_claude_settings_document, ClaudeSettingsDocument};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -302,12 +303,18 @@ impl ClaudeMcpPolicy {
         if rejected(&self.project_disabled) {
             return true;
         }
-        for settings in project
+        for path in project
             .map(|dir| claude_project_settings(dir))
             .unwrap_or_default()
-            .iter()
-            .filter_map(|path| load_project_json(path))
         {
+            // A project settings file that is present but cannot be read (not
+            // a regular file, oversized or malformed) may hold a veto: the
+            // server is not started.
+            let settings = match read_claude_settings_document(&path) {
+                ClaudeSettingsDocument::Parsed(settings) => settings,
+                ClaudeSettingsDocument::Missing => continue,
+                ClaudeSettingsDocument::Failed => return true,
+            };
             let denied = rules(&settings, "deniedMcpServers").unwrap_or_default();
             if rejected(&get_disabled_servers(&settings)) || denies(&denied) {
                 return true;
