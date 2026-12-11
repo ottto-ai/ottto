@@ -8,15 +8,23 @@ pub(in crate::snapshots) mod tests;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+use super::claude::ClaudePrepare;
+use super::SelectionMetadata;
+use crate::codex_prelude_footprint::CodexPreludeFeed;
+use crate::context_footprint::CwdProjection;
+use crate::snapshots::sampled_scan::SharedCache;
 use crate::snapshots::scan::json_fields::{string_at, string_eq_at, u64_at};
 use crate::snapshots::scan_index::file_set_digest::update_length_prefixed;
 use crate::snapshots::{
     bounded_rfc3339_millis, normalize_title, pi_prompt_content, pi_selector_from_custom,
-    pi_selector_from_usage_message, usage_object_has_numeric_field, SelectorCapture,
-    SnapshotAccumulator, UsageCosts, UsageTotals, PI_COST_FIELD_CEILING_PICOS,
+    pi_selector_from_usage_message, usage_object_has_numeric_field, OwnedSourceScan, ScanIndex,
+    SelectorCapture, SnapshotAccumulator, UsageCosts, UsageTotals, PI_COST_FIELD_CEILING_PICOS,
 };
+use crate::transcript_acquisition::Scope;
 
 pub(in crate::snapshots) fn apply_pi_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
     // Count per observed usage line, before response deduplication and timestamp
@@ -811,6 +819,28 @@ crate::heap_layout_bound::fields!(PiFork; header_nanos);
 
 /// The Pi source: a marker type, never a value.
 pub(in crate::snapshots) enum Pi {}
+
+impl Pi {
+    pub(in crate::snapshots) const CLAUDE_PREPARE: Option<ClaudePrepare> = None;
+
+    pub(in crate::snapshots) fn selection_metadata(
+        _roots: &[PathBuf],
+        _index: &mut ScanIndex,
+        _collected_at: &str,
+        _carry_cache: Option<(&SharedCache, &Scope)>,
+    ) -> SelectionMetadata {
+        SelectionMetadata::default()
+    }
+
+    pub(in crate::snapshots) fn attach_observer(
+        scan: OwnedSourceScan,
+        _cwds: &Arc<CwdProjection>,
+        _preludes: &Arc<CodexPreludeFeed>,
+        _roots: &[PathBuf],
+    ) -> OwnedSourceScan {
+        scan
+    }
+}
 
 mod native_lines {
     use super::Pi;

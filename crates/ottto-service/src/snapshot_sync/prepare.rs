@@ -249,7 +249,7 @@ pub(super) fn note_claude_index_rebuild_for_destination(
     index_path: &Path,
     support_dir: &Path,
 ) {
-    if source == SnapshotSource::ClaudeCode
+    if source.claude_prepare().is_some()
         && loaded_fresh
         && claude_destination_history_here(
             backfill_state,
@@ -288,7 +288,7 @@ pub(super) fn note_claude_history_cutoff_for_cycle(
     backfill_state: &crate::backfill::BackfillState,
     entries_lost: bool,
 ) {
-    if source != SnapshotSource::ClaudeCode {
+    if source.claude_prepare().is_none() {
         return;
     }
     index.note_claude_history_cutoff(
@@ -918,7 +918,8 @@ pub(super) fn prepare_sync_source_inner(
     if let Some(encoded_key) = encoded_attribution_key.as_mut() {
         encoded_key.zeroize();
     }
-    if source == SnapshotSource::ClaudeCode {
+    let mode = source.claude_prepare();
+    if mode.is_some() {
         // A key change is scrubbed where a stored reduction loads
         // (`tail_source::load`): every parse, cursor and count stays, so a
         // server hint never causes a re-read.
@@ -939,9 +940,8 @@ pub(super) fn prepare_sync_source_inner(
         cache_observations_enabled,
     );
     let base_upload_context = upload_context.clone();
-    let claude = source == SnapshotSource::ClaudeCode;
     // Context adoption invalidates stale pending pages on capability downgrade.
-    let upload_context = resumed_prefix_upload_context(upload_context, claude);
+    let upload_context = resumed_prefix_upload_context(upload_context, mode.is_some());
     let destination_index_path = snapshot_destination_scoped_index_path(
         &snapshot_index_path(support_dir, source),
         &upload_destination_namespace,
@@ -971,7 +971,7 @@ pub(super) fn prepare_sync_source_inner(
             scan_started_at = anchor;
         }
     }
-    if source == SnapshotSource::ClaudeCode {
+    if mode.is_some() {
         daemon.transcript_cache.bind_withheld(&mut index);
     }
     // Every save of this pass, the recovery's first, reconciles copy
@@ -986,7 +986,7 @@ pub(super) fn prepare_sync_source_inner(
     upload_progress.configure_ack_capacity(&index);
     // Absent, quarantined or undecodable: every file would come back new. The
     // load origin decides it; an empty saved index counts too.
-    let claude_index_loaded_fresh = load_origin.is_fresh(&index);
+    let index_loaded_fresh = load_origin.is_fresh(&index);
     if index_path.exists()
         && upload_progress.prune_pending_cache_head_orphans_from_loaded_index(&index)
     {
@@ -995,7 +995,7 @@ pub(super) fn prepare_sync_source_inner(
     // One serialization feeds both input digests: the traversal contract
     // (Claude) and the per-item proof's input record (every source).
     let policy_bytes = serde_json::to_vec(&upload_policy).expect("upload policy is serializable");
-    if claude {
+    if mode.is_some() {
         claude_contract::prepare_context(
             &policy_bytes,
             checkpoint_namespace.as_deref(),
@@ -1004,16 +1004,16 @@ pub(super) fn prepare_sync_source_inner(
     }
     continuation::observe(source, &upload_context, upload_policy);
     activate_source_upload_context(source, upload_context, &mut index, &mut upload_progress);
-    index.set_copy_prefix_base_upload_context(claude.then_some(base_upload_context));
+    index.set_copy_prefix_base_upload_context(mode.map(|_| base_upload_context));
     index.note_upload_context_inputs(crate::snapshots::UploadContextInputs::new(
         &policy_bytes,
         checkpoint_namespace.as_deref(),
         cache_observations_enabled,
-        claude,
+        mode.is_some(),
     ));
     // Read before this cycle's replay claims a generation in the upload
     // ledger: only a generation an earlier cycle left there is evidence.
-    let prior_claude_history = (source == SnapshotSource::ClaudeCode).then(|| {
+    let prior_claude_history = mode.map(|_| {
         claude_prior_history(
             &backfill_state,
             &upload_destination_namespace,
@@ -1024,7 +1024,7 @@ pub(super) fn prepare_sync_source_inner(
     });
     note_claude_index_rebuild_for_destination(
         source,
-        claude_index_loaded_fresh,
+        index_loaded_fresh,
         &backfill_state,
         &upload_destination_namespace,
         &upload_progress,
@@ -1033,7 +1033,7 @@ pub(super) fn prepare_sync_source_inner(
     );
     crate::local_resource_diagnostics::change_reason::index_loaded(
         source.api_slug(),
-        claude_index_loaded_fresh,
+        index_loaded_fresh,
         prior_claude_history,
     );
     let replay_generation = cycle_replay_generation(source, &upload_destination_namespace);
@@ -1103,42 +1103,29 @@ pub(super) fn prepare_sync_source_inner(
             source,
             prior_history,
             &backfill_state,
-            claude_index_loaded_fresh || replay_dropped_entries,
+            index_loaded_fresh || replay_dropped_entries,
         );
     }
     // The committed state, before the scan advances it. A partial commit needs
     // both: which entries this scan produced, and which ones the server was
     // already known to hold.
     index.activate_effective_upload_body_witness_revision(cycle_body_witness_revision(source));
-    if source == SnapshotSource::ClaudeCode {
-        index.adopt_effective_upload_body_witness_revision_monotonically();
-        index.load_claude_reemission_exclusions(support_dir);
-        crate::snapshots::claude_request_money::e2::apply_money_rules(&mut index);
-        // Observe the always-on contract BEFORE the committed baseline, so an
-        // unaccepted/shed page keeps it and its latch. It re-owes no history.
-        index.observe_claude_request_identity_contract(true);
+    if let Some(mode) = mode {
+        mode.apply_witness_rules(&mut index, support_dir);
     }
     let scan_window_days = scan_request_window_days(
         receipt_window_days,
         backfill_pending || admission_reoffer_pending,
     );
-    let copy_prefix_scope = if source == SnapshotSource::ClaudeCode {
-        match crate::snapshots::claude_copy_prefix_reread::prepare(
+    let copy_prefix_scope = mode.map_or_else(Vec::new, |mode| {
+        mode.copy_priority(
             &mut index,
             support_dir,
             &roots,
             &scan_started_at,
             scan_window_days,
-        ) {
-            Ok(paths) => paths,
-            Err(_) => {
-                eprintln!("local Claude copy-prefix re-read: request_refused=1");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
+        )
+    });
     // Before the scanner and its committed baseline: identity-503 custody
     // decides whether that cause still holds this walk unsettled.
     index.reconcile_isolated_503(&mut upload_progress.identity_503_pending);
@@ -1204,7 +1191,7 @@ pub(super) fn prepare_sync_source_inner(
         Some("backfill")
     } else if admission_reoffer_pending {
         Some("reoffer")
-    } else if claude_index_loaded_fresh {
+    } else if index_loaded_fresh {
         Some("fresh_index")
     } else if !copy_prefix_scope.is_empty() {
         Some("copy_prefix")
@@ -1229,14 +1216,14 @@ pub(super) fn prepare_sync_source_inner(
         }),
         now,
     );
-    let mut scan = crate::snapshots::OwnedSourceScan::new_with_recovery_priority(
+    let scan = crate::snapshots::OwnedSourceScan::new_with_recovery_priority(
         source,
         &roots,
         index,
         &scan_started_at,
         scan_window_days,
         MAX_BACKFILL_FILES_PER_SOURCE,
-        (source == SnapshotSource::ClaudeCode).then_some(support_dir),
+        mode.map(|_| support_dir),
         &watcher_hints.paths,
         watcher_hints.overflowed,
         &mut watcher_hints.list_all,
@@ -1251,15 +1238,11 @@ pub(super) fn prepare_sync_source_inner(
     // A walk already running keeps the request: the first pass after it lists.
     crate::snapshot_watcher::defer_listing(source, watcher_hints.list_all);
     scan.rehome_withheld_baseline(&mut committed_index)?;
-    if source == SnapshotSource::ClaudeCode {
-        scan = scan.with_line_observer("footprint", daemon.footprint_cwds.observer());
-    } else if source == SnapshotSource::Codex {
-        scan = scan.with_line_observer("codex_prelude", daemon.codex_preludes.observer(&roots));
-    }
+    let scan = scan.attach_prepare_observer(&daemon.footprint_cwds, &daemon.codex_preludes, &roots);
     Ok(Some(SourcePreparation {
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),
-        claude_scan_roots: (source == SnapshotSource::ClaudeCode).then_some(roots),
+        claude_scan_roots: mode.map(|_| roots),
         account_witness,
         scan_started_at,
         activity_hint,

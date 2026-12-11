@@ -187,6 +187,29 @@ impl OwnedSourceScan {
         &self.index
     }
 
+    /// Fields of an ordinary frame before its first step. Paths are relative
+    /// to the fixture's home or support directory.
+    pub(crate) fn prepare_metadata_for_test(&self, roots: &[PathBuf]) -> Value {
+        let label = |path: &PathBuf| relative(&path.to_string_lossy(), roots);
+        let claude = &self.claude_title_metadata;
+        let codex = &self.codex_title_metadata;
+        json!({
+            "window": self.backfill_window_days,
+            "capture": self.claude_request_identity_capture,
+            "effort_dir": self.claude_effort_support_dir.as_ref().map(label),
+            "desktop_titles": claude.titles.keys().collect::<Vec<_>>(),
+            "desktop_sidecar_incomplete": claude.sidecar_census_incomplete,
+            "desktop_identity_incomplete": claude.original_identity_census_incomplete,
+            "root_sidecars": codex.root_sidecars.keys().map(label).collect::<Vec<_>>(),
+            "created": codex.state_created_threads,
+            "state_threads": codex.state_threads.keys().collect::<Vec<_>>(),
+            "failed_homes": codex.created_thread_census_failed_homes.iter().map(label).collect::<Vec<_>>(),
+            "scoped": codex.created_thread_scoped.iter().map(|(id,path)| (id,label(path))).collect::<BTreeMap<_,_>>(),
+            "codex_sidecar_incomplete": codex.sidecar_census_incomplete,
+            "codex_state_incomplete": codex.state_census_incomplete,
+        })
+    }
+
     pub(crate) fn trace_projection(&self) -> Value {
         json!({
             "active_key": self.active_file.as_ref()
@@ -325,6 +348,39 @@ impl ScanIndex {
         json!({"holds":holds,"owed":owed,"pending":pending,"debt":debt,
             "copy_wait":copy_wait,
             "content_twins":self.claude_request_census.records().filter(|(_, r)| r.is_twin()).count()})
+    }
+
+    pub(crate) fn prepare_context_for_test(&self) -> Value {
+        json!({
+            "effective": self.active_upload_context_fingerprint,
+            "copy_base": self.copy_prefix_base_upload_context,
+            "witness": self.active_quarantine_witness,
+            "revision": self.active_effective_upload_body_witness_revision,
+            "monotone": self.active_effective_upload_body_witness_revision_monotone,
+            "identity_contract": self.claude_request_identity_contract,
+        })
+    }
+
+    pub(crate) fn prepare_times_for_test(&self, working: &Self) -> Value {
+        fn compared<T: PartialEq>(committed: Option<T>, working: Option<T>) -> Value {
+            json!({"committed_present":committed.is_some(), "working_present":working.is_some(),
+                "equal":committed == working})
+        }
+        json!({
+            "history_cutoff":compared(self.claude_history_cutoff_unix_seconds,
+                working.claude_history_cutoff_unix_seconds),
+            "desktop_retry":compared(self.claude_desktop_store_retry_not_before_unix_seconds,
+                working.claude_desktop_store_retry_not_before_unix_seconds),
+            "traversal_end":compared(self.traversal.as_ref().map(|t| &t.census_window_end),
+                working.traversal.as_ref().map(|t| &t.census_window_end)),
+        })
+    }
+
+    pub(crate) fn prepare_history_for_test(&self) -> (bool, Option<u64>) {
+        (
+            self.claude_history_gate_loaded,
+            self.claude_history_cutoff_unix_seconds,
+        )
     }
 
     /// The armed refusal cooldowns: (fingerprint, body witness, input change only).

@@ -2,6 +2,15 @@
 //! desktop session titles, subagent identity, agent metadata and the
 //! usage-field readers of one transcript record.
 
+use super::SelectionMetadata;
+use crate::codex_prelude_footprint::CodexPreludeFeed;
+use crate::context_footprint::CwdProjection;
+use crate::snapshots::sampled_scan::SharedCache;
+use crate::snapshots::{ClaudeTitleMetadata, CodexTitleMetadata, OwnedSourceScan, ScanIndex};
+use crate::transcript_acquisition::Scope;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 pub(in crate::snapshots) mod account;
 pub(in crate::snapshots) mod census;
 pub(crate) mod context_file_birth;
@@ -18,6 +27,98 @@ pub(in crate::snapshots) mod tests;
 
 /// The Claude Code source: a marker type, never a value.
 pub(in crate::snapshots) enum Claude {}
+
+/// Only Claude prepare applies the witness and copy-prefix rules.
+#[derive(Clone, Copy)]
+pub(crate) struct ClaudePrepare(());
+
+impl ClaudePrepare {
+    pub(crate) fn apply_witness_rules(self, index: &mut ScanIndex, support_dir: &Path) {
+        index.adopt_effective_upload_body_witness_revision_monotonically();
+        index.load_claude_reemission_exclusions(support_dir);
+        crate::snapshots::claude_request_money::e2::apply_money_rules(index);
+        // Observe the always-on contract BEFORE the committed baseline, so an
+        // unaccepted/shed page keeps it and its latch. It re-owes no history.
+        index.observe_claude_request_identity_contract(true);
+    }
+
+    pub(crate) fn copy_priority(
+        self,
+        index: &mut ScanIndex,
+        support_dir: &Path,
+        roots: &[PathBuf],
+        collected_at: &str,
+        window_days: u64,
+    ) -> Vec<PathBuf> {
+        match crate::snapshots::claude_copy_prefix_reread::prepare(
+            index,
+            support_dir,
+            roots,
+            collected_at,
+            window_days,
+        ) {
+            Ok(paths) => paths,
+            Err(_) => {
+                eprintln!("local Claude copy-prefix re-read: request_refused=1");
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Claude {
+    pub(in crate::snapshots) const CLAUDE_PREPARE: Option<ClaudePrepare> = Some(ClaudePrepare(()));
+
+    pub(in crate::snapshots) fn selection_metadata(
+        roots: &[PathBuf],
+        index: &mut ScanIndex,
+        collected_at: &str,
+        carry_cache: Option<(&SharedCache, &Scope)>,
+    ) -> SelectionMetadata {
+        let codex = CodexTitleMetadata::default();
+        let claude_identity_census_was_complete = index.claude_desktop_identity_census_complete;
+        let claude_sidecar_was_incomplete = index
+            .claude_desktop_store_retry_not_before_unix_seconds
+            .is_some()
+            || index.claude_desktop_store_cursor.is_some()
+            || index.claude_desktop_store_sweep_had_errors;
+        let mut claude_title_metadata = {
+            let mut load = |facts: &mut _| {
+                ClaudeTitleMetadata::load_from_roots_reusing(roots, index, collected_at, facts)
+            };
+            if let Some((cache, _)) = carry_cache {
+                cache.with_desktop_titles(load)
+            } else {
+                load(&mut Default::default())
+            }
+        };
+        if !claude_identity_census_was_complete
+            && !claude_title_metadata.original_identity_census_incomplete
+        {
+            // Attribute the existing account-held retry reads to their recovered
+            // metadata proof. This does not select, rearm or authorize any file.
+            claude_title_metadata.note_completed_account_holds(index);
+        }
+        let sidecar_restart = (claude_sidecar_was_incomplete
+            && !claude_title_metadata.sidecar_census_incomplete)
+            || (claude_identity_census_was_complete
+                && claude_title_metadata.original_identity_census_incomplete);
+        SelectionMetadata {
+            claude: claude_title_metadata,
+            codex,
+            sidecar_restart,
+        }
+    }
+
+    pub(in crate::snapshots) fn attach_observer(
+        scan: OwnedSourceScan,
+        cwds: &Arc<CwdProjection>,
+        _preludes: &Arc<CodexPreludeFeed>,
+        _roots: &[PathBuf],
+    ) -> OwnedSourceScan {
+        scan.with_line_observer("footprint", cwds.observer())
+    }
+}
 
 mod native_lines {
     use super::Claude;
