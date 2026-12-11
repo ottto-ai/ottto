@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod relay_inventory_uploads;
+
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_SESSION_ACCOUNT_VERSION: u64 = 7;
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_EXCLUSIVE_SESSION_ACCOUNT_VERSION: u64 = 8;
 
@@ -796,6 +798,12 @@ pub struct ActivityHintResponse {
     /// body; missing/null/unknown sends no memory inventory.
     #[serde(default)]
     pub agent_memory_inventory_contract: Option<String>,
+    /// Exact `scheduled_task_inventory.v1` once the receiver takes the
+    /// Claude desktop scheduled task list. Set only by `decode_activity_hint`,
+    /// tolerantly: missing, malformed or unknown sends no list. Never
+    /// serialized, so a stored hint's bytes do not change.
+    #[serde(skip)]
+    pub scheduled_task_inventory_contract: Option<String>,
     #[serde(default)]
     pub session_attribution_enabled: bool,
     /// Additive server capability for bounded private labels on opaque
@@ -887,6 +895,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .and_then(Value::as_bool)
         .unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
+    hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
     Ok(hint)
 }
 
@@ -2914,19 +2923,6 @@ impl SnapshotApiClient {
                 .send_json(request),
         );
         relay_token_upload_response(sent, "context footprint")
-    }
-
-    /// Upload one `agent_memory_inventory.v1` body (Claude relay token).
-    /// `body` is the already encoded JSON request (the collector sizes and
-    /// digests it once).
-    pub fn upload_agent_memory_inventory(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
-        let sent = relay_sent(
-            relay_token,
-            self.relay_token_post("/api/v1/agent-memory/inventory", relay_token)
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-        );
-        relay_token_upload_response(sent, "memory inventory")
     }
 
     /// A POST with the source-scoped relay token; see
@@ -5584,7 +5580,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

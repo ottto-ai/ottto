@@ -9,6 +9,8 @@ use crate::test_scratch;
 use serde_json::{json, Value};
 use std::fs;
 
+mod scheduled_tasks;
+
 const NAMES_ON_FIXTURE: &str = include_str!(
     "../../../../../fixtures/context-footprint/agent-memory-inventory-v1-names-on.json"
 );
@@ -692,6 +694,19 @@ fn stub_receiver(
     std::net::SocketAddr,
     std::thread::JoinHandle<Option<String>>,
 ) {
+    stub_status("200 OK", body, before_answer)
+}
+
+/// [`stub_receiver`] answering with HTTP `status` (`"429 Too Many Requests"`).
+fn stub_status(
+    status: &'static str,
+    body: &'static str,
+    before_answer: Box<dyn FnOnce() + Send>,
+) -> (
+    SnapshotApiClient,
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Option<String>>,
+) {
     use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -725,7 +740,7 @@ fn stub_receiver(
         before_answer();
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .ok()?;

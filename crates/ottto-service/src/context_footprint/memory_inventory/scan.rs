@@ -41,7 +41,7 @@ pub(super) const LIMITS: Limits = Limits {
     stores: 200,
     head_bytes: 4 * 1024,
 };
-const NAME_CHARS: usize = 128;
+pub(super) const NAME_CHARS: usize = 128;
 const DESCRIPTION_CHARS: usize = 200;
 const FILE_NAME_BYTES: usize = 255;
 const PATH_CHARS: usize = 512;
@@ -669,7 +669,7 @@ pub(super) fn open_regular(path: &Path, follow: bool) -> std::io::Result<Option<
 }
 
 /// The head's length, and whether it holds the whole file.
-fn read_head(path: &Path, buffer: &mut [u8]) -> Option<(usize, bool)> {
+pub(super) fn read_head(path: &Path, buffer: &mut [u8]) -> Option<(usize, bool)> {
     let mut file = open_regular(path, false).ok().flatten()?;
     let mut filled = 0;
     while filled < buffer.len() {
