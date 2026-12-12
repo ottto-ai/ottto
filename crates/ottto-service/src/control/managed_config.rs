@@ -824,23 +824,7 @@ fn patch_codex_config_at_with_relay_base(
 
 #[cfg(test)]
 pub(super) fn render_codex_relay_toml_block_for_base(relay_base_url: &str) -> String {
-    let relay_header = crate::otlp_relay::LOCAL_RELAY_HEADER;
-    let relay_source = crate::otlp_relay::CODEX_RELAY_SOURCE;
-    let relay_base_url = relay_base_url.trim_end_matches('/');
-    [
-        "otel.environment = \"prod\"".to_string(),
-        "otel.log_user_prompt = false".to_string(),
-        format!(
-            "otel.exporter.\"otlp-http\" = {{ endpoint = \"{relay_base_url}/v1/logs\", protocol = \"binary\", headers = {{ \"{relay_header}\" = \"{relay_source}\" }} }}"
-        ),
-        format!(
-            "otel.trace_exporter.\"otlp-http\" = {{ endpoint = \"{relay_base_url}/v1/traces\", protocol = \"binary\", headers = {{ \"{relay_header}\" = \"{relay_source}\" }} }}"
-        ),
-        format!(
-            "otel.metrics_exporter.\"otlp-http\" = {{ endpoint = \"{relay_base_url}/v1/metrics\", protocol = \"binary\", headers = {{ \"{relay_header}\" = \"{relay_source}\" }} }}"
-        ),
-    ]
-    .join("\n")
+    ottto_codex_relay_lines(relay_base_url).join("\n")
 }
 
 /// `clear_opt_out` only for the explicit source Enable; every other caller
@@ -1668,9 +1652,12 @@ const CLAUDE_MANAGED_ENV_KEYS: [&str; 13] = [
 
 /// Redacted preview of the Ottto-managed env keys inside
 /// `~/.claude/settings.json`. Reports what is really on disk (never the
-/// template): only keys present in the file appear, and values ride through
-/// the same redaction as the fence path. Returns `None` when the file is
-/// missing, unparseable, or holds none of the managed keys.
+/// template): only keys present in the file appear. Values fail closed:
+/// switches, exporter and protocol kinds show only supported values,
+/// endpoints show only `scheme://host[:port]` (Ottto's own relay endpoints
+/// in full), Ottto's resource attributes keep their masked machine id, and
+/// every other value is redacted. Returns `None` when the file is missing,
+/// unparseable, or holds none of the managed keys.
 pub(super) fn claude_managed_config_preview(body: Option<&str>) -> Option<serde_json::Value> {
     let body = body?;
     let settings: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -1684,11 +1671,7 @@ pub(super) fn claude_managed_config_preview(body: Option<&str>) -> Option<serde_
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        let line: String = format!("{key} = \"{rendered}\"")
-            .chars()
-            .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-            .collect();
-        lines.push(redact_managed_config_line(&line));
+        lines.push(cap_preview_line(claude_preview_line(key, &rendered)));
     }
     if lines.is_empty() {
         return None;
@@ -1701,46 +1684,224 @@ pub(super) fn claude_managed_config_preview(body: Option<&str>) -> Option<serde_
     }))
 }
 
-/// Redacted preview of the Ottto-managed region in `~/.codex/config.toml`.
-/// Handles both on-disk shapes: the legacy `# ottto:start/end` fenced block,
-/// and the current unfenced managed `otel` table (dotted `otel.*` keys or
-/// `[otel]`/`[otel.*]` sections) that `patch_existing_codex_otel_table`
-/// maintains. Returns `None` when the file is missing or holds no managed
-/// region.
+/// Value prefix of the `OTEL_RESOURCE_ATTRIBUTES` Ottto writes; the machine
+/// id follows (see `claude_code_relay_env_for_machine_id`).
+const OTTTO_CLAUDE_RESOURCE_ATTRIBUTES_PREFIX: &str =
+    "service.name=claude-code,ottto.source=claude_code,ottto.machine_id=";
+
+use crate::agent_configs::fence::{FENCE_END, FENCE_START};
+
+const PREVIEW_REDACTED: &str = "…redacted…";
+
+const PREVIEW_TRUNCATED: &str = "…truncated…";
+
+fn claude_preview_line(key: &str, value: &str) -> String {
+    let shown = if value.len() > MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH
+        || key == "OTEL_EXPORTER_OTLP_HEADERS"
+    {
+        None
+    } else if key == "OTEL_RESOURCE_ATTRIBUTES" {
+        // Only Ottto's generated shape, and its machine id is never shown.
+        value
+            .strip_prefix(OTTTO_CLAUDE_RESOURCE_ATTRIBUTES_PREFIX)
+            .filter(|machine_id| is_generated_machine_id(machine_id))
+            .map(|_| format!("{OTTTO_CLAUDE_RESOURCE_ATTRIBUTES_PREFIX}{PREVIEW_REDACTED}"))
+    } else if key.ends_with("_ENDPOINT") {
+        if is_ottto_claude_endpoint(key, value) {
+            Some(value.to_string())
+        } else {
+            preview_endpoint(value)
+        }
+    } else {
+        is_known_claude_setting_value(key, value).then(|| value.to_string())
+    };
+    match shown {
+        Some(shown) => format!("{key} = \"{shown}\""),
+        None => format!("{key} = {PREVIEW_REDACTED}"),
+    }
+}
+
+/// `otm_` plus 32 lowercase hex characters (`prefixed_sha256_id`).
+fn is_generated_machine_id(value: &str) -> bool {
+    value.strip_prefix("otm_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Ottto's own relay endpoint for this key:
+/// `http://127.0.0.1:<port>/v1/<signal>`.
+fn is_ottto_claude_endpoint(key: &str, value: &str) -> bool {
+    let signal = match key {
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT" => "/v1/metrics",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" => "/v1/logs",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => "/v1/traces",
+        _ => return false,
+    };
+    value
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix(signal))
+        .is_some_and(is_port_number)
+}
+
+fn is_port_number(port: &str) -> bool {
+    !port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn cap_preview_line(line: String) -> String {
+    line.chars()
+        .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
+        .collect()
+}
+
+/// Whether a Claude Code setting's value may be shown: switches, exporter and
+/// protocol kinds must be one of their supported values and the timeout a
+/// number. Anything else (for example a token pasted into a switch) is
+/// redacted.
+fn is_known_claude_setting_value(setting: &str, value: &str) -> bool {
+    match setting {
+        "CLAUDE_CODE_ENABLE_TELEMETRY" | "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" => {
+            matches!(value, "0" | "1" | "true" | "false")
+        }
+        "CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS" => {
+            !value.is_empty() && value.len() <= 7 && value.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        "OTEL_METRICS_EXPORTER" => matches!(value, "otlp" | "console" | "prometheus" | "none"),
+        "OTEL_LOGS_EXPORTER" | "OTEL_TRACES_EXPORTER" => {
+            matches!(value, "otlp" | "console" | "none")
+        }
+        "OTEL_EXPORTER_OTLP_PROTOCOL" | "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL" => {
+            matches!(value, "grpc" | "http/protobuf" | "http/json")
+        }
+        _ => false,
+    }
+}
+
+/// `scheme://host[:port]` of an endpoint, followed by `/…` when a path,
+/// query or fragment was present (never shown). Only `http`, `https`,
+/// `grpc` and `grpcs`, and only values made of plain URL characters (no
+/// backslash, whitespace, control or non-ASCII characters). The authority
+/// ends at the first `/`, `?` or `#`, so an `@` after it is never read as
+/// userinfo; userinfo inside it is dropped. `None` (redact the whole value)
+/// for anything else.
+fn preview_endpoint(value: &str) -> Option<String> {
+    if !value.bytes().all(is_plain_url_byte) {
+        return None;
+    }
+    let (scheme, rest) = value.split_once("://")?;
+    if !matches!(scheme, "http" | "https" | "grpc" | "grpcs") {
+        return None;
+    }
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host_port = preview_authority(host_port)?;
+    let tail = match tail {
+        "" => "",
+        "/" => "/",
+        _ => "/…",
+    };
+    Some(format!("{scheme}://{host_port}{tail}"))
+}
+
+/// RFC 3986 unreserved and reserved characters, plus `%`.
+fn is_plain_url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'['
+                | b']'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'%'
+        )
+}
+
+/// `host[:port]` where host is `localhost`, an IPv4 address, a bracketed
+/// IPv6 address or a dotted name of `[a-z0-9-]` labels (labels of 32 bytes
+/// or more masked), and the port is numeric.
+fn preview_authority(authority: &str) -> Option<String> {
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (address, after) = bracketed.split_once(']')?;
+        address.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':')?),
+        };
+        (format!("[{address}]"), port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        (preview_host_name(host)?, port)
+    };
+    match port {
+        Some(port) if is_port_number(port) => Some(format!("{host}:{port}")),
+        Some(_) => None,
+        None => Some(host),
+    }
+}
+
+fn preview_host_name(host: &str) -> Option<String> {
+    if host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some(host.to_string());
+    }
+    let valid = host.split('.').count() >= 2
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        });
+    valid.then(|| {
+        host.split('.')
+            .map(|label| {
+                if label.len() >= 32 {
+                    PREVIEW_REDACTED
+                } else {
+                    label
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    })
+}
+
+/// Redacted preview of `~/.codex/config.toml`. With a complete legacy
+/// `# ottto:start/end` fence, the fenced lines are shown; otherwise the
+/// `[otel]`/`[otel.*]` tables and root `otel.*` keys. Returns `None` when
+/// the file is missing or holds neither.
 pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_json::Value> {
     let body = body?;
-    if let Some(preview) = managed_config_preview("~/.codex/config.toml", Some(body)) {
+    if let Some(preview) = managed_config_preview("~/.codex/config.toml", Some(body))
+        && preview["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty())
+    {
         return Some(preview);
     }
-    let mut lines: Vec<String> = Vec::new();
-    let mut inside_otel_section = false;
-    for line in body.lines() {
-        if lines.len() >= MANAGED_CONFIG_PREVIEW_MAX_LINES {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            let name = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .trim_matches('"');
-            inside_otel_section = name == "otel" || name.starts_with("otel.");
-            if !inside_otel_section {
-                continue;
-            }
-        } else if !inside_otel_section && !trimmed.starts_with("otel.") {
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        let capped: String = line
-            .chars()
-            .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-            .collect();
-        lines.push(redact_managed_config_line(&capped));
-    }
+    let lines = codex_preview_lines(body, false);
     if lines.is_empty() {
         return None;
     }
@@ -1752,29 +1913,533 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
     }))
 }
 
+/// Codex `otel` settings whose values may be shown, by exact key path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexOtelSetting {
+    LogUserPrompt,
+    ExporterKind,
+    Protocol,
+    Endpoint,
+}
+
+fn codex_otel_setting(path: &[&str]) -> Option<CodexOtelSetting> {
+    use CodexOtelSetting::*;
+    Some(match path {
+        ["otel", "log_user_prompt"] => LogUserPrompt,
+        ["otel", "exporter" | "trace_exporter" | "metrics_exporter"] => ExporterKind,
+        // Single-key endpoint form of older configs.
+        ["otel", "exporter_otlp_endpoint"] => Endpoint,
+        ["otel", "exporter" | "trace_exporter" | "metrics_exporter", "otlp-http" | "otlp-grpc", leaf] => {
+            match *leaf {
+                "endpoint" => Endpoint,
+                "protocol" => Protocol,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Fail-closed preview of Codex config lines. Unfenced, it covers the
+/// `[otel]`/`[otel.*]` tables and root `otel.*` keys; fenced, every line
+/// between the markers. Table headers are kept, comments dropped, known
+/// `otel` key names shown and other names masked, and values redacted
+/// unless the exact key path is a safe setting with a supported value.
+/// Inside the fence, Ottto's exact generated lines keep their existing
+/// rendering. Continuation lines of multi-line strings, arrays and inline
+/// tables are redacted whole. Key-value lines outside the shown region are
+/// only lexed; table headers there (up to 240 bytes) are parsed to track the
+/// current table. Shown lines stop at the preview's own line and byte budget,
+/// checked before a line is parsed.
+fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
+    let budget = MANAGED_CONFIG_PREVIEW_MAX_LINES * MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH;
+    let mut lines: Vec<String> = Vec::new();
+    let mut carry = TomlCarry::default();
+    // Some(path) once a table header was seen; None at the root table.
+    let mut table: Option<Vec<TomlKeySegment<'_>>> = None;
+    let mut emitting_continuation = false;
+    let mut region_bytes = 0usize;
+    let mut in_fence = false;
+    for line in body.lines() {
+        let continuation = carry != TomlCarry::default();
+        let trimmed = line.trim();
+        let in_otel = table.as_deref().is_some_and(is_otel_path);
+        let region = if fenced {
+            in_fence
+        } else {
+            in_otel || (table.is_none() && is_root_otel_candidate(line))
+        };
+        let counted = if continuation {
+            emitting_continuation
+        } else {
+            region
+        };
+        if counted {
+            region_bytes += line.len();
+            if region_bytes > budget {
+                lines.push(PREVIEW_TRUNCATED.to_string());
+                break;
+            }
+        }
+        if continuation {
+            carry = scan_toml_value(line, carry);
+            if emitting_continuation && !push_preview_line(&mut lines, PREVIEW_REDACTED.to_string())
+            {
+                break;
+            }
+            if carry.broken {
+                if emitting_continuation {
+                    break;
+                }
+                carry = TomlCarry::default();
+            }
+            continue;
+        }
+        if fenced && (trimmed == FENCE_START || trimmed == FENCE_END) {
+            let start = trimmed == FENCE_START;
+            if start != in_fence {
+                in_fence = start;
+                if !push_preview_line(&mut lines, trimmed.to_string()) || !start {
+                    break;
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = (trimmed.len() <= MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
+                .then(|| parse_toml_table_header(trimmed))
+                .flatten();
+            match header {
+                Some((path, array)) => {
+                    let show = if fenced {
+                        in_fence
+                    } else {
+                        is_otel_path(&path)
+                    };
+                    let text = show.then(|| {
+                        let (open, close) = if array { ("[[", "]]") } else { ("[", "]") };
+                        format!("{open}{}{close}", render_toml_key_path(&path))
+                    });
+                    table = Some(path);
+                    if let Some(text) = text
+                        && !push_preview_line(&mut lines, text)
+                    {
+                        break;
+                    }
+                }
+                None if region => {
+                    push_preview_line(&mut lines, PREVIEW_REDACTED.to_string());
+                    break;
+                }
+                // Unreadable header outside the shown region: the lines that
+                // follow are not attributed to otel.
+                None => table = Some(Vec::new()),
+            }
+            continue;
+        }
+        if !region {
+            // Not shown: keep only the lexical state.
+            let next = scan_toml_value(line, TomlCarry::default());
+            carry = if next.broken {
+                TomlCarry::default()
+            } else {
+                next
+            };
+            emitting_continuation = false;
+            continue;
+        }
+        let Some((key_path, equals)) = parse_toml_key(trimmed, b'=') else {
+            push_preview_line(&mut lines, PREVIEW_REDACTED.to_string());
+            break;
+        };
+        let value_text = &trimmed[equals + 1..];
+        let (next, value_end) = scan_toml_value_with_end(value_text, TomlCarry::default());
+        if next.broken {
+            push_preview_line(&mut lines, PREVIEW_REDACTED.to_string());
+            break;
+        }
+        carry = next;
+        if !fenced && table.is_none() && !is_otel_path(&key_path) {
+            emitting_continuation = false;
+            continue;
+        }
+        emitting_continuation = true;
+        let complete = carry == TomlCarry::default();
+        let text = if fenced && complete && is_ottto_generated_codex_line(line) {
+            // Ottto's own line, verified against the generated text.
+            redact_managed_config_line(line)
+        } else {
+            let full_path: Vec<&TomlKeySegment<'_>> =
+                table.iter().flatten().chain(&key_path).collect();
+            let shown = if complete && !full_path.iter().any(|segment| segment.escaped) {
+                let names: Vec<&str> = full_path.iter().map(|segment| segment.text).collect();
+                codex_otel_setting(&names).and_then(|setting| {
+                    codex_preview_value(setting, value_text[..value_end].trim())
+                })
+            } else {
+                None
+            };
+            format!(
+                "{} = {}",
+                render_toml_key_path(&key_path),
+                shown.as_deref().unwrap_or(PREVIEW_REDACTED)
+            )
+        };
+        if !push_preview_line(&mut lines, text) {
+            break;
+        }
+    }
+    lines
+}
+
+/// Append a shown line, or `…truncated…` (and `false`) once the line budget
+/// is reached.
+fn push_preview_line(lines: &mut Vec<String>, text: String) -> bool {
+    if lines.len() + 1 >= MANAGED_CONFIG_PREVIEW_MAX_LINES {
+        lines.push(PREVIEW_TRUNCATED.to_string());
+        return false;
+    }
+    lines.push(cap_preview_line(text));
+    true
+}
+
+/// The five lines Ottto wrote into the legacy Codex fence for a relay base.
+fn ottto_codex_relay_lines(relay_base_url: &str) -> [String; 5] {
+    let relay_header = crate::otlp_relay::LOCAL_RELAY_HEADER;
+    let relay_source = crate::otlp_relay::CODEX_RELAY_SOURCE;
+    let relay_base_url = relay_base_url.trim_end_matches('/');
+    [
+        "otel.environment = \"prod\"".to_string(),
+        "otel.log_user_prompt = false".to_string(),
+        format!(
+            "otel.exporter.\"otlp-http\" = {{ endpoint = \"{relay_base_url}/v1/logs\", protocol = \"binary\", headers = {{ \"{relay_header}\" = \"{relay_source}\" }} }}"
+        ),
+        format!(
+            "otel.trace_exporter.\"otlp-http\" = {{ endpoint = \"{relay_base_url}/v1/traces\", protocol = \"binary\", headers = {{ \"{relay_header}\" = \"{relay_source}\" }} }}"
+        ),
+        format!(
+            "otel.metrics_exporter.\"otlp-http\" = {{ endpoint = \"{relay_base_url}/v1/metrics\", protocol = \"binary\", headers = {{ \"{relay_header}\" = \"{relay_source}\" }} }}"
+        ),
+    ]
+}
+
+/// True only for a line equal to one Ottto generated, with its loopback
+/// relay port taken from the line itself.
+fn is_ottto_generated_codex_line(line: &str) -> bool {
+    let port = line
+        .split_once("\"http://127.0.0.1:")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(port, _)| port)
+        .filter(|port| is_port_number(port))
+        .unwrap_or("1");
+    ottto_codex_relay_lines(&format!("http://127.0.0.1:{port}"))
+        .iter()
+        .any(|generated| generated == line)
+}
+
+/// Cheap check, before any parsing, for a root line that may assign under
+/// `otel` (`otel.x`, `"otel".x`, `'otel'.x`, `otel = ...`): the first key
+/// segment must be exactly `otel`.
+fn is_root_otel_candidate(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    ["otel", "\"otel\"", "'otel'"].iter().any(|prefix| {
+        trimmed
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with(['.', '=']))
+    })
+}
+
+fn is_otel_path(path: &[TomlKeySegment<'_>]) -> bool {
+    path.first()
+        .is_some_and(|segment| !segment.escaped && segment.text == "otel")
+}
+
+/// Codex `otel` key and table names the preview shows; any other segment,
+/// including custom header names, is masked.
+const CODEX_OTEL_PREVIEW_NAMES: [&str; 14] = [
+    "otel",
+    "environment",
+    "log_user_prompt",
+    "exporter",
+    "trace_exporter",
+    "metrics_exporter",
+    "otlp-http",
+    "otlp-grpc",
+    "statsig",
+    "endpoint",
+    "protocol",
+    "headers",
+    "exporter_otlp_endpoint",
+    "exporter_otlp_headers",
+];
+
+/// Key path as written, with every segment that is not a known Codex `otel`
+/// name masked.
+fn render_toml_key_path(path: &[TomlKeySegment<'_>]) -> String {
+    path.iter()
+        .map(|segment| {
+            if !segment.escaped && CODEX_OTEL_PREVIEW_NAMES.contains(&segment.text) {
+                segment.raw.to_string()
+            } else {
+                format!("\"{PREVIEW_REDACTED}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The shown form of a safe setting's value, or `None` to redact it. Only a
+/// single plain string (no escapes) or bare boolean of the setting's type
+/// and supported values qualifies.
+fn codex_preview_value(setting: CodexOtelSetting, value: &str) -> Option<String> {
+    let (quote, content) = match value.as_bytes().first()? {
+        quote @ (b'"' | b'\'') => {
+            let quote = *quote as char;
+            let content = value.strip_prefix(quote)?.strip_suffix(quote)?;
+            if content.contains(quote) || content.contains('\\') {
+                return None;
+            }
+            (Some(quote), content)
+        }
+        _ => (None, value),
+    };
+    let shown = match (setting, quote) {
+        (CodexOtelSetting::LogUserPrompt, None) => {
+            return matches!(content, "true" | "false").then(|| content.to_string());
+        }
+        (CodexOtelSetting::LogUserPrompt, Some(_)) | (_, None) => return None,
+        (CodexOtelSetting::ExporterKind, Some(_)) => {
+            matches!(content, "none" | "otlp-http" | "otlp-grpc" | "statsig")
+                .then(|| content.to_string())?
+        }
+        (CodexOtelSetting::Protocol, Some(_)) => {
+            matches!(content, "binary" | "json").then(|| content.to_string())?
+        }
+        (CodexOtelSetting::Endpoint, Some(_)) => preview_endpoint(content)?,
+    };
+    let quote = quote?;
+    Some(format!("{quote}{shown}{quote}"))
+}
+
+/// One segment of a TOML key path: `raw` as written (with quotes), `text`
+/// without quotes. `escaped` marks a basic-quoted segment holding a
+/// backslash escape, whose decoded text is not known here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TomlKeySegment<'a> {
+    raw: &'a str,
+    text: &'a str,
+    escaped: bool,
+}
+
+/// Parse a TOML key path (`a."b".'c'`) up to the unquoted `terminator`.
+/// Returns the segments and the terminator's byte offset, or `None` when the
+/// text is not a key path.
+fn parse_toml_key(text: &str, terminator: u8) -> Option<(Vec<TomlKeySegment<'_>>, usize)> {
+    let bytes = text.as_bytes();
+    let skip_space = |mut index: usize| {
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+            index += 1;
+        }
+        index
+    };
+    let mut segments = Vec::new();
+    let mut index = 0;
+    loop {
+        index = skip_space(index);
+        let quote = *bytes.get(index)?;
+        if quote == b'"' || quote == b'\'' {
+            let start = index + 1;
+            let mut end = start;
+            loop {
+                match *bytes.get(end)? {
+                    b'\\' if quote == b'"' => end += 2,
+                    byte if byte == quote => break,
+                    _ => end += 1,
+                }
+            }
+            let inner = text.get(start..end)?;
+            segments.push(TomlKeySegment {
+                raw: text.get(index..=end)?,
+                text: inner,
+                escaped: quote == b'"' && inner.contains('\\'),
+            });
+            index = end + 1;
+        } else {
+            let start = index;
+            // TOML bare keys: ASCII letters, digits, `_` and `-` only.
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'-'))
+            {
+                index += 1;
+            }
+            if index == start {
+                return None;
+            }
+            segments.push(TomlKeySegment {
+                raw: &text[start..index],
+                text: &text[start..index],
+                escaped: false,
+            });
+        }
+        index = skip_space(index);
+        match *bytes.get(index)? {
+            b'.' => index += 1,
+            byte if byte == terminator => return Some((segments, index)),
+            _ => return None,
+        }
+    }
+}
+
+/// `[path]` or `[[path]]` header: the path and whether it is an array of
+/// tables. `None` when the line is not a well-formed header.
+fn parse_toml_table_header(trimmed: &str) -> Option<(Vec<TomlKeySegment<'_>>, bool)> {
+    let array = trimmed.starts_with("[[");
+    let open = if array { 2 } else { 1 };
+    let (path, close) = parse_toml_key(&trimmed[open..], b']')?;
+    let mut end = open + close + 1;
+    if array {
+        if trimmed.as_bytes().get(end) != Some(&b']') {
+            return None;
+        }
+        end += 1;
+    }
+    let rest = trimmed[end..].trim_start();
+    (rest.is_empty() || rest.starts_with('#')).then_some((path, array))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlMultilineString {
+    Basic,
+    Literal,
+}
+
+/// Lexical state carried from one TOML line to the next while a value is
+/// still open: nesting depth of arrays and inline tables, an open multi-line
+/// string, or `broken` for text that is not valid TOML.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TomlCarry {
+    depth: u32,
+    multiline: Option<TomlMultilineString>,
+    broken: bool,
+}
+
+fn scan_toml_value(text: &str, carry: TomlCarry) -> TomlCarry {
+    scan_toml_value_with_end(text, carry).0
+}
+
+/// Lex one line of a value from `carry`. Returns the carry at the end of the
+/// line and the byte offset where a trailing comment starts (or the length).
+fn scan_toml_value_with_end(text: &str, mut carry: TomlCarry) -> (TomlCarry, usize) {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(kind) = carry.multiline {
+            let (quote, escapes) = match kind {
+                TomlMultilineString::Basic => (b'"', true),
+                TomlMultilineString::Literal => (b'\'', false),
+            };
+            if escapes && bytes[index] == b'\\' {
+                index += 2;
+            } else if bytes[index..].starts_with(&[quote; 3]) {
+                index += 3;
+                // Up to two more quotes are content right before the close.
+                let mut extra = 0;
+                while extra < 2 && bytes.get(index) == Some(&quote) {
+                    index += 1;
+                    extra += 1;
+                }
+                carry.multiline = None;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'#' => return (carry, index),
+            quote @ (b'"' | b'\'') => {
+                if bytes[index..].starts_with(&[quote; 3]) {
+                    carry.multiline = Some(if quote == b'"' {
+                        TomlMultilineString::Basic
+                    } else {
+                        TomlMultilineString::Literal
+                    });
+                    index += 3;
+                    continue;
+                }
+                index += 1;
+                loop {
+                    match bytes.get(index) {
+                        None => {
+                            carry.broken = true;
+                            return (carry, bytes.len());
+                        }
+                        Some(b'\\') if quote == b'"' => index += 2,
+                        Some(byte) if *byte == quote => break,
+                        Some(_) => index += 1,
+                    }
+                }
+            }
+            b'[' | b'{' => carry.depth += 1,
+            b']' | b'}' => match carry.depth.checked_sub(1) {
+                Some(depth) => carry.depth = depth,
+                None => {
+                    carry.broken = true;
+                    return (carry, bytes.len());
+                }
+            },
+            _ => {}
+        }
+        index += 1;
+    }
+    (carry, bytes.len())
+}
+
+/// Preview of a file with a complete legacy `# ottto:start/end` fence: the
+/// marker lines, Ottto's exact generated lines as before, and every other
+/// fenced line through the same fail-closed rules as unfenced config.
+/// `path_label` is a home-relative label ("~/.codex/config.toml") so machine
+/// user names never leave the device. Returns `None` when the file is
+/// missing or holds no complete fence.
 pub(super) fn managed_config_preview(
     path_label: &str,
     body: Option<&str>,
 ) -> Option<serde_json::Value> {
     let body = body?;
-    let lines = crate::agent_configs::fence::extract_fence_lines(body)?;
-    let redacted: Vec<String> = lines
-        .iter()
-        .take(MANAGED_CONFIG_PREVIEW_MAX_LINES)
-        .map(|line| {
-            let capped: String = line
-                .chars()
-                .take(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-                .collect();
-            redact_managed_config_line(&capped)
-        })
-        .collect();
+    if !has_complete_fence(body) {
+        return None;
+    }
     Some(json!({
         "path": path_label,
         "exists": true,
         "captured_at": current_rfc3339(),
-        "lines": redacted,
+        "lines": codex_preview_lines(body, true),
     }))
+}
+
+/// Exactly one complete `# ottto:start` / `# ottto:end` pair, the same rule
+/// as `extract_fence_lines`, without copying the fenced lines.
+fn has_complete_fence(body: &str) -> bool {
+    let mut inside = false;
+    let mut found = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == FENCE_START {
+            if found || inside {
+                return false;
+            }
+            inside = true;
+        } else if trimmed == FENCE_END {
+            if !inside {
+                return false;
+            }
+            inside = false;
+            found = true;
+        }
+    }
+    found && !inside
 }
 
 pub(super) fn read_optional_to_string(path: &PathBuf) -> Option<String> {
