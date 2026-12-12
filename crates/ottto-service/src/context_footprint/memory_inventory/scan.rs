@@ -832,12 +832,12 @@ fn scalar(raw: &str) -> Option<String> {
 
 /// The value cut to `max_chars`, or None when it holds a control or bidi
 /// character, a path, a URL, an email address or a credential, or fails
-/// `safe_text`. Checked before the cut.
+/// `safe_text`. The sensitive-text check runs before and after the cut.
 pub(super) fn checked(value: &str, max_chars: usize) -> Option<String> {
     if !plain_text(value) || sensitive_text(value) {
         return None;
     }
-    safe_text(value, max_chars)
+    safe_text(value, max_chars).filter(|cut| !sensitive_text(cut))
 }
 
 /// A plain base name (no separator, not hidden) that passes the free-text
