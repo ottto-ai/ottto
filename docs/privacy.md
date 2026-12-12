@@ -443,16 +443,49 @@ or a backoff after errors can delay it); a setting turned off and on again
 between two checks is not noticed.
 
 Claude Code context read: while Claude is on for this Mac and unless the server
-has turned it off, about every six hours (30 minutes after a pass skipped near a sign-in
-expiry) the daemon runs `claude -p /context --no-session-persistence
---output-format json` on Claude Code's default sign-in, in each of up to 12
-workspaces used in the last 14 days; `/context` is a local command that sends
-no prompt (Claude Code may still contact Anthropic while starting), no session
-is saved, and `--strict-mcp-config` keeps MCP servers from starting except in
-the most recently used workspace. Its upload includes the model, token totals per
-context category and, while Readable labels is on, the memory files, skills,
-custom agents and MCP tools it lists with their token counts, when the result
-changes (an unchanged result at most weekly); setting
+has turned it off, about every six hours (30 minutes after a pass skipped near a
+sign-in expiry, or while an earlier read's Claude Code process still holds the
+empty folder below) the daemon runs `claude -p /context` on Claude Code's
+default sign-in for each of up to 12 workspaces used in the last 14 days.
+`/context` is a local command that sends no prompt (Claude Code may still
+contact Anthropic while starting). Every read passes `--no-session-persistence`
+(no session is saved), settings that turn Claude Code's OpenTelemetry exporters
+off, and a reserved `--session-id` (the one Verify uses) that Ottto's local
+telemetry relay drops, so the read never shows up as a session;
+`--strict-mcp-config` keeps MCP servers from starting except in the run for the
+most recently used workspace. Print mode skips Claude Code's folder-trust
+prompt, so the daemon follows the answer you gave in Claude Code itself: once
+per pass it reads `projects` from `~/.claude.json` and from the `.claude.json`
+of each Claude account folder registered with Ottto (trust is your answer
+about a folder, whichever account you gave it under). A file that cannot be
+read or parsed is skipped and grants nothing that pass; an account folder's
+file is used only when it and the folder are
+yours and writable by no one else. A workspace you trusted there (the folder, a
+folder above it other than your home folder, or, for a git worktree that its
+main checkout's own git records list and that links back to it, that main
+checkout) is read
+exactly as before, inside the workspace with its own settings and hooks, as in
+your own Claude Code sessions there: hook output is part of what a session
+there starts with. Any other workspace, or every workspace when no file says
+so, is read from one fixed, empty folder only you can open
+(`<support>/claude-empty-cwd`) with `--add-dir <workspace>` and hooks off, so
+the workspace's own hooks, helper commands such as `apiKeyHelper`, environment
+settings and `.mcp.json` servers are not applied. Claude Code still reads two
+settings from an added workspace, `enabledPlugins` and
+`extraKnownMarketplaces`, so it can switch on a plugin you have installed;
+skills, commands, subagents and, with
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, CLAUDE.md files also load
+from it. Hooks your organization manages (managed settings, or plugins it
+force-enables) can still run, as in any Claude Code session. Anything a read
+writes in the empty folder is removed afterwards; if the folder is a link, not a
+folder, not yours or not empty, the empty-folder reads of that pass are skipped,
+nothing in it is changed and each pass's diagnostics line says why
+(`probe_folder`). Uploads mark how they were read (`counter_source`
+`claude_code_context_v1` inside the workspace, `claude_code_context_add_dir_v1`
+from the empty folder) and include the model, token totals per context category
+and, while Readable labels is on, the memory files, skills, custom agents and
+MCP tools it lists with their token counts, when the result changes (an
+unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
