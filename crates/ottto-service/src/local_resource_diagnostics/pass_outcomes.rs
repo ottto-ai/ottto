@@ -17,6 +17,8 @@ pub(crate) struct PassOutcomes {
     pub(crate) codex_mcp_full_tokens_reconciled: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) codex_mcp_full_tokens_drift: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_binding_mismatch: u64,
     /// Distinct measured request-1 servers beyond the local 256-server roster.
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_request_one_servers_over_limit: u64,

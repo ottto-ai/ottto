@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapshots::session_start::codex_tokens::TOKEN_PARTS;
 
 const FUNCTION: &str = r#"{
     "type":"namespace","name":"mcp__hub","description":"Hub tools.","tools":[
@@ -61,15 +62,20 @@ type run = () => any;
 /// definitions, pins whitespace, one comment prefix and property order.
 #[test]
 fn rendered_namespaces_match_pinned_sections_and_counts() {
-    for (raw, section, tokens) in [
-        (FUNCTION, FUNCTION_SECTION, 49),
-        (CUSTOM, CUSTOM_SECTION, 25),
-        (PARAMETERLESS, PARAMETERLESS_SECTION, 22),
+    for (raw, section, tokens, policy) in [
+        (FUNCTION, FUNCTION_SECTION, 49, RenderPolicy::SingleMcp),
+        (CUSTOM, CUSTOM_SECTION, 25, RenderPolicy::Builtin),
+        (
+            PARAMETERLESS,
+            PARAMETERLESS_SECTION,
+            22,
+            RenderPolicy::Builtin,
+        ),
     ] {
         let mut rendered = String::new();
         serde_json::from_str::<Namespace<'_>>(raw)
             .unwrap()
-            .render(&mut rendered, RenderPolicy::SingleMcp)
+            .render(&mut rendered, policy)
             .unwrap();
         assert_eq!(rendered, section);
         assert_eq!(
@@ -78,9 +84,9 @@ fn rendered_namespaces_match_pinned_sections_and_counts() {
         );
     }
     let mut opening = OpeningTools::default();
-    let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{PARAMETERLESS}]}}}}"#);
+    let raw = format!(r#"{{"payload":{{"tools":[{CUSTOM},{FUNCTION}]}}}}"#);
     crate::start_token_meter::with_test_lend(|| {
-        assert_eq!(opening.count(&raw, 2, 1), Some(vec![54, 27]));
+        assert_eq!(opening.count(&raw, 2, 1), Some(vec![30, 54]));
     });
 }
 
@@ -89,16 +95,16 @@ fn an_unvalidated_construct_prevents_proof_even_in_a_builtin_namespace() {
     for unsupported in [
         r#""type":"integer","oneOf":[{"type":"integer"}]"#,
         r#""type":"integer","description":null"#,
+        r#""type":"integer","description":"Unknown\nproperty rendering.""#,
         r#""type":"integer","additionalProperties":false"#,
     ] {
         let unknown = FUNCTION
             .replace("mcp__hub", "local")
-            .replace(r#"Alpha.\nSecond line."#, "Alpha.")
             .replace(r#""type":"integer""#, unsupported);
         let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{unknown}]}}}}"#);
         let mut opening = OpeningTools::default();
         crate::start_token_meter::with_test_lend(|| assert!(opening.count(&raw, 2, 1).is_none()));
-        assert!(!opening.reconciles([0; super::super::codex_tokens::TOKEN_PARTS], true, 89));
+        assert!(!opening.reconciles([0; TOKEN_PARTS], true, 89));
     }
 }
 
@@ -215,9 +221,246 @@ fn calibrated_extra_namespaces_sum_to_their_sections_with_r2_framing() {
         assert_eq!(counts[2..].iter().sum::<u64>(), 118);
         assert_eq!(sole_mcp.count(&single, 1, 1), Some(vec![64]));
     });
-    let parts = [0; super::super::codex_tokens::TOKEN_PARTS];
-    assert!(opening.reconciles(parts, true, 216));
-    assert!(sole_mcp.reconciles(parts, true, 99));
+    let parts = [0; TOKEN_PARTS];
+    assert!(opening.reconciles(parts, true, 217));
+    assert!(sole_mcp.reconciles(parts, true, 100));
     // The provider measured 57 rather than 64 for this sole namespace.
-    assert!(!sole_mcp.reconciles(parts, true, 92));
+    assert!(!sole_mcp.reconciles(parts, true, 93));
+}
+
+/// Counts from Desktop openings with three built-in namespaces (five tools
+/// including one custom, one tool, and six tools) and two tools in one MCP
+/// namespace. Keep the provider input independent of the reconciliation.
+#[test]
+fn desktop_openings_reconcile_all_input_tokens() {
+    for (label, messages, parts, sections, first_turn) in [
+        (
+            "V1",
+            7,
+            [5410, 507, 8666, 933, 655, 828, 2241],
+            [7061, 79, 1105, 1369],
+            28934,
+        ),
+        (
+            "V2",
+            8,
+            [5359, 5433, 6129, 855, 846, 139, 2093],
+            [7061, 79, 1190, 1369],
+            30637,
+        ),
+        (
+            "V3",
+            7,
+            [5410, 507, 8703, 933, 673, 95, 2255],
+            [7061, 79, 1190, 1369],
+            28355,
+        ),
+    ] {
+        let [builtin_a, builtin_b, builtin_c, mcp] = sections;
+        let mcp_tokens = mcp + FIRST_MCP_NAMESPACE_TOKENS;
+        assert_eq!(mcp_tokens, 1374, "{label}");
+        let tools = builtin_a + builtin_b + builtin_c + 3 * BUILTIN_NAMESPACE_TOKENS + mcp_tokens;
+        let mut opening = OpeningTools {
+            tokens: Some(tools),
+            ..OpeningTools::default()
+        };
+        for _ in 0..messages {
+            opening.note_message();
+        }
+        assert!(opening.reconciles(parts, false, first_turn), "{label}");
+        assert!(!opening.reconciles(parts, false, first_turn - 1), "{label}");
+        assert!(!opening.reconciles(parts, false, first_turn + 1), "{label}");
+    }
+}
+
+const BUILTIN_SCHEMA_VECTORS: &str = include_str!("../tests/fixtures/codex-built-in-schemas.jsonl");
+
+#[test]
+fn builtin_schema_vectors_match_pinned_sections_and_counts() {
+    let sections = [
+        (
+            "VE",
+            43,
+            "## collaboration
+
+// desc a
+namespace collaboration {
+
+// desc b
+type followup_task = (_: {
+// desc c
+message: string,
+// desc d
+target: string,
+}) => any;
+
+} // namespace collaboration",
+        ),
+        (
+            "VA",
+            59,
+            "## functions
+
+// desc a
+namespace functions {
+
+// desc b
+type request_user_input_async = (_: {
+// desc c
+questions: {
+    // desc d
+    options?: string[],
+    // desc e
+    title: string,
+    }[],
+}) => any;
+
+} // namespace functions",
+        ),
+        (
+            "VN",
+            100,
+            "## functions
+
+// desc a
+namespace functions {
+
+// desc b
+type request_user_input = (_: {
+// desc c
+questions: {
+    // desc d
+    header: string,
+    // desc e
+    id: string,
+    // desc f
+    options: {
+        // desc g
+        description: string,
+        // desc h
+        label: string,
+        }[],
+    // desc i
+    question: string,
+    }[],
+}) => any;
+
+} // namespace functions",
+        ),
+    ];
+    assert_eq!(BUILTIN_SCHEMA_VECTORS.lines().count(), sections.len());
+    crate::start_token_meter::with_test_lend(|| {
+        for (raw, (label, tokens, expected)) in BUILTIN_SCHEMA_VECTORS.lines().zip(sections) {
+            let mut rendered = String::new();
+            serde_json::from_str::<Namespace<'_>>(raw)
+                .unwrap()
+                .render(&mut rendered, RenderPolicy::Builtin)
+                .unwrap_or_else(|| panic!("could not render {label}"));
+            assert_eq!(rendered, expected, "{label}");
+            assert_eq!(
+                crate::start_token_meter::count(&rendered),
+                Some(tokens),
+                "{label}"
+            );
+            let request = format!(r#"{{"payload":{{"tools":[{raw},{FUNCTION}]}}}}"#);
+            assert_eq!(
+                OpeningTools::default().count(&request, 2, 1),
+                Some(vec![tokens + 5, 54]),
+                "{label}"
+            );
+        }
+    });
+}
+
+#[test]
+fn builtin_schema_exceptions_refuse_unproven_shapes_and_count_unavailable() {
+    let mut vectors = BUILTIN_SCHEMA_VECTORS.lines();
+    let encrypted = vectors.next().unwrap();
+    let array = vectors.next().unwrap();
+    // A plain nested object does not introduce the indented item grammar.
+    let deep_encrypted = encrypted
+        .replace(
+            r#""properties":{"message":"#,
+            r#""properties":{"outer":{"type":"object","properties":{"message":"#,
+        )
+        .replace(
+            r#"},"required":["target","message"]"#,
+            r#"}}},"required":["outer"]"#,
+        );
+    // Close only the outer properties at the root's required field.
+    let deep_array = array
+        .replace(
+            r#""properties":{"questions":"#,
+            r#""properties":{"outer":{"type":"object","properties":{"questions":"#,
+        )
+        .replace(
+            r#"},"required":["questions"]"#,
+            r#"}}},"required":["outer"]"#,
+        );
+    let plain_mcp = PARAMETERLESS.replace(r#""name":"local""#, r#""name":"mcp__second""#);
+    let scenarios = [
+        (deep_encrypted, 1),
+        (deep_array, 1),
+        (
+            encrypted.replace(r#""encrypted":true"#, r#""encrypted":false"#),
+            1,
+        ),
+        (
+            encrypted.replace(r#""encrypted":true"#, r#""encrypted":true,"title":"extra""#),
+            1,
+        ),
+        (
+            array.replace(
+                r#""description":"desc c""#,
+                r#""description":"desc c","title":"extra""#,
+            ),
+            1,
+        ),
+        (
+            array.replace(
+                r#""description":"desc d""#,
+                r#""description":"desc d","maxItems":2"#,
+            ),
+            1,
+        ),
+        (
+            encrypted.replace(r#""name":"collaboration""#, r#""name":"mcp__encrypted""#),
+            2,
+        ),
+        (
+            array.replace(r#""name":"functions""#, r#""name":"mcp__array""#),
+            2,
+        ),
+    ];
+    use crate::local_resource_diagnostics::{pass_ended, pass_outcomes, source_prepare};
+    crate::start_token_meter::with_test_lend(|| {
+        source_prepare(
+            "codex",
+            || {
+                for (index, (raw, mcp_count)) in scenarios.into_iter().enumerate() {
+                    let mcp = if mcp_count == 1 { FUNCTION } else { &plain_mcp };
+                    let request = format!(
+                        r#"{{"type":"response_item","payload":{{"type":"additional_tools","role":"developer","tools":[{raw},{mcp}]}}}}"#
+                    );
+                    let value: Value = serde_json::from_str(&request).unwrap();
+                    assert_eq!(
+                        OpeningTools::default().count(&request, 2, mcp_count),
+                        None,
+                        "case {index}"
+                    );
+                    let mut start = SessionStartState::default();
+                    start.enable_mcp_roster();
+                    start.mcp_roster.as_mut().unwrap().begin_codex_tools();
+                    start.observe_codex_line_with_raw(&value, None, Some(&request));
+                    let mut unavailable = 0;
+                    pass_outcomes(|outcomes| {
+                        unavailable = outcomes.codex_mcp_full_tokens_unavailable
+                    });
+                    assert_eq!(unavailable, index as u64 + 1, "case {index}");
+                }
+            },
+            |_| false,
+        );
+        pass_ended("codex");
+    });
 }

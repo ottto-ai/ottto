@@ -316,18 +316,65 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
         read_fact_page(7, data, &mut restored),
         Err(ReconstructCause::INCOMPATIBLE)
     ));
-    // Codex row tokens make it version 2, which round-trips.
-    let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
-    codex
-        .session_start
-        .push_codex_roster_row_for_test("mcp__docs", 23, Some(8));
-    let facts = fact_pages(&codex).unwrap();
-    let (kind, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
-    assert_eq!(data[..2], [6, 2]);
-    let mut restored = SnapshotAccumulator::new(SnapshotSource::Codex);
-    read_fact_page(*kind, data, &mut restored).unwrap();
-    assert!(restored.session_start.has_mcp_roster_tokens());
-    assert_eq!(fact_pages(&restored).unwrap(), facts);
+    // Exact v1/v2 fact bytes from the reader/writer on main. Changing
+    // v3 admission must preserve both the legacy tag and the body.
+    for (tokens, version) in [(None, 1), (Some(8), 2)] {
+        let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
+        codex
+            .session_start
+            .push_codex_roster_row_for_test("mcp__docs", 23, tokens);
+        let facts = fact_pages(&codex).unwrap();
+        let (kind, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+        let mut legacy = b"\x06\x01\x01\x09mcp__docs\0\0\0\x18\0\0\0\0\0\0".to_vec();
+        legacy[1] = version;
+        if let Some(tokens) = tokens {
+            legacy.push(tokens as u8 + 1);
+        }
+        assert_eq!(*data, legacy);
+        let mut restored = SnapshotAccumulator::new(SnapshotSource::Codex);
+        read_fact_page(*kind, data, &mut restored).unwrap();
+        assert_eq!(
+            restored.session_start.has_mcp_roster_tokens(),
+            tokens.is_some()
+        );
+        assert_eq!(fact_pages(&restored).unwrap(), facts);
+    }
+}
+
+/// [regress] An eligible pre-list prefix writes v4 until a copied
+/// header makes the opening ineligible.
+#[test]
+fn copied_codex_opening_drops_the_pending_roster_before_the_list() {
+    for originator in ["codex_exec", "Codex Desktop"] {
+        for wrapped in [false, true] {
+            let mut codex = SnapshotAccumulator::new(SnapshotSource::Codex);
+            codex.session_start.enable_mcp_roster();
+            let header = |id| {
+                serde_json::json!({
+                    "id": id, "model_provider": "openai", "originator": originator,
+                })
+            };
+            let first = header("00000000-0000-4000-8000-000000000001");
+            let other = header("00000000-0000-4000-8000-000000000002");
+            let repeat = if wrapped {
+                serde_json::json!({"session_meta": {"payload": other}})
+            } else {
+                serde_json::json!({"type": "session_meta", "payload": other})
+            };
+            for (row, expected) in [
+                (
+                    serde_json::json!({"type": "session_meta", "payload": first}),
+                    4,
+                ),
+                (repeat, 1),
+            ] {
+                crate::snapshots::apply_codex_line(&row, &mut codex);
+                let facts = crate::snapshots::tail_source::fact_pages(&codex).unwrap();
+                let (_, data) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+                assert_eq!(data[..2], [6, expected], "{originator}, wrapped={wrapped}");
+            }
+        }
+    }
 }
 
 /// `name` with 3 responses committed, plus one session-fact page at `page`,
@@ -352,12 +399,12 @@ fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -
 }
 
 /// [format] An unknown fact version or kind holds the file as a newer
-/// build's: roster version 3 and kind 7.
+/// build's: roster version 5 and kind 7.
 #[test]
 fn other_unknown_facts_still_hold() {
     let mut route = route();
     for (name, page, bytes) in [
-        ("v3.jsonl", 6, &[6, 3, 0, 0, 0, 0, 0][..]),
+        ("v5.jsonl", 6, &[6, 5, 0, 0, 0, 0, 0][..]),
         ("kind7.jsonl", 7, &[7, 1, 0][..]),
     ] {
         let key = committed_with_fact(&mut route, name, page, bytes);
