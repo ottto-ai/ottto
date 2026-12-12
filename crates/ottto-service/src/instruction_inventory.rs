@@ -127,7 +127,9 @@ pub(crate) fn resolve_claude_mode(settings_files: &[&Path]) -> ClaudeInstruction
     for path in settings_files {
         match read_claude_settings_document(path) {
             ClaudeSettingsDocument::Missing => {}
-            ClaudeSettingsDocument::Failed => return ClaudeInstructionMode::Unknown,
+            ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Malformed => {
+                return ClaudeInstructionMode::Unknown
+            }
             ClaudeSettingsDocument::Parsed(document) => {
                 if !collect_mode_values(&document, &mut values) {
                     return ClaudeInstructionMode::Unknown;
@@ -316,11 +318,31 @@ fn capped_entries(
 }
 
 /// Tracked nested AGENTS.md paths in bytewise order, from the index only (no
-/// untracked walk). `None` when git failed, timed out or over-produced.
+/// untracked walk). `None` when git failed, timed out or over-produced, or the
+/// repository is a partial clone (`extensions.partialClone` set, or a remote
+/// whose `promisor` is true): reading its index can fetch a missing object,
+/// and some git versions can run a repository-configured helper to do it.
+/// Reading config runs nothing.
 fn nested_agents_paths(
     toplevel: &Path,
     reasons: &mut BTreeSet<PartialReason>,
 ) -> Option<BTreeSet<String>> {
+    let promisor = crate::context_footprint::git_stdout_capped(
+        toplevel,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ],
+        LS_FILES_MAX_BYTES,
+    );
+    // Exit 1: no such setting. Any other failure: no index read.
+    match promisor {
+        Err(crate::context_footprint::GitOutputError::Exit(1)) => {}
+        Ok(entries) if !partial_clone(&entries) => {}
+        _ => return None,
+    }
     let output = crate::context_footprint::git_stdout_capped(
         toplevel,
         &["ls-files", "-z", "--", "AGENTS.md", ":(glob)**/AGENTS.md"],
@@ -399,6 +421,25 @@ fn sendable_relative_path(relative: &str) -> bool {
         return false;
     }
     crate::context_footprint::safe_text(relative, MAX_RELATIVE_PATH_CHARS).is_some()
+}
+
+/// Whether `git config -z --get-regexp` entries (`key\nvalue\0`, or a bare
+/// `key\0` for a value-less true) name a partial clone: any
+/// `extensions.partialclone`, or a `remote.*.promisor` git reads as true.
+fn partial_clone(entries: &[u8]) -> bool {
+    entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let text = String::from_utf8_lossy(entry);
+            let (key, value) = text.split_once('\n').unwrap_or((text.as_ref(), "true"));
+            if key == "extensions.partialclone" {
+                return true;
+            }
+            let value = value.trim().to_ascii_lowercase();
+            matches!(value.as_str(), "true" | "yes" | "on")
+                || value.parse::<i64>().is_ok_and(|number| number != 0)
+        })
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -646,6 +687,46 @@ mod tests {
         for dir in [plain, repo] {
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A partial clone's index is never read (it could fetch a missing
+    /// object): root files are kept and the list is partial, as for a git
+    /// failure.
+    #[test]
+    fn partial_clone_skips_the_index_read() {
+        let mode = ClaudeInstructionMode::OrAgentsMd;
+        let none = BTreeSet::new();
+        for (name, key, value) in [
+            ("partial-clone", "extensions.partialClone", "origin"),
+            ("promisor-remote", "remote.origin.promisor", "true"),
+            ("promisor-yes", "remote.origin.promisor", "Yes"),
+        ] {
+            let repo = fixture_repo(name, 10);
+            git(&repo, &["config", key, value]);
+            let block =
+                build_instruction_inventory(&repo, &none, mode, InventoryPaths::Collect).unwrap();
+            assert_eq!(block.files.partial_reasons, vec![PartialReason::GitFailed]);
+            assert!(!block.files.complete);
+            let paths: Vec<&str> = block
+                .files
+                .entries
+                .iter()
+                .map(|entry| entry.relative_path.as_str())
+                .collect();
+            assert!(paths.contains(&"AGENTS.md"), "{paths:?}");
+            assert!(!paths.contains(&"backend/AGENTS.md"), "{paths:?}");
+        }
+        // A promisor flag git reads as false is not a partial clone.
+        let repo = fixture_repo("promisor-false", 10);
+        git(&repo, &["config", "remote.origin.promisor", "false"]);
+        let block =
+            build_instruction_inventory(&repo, &none, mode, InventoryPaths::Collect).unwrap();
+        assert!(block.files.complete, "{:?}", block.files.partial_reasons);
+        assert!(block
+            .files
+            .entries
+            .iter()
+            .any(|entry| entry.relative_path == "backend/AGENTS.md"));
     }
 
     #[test]

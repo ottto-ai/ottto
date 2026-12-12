@@ -28,10 +28,12 @@
 //! client, never its inventory row name. This step only ever sets `disabled`;
 //! it never enables a server. Nothing here is logged.
 
+use super::project_config;
 use super::{
     claude_project_settings, get_disabled_servers, load_json, ConfiguredServer, ServerSource,
     Transport,
 };
+use crate::snapshots::ClaudeSettingsDocument;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -302,12 +304,19 @@ impl ClaudeMcpPolicy {
         if rejected(&self.project_disabled) {
             return true;
         }
-        for settings in project
+        for path in project
             .map(|dir| claude_project_settings(dir))
             .unwrap_or_default()
-            .iter()
-            .filter_map(|path| load_json(path))
         {
+            // A project settings file that is present but cannot be read (not
+            // a regular file, oversized or an I/O error) may hold a veto: the
+            // server is not started. An empty or malformed one is skipped, as
+            // Claude Code skips it; a `.claude` that is a file holds none.
+            let settings = match project_config::read(&path) {
+                ClaudeSettingsDocument::Parsed(settings) => settings,
+                ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
+                ClaudeSettingsDocument::Failed => return true,
+            };
             let denied = rules(&settings, "deniedMcpServers").unwrap_or_default();
             if rejected(&get_disabled_servers(&settings)) || denies(&denied) {
                 return true;
@@ -508,3 +517,6 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
     p[pi..].iter().all(|c| *c == '*')
 }
+
+#[cfg(test)]
+mod tests;

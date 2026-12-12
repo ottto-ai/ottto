@@ -1378,6 +1378,81 @@ fn capped_git_output_drains_large_output_and_refuses_over_cap() {
     fs::remove_dir_all(repo).unwrap();
 }
 
+#[test]
+fn git_probes_turn_off_the_folders_fsmonitor() {
+    let command = git_command(Path::new("/repo"), &["ls-files", "-z"]);
+    let argv: Vec<&std::ffi::OsStr> = command.get_args().collect();
+    assert_eq!(
+        argv,
+        [
+            "-c",
+            "core.fsmonitor=",
+            "-c",
+            "protocol.allow=never",
+            "-C",
+            "/repo",
+            "ls-files",
+            "-z"
+        ]
+    );
+    let envs: BTreeMap<_, _> = command.get_envs().collect();
+    let os = std::ffi::OsStr::new;
+    let set: BTreeMap<_, _> = envs
+        .iter()
+        .filter_map(|(name, value)| Some((*name, (*value)?)))
+        .collect();
+    assert_eq!(
+        set,
+        BTreeMap::from([
+            (os("GIT_ALLOW_PROTOCOL"), os("")),
+            (os("GIT_NO_LAZY_FETCH"), os("1")),
+        ])
+    );
+    // Config the daemon's environment would inject is never passed on.
+    for name in GIT_CONFIG_ENV {
+        assert_eq!(envs.get(os(name)), Some(&None), "{name}");
+    }
+
+    // A folder whose own config names an fsmonitor command: plain git runs
+    // it while reading the index; the daemon's probe does not. The fixture's
+    // git ignores host config; the hook is named relative to the worktree
+    // and names its marker from its own path, so no temp path reaches a shell.
+    let repo = temp_dir("git-fsmonitor");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("README.md"), "test\n").unwrap();
+    git(&["add", "README.md"]);
+    let hook = repo.join("fsmonitor-hook");
+    let marker = repo.join("fsmonitor-hook.ran");
+    test_scratch::write_executable(&hook, b"#!/bin/sh\ntouch \"$0.ran\"\n", 0o755);
+    git(&["config", "core.fsmonitor", "./fsmonitor-hook"]);
+    git(&["ls-files", "-z"]);
+    assert!(
+        marker.exists(),
+        "plain git ls-files runs the folder's fsmonitor"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let listed = git_stdout_capped(&repo, &["ls-files", "-z"], GIT_STDOUT_MAX_BYTES).unwrap();
+    assert_eq!(listed, b"README.md\0");
+    assert_eq!(
+        git_stdout(&repo, &["rev-parse", "--is-inside-work-tree"]).as_deref(),
+        Some("true")
+    );
+    assert!(!marker.exists(), "the probe never runs the fsmonitor");
+    fs::remove_dir_all(repo).unwrap();
+}
+
 fn context_markdown_with_mcp_tools(count: usize) -> String {
     let mut markdown = String::from(
         "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### MCP Tools\n| Tool | Server | Tokens |\n|---|---|---:|\n",

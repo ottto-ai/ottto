@@ -3,7 +3,8 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Defensive size ceiling for a Claude Code settings file. Real settings files
@@ -344,47 +345,88 @@ pub(crate) fn load_claude_settings_defaults(
 fn load_claude_settings_document(path: &Path) -> Option<Value> {
     match read_claude_settings_document(path) {
         ClaudeSettingsDocument::Parsed(document) => Some(document),
-        ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Failed => None,
+        ClaudeSettingsDocument::Missing
+        | ClaudeSettingsDocument::Failed
+        | ClaudeSettingsDocument::Malformed => None,
     }
 }
 
-/// One Claude Code settings file: absent, present but not usable (unreadable,
-/// not a regular file, oversized or malformed), or parsed.
+/// One Claude Code settings file: absent, present but not readable (not a
+/// regular file, oversized, or an I/O error), read but not valid JSON (empty,
+/// not UTF-8 or malformed), or parsed.
 #[derive(Debug)]
 pub(crate) enum ClaudeSettingsDocument {
     Missing,
     Failed,
+    Malformed,
     Parsed(Value),
 }
 
-/// Read line-by-line to satisfy the streaming guard (no whole-file reads in this
-/// module); settings files are small, so the accumulated string is fine.
+/// Parse one bounded settings file (see [`read_bounded_settings_file`]).
 pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocument {
-    let opened = fs::metadata(path).and_then(|metadata| {
-        if !metadata.is_file() || metadata.len() > MAX_CLAUDE_SETTINGS_FILE_BYTES {
-            return Err(std::io::Error::other("not a bounded settings file"));
-        }
-        File::open(path)
-    });
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ClaudeSettingsDocument::Missing
-        }
-        Err(_) => return ClaudeSettingsDocument::Failed,
-    };
-    let mut raw = String::new();
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            return ClaudeSettingsDocument::Failed;
-        };
-        raw.push_str(line.as_str());
-        raw.push('\n');
+    match read_bounded_settings_file(path) {
+        Ok(bytes) => parse_claude_settings_bytes(&bytes),
+        Err(None) => ClaudeSettingsDocument::Missing,
+        Err(Some(_)) => ClaudeSettingsDocument::Failed,
     }
-    match serde_json::from_str::<Value>(&raw) {
+}
+
+/// `Parsed`, or `Malformed` for bytes that are not a JSON document.
+pub(crate) fn parse_claude_settings_bytes(bytes: &[u8]) -> ClaudeSettingsDocument {
+    match serde_json::from_slice::<Value>(bytes) {
         Ok(document) => ClaudeSettingsDocument::Parsed(document),
-        Err(_) => ClaudeSettingsDocument::Failed,
+        Err(_) => ClaudeSettingsDocument::Malformed,
     }
+}
+
+/// Why [`read_bounded_settings_file`] refused a path that exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsFileRefusal {
+    Oversized,
+    NotRegular,
+    Io,
+    /// A parent of the path is not a folder (`ENOTDIR`).
+    ParentNotFolder,
+}
+
+/// The bytes of a settings-sized regular file, read into one buffer.
+/// `Err(None)` when absent; otherwise `Err` carries why it was refused. The
+/// opened file is checked again and the read itself is capped, so a path
+/// swapped for a pipe or device after the first check, or a file that grows,
+/// cannot block or exhaust the reader.
+pub(crate) fn read_bounded_settings_file(
+    path: &Path,
+) -> Result<Vec<u8>, Option<SettingsFileRefusal>> {
+    use std::io::ErrorKind;
+    let io = |error: std::io::Error| match error.kind() {
+        ErrorKind::NotFound => None,
+        ErrorKind::NotADirectory => Some(SettingsFileRefusal::ParentNotFolder),
+        _ => Some(SettingsFileRefusal::Io),
+    };
+    let bounded = |metadata: fs::Metadata| {
+        if !metadata.is_file() {
+            Err(Some(SettingsFileRefusal::NotRegular))
+        } else if metadata.len() > MAX_CLAUDE_SETTINGS_FILE_BYTES {
+            Err(Some(SettingsFileRefusal::Oversized))
+        } else {
+            Ok(metadata.len())
+        }
+    };
+    bounded(fs::metadata(path).map_err(io)?)?;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io)?;
+    let len = bounded(file.metadata().map_err(io)?)?;
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    file.take(MAX_CLAUDE_SETTINGS_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Some(SettingsFileRefusal::Io))?;
+    if bytes.len() as u64 > MAX_CLAUDE_SETTINGS_FILE_BYTES {
+        return Err(Some(SettingsFileRefusal::Oversized));
+    }
+    Ok(bytes)
 }
 
 fn apply_claude_settings_scope(

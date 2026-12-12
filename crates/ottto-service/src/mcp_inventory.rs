@@ -27,6 +27,7 @@ use crate::snapshots::SnapshotSource;
 use crate::upload_policy::remembered_policy;
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
+use project_config::load as load_project_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -374,7 +375,7 @@ impl LoadingPolicy {
             SnapshotSource::ClaudeCode => LoadingPolicy::Claude {
                 home: home.to_path_buf(),
                 version: claude_client_version(home),
-                env: claude_loading_env(&claude_user_settings(home)),
+                env: claude_loading_env(home, None),
             },
             SnapshotSource::Codex => LoadingPolicy::Codex {
                 version: codex_version.map(str::to_string),
@@ -410,11 +411,7 @@ impl LoadingPolicy {
                     .config_dir
                     .as_deref()
                     .filter(|dir| *dir != home.as_path())
-                    .map(|dir| {
-                        let mut files = claude_user_settings(home);
-                        files.extend(claude_project_settings(dir));
-                        claude_loading_env(&files)
-                    });
+                    .map(|dir| claude_loading_env(home, Some(dir)));
                 let effective = project_env.as_ref().unwrap_or(env);
                 let decision =
                     claude_loading_decision(effective, server.always_load, version.as_deref());
@@ -536,14 +533,18 @@ fn claude_project_settings(project_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Read the deferral settings from Claude Code settings `env` blocks; a later
-/// file overrides an earlier one, as in the client.
-fn claude_loading_env(settings_files: &[PathBuf]) -> ClaudeLoadingEnv {
+/// Read the deferral settings from the `env` blocks of the user's, then the
+/// project's, Claude Code settings; a later file overrides an earlier one.
+fn claude_loading_env(home: &Path, project: Option<&Path>) -> ClaudeLoadingEnv {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
-    for settings in settings_files {
-        let Some(value) = load_json(settings) else {
-            continue;
-        };
+    let user = claude_user_settings(home)
+        .into_iter()
+        .map(|path| load_json(&path));
+    let project = project.into_iter().flat_map(claude_project_settings);
+    for value in user
+        .chain(project.map(|path| load_project_json(&path)))
+        .flatten()
+    {
         let Some(env) = value.get("env").and_then(Value::as_object) else {
             continue;
         };
@@ -830,9 +831,7 @@ fn plugin_servers(
     prefix: &str,
     normalize: fn(&str, &Value, Option<&Path>) -> Option<ConfiguredServer>,
 ) -> Vec<ConfiguredServer> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
+    let text = project_config::text(file);
     // Claude Code substitutes the plugin root for this token; a root that is
     // not valid inside a JSON string fails to parse and declares nothing.
     let text = text.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
@@ -911,13 +910,14 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                         servers.insert(name.clone(), server);
                     }
                 }
-                if let Some(dot_mcp) = load_json(&Path::new(project_dir).join(".mcp.json")) {
+                if let Some(dot_mcp) = load_project_json(&Path::new(project_dir).join(".mcp.json"))
+                {
                     let approvals: Vec<&Value> =
                         user_settings.iter().chain([project_cfg]).collect();
                     let project_settings: Vec<Value> =
                         claude_project_settings(Path::new(project_dir))
                             .iter()
-                            .filter_map(|path| load_json(path))
+                            .filter_map(|path| load_project_json(path))
                             .collect();
                     for (name, cfg) in mcp_servers_block(&dot_mcp) {
                         let Some(mut server) =
@@ -1022,7 +1022,7 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                 // No cwd here: a server off in any project is treated as off.
                 disabled_names.extend(get_disabled_servers(project_cfg));
                 for settings in claude_project_settings(Path::new(project_dir)) {
-                    if let Some(value) = load_json(&settings) {
+                    if let Some(value) = load_project_json(&settings) {
                         disabled_names.extend(get_disabled_servers(&value));
                     }
                 }
@@ -1201,6 +1201,7 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+mod project_config;
 pub(crate) mod tool_catalog;
 
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
@@ -2305,6 +2306,7 @@ fn spawn_inventory_sync(feed: Option<Arc<CodexVersionFeed>>) -> Result<()> {
                     crate::snapshot_sync::safe_error(&error)
                 );
             }
+            project_config::log_refused();
             std::thread::sleep(MCP_HARVEST_INTERVAL);
         })
         .map_err(|error| anyhow!("spawn mcp inventory sync: {error}"))?;
