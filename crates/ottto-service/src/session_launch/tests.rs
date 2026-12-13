@@ -1244,13 +1244,18 @@ fn version_probe_finds_the_selected_installs_shebang_interpreter() {
     fs::create_dir(&bin).unwrap();
     symlink("/bin/sh", bin.join("ottto-synthetic-interpreter")).unwrap();
     let cli = bin.join("claude");
+    // The probe fails if the daemon's control token reaches the CLI.
     fs::write(
         &cli,
-        "#!/usr/bin/env ottto-synthetic-interpreter\nprintf '2.1.310 (Claude Code)\\n'\n",
+        format!(
+            "#!/usr/bin/env ottto-synthetic-interpreter\ntest -z \"${{{}+x}}\" || exit 1\nprintf '2.1.310 (Claude Code)\\n'\n",
+            ottto_core::OTTTO_CONTROL_TOKEN_ENV
+        ),
     )
     .unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     unsafe { std::env::set_var("PATH", "/usr/bin:/bin") };
+    unsafe { std::env::set_var(ottto_core::OTTTO_CONTROL_TOKEN_ENV, "synthetic-token") };
     let path = crate::command_env::interactive_probe_path(root, &cli);
     assert_eq!(
         supported_version(&cli, &fixture_binding(root), root, path.as_deref()).unwrap(),

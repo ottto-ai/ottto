@@ -303,13 +303,13 @@ whether the app ran the session as one of its own scheduled tasks
 a scheduled task of the Claude desktop app, with or without a tenant key. Only
 with a valid tenant key, and when the app's records for the run agree on one
 valid task id, it also uploads a tenant-keyed HMAC of that id, so runs of one
-task can be grouped. The run's upload never carries the task id itself (the
-task list below sends it only while Readable labels is explicitly on). The update does not
-re-send past runs; a run the daemon reads again for another reason, such as
-new activity, can gain these facts then. A Codex thread that Codex marks `agent_created_thread`
-is stated as an agent launch, with no parent unless the delegation wrapper
-below supplies one. This applies to such threads read after the update; an
-ended thread uploaded before it keeps what it uploaded.
+task can be grouped. The run's upload never carries the task id itself. The
+task list below sends it only while Readable labels is explicitly on. The
+update does not re-send past runs; a run the daemon reads again for another
+reason, such as new activity, can gain these facts then. A Codex thread that
+Codex marks `agent_created_thread` is stated as an agent launch, with no parent
+unless the delegation wrapper below supplies one. This applies to such threads
+read after the update; an ended thread uploaded before it keeps what it uploaded.
 
 Job grouping also uses a tenant-keyed HMAC of the masked first qualifying human
 task, separately from its display title. Only the opaque identifier is uploaded;
@@ -458,13 +458,15 @@ changes (an unchanged result at most weekly); setting
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
 Claude Code auto memory folders: while Claude is on for this Mac, the server
-asks for it and the context read's local opt-outs above are not set, at most
-every six hours the daemon lists the auto memory folders (`projects/*/memory`) in
-`~/.claude` and in every Claude account folder registered with Ottto. It reads
-file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
-is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
-and `type`. It never starts `claude` and never reads sign-in tokens. From each
-scanned config folder's own `.claude.json` (`~/.claude.json` for `~/.claude`,
+asks for it and the context read's local opt-outs above are not set, the daemon
+lists the auto memory folders (`projects/*/memory`) in `~/.claude` and in every
+Claude account folder registered with Ottto. The pass runs at most every six
+hours (sooner after the destination changes or Readable labels is turned off).
+It reads file sizes and times, the line counts of `MEMORY.md` and, while
+Readable labels is explicitly on, the first 4 KiB of each note for its
+frontmatter `name`, `description` and `type`. It never starts `claude` and
+never reads sign-in tokens. From each scanned config folder's own `.claude.json`
+(`~/.claude.json` for `~/.claude`,
 never through a link) it reads only the account and organization ids, and
 sends them as a pair of one-way hashes (never the email address) only when they
 match the account Ottto last verified as signed in to that folder; otherwise,
@@ -481,7 +483,8 @@ day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
 off it sends counts, hashes and the salted folder id only. Note text,
 project folder names and memory folder paths never leave the Mac, and a value
 that looks like a path (including a `projects/<folder>` reference), a link, an
-email address (in any script) or a credential is not sent. A memory folder
+email address (in any script) or a credential is not sent. The daemon checks
+truncated labels again for these patterns before upload. A memory folder
 reached through a link is read only inside its config folder or your home
 folder, every folder and file read must be on a local disk, a folder replaced
 while it is read is skipped, and linked note files are not read. It uploads
@@ -526,12 +529,13 @@ different folders. The pass runs at most every six hours (sooner after the
 destination changes or Readable labels is turned off) and only after the
 daemon, since it started, has seen a recently changed Claude Code transcript
 that names a working folder (the session can be older than the daemon). It
-uploads a list that changed; an unchanged list the server accepted for the same
-destination is sent again weekly. If the app's data folders cannot all be
-listed or any list cannot be read whole, nothing is sent and the server keeps
-the previous list; that includes a list file that is a link, a cloud
-placeholder or on a network volume. Linked account and organization folders
-are skipped, and links in parent folders, also on the `SKILL.md` path, can be
+uploads a list that changed. An unchanged list becomes eligible to resend on
+the next pass after a week has elapsed since the server last accepted it for
+that destination. If the app's data folders cannot all be listed or any list
+cannot be read whole, nothing is sent and the server keeps the previous list;
+that includes a list file that is a link, a cloud placeholder or on a network
+volume. Linked account and organization folders are skipped, and links in
+parent folders, also on the `SKILL.md` path, can be
 followed. The lists follow the desktop app's folders, not the Claude accounts
 added to Ottto, so removing an account from Ottto does not stop them. A stop
 during an upload keeps the Mac from updating its upload receipt once the

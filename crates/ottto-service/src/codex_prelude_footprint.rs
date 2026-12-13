@@ -433,16 +433,19 @@ fn note_session_meta(prelude: &mut CodexPrelude, session_id: &mut Option<String>
     *session_id = id.or_else(|| Some(String::new()));
     prelude.cwd = small_text(meta.get("cwd"));
     prelude.context_window = meta.get("context_window").and_then(Value::as_u64);
+    prelude.is_fork = declares_fork(meta);
+    prelude.base_instructions_chars = base_instructions(meta).map_or(0, char_count);
+}
+
+pub(crate) fn declares_fork(meta: &Value) -> bool {
     let present = |key: &str| meta.get(key).is_some_and(|value| !value.is_null());
-    prelude.is_fork = meta.get("thread_source").and_then(Value::as_str)
-        == Some("agent_created_thread")
+    meta.get("thread_source").and_then(Value::as_str) == Some("agent_created_thread")
         || meta
             .get("forked_from_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
         || present("history_base")
-        || present("subagent_history_start_ordinal");
-    prelude.base_instructions_chars = base_instructions(meta).map_or(0, char_count);
+        || present("subagent_history_start_ordinal")
 }
 
 pub(crate) fn base_instructions(meta: &Value) -> Option<&str> {

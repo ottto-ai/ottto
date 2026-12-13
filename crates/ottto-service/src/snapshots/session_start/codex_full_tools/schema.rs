@@ -53,6 +53,10 @@ impl<'a> Fields<'a> {
         }
     }
 
+    fn has_exact_keys(&self, keys: &[&str]) -> bool {
+        self.0.len() == keys.len() && keys.iter().all(|key| self.get(key).is_some())
+    }
+
     fn known_keys(&self, shape: &[&str], root: bool) -> bool {
         self.0.iter().all(|(key, _)| {
             shape.contains(&key.as_str())
@@ -146,7 +150,7 @@ impl<'a> Renderer<'a> {
         }
 
         if let Some(description) = fields.read::<String>("description")? {
-            self.policy.description(&description)?;
+            self.policy.schema_description(&description)?;
         }
         match fields
             .read::<Value>("type")?
@@ -264,6 +268,29 @@ impl<'a> Renderer<'a> {
             self.fallback(out)?;
             return writeln!(out, ",").ok();
         }
+        // The built-in exceptions apply to the logged root property itself.
+        // Normal nested objects and references keep the strict schema rules.
+        if matches!(self.policy, RenderPolicy::Builtin) && depth == 1 && !is_reference {
+            if property.get("encrypted").is_some() {
+                if !property.has_exact_keys(&["type", "description", "encrypted"])
+                    || property.read::<String>("type")?? != "string"
+                    || !property.read::<bool>("encrypted")??
+                {
+                    return None;
+                }
+                return writeln!(out, "string,").ok();
+            }
+            if property.read::<String>("type")?.as_deref() == Some("array")
+                && let Some(raw) = property.get("items")
+            {
+                let items: Fields<'_> = serde_json::from_str(raw.get()).ok()?;
+                if items.read::<String>("type")?.as_deref() == Some("object") {
+                    check_builtin_array_keys(property)?;
+                    render_builtin_object_items(out, &items, 1)?;
+                    return writeln!(out, ",").ok();
+                }
+            }
+        }
         self.render_type(out, property, depth)?;
         out.push(',');
         if property
@@ -282,9 +309,70 @@ impl<'a> Renderer<'a> {
 
     fn render_description(&self, out: &mut String, fields: &Fields<'_>) -> Option<()> {
         if let Some(description) = fields.read::<String>("description")? {
-            self.policy.description(&description)?;
+            self.policy.schema_description(&description)?;
             writeln!(out, "// {description}").ok()?;
         }
         Some(())
     }
+}
+
+// Only these two array shapes have been calibrated. A minimum is validated
+// as a schema value and contributes no text in this rendering.
+fn check_builtin_array_keys(array: &Fields<'_>) -> Option<bool> {
+    if array.has_exact_keys(&["description", "items", "type"]) {
+        Some(false)
+    } else if array.has_exact_keys(&["description", "items", "minItems", "type"]) {
+        array.read::<u64>("minItems")??;
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Once a root property admits an object array, its items use the indented
+/// shape below. Each nested object array adds four spaces. The root parameter
+/// object and the ordinary schema path retain their existing rendering.
+fn render_builtin_object_items(out: &mut String, items: &Fields<'_>, level: usize) -> Option<()> {
+    if level * 2 >= MAX_SCHEMA_DEPTH
+        || !items.has_exact_keys(&["additionalProperties", "properties", "required", "type"])
+        || items.read::<bool>("additionalProperties")??
+    {
+        return None;
+    }
+    let properties: Fields<'_> = serde_json::from_str(items.get("properties")?.get()).ok()?;
+    let required = items.read::<Vec<String>>("required")??;
+    if !required.iter().all(|key| properties.get(key).is_some()) {
+        return None;
+    }
+    let indent = level * 4;
+    writeln!(out, "{{").ok()?;
+    for (key, raw) in properties.0 {
+        let property: Fields<'_> = serde_json::from_str(raw.get()).ok()?;
+        let description = property.read::<String>("description")??;
+        RenderPolicy::Builtin.schema_description(&description)?;
+        let optional = if required.contains(&key) { "" } else { "?" };
+        writeln!(out, "{:indent$}// {description}", "").ok()?;
+        write!(out, "{:indent$}{key}{optional}: ", "").ok()?;
+        match property.read::<String>("type")??.as_str() {
+            "string" if property.has_exact_keys(&["description", "type"]) => {
+                out.push_str("string");
+            }
+            "array" => {
+                let has_minimum = check_builtin_array_keys(&property)?;
+                let nested: Fields<'_> = serde_json::from_str(property.get("items")?.get()).ok()?;
+                match nested.read::<String>("type")??.as_str() {
+                    "object" if !has_minimum => {
+                        render_builtin_object_items(out, &nested, level + 1)?
+                    }
+                    "string" if has_minimum && nested.has_exact_keys(&["type"]) => {
+                        out.push_str("string[]");
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        writeln!(out, ",").ok()?;
+    }
+    write!(out, "{:indent$}}}[]", "").ok()
 }

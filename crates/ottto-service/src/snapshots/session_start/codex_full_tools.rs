@@ -1,5 +1,6 @@
 //! Render request-one Codex tool namespaces for the exact input-token check.
 
+use crate::durable_tail_codec::{Corrupt, Dec, Enc, Refuse};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -15,9 +16,12 @@ mod schema;
 const FIRST_MCP_NAMESPACE_TOKENS: u64 = 5;
 const BUILTIN_NAMESPACE_TOKENS: u64 = 5;
 const MESSAGE_TOKENS: u64 = 4;
-const REQUEST_TOKENS: u64 = 31; // "# Tools" and the opening request framing.
+// Two tokens for "# Tools" and 30 for the opening request framing.
+const REQUEST_TOKENS: u64 = 32;
+
 #[derive(Clone, Copy)]
 enum RenderPolicy {
+    Builtin,
     Strict,
     SingleMcp,
 }
@@ -28,6 +32,15 @@ impl RenderPolicy {
     }
 
     fn description(self, text: &str) -> Option<()> {
+        match self {
+            Self::Builtin => !text.contains('\r'),
+            Self::Strict => !text.contains(['\r', '\n']),
+            Self::SingleMcp => true,
+        }
+        .then_some(())
+    }
+
+    fn schema_description(self, text: &str) -> Option<()> {
         (self.allows_unproven() || !text.contains(['\r', '\n'])).then_some(())
     }
 }
@@ -62,10 +75,10 @@ impl OpeningTools {
             text.clear();
             let namespace: Namespace<'_> = serde_json::from_str(raw.get()).ok()?;
             let is_mcp = namespace.name.starts_with("mcp__");
-            let policy = if is_mcp && mcp_count == 1 {
-                RenderPolicy::SingleMcp
-            } else {
-                RenderPolicy::Strict
+            let policy = match (is_mcp, mcp_count) {
+                (false, _) => RenderPolicy::Builtin,
+                (true, 1) => RenderPolicy::SingleMcp,
+                (true, _) => RenderPolicy::Strict,
             };
             namespace.render(&mut text, policy)?;
             let framing = if is_mcp {
@@ -92,6 +105,21 @@ impl OpeningTools {
 
     pub(super) fn counted(&self) -> bool {
         self.tokens.is_some()
+    }
+
+    pub(super) fn put_count(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
+        e.varint(self.messages)?;
+        // A counted list includes at least the first MCP namespace frame.
+        e.varint(self.tokens.unwrap_or(0))
+    }
+
+    pub(super) fn take_count(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
+        let messages = d.varint()?;
+        let tokens = d.varint()?;
+        Ok(Self {
+            messages,
+            tokens: (tokens != 0).then_some(tokens),
+        })
     }
 
     /// A logged base-instructions message was counted with the other
@@ -214,6 +242,8 @@ impl Tool<'_> {
             format,
         } = self;
         policy.description(description)?;
+        // The tool comment has one prefix. Continuation lines and blank
+        // lines from Codex's logged description are copied verbatim.
         writeln!(out, "// {description}").ok()?;
         match (kind, strict, parameters, format) {
             (ToolKind::Function, _, Some(schema), None) => {
@@ -231,6 +261,31 @@ impl Tool<'_> {
 }
 
 impl SessionStartState {
+    /// A repeated header can arrive on either side of a checkpoint. Its
+    /// opening metadata must agree before the provisional tools can prove.
+    pub(in crate::snapshots) fn fence_repeated_codex_tools_header(&mut self, meta: &Value) {
+        let (Some(prelude), super::CodexStartTokens::Open(open), Some(roster)) =
+            (&self.codex_prelude, self.codex_tokens, &mut self.mcp_roster)
+        else {
+            return;
+        };
+        let repeated = str_at(meta, "id").or_else(|| str_at(meta, "session_id"));
+        let different_session = prelude
+            .session_id()
+            .zip(repeated)
+            .is_some_and(|(first, next)| {
+                crate::snapshots::resolve_codex_identity(first)
+                    != crate::snapshots::resolve_codex_identity(next)
+            });
+        if different_session
+            || super::base_instructions(meta).map(super::codex_system_digest)
+                != open.metadata.map(|text| text.digest)
+            || crate::codex_prelude_footprint::declares_fork(meta) != prelude.prelude().is_fork
+        {
+            roster.invalidate_codex_tools();
+        }
+    }
+
     /// One owned Codex line.
     #[cfg(test)]
     pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
@@ -244,8 +299,12 @@ impl SessionStartState {
         raw: Option<&str>,
     ) {
         let opening = self.codex_requests == 0 && !self.codex_input_closed();
+        let open = match &mut self.codex_tokens {
+            super::CodexStartTokens::Open(open) => Some(open),
+            _ => None,
+        };
         let lines = match &mut self.mcp_roster {
-            Some(roster) => roster.observe_codex(value, opening, raw),
+            Some(roster) => roster.observe_codex(value, opening, raw, open),
             None => Vec::new(),
         };
         if self.frozen {

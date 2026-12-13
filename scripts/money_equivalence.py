@@ -49,6 +49,7 @@ HEAD_ONLY_FIXTURES = (
     "codex_gpt_6_2_long_context",
     "codex_desktop_root_start",
     "codex_desktop_subagent_start",
+    "codex_mcp_full_tokens",
     "claude_status_s01_default_only",
     "claude_status_s02_lexical_tie",
     "claude_status_s03_health_first",
@@ -160,12 +161,11 @@ REQUIRED_STEP_TRACES = {
 } | {
     f"{row}-result-{run}" for row in _SCHEDULE_RESULT_ROWS
     for run in range(len(_SCHEDULE_RUN_CYCLES[row]))
-}
+} | {"codex_continuation_prepare"}
 # A new row is required on the head and can be uncompared only when absent
 # from the base. Once present on both sides its receipt must match.
 HEAD_ONLY_STEP_TRACES = frozenset({
-    "codex_continuation_prepare", "ordinary_prepare_claude", "ordinary_prepare_codex",
-    "ordinary_prepare_pi",
+    "ordinary_prepare_claude", "ordinary_prepare_codex", "ordinary_prepare_pi",
 })
 # A change that means to alter a row's receipt (a declared addition, a signed
 # money diff or an intended scan behaviour change) lists the row under
