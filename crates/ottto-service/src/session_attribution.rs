@@ -201,14 +201,7 @@ impl SessionAttributionContext {
         encoded_key: Option<&str>,
         key_version: Option<&str>,
     ) -> Option<Self> {
-        if !enabled || key_version != Some(SESSION_ATTRIBUTION_HMAC_KEY_VERSION) {
-            return None;
-        }
-        let key = URL_SAFE_NO_PAD.decode(encoded_key?).ok()?;
-        if key.len() != 32 {
-            return None;
-        }
-        let key = Zeroizing::new(key);
+        let key = attribution_key(enabled, encoded_key, key_version)?;
         let provider_schedules = if source == SnapshotSource::Codex {
             cached_codex_schedule_inventory(home, &key)
         } else {
@@ -664,6 +657,20 @@ fn read_bounded_toml(path: &Path) -> Option<DocumentMut> {
         return None;
     }
     std::str::from_utf8(&bytes).ok()?.parse().ok()
+}
+
+/// The hint's attribution key: only while attribution is enabled, at the
+/// current key version and exactly 32 bytes. Never serialized or logged.
+pub(crate) fn attribution_key(
+    enabled: bool,
+    encoded_key: Option<&str>,
+    key_version: Option<&str>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    if !enabled || key_version != Some(SESSION_ATTRIBUTION_HMAC_KEY_VERSION) {
+        return None;
+    }
+    let key = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded_key?).ok()?);
+    (key.len() == 32).then_some(key)
 }
 
 pub(crate) fn opaque_hmac_id(key: &[u8], domain: &str, material: &str) -> Option<String> {

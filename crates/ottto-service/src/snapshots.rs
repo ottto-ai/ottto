@@ -1585,6 +1585,16 @@ use session_facts::display_title::{
 
 mod scan;
 
+pub(crate) use sources::claude::desktop_titles::claude_desktop_folder_owner;
+
+/// The workspace hash a session run stores for `cwd`.
+#[cfg(test)]
+pub(crate) fn session_workspace_hash_for_test(cwd: &str) -> Option<String> {
+    let mut accumulator = scan::accumulator::SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    accumulator.set_workspace_hash(Some(cwd.to_string()));
+    accumulator.workspace_hash
+}
+
 /// A workspace's repository identity through the snapshot path's bounded
 /// cache (labels on), for the memory inventory's store binding.
 pub(crate) fn repository_identity_cached(
