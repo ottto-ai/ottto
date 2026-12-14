@@ -202,7 +202,7 @@ pub(crate) fn harvest_allowed(
         }
         // An unwritable grant might be an Off update the disk could not save.
         let mut marker = String::new();
-        return open_harvest_grant(path)
+        return open_harvest_grant(path, true)
             .and_then(|file| file.take(65).read_to_string(&mut marker))
             .is_ok()
             && marker == grant;
@@ -221,10 +221,10 @@ pub(crate) fn harvest_allowed(
     enabled
 }
 
-fn open_harvest_grant(path: &Path) -> io::Result<fs::File> {
+fn open_harvest_grant(path: &Path, writable: bool) -> io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(writable)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
@@ -236,12 +236,12 @@ fn open_harvest_grant(path: &Path) -> io::Result<fs::File> {
 /// A lost worker reply may have carried a revocation. Discard an ambiguous
 /// grant before it can be reused after a restart, keeping legacy Off markers.
 pub(crate) fn discard_saved_harvest_grant(path: &Path) {
-    if let Ok(file) = open_harvest_grant(path) {
+    if let Ok(file) = open_harvest_grant(path, false) {
         let mut marker = String::new();
         if (&file).take(65).read_to_string(&mut marker).is_ok()
             && crate::hex::is_sha256_lower(&marker)
         {
-            let _ = file.set_len(0).and_then(|()| file.sync_data());
+            let _ = fs::remove_file(path);
         }
     }
 }

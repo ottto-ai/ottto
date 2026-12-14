@@ -135,13 +135,13 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
         // A lost reply could include an Off decision the worker could not
         // write. Require a fresh hint before using either saved grant.
         let support = ottto_core::default_support_dir();
-        let lease = lock_state(&state_dir(&support)).ok().flatten();
         for (source, _) in source_order(0) {
-            let marker = org_disabled_marker_path(&support, source);
-            if lease.is_some() {
-                discard_saved_harvest_grant(&marker);
-            }
-            worktrees.failed_harvest_revocations.insert(marker);
+            worktrees
+                .failed_harvest_revocations
+                .insert(org_disabled_marker_path(&support, source));
+        }
+        if let Some(_lease) = wait_for_state_lock(&state_dir(&support)) {
+            worktrees.discard_failed_grants(&support);
         }
     }
     // After the worker exited, so its scopes have committed (or it died).
@@ -179,19 +179,23 @@ fn post_run_health(worker: WorkerCounts) -> PostCounts {
 /// Mark the run's record while holding the state lease, then release it
 /// before credentials, DNS or network work can block another worker.
 pub(super) fn take_run_health(dir: &Path, today: Day) -> Option<super::health::HealthRecord> {
+    let _lease = wait_for_state_lock(dir)?;
+    super::health::take_pending(dir, today)
+}
+
+fn wait_for_state_lock(dir: &Path) -> Option<File> {
     // SIGKILL is asynchronous: allow the OS to release the dead worker's
     // lease without turning an optional health report into an unbounded wait.
     let until = Instant::now() + std::time::Duration::from_secs(1);
-    let _lease = loop {
+    loop {
         if let Some(lease) = lock_state(dir).ok()? {
-            break lease;
+            return Some(lease);
         }
         if Instant::now() >= until {
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    super::health::take_pending(dir, today)
+    }
 }
 
 /// Posts with the composition upload's credentials: a relay token per agent.
@@ -452,6 +456,7 @@ pub fn run_context_composition_worker() -> Result<()> {
     };
     start_watchdog(WORKER_CAP);
     let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
+    worktrees.discard_failed_grants(&support_dir);
     drop(replace_failed_harvest_revocations(std::mem::take(
         &mut worktrees.failed_harvest_revocations,
     )));
@@ -859,6 +864,17 @@ pub(super) struct WorktreeCache {
     seen: BTreeMap<Source, SeenIndex>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     failed_harvest_revocations: BTreeSet<PathBuf>,
+}
+
+impl WorktreeCache {
+    fn discard_failed_grants(&self, support: &Path) {
+        for (source, _) in source_order(0) {
+            let marker = org_disabled_marker_path(support, source);
+            if self.failed_harvest_revocations.contains(&marker) {
+                discard_saved_harvest_grant(&marker);
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

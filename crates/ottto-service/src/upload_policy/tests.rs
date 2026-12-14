@@ -494,6 +494,11 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
     if unsafe { libc::geteuid() } != 0 {
         assert!(!harvest_allowed(&path, "destination", "namespace", None));
     }
+    discard_saved_harvest_grant(&path);
+    assert!(
+        !path.exists(),
+        "a writable directory can remove a read-only grant"
+    );
     // A failed Off write must survive the reappearance of a writable old grant.
     assert!(harvest_allowed(
         &path,
