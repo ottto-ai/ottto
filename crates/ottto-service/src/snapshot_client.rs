@@ -806,10 +806,8 @@ pub struct ActivityHintResponse {
     pub scheduled_task_inventory_contract: Option<String>,
     #[serde(default)]
     pub session_attribution_enabled: bool,
-    /// Additive server capability for bounded private labels on opaque
-    /// attribution facts. Defaults false so a new daemon never sends nested
-    /// fields to an older backend. The backend derives this from the existing
-    /// `session_titles_enabled` privacy choice; it is not a second consent.
+    /// The server derives this label capability from session-title consent.
+    /// Older servers omit it, which keeps the optional labels off.
     #[serde(default)]
     pub session_attribution_labels_enabled: bool,
     #[serde(default, skip_serializing)]
@@ -3807,28 +3805,6 @@ mod tests {
         assert!(Policy::from_hint(&omitted).workspace());
         // A failed fetch leaves the policy unknown: labels stay on the machine.
         assert!(!Policy::MOST_PRIVATE.workspace());
-    }
-
-    /// [behaviour] The scheduler capability defaults off and does not affect walk or policy identity.
-    #[test]
-    fn scheduler_label_capability_is_runtime_only() {
-        let baseline: ActivityHintResponse = serde_json::from_str(&activity_hint_json("")).unwrap();
-        assert!(!baseline.session_attribution_scheduler_labels);
-        for enabled in [false, true] {
-            let hinted: ActivityHintResponse = serde_json::from_str(&activity_hint_json(&format!(
-                r#", "session_attribution_scheduler_labels":{enabled}"#
-            )))
-            .unwrap();
-            assert_eq!(hinted.session_attribution_scheduler_labels, enabled);
-            assert_eq!(
-                serde_json::to_vec(&hinted).unwrap(),
-                serde_json::to_vec(&baseline).unwrap()
-            );
-            assert_eq!(
-                crate::upload_policy::SnapshotUploadPolicy::from_hint(&hinted),
-                crate::upload_policy::SnapshotUploadPolicy::from_hint(&baseline),
-            );
-        }
     }
 
     #[test]

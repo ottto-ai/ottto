@@ -350,7 +350,8 @@ single proven job is remembered in memory for that session, bounded, so attribut
 survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
 repository. Interval jobs require a live job-PID relationship. Missing access,
-timeouts, and ambiguity produce no external-scheduler fact.
+timeouts, and ambiguity prevent live attribution. A calendar job can still
+qualify through static correlation.
 For an attributed launchd run, the daemon uploads a keyed job identifier.
 With readable labels and attribution labels enabled and server support,
 it also uploads the job's label when it fits the 96-byte ASCII token limit.

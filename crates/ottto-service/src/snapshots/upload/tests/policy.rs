@@ -238,6 +238,34 @@ fn each_gated_label_follows_its_rule_on_the_wire() {
     }
 }
 
+/// [behaviour] The scheduler capability defaults off and cannot change walk or policy identity.
+#[test]
+fn scheduler_label_capability_is_runtime_only() {
+    use crate::snapshot_client::decode_activity_hint;
+    let raw = serde_json::json!({
+        "source": "claude_code", "server_time": "2026-12-10T12:00:00Z",
+        "record_count_15m": 0, "record_count_24h": 0,
+        "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
+        "recommended_scan_after": "2026-12-10T12:05:00Z",
+    });
+    let baseline = decode_activity_hint(raw.clone()).unwrap();
+    assert!(!baseline.session_attribution_scheduler_labels);
+    for enabled in [false, true] {
+        let mut value = raw.clone();
+        value["session_attribution_scheduler_labels"] = enabled.into();
+        let hint = decode_activity_hint(value).unwrap();
+        assert_eq!(hint.session_attribution_scheduler_labels, enabled);
+        assert_eq!(
+            serde_json::to_vec(&hint).unwrap(),
+            serde_json::to_vec(&baseline).unwrap()
+        );
+        assert_eq!(
+            SnapshotUploadPolicy::from_hint(&hint),
+            SnapshotUploadPolicy::from_hint(&baseline),
+        );
+    }
+}
+
 /// [behaviour] The wire accepts both shared shapes and only exposes a name with every gate on.
 #[test]
 fn scheduler_label_wire_matches_the_shared_fixture() {
