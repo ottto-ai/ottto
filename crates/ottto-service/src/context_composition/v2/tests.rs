@@ -2418,6 +2418,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
         harvest::refresh_worktrees(
             &base,
             "device|machine|api",
+            "namespace",
             (crate::snapshots::SnapshotSource::ClaudeCode, Source::Claude),
             today,
             cache,

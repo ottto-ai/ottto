@@ -20,6 +20,17 @@ fn views(dir: &Path, count: usize) -> Vec<FileView> {
         .collect()
 }
 
+#[test]
+fn an_existing_observer_skips_files_after_a_new_opt_out() {
+    let dir = ScratchDir::new("prelude-harvest-opt-out");
+    let files = views(&dir, 2);
+    let feed = Arc::new(CodexPreludeFeed::default());
+    let mut observer = feed.observer(&[dir.to_path_buf()]);
+    assert!(matches!(observer.begin(&files[0]), Want::Lines));
+    feed.set_harvest_enabled(false);
+    assert!(matches!(observer.begin(&files[1]), Want::Skip));
+}
+
 fn done(cwd: String, text: usize) -> State {
     State::Done(
         Box::new(CodexPrelude {

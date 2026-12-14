@@ -67,7 +67,7 @@ use crate::snapshot_client::{
     load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
 };
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{harvest_allowed, saved_harvest_setting, FootprintRules};
+use crate::upload_policy::{harvest_allowed, saved_harvest_disabled, FootprintRules};
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -524,7 +524,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let mut record = begin_run(&dir, now)?;
+    let record = begin_run(&dir, now)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -546,68 +546,90 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         return Err(anyhow!("relay device binding changed during setup"));
     }
     let client = SnapshotApiClient::new(api_base_url.clone());
-    let mut resolver = GitScopeResolver;
-    let start_destination = crate::snapshots::start_verdict_store::destination(
-        &crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret),
-        &api_base_url,
-        &machine_id,
-    );
-    let mut run = if let Some(record) = &record {
-        Some(Run {
-            start_verdicts: crate::snapshots::start_verdict_store::load(
-                support_dir,
-                &start_destination,
-                now.unix_timestamp(),
-            ),
-            state_dir: dir.clone(),
-            now,
-            deadline: Instant::now() + RUN_WALL_CAP,
-            resolver: &mut resolver,
-            repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
-            repair_budget: REPAIR_BYTES_PER_DAY,
-            large_turn: large_turn(today, record.repair_used),
-            large_set_aside: None,
-        })
-    } else {
-        None
-    };
-    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
-        if !enabled.contains(&snapshot_source) {
-            continue;
-        }
-        let relay_token = client
-            .issue_relay_token(&device, &device_secret, snapshot_source)
+    let namespace =
+        crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
+    let activity = |source| {
+        let token = client
+            .issue_relay_token(&device, &device_secret, source)
             .ok();
-        let fetched = relay_token.as_deref().and_then(|token| {
-            crate::snapshot_sync::small_source_upload(snapshot_source, || {
-                client.get_activity_hint(token)
-            })
-            .ok()
+        let hint = token.as_deref().and_then(|token| {
+            crate::snapshot_sync::small_source_upload(source, || client.get_activity_hint(token))
+                .ok()
         });
-        let agent = agent_source_label(snapshot_source);
-        if refresh_worktrees(
+        (token, hint)
+    };
+    let sources = source_order(slot);
+    let mut first = None;
+    // Preserve both maps before either scan: a checkout may disappear while
+    // the other source's scan is running.
+    let admitted: [bool; 2] = std::array::from_fn(|n| {
+        let (snapshot_source, source) = sources[n];
+        if !enabled.contains(&snapshot_source) {
+            return false;
+        }
+        let (token, hint) = activity(snapshot_source);
+        let allowed = refresh_worktrees(
             support_dir,
             &destination,
+            &namespace,
             (snapshot_source, source),
             today,
             worktrees,
-            fetched.as_ref(),
+            hint.as_ref(),
         )
-        .is_none()
-        {
-            if let Some(health) = &mut health {
-                health.remove(agent);
-            }
-            continue;
+        .is_some();
+        if allowed && n == 0 && record.is_some() {
+            first = Some((token, hint));
         }
-        let (Some(run), Some(record), Some(health)) = (&mut run, &mut record, &mut health) else {
-            continue;
-        };
+        if !allowed && let Some(health) = &mut health {
+            health.remove(agent_source_label(snapshot_source));
+        }
+        allowed
+    });
+    let (Some(mut record), Some(mut health)) = (record, health) else {
+        return Ok(());
+    };
+    let mut resolver = GitScopeResolver;
+    let start_destination =
+        crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
+    let mut run = Run {
+        start_verdicts: crate::snapshots::start_verdict_store::load(
+            support_dir,
+            &start_destination,
+            now.unix_timestamp(),
+        ),
+        state_dir: dir.clone(),
+        now,
+        deadline: Instant::now() + RUN_WALL_CAP,
+        resolver: &mut resolver,
+        repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: large_turn(today, record.repair_used),
+        large_set_aside: None,
+    };
+    for (n, (snapshot_source, source)) in sources.into_iter().enumerate() {
         // The day's agent read first without taking its turn: the other may.
         if n == 1 && run.large_turn.is_some() {
             run.large_turn = Some(source);
         }
-        if Instant::now() >= run.deadline {
+        if !admitted[n] || Instant::now() >= run.deadline {
+            continue;
+        }
+        let agent = agent_source_label(snapshot_source);
+        // The second source checks again after the first scan, which may take
+        // long enough for consent to change or the relay token to age out.
+        let (relay_token, fetched) = first.take().unwrap_or_else(|| activity(snapshot_source));
+        if n == 1
+            && !harvest_allowed(
+                &org_disabled_marker_path(support_dir, snapshot_source),
+                &destination,
+                &namespace,
+                fetched
+                    .as_ref()
+                    .map(|hint| hint.context_footprint_harvest_enabled),
+            )
+        {
+            health.remove(agent);
             continue;
         }
         let roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
@@ -639,7 +661,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             names_withheld: rules.names_withheld,
         });
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let stats = run_source(run, source, &roots, target);
+        let stats = run_source(&mut run, source, &roots, target);
         let growth_days = record
             .backlog
             .entry(source.label().to_string())
@@ -653,10 +675,8 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         ));
         print_metrics(source, &stats, now);
     }
-    if let (Some(run), Some(mut record)) = (run, record) {
-        record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
-        let _ = write_json(&dir.join("run.json"), &record);
-    }
+    record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
+    let _ = write_json(&dir.join("run.json"), &record);
     Ok(())
 }
 
@@ -672,8 +692,7 @@ pub(super) fn begin_run_health(
     let mut entries = Vec::new();
     for (source, _) in source_order(run_slot(now.unix_timestamp())) {
         if enabled.contains(&source)
-            && saved_harvest_setting(&org_disabled_marker_path(support_dir, source), destination)
-                != Some(false)
+            && !saved_harvest_disabled(&org_disabled_marker_path(support_dir, source), destination)
         {
             entries.push(HealthEntry::started(agent_source_label(source), now));
         }
@@ -855,6 +874,7 @@ fn index_witness(path: &Path) -> Option<(u64, Stamp)> {
 pub(super) fn refresh_worktrees(
     support_dir: &Path,
     destination: &str,
+    namespace: &str,
     (snapshot_source, source): (SnapshotSource, Source),
     today: Day,
     cache: &mut WorktreeCache,
@@ -863,6 +883,7 @@ pub(super) fn refresh_worktrees(
     harvest_allowed(
         &org_disabled_marker_path(support_dir, snapshot_source),
         destination,
+        namespace,
         hint.map(|hint| hint.context_footprint_harvest_enabled),
     )
     .then(|| map_worktrees(&state_dir(support_dir), source, today, cache))

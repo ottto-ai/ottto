@@ -459,14 +459,39 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
                 harvest_allowed(
                     &path,
                     destination,
+                    "namespace",
                     hint.map(|h| h.context_footprint_harvest_enabled)
                 ),
                 expected
             );
-            assert!(!harvest_allowed(&path, "another destination", None));
+            assert!(!harvest_allowed(
+                &path,
+                "another destination",
+                "namespace",
+                None
+            ));
+            assert!(!harvest_allowed(
+                &path,
+                destination,
+                "changed namespace",
+                None
+            ));
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), destination);
-        assert_eq!(saved_harvest_setting(&path, destination), Some(false));
+        assert!(saved_harvest_disabled(&path, destination));
+    }
+    // An old enabled marker that cannot be updated is not outage consent.
+    assert!(harvest_allowed(
+        &path,
+        "destination",
+        "namespace",
+        Some(true)
+    ));
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(!harvest_allowed(&path, "destination", "namespace", None));
     }
     fs::remove_dir_all(support).unwrap();
 }

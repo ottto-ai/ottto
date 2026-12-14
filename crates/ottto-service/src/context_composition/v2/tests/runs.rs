@@ -581,7 +581,12 @@ fn health_parent_reports_workers_stopped_before_run_source_and_keeps_opt_out() {
             &dir,
             SnapshotSource::Codex,
         );
-        crate::upload_policy::harvest_allowed(&marker, "device|machine|api", Some(false));
+        crate::upload_policy::harvest_allowed(
+            &marker,
+            "device|machine|api",
+            "namespace",
+            Some(false),
+        );
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",

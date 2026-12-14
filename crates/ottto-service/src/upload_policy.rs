@@ -28,6 +28,8 @@ use crate::snapshots::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// The one MCP entry a snapshot sends while names are hidden. Both segments must
@@ -158,34 +160,55 @@ fn remembered_policy_path(support_dir: &Path, destination: &str) -> PathBuf {
         .join(format!("{}.json", sha256_hex(&[destination])))
 }
 
-/// The existing opt-out marker holds this destination's last decision. A
-/// legacy marker is Off. No matching decision means the harvest waits.
-pub(crate) fn saved_harvest_setting(path: &Path, marker_identity: &str) -> Option<bool> {
-    let marker = fs::read_to_string(path).ok()?;
-    let (identity, enabled) = marker
-        .trim()
-        .strip_prefix("enabled\n")
-        .map_or((marker.trim(), false), |identity| (identity, true));
-    (identity == marker_identity).then_some(enabled)
+/// Previous builds and interrupted workers can leave an Off marker.
+pub(crate) fn saved_harvest_disabled(path: &Path, marker_identity: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|marker| marker.trim() == marker_identity)
 }
 
-/// A decoded hint is authoritative even when an older server omitted the
-/// field and the decoder supplied its default. An outage reuses saved consent.
-pub(crate) fn harvest_allowed(path: &Path, marker_identity: &str, hint: Option<bool>) -> bool {
+/// The existing marker holds the last observed setting. Off keeps the old
+/// representation. On also binds to the authenticated account's
+/// namespace, so replacing credentials for another account requires a new hint.
+pub(crate) fn harvest_allowed(
+    path: &Path,
+    marker_identity: &str,
+    namespace: &str,
+    hint: Option<bool>,
+) -> bool {
+    let grant = sha256_hex(&["context-harvest-grant", marker_identity, namespace]);
     let Some(enabled) = hint else {
-        return saved_harvest_setting(path, marker_identity) == Some(true);
+        // An unwritable grant might be an Off update the disk could not save.
+        let mut marker = String::new();
+        return open_harvest_grant(path)
+            .and_then(|file| file.take(65).read_to_string(&mut marker))
+            .is_ok()
+            && marker == grant;
     };
-    let marker = if enabled {
-        format!("enabled\n{marker_identity}")
-    } else {
-        marker_identity.to_owned()
-    };
-    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err() && !enabled
+    let marker = if enabled { &grant } else { marker_identity };
+    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err()
+        && !enabled
+        && fs::remove_file(path).is_err()
+        && let Ok(file) = open_harvest_grant(path)
     {
-        // An old grant must not authorize another pass after a failed revocation write.
-        let _ = fs::remove_file(path);
+        // Invalidate an old grant even if the replacement could not be written.
+        // When the directory is unwritable the owner can still truncate its file.
+        let mut prior = String::new();
+        if (&file).take(65).read_to_string(&mut prior).is_ok() && prior == grant {
+            let _ = file.set_len(0);
+        }
     }
     enabled
+}
+
+fn open_harvest_grant(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("harvest marker is not a file"));
+    }
+    Ok(file)
 }
 
 /// Whether this pass's server accepts withheld totals. A failed hint says no.
