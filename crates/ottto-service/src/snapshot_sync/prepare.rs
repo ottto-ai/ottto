@@ -798,6 +798,7 @@ pub(super) fn prepare_sync_source_inner(
             device,
             device_secret,
             support_dir,
+            &daemon.codex_preludes,
             CollectorStatus {
                 source,
                 machine_id,
@@ -848,6 +849,7 @@ pub(super) fn prepare_sync_source_inner(
             device,
             device_secret,
             support_dir,
+            &daemon.codex_preludes,
             CollectorStatus {
                 source,
                 machine_id,

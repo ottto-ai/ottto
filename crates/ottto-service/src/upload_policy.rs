@@ -233,6 +233,19 @@ fn open_harvest_grant(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// A lost worker reply may have carried a revocation. Discard an ambiguous
+/// grant before it can be reused after a restart, keeping legacy Off markers.
+pub(crate) fn discard_saved_harvest_grant(path: &Path) {
+    if let Ok(file) = open_harvest_grant(path) {
+        let mut marker = String::new();
+        if (&file).take(65).read_to_string(&mut marker).is_ok()
+            && crate::hex::is_sha256_lower(&marker)
+        {
+            let _ = file.set_len(0).and_then(|()| file.sync_data());
+        }
+    }
+}
+
 /// Whether this pass's server accepts withheld totals. A failed hint says no.
 fn names_withheld_accepted(hint: Option<&ActivityHintResponse>) -> bool {
     hint.and_then(|hint| hint.names_withheld_contract.as_deref()) == Some(NAMES_WITHHELD_CONTRACT)

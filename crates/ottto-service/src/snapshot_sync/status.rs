@@ -1129,6 +1129,7 @@ pub(super) fn withdraw_and_report_policy_stop(
     device: &LocalDeviceBinding,
     device_secret: &str,
     support_dir: &Path,
+    codex_preludes: &CodexPreludeFeed,
     status: CollectorStatus<'_>,
 ) -> Result<()> {
     let source = status.source;
@@ -1148,7 +1149,7 @@ pub(super) fn withdraw_and_report_policy_stop(
         device,
         device_secret,
         support_dir,
-        None,
+        Some(codex_preludes),
         TerminalManifestSource::Withdraw,
         status,
     )?;

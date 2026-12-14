@@ -68,7 +68,8 @@ use crate::snapshot_client::{
 };
 use crate::snapshots::SnapshotSource;
 use crate::upload_policy::{
-    harvest_allowed, replace_failed_harvest_revocations, saved_harvest_disabled, FootprintRules,
+    discard_saved_harvest_grant, harvest_allowed, replace_failed_harvest_revocations,
+    saved_harvest_disabled, FootprintRules,
 };
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -130,25 +131,23 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
         _ if result.is_err() => (0, 1, 0),
         _ => (0, 0, 0),
     };
+    if result.is_err() && locked == 0 {
+        // A lost reply could include an Off decision the worker could not
+        // write. Require a fresh hint before using either saved grant.
+        let support = ottto_core::default_support_dir();
+        let lease = lock_state(&state_dir(&support)).ok().flatten();
+        for (source, _) in source_order(0) {
+            let marker = org_disabled_marker_path(&support, source);
+            if lease.is_some() {
+                discard_saved_harvest_grant(&marker);
+            }
+            worktrees.failed_harvest_revocations.insert(marker);
+        }
+    }
     // After the worker exited, so its scopes have committed (or it died).
     let health = post_run_health(WorkerCounts { timeouts, failures });
     eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={} health_refused={}", health.sent, health.failed, health.refused);
-    match result {
-        Ok(next) => *worktrees = next,
-        Err(error) => {
-            if locked == 0 {
-                // A lost reply could include an Off decision that the worker
-                // could not write. Require fresh hints before using either grant.
-                let support = ottto_core::default_support_dir();
-                for (source, _) in source_order(0) {
-                    worktrees
-                        .failed_harvest_revocations
-                        .insert(org_disabled_marker_path(&support, source));
-                }
-            }
-            return Err(error);
-        }
-    }
+    *worktrees = result?;
     Ok(())
 }
 

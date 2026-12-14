@@ -477,6 +477,7 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
                 None
             ));
         }
+        discard_saved_harvest_grant(&path);
         assert_eq!(fs::read_to_string(&path).unwrap(), destination);
         assert!(saved_harvest_disabled(&path, destination));
     }
@@ -519,5 +520,7 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
         Some(true)
     ));
     assert!(harvest_allowed(&path, "destination", "namespace", None));
+    discard_saved_harvest_grant(&path);
+    assert!(!harvest_allowed(&path, "destination", "namespace", None));
     fs::remove_dir_all(support).unwrap();
 }
