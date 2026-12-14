@@ -741,14 +741,7 @@ pub(super) fn prepare_sync_source_inner(
     let mut scan_started_at = current_rfc3339();
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
     let hint_issued_at = std::time::SystemTime::now();
-    let harvest_hint_issued_at = Instant::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
-    if source == SnapshotSource::Codex {
-        daemon.codex_preludes.observe_harvest_hint(
-            harvest_hint_issued_at,
-            activity_hint.context_footprint_harvest_enabled,
-        );
-    }
     // The MCP tool-name catalog sees every pass's hint, before any early
     // return: a closed gate or a local stop ends its consent within a pass.
     crate::mcp_inventory::tool_catalog::observe_hint(
@@ -798,7 +791,6 @@ pub(super) fn prepare_sync_source_inner(
             device,
             device_secret,
             support_dir,
-            &daemon.codex_preludes,
             CollectorStatus {
                 source,
                 machine_id,
@@ -849,7 +841,6 @@ pub(super) fn prepare_sync_source_inner(
             device,
             device_secret,
             support_dir,
-            &daemon.codex_preludes,
             CollectorStatus {
                 source,
                 machine_id,

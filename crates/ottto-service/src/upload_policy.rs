@@ -28,10 +28,7 @@ use crate::snapshots::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 /// The one MCP entry a snapshot sends while names are hidden. Both segments must
 /// stay non-empty for the server's `mcp__<server>__<tool>` split.
@@ -161,89 +158,30 @@ fn remembered_policy_path(support_dir: &Path, destination: &str) -> PathBuf {
         .join(format!("{}.json", sha256_hex(&[destination])))
 }
 
-/// Previous builds and interrupted workers can leave an Off marker.
-pub(crate) fn saved_harvest_disabled(path: &Path, marker_identity: &str) -> bool {
-    fs::read_to_string(path).is_ok_and(|marker| marker.trim() == marker_identity)
+/// The existing marker is scoped to the destination. Legacy markers mean Off.
+pub(crate) fn saved_harvest_setting(path: &Path, identity: &str) -> Option<bool> {
+    let marker = fs::read_to_string(path).ok()?;
+    let marker = marker.trim();
+    let (saved, enabled) = marker
+        .strip_prefix("on\n")
+        .map_or((marker, false), |saved| (saved, true));
+    (saved == identity).then_some(enabled)
 }
 
-// At most one entry for each harvest marker. A recovered volume may expose an
-// old grant after it refused an Off write. Only a successful write clears it.
-static FAILED_HARVEST_REVOCATIONS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-
-/// Transfer failed revocations between the composition scheduler and its worker.
-pub(crate) fn replace_failed_harvest_revocations(
-    replacement: BTreeSet<PathBuf>,
-) -> BTreeSet<PathBuf> {
-    std::mem::replace(
-        &mut *FAILED_HARVEST_REVOCATIONS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        replacement,
-    )
-}
-
-/// The existing marker holds the last observed setting. Off keeps the old
-/// representation. On also binds to the authenticated account's
-/// namespace, so replacing credentials for another account requires a new hint.
-pub(crate) fn harvest_allowed(
-    path: &Path,
-    marker_identity: &str,
-    namespace: &str,
-    hint: Option<bool>,
-) -> bool {
-    let grant = sha256_hex(&["context-harvest-grant", marker_identity, namespace]);
+pub(crate) fn harvest_allowed(path: &Path, identity: &str, hint: Option<bool>) -> bool {
     let Some(enabled) = hint else {
-        if FAILED_HARVEST_REVOCATIONS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(path)
-        {
-            return false;
-        }
-        // An unwritable grant might be an Off update the disk could not save.
-        let mut marker = String::new();
-        return open_harvest_grant(path, true)
-            .and_then(|file| file.take(65).read_to_string(&mut marker))
-            .is_ok()
-            && marker == grant;
+        return saved_harvest_setting(path, identity) == Some(true);
     };
-    let marker = if enabled { &grant } else { marker_identity };
-    let saved = ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_ok();
-    let mut failed = FAILED_HARVEST_REVOCATIONS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if saved {
-        failed.remove(path);
-    } else if !enabled {
+    let marker = if enabled {
+        format!("on\n{identity}")
+    } else {
+        identity.to_owned()
+    };
+    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err() && !enabled
+    {
         let _ = fs::remove_file(path);
-        failed.insert(path.to_owned());
     }
     enabled
-}
-
-fn open_harvest_grant(path: &Path, writable: bool) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(writable)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("harvest marker is not a file"));
-    }
-    Ok(file)
-}
-
-/// A lost worker reply may have carried a revocation. Discard an ambiguous
-/// grant before it can be reused after a restart, keeping legacy Off markers.
-pub(crate) fn discard_saved_harvest_grant(path: &Path) {
-    if let Ok(file) = open_harvest_grant(path, false) {
-        let mut marker = String::new();
-        if (&file).take(65).read_to_string(&mut marker).is_ok()
-            && crate::hex::is_sha256_lower(&marker)
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
 }
 
 /// Whether this pass's server accepts withheld totals. A failed hint says no.

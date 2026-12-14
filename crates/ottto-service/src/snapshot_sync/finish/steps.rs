@@ -504,7 +504,6 @@ pub(super) fn report_and_arm(
         device_secret,
         machine_id,
         support_dir,
-        daemon,
         index_path,
         activity_hint,
         receipt_window_days,
@@ -537,7 +536,7 @@ pub(super) fn report_and_arm(
             device,
             device_secret,
             support_dir,
-            Some(&daemon.codex_preludes),
+            source,
             if scan_result.census_complete {
                 TerminalManifestSource::CompleteCensus(index)
             } else {
@@ -577,7 +576,7 @@ pub(super) fn report_and_arm(
             device,
             device_secret,
             support_dir,
-            Some(&daemon.codex_preludes),
+            source,
             if scan_result.census_complete {
                 TerminalManifestSource::CompleteCensus(index)
             } else {

@@ -2368,25 +2368,21 @@ fn harvest_source(
     let identity = destination_identity(device, machine_id, api_base_url);
 
     let marker = org_disabled_marker_path(support_dir, source);
-    let namespace =
-        crate::snapshot_sync::snapshot_upload_destination_namespace(device, device_secret);
     let catalog = tool_catalog::Inventory::new(support_dir, source, device, &identity);
     let hint = crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
     })
     .ok();
-    let allowed = harvest_allowed(
-        &marker,
-        &identity,
-        &namespace,
-        hint.as_ref().map(|hint| {
-            hint.context_footprint_harvest_enabled && hint.mcp_inventory_harvest_enabled
-        }),
-    );
     if let Some(hint) = &hint {
         catalog.observe(client, &relay_token, home, hint);
     }
-    if !allowed {
+    if !harvest_allowed(
+        &marker,
+        &identity,
+        hint.as_ref().map(|hint| {
+            hint.context_footprint_harvest_enabled && hint.mcp_inventory_harvest_enabled
+        }),
+    ) {
         return Ok(());
     }
     let policy = remembered_policy(support_dir, &identity, hint.as_ref());
@@ -3699,10 +3695,6 @@ done
         assert!(harvest_allowed(
             &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
             &destination_identity(&cc_device("device_test"), "otm_test", &base),
-            &crate::snapshot_sync::snapshot_upload_destination_namespace(
-                &cc_device("device_test"),
-                "device-secret"
-            ),
             None,
         ));
         let _ = fs::remove_dir_all(&home);
@@ -3896,10 +3888,6 @@ done
                 harvest_allowed(
                     &marker,
                     &destination_identity(&saved_device, "otm_test", &base),
-                    &crate::snapshot_sync::snapshot_upload_destination_namespace(
-                        &saved_device,
-                        "device-secret",
-                    ),
                     Some(saved),
                 );
             }

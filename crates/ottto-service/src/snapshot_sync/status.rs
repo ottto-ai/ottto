@@ -59,7 +59,6 @@ use super::MAX_BACKFILL_FILES_PER_SOURCE;
 use super::MAX_SNAPSHOT_STATUS_WINDOW_DAYS;
 use super::SNAPSHOT_STATUS_SCHEMA_VERSION;
 use super::UNPROVEN_TERMINAL_ATTEMPT_COUNT;
-use crate::codex_prelude_footprint::CodexPreludeFeed;
 use crate::locked_state_dir::{replace_small_file_if_changed, SmallFileClass};
 use crate::snapshots::PerSource;
 
@@ -984,19 +983,9 @@ pub(super) fn current_terminal_receipt_policy(
     relay_token: &str,
     source: SnapshotSource,
     catalog: Option<(&Path, &LocalDeviceBinding)>,
-    codex_preludes: Option<&CodexPreludeFeed>,
 ) -> Result<TerminalReceiptPolicy> {
     let issued_at = std::time::SystemTime::now();
-    let harvest_hint_issued_at = std::time::Instant::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
-    if source == SnapshotSource::Codex
-        && let Some(feed) = codex_preludes
-    {
-        feed.observe_harvest_hint(
-            harvest_hint_issued_at,
-            activity_hint.context_footprint_harvest_enabled,
-        );
-    }
     if let Some((support_dir, device)) = catalog {
         crate::mcp_inventory::tool_catalog::observe_hint(
             support_dir,
@@ -1018,10 +1007,7 @@ pub(super) fn current_receipt_window_days(
     relay_token: &str,
     source: SnapshotSource,
 ) -> Result<u64> {
-    Ok(
-        current_terminal_receipt_policy(client, relay_token, source, None, None)?
-            .receipt_window_days,
-    )
+    Ok(current_terminal_receipt_policy(client, relay_token, source, None)?.receipt_window_days)
 }
 
 pub(super) fn refresh_terminal_manifest(
@@ -1056,11 +1042,10 @@ pub(super) fn report_status_with_fresh_relay_token(
     device: &LocalDeviceBinding,
     device_secret: &str,
     support_dir: &Path,
-    codex_preludes: Option<&CodexPreludeFeed>,
+    source: SnapshotSource,
     manifest_source: TerminalManifestSource<'_>,
     mut status: CollectorStatus<'_>,
 ) -> Result<u64> {
-    let source = status.source;
     let relay_token = client.issue_relay_token(device, device_secret, source)?;
     // This is the single terminal report boundary. Every terminal outcome
     // reacquires its width here, after scanning/uploading and immediately
@@ -1070,13 +1055,7 @@ pub(super) fn report_status_with_fresh_relay_token(
     let TerminalReceiptPolicy {
         receipt_window_days,
         census_residue_status_admitted,
-    } = current_terminal_receipt_policy(
-        client,
-        &relay_token,
-        source,
-        Some((support_dir, device)),
-        codex_preludes,
-    )?;
+    } = current_terminal_receipt_policy(client, &relay_token, source, Some((support_dir, device)))?;
     let destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
     status.counts.backfill_window_days = receipt_window_days;
     if receipt_window_days == 0 {
@@ -1129,7 +1108,6 @@ pub(super) fn withdraw_and_report_policy_stop(
     device: &LocalDeviceBinding,
     device_secret: &str,
     support_dir: &Path,
-    codex_preludes: &CodexPreludeFeed,
     status: CollectorStatus<'_>,
 ) -> Result<()> {
     let source = status.source;
@@ -1149,7 +1127,7 @@ pub(super) fn withdraw_and_report_policy_stop(
         device,
         device_secret,
         support_dir,
-        Some(codex_preludes),
+        source,
         TerminalManifestSource::Withdraw,
         status,
     )?;

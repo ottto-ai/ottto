@@ -2404,38 +2404,22 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     );
     let mut cache = harvest::WorktreeCache::default();
     let today = day_of(now.date());
-    let mut raw_hint = json!({
-        "source": "claude_code",
-        "server_time": "2026-10-22T00:00:00Z",
-        "record_count_15m": 0, "record_count_24h": 0,
-        "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-        "recommended_scan_after": "2026-10-22T00:00:00Z"
-    });
-    let older_server = crate::snapshot_client::decode_activity_hint(raw_hint.clone()).unwrap();
-    raw_hint["context_footprint_harvest_enabled"] = json!(false);
-    let off = crate::snapshot_client::decode_activity_hint(raw_hint).unwrap();
-    let refresh = |cache: &mut _, hint| {
-        harvest::refresh_worktrees(
-            &base,
-            "device|machine|api",
-            "namespace",
-            (crate::snapshots::SnapshotSource::ClaudeCode, Source::Claude),
-            today,
-            cache,
-            hint,
-        )
-    };
+    let source = crate::snapshots::SnapshotSource::ClaudeCode;
+    let destination = "device|machine|api";
+    let marker = crate::context_composition::harvest::org_disabled_marker_path(&base, source);
+    let map = |cache: &mut _| harvest::map_worktrees(&base, destination, &[source], today, cache);
     let io = super::checkpoint::IO_BYTES.with(|io| io.get());
-    for hint in [None, Some(&off), None] {
-        assert_eq!(refresh(&mut cache, hint), None);
-        assert_eq!(super::checkpoint::IO_BYTES.with(|io| io.get()), io);
-    }
-    assert_eq!(refresh(&mut cache, Some(&older_server)), Some(1));
+    assert_eq!(map(&mut cache), 0);
+    crate::upload_policy::harvest_allowed(&marker, destination, Some(false));
+    assert_eq!(map(&mut cache), 0);
+    assert_eq!(super::checkpoint::IO_BYTES.with(|io| io.get()), io);
+    crate::upload_policy::harvest_allowed(&marker, destination, Some(true));
+    assert_eq!(map(&mut cache), 1);
     // The subprocess round trip preserves witnesses and known folders.
     cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
     // A second wake with nothing new reads no pins and adds nothing.
     let io = super::checkpoint::IO_BYTES.with(|io| io.get());
-    assert_eq!(refresh(&mut cache, None), Some(0));
+    assert_eq!(map(&mut cache), 0);
     assert_eq!(super::checkpoint::IO_BYTES.with(|io| io.get()), io);
     git_in(
         &main,

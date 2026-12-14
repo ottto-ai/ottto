@@ -7,7 +7,6 @@ use crate::snapshots::line_delivery::{
 use crate::transcript_acquisition::FileObject;
 use std::collections::HashMap;
 use std::mem::{align_of, size_of};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 const STALE: Duration = Duration::from_secs(14 * 86400);
 const FEED_BYTES: usize = 4 * 1024 * 1024;
@@ -26,11 +25,7 @@ pub(super) type Start = (
 );
 type Scopes = Vec<(String, String)>;
 #[derive(Default)]
-pub(crate) struct CodexPreludeFeed {
-    state: Mutex<Feed>,
-    inputs: Arc<FootprintInputs>,
-    harvest_disabled: AtomicBool,
-}
+pub(crate) struct CodexPreludeFeed(Mutex<Feed>, Arc<FootprintInputs>);
 impl std::fmt::Debug for CodexPreludeFeed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CodexPreludeFeed(..)")
@@ -38,7 +33,6 @@ impl std::fmt::Debug for CodexPreludeFeed {
 }
 #[derive(Default)]
 struct Feed {
-    harvest_hint_issued_at: Option<Instant>,
     files: Vec<(FileObject, Entry)>,
     positions: HashMap<FileObject, usize>,
     table_slots: usize,
@@ -164,31 +158,10 @@ impl Feed {
 impl CodexPreludeFeed {
     /// A feed whose usable starts wake the shared footprint harvest thread.
     pub(crate) fn new(inputs: Arc<FootprintInputs>) -> Self {
-        Self {
-            inputs,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn observe_harvest_hint(&self, issued_at: Instant, enabled: bool) -> bool {
-        // A slow response to an earlier request must not undo a newer decision.
-        let mut state = self.lock();
-        if state
-            .harvest_hint_issued_at
-            .is_some_and(|last| issued_at < last)
-        {
-            return false;
-        }
-        state.harvest_hint_issued_at = Some(issued_at);
-        self.harvest_disabled.store(!enabled, Ordering::Relaxed);
-        true
-    }
-
-    pub(crate) fn harvest_disabled(&self) -> bool {
-        self.harvest_disabled.load(Ordering::Relaxed)
+        Self(Mutex::default(), inputs)
     }
     fn lock(&self) -> MutexGuard<'_, Feed> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn observer(
         self: &Arc<Self>,
@@ -295,7 +268,7 @@ impl LineObserver for Observer {
     }
     fn begin(&mut self, file: &FileView) -> Want {
         self.active = None;
-        if file.source != SnapshotSource::Codex || self.feed.harvest_disabled() {
+        if file.source != SnapshotSource::Codex {
             return Want::Skip;
         }
         let mut f = self.feed.lock();
@@ -341,10 +314,6 @@ impl LineObserver for Observer {
         Want::Lines
     }
     fn line(&mut self, file: &FileView, line: &PhysicalLine<'_>) {
-        if self.feed.harvest_disabled() {
-            self.active = None;
-            return;
-        }
         let Some((_, o)) = self.active.as_mut() else {
             return;
         };
@@ -399,7 +368,7 @@ impl LineObserver for Observer {
             f.put(file, home, state);
         }
         if notify {
-            self.feed.inputs.deliver(FootprintInputs::CODEX);
+            self.feed.1.deliver(FootprintInputs::CODEX);
         }
     }
 }

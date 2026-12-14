@@ -459,73 +459,14 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
                 harvest_allowed(
                     &path,
                     destination,
-                    "namespace",
                     hint.map(|h| h.context_footprint_harvest_enabled)
                 ),
                 expected
             );
-            assert!(!harvest_allowed(
-                &path,
-                "another destination",
-                "namespace",
-                None
-            ));
-            assert!(!harvest_allowed(
-                &path,
-                destination,
-                "changed namespace",
-                None
-            ));
+            assert!(!harvest_allowed(&path, "another destination", None));
         }
-        discard_saved_harvest_grant(&path);
         assert_eq!(fs::read_to_string(&path).unwrap(), destination);
-        assert!(saved_harvest_disabled(&path, destination));
+        assert_eq!(saved_harvest_setting(&path, destination), Some(false));
     }
-    // An old enabled marker that cannot be updated is not outage consent.
-    assert!(harvest_allowed(
-        &path,
-        "destination",
-        "namespace",
-        Some(true)
-    ));
-    let mut permissions = fs::metadata(&path).unwrap().permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(&path, permissions).unwrap();
-    if unsafe { libc::geteuid() } != 0 {
-        assert!(!harvest_allowed(&path, "destination", "namespace", None));
-    }
-    discard_saved_harvest_grant(&path);
-    assert!(
-        !path.exists(),
-        "a writable directory can remove a read-only grant"
-    );
-    // A failed Off write must survive the reappearance of a writable old grant.
-    assert!(harvest_allowed(
-        &path,
-        "destination",
-        "namespace",
-        Some(true)
-    ));
-    let previous = support.join("previous");
-    fs::rename(&path, &previous).unwrap();
-    fs::create_dir(&path).unwrap();
-    assert!(!harvest_allowed(
-        &path,
-        "destination",
-        "namespace",
-        Some(false)
-    ));
-    fs::remove_dir(&path).unwrap();
-    fs::rename(previous, &path).unwrap();
-    assert!(!harvest_allowed(&path, "destination", "namespace", None));
-    assert!(harvest_allowed(
-        &path,
-        "destination",
-        "namespace",
-        Some(true)
-    ));
-    assert!(harvest_allowed(&path, "destination", "namespace", None));
-    discard_saved_harvest_grant(&path);
-    assert!(!harvest_allowed(&path, "destination", "namespace", None));
     fs::remove_dir_all(support).unwrap();
 }

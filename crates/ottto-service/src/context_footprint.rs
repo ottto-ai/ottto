@@ -408,8 +408,6 @@ fn harvest_source(
     let mint = || client.issue_relay_token(device, device_secret, SnapshotSource::ClaudeCode);
     let identity = destination_identity(device, machine_id, api_base_url);
     let marker = org_disabled_marker_path(support_dir);
-    let namespace =
-        crate::snapshot_sync::snapshot_upload_destination_namespace(device, device_secret);
     let issued_at = std::time::SystemTime::now();
     match crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         client.get_activity_hint(&relay_token)
@@ -427,7 +425,6 @@ fn harvest_source(
             if !harvest_allowed(
                 &marker,
                 &identity,
-                &namespace,
                 Some(hint.context_footprint_harvest_enabled),
             ) {
                 return Ok(ContextHarvestOutcome::default());
@@ -463,7 +460,7 @@ fn harvest_source(
             eprintln!("memory_inventory_metrics {memory}");
             return harvested;
         }
-        Err(_) if !harvest_allowed(&marker, &identity, &namespace, None) => {
+        Err(_) if !harvest_allowed(&marker, &identity, None) => {
             return Ok(ContextHarvestOutcome::default())
         }
         Err(_) => {}

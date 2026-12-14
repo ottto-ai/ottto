@@ -29,8 +29,8 @@
 //! Bad state is quarantined and counted. On a later run its files restart
 //! at their current ends; no prior generation or transcript history is replayed.
 //!
-//! Every wake (even when no run is due) checks the harvest setting before it
-//! records linked worktrees from each enabled source's shared git folders,
+//! Every wake (even when no run is due) uses the saved harvest setting before
+//! reading the linked worktrees of each repository scope from its shared git folder,
 //! so a session whose worktree is removed before the next run still counts
 //! in its repository.
 
@@ -63,14 +63,9 @@ use super::{
 };
 use crate::composition_kinds::GitRootCache;
 use crate::local_resource_diagnostics::StageWindow;
-use crate::snapshot_client::{
-    load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
-};
+use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{
-    discard_saved_harvest_grant, harvest_allowed, replace_failed_harvest_revocations,
-    saved_harvest_disabled, FootprintRules,
-};
+use crate::upload_policy::{harvest_allowed, saved_harvest_setting, FootprintRules};
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -131,19 +126,6 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
         _ if result.is_err() => (0, 1, 0),
         _ => (0, 0, 0),
     };
-    if result.is_err() && locked == 0 {
-        // A lost reply could include an Off decision the worker could not
-        // write. Require a fresh hint before using either saved grant.
-        let support = ottto_core::default_support_dir();
-        for (source, _) in source_order(0) {
-            worktrees
-                .failed_harvest_revocations
-                .insert(org_disabled_marker_path(&support, source));
-        }
-        if let Some(_lease) = wait_for_state_lock(&state_dir(&support)) {
-            worktrees.discard_failed_grants(&support);
-        }
-    }
     // After the worker exited, so its scopes have committed (or it died).
     let health = post_run_health(WorkerCounts { timeouts, failures });
     eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={} health_refused={}", health.sent, health.failed, health.refused);
@@ -179,23 +161,19 @@ fn post_run_health(worker: WorkerCounts) -> PostCounts {
 /// Mark the run's record while holding the state lease, then release it
 /// before credentials, DNS or network work can block another worker.
 pub(super) fn take_run_health(dir: &Path, today: Day) -> Option<super::health::HealthRecord> {
-    let _lease = wait_for_state_lock(dir)?;
-    super::health::take_pending(dir, today)
-}
-
-fn wait_for_state_lock(dir: &Path) -> Option<File> {
     // SIGKILL is asynchronous: allow the OS to release the dead worker's
     // lease without turning an optional health report into an unbounded wait.
     let until = Instant::now() + std::time::Duration::from_secs(1);
-    loop {
+    let _lease = loop {
         if let Some(lease) = lock_state(dir).ok()? {
-            return Some(lease);
+            break lease;
         }
         if Instant::now() >= until {
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    };
+    super::health::take_pending(dir, today)
 }
 
 /// Posts with the composition upload's credentials: a relay token per agent.
@@ -456,10 +434,6 @@ pub fn run_context_composition_worker() -> Result<()> {
     };
     start_watchdog(WORKER_CAP);
     let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
-    worktrees.discard_failed_grants(&support_dir);
-    drop(replace_failed_harvest_revocations(std::mem::take(
-        &mut worktrees.failed_harvest_revocations,
-    )));
     let home = crate::snapshot_sync::home_dir()?;
     if let Err(error) = run_if_due(&home, &support_dir, &mut worktrees) {
         eprintln!(
@@ -467,7 +441,6 @@ pub fn run_context_composition_worker() -> Result<()> {
             crate::snapshot_sync::safe_error(&error)
         );
     }
-    worktrees.failed_harvest_revocations = replace_failed_harvest_revocations(BTreeSet::new());
     write_worker_reply(&worktrees)
 }
 
@@ -540,7 +513,7 @@ pub(super) fn large_turn(today: Day, repair_used: u64) -> Option<Source> {
     (repair_used == 0).then(|| source_order(today.into())[0].1)
 }
 
-/// Refresh admitted worktrees on every wake; scan once per slot.
+/// Run once if this slot's run has not started yet.
 fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) -> Result<()> {
     if local_harvest_disabled(support_dir) {
         return Ok(());
@@ -561,62 +534,25 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let api_base_url = crate::snapshot_sync::snapshot_api_base_url()?;
     let enabled = crate::snapshot_sync::enabled_snapshot_sources(&device);
     let destination = destination_identity(&device, &machine_id, &api_base_url);
+    let Some(mut record) = record else {
+        map_worktrees(support_dir, &destination, &enabled, today, worktrees);
+        return Ok(());
+    };
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
-    let mut health = record
-        .as_ref()
-        .map(|_| begin_run_health(support_dir, &dir, &destination, &enabled, now));
+    let mut health = begin_run_health(support_dir, &dir, &destination, &enabled, now);
+    map_worktrees(support_dir, &destination, &enabled, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
     if current_device != device {
         return Err(anyhow!("relay device binding changed during setup"));
     }
     let client = SnapshotApiClient::new(api_base_url.clone());
-    let namespace =
-        crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
-    let activity = |source| {
-        let token = client
-            .issue_relay_token(&device, &device_secret, source)
-            .ok();
-        let hint = token.as_deref().and_then(|token| {
-            crate::snapshot_sync::small_source_upload(source, || client.get_activity_hint(token))
-                .ok()
-        });
-        (token, hint)
-    };
-    let sources = source_order(slot);
-    let mut first = None;
-    // Preserve both maps before either scan: a checkout may disappear while
-    // the other source's scan is running.
-    let admitted: [bool; 2] = std::array::from_fn(|n| {
-        let (snapshot_source, source) = sources[n];
-        if !enabled.contains(&snapshot_source) {
-            return false;
-        }
-        let (token, hint) = activity(snapshot_source);
-        let allowed = refresh_worktrees(
-            support_dir,
-            &destination,
-            &namespace,
-            (snapshot_source, source),
-            today,
-            worktrees,
-            hint.as_ref(),
-        )
-        .is_some();
-        if allowed && n == 0 && record.is_some() {
-            first = Some((token, hint));
-        }
-        if !allowed && let Some(health) = &mut health {
-            health.remove(agent_source_label(snapshot_source));
-        }
-        allowed
-    });
-    let (Some(mut record), Some(mut health)) = (record, health) else {
-        return Ok(());
-    };
     let mut resolver = GitScopeResolver;
-    let start_destination =
-        crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
+    let start_destination = crate::snapshots::start_verdict_store::destination(
+        &crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret),
+        &api_base_url,
+        &machine_id,
+    );
     let mut run = Run {
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
@@ -632,29 +568,12 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         large_turn: large_turn(today, record.repair_used),
         large_set_aside: None,
     };
-    for (n, (snapshot_source, source)) in sources.into_iter().enumerate() {
+    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
         // The day's agent read first without taking its turn: the other may.
         if n == 1 && run.large_turn.is_some() {
             run.large_turn = Some(source);
         }
-        if !admitted[n] || Instant::now() >= run.deadline {
-            continue;
-        }
-        let agent = agent_source_label(snapshot_source);
-        // The second source checks again after the first scan, which may take
-        // long enough for consent to change or the relay token to age out.
-        let (relay_token, fetched) = first.take().unwrap_or_else(|| activity(snapshot_source));
-        if n == 1
-            && !harvest_allowed(
-                &org_disabled_marker_path(support_dir, snapshot_source),
-                &destination,
-                &namespace,
-                fetched
-                    .as_ref()
-                    .map(|hint| hint.context_footprint_harvest_enabled),
-            )
-        {
-            health.remove(agent);
+        if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
             continue;
         }
         let roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
@@ -669,6 +588,27 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 continue;
             }
         };
+        // The shared context-harvest activity gate (org opt-out, labels).
+        let relay_token = client
+            .issue_relay_token(&device, &device_secret, snapshot_source)
+            .ok();
+        let marker = org_disabled_marker_path(support_dir, snapshot_source);
+        let fetched = relay_token.as_deref().and_then(|token| {
+            crate::snapshot_sync::small_source_upload(snapshot_source, || {
+                client.get_activity_hint(token)
+            })
+            .ok()
+        });
+        if !harvest_allowed(
+            &marker,
+            &destination,
+            fetched
+                .as_ref()
+                .map(|hint| hint.context_footprint_harvest_enabled),
+        ) {
+            health.remove(agent_source_label(snapshot_source));
+            continue;
+        }
         let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
@@ -685,6 +625,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             details_enabled,
             names_withheld: rules.names_withheld,
         });
+        let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let stats = run_source(&mut run, source, &roots, target);
         let growth_days = record
@@ -717,7 +658,8 @@ pub(super) fn begin_run_health(
     let mut entries = Vec::new();
     for (source, _) in source_order(run_slot(now.unix_timestamp())) {
         if enabled.contains(&source)
-            && !saved_harvest_disabled(&org_disabled_marker_path(support_dir, source), destination)
+            && saved_harvest_setting(&org_disabled_marker_path(support_dir, source), destination)
+                != Some(false)
         {
             entries.push(HealthEntry::started(agent_source_label(source), now));
         }
@@ -862,19 +804,6 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct WorktreeCache {
     seen: BTreeMap<Source, SeenIndex>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    failed_harvest_revocations: BTreeSet<PathBuf>,
-}
-
-impl WorktreeCache {
-    fn discard_failed_grants(&self, support: &Path) {
-        for (source, _) in source_order(0) {
-            let marker = org_disabled_marker_path(support, source);
-            if self.failed_harvest_revocations.contains(&marker) {
-                discard_saved_harvest_grant(&marker);
-            }
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -908,74 +837,76 @@ fn index_witness(path: &Path) -> Option<(u64, Stamp)> {
     Some((metadata.len(), stamp(&metadata)))
 }
 
-/// Check the source hint before touching its pins or shared git folders.
-pub(super) fn refresh_worktrees(
+/// Record every linked worktree of each live repository scope in the pins'
+/// folder map. Returns the folders added.
+pub(super) fn map_worktrees(
     support_dir: &Path,
     destination: &str,
-    namespace: &str,
-    (snapshot_source, source): (SnapshotSource, Source),
+    enabled: &[SnapshotSource],
     today: Day,
     cache: &mut WorktreeCache,
-    hint: Option<&ActivityHintResponse>,
-) -> Option<u64> {
-    harvest_allowed(
-        &org_disabled_marker_path(support_dir, snapshot_source),
-        destination,
-        namespace,
-        hint.map(|hint| hint.context_footprint_harvest_enabled),
-    )
-    .then(|| map_worktrees(&state_dir(support_dir), source, today, cache))
-}
-
-/// Record every linked worktree of this source's live scopes in its folder map.
-fn map_worktrees(state_dir: &Path, source: Source, today: Day, cache: &mut WorktreeCache) -> u64 {
-    let path = index_path(state_dir, source);
-    let Some(witness) = index_witness(&path) else {
-        cache.seen.remove(&source);
-        return 0;
-    };
-    if cache.seen.get(&source).map(|seen| seen.witness) != Some(witness) {
-        let Ok(Some(index)) = read_json::<Index>(&path) else {
-            cache.seen.remove(&source);
-            return 0;
-        };
-        if index.schema != STATE_SCHEMA {
-            return 0;
-        }
-        cache
-            .seen
-            .insert(source, SeenIndex::new(&index, witness, today));
-    }
-    let Some(seen) = cache.seen.get(&source) else {
-        return 0;
-    };
-    let mut new: Vec<(String, String)> = Vec::new();
-    for (scope, common_dir) in &seen.repositories {
-        for worktree in linked_worktrees(common_dir) {
-            let key = worktree.to_string_lossy().into_owned();
-            if !seen.known.contains(&key) {
-                new.push((key, scope.clone()));
-            }
-        }
-    }
-    if new.is_empty() {
-        return 0;
-    }
-    let Ok(Some(mut index)) = read_json::<Index>(&path) else {
-        return 0;
-    };
+) -> u64 {
+    let dir = state_dir(support_dir);
     let mut added = 0;
-    for (folder, scope) in new {
-        if let std::collections::btree_map::Entry::Vacant(entry) = index.cwd_scopes.entry(folder) {
-            entry.insert(scope);
-            added += 1;
+    for (snapshot_source, source) in source_order(0) {
+        if !enabled.contains(&snapshot_source)
+            || !harvest_allowed(
+                &org_disabled_marker_path(support_dir, snapshot_source),
+                destination,
+                None,
+            )
+        {
+            continue;
         }
-    }
-    if write_json(&path, &index).is_ok() {
-        if let Some(witness) = index_witness(&path) {
+        let path = index_path(&dir, source);
+        let Some(witness) = index_witness(&path) else {
+            cache.seen.remove(&source);
+            continue;
+        };
+        if cache.seen.get(&source).map(|seen| seen.witness) != Some(witness) {
+            let Ok(Some(index)) = read_json::<Index>(&path) else {
+                cache.seen.remove(&source);
+                continue;
+            };
+            if index.schema != STATE_SCHEMA {
+                continue;
+            }
             cache
                 .seen
                 .insert(source, SeenIndex::new(&index, witness, today));
+        }
+        let Some(seen) = cache.seen.get(&source) else {
+            continue;
+        };
+        let mut new: Vec<(String, String)> = Vec::new();
+        for (scope, common_dir) in &seen.repositories {
+            for worktree in linked_worktrees(common_dir) {
+                let key = worktree.to_string_lossy().into_owned();
+                if !seen.known.contains(&key) {
+                    new.push((key, scope.clone()));
+                }
+            }
+        }
+        if new.is_empty() {
+            continue;
+        }
+        let Ok(Some(mut index)) = read_json::<Index>(&path) else {
+            continue;
+        };
+        for (folder, scope) in new {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                index.cwd_scopes.entry(folder)
+            {
+                entry.insert(scope);
+                added += 1;
+            }
+        }
+        if write_json(&path, &index).is_ok() {
+            if let Some(witness) = index_witness(&path) {
+                cache
+                    .seen
+                    .insert(source, SeenIndex::new(&index, witness, today));
+            }
         }
     }
     added

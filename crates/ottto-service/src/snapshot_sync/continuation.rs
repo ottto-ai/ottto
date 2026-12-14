@@ -1735,9 +1735,7 @@ pub(super) fn prepare_continuation_source(
     .with_sampled_acquisition(std::sync::Arc::clone(cache), sampled_scope)
     .with_launch_events(home)
     .with_codex_versions(inputs.codex_versions.clone());
-    let scan = if inputs.activity_hint.context_footprint_harvest_enabled
-        && !inputs.codex_preludes.harvest_disabled()
-    {
+    let scan = if inputs.activity_hint.context_footprint_harvest_enabled {
         scan.with_line_observer("codex_prelude", inputs.codex_preludes.observer(&roots))
     } else {
         scan

@@ -344,38 +344,26 @@ fn run_health_client_sends_one_request_for_a_refusal() {
         )],
         ..Default::default()
     };
-    let failure = PostCounts {
-        failed: 1,
-        ..PostCounts::default()
-    };
+    // (sent, failed, refused)
     for (status, body, expected) in [
-        (404, r#"{"detail":"refused"}"#, failure),
-        (422, r#"{"detail":"refused"}"#, failure),
-        (500, r#"{"detail":"refused"}"#, failure),
-        (503, r#"{"detail":"refused"}"#, failure),
+        (404, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (422, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (500, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (503, r#"{"detail":"refused"}"#, (0, 1, 0)),
         (
             200,
             r#"{"accepted":false,"reason":"source_disabled","stored":false,"health_problem":false}"#,
-            PostCounts {
-                refused: 1,
-                ..PostCounts::default()
-            },
+            (0, 0, 1),
         ),
         (
             200,
             r#"{"accepted":false,"reason":"other","stored":false,"health_problem":false}"#,
-            PostCounts {
-                sent: 1,
-                ..PostCounts::default()
-            },
+            (1, 0, 0),
         ),
         (
             200,
             r#"{"accepted":true,"stored":false,"health_problem":false}"#,
-            PostCounts {
-                sent: 1,
-                ..PostCounts::default()
-            },
+            (1, 0, 0),
         ),
     ] {
         let (address, server) = refusing_server(status, body);
@@ -387,7 +375,11 @@ fn run_health_client_sends_one_request_for_a_refusal() {
             WorkerCounts::default(),
             &mut poster,
         );
-        assert_eq!(counts, expected, "{status} {body}");
+        assert_eq!(
+            (counts.sent, counts.failed, counts.refused),
+            expected,
+            "{status} {body}"
+        );
         assert_eq!(server.join().unwrap(), 1, "HTTP {status}: no retry");
     }
 }
@@ -581,12 +573,7 @@ fn health_parent_reports_workers_stopped_before_run_source_and_keeps_opt_out() {
             &dir,
             SnapshotSource::Codex,
         );
-        crate::upload_policy::harvest_allowed(
-            &marker,
-            "device|machine|api",
-            "namespace",
-            Some(false),
-        );
+        crate::upload_policy::harvest_allowed(&marker, "device|machine|api", Some(false));
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
