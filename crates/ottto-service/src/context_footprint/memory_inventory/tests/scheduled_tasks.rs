@@ -121,6 +121,44 @@ fn wire(body: &Body) -> Value {
     serde_json::to_value(body).unwrap()
 }
 
+/// [regress] Desktop task descriptions can contain plain colons. Readable
+/// labels, sensitive text and the memory note parser keep their own rules.
+#[test]
+fn task_descriptions_accept_plain_colons() {
+    let tree = Tree::new("task-description-colons");
+    let path = skill(&tree, "example-ping");
+    write_list(
+        &list_dir(&tree, "Claude", "claude-code-sessions"),
+        json!([{"id": "example-ping", "filePath": path}]),
+    );
+    let root = tree.default_root();
+    let memory = tree.store(&root, "example-project");
+    let specs = [spec("default", RootKind::Default, &root)];
+
+    for (description, sent) in [
+        ("Daily report: summarize progress", true),
+        ("Daily report:", true),
+        ("Daily report: /tmp/example/file", false),
+        ("Daily report: a1b2c3d4-e5f6g7h8-i9j0k1l2", false),
+    ] {
+        let frontmatter = format!("description: {description}");
+        fs::write(&path, format!("---\n{frontmatter}\n---\n")).unwrap();
+        let on = wire(&read_body(&tree, true, None).unwrap());
+        assert_eq!(
+            on["tasks"][0]["description"],
+            json!(sent.then_some(description)),
+        );
+        let off = wire(&read_body(&tree, false, None).unwrap());
+        assert_eq!(off["tasks"][0]["description"], Value::Null);
+
+        if sent {
+            note(&memory, "example.md", &frontmatter);
+            let body = body_of(&tree, &specs, true);
+            assert_eq!(body.stores[0].notes[0].description, None);
+        }
+    }
+}
+
 /// [behaviour] The reader: cron, one-off and paused tasks; mirror and Cowork
 /// lists ignored; an invalid id sent with nulls; a named-day cron and a
 /// path-shaped folder label null; a `filePath` other than the derived one
