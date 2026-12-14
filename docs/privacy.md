@@ -381,10 +381,11 @@ The workspace's **Usage check from your Mac** switch controls context reading,
 including Claude Code context and auto memory, Codex session-start footprints,
 and context composition (including its linked-worktree metadata). These
 harvesters wait for a successful server settings check when they have no saved
-decision for the current destination. If a later check fails, they use their
-last known setting for that destination. Hourly linked-worktree mapping uses
-the saved setting, which composition refreshes during each scan, about every
-eight hours.
+decision for the current destination. If a later check fails, footprint and
+composition can use the last saved setting. Auto memory and scheduled-task
+lists require a fresh response that asks for them. Hourly linked-worktree
+mapping uses the saved setting, which composition refreshes during each scan,
+about every eight hours.
 
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
 in Ottto-managed Codex account folders) the daemon reads only the rows before
@@ -437,8 +438,9 @@ and MCP inventory harvesting are on and the Ottto server accepts them, the
 daemon uploads each new list of MCP tool names at startup and every six hours.
 A list describes tools a Claude Code session on this Mac deferred when it started
 (server and tool names, with no descriptions or schemas). The upload includes
-when the list was first seen and carries no session identifier. It reads them from Claude Code's own transcripts at send
-time, only for sessions that started after these settings were seen on since the
+when the list was first seen and carries no session identifier. The daemon reads
+the lists from Claude Code's own transcripts at send time, only for sessions
+that started after these settings were seen on since the
 daemon last started. It reads each session's start once, up to the first
 assistant record it can recognise as that session's own (a session whose start
 it cannot read cleanly sends nothing) plus at most one read buffer, and once

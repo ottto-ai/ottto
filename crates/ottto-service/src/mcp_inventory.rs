@@ -21,7 +21,9 @@
 use crate::command_env::SpawnEnv;
 use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
-use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
+use crate::snapshot_client::{
+    load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
+};
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
 use crate::snapshots::SnapshotSource;
 use crate::upload_policy::{harvest_allowed, remembered_policy};
@@ -2254,6 +2256,10 @@ fn org_disabled_marker_path(support_dir: &Path, source: SnapshotSource) -> PathB
         .join(format!("{}.org_disabled", source.api_slug()))
 }
 
+fn inventory_harvest_enabled(hint: &ActivityHintResponse) -> bool {
+    hint.context_footprint_harvest_enabled && hint.mcp_inventory_harvest_enabled
+}
+
 // ---------------------------------------------------------------------------
 // Scheduler + per-source harvest
 // ---------------------------------------------------------------------------
@@ -2373,14 +2379,11 @@ fn harvest_source(
         client.get_activity_hint(&relay_token)
     })
     .ok();
-    if let Some(hint) = &hint {
-        catalog.observe(client, &relay_token, home, hint);
-    }
     if !harvest_allowed(
         &marker,
         &identity,
         hint.as_ref().map(|hint| {
-            hint.context_footprint_harvest_enabled && hint.mcp_inventory_harvest_enabled
+            catalog.observe(client, &relay_token, home, hint) && inventory_harvest_enabled(hint)
         }),
     ) {
         return Ok(());
