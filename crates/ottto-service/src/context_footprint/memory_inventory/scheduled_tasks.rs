@@ -377,7 +377,8 @@ fn description(home: &Path, id: &ClaudeDesktopTaskId, file_path: &str) -> Option
     let mut head = vec![0u8; scan::LIMITS.head_bytes];
     let (length, whole) = scan::read_head(&derived, &mut head)?;
     // Checked again after the cut, which can end a word credential-shaped.
-    scan::parse_task_description(&head[..length], whole)
+    scan::parse_frontmatter(&head[..length], whole)
+        .description
         .filter(|description| !scan::sensitive_text(description))
 }
 

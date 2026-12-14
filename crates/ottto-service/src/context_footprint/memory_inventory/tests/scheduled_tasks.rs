@@ -121,10 +121,10 @@ fn wire(body: &Body) -> Value {
     serde_json::to_value(body).unwrap()
 }
 
-/// [regress] Desktop task descriptions can contain plain colons. Readable
-/// labels, sensitive text and the memory note parser keep their own rules.
+/// [regress] Task and note descriptions can contain plain colons. Readable
+/// labels and sensitive-text checks still gate both descriptions.
 #[test]
-fn task_descriptions_accept_plain_colons() {
+fn descriptions_accept_plain_colons() {
     let tree = Tree::new("task-description-colons");
     let path = skill(&tree, "example-ping");
     write_list(
@@ -151,11 +151,17 @@ fn task_descriptions_accept_plain_colons() {
         let off = wire(&read_body(&tree, false, None).unwrap());
         assert_eq!(off["tasks"][0]["description"], Value::Null);
 
-        if sent {
-            note(&memory, "example.md", &frontmatter);
-            let body = body_of(&tree, &specs, true);
-            assert_eq!(body.stores[0].notes[0].description, None);
-        }
+        note(
+            &memory,
+            "example.md",
+            &format!("name: Example: note\n{frontmatter}"),
+        );
+        let body = body_of(&tree, &specs, true);
+        let row = &body.stores[0].notes[0];
+        assert_eq!(row.description.as_deref(), sent.then_some(description));
+        assert_eq!(row.name, None);
+        let body = body_of(&tree, &specs, false);
+        assert!(body.stores[0].notes.is_empty());
     }
 }
 

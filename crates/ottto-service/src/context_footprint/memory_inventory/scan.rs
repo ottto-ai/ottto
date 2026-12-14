@@ -696,20 +696,8 @@ pub(super) struct Frontmatter {
 /// top-level `key: value` or `key:`, or an indented line after a top-level
 /// key; anything else drops the whole block. Sent: top-level single-line
 /// `name` and `description`, and `type` at top level or under `metadata:`.
+/// An unquoted `description` may contain `: ` or end in a colon.
 pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
-    parse_frontmatter_inner(head, whole, false)
-}
-
-/// Claude Desktop also writes unquoted descriptions with colons.
-pub(super) fn parse_task_description(head: &[u8], whole: bool) -> Option<String> {
-    parse_frontmatter_inner(head, whole, true).description
-}
-
-fn parse_frontmatter_inner(
-    head: &[u8],
-    whole: bool,
-    allow_description_colons: bool,
-) -> Frontmatter {
     let text = String::from_utf8_lossy(head);
     let mut lines: Vec<&str> = text.split('\n').collect();
     // The last piece has no line ending: only the end of the file closes it.
@@ -772,8 +760,8 @@ fn parse_frontmatter_inner(
         match key {
             "name" => frontmatter.name = scalar(value, false).and_then(|v| checked(&v, NAME_CHARS)),
             "description" => {
-                frontmatter.description = scalar(value, allow_description_colons)
-                    .and_then(|v| checked(&v, DESCRIPTION_CHARS));
+                frontmatter.description =
+                    scalar(value, true).and_then(|v| checked(&v, DESCRIPTION_CHARS));
             }
             "type" => {
                 frontmatter.note_type = scalar(value, false).and_then(|v| NoteType::parse(&v))
