@@ -1,7 +1,7 @@
 //! Per-server evidence from the owned transcript. Only the upload policy turns
 //! these local rows into readable labels or groups.
 
-use super::codex_full_tools::OpeningTools;
+use super::codex_full_tools::{OpeningTools, Reconcile};
 use super::codex_tokens::{CodexStartTokens, Outcome, Provisional};
 use super::{mcp_roster, str_at, units, SessionStartState, SnapshotSessionStart};
 use crate::composition_kinds::split_mcp_name;
@@ -918,13 +918,12 @@ impl McpRoster {
         let Some(tools) = self.opening_tools.take().filter(OpeningTools::counted) else {
             return;
         };
-        self.full_tokens_proven = tools.reconciles(parts, metadata_system, first_turn);
-        crate::local_resource_diagnostics::pass_outcomes(|counts| {
-            if self.full_tokens_proven {
-                counts.codex_mcp_full_tokens_reconciled += 1;
-            } else {
-                counts.codex_mcp_full_tokens_drift += 1;
-            }
+        let outcome = tools.reconciles(parts, metadata_system, first_turn);
+        self.full_tokens_proven = outcome != Reconcile::Missed;
+        crate::local_resource_diagnostics::pass_outcomes(|counts| match outcome {
+            Reconcile::Exact => counts.codex_mcp_full_tokens_reconciled += 1,
+            Reconcile::Banded => counts.codex_mcp_full_tokens_banded += 1,
+            Reconcile::Missed => counts.codex_mcp_full_tokens_drift += 1,
         });
         if !self.full_tokens_proven {
             self.invalidate_codex_tools();
@@ -2054,6 +2053,54 @@ mod tests {
             assert!(roster.opening_tools.is_none());
             assert_eq!(roster.rows.rows[0].metrics.full_tokens, None);
             assert_eq!(restored.mcp_roster_fact().version(), 1);
+        }
+    }
+
+    /// A meter within 3 tokens keeps the full counts and is counted apart
+    /// from an exact match; a wider miss is drift and clears them.
+    #[test]
+    fn full_tokens_prove_within_a_three_token_band_of_the_meter() {
+        use super::super::codex_tokens::TOKEN_PARTS;
+        use crate::local_resource_diagnostics::{pass_ended, pass_outcomes, source_prepare};
+        // 50 tool tokens plus 32 request framing and no messages.
+        for (first_turn, kept, expected) in [
+            (82, true, [1, 0, 0]),
+            (85, true, [0, 1, 0]),
+            (79, true, [0, 1, 0]),
+            (86, false, [0, 0, 1]),
+            (78, false, [0, 0, 1]),
+        ] {
+            let outcomes = source_prepare(
+                "codex",
+                || {
+                    let tools = OpeningTools::take_count(&mut Dec::new(&[0, 50])).unwrap();
+                    let mut roster = McpRoster {
+                        opening_tools: Some(tools),
+                        ..McpRoster::default()
+                    };
+                    let mut row = codex_row("mcp__docs", 23, None);
+                    row.metrics.full_count = Some(1);
+                    row.metrics.full_chars = Some(100);
+                    row.metrics.full_tokens = Some(36);
+                    roster.rows.rows.push(row);
+                    roster.prove_codex_tools([0; TOKEN_PARTS], false, first_turn);
+                    assert_eq!(roster.full_tokens_proven, kept, "{first_turn}");
+                    let full = roster.rows.rows[0].metrics.full_tokens;
+                    assert_eq!(full, kept.then_some(36), "{first_turn}");
+                    let mut counts = [0; 3];
+                    pass_outcomes(|outcomes| {
+                        counts = [
+                            outcomes.codex_mcp_full_tokens_reconciled,
+                            outcomes.codex_mcp_full_tokens_banded,
+                            outcomes.codex_mcp_full_tokens_drift,
+                        ];
+                    });
+                    counts
+                },
+                |_| false,
+            );
+            pass_ended("codex");
+            assert_eq!(outcomes, expected, "{first_turn}");
         }
     }
 

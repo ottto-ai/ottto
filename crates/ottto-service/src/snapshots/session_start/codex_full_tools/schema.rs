@@ -115,7 +115,7 @@ struct Renderer<'a> {
 impl<'a> Renderer<'a> {
     /// Produce a text candidate independently of the provider count. Only a
     /// sole MCP namespace can try an unvalidated shape, and the caller still
-    /// has to reconcile the complete request exactly.
+    /// has to reconcile with the meter within `METER_BAND_TOKENS`.
     fn fallback(&self, out: &mut String) -> Option<()> {
         self.policy.allows_unproven().then(|| out.push_str("any"))
     }
