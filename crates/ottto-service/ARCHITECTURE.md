@@ -390,8 +390,9 @@ the whole-request gap, not each server: an MCP-side error offset by an
 opposite built-in miss can leave one server more than 3 tokens off (an MCP
 error of -7 with a built-in miss of +4 passes at -3). No wrong count was
 observed among accepted openings. The renderer keeps the transcript's
-property order and adds five tokens to the first MCP namespace in list order. A split across several MCP namespaces requires
-calibrated schema forms in every namespace. A sole MCP namespace can try a
+property order and adds five tokens to the first MCP namespace in list order.
+A split across several MCP namespaces requires calibrated schema forms in
+every namespace. A sole MCP namespace can try a
 rendering outside those forms. Its count must still reconcile, and each
 builtin section must use calibrated forms. The row and grouped counts must
 fit the receiver's signed integer range. The whole-input proof still requires
