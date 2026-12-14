@@ -104,7 +104,10 @@ fn an_unvalidated_construct_prevents_proof_even_in_a_builtin_namespace() {
         let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{unknown}]}}}}"#);
         let mut opening = OpeningTools::default();
         crate::start_token_meter::with_test_lend(|| assert!(opening.count(&raw, 2, 1).is_none()));
-        assert_eq!(opening.reconciles([0; TOKEN_PARTS], true, 89), Reconcile::Missed);
+        assert_eq!(
+            opening.reconciles([0; TOKEN_PARTS], true, 89),
+            Reconcile::Missed
+        );
     }
 }
 
