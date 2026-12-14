@@ -493,5 +493,31 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
     if unsafe { libc::geteuid() } != 0 {
         assert!(!harvest_allowed(&path, "destination", "namespace", None));
     }
+    // A failed Off write must survive the reappearance of a writable old grant.
+    assert!(harvest_allowed(
+        &path,
+        "destination",
+        "namespace",
+        Some(true)
+    ));
+    let previous = support.join("previous");
+    fs::rename(&path, &previous).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(!harvest_allowed(
+        &path,
+        "destination",
+        "namespace",
+        Some(false)
+    ));
+    fs::remove_dir(&path).unwrap();
+    fs::rename(previous, &path).unwrap();
+    assert!(!harvest_allowed(&path, "destination", "namespace", None));
+    assert!(harvest_allowed(
+        &path,
+        "destination",
+        "namespace",
+        Some(true)
+    ));
+    assert!(harvest_allowed(&path, "destination", "namespace", None));
     fs::remove_dir_all(support).unwrap();
 }

@@ -67,7 +67,9 @@ use crate::snapshot_client::{
     load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
 };
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{harvest_allowed, saved_harvest_disabled, FootprintRules};
+use crate::upload_policy::{
+    harvest_allowed, replace_failed_harvest_revocations, saved_harvest_disabled, FootprintRules,
+};
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -436,6 +438,9 @@ pub fn run_context_composition_worker() -> Result<()> {
     };
     start_watchdog(WORKER_CAP);
     let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
+    drop(replace_failed_harvest_revocations(std::mem::take(
+        &mut worktrees.failed_harvest_revocations,
+    )));
     let home = crate::snapshot_sync::home_dir()?;
     if let Err(error) = run_if_due(&home, &support_dir, &mut worktrees) {
         eprintln!(
@@ -443,6 +448,7 @@ pub fn run_context_composition_worker() -> Result<()> {
             crate::snapshot_sync::safe_error(&error)
         );
     }
+    worktrees.failed_harvest_revocations = replace_failed_harvest_revocations(BTreeSet::new());
     write_worker_reply(&worktrees)
 }
 
@@ -837,6 +843,8 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct WorktreeCache {
     seen: BTreeMap<Source, SeenIndex>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    failed_harvest_revocations: BTreeSet<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]

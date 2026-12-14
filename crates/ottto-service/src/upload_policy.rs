@@ -31,6 +31,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// The one MCP entry a snapshot sends while names are hidden. Both segments must
 /// stay non-empty for the server's `mcp__<server>__<tool>` split.
@@ -165,6 +166,22 @@ pub(crate) fn saved_harvest_disabled(path: &Path, marker_identity: &str) -> bool
     fs::read_to_string(path).is_ok_and(|marker| marker.trim() == marker_identity)
 }
 
+// At most one entry for each harvest marker. A recovered volume may expose an
+// old grant after it refused an Off write. Only a successful write clears it.
+static FAILED_HARVEST_REVOCATIONS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Transfer failed revocations between the composition scheduler and its worker.
+pub(crate) fn replace_failed_harvest_revocations(
+    replacement: BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    std::mem::replace(
+        &mut *FAILED_HARVEST_REVOCATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        replacement,
+    )
+}
+
 /// The existing marker holds the last observed setting. Off keeps the old
 /// representation. On also binds to the authenticated account's
 /// namespace, so replacing credentials for another account requires a new hint.
@@ -176,6 +193,13 @@ pub(crate) fn harvest_allowed(
 ) -> bool {
     let grant = sha256_hex(&["context-harvest-grant", marker_identity, namespace]);
     let Some(enabled) = hint else {
+        if FAILED_HARVEST_REVOCATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(path)
+        {
+            return false;
+        }
         // An unwritable grant might be an Off update the disk could not save.
         let mut marker = String::new();
         return open_harvest_grant(path)
@@ -184,17 +208,15 @@ pub(crate) fn harvest_allowed(
             && marker == grant;
     };
     let marker = if enabled { &grant } else { marker_identity };
-    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err()
-        && !enabled
-        && fs::remove_file(path).is_err()
-        && let Ok(file) = open_harvest_grant(path)
-    {
-        // Invalidate an old grant even if the replacement could not be written.
-        // When the directory is unwritable the owner can still truncate its file.
-        let mut prior = String::new();
-        if (&file).take(65).read_to_string(&mut prior).is_ok() && prior == grant {
-            let _ = file.set_len(0);
-        }
+    let saved = ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_ok();
+    let mut failed = FAILED_HARVEST_REVOCATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if saved {
+        failed.remove(path);
+    } else if !enabled {
+        let _ = fs::remove_file(path);
+        failed.insert(path.to_owned());
     }
     enabled
 }

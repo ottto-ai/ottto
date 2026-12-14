@@ -1972,7 +1972,7 @@ pub(super) fn finish_sync_source(
                 device,
                 device_secret,
                 support_dir,
-                source,
+                Some(&daemon.codex_preludes),
                 TerminalManifestSource::Withdraw,
                 CollectorStatus {
                     source,
@@ -2003,7 +2003,7 @@ pub(super) fn finish_sync_source(
                 device,
                 device_secret,
                 support_dir,
-                source,
+                Some(&daemon.codex_preludes),
                 TerminalManifestSource::Withdraw,
                 CollectorStatus {
                     source,
@@ -2060,7 +2060,7 @@ pub(super) fn finish_sync_source(
                 device,
                 device_secret,
                 support_dir,
-                source,
+                Some(&daemon.codex_preludes),
                 TerminalManifestSource::Withdraw,
                 CollectorStatus {
                     source,

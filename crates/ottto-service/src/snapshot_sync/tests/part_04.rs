@@ -144,7 +144,7 @@ fn collector_status_report_mints_fresh_relay_token() {
         &device,
         "device-secret",
         test_terminal_status_support_dir(),
-        SnapshotSource::Codex,
+        None,
         TerminalManifestSource::Withdraw,
         CollectorStatus {
             source: SnapshotSource::Codex,
@@ -288,7 +288,7 @@ fn captured_terminal_receipt_for_source_under_hint(
         &report_kind_test_device(),
         "device-secret",
         test_terminal_status_support_dir(),
-        source,
+        None,
         manifest_source,
         CollectorStatus {
             source,
@@ -1527,10 +1527,12 @@ fn native_codex_scan_diagnostics_stay_off_the_status_wire() {
     diagnostic.generation = 17;
     diagnostic.state_titles.first_failure_root_digest = Some([241; 32]);
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let client = SnapshotApiClient::new(snapshot_status_server_with_hints(
+    let client = SnapshotApiClient::new(snapshot_status_server_with_hint_extras(
         captured.clone(),
-        vec![30],
+        vec![(30, r#", "context_footprint_harvest_enabled":false"#)],
     ));
+    let preludes = crate::codex_prelude_footprint::CodexPreludeFeed::default();
+    assert!(!preludes.harvest_disabled());
     let device = LocalDeviceBinding {
         device_id: "fixture_device".into(),
         machine_id: Some("fixture_machine".into()),
@@ -1541,7 +1543,7 @@ fn native_codex_scan_diagnostics_stay_off_the_status_wire() {
         &device,
         "synthetic-secret",
         test_terminal_status_support_dir(),
-        SnapshotSource::Codex,
+        Some(&preludes),
         TerminalManifestSource::Withdraw,
         CollectorStatus {
             source: SnapshotSource::Codex,
@@ -1554,6 +1556,7 @@ fn native_codex_scan_diagnostics_stay_off_the_status_wire() {
     .unwrap();
     let requests = captured.lock().unwrap();
     let terminal = http_request_json(requests.last().unwrap());
+    assert!(preludes.harvest_disabled());
     for private in [
         "local_codex_diagnostics",
         "local_codex_counting_v2",
@@ -1593,7 +1596,7 @@ fn terminal_receipt_is_posted_and_liveness_stays_liveness() {
         &device,
         "device-secret",
         test_terminal_status_support_dir(),
-        SnapshotSource::Codex,
+        None,
         TerminalManifestSource::Withdraw,
         CollectorStatus {
             source: SnapshotSource::Codex,
@@ -1723,7 +1726,7 @@ fn receipts_carry_the_scan_index_manifest_once_a_scan_has_published_one() {
         &device,
         "device-secret",
         test_terminal_status_support_dir(),
-        SnapshotSource::Codex,
+        None,
         TerminalManifestSource::CompleteCensus(&index),
         CollectorStatus {
             source: SnapshotSource::Codex,
@@ -1830,7 +1833,7 @@ fn terminal_incomplete_error_and_disabled_receipts_carry_explicit_withdrawal_sha
             &device,
             "device-secret",
             test_terminal_status_support_dir(),
-            SnapshotSource::Codex,
+            None,
             TerminalManifestSource::Withdraw,
             CollectorStatus {
                 source: SnapshotSource::Codex,
@@ -2058,7 +2061,7 @@ fn mid_replay_policy_change_rebuilds_terminal_manifest_from_report_time_hint() {
         &device,
         "device-secret",
         test_terminal_status_support_dir(),
-        SnapshotSource::Codex,
+        None,
         TerminalManifestSource::CompleteCensus(&index),
         CollectorStatus {
             source: SnapshotSource::Codex,
@@ -2111,7 +2114,7 @@ fn zero_hint_emits_manifest_free_terminal_tombstone_and_manifest_free_heartbeats
         &device,
         "device-secret",
         test_terminal_status_support_dir(),
-        SnapshotSource::Codex,
+        None,
         TerminalManifestSource::CompleteCensus(&index),
         CollectorStatus {
             source: SnapshotSource::Codex,
