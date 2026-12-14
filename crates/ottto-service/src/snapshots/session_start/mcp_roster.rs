@@ -2079,6 +2079,8 @@ mod tests {
                         ..McpRoster::default()
                     };
                     let mut row = codex_row("mcp__docs", 23, None);
+                    row.metrics.full_count = Some(1);
+                    row.metrics.full_chars = Some(100);
                     row.metrics.full_tokens = Some(36);
                     roster.rows.rows.push(row);
                     roster.prove_codex_tools([0; TOKEN_PARTS], false, first_turn);

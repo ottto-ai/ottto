@@ -1,4 +1,4 @@
-//! Render request-one Codex tool namespaces for the exact input-token check.
+//! Render request-one Codex tool namespaces for the input-token check.
 
 use crate::durable_tail_codec::{Corrupt, Dec, Enc, Refuse};
 use serde::Deserialize;
@@ -19,7 +19,11 @@ const MESSAGE_TOKENS: u64 = 4;
 // Two tokens for "# Tools" and 30 for the opening request framing.
 const REQUEST_TOKENS: u64 = 32;
 // A built-in Codex tool description meters a few tokens off its logged
-// text, partly on the provider side. The MCP namespace counts are exact.
+// text, partly on the provider side. The band bounds the whole-request gap,
+// not each server: an MCP-side error offset by an opposite built-in miss can
+// leave one server more than 3 tokens off (MCP -7 with built-in +4 passes at
+// -3). MCP counts matched the meter on every checked start but one, which
+// the band still refuses; no wrong count was observed among accepted openings.
 const METER_BAND_TOKENS: u64 = 3;
 
 /// How the counted opening compares with the provider's first-turn input.

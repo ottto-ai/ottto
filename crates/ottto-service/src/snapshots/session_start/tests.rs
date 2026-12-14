@@ -2249,7 +2249,8 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
 
 /// [regress] An unvalidated description is considered for a sole MCP
 /// namespace. Its independently rendered count still has to reconcile with
-/// the meter, and uncertainty in a builtin prevents the proof entirely.
+/// the meter within 3 tokens, and the wire carries the same `full_tokens`
+/// inside that band. Uncertainty in a builtin prevents the proof entirely.
 #[test]
 fn single_mcp_namespace_can_reconcile_a_multiline_description() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-single-mcp");
@@ -2257,6 +2258,8 @@ fn single_mcp_namespace_can_reconcile_a_multiline_description() {
         ("exact", 0, false, false, Some(39)),
         ("unbound-opening", 0, false, false, None),
         ("off-by-four", 4, false, false, None),
+        ("banded-over", 3, false, false, Some(39)),
+        ("banded-under", -3, false, false, Some(39)),
         ("unknown-builtin", 0, true, false, None),
         ("split", 0, false, true, None),
     ] {
@@ -2288,7 +2291,9 @@ fn single_mcp_namespace_can_reconcile_a_multiline_description() {
             tools.push(namespace("mcp__docs", "Run."));
         }
         // The multiline builtin section is 25 tokens, plus its 5-token frame.
-        let input = opening_tokens + 8 + 32 + 30 + 39 + u64::from(split) * 31 + delta;
+        let input = (opening_tokens + 8 + 32 + 30 + 39 + u64::from(split) * 31)
+            .checked_add_signed(delta)
+            .unwrap();
         rows[7] = codex_native_usage(session, input, 0);
         rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
         rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");

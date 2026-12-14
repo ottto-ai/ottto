@@ -384,11 +384,13 @@ across a line edge is in no row. A Codex full row can also carry
 `full_tokens` when the rendered request-1 tools, metered text parts and
 framing reconcile with the paired input usage to within 3 tokens. One
 built-in Codex tool description meters a few tokens off its logged text,
-partly on the provider side; the MCP namespace counts themselves are exact.
-A count accepted inside that band can be off by at most 3 tokens if an
-MCP-side error is offset by a built-in miss; none has been observed. The
-renderer keeps the transcript's property order and adds five tokens to the
-first MCP namespace in list order. A split across several MCP namespaces requires
+partly on the provider side. The MCP namespace counts matched the meter on
+every checked start but one, which the band still refuses. The band bounds
+the whole-request gap, not each server: an MCP-side error offset by an
+opposite built-in miss can leave one server more than 3 tokens off (an MCP
+error of -7 with a built-in miss of +4 passes at -3). No wrong count was
+observed among accepted openings. The renderer keeps the transcript's
+property order and adds five tokens to the first MCP namespace in list order. A split across several MCP namespaces requires
 calibrated schema forms in every namespace. A sole MCP namespace can try a
 rendering outside those forms. Its count must still reconcile, and each
 builtin section must use calibrated forms. The row and grouped counts must
