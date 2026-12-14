@@ -697,6 +697,19 @@ pub(super) struct Frontmatter {
 /// key; anything else drops the whole block. Sent: top-level single-line
 /// `name` and `description`, and `type` at top level or under `metadata:`.
 pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
+    parse_frontmatter_inner(head, whole, false)
+}
+
+/// Claude Desktop also writes unquoted descriptions with colons.
+pub(super) fn parse_task_description(head: &[u8], whole: bool) -> Option<String> {
+    parse_frontmatter_inner(head, whole, true).description
+}
+
+fn parse_frontmatter_inner(
+    head: &[u8],
+    whole: bool,
+    allow_description_colons: bool,
+) -> Frontmatter {
     let text = String::from_utf8_lossy(head);
     let mut lines: Vec<&str> = text.split('\n').collect();
     // The last piece has no line ending: only the end of the file closes it.
@@ -757,14 +770,16 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
     let mut frontmatter = Frontmatter::default();
     for (key, value) in fields {
         match key {
-            "name" => frontmatter.name = scalar(value).and_then(|v| checked(&v, NAME_CHARS)),
+            "name" => frontmatter.name = scalar(value, false).and_then(|v| checked(&v, NAME_CHARS)),
             "description" => {
-                frontmatter.description =
-                    scalar(value).and_then(|v| checked(&v, DESCRIPTION_CHARS));
+                frontmatter.description = scalar(value, allow_description_colons)
+                    .and_then(|v| checked(&v, DESCRIPTION_CHARS));
             }
-            "type" => frontmatter.note_type = scalar(value).and_then(|v| NoteType::parse(&v)),
+            "type" => {
+                frontmatter.note_type = scalar(value, false).and_then(|v| NoteType::parse(&v))
+            }
             "metadata.type" if frontmatter.note_type.is_none() => {
-                frontmatter.note_type = scalar(value).and_then(|v| NoteType::parse(&v));
+                frontmatter.note_type = scalar(value, false).and_then(|v| NoteType::parse(&v));
             }
             _ => {}
         }
@@ -774,10 +789,10 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
 
 /// A complete single-line YAML scalar without its quotes or trailing
 /// comment. None for an empty or comment-only value, a block scalar, a flow
-/// collection, an anchor, alias or tag, a plain value holding `: `, an
-/// unterminated quote, text after a closing quote other than a comment, or
-/// a double-quoted escape other than `\"` and `\\`.
-fn scalar(raw: &str) -> Option<String> {
+/// collection, an anchor, alias or tag, an unterminated quote, text after a
+/// closing quote other than a comment, or a double-quoted escape other than
+/// `\"` and `\\`. Plain values reject `: ` and trailing colons unless allowed.
+fn scalar(raw: &str, allow_plain_colons: bool) -> Option<String> {
     let value = raw.trim();
     let first = value.chars().next()?;
     if matches!(
@@ -824,7 +839,7 @@ fn scalar(raw: &str) -> Option<String> {
         Some(comment) => value[..comment].trim_end(),
         None => value,
     };
-    if value.contains(": ") || value.ends_with(':') {
+    if !allow_plain_colons && (value.contains(": ") || value.ends_with(':')) {
         return None;
     }
     (!value.is_empty()).then(|| value.to_string())
