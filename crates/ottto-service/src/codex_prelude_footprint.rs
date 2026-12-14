@@ -1379,12 +1379,15 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let marker_identity = serde_json::to_string(&identity)?;
     let namespace =
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
+    let issued_at = Instant::now();
     let hint = crate::snapshot_sync::small_source_upload(SnapshotSource::Codex, || {
         client.get_activity_hint(&relay_token)
     })
     .ok();
-    if let Some(hint) = &hint {
-        feed.set_harvest_enabled(hint.context_footprint_harvest_enabled);
+    if let Some(hint) = &hint
+        && !feed.observe_harvest_hint(issued_at, hint.context_footprint_harvest_enabled)
+    {
+        return Ok(());
     }
     if !harvest_allowed(
         &marker,

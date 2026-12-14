@@ -26,8 +26,11 @@ fn an_existing_observer_skips_files_after_a_new_opt_out() {
     let files = views(&dir, 2);
     let feed = Arc::new(CodexPreludeFeed::default());
     let mut observer = feed.observer(&[dir.to_path_buf()]);
+    let issued_at = Instant::now();
+    assert!(feed.observe_harvest_hint(issued_at, true));
     assert!(matches!(observer.begin(&files[0]), Want::Lines));
-    feed.set_harvest_enabled(false);
+    assert!(feed.observe_harvest_hint(issued_at + Duration::from_secs(1), false));
+    assert!(!feed.observe_harvest_hint(issued_at, true));
     assert!(matches!(observer.begin(&files[1]), Want::Skip));
 }
 

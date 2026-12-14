@@ -987,11 +987,15 @@ pub(super) fn current_terminal_receipt_policy(
     codex_preludes: Option<&CodexPreludeFeed>,
 ) -> Result<TerminalReceiptPolicy> {
     let issued_at = std::time::SystemTime::now();
+    let harvest_hint_issued_at = std::time::Instant::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
     if source == SnapshotSource::Codex
         && let Some(feed) = codex_preludes
     {
-        feed.set_harvest_enabled(activity_hint.context_footprint_harvest_enabled);
+        feed.observe_harvest_hint(
+            harvest_hint_issued_at,
+            activity_hint.context_footprint_harvest_enabled,
+        );
     }
     if let Some((support_dir, device)) = catalog {
         crate::mcp_inventory::tool_catalog::observe_hint(

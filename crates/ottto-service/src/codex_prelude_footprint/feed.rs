@@ -38,6 +38,7 @@ impl std::fmt::Debug for CodexPreludeFeed {
 }
 #[derive(Default)]
 struct Feed {
+    harvest_hint_issued_at: Option<Instant>,
     files: Vec<(FileObject, Entry)>,
     positions: HashMap<FileObject, usize>,
     table_slots: usize,
@@ -169,8 +170,18 @@ impl CodexPreludeFeed {
         }
     }
 
-    pub(crate) fn set_harvest_enabled(&self, enabled: bool) {
+    pub(crate) fn observe_harvest_hint(&self, issued_at: Instant, enabled: bool) -> bool {
+        // A slow response to an earlier request must not undo a newer decision.
+        let mut state = self.lock();
+        if state
+            .harvest_hint_issued_at
+            .is_some_and(|last| issued_at < last)
+        {
+            return false;
+        }
+        state.harvest_hint_issued_at = Some(issued_at);
         self.harvest_disabled.store(!enabled, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn harvest_disabled(&self) -> bool {

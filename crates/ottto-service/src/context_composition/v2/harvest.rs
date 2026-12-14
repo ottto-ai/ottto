@@ -133,7 +133,22 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     // After the worker exited, so its scopes have committed (or it died).
     let health = post_run_health(WorkerCounts { timeouts, failures });
     eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={} health_refused={}", health.sent, health.failed, health.refused);
-    *worktrees = result?;
+    match result {
+        Ok(next) => *worktrees = next,
+        Err(error) => {
+            if locked == 0 {
+                // A lost reply could include an Off decision that the worker
+                // could not write. Require fresh hints before using either grant.
+                let support = ottto_core::default_support_dir();
+                for (source, _) in source_order(0) {
+                    worktrees
+                        .failed_harvest_revocations
+                        .insert(org_disabled_marker_path(&support, source));
+                }
+            }
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
