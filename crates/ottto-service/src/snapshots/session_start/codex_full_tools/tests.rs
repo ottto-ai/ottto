@@ -104,7 +104,7 @@ fn an_unvalidated_construct_prevents_proof_even_in_a_builtin_namespace() {
         let raw = format!(r#"{{"payload":{{"tools":[{FUNCTION},{unknown}]}}}}"#);
         let mut opening = OpeningTools::default();
         crate::start_token_meter::with_test_lend(|| assert!(opening.count(&raw, 2, 1).is_none()));
-        assert!(!opening.reconciles([0; TOKEN_PARTS], true, 89));
+        assert_eq!(opening.reconciles([0; TOKEN_PARTS], true, 89), Reconcile::Missed);
     }
 }
 
@@ -222,10 +222,10 @@ fn calibrated_extra_namespaces_sum_to_their_sections_with_r2_framing() {
         assert_eq!(sole_mcp.count(&single, 1, 1), Some(vec![64]));
     });
     let parts = [0; TOKEN_PARTS];
-    assert!(opening.reconciles(parts, true, 217));
-    assert!(sole_mcp.reconciles(parts, true, 100));
+    assert_eq!(opening.reconciles(parts, true, 217), Reconcile::Exact);
+    assert_eq!(sole_mcp.reconciles(parts, true, 100), Reconcile::Exact);
     // The provider measured 57 rather than 64 for this sole namespace.
-    assert!(!sole_mcp.reconciles(parts, true, 93));
+    assert_eq!(sole_mcp.reconciles(parts, true, 93), Reconcile::Missed);
 }
 
 /// Counts from Desktop openings with three built-in namespaces (five tools
@@ -267,9 +267,15 @@ fn desktop_openings_reconcile_all_input_tokens() {
         for _ in 0..messages {
             opening.note_message();
         }
-        assert!(opening.reconciles(parts, false, first_turn), "{label}");
-        assert!(!opening.reconciles(parts, false, first_turn - 1), "{label}");
-        assert!(!opening.reconciles(parts, false, first_turn + 1), "{label}");
+        for (meter, expected) in [
+            (first_turn, Reconcile::Exact),
+            (first_turn + 3, Reconcile::Banded),
+            (first_turn - 3, Reconcile::Banded),
+            (first_turn + 4, Reconcile::Missed),
+            (first_turn - 4, Reconcile::Missed),
+        ] {
+            assert_eq!(opening.reconciles(parts, false, meter), expected, "{label}");
+        }
     }
 }
 

@@ -15,6 +15,9 @@ pub(crate) struct PassOutcomes {
     pub(crate) codex_mcp_full_tokens_unavailable: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) codex_mcp_full_tokens_reconciled: u64,
+    /// Accepted within the meter band but not equal to the meter.
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_banded: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) codex_mcp_full_tokens_drift: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
