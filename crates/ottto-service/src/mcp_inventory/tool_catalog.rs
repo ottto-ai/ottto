@@ -347,6 +347,7 @@ fn hint_open(hint: &ActivityHintResponse) -> bool {
             .and_then(rfc3339_nanos)
             .is_some()
         && SnapshotUploadPolicy::from_hint(hint).names()
+        && hint.context_footprint_harvest_enabled
         && hint.mcp_inventory_harvest_enabled
         && hint.local_usage_reconciliation_enabled
 }

@@ -434,3 +434,39 @@ fn a_failed_hint_uses_the_destinations_last_policy_else_the_most_private() {
     assert!(!remembered_policy(&support, "a", None).names());
     let _ = fs::remove_dir_all(&support);
 }
+
+#[test]
+fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
+    let support = crate::test_scratch::unique_path("ottto-harvest-setting");
+    fs::create_dir_all(&support).unwrap();
+    let path = support.join("org_disabled");
+    // The footprint and Codex prelude used plain text and a JSON string,
+    // respectively, for their legacy Off markers.
+    for destination in ["device|machine|api", r#""device|machine|api""#] {
+        let _ = fs::remove_file(&path);
+        let legacy_server = hint(true); // The harvest field is absent.
+        let mut off = raw_hint(true);
+        off["context_footprint_harvest_enabled"] = json!(false);
+        let off = decode_activity_hint(off).unwrap();
+        for (hint, expected) in [
+            (None, false),
+            (Some(&legacy_server), true),
+            (None, true),
+            (Some(&off), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                harvest_allowed(
+                    &path,
+                    destination,
+                    hint.map(|h| h.context_footprint_harvest_enabled)
+                ),
+                expected
+            );
+            assert!(!harvest_allowed(&path, "another destination", None));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), destination);
+        assert_eq!(saved_harvest_setting(&path, destination), Some(false));
+    }
+    fs::remove_dir_all(support).unwrap();
+}

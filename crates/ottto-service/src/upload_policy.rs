@@ -158,6 +158,36 @@ fn remembered_policy_path(support_dir: &Path, destination: &str) -> PathBuf {
         .join(format!("{}.json", sha256_hex(&[destination])))
 }
 
+/// The existing opt-out marker holds this destination's last decision. A
+/// legacy marker is Off. No matching decision means the harvest waits.
+pub(crate) fn saved_harvest_setting(path: &Path, marker_identity: &str) -> Option<bool> {
+    let marker = fs::read_to_string(path).ok()?;
+    let (identity, enabled) = marker
+        .trim()
+        .strip_prefix("enabled\n")
+        .map_or((marker.trim(), false), |identity| (identity, true));
+    (identity == marker_identity).then_some(enabled)
+}
+
+/// A decoded hint is authoritative even when an older server omitted the
+/// field and the decoder supplied its default. An outage reuses saved consent.
+pub(crate) fn harvest_allowed(path: &Path, marker_identity: &str, hint: Option<bool>) -> bool {
+    let Some(enabled) = hint else {
+        return saved_harvest_setting(path, marker_identity) == Some(true);
+    };
+    let marker = if enabled {
+        format!("enabled\n{marker_identity}")
+    } else {
+        marker_identity.to_owned()
+    };
+    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err() && !enabled
+    {
+        // An old grant must not authorize another pass after a failed revocation write.
+        let _ = fs::remove_file(path);
+    }
+    enabled
+}
+
 /// Whether this pass's server accepts withheld totals. A failed hint says no.
 fn names_withheld_accepted(hint: Option<&ActivityHintResponse>) -> bool {
     hint.and_then(|hint| hint.names_withheld_contract.as_deref()) == Some(NAMES_WITHHELD_CONTRACT)
