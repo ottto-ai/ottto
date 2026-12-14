@@ -517,7 +517,7 @@ fn connect(
         source: args.source.slug().into(),
         reconnect: args.reconnect,
         restart: args.restart,
-        metrics: args.metrics,
+        metrics: args.reads_metrics(),
         client_request_id,
         observed_aws_account_id: account.clone(),
     };
@@ -596,8 +596,8 @@ fn connect(
         let native = methods.iter().any(|method| method == "mac");
         let mut plan: Plan =
             serde_json::from_value(attempt["aws"].take()).map_err(|_| invalid_server())?;
-        plan.check(args.metrics)?;
-        let plan_lines = plan_lines(&attempt, args.metrics);
+        plan.check(args.reads_metrics())?;
+        let plan_lines = plan_lines(&attempt, args.reads_metrics());
         let revision = attempt["input_revision"]
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
@@ -607,7 +607,7 @@ fn connect(
             invocation,
             "plan",
             json!({
-                "stack_name": plan.stack_name, "account_id": account, "metrics": args.metrics,
+                "stack_name": plan.stack_name, "account_id": account, "metrics": args.reads_metrics(),
                 "where": if native { "mac" } else { "browser" }, "plan": plan_lines,
             }),
         );
@@ -1097,8 +1097,8 @@ fn resume(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    if args.metrics {
-        argv.push("--metrics".into());
+    if args.billing_only {
+        argv.push("--billing-only".into());
     }
     if args.reconnect {
         argv.push("--reconnect".into());
@@ -1207,8 +1207,33 @@ mod tests {
     }
 
     #[test]
+    fn cloud_connect_reads_usage_numbers_unless_billing_only() {
+        // Ron 2026-12-14: a Mac connect reads CloudWatch usage numbers, like the browser.
+        assert!(connect_args(&[]).reads_metrics());
+        // Older resume commands and agent instructions still pass --metrics.
+        assert!(connect_args(&["--metrics"]).reads_metrics());
+        assert!(!connect_args(&["--billing-only"]).reads_metrics());
+        let both = [
+            "ottto",
+            "cloud",
+            "connect",
+            "--source",
+            "bedrock",
+            "--metrics",
+            "--billing-only",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
+    }
+
+    #[test]
     fn cloud_resume_repeats_a_sent_request_until_the_attempt_ends() {
-        let args = connect_args(&["--metrics", "--reconnect", "--restart", "--profile", "work"]);
+        let args = connect_args(&[
+            "--billing-only",
+            "--reconnect",
+            "--restart",
+            "--profile",
+            "work",
+        ]);
         // A lost reply or a wait: the same request and flags read the same attempt back.
         let waiting = timed_out();
         assert!(!ends_attempt(&waiting, Some("cli_approval")));
@@ -1227,7 +1252,7 @@ mod tests {
                 "connect",
                 "--source",
                 "bedrock",
-                "--metrics",
+                "--billing-only",
                 "--reconnect",
                 "--restart",
                 "--profile=work",

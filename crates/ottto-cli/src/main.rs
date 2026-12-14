@@ -170,7 +170,14 @@ enum CloudCommand {
 struct CloudConnectArgs {
     #[arg(long, value_enum, help = "Cloud billing source")]
     source: CloudSourceArg,
-    #[arg(long, help = "Also read Bedrock usage numbers from CloudWatch")]
+    #[arg(
+        long,
+        help = "Read Bedrock cost only, without CloudWatch usage numbers"
+    )]
+    billing_only: bool,
+    /// Usage numbers are the default now (Ron, 2026-12-14); kept so older resume commands
+    /// and agent instructions still parse.
+    #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
     #[arg(long, help = "Replace the AWS account already connected")]
     reconnect: bool,
@@ -190,6 +197,13 @@ struct CloudConnectArgs {
     /// read first so a rerun stops once it saved or ended.
     #[arg(long, hide = true, value_name = "ID", requires = "request_id", value_parser = cloud_connect::valid_attempt)]
     attempt: Option<String>,
+}
+
+impl CloudConnectArgs {
+    /// CloudWatch usage numbers, like the browser connect, unless `--billing-only`.
+    fn reads_metrics(&self) -> bool {
+        self.metrics || !self.billing_only
+    }
 }
 
 #[derive(Debug, Clone, Args)]
