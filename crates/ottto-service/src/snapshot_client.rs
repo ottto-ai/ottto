@@ -813,6 +813,8 @@ pub struct ActivityHintResponse {
     #[serde(default)]
     pub session_attribution_labels_enabled: bool,
     #[serde(default, skip_serializing)]
+    pub session_attribution_scheduler_labels: bool,
+    #[serde(default, skip_serializing)]
     pub session_attribution_hmac_key: Option<String>,
     #[serde(default)]
     pub session_attribution_hmac_key_version: Option<String>,
@@ -3807,6 +3809,28 @@ mod tests {
         assert!(!Policy::MOST_PRIVATE.workspace());
     }
 
+    /// [behaviour] The scheduler capability defaults off and does not affect walk or policy identity.
+    #[test]
+    fn scheduler_label_capability_is_runtime_only() {
+        let baseline: ActivityHintResponse = serde_json::from_str(&activity_hint_json("")).unwrap();
+        assert!(!baseline.session_attribution_scheduler_labels);
+        for enabled in [false, true] {
+            let hinted: ActivityHintResponse = serde_json::from_str(&activity_hint_json(&format!(
+                r#", "session_attribution_scheduler_labels":{enabled}"#
+            )))
+            .unwrap();
+            assert_eq!(hinted.session_attribution_scheduler_labels, enabled);
+            assert_eq!(
+                serde_json::to_vec(&hinted).unwrap(),
+                serde_json::to_vec(&baseline).unwrap()
+            );
+            assert_eq!(
+                crate::upload_policy::SnapshotUploadPolicy::from_hint(&hinted),
+                crate::upload_policy::SnapshotUploadPolicy::from_hint(&baseline),
+            );
+        }
+    }
+
     #[test]
     fn upload_failure_diagnostics_are_classified_and_redacted() {
         assert_eq!(http_status_family(500), "http_5xx");
@@ -5580,7 +5604,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

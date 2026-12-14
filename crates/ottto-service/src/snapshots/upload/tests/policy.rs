@@ -238,6 +238,74 @@ fn each_gated_label_follows_its_rule_on_the_wire() {
     }
 }
 
+/// [behaviour] The wire accepts both shared shapes and only exposes a name with every gate on.
+#[test]
+fn scheduler_label_wire_matches_the_shared_fixture() {
+    use crate::session_attribution::{
+        validate_fact_limits, SessionAttributionFact, SessionFieldEvidence,
+    };
+    let fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/snapshot-audit/session-attribution-scheduler-label.v1.json"
+    )))
+    .unwrap();
+    let labelled = &fixture["labelled"];
+    let evidence = &labelled["evidence"];
+    let field = |value: &Value, key: &str| value[key].as_str().unwrap().to_owned();
+    let fact = SessionAttributionFact {
+        field: field(labelled, "field"),
+        value: field(labelled, "value"),
+        display_label: Some(field(labelled, "display_label")),
+        display_label_source: Some(field(labelled, "display_label_source")),
+        evidence: SessionFieldEvidence {
+            kind: field(evidence, "kind"),
+            strength: field(evidence, "strength"),
+            observed_at: field(evidence, "observed_at"),
+            source_version: field(evidence, "source_version"),
+            evidence_ref: field(evidence, "evidence_ref"),
+        },
+    };
+    assert!(!format!("{fact:?}").contains(fact.display_label.as_deref().unwrap()));
+    for policy in every_policy() {
+        for receiver_supports in [false, true] {
+            let mut item = seeded();
+            item.attribution_facts = vec![fact.clone()];
+            item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+            crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+                SnapshotSource::ClaudeCode,
+                std::slice::from_mut(&mut item),
+                policy,
+                receiver_supports,
+            );
+            validate_fact_limits(&item.attribution_facts).unwrap();
+            let body: Value = serde_json::from_str(&wire(&item, policy)).unwrap();
+            let expected = if !policy.session_attribution_enabled {
+                serde_json::json!([])
+            } else if policy.session_titles_enabled
+                && policy.workspace_labels_enabled
+                && policy.session_attribution_labels_enabled
+                && receiver_supports
+            {
+                serde_json::json!([labelled])
+            } else {
+                serde_json::json!([fixture["bare"]])
+            };
+            assert_eq!(
+                body["attribution_facts"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                expected.as_array().unwrap(),
+                "{policy:?}, support={receiver_supports}"
+            );
+            assert_eq!(
+                item.snapshot_fingerprint,
+                snapshot_fingerprint(SnapshotSource::ClaudeCode, &item)
+            );
+        }
+    }
+}
+
 #[test]
 fn names_on_body_is_byte_identical_to_the_released_filter() {
     for policy in every_policy().filter(|policy| policy.names()) {

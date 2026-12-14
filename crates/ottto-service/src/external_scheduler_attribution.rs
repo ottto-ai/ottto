@@ -34,7 +34,6 @@ const MAX_PROMPT_SIGNATURE_CHARS: usize = 96;
 const MIN_PROMPT_SIGNATURE_CHARS: usize = 24;
 #[cfg(target_os = "macos")]
 const MAX_CRONTAB_BYTES: usize = 256 * 1_024;
-const MAX_LIVE_CANDIDATES: usize = 4;
 #[cfg(target_os = "macos")]
 const LOCAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg_attr(
@@ -114,9 +113,10 @@ struct CachedInventory {
     crontab_definitions: Vec<ExternalSchedulerDefinition>,
 }
 
-pub(crate) struct ExternalSchedulerMatch {
+pub(crate) struct ExternalSchedulerMatch<'a> {
     pub(crate) scheduler_kind: &'static str,
     pub(crate) schedule_definition_id: String,
+    pub(crate) launchd_label: Option<&'a str>,
     pub(crate) evidence_kind: &'static str,
     pub(crate) evidence_strength: &'static str,
 }
@@ -195,15 +195,21 @@ impl ExternalSchedulerInventory {
     pub(crate) fn correlate(
         &self,
         session: ExternalSchedulerSession<'_>,
-    ) -> Option<ExternalSchedulerMatch> {
-        self.correlate_with_live_labels(session, &live_launchd_labels(self, &session))
+    ) -> Option<ExternalSchedulerMatch<'_>> {
+        let matched =
+            self.correlate_with_live_labels(session, &live_launchd_labels(self, &session));
+        #[cfg(target_os = "macos")]
+        if matched.is_some() {
+            self.live_scan().counts.matched += 1;
+        }
+        matched
     }
 
     fn correlate_with_live_labels(
         &self,
         session: ExternalSchedulerSession<'_>,
         live_labels: &BTreeSet<String>,
-    ) -> Option<ExternalSchedulerMatch> {
+    ) -> Option<ExternalSchedulerMatch<'_>> {
         let started_at = session
             .source_started_at
             .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
@@ -216,9 +222,6 @@ impl ExternalSchedulerInventory {
                 .provider_source
                 .map(|source| source == session.source)
                 .unwrap_or(false);
-            if definition.provider_source.is_some() && !provider_matches {
-                continue;
-            }
             let prompt_matches = definition
                 .prompt_signature
                 .as_deref()
@@ -240,8 +243,7 @@ impl ExternalSchedulerInventory {
             let live_matches = definition
                 .launchd_label
                 .as_ref()
-                .map(|label| live_labels.contains(label))
-                .unwrap_or(false);
+                .is_some_and(|label| live_labels.len() == 1 && live_labels.contains(label));
 
             // A live job PID tied to the transcript is direct evidence, but
             // still requires one definition/session correlation signal.
@@ -293,6 +295,7 @@ impl ExternalSchedulerInventory {
         Some(ExternalSchedulerMatch {
             scheduler_kind: definition.scheduler_kind.as_str(),
             schedule_definition_id: definition.opaque_id.clone(),
+            launchd_label: definition.launchd_label.as_deref(),
             evidence_kind: if live {
                 "live_process"
             } else {
@@ -311,12 +314,6 @@ impl ExternalSchedulerInventory {
             .iter()
             .filter(|definition| definition.scheduler_kind == ExternalSchedulerKind::Launchd)
             .filter(|definition| {
-                definition
-                    .provider_source
-                    .map(|source| source == session.source)
-                    .unwrap_or(true)
-            })
-            .filter(|definition| {
                 let prompt_matches = definition
                     .prompt_signature
                     .as_deref()
@@ -332,10 +329,36 @@ impl ExternalSchedulerInventory {
                 prompt_matches || repository_matches
             })
             .filter_map(|definition| definition.launchd_label.as_deref())
-            .take(MAX_LIVE_CANDIDATES)
             .collect()
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scan_counts(&self) -> SchedulerScanCounts {
+        self.live_scan().counts
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn live_scan(&self) -> std::sync::MutexGuard<'_, live_owner::LiveScan> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SchedulerScanCounts {
+    pub(crate) checks: usize,
+    pub(crate) print: usize,
+    pub(crate) running: usize,
+    pub(crate) walk_procs: usize,
+    pub(crate) walk_paths_peak: usize,
+    pub(crate) walk_incomplete: usize,
+    pub(crate) ambiguous: usize,
+    pub(crate) live_micros: u128,
+    pub(crate) matched: usize,
+}
+
+crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, print, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
 
 fn refresh_launchd_inventory(
     home: &Path,
@@ -821,6 +844,7 @@ impl ExternalSchedulerInventory {
         if !transcript_may_have_live_owner(modified, now) {
             return BTreeSet::new();
         }
+        let started = Instant::now();
         let query = live_owner::OwnerQuery {
             source: session.source,
             source_session_id: session.source_session_id,
@@ -829,11 +853,7 @@ impl ExternalSchedulerInventory {
         // `launchctl` runs outside the lock, so a slow command never stalls
         // another thread on this scan; what runs under it is kernel reads and
         // small registry files. Serial scans still ask once per label.
-        let unknown = self
-            .live
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unknown_labels(&candidate_labels);
+        let unknown = self.live_scan().unknown_labels(&candidate_labels);
         let looked_up = unknown
             .into_iter()
             .map(|label| {
@@ -842,12 +862,13 @@ impl ExternalSchedulerInventory {
             })
             .collect::<Vec<_>>();
         let labels = {
-            let mut live = self
-                .live
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut live = self.live_scan();
             live.record_jobs(looked_up);
-            live.owner_labels(host, &query, &candidate_labels)
+            let labels = live.owner_labels(host, &query, &candidate_labels);
+            live.counts.checks += 1;
+            live.counts.ambiguous += usize::from(labels.len() > 1);
+            live.counts.live_micros += started.elapsed().as_micros();
+            labels
         };
         proven
             .lock()
@@ -1043,6 +1064,11 @@ mod tests {
             .expect("corroborated match");
         assert_eq!(matched.scheduler_kind, "launchd");
         assert_eq!(matched.evidence_strength, "corroborated");
+        let ambiguous = BTreeSet::from(["job".to_string(), "other-job".to_string()]);
+        let fallback = inventory
+            .correlate_with_live_labels(session, &ambiguous)
+            .expect("static evidence still qualifies");
+        assert_eq!(fallback.evidence_strength, "corroborated");
     }
 
     #[test]
