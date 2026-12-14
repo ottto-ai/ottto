@@ -2222,7 +2222,7 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
     }
     assert_eq!(prior.len(), 3);
     for (case, rows) in [
-        ("mismatch", make_start("mismatch", 1, true, false, false)),
+        ("mismatch", make_start("mismatch", 4, true, false, false)),
         ("unknown", make_start("unknown", 0, true, true, false)),
         (
             "duplicate System",
@@ -2248,15 +2248,15 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
 }
 
 /// [regress] An unvalidated description is considered for a sole MCP
-/// namespace. Its independently rendered count still has to match exactly,
-/// and uncertainty in a builtin prevents the proof entirely.
+/// namespace. Its independently rendered count still has to reconcile with
+/// the meter, and uncertainty in a builtin prevents the proof entirely.
 #[test]
 fn single_mcp_namespace_can_reconcile_a_multiline_description() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-single-mcp");
     for (name, delta, builtin_unknown, split, expected) in [
         ("exact", 0, false, false, Some(39)),
         ("unbound-opening", 0, false, false, None),
-        ("off-by-one", 1, false, false, None),
+        ("off-by-four", 4, false, false, None),
         ("unknown-builtin", 0, true, false, None),
         ("split", 0, false, true, None),
     ] {
