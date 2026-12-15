@@ -300,7 +300,7 @@ fn main() -> Result<()> {
         Command::Serve { socket, once } => {
             #[cfg(unix)]
             {
-                let socket = ottto_core::local_client::LocalSocketPath::for_daemon(Some(socket));
+                let socket = ottto_core::local_client::LocalSocketPath::resolve(Some(socket));
                 // One Ottto per Mac and the app wins: a Homebrew copy steps
                 // aside before it touches any Ottto state.
                 if !once {
@@ -383,7 +383,7 @@ fn main() -> Result<()> {
             start_builtin_relays(&daemon);
             #[cfg(all(target_os = "macos", unix))]
             {
-                let socket = ottto_core::local_client::LocalSocketPath::for_daemon(socket);
+                let socket = ottto_core::local_client::LocalSocketPath::resolve(socket);
                 let socket_daemon = daemon.clone();
                 let socket_for_thread = socket.clone();
                 std::thread::spawn(move || loop {

@@ -204,14 +204,14 @@ pub fn default_socket_path() -> PathBuf {
 pub struct LocalSocketPath {
     path: PathBuf,
     #[cfg(target_os = "macos")]
-    reserved_root: Option<PathBuf>,
+    reserved: darwin_socket_path::Reserved,
 }
 
 impl From<PathBuf> for LocalSocketPath {
     fn from(path: PathBuf) -> Self {
         Self {
             #[cfg(target_os = "macos")]
-            reserved_root: darwin_socket_path::reserved_root(&path),
+            reserved: darwin_socket_path::classify(&path),
             path,
         }
     }
@@ -224,69 +224,63 @@ impl AsRef<Path> for LocalSocketPath {
 }
 
 impl LocalSocketPath {
+    /// The address named by `--socket`, then `OTTTO_SERVICE_SOCKET`, then the
+    /// default. The CLI and the service resolve it the same way.
     pub fn resolve(explicit: Option<PathBuf>) -> Self {
-        if let Some(path) =
-            explicit.or_else(|| std::env::var(OTTTO_SOCKET_ENV).ok().map(PathBuf::from))
-        {
-            return path.into();
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            return Self::for_home(
-                Path::new(&home),
-                std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
-                    .ok()
-                    .as_deref()
-                    .map(Path::new),
-            );
-        }
-        Self::from(std::env::temp_dir().join(OTTTO_SERVICE_SOCKET_NAME))
+        let explicit = explicit.or_else(|| std::env::var(OTTTO_SOCKET_ENV).ok().map(PathBuf::from));
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        let support = std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+            .ok()
+            .map(PathBuf::from);
+        Self::resolve_in(home.as_deref(), support.as_deref(), explicit)
     }
 
-    /// Existing launchd jobs pass the old default explicitly. Interpret that
-    /// exact legacy address as a default when it exceeds Darwin's limit.
-    pub fn for_daemon(explicit: Option<PathBuf>) -> Self {
-        #[cfg(target_os = "macos")]
-        if let (Some(path), Ok(home)) = (&explicit, std::env::var("HOME")) {
-            let support = std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR").ok();
-            return Self::daemon_path(
-                Path::new(&home),
-                support.as_deref().map(Path::new),
-                path.clone(),
-            );
+    /// Launchd jobs, and users following older instructions, name the legacy
+    /// default explicitly. That exact address means the default, so an
+    /// oversized one selects the same validated short address everywhere.
+    fn resolve_in(
+        home: Option<&Path>,
+        support_dir: Option<&Path>,
+        explicit: Option<PathBuf>,
+    ) -> Self {
+        match (explicit, home) {
+            (Some(path), Some(home)) if path == legacy_socket_path(home) => {
+                Self::for_home(home, support_dir)
+            }
+            (Some(path), _) => path.into(),
+            (None, Some(home)) => Self::for_home(home, support_dir),
+            (None, None) => Self::from(std::env::temp_dir().join(OTTTO_SERVICE_SOCKET_NAME)),
         }
-        Self::resolve(explicit)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn daemon_path(home: &Path, support_dir: Option<&Path>, path: PathBuf) -> Self {
-        if path == legacy_socket_path(home) {
-            return Self::for_home(home, support_dir);
-        }
-        path.into()
     }
 
     /// Normal computed socket shared by launchd registration and clients.
     pub fn for_home(home: &Path, support_dir: Option<&Path>) -> Self {
         let legacy = legacy_socket_path(home);
         #[cfg(target_os = "macos")]
-        if let Some((path, root)) = darwin_socket_path::select(&legacy, support_dir) {
-            return Self {
-                path,
-                reserved_root: Some(root),
-            };
+        if let Some((path, reserved)) = darwin_socket_path::select(&legacy, support_dir) {
+            return Self { path, reserved };
         }
         #[cfg(not(target_os = "macos"))]
         let _ = support_dir;
         Self {
             path: legacy,
             #[cfg(target_os = "macos")]
-            reserved_root: None,
+            reserved: darwin_socket_path::Reserved::No,
         }
     }
 
+    /// Whether the legacy default is too long, so the address lives under
+    /// Darwin's per-user directory (or refuses when that is unavailable).
     #[cfg(target_os = "macos")]
-    pub fn reserved_root(&self) -> Option<&Path> {
-        self.reserved_root.as_deref()
+    pub fn requires_reserved_directory(&self) -> bool {
+        self.reserved != darwin_socket_path::Reserved::No
+    }
+
+    /// Bind a reserved address through its held, checked directory. `None`
+    /// for an ordinary path; an error when the Darwin directory is unavailable.
+    #[cfg(target_os = "macos")]
+    pub fn bind_reserved(&self) -> Option<Result<std::os::unix::net::UnixListener>> {
+        self.reserved.bind(&self.path)
     }
 
     pub fn request_with_timeout(
@@ -343,10 +337,10 @@ fn connect_checked(
             .map_err(LocalRequestError::Connect)
     };
     #[cfg(target_os = "macos")]
-    if let Some(root) = socket.reserved_root() {
-        return darwin_socket_path::connect_checked(root, path, connect);
-    }
-    connect()
+    let stream = socket.reserved.connect(path, connect);
+    #[cfg(not(target_os = "macos"))]
+    let stream = connect();
+    stream
 }
 
 #[cfg(unix)]

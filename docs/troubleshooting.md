@@ -21,6 +21,7 @@ machine branch: `open_browser_claim`, `answer_setup_question`, `retry_setup`,
 | `13` | Connected to another account | Ask the user before reset or logout. |
 | `14` | Backend unreachable | Check network and retry. |
 | `16` | Backend unavailable | Wait and retry; do not clear local credentials. |
+| `18` | Unsafe local service socket path (macOS) | Not retryable; the CLI sent nothing. `"$(getconf DARWIN_USER_DIR)net.ottto"` must be a directory you own with mode `0700`, holding sockets with mode `0600`, and no ACL entry may grant another account access (`ls -led`). Remove that directory, then restart the service through its install owner. |
 | `30` | Repair locked | Wait for the active local operation to finish. |
 | `50` | Permission denied | Check macOS permissions and app trust. |
 | `60` | Browser/user action needed | Open or share the claim URL/code. |

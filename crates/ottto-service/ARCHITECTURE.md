@@ -1184,12 +1184,28 @@ handoffs before mutation.
 On macOS the default Unix socket uses the legacy support-directory address
 when it fits. For oversized defaults, the CLI and daemon use a short name
 derived from the effective support directory under Darwin's per-user
-`net.ottto` directory. The listener publishes a mode-0600 socket through a
-held, mode-0700 directory. Clients check that directory and its entry before
-connecting and require the same filesystem identities before writing.
-Missing entries use ordinary startup handling. Unsafe permissions, links
-and paths that change during connect produce a non-retryable socket-path
-refusal. An explicit shell socket override stays local to the invocation.
+`net.ottto` directory. The support directory is resolved through the
+filesystem first, so aliases of one directory select one address. The exact
+legacy address given by `--socket` or `OTTTO_SERVICE_SOCKET` means the
+default in both processes; any other explicit path is literal. LaunchAgent
+jobs register that legacy address, never the short one, so the binary that
+binds resolves it, and an older release run by the same job never creates
+`net.ottto`. When the short address is needed but Darwin's directory is
+unavailable, connect and bind refuse rather than fall back.
+
+The listener publishes a mode-0600 socket through a held, mode-0700
+directory. Clients check that directory and its entry before connecting and
+require the same filesystem identities before writing. The reserved name is
+matched case-insensitively before it is resolved, so a link at any spelling
+is refused. Mode checks alone miss extended ACLs, so any ACL `allow` entry
+for an account other than the owner on the Darwin directory, `net.ottto` or
+the socket is refused; covering inherit-only entries on the Darwin directory
+keeps new entries from inheriting a grant. Missing entries use ordinary
+startup handling. Unsafe permissions, ACLs, links and paths that change
+during connect produce a non-retryable socket-path refusal (exit 18). A
+generated job carries no socket variable, and an explicit shell socket
+override stays local to the invocation. A Terminal session launcher exports
+the service's support override, if any, for `launch-check`.
 
 ## Cloud connect signer channel
 

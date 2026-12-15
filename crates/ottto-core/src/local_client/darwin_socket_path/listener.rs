@@ -1,6 +1,6 @@
 //! Publish the short socket through a held directory without changing the umask.
 
-use super::{check_directory, check_root, check_spelling, identity, snapshot, uid, Identity};
+use super::{acl, check_directory, check_root, check_spelling, identity, snapshot, uid, Identity};
 use anyhow::{ensure, Context, Result};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +17,7 @@ const RESERVED_NAME: &CStr = c"net.ottto";
 const SOCKET_NAME: &CStr = c"s";
 
 /// Bind and publish a socket inside the checked Darwin user directory.
-pub fn bind_reserved(root_path: &Path, path: &Path) -> Result<UnixListener> {
+pub(super) fn bind_reserved(root_path: &Path, path: &Path) -> Result<UnixListener> {
     bind_with(root_path, path, |_| Ok(()))
 }
 
@@ -33,6 +33,7 @@ fn bind_with(
         .context("open Darwin user directory")?;
     let root_metadata = root.metadata()?;
     check_root(&root_metadata)?;
+    acl::check_fd(root.as_raw_fd())?;
     check_spelling(&root_metadata, path)?;
 
     let directory = match open_dir(&root, RESERVED_NAME) {
@@ -52,6 +53,7 @@ fn bind_with(
     .context("open local service socket directory")?;
     let directory_metadata = directory.metadata()?;
     check_directory(&directory_metadata)?;
+    acl::check_fd(directory.as_raw_fd())?;
 
     let entry = CString::new(
         path.file_name()
@@ -235,6 +237,7 @@ impl<'a> PrivateDirectory<'a> {
                     "socket staging directory changed"
                 );
                 check_directory(&metadata)?;
+                acl::check_fd(directory.as_raw_fd())?;
                 Ok(directory)
             })();
             let directory = match ready {

@@ -314,13 +314,7 @@ fn call(
     let bound = crate::ExchangeBound::Until(until);
     let response =
         crate::request_with_autostart_budget(invocation, &request, bound, Some(deadline), &retry)
-            .map_err(|error| {
-            if Instant::now() >= deadline {
-                timed_out()
-            } else {
-                daemon_failure(error)
-            }
-        })?;
+            .map_err(|error| request_failure(error, deadline))?;
     if !response.ok {
         return Err(response.error.map_or_else(invalid_server, daemon_failure));
     }
@@ -333,6 +327,16 @@ fn call(
         return Err(normalize_error(error));
     }
     Ok(value)
+}
+
+/// A failed exchange after the deadline reads as a timeout, except a socket
+/// path refusal: that is final and keeps its own code and exit status.
+fn request_failure(error: CliError, deadline: Instant) -> Failure {
+    if error.code != CliErrorCode::UnsafeSocketPath && Instant::now() >= deadline {
+        timed_out()
+    } else {
+        daemon_failure(error)
+    }
 }
 
 /// The service's own cap on a cloud command's `timeout_ms`.
@@ -1572,6 +1576,29 @@ mod tests {
             failure.reason.as_deref(),
             Some("socket_path: unsafe socket directory")
         );
+    }
+
+    /// The refusal can arrive as the outer deadline expires, including on the
+    /// first probe after a kickstart. It must not turn into a retryable timeout.
+    #[test]
+    fn an_expired_deadline_keeps_the_unsafe_socket_refusal() {
+        let expired = Instant::now();
+        let error = ottto_core::LocalRequestError::UnsafeSocketPath(anyhow::anyhow!("unsafe"));
+        for attempted in [false, true] {
+            let failure =
+                request_failure(crate::unsafe_socket_path_error(&error, attempted), expired);
+            assert_eq!(failure.code, "unsafe_socket_path");
+            assert_eq!(exit_code(&failure), 18);
+            assert!(!failure.retryable);
+        }
+        let unavailable = ottto_core::LocalRequestError::Connect(anyhow::anyhow!("refused"));
+        let error = crate::daemon_unavailable_error(
+            unavailable.to_string(),
+            std::path::Path::new("/fixture/socket"),
+            true,
+            None,
+        );
+        assert_eq!(request_failure(error, expired).code, "timed_out");
     }
 
     fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {

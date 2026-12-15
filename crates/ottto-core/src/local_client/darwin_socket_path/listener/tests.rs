@@ -1,5 +1,5 @@
 use super::*;
-use crate::local_client::darwin_socket_path::tests::Fixture;
+use crate::local_client::darwin_socket_path::tests::{chmod, Fixture};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::process::Command;
@@ -40,6 +40,38 @@ fn existing_unsafe_directories_and_entries_are_left_untouched() {
     symlink(fixture.dir.join("missing"), &fixture.socket).unwrap();
     assert!(bind_reserved(&fixture.root, &fixture.socket).is_err());
     assert!(fs::symlink_metadata(&fixture.socket).unwrap().is_symlink());
+}
+
+/// An inherit-only grant on the Darwin directory would pass to every entry the
+/// listener creates in it, and a grant on `net.ottto` bypasses its 0700 mode.
+/// Both refuse before anything is created, removed or published.
+#[test]
+fn acl_grants_to_another_account_refuse_publication() {
+    let fixture = Fixture::new();
+    chmod(
+        &[
+            "+a",
+            "everyone allow list,search,add_file,add_subdirectory,file_inherit,directory_inherit,only_inherit",
+        ],
+        &fixture.root,
+    );
+    let error = bind_reserved(&fixture.root, &fixture.socket).unwrap_err();
+    assert!(error.to_string().contains("ACL"), "{error:#}");
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+    chmod(&["-N"], &fixture.root);
+
+    fixture.private_dir();
+    let stale = UnixListener::bind(&fixture.socket).unwrap();
+    fs::set_permissions(&fixture.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    chmod(
+        &["+a", "everyone allow list,search,delete_child"],
+        &fixture.dir,
+    );
+    let error = bind_reserved(&fixture.root, &fixture.socket).unwrap_err();
+    assert!(error.to_string().contains("ACL"), "{error:#}");
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&fixture.dir).unwrap().count(), 1);
+    drop(stale);
 }
 
 #[test]

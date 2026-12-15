@@ -75,10 +75,11 @@ fn serve_socket(
     handler: RequestHandler,
 ) -> Result<()> {
     let path = socket.as_ref();
+    // A reserved address never falls back to the ordinary branch below,
+    // which removes an existing entry and creates its parent.
     #[cfg(target_os = "macos")]
-    if let Some(root) = socket.reserved_root() {
-        let listener = ottto_core::local_client::darwin_socket_path::bind_reserved(root, path)?;
-        return serve_listener(listener, path, max_requests, handler);
+    if let Some(listener) = socket.bind_reserved() {
+        return serve_listener(listener?, path, max_requests, handler);
     }
     if path.exists() {
         fs::remove_file(path).with_context(|| format!("remove stale socket {}", path.display()))?;

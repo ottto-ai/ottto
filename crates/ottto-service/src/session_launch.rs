@@ -291,7 +291,16 @@ impl Registry {
         }
         let dir = launcher_directory(support, true)?;
         let secret = generate_control_token().map_err(|_| block(Reason::LauncherDirUnsafe))?;
-        let (id, launcher) = write_launcher(&dir, support, &ottto, &secret, provider, &cwd)?;
+        let scope = support_scope(support);
+        let (id, launcher) = write_launcher(
+            &dir,
+            support,
+            &ottto,
+            &secret,
+            provider,
+            &cwd,
+            scope.as_deref(),
+        )?;
         let expires =
             time::OffsetDateTime::now_utc() + time::Duration::seconds(TTL.as_secs() as i64);
         let response = SessionLaunchPrepareResultV1 {
@@ -835,6 +844,15 @@ fn launcher_directory(support: &Path, create: bool) -> Result<File, Block> {
     Ok(directory)
 }
 
+/// A support-directory override for this service. Terminal starts the
+/// launcher without the service's environment, so `launch-check` needs it to
+/// read the same control token and select the same socket address.
+fn support_scope(support: &Path) -> Option<PathBuf> {
+    std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+        .filter(|value| !value.is_empty())
+        .and_then(|_| std::path::absolute(support).ok())
+}
+
 fn write_launcher(
     dir: &File,
     support: &Path,
@@ -842,11 +860,23 @@ fn write_launcher(
     secret: &str,
     provider: Provider,
     cwd: &Path,
+    scope: Option<&Path>,
 ) -> Result<(String, PathBuf), Block> {
     let quoted = ottto
         .to_str()
         .and_then(quote_launch_executable)
         .ok_or_else(|| block(Reason::CliNotFound))?;
+    // The scope is a nonsecret path, quoted like the executable.
+    let scope = match scope {
+        Some(scope) => format!(
+            "export OTTTO_LOCAL_PLATFORM_SUPPORT_DIR={}\n",
+            scope
+                .to_str()
+                .and_then(quote_launch_executable)
+                .ok_or_else(|| block(Reason::LauncherDirUnsafe))?
+        ),
+        None => String::new(),
+    };
     let (slug, label) = match provider {
         Provider::ClaudeCode => ("claude", "Claude Code"),
         Provider::Codex => ("codex", "Codex"),
@@ -891,7 +921,7 @@ fn write_launcher(
         }
         let mut file = unsafe { File::from_raw_fd(fd) };
         let text = format!(
-            "#!/bin/sh\nprintf '\\033[3J\\033[H\\033[2J'\nprintf '%s\\n' '{message}'\nrm -f -- \"$0\"\nexec {quoted} launch-check --exec {id} {secret}\n"
+            "#!/bin/sh\nprintf '\\033[3J\\033[H\\033[2J'\nprintf '%s\\n' '{message}'\nrm -f -- \"$0\"\n{scope}exec {quoted} launch-check --exec {id} {secret}\n"
         );
         if file
             .set_permissions(fs::Permissions::from_mode(0o700))

@@ -84,6 +84,7 @@ fn launcher_permissions_symlinks_and_content() {
         "synthetic",
         Provider::ClaudeCode,
         Path::new("/synthetic/project"),
+        None,
     )
     .unwrap();
     let text = fs::read_to_string(&path).unwrap();
@@ -155,9 +156,16 @@ fn launcher_shows_a_safe_line_and_deletes_itself() {
             "a\u{1b}b",
         ] {
             let cwd = root.join("private-parent").join(folder);
-            let (id, path) =
-                write_launcher(&directory, root, &ottto, "synthetic-secret", provider, &cwd)
-                    .unwrap();
+            let (id, path) = write_launcher(
+                &directory,
+                root,
+                &ottto,
+                "synthetic-secret",
+                provider,
+                &cwd,
+                None,
+            )
+            .unwrap();
             let filename = path.file_name().unwrap().to_str().unwrap();
             assert!(filename.starts_with(&format!("{slug}-")));
             assert_eq!(filename.len(), slug.len() + 17);
@@ -184,6 +192,54 @@ fn launcher_shows_a_safe_line_and_deletes_itself() {
             assert!(!path.exists());
             assert!(!filename.contains(&id));
         }
+    }
+}
+
+/// [regress] A service with a support override hands its scope to
+/// `launch-check`, so the handoff reads the same control token and socket
+/// address even though Terminal starts without the service's environment.
+#[test]
+fn launcher_carries_the_service_support_scope_without_the_terminal_environment() {
+    let scratch = crate::test_scratch::ScratchDir::new("launcher-scope");
+    let root = scratch.as_ref();
+    let directory = launcher_directory(root, true).unwrap();
+    let seen = root.join("seen");
+    let ottto = root.join("fake-ottto");
+    fs::write(
+        &ottto,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"${{OTTTO_LOCAL_PLATFORM_SUPPORT_DIR-unset}}\" > {}\n",
+            quote_launch_executable(seen.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ottto, fs::Permissions::from_mode(0o700)).unwrap();
+    let scope = root.join("scoped support's $(x)");
+    for (scope, expected) in [
+        (Some(scope.as_path()), scope.to_str().unwrap()),
+        (None, "unset"),
+    ] {
+        let (_, path) = write_launcher(
+            &directory,
+            root,
+            &ottto,
+            "synthetic-secret",
+            Provider::Codex,
+            Path::new("/synthetic/project"),
+            scope,
+        )
+        .unwrap();
+        let output = Command::new("/usr/bin/env")
+            .args(["-i", "PATH=/usr/bin:/bin", "/bin/sh"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&seen).unwrap(), expected);
     }
 }
 
