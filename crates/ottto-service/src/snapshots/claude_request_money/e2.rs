@@ -286,8 +286,9 @@ pub(crate) mod money_mark {
     pub(crate) const RETIRED_PERMIT: u8 = 64;
 }
 /// The money-rule epoch stamped on each stored Claude request at its first
-/// admission (`ClaudeResponseObservation.rule_epoch`). A field only: no
-/// reader, no gate and no stored contribution. Its meaning belongs to E2.
+/// admission (`ClaudeResponseObservation.rule_epoch`), saved with it. No
+/// stored contribution; its only reader is the parse-time advisor split
+/// (`ADVISOR_SPLIT_EPOCH`). Its meaning belongs to E2.
 /// A rule acting at parse time is forward under Tail by construction; one
 /// acting in the fold gates on the request's own provider timestamp
 /// (`observed_at >= T`), so a cold read equals a stored one. Anything else

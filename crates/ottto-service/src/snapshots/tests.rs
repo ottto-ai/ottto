@@ -8367,6 +8367,84 @@ fn claude_cache_split_inconsistent_row_fails_closed() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// One request, executor 10 in / 10 out, with or without a 3-input advisor
+/// iteration on another model, parsed from disk.
+fn advisor_rebuild_fixture(advisor: bool) -> (PathBuf, String, SnapshotItem) {
+    let root = temp_dir("claude-advisor-rebuild");
+    let parent = "2448b91b-f36e-4cbc-a5bb-50fc66430ba6".to_string();
+    let path = root.join(format!("{parent}.jsonl"));
+    let mut usage = json!({"input_tokens": 10, "output_tokens": 10});
+    if advisor {
+        usage["iterations"] = json!([
+            {"type": "message", "input_tokens": 10, "output_tokens": 10},
+            {"type": "advisor_message", "model": "claude-opus-4-8",
+                "input_tokens": 3, "output_tokens": 0}
+        ]);
+    }
+    let record = json!({
+        "timestamp": "2026-08-02T07:00:01Z", "type": "assistant",
+        "sessionId": parent, "requestId": "req_advisor_rebuild",
+        "message": {"id": "msg_advisor_rebuild", "model": "claude-haiku-4-5",
+            "usage": usage}
+    });
+    fs::write(&path, format!("{record}\n")).unwrap();
+    let mut items = parse_claude_code_jsonl_file(
+        &path,
+        "2026-08-02T07:01:00Z",
+        "advisor-rebuild-fp".to_string(),
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    (root, parent, items.remove(0))
+}
+
+/// [money] The older reported-usage rebuild. A reported cost is the whole
+/// request's, so with an advisor iteration the rebuilt row carries 13 input,
+/// 1 request and the reported 7 micros. With no reported cost the rebuild
+/// refuses and the transcript rows (the advisor part under its own model)
+/// stay byte-identical. An executor-only request with no cost still rebuilds.
+#[test]
+fn claude_advisor_reported_rebuild_takes_the_whole_request() {
+    for (advisor, cost) in [(true, Some(7)), (true, None), (false, None)] {
+        let (root, parent, mut item) = advisor_rebuild_fixture(advisor);
+        let mut row = complete_api_row(&parent, "req_advisor_rebuild", 1, 10, 10, 0);
+        row.cost_usd_micros = cost;
+        row.fingerprint.clear();
+        row.fingerprint = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&row).unwrap())
+        );
+        let before = serde_json::to_vec(&item).unwrap();
+        let rebuilt = rebuild_claude_reported_usage(&mut item, &[row], &BTreeSet::new(), None);
+        if advisor && cost.is_none() {
+            assert!(!rebuilt);
+            assert_eq!(serde_json::to_vec(&item).unwrap(), before);
+            assert!(item
+                .model_usage
+                .iter()
+                .any(|usage| usage.model == "claude-opus-4-8" && usage.input_tokens == 3));
+        } else {
+            assert!(rebuilt, "advisor={advisor}");
+            let input = 10 + 3 * u64::from(advisor);
+            assert_eq!((item.input_tokens, item.request_count), (input, 1));
+            assert_eq!(item.model_usage.len(), 1);
+            assert_eq!(item.model_usage[0].input_tokens, input);
+            if cost.is_some() {
+                let usd: f64 = item
+                    .cost
+                    .as_ref()
+                    .and_then(|cost| cost.total_cost_usd.as_deref())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!((usd * 1_000_000.0).round() as u64, 7);
+            }
+            validate_snapshot_item(0, &item).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn claude_invalid_family_can_hide_copy_from_provider_owned_session() {
     // Legacy reported-usage body/authority assertions; `e2` emits request-owned grains.

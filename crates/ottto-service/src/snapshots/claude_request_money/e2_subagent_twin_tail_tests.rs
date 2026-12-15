@@ -194,6 +194,82 @@ fn pre_cutoff_accepted_copy_counts_each_shared_request_once() {
     }
 }
 
+/// s1 with a 3-input advisor iteration on another model.
+fn advised() -> Vec<Value> {
+    let mut lines = shared();
+    lines[0]["message"]["usage"]["iterations"] = json!([
+        {"type":"message","input_tokens":10,"output_tokens":1},
+        {"type":"advisor_message","model":"claude-opus-4-8","input_tokens":3,"output_tokens":0}
+    ]);
+    lines
+}
+
+/// The later home's removed input, and the session's advisor-model input.
+fn advisor_money(items: &[SnapshotItem], index: &ScanIndex) -> (u64, u64) {
+    let removed = items
+        .last()
+        .and_then(|item| item.removed_usage.as_ref())
+        .map_or(0, |usage| usage.input_tokens);
+    let advisor = publish(items.to_vec(), None, TelemetryRead::Loaded, index)
+        .iter()
+        .filter(|item| item.source_session_id == member())
+        .flat_map(|item| &item.usage_buckets)
+        .flat_map(|bucket| &bucket.model_usage)
+        .filter(|usage| usage.model == "claude-opus-4-8")
+        .map(|usage| usage.input_tokens)
+        .sum();
+    (removed, advisor)
+}
+
+/// [money] An advisor-bearing shared request (s1: executor 10, advisor 3 on
+/// another model) in a copied prefix. Proved by the earlier home, the later
+/// home removes it whole (13 input with the advisor part) and the advisor
+/// part counts once, at the earlier home. With the earlier home gone the
+/// proof is withdrawn: the later home restores the executor and the advisor
+/// part once, with no removal.
+#[test]
+fn advisor_bearing_copy_is_removed_or_restored_whole() {
+    for arm in ["twin accepted", "twin gone"] {
+        let (paths, mut index) = homes(&["a", "z"], &[t0(), t0() + LATER]);
+        let [twin, copy] = [0, 1].map(|n| local_index_key(&paths[n]));
+        index
+            .claude_money_birth_store
+            .set_money_marks(&copy, money_mark::COPY);
+        crate::snapshots::e2_pipeline_scan_fixture::origin_accepted_for_test(&mut index, &copy);
+        crate::snapshots::e2_pipeline_scan_fixture::origin_accepted_for_test(&mut index, &twin);
+        let mut later = advised();
+        later.push(line("o1", &at(130), 40));
+        let mut items = Vec::new();
+        if arm == "twin gone" {
+            fs::remove_file(&paths[0]).unwrap();
+        } else {
+            items.push(parse_undecided(&paths[0], Some(t0()), &index, &advised()));
+        }
+        items.push(parse_undecided(
+            &paths[1],
+            Some(t0() + LATER),
+            &index,
+            &later,
+        ));
+        assert!(fold(items.last().unwrap()).twin_pending, "{arm}");
+        take_diag();
+        decide_page_copies(&mut items, &index);
+        take_diag();
+        let z = fold(items.last().unwrap());
+        assert!(!z.entity.held, "{arm}");
+        if arm == "twin gone" {
+            assert_eq!((z.entity.totals().1, z.entity.removed_requests), (4, 0));
+            assert_eq!(advisor_money(&items, &index), (0, 3), "restored once");
+            assert_eq!(body(items, &index), (4, 0, 103, 4), "counted once");
+        } else {
+            assert_eq!((z.entity.totals().1, z.entity.removed_requests), (1, 3));
+            assert_eq!(advisor_money(&items, &index), (63, 3), "removed whole");
+            assert_eq!(body(items, &index), (4, 3, 103, 4), "counted once");
+        }
+        remove(&paths);
+    }
+}
+
 /// [control] T6 (ii): a forked first line, held by the root on the page and
 /// by the earlier home, is removed once. The twin pass drops it and counts
 /// it in slot 27; the family pass then finds it skipped. Money as before.

@@ -3280,7 +3280,8 @@ fn uncopied_advisor_rows(rows: &[AdvisorRow<'_>]) -> String {
 fn e2_pipeline_uncopied_t_advisor_parts() {
     const H: &str = "claude-haiku-4-5";
     const S: &str = "claude-sonnet-4-5";
-    let cases: [AdvisorTwinCase<'_>; 3] = [
+    let cases: [AdvisorTwinCase<'_>; 4] = [
+        (&[("R", 10, Some(3), H)], &[("R", 10, Some(3), H)], 13, 1, 0),
         (&[("R", 10, None, H)], &[("R", 10, Some(3), H)], 13, 1, 0),
         (&[("R", 10, Some(3), H)], &[("R", 12, None, H)], 25, 0, 1),
         (&[("R", 10, Some(3), H)], &[("R", 10, Some(3), S)], 26, 0, 1),
