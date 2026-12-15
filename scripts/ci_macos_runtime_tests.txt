@@ -1,0 +1,59 @@
+# Full test names, or module prefixes ending in ::*. The runtime harness
+# expands these against Cargo's test catalog and passes exact names to libtest.
+# Keep tests that need Apple APIs or exercise a different real platform path
+# on macOS. The aggregate compares Mac discovery with both jobs' executed IDs.
+
+# Native Mach/XPC, signing requirements, Keychain and macOS app lifecycle.
+agent_status::tests::approval_back_fill_that_cannot_be_persisted_is_still_enforced
+claude_session_registrations::tests::native_process_witness_matches_only_exact_start
+claude_spawn_gate::probe::tests::probe_admission_uses_keychain_nfc_identity_without_rewriting_slot
+control::cloud_connect::tests::signer_requirements_pin_the_developer_id_chain
+control::tests::a_release_daemon_requires_a_developer_id_companion
+control::tests::codex_daemon_sign_in_stop_ends_the_clis_listener_and_frees_the_port
+control::tests::companion_requirement_strings_parse_as_code_requirements
+control::tests::companion_trust_is_disabled_when_a_fork_bakes_in_no_team
+control::tests::every_team_requirement_pins_the_apple_anchor
+control::tests::path_only_companion_trust_is_never_resolved
+control::tests::requirement_override_wins_on_a_release_daemon
+control::tests::shipped_build_bakes_in_a_companion_team_id
+control::tests::xpc_mach_handoff_dispatches_setup_and_terminal_with_the_existing_account_policy
+homebrew_step_aside::tests::an_app_without_an_executable_bundled_service_does_not_count
+session_launch::tests::xpc_mach_terminal_prepare_returns_a_launcher_in_the_selected_fixture_state
+token_store::tests::security_cli_missing_item_exit_is_clean_delete
+token_store::tests::security_cli_output_classification_preserves_precedence_and_messages
+xpc_mach::*
+
+# macOS process identity, QoS/power, route sockets and listener behavior.
+control_plane_health::tests::the_drain_probe_refuses_descriptors_that_are_not_unix_listeners
+external_scheduler_attribution::live_owner::tests::native_host_reads_this_process_and_its_open_files
+local_state_sweep::tests::process_table_shows_another_daemon_executable
+net_resilience::tests::probe_targets_parse_from_api_base_urls
+net_transition::tests::*
+net_transition::readiness_tests::route_chatter_begins_no_stage
+otlp_relay::tests::supervisor_rebinds_a_drained_listener_on_the_same_port
+session_launch::tests::prepare_cli_retries_transient_failures_once
+snapshot_sync::continuation::tests::first_import_paced_passes_keep_default_qos_only_on_ac
+snapshot_sync::continuation::tests::native_platform_qos_restores_on_a_spawned_thread_and_power_has_valid_range
+snapshot_sync::continuation::tests::production_finish_closure_mints_a_paused_accelerated_page_with_evidence
+snapshots::tests::claude_file_cap_tests::large_claude_native_memory
+unix_socket::tests::unix_socket_serves_complete_responses_on_a_drained_listener
+
+# Real watcher backend, event delivery and overflow recovery (FSEvents/inotify).
+snapshot_roots::tests::watcher_queues_codex_slot_home_session_writes_only
+snapshot_watcher::tests::*
+
+# APFS birth clamps, xattrs and write generation counts.
+transcript_acquisition::tests::a_write_during_the_read_leaves_no_count
+transcript_acquisition::tests::durable_certificate_continues_across_a_birth_clamp_only
+transcript_acquisition::tests::durable_restore_admits_only_a_count_proven_touch
+transcript_acquisition::tests::metadata_only_change_between_guard_captures_keeps_the_decision
+transcript_acquisition::tests::ram_same_size_touch_continues_only_under_an_equal_count
+transcript_acquisition::tests::write_generation_capture_guards
+snapshots::tests::reread_trigger_content_tests::metadata_only_changes_never_trigger_a_reread
+snapshots::scan::lines::delivery::tests::withheld_account_reparses_only_on_start_evidence_or_growth
+snapshots::discovery_growth_tests::certified_codex_fragment_is_not_growth_or_a_recurring_acquisition
+snapshots::tail_source::seam::lease_touch_tests::*
+snapshot_sync::tests::claude_money_e2_pipeline_tests::money_equivalence_tests::lease_touch_oracle_tests::*
+
+# Positive sampled heap layout receipt. The harness requires an explicit pass.
+heap_layout_bound::sampled_scalar_buffer_tests::layout_gate_coverage_receipt

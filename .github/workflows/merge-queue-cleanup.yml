@@ -2,9 +2,8 @@ name: Merge queue cleanup
 
 # When the merge queue drops a PR (a failed check, a conflict, a manual
 # removal) GitHub deletes that PR's queue branch but leaves its Public CI run
-# going, so the macOS "Rust contracts" job holds one of the org's five hosted
-# Macs for its full ~25 minutes. Cancel every merge_group run whose queue
-# branch no longer exists. A run is cancelled only after a successful lookup
+# going with both Rust jobs. Cancelling the run releases its macOS and Ubuntu
+# runners together. Cancel every merge_group run whose queue branch no longer exists. A run is cancelled only after a successful lookup
 # shows its branch is gone; an API or parse error keeps the run.
 #
 # pull_request_target, not pull_request: GitHub runs no pull_request workflow

@@ -197,7 +197,7 @@ queue_json() {
 }
 
 # green_case <name>: an open, mergeable PR whose pull_request run passed (the
-# macOS "Rust contracts" job skipped, as on every PR) on a base with a queue.
+# "Rust contracts" skipped, as on every PR) on a base with a queue.
 green_case() {
   new_case "$1"
   pr_json pr OPEN false "$SHA" MERGEABLE
@@ -333,6 +333,51 @@ expect_log 'check-runs/91/annotations'
 expect_no_log 'check-runs/92/annotations'
 expect_output 'never got a runner (GitHub capacity); enqueuing PR #7 again (1 of 2)'
 expect_output "merged PR #7 at merge SHA $NEW_SHA"
+
+# The split aggregate may fail its child verdict after a runner acquisition
+# miss. A separate coverage failure, incomplete job list or skipped child
+# still blocks re-enqueue.
+SPLIT_JOBS="$(cat <<'JSON'
+{
+  "total_count": 3,
+  "jobs": [
+    {"id":91,"name":"Rust contracts (macOS)","status":"completed","conclusion":"cancelled","steps":[]},
+    {"id":92,"name":"Rust contracts (Ubuntu)","status":"completed","conclusion":"success","steps":[{"conclusion":"success"}]},
+    {"id":93,"name":"Rust contracts","status":"completed","conclusion":"failure","steps":[
+      {"name":"Checkout","conclusion":"success"},
+      {"name":"Require Rust children","conclusion":"failure"},
+      {"name":"Verify Rust coverage","conclusion":"skipped"}
+    ]}
+  ]
+}
+JSON
+)"
+removed_case split-acquisition-requeues "$SPLIT_JOBS" "$NOT_ACQUIRED_NOTE"
+queue_json queue.4 OPEN "$SHA" QUEUED
+queue_json queue.5 MERGED "$SHA" ""
+run_guard 0 7
+expect_count "$ENQUEUE_CALL" 2
+expect_log 'check-runs/91/annotations'
+expect_no_log 'check-runs/93/annotations'
+
+removed_case split-coverage-error-is-not-requeued \
+  "$(jq '.jobs[2].steps[1].conclusion = "success" | .jobs[2].steps[2].conclusion = "failure"' <<< "$SPLIT_JOBS")" \
+  "$NOT_ACQUIRED_NOTE"
+run_guard 4 7
+expect_count "$ENQUEUE_CALL" 1
+expect_no_log 'annotations'
+
+removed_case split-skipped-child-is-not-requeued \
+  "$(jq '.jobs[1].conclusion = "skipped"' <<< "$SPLIT_JOBS")" "$NOT_ACQUIRED_NOTE"
+run_guard 4 7
+expect_count "$ENQUEUE_CALL" 1
+expect_no_log 'annotations'
+
+removed_case split-missing-child-is-not-requeued \
+  "$(jq '.total_count = 2 | del(.jobs[1])' <<< "$SPLIT_JOBS")" "$NOT_ACQUIRED_NOTE"
+run_guard 4 7
+expect_count "$ENQUEUE_CALL" 1
+expect_no_log 'annotations'
 
 # At most two re-enqueues, each on a newer run; then the removal is reported.
 removed_case not-acquired-gives-up "$NOT_ACQUIRED_JOBS" "$NOT_ACQUIRED_NOTE"

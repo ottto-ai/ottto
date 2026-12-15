@@ -108,6 +108,102 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(runner.shard_of(names, (1, 1)), names)
 
 
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        sha = mock.patch.dict(os.environ, {'GITHUB_SHA': 'pilot-sha'})
+        sha.start()
+        self.addCleanup(sha.stop)
+
+    def test_mac_selection_resolves_exact_names_and_reviewed_modules(self):
+        manifest = self.root / 'manifest.txt'
+        manifest.write_text('# native coverage\nwatcher::tests::*\nlayout::receipt\n')
+        catalog = {
+            'runtime/service src/lib.rs\twatcher::tests::native_event',
+            'runtime/service src/lib.rs\twatcher::tests::ignored_fixture',
+            'runtime/core src/lib.rs\tlayout::receipt',
+            'runtime/core src/lib.rs\tlayout::receipt_fixture',
+            'runtime/service src/lib.rs\tportable',
+        }
+        selected = runner.coverage.mac_selection(catalog, manifest)
+        self.assertEqual(selected, catalog - {
+            'runtime/core src/lib.rs\tlayout::receipt_fixture',
+            'runtime/service src/lib.rs\tportable',
+        })
+        manifest.write_text('misspelled::test\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'matches no tests'):
+            runner.coverage.mac_selection(catalog, manifest)
+
+    def test_execution_joins_unit_and_doctest_ids_but_excludes_ignored(self):
+        rows = [
+            '     Running unittests src/lib.rs (target/debug/deps/service-1234abcd)',
+            'test same_name ... ok',
+            'test fixture ... ignored, invoked as a subprocess',
+            'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 3 filtered out',
+            '     Running tests/scope.rs (target/debug/deps/scope-3456abcd)',
+            'test same_name ... FAILED',
+            'failures:',
+            'test captured_child ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out',
+            'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out',
+            '   Doc-tests service',
+            'test src/lib.rs - example (line 42) ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+        ]
+        executed, ignored = runner.coverage.test_ids(rows, 'runtime', listing=False)
+        self.assertEqual(executed, {
+            'runtime/service src/lib.rs\tsame_name',
+            'runtime/scope tests/scope.rs\tsame_name',
+            'runtime/doc service\tsrc/lib.rs - example (line 42)',
+        })
+        self.assertEqual(ignored, {'runtime/service src/lib.rs\tfixture'})
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'libtest reported'):
+            runner.coverage.test_ids(rows[0:1] + rows[2:], 'runtime', listing=False)
+
+    def test_receipts_detect_lost_native_coverage_and_bind_comparison_to_sha(self):
+        mac, ubuntu, full = (self.root / lane for lane in ('mac', 'ubuntu', 'full'))
+        native = 'runtime/service src/lib.rs\tnative'
+        portable = 'runtime/doc service\tsrc/lib.rs - portable (line 1)'
+        linux = 'runtime/service src/lib.rs\tlinux_only'
+        connector = 'connectors/sdk src/lib.rs\tconnector_contract'
+        write = runner.coverage.write_receipt
+        for lane in (mac, ubuntu, full):
+            write(lane / 'connectors.json', {connector} if lane != mac else set(),
+                  {connector} if lane == mac else None)
+        write(mac / 'runtime.json', {native}, {native, portable})
+        write(ubuntu / 'runtime.json', {portable, linux})
+        write(full / 'runtime.json', {native, portable})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            runner.coverage.verify(mac, ubuntu, 'pilot-sha', full)
+        self.assertIn(linux, out.getvalue())
+        self.assertIn(native, out.getvalue())
+
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'different SHA'):
+            runner.coverage.verify(mac, ubuntu, 'another-sha', full)
+        write(full / 'runtime.json', {native})
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'full Mac execution'):
+            runner.coverage.verify(mac, ubuntu, 'pilot-sha', full)
+        write(mac / 'runtime.json', {native}, {native, portable, 'runtime/service src/lib.rs\tnew_macos_only'})
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                runner.coverage.CoverageError, 'missing .*new_macos_only'):
+            runner.coverage.verify(mac, ubuntu, 'pilot-sha')
+
+    def test_aggregate_requires_success_for_every_active_child(self):
+        require = runner.coverage.require_children
+        require('split', 'success', 'success', 'skipped')
+        require('full', 'success', 'skipped', 'skipped')
+        require('compare', 'success', 'success', 'success')
+        for status in ('', 'skipped', 'failure', 'cancelled', 'neutral'):
+            with self.subTest(status=status), self.assertRaises(runner.coverage.CoverageError):
+                require('split', status, 'success', 'skipped')
+            with self.subTest(status=status), self.assertRaises(runner.coverage.CoverageError):
+                require('split', 'success', status, 'skipped')
+        with self.assertRaises(runner.coverage.CoverageError):
+            require('compare', 'success', 'success', 'skipped')
+
+
 class SummaryTests(unittest.TestCase):
     STREAM = [
         '\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs (target/debug/deps/ottto_core-0123abcd)\n',

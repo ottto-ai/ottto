@@ -53,6 +53,7 @@ import threading
 import time
 from pathlib import Path
 
+import ci_rust_coverage as coverage
 import libtest_log
 
 SERVICE_SRC = Path("crates/ottto-service/src")
@@ -586,64 +587,99 @@ def main() -> int:
         help="seconds for all retries together, so they fit the job timeout",
     )
     parser.add_argument("--flaky-json", metavar="PATH", help="write tests that passed on retry here (only if any)")
+    parser.add_argument("--selection", choices=("all", "macos"), default="all",
+                        help="run the full suite or the checked-in macOS selection")
+    parser.add_argument("--receipt", type=Path, help="write a same-SHA test execution receipt (unsharded)")
     args = parser.parse_args()
     if args.retry_failed and not args.no_fail_fast:
         parser.error("--retry-failed needs --no-fail-fast, or later test binaries never run")
 
+    if args.selection == "macos" and not args.receipt:
+        parser.error("macOS selection requires a coverage receipt")
+    if args.receipt and args.shard != (1, 1):
+        parser.error("coverage receipts require an unsharded runtime run")
+
     cargo = os.environ.get("CARGO", "cargo")
+    mac_catalog: set[str] | None = None
+    selected_ids: set[str] = set()
+    selected_names: set[str] | None = None
+    setup_start = time.monotonic()
     try:
         built = subprocess.run(
             [cargo, "test", "--workspace", "--locked", "--no-run", "--message-format=json-render-diagnostics"],
             check=True, stdout=subprocess.PIPE, text=True, errors="replace",
         )
+        build_end = time.monotonic()
         binaries = test_binaries(built.stdout)
         serial_fns = serial_test_functions(SERVICE_SRC)
         lib_tests = listed_tests(
             capture([cargo, "test", "-p", "ottto-service", "--lib", "--locked", "--", "--list", "--format", "terse"])
         )
         # Doc-test names contain spaces, so they cannot clash with a lib test name.
-        all_tests = listed_tests(
-            capture([cargo, "test", "--workspace", "--locked", "--tests", "--", "--list", "--format", "terse"])
-        )
+        if args.selection == "macos":
+            mac_catalog, ignored = coverage.inventory(cargo, ["--workspace"], "runtime")
+            selected_ids = coverage.mac_selection(mac_catalog | ignored)
+            selected_names = {test_id.split("\t", 1)[1] for test_id in selected_ids}
+            all_tests = [test_id.split("\t", 1)[1] for test_id in mac_catalog | ignored
+                         if not test_id.startswith("runtime/doc ")]
+        else:
+            all_tests = listed_tests(
+                capture([cargo, "test", "--workspace", "--locked", "--tests", "--", "--list", "--format", "terse"])
+            )
         serial_all = serial_group(lib_tests, serial_fns)
-        serial = shard_of(serial_all, args.shard)
         serial_set = set(serial_all)
         main_all = [name for name in lib_tests if name not in serial_set]
+        serial = shard_of(serial_all, args.shard)
         mine = shard_of(main_all, args.shard)
-        if not mine:
-            raise SetupError(f"shard {args.shard[0]}/{args.shard[1]} owns no lib test")
         first = args.shard[0] == 1
-        # Share 1 runs the whole workspace minus every lib test it does not own;
-        # the other shares run only their own lib tests.
-        skipped = [name for name in lib_tests if name not in set(mine)] if first else []
-        require_unique(skipped, all_tests)
-    except (SetupError, subprocess.CalledProcessError) as error:
+        if selected_names is not None:
+            require_unique(sorted(selected_names), all_tests)
+            serial = [name for name in serial if name in selected_names]
+            mine = [name for name in mine if name in selected_names]
+            main_filters = sorted(selected_names - serial_set)
+            if not main_filters:
+                raise SetupError("macOS selection owns no main group test")
+        else:
+            # Share 1 runs the workspace minus other shares' lib tests and the
+            # serial group. Other shares run only their own lib tests.
+            skipped = [name for name in lib_tests if name not in set(mine)] if first else []
+            require_unique(skipped, all_tests)
+            main_filters = [arg for name in skipped for arg in ("--skip", name)] if first else mine
+        if not serial or not mine:
+            raise SetupError(f"{args.selection} shard {args.shard[0]}/{args.shard[1]} owns no test in a lib group")
+    except (coverage.CoverageError, SetupError, subprocess.CalledProcessError, OSError) as error:
         print(f"ci_runtime_tests: {error}", file=sys.stderr)
         return 2
     print(
         f"ci_runtime_tests: shard {args.shard[0]}/{args.shard[1]}: {len(serial)} of {len(serial_all)} #[serial] "
         f"and {len(mine)} of {len(main_all)} other ottto-service lib tests; "
-        f"serial group 1 process x {args.serial_threads} thread(s), main group x {args.threads}",
+        f"serial group 1 process x {args.serial_threads} thread(s), main group x {args.threads}; "
+        f"{args.selection} selection, build {build_end - setup_start:.1f}s, "
+        f"discovery {time.monotonic() - build_end:.1f}s",
         flush=True,
     )
 
     out_lock = threading.Lock()
     last_output = [time.monotonic()]
+    # Captured test output keeps child probes and concurrent diagnostic
+    # output out of libtest result lines used for ID receipts.
+    capture_flags = [] if args.receipt else ["--nocapture"]
     serial_run = start(
         "serial group",
         # One target, so --no-fail-fast only adds cargo's closing failed-target
         # total, which --retry-failed checks.
         [cargo, "test", *SERVICE_LIB, "--locked", *(["--no-fail-fast"] if args.no_fail_fast else []),
-         "--", "--exact", "--nocapture", f"--test-threads={args.serial_threads}", *serial],
+         "--", "--exact", *capture_flags, f"--test-threads={args.serial_threads}", *serial],
         out_lock,
         last_output,
     )
-    skips = [arg for name in skipped for arg in ("--skip", name)]
-    scope = ["--workspace"] if first else ["-p", "ottto-service", "--lib"]
+    scope = ["--workspace"] if first else SERVICE_LIB
+    if selected_names is not None:
+        scope = ["--workspace", "--tests"]
     main_run = start(
         "main group",
         [cargo, "test", *scope, "--locked", *(["--no-fail-fast"] if args.no_fail_fast else []), "--",
-         "--nocapture", f"--test-threads={args.threads}", "--exact", *skips, *([] if first else mine)],
+         *capture_flags, f"--test-threads={args.threads}", "--exact", *main_filters],
         out_lock,
         last_output,
     )
@@ -673,6 +709,21 @@ def main() -> int:
     if "main group" not in killed and (main_summary is not None or main_run[0].returncode == 0):
         problems += check_counts("main group", main_summary, len(mine), len(lib_tests) - len(mine))
     problems += require_passed(args.require_pass, main_run[2] + serial_run[2])
+    if args.receipt and not problems:
+        try:
+            main_ids, main_ignored = coverage.test_ids(main_run[2], "runtime", listing=False)
+            serial_ids, serial_ignored = coverage.test_ids(serial_run[2], "runtime", listing=False)
+            main_seen = main_ids | main_ignored
+            serial_seen = serial_ids | serial_ignored
+            if main_seen & serial_seen:
+                raise coverage.CoverageError("runtime groups overlapped")
+            executed = main_ids | serial_ids
+            if mac_catalog is not None:
+                coverage.compare_sets("macOS selection", selected_ids, main_seen | serial_seen)
+                coverage.compare_sets("macOS execution", selected_ids & mac_catalog, executed)
+            coverage.write_receipt(args.receipt, executed, mac_catalog)
+        except (coverage.CoverageError, KeyError, OSError) as error:
+            problems.append(str(error))
     for problem in problems:
         print(f"ci_runtime_tests: {problem}", file=sys.stderr)
     return 1 if problems else 0

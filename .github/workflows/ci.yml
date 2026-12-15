@@ -21,6 +21,10 @@ on:
         description: Partial pre-check only (never merge evidence); Rust test path substring, empty runs the full suite
         type: string
         default: ""
+      rust_compare:
+        description: Compare full Mac execution with the split Mac and Ubuntu jobs on this SHA
+        type: boolean
+        default: false
       money_equivalence:
         description: Compare emitted retained Tail/Unchanged money with cold Full (synthetic inputs)
         type: boolean
@@ -35,7 +39,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.money_equivalence && '-money-equivalence' || '' }}${{ inputs.scan_stack_margin && '-scan-stack-margin' || '' }}${{ github.event_name == 'schedule' && '-cache-refresh' || '' }}${{ github.event_name == 'workflow_dispatch' && inputs.rust_test_filter != '' && !(inputs.money_equivalence || inputs.scan_stack_margin) && '-rust-filter' || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.money_equivalence && '-money-equivalence' || '' }}${{ inputs.scan_stack_margin && '-scan-stack-margin' || '' }}${{ inputs.rust_compare && '-rust-compare' || '' }}${{ github.event_name == 'schedule' && '-cache-refresh' || '' }}${{ github.event_name == 'workflow_dispatch' && inputs.rust_test_filter != '' && !(inputs.money_equivalence || inputs.scan_stack_margin) && '-rust-filter' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -71,35 +75,29 @@ jobs:
             exit 1
           fi
 
-  rust:
-    # Keep this literal: skipped jobs can expose an unevaluated name expression.
-    # Partial dispatches run in the separate, explicitly named job below.
-    name: Rust contracts
-    # macOS runs only in the merge queue, on dispatch and on the daily main
-    # cache-refresh schedule: GitHub Free allows five hosted Macs org-wide.
-    # Main pushes skip the repeat because the queue already tests the exact
-    # merged commit. On a PR the skipped job reports success for the required
-    # check; the ruleset's merge_queue rule makes every merge pass this job in
-    # the queue. Rollback: revert step 3 (Mac on PRs) FIRST, then the queue
-    # rule; never leave the PR skip without the queue. Step 4 (this main-push
-    # skip) can be reverted on its own at any time.
+  rust-macos:
+    name: Rust contracts (macOS)
+    # Queue and comparison dispatches select the native suite. Schedule and
+    # ordinary full dispatch keep exercising the entire Mac suite.
     needs: linux-first
     if: ${{ !cancelled() && needs.linux-first.result != 'failure' && github.event_name != 'pull_request' && github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && (inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != '')) }}
     # A full run usually takes about 45 minutes and a slow runner about 54. A 55-minute
     # limit cut off a run whose tests had all passed, so keep about 30% headroom.
     timeout-minutes: 70
     runs-on: macos-15
-    env: &rust-contract-env
+    env:
       OTTTO_REQUIRE_LAYOUT: "1"
       # Job-level so every cargo step shares one build profile.
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       # Dispatch-only; the special-purpose dispatch jobs keep their precedence.
-      # Queue/schedule runs always execute the original full commands below.
       OTTTO_CI_TEST_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_test_filter || '' }}
+      OTTTO_CI_SELECTION: ${{ (github.event_name == 'merge_group' || inputs.rust_compare) && 'macos' || 'all' }}
+      OTTTO_CI_COVERAGE: ${{ (github.event_name == 'merge_group' || inputs.rust_compare) && 'macos' || '' }}
     steps: &rust-contract-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Identify partial pre-check
@@ -122,9 +120,9 @@ jobs:
       - name: Rust setup
         uses: ./.github/actions/rust-setup
         with:
-          components: rustfmt clippy
+          components: ${{ env.OTTTO_CI_SELECTION == 'macos' && 'clippy' || 'rustfmt clippy' }}
           cache-key: rust
-          cache-save: ${{ github.ref == 'refs/heads/main' && env.OTTTO_CI_TEST_FILTER == '' }}
+          cache-save: ${{ github.ref == 'refs/heads/main' && env.OTTTO_CI_TEST_FILTER == '' && env.OTTTO_CI_COVERAGE == '' }}
           cache-bin: "false"
 
       - name: macOS-native public surface checks
@@ -133,9 +131,11 @@ jobs:
         run: /bin/bash scripts/public_repo_surface_ci.sh --scope macos
 
       - name: Rust format
+        if: env.OTTTO_CI_SELECTION != 'macos'
         run: cargo fmt --all --check
 
       - name: Connector format
+        if: env.OTTTO_CI_SELECTION != 'macos'
         run: cargo fmt --manifest-path crates/Cargo.toml --all --check
 
       - name: Runtime clippy
@@ -146,8 +146,7 @@ jobs:
 
       - name: Runtime tests
         if: env.OTTTO_CI_TEST_FILTER == ''
-        # Same tests as `cargo test --workspace --locked -- --nocapture`. The
-        # ottto-service #[serial] tests run one at a time in a second process
+        # The ottto-service #[serial] tests run one at a time in a second process
         # beside the rest (3 threads), so threads stop idling on serial locks.
         # Six shared-state races appeared above 4 threads in one process.
         # Dispatch and merge-queue runs keep going past a failing test binary
@@ -160,11 +159,20 @@ jobs:
         # budget in all); one that passes then is reported FLAKY and uploaded
         # below. Money suites and the layout receipt are never retried
         # (scripts/ci_runtime_tests.py).
-        run: >-
-          python3 scripts/ci_runtime_tests.py --threads 3 --serial-threads 1
-          --require-pass heap_layout_bound::sampled_scalar_buffer_tests::layout_gate_coverage_receipt
-          ${{ github.event_name != 'schedule' && '--no-fail-fast' || '' }}
-          ${{ (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && '--retry-failed 1 --flaky-json flaky-tests.json' || '' }}
+        run: |
+          set -euo pipefail
+          args=(--threads 3 --serial-threads 1 --selection "$OTTTO_CI_SELECTION")
+          args+=(--require-pass heap_layout_bound::sampled_scalar_buffer_tests::layout_gate_coverage_receipt)
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            args+=(--no-fail-fast --retry-failed 1)
+            if [ "$OTTTO_CI_COVERAGE" != macos-full ]; then
+              args+=(--flaky-json flaky-tests.json)
+            fi
+          fi
+          if [ -n "$OTTTO_CI_COVERAGE" ]; then
+            args+=(--receipt "$RUNNER_TEMP/rust-coverage/runtime.json")
+          fi
+          python3 scripts/ci_runtime_tests.py "${args[@]}"
 
       - name: Upload flaky tests
         if: ${{ !cancelled() && hashFiles('flaky-tests.json') != '' }}
@@ -190,8 +198,28 @@ jobs:
 
       # Includes ottto-connector-testkit's first_party_sources contract tests.
       - name: Connector tests
-        if: env.OTTTO_CI_TEST_FILTER == ''
-        run: cargo test --manifest-path crates/Cargo.toml --workspace --locked
+        if: env.OTTTO_CI_TEST_FILTER == '' && env.OTTTO_CI_SELECTION != 'macos'
+        run: |
+          set -euo pipefail
+          if [ -n "$OTTTO_CI_COVERAGE" ]; then
+            cargo test --manifest-path crates/Cargo.toml --workspace --locked 2>&1 | tee "$RUNNER_TEMP/connectors.log"
+            python3 scripts/ci_rust_coverage.py connectors --log "$RUNNER_TEMP/connectors.log" --receipt "$RUNNER_TEMP/rust-coverage/connectors.json"
+          else
+            cargo test --manifest-path crates/Cargo.toml --workspace --locked
+          fi
+
+      - name: Discover Mac connector tests
+        if: env.OTTTO_CI_SELECTION == 'macos'
+        run: python3 scripts/ci_rust_coverage.py connectors --list-only --receipt "$RUNNER_TEMP/rust-coverage/connectors.json"
+
+      - name: Upload Rust coverage
+        if: env.OTTTO_CI_COVERAGE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage-${{ env.OTTTO_CI_COVERAGE }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-coverage/*.json
+          if-no-files-found: error
+          retention-days: 3
 
   rust-partial:
     # Separate static names also preserve the full check when either job skips.
@@ -200,8 +228,130 @@ jobs:
     if: ${{ !cancelled() && needs.linux-first.result != 'failure' && github.event_name == 'workflow_dispatch' && inputs.rust_test_filter != '' && !(inputs.money_equivalence || inputs.scan_stack_margin) }}
     timeout-minutes: 70
     runs-on: macos-15
-    env: *rust-contract-env
+    env:
+      OTTTO_REQUIRE_LAYOUT: "1"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      OTTTO_CI_TEST_FILTER: ${{ inputs.rust_test_filter }}
+      OTTTO_CI_SELECTION: all
+      OTTTO_CI_COVERAGE: ""
     steps: *rust-contract-steps
+
+  rust-macos-full:
+    name: Rust contracts (macOS comparison baseline)
+    needs: linux-first
+    if: ${{ !cancelled() && needs.linux-first.result != 'failure' && github.event_name == 'workflow_dispatch' && inputs.rust_compare && !(inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != '') }}
+    timeout-minutes: 70
+    runs-on: macos-15
+    env:
+      OTTTO_REQUIRE_LAYOUT: "1"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      OTTTO_CI_TEST_FILTER: ""
+      OTTTO_CI_SELECTION: all
+      OTTTO_CI_COVERAGE: macos-full
+    steps: *rust-contract-steps
+
+  rust-ubuntu:
+    name: Rust contracts (Ubuntu)
+    # Queue runs have no dispatch prerequisite, so this starts with the Mac job.
+    needs: linux-first
+    if: ${{ !cancelled() && (github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && needs.linux-first.result != 'failure' && inputs.rust_compare && !(inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != ''))) }}
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    env:
+      OTTTO_REQUIRE_LAYOUT: "1"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Rust setup
+        uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt
+          linux-test-env: "true"
+          cache-key: linux-tests
+          cache-save: "false"
+
+      - name: Rust format
+        run: cargo fmt --all --check
+
+      - name: Connector format
+        run: cargo fmt --manifest-path crates/Cargo.toml --all --check
+
+      - name: Runtime tests
+        run: >-
+          python3 scripts/ci_runtime_tests.py --threads 3 --serial-threads 1 --no-fail-fast
+          --retry-failed 1 --flaky-json flaky-tests.json
+          --require-pass heap_layout_bound::sampled_scalar_buffer_tests::layout_gate_coverage_receipt
+          --receipt "$RUNNER_TEMP/rust-coverage/runtime.json"
+
+      - name: Upload flaky tests
+        if: ${{ !cancelled() && hashFiles('flaky-tests.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-tests-linux-queue-${{ github.run_attempt }}
+          retention-days: 14
+          path: flaky-tests.json
+
+      - name: Connector tests
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path crates/Cargo.toml --workspace --locked 2>&1 | tee "$RUNNER_TEMP/connectors.log"
+          python3 scripts/ci_rust_coverage.py connectors --log "$RUNNER_TEMP/connectors.log" --receipt "$RUNNER_TEMP/rust-coverage/connectors.json"
+
+      - name: Upload Rust coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage-ubuntu-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-coverage/*.json
+          if-no-files-found: error
+          retention-days: 3
+
+  rust:
+    # This literal is the only required Rust check. It stays skipped on PRs,
+    # pushes and partial/special dispatches, and runs even on a failed child.
+    name: Rust contracts
+    needs: [rust-macos, rust-ubuntu, rust-macos-full]
+    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !(inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != ''))) }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require Rust children
+        env:
+          MACOS: ${{ needs.rust-macos.result }}
+          UBUNTU: ${{ needs.rust-ubuntu.result }}
+          MACOS_FULL: ${{ needs.rust-macos-full.result }}
+          MODE: ${{ inputs.rust_compare && 'compare' || (github.event_name == 'merge_group' && 'split' || 'full') }}
+        run: python3 scripts/ci_rust_coverage.py children "$MODE" "$MACOS" "$UBUNTU" "$MACOS_FULL"
+
+      - name: Download Rust coverage
+        if: github.event_name == 'merge_group' || inputs.rust_compare
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rust-coverage-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-receipts
+
+      - name: Verify Rust coverage
+        if: github.event_name == 'merge_group' || inputs.rust_compare
+        env:
+          COMPARE: ${{ inputs.rust_compare }}
+        run: |
+          set -euo pipefail
+          directory="$RUNNER_TEMP/rust-receipts/rust-coverage"
+          args=(--sha "$GITHUB_SHA" --mac "$directory-macos-$GITHUB_RUN_ATTEMPT" --ubuntu "$directory-ubuntu-$GITHUB_RUN_ATTEMPT")
+          if [ "$COMPARE" = true ]; then
+            args+=(--full-mac "$directory-macos-full-$GITHUB_RUN_ATTEMPT")
+          fi
+          python3 scripts/ci_rust_coverage.py verify "${args[@]}"
 
   flaky-report:
     # Daily: a test that passed only on retry 3+ times in 7 days needs an
