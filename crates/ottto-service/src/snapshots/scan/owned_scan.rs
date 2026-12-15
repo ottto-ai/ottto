@@ -6,6 +6,8 @@ mod step;
 #[cfg(test)]
 mod trace_projection;
 
+use crate::local_resource_diagnostics::stage_memory::{self, Gauge};
+use crate::snapshots::discovery::traversal::fresh_probe::FreshProbePage;
 use crate::snapshots::discovery::traversal::scan_traversal_context_fingerprint;
 use crate::snapshots::*;
 
@@ -726,9 +728,8 @@ impl OwnedSourceScan {
             crate::local_resource_diagnostics::jsonl::Scope::begin(source.api_slug());
         #[cfg(test)]
         let file_limit = trace_projection::requested_file_limit(file_limit);
-        let _select_window = state_v2::state_v2_growth_retention_active(&owned_index)
-            .then(|| state_v2::telemetry::Window::begin("select"))
-            .flatten();
+        // Every source: a prepare's nested selector stage.
+        let _select = stage_memory::interval(stage_memory::Stage::Select);
         let file_limit = state_v2::collection_page_limit(&owned_index, file_limit);
 
         // Every source: a non-Claude page emits only its retained-cache events.
@@ -744,63 +745,23 @@ impl OwnedSourceScan {
             index
                 .withheld_memo
                 .retain_held(&index.claude_account_deferred_holds);
+            index.claude_request_census.record_stage_hashes();
         }
         index.activate_quarantine_witness(source);
         let backfill_window_days = effective_backfill_window_days(requested_backfill_window_days);
-        let codex_title_metadata = if source == SnapshotSource::Codex {
-            let mut metadata = carry_cache.map_or_else(
-                || CodexTitleMetadata::load_from_roots(roots),
-                |(cache, scope)| {
-                    cache.with_codex_sidecars(scope, |facts| {
-                        CodexTitleMetadata::load_reused(roots, facts)
-                    })
-                },
-            );
-            metadata.scope_created_thread_census(index, roots);
-            metadata
-        } else {
-            CodexTitleMetadata::default()
-        };
-        let claude_identity_census_was_complete = index.claude_desktop_identity_census_complete;
-        let claude_sidecar_was_incomplete = source == SnapshotSource::ClaudeCode
-            && (index
-                .claude_desktop_store_retry_not_before_unix_seconds
-                .is_some()
-                || index.claude_desktop_store_cursor.is_some()
-                || index.claude_desktop_store_sweep_had_errors);
-        let mut claude_title_metadata = if source == SnapshotSource::ClaudeCode {
-            let mut load = |facts: &mut _| {
-                ClaudeTitleMetadata::load_from_roots_reusing(roots, index, collected_at, facts)
-            };
-            if let Some((cache, _)) = carry_cache {
-                cache.with_desktop_titles(load)
-            } else {
-                load(&mut Default::default())
-            }
-        } else {
-            ClaudeTitleMetadata::default()
-        };
-        if source == SnapshotSource::ClaudeCode
-            && !claude_identity_census_was_complete
-            && !claude_title_metadata.original_identity_census_incomplete
-        {
-            // Attribute the existing account-held retry reads to their recovered
-            // metadata proof. This does not select, rearm or authorize any file.
-            claude_title_metadata.note_completed_account_holds(index);
-        }
-        let state_census_complete =
-            source != SnapshotSource::Codex || !codex_title_metadata.state_census_incomplete;
-        let sidecar_census_complete = match source {
-            SnapshotSource::Codex => !codex_title_metadata.sidecar_census_incomplete,
-            SnapshotSource::ClaudeCode => !claude_title_metadata.sidecar_census_incomplete,
-            SnapshotSource::Pi => true,
-        };
-        let sidecar_restart = (claude_sidecar_was_incomplete && sidecar_census_complete)
-            || (source == SnapshotSource::ClaudeCode
-                && claude_identity_census_was_complete
-                && claude_title_metadata.original_identity_census_incomplete);
+        let sources::SelectionMetadata {
+            claude: claude_title_metadata,
+            codex: codex_title_metadata,
+            sidecar_restart,
+        } = sources::with_codec!(source, S =>
+            S::selection_metadata(roots, index, collected_at, carry_cache)
+        );
+        let state_census_complete = !codex_title_metadata.state_census_incomplete;
+        let sidecar_census_complete = !codex_title_metadata.sidecar_census_incomplete
+            && !claude_title_metadata.sidecar_census_incomplete;
+        // A previously incomplete Claude sidecar either remains incomplete or
+        // requests a restart on completion. Both cases already veto idle.
         let healthy = !sidecar_restart
-            && !claude_sidecar_was_incomplete
             && state_census_complete
             && sidecar_census_complete
             && !claude_title_metadata.original_identity_census_incomplete;
@@ -965,6 +926,15 @@ impl OwnedSourceScan {
                 !due
             });
         }
+        // The fresh-data probe for this page's turn choice and selection.
+        // Settled answers carry over from earlier passes; the answers are
+        // today's either way.
+        let fresh_probe = FreshProbePage::begin(
+            carry_cache
+                .filter(|_| source == SnapshotSource::Codex && selection_limit > 0)
+                .map(|(cache, _)| cache),
+            index,
+        );
         // Fresh data gets a bounded page of its own, at most every other
         // ordinary page. Mixing it behind 64 MiB of census revalidation
         // starves it; always putting it first can starve the census instead.
@@ -980,7 +950,7 @@ impl OwnedSourceScan {
             && traversal.codex_freshness_yield
             && codex_census_turn_was_last(&traversal.scan_roots)
             && traversal.pending_candidates.iter().any(|candidate| {
-                !candidate.census_member && !codex_fresh_data_pending(candidate, index)
+                !candidate.census_member && !fresh_probe.pending(candidate, index)
             });
         let freshness_page = source == SnapshotSource::Codex
             && selection_limit > 0
@@ -988,7 +958,7 @@ impl OwnedSourceScan {
             && traversal
                 .pending_candidates
                 .iter()
-                .any(|candidate| codex_fresh_data_pending(candidate, index))
+                .any(|candidate| fresh_probe.pending(candidate, index))
             && codex_selection_may_exhaust_page(
                 traversal,
                 selection_limit,
@@ -1017,7 +987,7 @@ impl OwnedSourceScan {
                 selection_limit
             };
             let ordinary_only = |candidate: &ScanTraversalPath| {
-                !candidate.census_member && !codex_fresh_data_pending(candidate, index)
+                !candidate.census_member && !fresh_probe.pending(candidate, index)
             };
             // A fresh page first gives up to half its slots to fresh plain
             // rollouts in queue order, so a hinted compressed backlog cannot
@@ -1027,7 +997,7 @@ impl OwnedSourceScan {
                 traversal.pending_candidates.retain(|candidate| {
                     let due = pending_paths.len() < reserve
                         && !codex_archive_path(&candidate.path)
-                        && codex_fresh_data_pending(candidate, index);
+                        && fresh_probe.pending(candidate, index);
                     if due {
                         pending_paths.push(candidate.clone());
                     }
@@ -1042,9 +1012,9 @@ impl OwnedSourceScan {
                 };
                 let eligible = pending_paths.len() < limit
                     && if freshness_page {
-                        codex_fresh_data_pending(&candidate, index)
+                        fresh_probe.pending(&candidate, index)
                     } else if census_page {
-                        candidate.census_member && !codex_fresh_data_pending(&candidate, index)
+                        candidate.census_member && !fresh_probe.pending(&candidate, index)
                     } else {
                         ordinary_only(&candidate)
                     };
@@ -1064,7 +1034,7 @@ impl OwnedSourceScan {
                     };
                     if pending_paths.len() < limit
                         && candidate.census_member
-                        && !(census_fill && codex_fresh_data_pending(&candidate, index))
+                        && !(census_fill && fresh_probe.pending(&candidate, index))
                     {
                         pending_paths.push(candidate);
                     } else {
@@ -1073,6 +1043,7 @@ impl OwnedSourceScan {
                 }
             }
         }
+        fresh_probe.finish(index);
         // Freeze dedicated primary work, retry riders and census fill here;
         // later hints cannot displace the selected prefix.
         let selection_limit = if freshness_page || census_page || ordinary_turn {
@@ -1129,6 +1100,11 @@ impl OwnedSourceScan {
         }
         let page_file_limit_hit = file_limit > 0 && pending_paths.len() >= file_limit;
         if source == SnapshotSource::Codex {
+            // The Codex adapter's roster: the rollouts this selection chose from.
+            stage_memory::adapter_count(
+                "codex_rollout_paths",
+                traversal.codex_rollout_paths.len() as u64,
+            );
             // The same selection, read census members first. The
             // reserved census member and every other first read are charged
             // to the page's singleton budget before any re-read (a watcher
@@ -1257,6 +1233,7 @@ impl OwnedSourceScan {
         ] {
             page_selection(source.api_slug(), event, amount as u64);
         }
+        stage_memory::gauge(Gauge::SelectedFiles, pending_paths.len() as u64);
         index.resume_census_window_end = Some(census_window_end.clone());
         let mut census = ScanCensus {
             causes,

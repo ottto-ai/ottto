@@ -351,14 +351,24 @@ pub(crate) fn retained_refusal_settles_for_test(
     )
 }
 
-/// Both exact contracts, so Pi (no base cache contract) never marks a patch.
+/// The source's capability and the hint's exact contract. The capability
+/// never grants the contract by itself.
+pub(super) fn cache_observations_negotiated(
+    source: SnapshotSource,
+    hint: &crate::snapshot_client::ActivityHintResponse,
+) -> bool {
+    source.session_cache_observations()
+        && hint.session_cache_observations_contract.as_deref()
+            == Some("session_cache_observations:v1")
+}
+
+/// Both exact contracts, so a source without the session cache observation
+/// capability (`SnapshotSource::session_cache_observations`) never marks a patch.
 pub(super) fn cache_full_replacement_negotiated(
     source: SnapshotSource,
     hint: &crate::snapshot_client::ActivityHintResponse,
 ) -> bool {
-    source != SnapshotSource::Pi
-        && hint.session_cache_observations_contract.as_deref()
-            == Some("session_cache_observations:v1")
+    cache_observations_negotiated(source, hint)
         && hint.cache_full_replacement_contract.as_deref() == Some("cache_full_replacement:v1")
 }
 
@@ -927,10 +937,7 @@ where
         for index in indices {
             let fp = fingerprint(&items[*index]);
             if progress.active_quarantine_retries.contains(fp)
-                && progress
-                    .quarantined_fingerprints
-                    .get(fp)
-                    .is_some_and(|record| record.contract_retry_claims.is_none())
+                && progress.quarantined_fingerprints.contains_key(fp)
             {
                 progress.pace_retry(fp);
                 retry_attempted = true;
@@ -1154,14 +1161,7 @@ where
         } else if conflicted.contains(item_fingerprint) {
             // An owed new answer rides the next selecting page; any other
             // conflict gets its mandatory probe within one hour.
-            // Terminal-contract re-arm: main's 6-12 h cadence, unchanged (separate timer).
-            let contract_rearm = progress
-                .quarantined_fingerprints
-                .get(item_fingerprint)
-                .is_some_and(|record| record.contract_retry_claims.is_some());
-            let retry_after = if contract_rearm {
-                quarantine_retry_after(item_fingerprint)
-            } else if answer_owed_now.contains(item_fingerprint) {
+            let retry_after = if answer_owed_now.contains(item_fingerprint) {
                 now
             } else {
                 conflict_probe_after(item_fingerprint, now)
@@ -1304,7 +1304,7 @@ pub(crate) fn preflight_snapshot_request<R>(
         |item| {
             item.session_start
                 .as_ref()
-                .is_some_and(|start| !start.start_mcp_servers.is_empty())
+                .is_some_and(|start| start.start_mcp_servers.is_some())
         },
         |item| {
             if item

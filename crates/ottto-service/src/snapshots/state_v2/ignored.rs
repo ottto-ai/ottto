@@ -12,6 +12,8 @@ pub(super) struct Observed {
     pub fields: BTreeMap<Vec<String>, &'static [&'static str]>,
     pub opaque: BTreeSet<Vec<String>>,
     key: Option<String>,
+    retired_member_fields: &'static [&'static str],
+    seen_retired_member_fields: BTreeSet<&'static str>,
 }
 struct Guard<T> {
     inner: T,
@@ -37,8 +39,12 @@ impl<T> Guard<T> {
 }
 pub(super) fn deserialize<'de, T: de::Deserialize<'de>, D: de::Deserializer<'de>>(
     d: D,
+    retired_member_fields: &'static [&'static str],
 ) -> Result<(T, Observed), D::Error> {
-    let observed = Rc::new(RefCell::new(Observed::default()));
+    let observed = Rc::new(RefCell::new(Observed {
+        retired_member_fields,
+        ..Observed::default()
+    }));
     let value = T::deserialize(Guard {
         inner: d,
         observed: observed.clone(),
@@ -73,7 +79,20 @@ macro_rules! capture_key {
 }
 impl<'de, D: de::Deserializer<'de>> de::Deserializer<'de> for Guard<D> {
     type Error = D::Error;
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, D::Error> {
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, D::Error> {
+        if let [_, field] = self.path.as_slice() {
+            let mut observed = self.observed.borrow_mut();
+            if let Some(&name) = observed
+                .retired_member_fields
+                .iter()
+                .find(|&&name| name == field.as_str())
+            {
+                if !observed.seen_retired_member_fields.insert(name) {
+                    return Err(de::Error::duplicate_field(name));
+                }
+                return self.inner.deserialize_ignored_any(v);
+            }
+        }
         Err(de::Error::custom("state_v2_ignored_field"))
     }
     fn is_human_readable(&self) -> bool {
@@ -238,7 +257,13 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Guard<A> {
         self.inner.next_key_seed(s)
     }
     fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, s: S) -> Result<S::Value, A::Error> {
-        let name = self.observed.borrow_mut().key.take().unwrap_or_default();
+        let name = {
+            let mut observed = self.observed.borrow_mut();
+            if self.path.is_empty() {
+                observed.seen_retired_member_fields.clear();
+            }
+            observed.key.take().unwrap_or_default()
+        };
         let s = self.child(s, name);
         self.inner.next_value_seed(s)
     }

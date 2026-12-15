@@ -926,15 +926,43 @@ LOAD_LOCKED_FORMS = (
 )
 
 
+# Rust raw, plain and byte string literals, char literals, line and doc
+# comments, and the start of a block comment, in the order they must be tried.
+RUST_TOKEN = re.compile(r'b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?\'(?:\\.|[^\'\\\n])\'|//[^\n]*|/\*',
+                        re.DOTALL)
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
+def code_only(text):
+    """Rust source with each comment (nested blocks included) blanked and each
+    string or char literal emptied, so quoted or commented-out text never counts."""
+    out, pos = [], 0
+    while token := RUST_TOKEN.search(text, pos):
+        out.append(text[pos:token.start()])
+        pos = token.end()
+        if token.group().startswith("/*"):
+            depth = 1
+            while depth and (edge := BLOCK_COMMENT_EDGE.search(text, pos)):
+                depth += 1 if edge.group() == "/*" else -1
+                pos = edge.end()
+            if depth:
+                pos = len(text)
+        out.append(" " if token.group().startswith("/") else '""')
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def api_call(old, relative, forms, name):
-    """The call that matches exactly one known signature in the previous source."""
+    """The call for the one declaration of a known signature in the previous source."""
     path = old / relative
-    text = path.read_text() if path.is_file() else ""
-    found = [call for pattern, call in forms if pattern.search(text)]
-    if len(found) != 1:
-        raise RuntimeError(f"previous-release probe: {name} in {path} matches {len(found)} "
-                           "known signatures, expected 1")
-    return found[0]
+    text = code_only(path.read_text()) if path.is_file() else ""
+    counts = [(len(pattern.findall(text)), call) for pattern, call in forms]
+    total = sum(n for n, _ in counts)
+    if total != 1:
+        raise RuntimeError(f"previous-release probe: {name} in {path} has {total} declarations "
+                           f"of known signatures ({', '.join(str(n) for n, _ in counts)} by "
+                           "form), expected exactly 1")
+    return next(call for n, call in counts if n)
 
 
 def begin_pass_call(old):

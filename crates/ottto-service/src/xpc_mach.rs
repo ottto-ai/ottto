@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod handoff;
+#[cfg(target_os = "macos")]
 use crate::control::{handle_request_json_with_peer, LocalClientPeer};
 use crate::LocalDaemon;
 #[cfg(target_os = "macos")]
@@ -14,12 +16,23 @@ use std::thread;
 #[cfg(target_os = "macos")]
 const XPC_CONTROL_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// One control request's command classes (counts only).
+#[cfg(target_os = "macos")]
+type Control = std::collections::BTreeMap<&'static str, u64>;
+/// What a control worker hands back: its counts (`None`: it panicked) and its own CPU.
+#[cfg(target_os = "macos")]
+type HandBack = (Option<Control>, Option<u64>);
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn ottto_xpc_serve(
         mach_service: *const c_char,
         handler: extern "C" fn(*const c_char, libc::pid_t, libc::uid_t, *mut c_void) -> *mut c_char,
         context: *mut c_void,
+        app_requirement: *const c_char,
+        scope: *const c_char,
+        check_path: extern "C" fn(*const c_char) -> bool,
+        process: extern "C" fn(*const c_char, usize, *mut c_void, *mut c_void) -> *mut c_char,
     ) -> c_int;
 }
 
@@ -109,10 +122,30 @@ extern "C" fn signer_connection_closed(connection_id: u64, _context: *mut c_void
 }
 
 #[cfg(target_os = "macos")]
-pub fn serve_xpc_mach_service(mach_service: &str, daemon: LocalDaemon) -> Result<()> {
+pub fn serve_xpc_mach_service(
+    mach_service: &str,
+    daemon: LocalDaemon,
+    locked_state: &crate::locked_state_dir::LockedStateDir,
+) -> Result<()> {
     let mach_service = CString::new(mach_service).context("Mach service name contains NUL")?;
     let context = Box::into_raw(Box::new(daemon)) as *mut c_void;
-    let rc = unsafe { ottto_xpc_serve(mach_service.as_ptr(), handle_xpc_request, context) };
+    let requirement = crate::control::cloud_connect::signer_peer_requirement()
+        .ok()
+        .and_then(|text| CString::new(text).ok());
+    let scope = handoff::scope(locked_state.dir()).and_then(|text| CString::new(text).ok());
+    let rc = unsafe {
+        ottto_xpc_serve(
+            mach_service.as_ptr(),
+            handle_xpc_request,
+            context,
+            requirement
+                .as_ref()
+                .map_or(std::ptr::null(), |s| s.as_ptr()),
+            scope.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            handoff::check_path,
+            handoff::process,
+        )
+    };
 
     // dispatch_main() never returns during normal service operation. If the C shim
     // does return, reclaim the daemon context and report the failure.
@@ -158,26 +191,69 @@ extern "C" fn handle_xpc_request(
     // connection level; capturing the euid here lets the control layer re-assert
     // the match as defense in depth. On macOS `libc::uid_t` is `u32`.
     let peer = Some(LocalClientPeer::from_pid_and_euid(pid, Some(peer_euid)));
-    let (response, control) = run_control_on_xpc_worker(daemon, request, peer);
-    stage.control = control;
+    let response = serve_measured(&mut stage, move || {
+        handle_request_json_with_peer(&daemon, &request, peer)
+    });
     c_string_or_null(&response)
 }
 
+/// Runs one control request on its worker and records on the callback's window the
+/// request's counts and the worker thread's own CPU.
 #[cfg(target_os = "macos")]
-fn run_control_on_xpc_worker(
-    daemon: LocalDaemon,
-    request: String,
-    peer: Option<LocalClientPeer>,
-) -> (String, std::collections::BTreeMap<&'static str, u64>) {
-    // The worker hands back its request's counts; none (a panic) counts as other.
-    let (sent, counts) = std::sync::mpsc::channel();
+fn serve_measured<F>(
+    stage: &mut crate::local_resource_diagnostics::StageWindow,
+    operation: F,
+) -> String
+where
+    F: FnOnce() -> String + Send + 'static,
+{
+    let (sent, handed) = std::sync::mpsc::channel();
     let response = run_xpc_worker(move || {
-        let response = handle_request_json_with_peer(&daemon, &request, peer);
-        let _ = sent.send(crate::local_resource_diagnostics::take_control());
+        let mut report = WorkerReport {
+            sent,
+            started: crate::context_composition::thread_cpu_micros(),
+            counts: None,
+        };
+        let response = operation();
+        report.counts = Some(crate::local_resource_diagnostics::take_control());
         response
     });
-    let other = || std::collections::BTreeMap::from([("other", 1)]);
-    (response, counts.try_recv().unwrap_or_else(|_| other()))
+    // The worker has been joined, so its one message, if any, is already here.
+    let (control, cpu) = handed_back(handed.try_recv().ok());
+    stage.control = control;
+    stage.add_worker_cpu(cpu);
+    response
+}
+
+/// Sends the worker's counts and own CPU exactly once, on return or on unwind.
+#[cfg(target_os = "macos")]
+struct WorkerReport {
+    sent: std::sync::mpsc::Sender<HandBack>,
+    started: Option<u64>,
+    counts: Option<Control>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WorkerReport {
+    fn drop(&mut self) {
+        // Must not panic: it also runs while the request unwinds.
+        let cpu = self
+            .started
+            .zip(crate::context_composition::thread_cpu_micros())
+            .and_then(|(start, end)| end.checked_sub(start));
+        let _ = self.sent.send((self.counts.take(), cpu));
+    }
+}
+
+/// No counts (the request panicked) count as other. No message means the worker never
+/// started, so it used no CPU; an unreadable clock stays unavailable.
+#[cfg(target_os = "macos")]
+fn handed_back(message: Option<HandBack>) -> (Control, Option<u64>) {
+    let other = || Control::from([("other", 1)]);
+    match message {
+        Some((counts, cpu)) => (counts.unwrap_or_else(other), cpu),
+        None => (other(), Some(0)),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -240,6 +316,9 @@ fn internal_error_response() -> String {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::local_resource_diagnostics::{
+        burn_thread_cpu, capture, control_class, flush_offpass_for_resource_test, StageWindow,
+    };
     use crate::ControlToken;
     use ottto_protocol::{
         LocalControlResponse, MachineIdentity, OperatingSystem, PROTOCOL_VERSION,
@@ -251,13 +330,71 @@ mod tests {
             r#"{{"request_id":"req_xpc_worker","protocol_version":{PROTOCOL_VERSION},"token":"token","client_kind":"cli","command":"status"}}"#
         );
 
-        let (response, control) = run_control_on_xpc_worker(daemon(), request, None);
+        let mut stage = StageWindow::begin("unknown", "offpass_control_xpc");
+        let daemon = daemon();
+        let response = serve_measured(&mut stage, move || {
+            handle_request_json_with_peer(&daemon, &request, None)
+        });
         let response: LocalControlResponse =
             serde_json::from_str(&response).expect("local control response");
 
         assert_eq!(response.request_id, "req_xpc_worker");
         assert!(response.ok);
-        assert_eq!(control, std::collections::BTreeMap::from([("status", 1)]));
+        assert_eq!(stage.control, Control::from([("status", 1)]));
+    }
+
+    /// [regress] The callback's row counts the joined worker's own CPU, whether the
+    /// request returns or panics; a panic keeps the `other` class.
+    #[test]
+    fn xpc_row_counts_the_worker_thread_cpu() {
+        let (burned, rows) = capture(|| {
+            let mut stage = StageWindow::begin("unknown", "offpass_control_xpc");
+            let response = serve_measured(&mut stage, || {
+                control_class("status");
+                burn_thread_cpu(10_000).to_string()
+            });
+            drop(stage);
+            flush_offpass_for_resource_test();
+            response
+                .parse::<u64>()
+                .expect("the response passes through")
+        });
+        let counts = &rows[0]["counts"];
+        assert_eq!(counts["control"], serde_json::json!({"status": 1}));
+        assert!(counts["thread_cpu_us"].as_u64().expect("thread cpu") >= burned);
+
+        let (burned_sent, burned_read) = std::sync::mpsc::channel();
+        let (response, rows) = capture(|| {
+            let mut stage = StageWindow::begin("unknown", "offpass_control_xpc");
+            let response = serve_measured(&mut stage, move || {
+                let _ = burned_sent.send(burn_thread_cpu(10_000));
+                panic!("worker panic")
+            });
+            drop(stage);
+            flush_offpass_for_resource_test();
+            response
+        });
+        let response: LocalControlResponse =
+            serde_json::from_str(&response).expect("local control response");
+        assert_eq!(response.request_id, "req_xpc_internal");
+        let counts = &rows[0]["counts"];
+        assert_eq!(counts["control"], serde_json::json!({"other": 1}));
+        let burned = burned_read.recv().expect("burned before the panic");
+        assert!(counts["thread_cpu_us"].as_u64().expect("thread cpu") >= burned);
+    }
+
+    /// [behaviour] A worker that never started counts as other with no CPU; a delivered
+    /// unreadable clock stays unavailable.
+    #[test]
+    fn xpc_hand_back_without_a_message_or_clock() {
+        let other = Control::from([("other", 1)]);
+        assert_eq!(handed_back(None), (other.clone(), Some(0)));
+        assert_eq!(handed_back(Some((None, None))), (other, None));
+        let status = Control::from([("status", 1)]);
+        assert_eq!(
+            handed_back(Some((Some(status.clone()), Some(7)))),
+            (status, Some(7))
+        );
     }
 
     #[test]
@@ -271,7 +408,7 @@ mod tests {
         assert_eq!(response.error.expect("error").message, "XPC request failed");
     }
 
-    fn daemon() -> LocalDaemon {
+    pub(crate) fn daemon() -> LocalDaemon {
         LocalDaemon::new(
             MachineIdentity {
                 machine_id: "machine_test".to_string(),
@@ -288,4 +425,14 @@ mod tests {
             "2026-05-05T09:20:00Z",
         )
     }
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use tests::daemon as fixture_daemon;
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn test_exchange(
+    daemon: &LocalDaemon,
+    command: ottto_protocol::LocalControlCommand,
+) -> ottto_protocol::LocalControlResponse {
+    handoff::test_exchange(daemon, command)
 }

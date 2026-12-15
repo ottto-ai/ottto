@@ -46,7 +46,7 @@ const COMPACTIONS_G: u32 = 64;
 const SLOTS_FIELD: &str = "SnapshotAccumulator.codex_dictionary_slots";
 // `install_live`'s refusals, by the check that refused, as their counter labels.
 pub(super) const INCOMPATIBLE_SIDECAR_BINDING: &str = "incompatible_sidecar_binding";
-const INCOMPATIBLE_COUNTING_VERSION: &str = "incompatible_counting_version";
+pub(super) const INCOMPATIBLE_COUNTING_VERSION: &str = "incompatible_counting_version";
 const INCOMPATIBLE_PRIORITY_WITNESS: &str = "incompatible_priority_witness";
 const INCOMPATIBLE_PRIORITY_DECISION: &str = "incompatible_priority_decision";
 const INCOMPATIBLE_ORDINAL: &str = "incompatible_ordinal";
@@ -111,8 +111,7 @@ durable_struct!(CodexPriorityTurn {
     N priority: bool,
 });
 
-/// The Codex source: a marker type, never a value.
-pub(in crate::snapshots) enum Codex {}
+pub(in crate::snapshots) use crate::snapshots::sources::codex::Codex;
 
 fn count_map(acc: &SnapshotAccumulator, map: CodexCountMap) -> &BTreeMap<String, u64> {
     match map {
@@ -173,9 +172,6 @@ fn adopt<K: Ord + crate::heap_layout_bound::HeapLayoutBound>(
 
 impl TailSource for Codex {
     const SOURCE: SnapshotSource = SnapshotSource::Codex;
-    /// 2 appends the counted requests to the trailer. A revision-1 head reads
-    /// with them unknown, and they stay unknown as that file continues.
-    const REDUCTION_REVISION: u32 = 2;
     const OLDEST_DECODED_REVISION: u32 = 1;
     /// Codex accepts usage while it reads: the trailer stores the totals.
     const USAGE_BEFORE_FINISH: bool = true;
@@ -228,6 +224,10 @@ impl TailSource for Codex {
             (
                 "claude_desktop_scheduled_task",
                 acc.claude_desktop_scheduled_task,
+            ),
+            (
+                "claude_desktop_scheduled_task_id",
+                acc.claude_desktop_scheduled_task_id.is_some(),
             ),
             (
                 "seen_claude_capability_tool_uses",
@@ -491,6 +491,22 @@ impl TailSource for Codex {
         }
     }
 
+    /// A stored read that dropped its witnesses cannot show its decisions
+    /// still hold.
+    fn decisions_hold(stored: &SnapshotAccumulator) -> Result<(), ReconstructCause> {
+        let Some(observed) = stored.codex_observed_priority_turns.as_ref() else {
+            return Err(ReconstructCause::Incompatible(
+                INCOMPATIBLE_PRIORITY_WITNESS,
+            ));
+        };
+        if !priority_decisions_hold(observed) {
+            return Err(ReconstructCause::Incompatible(
+                INCOMPATIBLE_PRIORITY_DECISION,
+            ));
+        }
+        Ok(())
+    }
+
     /// The stored state continues only under this read's inputs, and each
     /// check either installs them or names why not: absent evidence holds the
     /// file (`Unavailable`), changed or incompatible evidence is a counted
@@ -516,17 +532,7 @@ impl TailSource for Codex {
         if stored.codex_sidecar_binding != live.codex_sidecar_binding {
             return Err(incompatible(INCOMPATIBLE_SIDECAR_BINDING));
         }
-        if !sources::codex::counting::version::reusable(stored, live) {
-            return Err(incompatible(INCOMPATIBLE_COUNTING_VERSION));
-        }
-        // A stored read that dropped its witnesses cannot show its decisions
-        // still hold.
-        let Some(observed) = stored.codex_observed_priority_turns.as_ref() else {
-            return Err(incompatible(INCOMPATIBLE_PRIORITY_WITNESS));
-        };
-        if !priority_decisions_hold(observed) {
-            return Err(incompatible(INCOMPATIBLE_PRIORITY_DECISION));
-        }
+        super::reuse_compatible(Self::SOURCE, stored, live).map_err(LiveLoadError::Reconstruct)?;
         // The projection only advances with the sidecar; a lower one is
         // another sidecar.
         match (

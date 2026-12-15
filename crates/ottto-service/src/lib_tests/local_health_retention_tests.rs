@@ -162,6 +162,70 @@ fn local_health_retention_preserves_heads_and_sequences_through_key_replacement(
     assert!(next_local_health_sequence(&state) > max_issued);
 }
 
+#[test]
+fn scan_index_health_events_keep_reason_and_source_order() {
+    use crate::snapshots::state_v2::Hold;
+
+    let daemon = daemon().with_account(account("fixture_user", "fixture@example.invalid"));
+    daemon.status(TOKEN).unwrap();
+    let first = next_local_health_sequence(&daemon.state().unwrap());
+    for (source, cycles) in [
+        (SnapshotSource::Pi, 3),
+        (SnapshotSource::Codex, 2),
+        (SnapshotSource::ClaudeCode, 1),
+    ] {
+        for _ in 0..cycles {
+            for hold in [Hold::NewerSchema, Hold::FenceLost] {
+                health::observe_failure(source, &anyhow::Error::new(hold));
+            }
+        }
+        health::observe_failure(source, &anyhow::Error::new(Hold::ReloadRequired));
+    }
+
+    let status = daemon.status(TOKEN).unwrap();
+    let expected = [
+        ("scan_index_newer_than_app", "claude_code", 1, 1, 0),
+        ("scan_index_newer_than_app", "claude_code", 0, 2, 1),
+        ("scan_index_newer_than_app", "codex", 1, 3, 2),
+        ("scan_index_newer_than_app", "codex", 0, 4, 3),
+        ("scan_index_newer_than_app", "pi", 1, 5, 4),
+        ("scan_index_newer_than_app", "pi", 0, 6, 5),
+        ("index_shard_unavailable", "claude_code", 1, 1, 6),
+        ("index_shard_unavailable", "claude_code", 0, 2, 7),
+        ("index_shard_unavailable", "codex", 1, 3, 8),
+        ("index_shard_unavailable", "codex", 0, 4, 9),
+        ("index_shard_unavailable", "pi", 1, 5, 10),
+        ("index_shard_unavailable", "pi", 0, 6, 11),
+        ("index_retrying", "claude_code", 1, 1, 12),
+        ("index_retrying", "codex", 1, 1, 13),
+        ("index_retrying", "pi", 1, 1, 14),
+    ];
+    let events = status
+        .local_health_events
+        .iter()
+        .filter(|event| event.event_type == "ScanIndexCollectionChanged" && event.sequence >= first)
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), expected.len());
+    for (event, (reason, source, blocked, transitions, offset)) in events.into_iter().zip(expected)
+    {
+        assert_eq!(event.payload["reason"], reason);
+        assert_eq!(event.payload["source"], source);
+        assert_eq!(event.payload["blocked_sources"], blocked);
+        assert_eq!(event.payload["transitions"], transitions);
+        assert_eq!(event.sequence, first + offset);
+        assert_eq!(
+            event.event_id,
+            format!("evt_scan_index_collection_changed_{}", first + offset)
+        );
+    }
+
+    daemon.status(TOKEN).unwrap();
+    assert_eq!(
+        next_local_health_sequence(&daemon.state().unwrap()),
+        first + 15
+    );
+}
+
 /// [behaviour] Catch-up skips superseded transitions while preserving both polarities.
 #[test]
 fn missed_transition_batch_materializes_only_latest_polarities_before_one_status_read() {

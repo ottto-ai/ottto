@@ -19,13 +19,11 @@ use serde_json::{json, Value};
 /// What the shared rows need from a source.
 pub(super) trait FixtureSource: TailSource {
     const INDEX: Source;
-    const APPLY: fn(&Value, &mut SnapshotAccumulator);
     fn name() -> String;
     fn lines(size: usize) -> Vec<String>;
 }
 impl FixtureSource for Claude {
     const INDEX: Source = Source::Claude;
-    const APPLY: fn(&Value, &mut SnapshotAccumulator) = apply_claude_code_line;
     fn name() -> String {
         "a.jsonl".to_owned()
     }
@@ -35,7 +33,6 @@ impl FixtureSource for Claude {
 }
 impl FixtureSource for Codex {
     const INDEX: Source = Source::Codex;
-    const APPLY: fn(&Value, &mut SnapshotAccumulator) = apply_codex_line;
     fn name() -> String {
         format!("rollout-2026-10-18T10-00-00-{SESSION}.jsonl")
     }
@@ -52,7 +49,7 @@ fn rewrite(path: &Path, lines: &[String]) {
 }
 
 pub(super) fn open<S: FixtureSource>(path: &Path) -> OwnedJsonlParser {
-    fixture::parser(S::SOURCE, path, File::open(path).unwrap(), S::APPLY)
+    fixture::parser(S::SOURCE, path, File::open(path).unwrap())
 }
 
 fn id<S: FixtureSource>(route: &Route, path: &Path) -> HeadIdentity {
@@ -990,11 +987,10 @@ fn codex_sidecar_change_after_commit_equals_cold_full_in_totals_and_placement() 
         account_rollout(&route, GAP, None, 2),
     ];
     let open_with = |path: &Path, metadata: &CodexTitleMetadata| {
-        OwnedJsonlParser::new(
+        OwnedJsonlParser::open_plain(
             File::open(path).unwrap(),
             path,
             SnapshotSource::Codex,
-            apply_codex_line,
             Some(metadata),
         )
         .unwrap()

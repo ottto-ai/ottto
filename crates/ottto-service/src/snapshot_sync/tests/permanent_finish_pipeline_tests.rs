@@ -302,6 +302,7 @@ fn permanent_finish_pipeline(outcome: FinishOutcome) {
     let daemon = test_daemon("otm_test");
     let mut transport = crate::net_resilience::TransportCycleOutcome::default();
     let collection = || AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
         source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
         codex_scan_homes: Vec::new(),
@@ -682,6 +683,7 @@ fn permanent_finish_dominated_refusal_with_pending_newer_body_is_not_success() {
     let daemon = test_daemon("otm_test");
     let mut transport = crate::net_resilience::TransportCycleOutcome::default();
     let collection = || AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
         source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
         codex_scan_homes: Vec::new(),
@@ -890,8 +892,19 @@ enum AckScriptedPost {
 
 type CheckpointRace = (PathBuf, Arc<Mutex<Option<Vec<u8>>>>);
 
+/// Observations at the HTTP boundary for tests that opt in. The callback runs
+/// once, after receiving a batch and before constructing its acknowledgement.
+#[derive(Default)]
+struct AckBatchObserver {
+    hint_fields: serde_json::Map<String, serde_json::Value>,
+    requests: Vec<Vec<u8>>,
+    replies: Vec<serde_json::Value>,
+    before_ack: Option<Box<dyn FnOnce() + Send>>,
+}
+
 struct AckScriptedServer {
     url: String,
+    observer: Arc<Mutex<Option<AckBatchObserver>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Every snapshot offered, accepted or not.
@@ -932,6 +945,8 @@ impl AckScriptedServer {
         let lock_on_post = lock_progress_on_post.clone();
         let held_progress_lock = Arc::new(Mutex::new(None));
         let held = held_progress_lock.clone();
+        let observer = Arc::new(Mutex::new(None::<AckBatchObserver>));
+        let observing = observer.clone();
         let worker = std::thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 let (mut stream, _) = match listener.accept() {
@@ -946,6 +961,18 @@ impl AckScriptedServer {
                 let request = read_complete_http_request(&mut stream);
                 assert!(http_request_complete(request.as_bytes()));
                 let raw = request.split_once("\r\n\r\n").unwrap().1;
+                let mut request_line = request.lines().next().unwrap().split_ascii_whitespace();
+                let batch = request_line.next() == Some("POST")
+                    && request_line.next() == Some("/api/v1/agent-session-snapshots/batches");
+                if batch {
+                    let sample = observing.lock().unwrap().as_mut().and_then(|observer| {
+                        observer.requests.push(raw.as_bytes().to_vec());
+                        observer.before_ack.take()
+                    });
+                    if let Some(sample) = sample {
+                        sample();
+                    }
+                }
                 let value: serde_json::Value = if raw.is_empty() {
                     serde_json::Value::Null
                 } else {
@@ -955,11 +982,17 @@ impl AckScriptedServer {
                 let response = if request.contains("/relay-token") {
                     serde_json::json!({"token":"synthetic-finish-token","expires_at":"2099-01-01T00:00:00Z"})
                 } else if request.contains("/activity-hints") {
-                    serde_json::json!({"source":"claude_code","server_time":current_rfc3339(),
+                    let mut hint = serde_json::json!({"source":"claude_code","server_time":current_rfc3339(),
                         "session_request_account_source_contract":"session_request_account_source:v1",
                         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
                         "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
-                        "recommended_scan_after":"2099-01-01T00:00:00Z"})
+                        "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                    if let Some(observer) = observing.lock().unwrap().as_ref() {
+                        hint.as_object_mut()
+                            .unwrap()
+                            .extend(observer.hint_fields.clone());
+                    }
+                    hint
                 } else if request.contains("/agent-status/snapshots") {
                     serde_json::json!({"accepted":1,"machine_id":"otm_test","sources":["claude_code"]})
                 } else if let Some(items) = value.get("snapshots").and_then(|v| v.as_array()) {
@@ -1075,6 +1108,11 @@ impl AckScriptedServer {
                     }
                     serde_json::json!({"accepted":true,"source":"claude_code","machine_id":"otm_test","disabled":false})
                 };
+                if batch {
+                    if let Some(observer) = observing.lock().unwrap().as_mut() {
+                        observer.replies.push(response.clone());
+                    }
+                }
                 if matches!(status, "200 OK" | "500 Internal Server Error") {
                     loopback_response(&mut stream, status, &response.to_string());
                 } else {
@@ -1085,6 +1123,7 @@ impl AckScriptedServer {
         });
         Self {
             url,
+            observer,
             stop,
             worker: Some(worker),
             offered,
@@ -1109,6 +1148,7 @@ impl Drop for AckScriptedServer {
 /// retires the injected unrelated debt.
 struct AckFinishHome {
     fixture: IdentityPipelineHome,
+    observation_time: Option<&'static str>,
     cadence: IdentityPipelineCadence,
     support: PathBuf,
     device: LocalDeviceBinding,
@@ -1145,6 +1185,7 @@ impl AckFinishHome {
         .unwrap();
         Self {
             fixture,
+            observation_time: None,
             cadence,
             support,
             device,
@@ -1157,6 +1198,7 @@ impl AckFinishHome {
 
     fn collection() -> AgentStatusCollection {
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
             source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
             codex_scan_homes: Vec::new(),
@@ -1180,22 +1222,27 @@ impl AckFinishHome {
 
     fn prepare_raw(&mut self) -> (SourcePreparation, ScanIndex, SourceScanResult) {
         self.cadence.next_due_cycle();
-        let frame = crate::agent_status_refresh::with_test_collection(Self::collection(), || {
-            prepare_sync_source(
-                &self.client,
-                &self.device,
-                "device-secret",
-                SnapshotSource::ClaudeCode,
-                "otm_test",
-                &self.fixture.home,
-                &self.support,
-                &self.daemon,
-                &mut self.transport,
-                self.daemon.snapshot_scan_account_witness().unwrap(),
-            )
-        })
-        .unwrap()
-        .expect("actual due source preparation");
+        let mut frame =
+            crate::agent_status_refresh::with_test_collection(Self::collection(), || {
+                prepare_sync_source(
+                    &self.client,
+                    &self.device,
+                    "device-secret",
+                    SnapshotSource::ClaudeCode,
+                    "otm_test",
+                    &self.fixture.home,
+                    &self.support,
+                    &self.daemon,
+                    &mut self.transport,
+                    self.daemon.snapshot_scan_account_witness().unwrap(),
+                )
+            })
+            .unwrap()
+            .expect("actual due source preparation");
+        if let Some(at) = self.observation_time {
+            frame.scan.as_mut().unwrap().set_oracle_collection_time(at);
+            frame.scan_started_at = at.to_owned();
+        }
         collect_preparation_with_rotation(frame)
     }
 

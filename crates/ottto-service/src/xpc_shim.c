@@ -1,4 +1,6 @@
+#include <Security/Security.h>
 #include <dispatch/dispatch.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -22,7 +24,10 @@ static void ottto_send_error_reply(xpc_object_t event, xpc_connection_t peer, co
     xpc_release(reply);
 }
 
-int ottto_xpc_serve(const char *mach_service, ottto_xpc_handler_t handler, void *context) {
+#include "xpc_control_channel.h"
+
+int ottto_xpc_serve(const char *mach_service, ottto_xpc_handler_t handler, void *context,
+                    const char *app_requirement, const char *scope, ottto_check_app_path_t check_path, ottto_control_request_t process) {
     if (mach_service == NULL || handler == NULL) {
         return 2;
     }
@@ -35,6 +40,17 @@ int ottto_xpc_serve(const char *mach_service, ottto_xpc_handler_t handler, void 
     );
     if (listener == NULL) {
         return 1;
+    }
+
+    // Rust keeps scope and context alive throughout dispatch_main. Invalid or
+    // absent signing configuration leaves only the original request route active.
+    SecRequirementRef requirement = NULL;
+    if (app_requirement) {
+        CFStringRef text = CFStringCreateWithCString(NULL, app_requirement, kCFStringEncodingUTF8);
+        if (text) {
+            SecRequirementCreateWithString(text, kSecCSDefaultFlags, &requirement);
+            CFRelease(text);
+        }
     }
 
     uid_t daemon_euid = geteuid();
@@ -60,6 +76,11 @@ int ottto_xpc_serve(const char *mach_service, ottto_xpc_handler_t handler, void 
 
         xpc_connection_set_event_handler(peer_connection, ^(xpc_object_t event) {
             if (xpc_get_type(event) != XPC_TYPE_DICTIONARY) {
+                return;
+            }
+
+            if (xpc_dictionary_get_value(event, "control_bootstrap")) {
+                ottto_control_bootstrap(event, peer_connection, requirement, scope, check_path, process, context);
                 return;
             }
 

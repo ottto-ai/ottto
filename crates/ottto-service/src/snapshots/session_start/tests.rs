@@ -281,6 +281,61 @@ fn mcp_schemas_count_only_mcp_tools_sent_in_full() {
     );
 }
 
+/// [regress] A copied opening supplies no roster. Compaction and a later
+/// shape in an owned session leave the original image opening's row intact.
+#[test]
+fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
+    let mut opening = claude_mcp_fixture_lines();
+    opening[3]["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"image"}));
+    let inherited: Vec<Value> = opening
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, mut line)| {
+            if i < 7 {
+                line["forkedFrom"] =
+                    json!({"sessionId":"original", "messageUuid":format!("original-{i}")});
+            }
+            line
+        })
+        .collect();
+    let replacement_tool = json!({"name":"mcp__later__run"});
+    let mut replacement = opening[2..6].to_vec();
+    replacement[0]["shapeHash"] = json!("s2");
+    replacement[0]["shape"]["tools"] = json!([replacement_tool.clone()]);
+    replacement[3]["shapeHash"] = json!("s2");
+
+    let mut fresh_replacement = opening.clone();
+    fresh_replacement.splice(2..6, replacement.clone());
+    let mut compacted = opening.clone();
+    let boundary = json!({"type":"system","subtype":"compact_boundary",
+        "compactMetadata":{"preTokens":160,"postTokens":80}});
+    compacted.splice(7..7, std::iter::once(boundary).chain(replacement));
+    let dir = crate::test_scratch::ScratchDir::new("claude-image-opening");
+    let rows = |name: &str, lines| {
+        let path = dir.join(name);
+        write_lines(&path, serde_json::from_str(CLAUDE_COMMON).unwrap(), lines);
+        let items = parse_claude(&path, None);
+        let mut start = items[0].session_start.as_deref().unwrap().clone();
+        start.apply_mcp_upload_policy(true);
+        serde_json::to_value(start).unwrap()["start_mcp_servers"].clone()
+    };
+    let owned = rows("owned.jsonl", opening);
+    assert_eq!(
+        owned,
+        json!([{"server":"docs","full_count":1,"full_chars":100}])
+    );
+    assert_eq!(
+        rows("fresh-replacement.jsonl", fresh_replacement),
+        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool)}])
+    );
+    assert_eq!(rows("compacted.jsonl", compacted), owned);
+    assert_eq!(rows("copied.jsonl", inherited), Value::Null);
+}
+
 /// Unknown, never 0, when request 1 is not fully recorded: no shape record,
 /// or no request record.
 #[test]
@@ -1790,7 +1845,7 @@ fn codex_native_usage(session: &str, input: u64, cached: u64) -> Value {
         "thread_token_usage": usage}})
 }
 
-/// A fresh `codex_exec` start on a counted model whose request 1 is proven
+/// A fresh Codex start on a counted model whose request 1 is proven
 /// by its native usage record and the admitted `token_count`.
 fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
     vec![
@@ -1863,9 +1918,9 @@ fn a_proven_codex_exec_start_sends_its_token_group_and_todays_breakdown() {
     ] {
         assert!(part.is_some(), "all seven or none");
     }
-    // Desktop is gated: today's breakdown, and the reason.
-    let desktop = "019e253c-7777-7000-9000-cccccccccccc";
-    let gated = parse(counted_codex_rows(desktop, "Codex Desktop"), desktop);
+    // An unknown originator keeps the paired breakdown and reports the gate.
+    let unknown = "019e253c-7777-7000-9000-cccccccccccc";
+    let gated = parse(counted_codex_rows(unknown, "unknown"), unknown);
     assert_eq!(gated.first_request_uncached_input_tokens, Some(200));
     assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
     assert_eq!(gated.start_tokens_method, None);
@@ -1937,13 +1992,432 @@ fn parse_codex_start(dir: &Path, name: &str, rows: Vec<Value>) -> Box<SnapshotSe
     .unwrap_or_else(|| panic!("{name}: no session_start"))
 }
 
+pub(crate) fn add_desktop_subagent_input(rows: &mut Vec<Value>) {
+    rows[0]["payload"]["thread_source"] = json!("subagent");
+    rows[0]["payload"]["source"] = json!({"subagent": {
+        "thread_spawn": {"parent_thread_id": "root", "agent_path": "/root/worker", "depth": 1}
+    }});
+    let model_output = rows
+        .iter()
+        .position(|row| row["payload"]["type"] == "reasoning")
+        .expect("fixture has a first response");
+    rows.insert(
+        model_output,
+        json!({"type": "response_item", "payload": {
+            "type": "agent_message", "author": "/root", "recipient": "/root/worker",
+            "content": [{"type": "encrypted_content", "encrypted_content": "QUJDREVGR0g="}]
+        }}),
+    );
+}
+
+#[test]
+fn desktop_subagent_with_encrypted_first_input_keeps_its_input_refusal() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-subagent");
+    let mut rows = counted_codex_rows(CODEX_SESSION, "Codex Desktop");
+    add_desktop_subagent_input(&mut rows);
+    let start = parse_codex_start(&dir, CODEX_SESSION, rows);
+    assert_eq!(start.first_request_uncached_input_tokens, Some(200));
+    assert_eq!(start.start_tokens_unavailable, Some("input_not_supported"));
+    assert_eq!(start.start_tokens_method, None);
+    assert_eq!(start.start_tokens_system, None);
+}
+
+/// The observed Desktop opening layout, with synthetic text and tool definitions
+/// that preserve the measured part sizes and namespace section lengths.
+pub(crate) fn desktop_root_rows(session: &str) -> (Vec<Value>, u64) {
+    let system = " x".repeat(5_410);
+    let env = " x".repeat(100);
+    let count = |text: &str| crate::start_token_meter::count_for_test(text).unwrap();
+    let deferred_block = |padding: &str| {
+        format!("<tools>\nDeferred tool namespaces:\n- mcp__hub: Read docs. x{padding}\n</tools>")
+    };
+    let deferred = deferred_block(&" x".repeat(933 - count(&deferred_block("")) as usize));
+    let messages = [
+        codex_message(
+            "developer",
+            &[(codex_prelude_footprint::BASE_INSTRUCTIONS_KIND, &system)],
+        ),
+        codex_message(
+            "developer",
+            &[
+                ("other", &" x".repeat(600)),
+                (
+                    codex_prelude_footprint::HOST_SKILLS_KIND,
+                    &" x".repeat(8_666),
+                ),
+                ("permissions.instructions", &env),
+                ("environments.context", &env),
+                ("tools.deferred_namespaces", &deferred),
+                ("collaboration_mode.instructions", &env),
+            ],
+        ),
+        codex_message("developer", &[("other", &" x".repeat(600))]),
+        codex_message("developer", &[("other", &" x".repeat(600))]),
+        codex_message(
+            "user",
+            &[
+                (codex_prelude_footprint::AGENTS_MD_KIND, &" x".repeat(507)),
+                ("environments.context", &" x".repeat(355)),
+            ],
+        ),
+        codex_message("developer", &[("other", &" x".repeat(441))]),
+        codex_message("user", &[("user.text", &" x".repeat(828))]),
+    ];
+    let message_tokens = 4 * messages.len() as u64 + 2;
+    let namespace_sections = [
+        ("local", 7_061),
+        ("shell", 79),
+        ("edit", 1_105),
+        ("mcp__hub", 1_369),
+    ];
+    let tools: Vec<_> = namespace_sections
+        .into_iter()
+        .map(|(name, tokens)| {
+            let section = |description: &str| {
+                format!(
+                    "## {name}\n\n// {description}\nnamespace {name} {{\n\n// Run.\ntype run = () => any;\n\n}} // namespace {name}"
+                )
+            };
+            // Include the first padding word when measuring the punctuation boundary.
+            let seed = "Tools. x";
+            let padding = " x".repeat(tokens - count(&section(seed)) as usize);
+            let description = format!("{seed}{padding}");
+            assert_eq!(count(&section(&description)), tokens as u64, "{name}");
+            json!({"type": "namespace", "name": name, "description": description,
+                "tools": [{"type": "function", "name": "run", "description": "Run."}]})
+        })
+        .collect();
+    let namespace_tokens: u64 = namespace_sections
+        .into_iter()
+        .map(|(_, tokens)| tokens as u64 + 5)
+        .sum();
+    let input = 28_934;
+    let mut rows = counted_codex_rows(session, "Codex Desktop");
+    rows[0]["payload"]["source"] = json!("vscode");
+    rows[0]["payload"]["thread_source"] = json!("user");
+    rows[0]["payload"]["cli_version"] = json!("0.171.0-pre");
+    rows[0]["payload"]["base_instructions"]["text"] = json!(system);
+    rows[4]["payload"]["state"]["tools"] = json!({"mcp__hub": "Read docs."});
+    rows[7] = codex_native_usage(session, input, 0);
+    rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+    rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+    rows.splice(2..4, messages);
+    rows.insert(
+        2,
+        json!({"type": "response_item", "payload": {
+            "type": "additional_tools", "role": "developer", "tools": tools
+        }}),
+    );
+
+    (rows, message_tokens + namespace_tokens + 30)
+}
+
+#[test]
+fn desktop_root_opening_matches_request_one_with_zero_residual() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-desktop-opening");
+    let (rows, framing) = desktop_root_rows(CODEX_SESSION);
+    let start = parse_codex_start(&dir, CODEX_SESSION, rows);
+    assert_eq!(start.first_request_uncached_input_tokens, Some(28_934));
+    assert_eq!(start.start_tokens_unavailable, None);
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
+    let parts = [
+        start.start_tokens_system,
+        start.start_tokens_instructions,
+        start.start_tokens_skills,
+        start.start_tokens_mcp_names,
+        start.start_tokens_hooks_env,
+        start.start_tokens_prompt,
+        start.start_tokens_other,
+    ]
+    .map(Option::unwrap);
+    assert_eq!(parts, [5_410, 507, 8_666, 933, 655, 828, 2_241]);
+    assert_eq!(parts.iter().sum::<u64>() + framing, 28_934);
+}
+
+/// [regress] The owned-row fold counts one whole opening, including builtins,
+/// then adds only the proven full-row tokens to the wire.
+#[test]
+fn codex_full_row_tokens_require_the_exact_first_request() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-full-tokens");
+    let make_start =
+        |name: &str, delta: u64, native: bool, unknown: bool, duplicate_system: bool| {
+            let mut rows = counted_codex_rows(CODEX_SESSION, "codex_exec");
+            let opening = &mut rows[2]["payload"];
+            let block = "<tools>\nDeferred tool namespaces:\n- mcp__late\n</tools>";
+            opening["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"input_text","text":block}));
+            opening["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("tools.deferred_namespaces"));
+            rows[4]["payload"]["state"]["tools"] = json!({"mcp__late":""});
+            let text_tokens: u64 = [
+                "You are a coding agent.",
+                "<permissions>p</permissions>",
+                "fix the failing test",
+                block,
+            ]
+            .into_iter()
+            .map(|text| crate::start_token_meter::count_for_test(text).unwrap())
+            .sum();
+            let namespace = |name: &str| {
+                json!({"type":"namespace","name":name,"description":"Tools.",
+                "tools":[{"type":"function","name":"run","description":"Run."}]})
+            };
+            let mut builtin = namespace("local");
+            if unknown {
+                builtin["tools"][0]["parameters"] = json!({"anyOf":[{"type":"string"}]});
+            }
+            // The first hub namespace takes 31 + 5; the later docs and hub take 31 each.
+            // The builtin section is 22 + 5. The System is in the developer message.
+            let input =
+                text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 31 + 5 + 27 + 32 + delta;
+            rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
+            rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+            rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+            if !native {
+                rows.remove(7);
+            }
+            if duplicate_system {
+                rows.insert(
+                    3,
+                    codex_message(
+                        "developer",
+                        &[(
+                            codex_prelude_footprint::BASE_INSTRUCTIONS_KIND,
+                            "You are a coding agent.",
+                        )],
+                    ),
+                );
+            }
+            rows.insert(
+                2,
+                json!({"type":"response_item","payload":{"type":"additional_tools",
+            "role":"developer","tools":[namespace("mcp__hub"), builtin,
+            namespace("mcp__docs"), namespace("mcp__hub")]}}),
+            );
+            let mut start = parse_codex_start(&dir, name, rows);
+            if native {
+                assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "{name}");
+            }
+            start.apply_mcp_upload_policy(true);
+            let wire = serde_json::to_value(start).unwrap();
+            wire["start_mcp_servers"].as_array().unwrap().clone()
+        };
+    let exact = make_start("exact", 0, true, false, false);
+    let mut prior = exact.clone();
+    for row in &mut prior {
+        let tokens = row.as_object_mut().unwrap().remove("full_tokens");
+        match row["server"].as_str().unwrap() {
+            "mcp__hub" => assert_eq!(tokens, Some(json!(67))),
+            "mcp__docs" => assert_eq!(tokens, Some(json!(31))),
+            "mcp__late" => {
+                assert!(tokens.is_none());
+                assert_eq!(row["deferred_tokens"], 5);
+            }
+            name => panic!("unexpected row {name}"),
+        }
+    }
+    assert_eq!(prior.len(), 3);
+    for (case, rows) in [
+        ("mismatch", make_start("mismatch", 4, true, false, false)),
+        ("unknown", make_start("unknown", 0, true, true, false)),
+        (
+            "duplicate System",
+            make_start("duplicate-system", 0, true, false, true),
+        ),
+        (
+            "no native usage",
+            make_start("no-native", 0, false, false, false),
+        ),
+    ] {
+        assert!(
+            rows.iter().all(|row| row.get("full_tokens").is_none()),
+            "{case}"
+        );
+        if case != "no native usage" {
+            assert_eq!(
+                serde_json::to_vec(&rows).unwrap(),
+                serde_json::to_vec(&prior).unwrap(),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// [regress] An unvalidated description is considered for a sole MCP
+/// namespace. Its independently rendered count still has to reconcile with
+/// the meter within 3 tokens, and the wire carries the same `full_tokens`
+/// inside that band. Uncertainty in a builtin prevents the proof entirely.
+#[test]
+fn single_mcp_namespace_can_reconcile_a_multiline_description() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-single-mcp");
+    for (name, delta, builtin_unknown, split, expected) in [
+        ("exact", 0, false, false, Some(39)),
+        ("unbound-opening", 0, false, false, None),
+        ("off-by-four", 4, false, false, None),
+        ("banded-over", 3, false, false, Some(39)),
+        ("banded-under", -3, false, false, Some(39)),
+        ("unknown-builtin", 0, true, false, None),
+        ("split", 0, false, true, None),
+    ] {
+        let long_id = "x".repeat(1025);
+        let session = if name == "unbound-opening" {
+            long_id.as_str()
+        } else {
+            CODEX_SESSION
+        };
+        let mut rows = counted_codex_rows(session, "codex_exec");
+        let opening_tokens: u64 = [
+            "You are a coding agent.",
+            "<permissions>p</permissions>",
+            "fix the failing test",
+        ]
+        .into_iter()
+        .map(|text| crate::start_token_meter::count_for_test(text).unwrap())
+        .sum();
+        let namespace = |name, description| {
+            json!({"type":"namespace","name":name,"description":"Tools.",
+                "tools":[{"type":"function","name":"run","description":description}]})
+        };
+        let mut builtin = namespace("local", "Run.\nSecond line.");
+        if builtin_unknown {
+            builtin["tools"][0]["parameters"] = json!({"oneOf":[{"type":"string"}]});
+        }
+        let mut tools = vec![builtin, namespace("mcp__hub", "Run.\nSecond line.")];
+        if split {
+            tools.push(namespace("mcp__docs", "Run."));
+        }
+        // The multiline builtin section is 25 tokens, plus its 5-token frame.
+        let input = (opening_tokens + 8 + 32 + 30 + 39 + u64::from(split) * 31)
+            .checked_add_signed(delta)
+            .unwrap();
+        rows[7] = codex_native_usage(session, input, 0);
+        rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
+        rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
+        rows.insert(
+            2,
+            json!({"type":"response_item","payload":{"type":"additional_tools",
+            "role":"developer","tools":tools}}),
+        );
+        let mut start = parse_codex_start(&dir, name, rows);
+        assert_eq!(start.start_tokens_method, Some("o200k_base_v1"), "{name}");
+        start.apply_mcp_upload_policy(true);
+        let wire = serde_json::to_value(start).unwrap();
+        let roster = wire["start_mcp_servers"].as_array().unwrap();
+        let counts: Vec<_> = roster
+            .iter()
+            .filter_map(|row| row["full_tokens"].as_u64())
+            .collect();
+        assert_eq!(counts, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+/// [behaviour] Each Codex namespace row sends the tokens of its own line
+/// from the start's one count of the deferred block: a token across the
+/// line's end (`.\n`) is in the block's count and in no row's, a name with no
+/// line sends none, and a start sent without its token group sends none.
+#[test]
+fn codex_namespace_rows_send_their_line_tokens_from_the_block_count() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-row-tokens");
+    let block =
+        "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
+    let rows = |session: &str, originator: &str| {
+        let mut rows = counted_codex_rows(session, originator);
+        let opening = &mut rows[2]["payload"];
+        opening["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "input_text", "text": block}));
+        opening["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("tools.deferred_namespaces"));
+        rows[4]["payload"]["state"]["tools"] =
+            json!({"mcp__docs": "Read docs.", "mcp__mail": "", "mcp__world_only": ""});
+        rows
+    };
+    let servers = |start: Box<SnapshotSessionStart>| {
+        let mut start = *start;
+        start.apply_mcp_upload_policy(true);
+        serde_json::to_value(start).unwrap()["start_mcp_servers"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let row = |servers: &[Value], name: &str| {
+        servers
+            .iter()
+            .find(|row| row["server"] == name)
+            .unwrap()
+            .clone()
+    };
+    let counted = parse_codex_start(&dir, CODEX_SESSION, rows(CODEX_SESSION, "codex_exec"));
+    assert_eq!(counted.start_tokens_method, Some("o200k_base_v1"));
+    assert_eq!(counted.start_tokens_mcp_names, Some(25));
+    let sent = servers(counted);
+    assert_eq!(
+        row(&sent, "mcp__docs"),
+        json!({"server": "mcp__docs", "deferred_chars": 23, "deferred_tokens": 8})
+    );
+    assert_eq!(
+        row(&sent, "mcp__mail"),
+        json!({"server": "mcp__mail", "deferred_chars": 11, "deferred_tokens": 5})
+    );
+    assert_eq!(
+        row(&sent, "mcp__world_only"),
+        json!({"server": "mcp__world_only", "deferred_chars": 0})
+    );
+    let sum: u64 = sent
+        .iter()
+        .filter_map(|row| row["deferred_tokens"].as_u64())
+        .sum();
+    assert!(sum <= 25);
+    // A Desktop root with the same opening sends the same parts and row tokens.
+    let desktop = "019e253c-7777-7000-9000-cccccccccccc";
+    let desktop_start = parse_codex_start(&dir, desktop, rows(desktop, "Codex Desktop"));
+    assert_eq!(desktop_start.start_tokens_unavailable, None);
+    assert_eq!(desktop_start.start_tokens_method, Some("o200k_base_v1"));
+    assert_eq!(desktop_start.start_tokens_mcp_names, Some(25));
+    assert_eq!(servers(desktop_start), sent);
+    // A gated originator sends the same rows without tokens.
+    let gated = parse_codex_start(&dir, desktop, rows(desktop, "unknown"));
+    assert_eq!(gated.start_tokens_unavailable, Some("originator_gated"));
+    let sent = servers(gated);
+    assert_eq!(
+        row(&sent, "mcp__docs"),
+        json!({"server": "mcp__docs", "deferred_chars": 23})
+    );
+    assert!(sent.iter().all(|row| row.get("deferred_tokens").is_none()));
+}
+
+/// [behaviour] A counted Codex start whose tool section holds no MCP
+/// namespace sends the recorded-empty roster: the method beside an empty
+/// list, and no row tokens anywhere, beside its token group.
+#[test]
+fn a_counted_codex_start_without_servers_sends_an_empty_roster_and_no_row_tokens() {
+    let dir = crate::test_scratch::ScratchDir::new("session-start-codex-empty-roster-tokens");
+    let mut rows = counted_codex_rows(CODEX_SESSION, "codex_exec");
+    rows[4]["payload"]["state"]["tools"] = json!({"shell": "Run a command."});
+    let mut start = *parse_codex_start(&dir, CODEX_SESSION, rows);
+    assert_eq!(start.start_tokens_method, Some("o200k_base_v1"));
+    start.apply_mcp_upload_policy(true);
+    let sent = serde_json::to_value(&start).unwrap();
+    assert_eq!(sent["start_mcp_servers_method"], "mcp_servers_v1");
+    assert_eq!(sent["start_mcp_servers"], json!([]));
+    assert!(!sent.to_string().contains("deferred_tokens"), "{sent}");
+}
+
 #[test]
 fn astra_starts_count_when_the_originator_is_supported() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-astra");
     for (model, originator, reason) in [
         ("gpt-6.2-astra", "codex_exec", None),
         ("unlisted-model", "codex_exec", Some("model_not_supported")),
-        ("gpt-6.2-astra", "Codex Desktop", Some("originator_gated")),
+        ("gpt-6.2-astra", "Codex Desktop", None),
+        ("gpt-6.2-astra", "codex-tui", Some("originator_gated")),
     ] {
         let mut rows = counted_codex_rows(CODEX_SESSION, originator);
         rows[1]["payload"]["model"] = json!(model);

@@ -335,8 +335,8 @@ impl PipelineFixture {
             .iter()
             .map(|item| item.source_session_id.clone())
             .collect();
-        let (mut disposition, census_withheld, _) =
-            apply_claude_local_evidence_to_scan(&self.support, &mut scan, &mut index);
+        let (mut disposition, census_withheld) =
+            stored_proof::counted_evidence(&self.support, &mut scan, &mut index);
         if let Some(owner_session) = cycle.proven_owner_session {
             for item in scan
                 .snapshots
@@ -1571,7 +1571,12 @@ fn grown_listed_family(
 fn witnessed_listed_family_grows_held_never_smaller() {
     use crate::snapshots::sampled_scan::transition_fixture::{money_oracle, scan_money};
     let _source_manifests = SourceManifestTestGuard::new();
+    let _flags = stored_proof::isolate_for_test();
     let (_unwitnessed, _, _, control) = grown_listed_family("census-listed-grows-control", false);
+    assert_eq!(
+        stored_proof::diagnostic().unwrap()["message"],
+        "coverage=1 placements=0 holds=0"
+    );
     let cold = control
         .iter()
         .find(|page| page.parsed.contains(PIPELINE_HELD_SESSION))
@@ -1579,6 +1584,10 @@ fn witnessed_listed_family_grows_held_never_smaller() {
         .unwrap();
     let (_witnessed, baseline, prior, pages) =
         grown_listed_family("census-listed-grows-held", true);
+    assert!(stored_proof::diagnostic().unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .contains("holds=1"));
     assert!(
         cold.snapshots[PIPELINE_HELD_SESSION]["request_count"].as_u64()
             > prior.accepted[PIPELINE_HELD_SESSION].body["request_count"].as_u64(),

@@ -1166,8 +1166,9 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 assert!(differences.is_empty(), "{}", differences.join("\n"));
 
                 // The retry now carries admitted context posture. Only cache
-                // observations remain a pinned gap behind the strict money gate;
-                // every other field and every sibling must equal the cold body.
+                // observations and cache pause counts remain a pinned gap behind
+                // the strict money gate; every other field and every sibling
+                // must equal the cold body.
                 let (entity, _, _) = retried.as_ref().expect("refused entity retried");
                 assert_eq!(entity, ROOT);
                 let mut expected = cold.snapshots.clone();
@@ -1177,6 +1178,7 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 // fixture verifies the shrinking gap without hiding restored fields.
                 let omitted = [
                     "/cache_observations",
+                    "/cache_pause_counts",
                     "/compaction_count",
                     "/first_own_request_at",
                     "/first_turn_context_tokens",
@@ -1199,14 +1201,12 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 .collect::<Vec<_>>();
                 assert_eq!(
                     omitted,
-                    ["/cache_observations"],
+                    ["/cache_observations", "/cache_pause_counts"],
                     "remaining retry omissions"
                 );
-                assert!(body
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("cache_observations")
-                    .is_some());
+                for key in ["cache_observations", "cache_pause_counts"] {
+                    assert!(body.as_object_mut().unwrap().remove(key).is_some());
+                }
                 assert_eq!(expected, final_route.snapshots, "only the pinned omissions");
             } else {
                 money_oracle::assert_equivalent(&cold, &final_route);

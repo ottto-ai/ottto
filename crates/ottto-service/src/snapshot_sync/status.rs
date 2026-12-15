@@ -60,6 +60,7 @@ use super::MAX_SNAPSHOT_STATUS_WINDOW_DAYS;
 use super::SNAPSHOT_STATUS_SCHEMA_VERSION;
 use super::UNPROVEN_TERMINAL_ATTEMPT_COUNT;
 use crate::locked_state_dir::{replace_small_file_if_changed, SmallFileClass};
+use crate::snapshots::PerSource;
 
 /// Entity fingerprints already counted as a client-report poison loss.
 ///
@@ -168,6 +169,7 @@ pub(super) struct SyncCounts {
     pub(super) census_residue_archived_rollout_count: u64,
     pub(super) uploaded_count: u64,
     pub(super) sidecar_reads: Option<CodexScanDiagnostics>,
+    pub(super) scheduler_counts: crate::external_scheduler_attribution::SchedulerScanCounts,
 }
 
 /// How the loss a completed cycle discloses reads on its terminal receipt.
@@ -314,6 +316,7 @@ impl SyncCounts {
                 as u64,
             uploaded_count,
             sidecar_reads: scan_result.local_codex_diagnostics,
+            scheduler_counts: scan_result.scheduler_counts,
         }
     }
 
@@ -322,7 +325,7 @@ impl SyncCounts {
             "snapshot terminal_census source={source} census_complete={} scanned_files={} \
              uploaded={} unproven_terminal={} unproven_terminal_attempt_count={} superseded_terminal={} \
              ownership_incomplete_files={} zero_snapshot_usage_evidence_files={} \
-             dropped_usage_records={} cooldown_conflict_deferred={} terminal_contract_retry={} terminal_contract_retry_exhausted={}",
+             dropped_usage_records={} cooldown_conflict_deferred={}",
             self.census_complete,
             self.scanned_file_count,
             self.uploaded_count,
@@ -333,9 +336,14 @@ impl SyncCounts {
             self.zero_snapshot_usage_evidence_count,
             self.dropped_usage_record_count,
             self.cooldown_conflict_deferred,
-            crate::snapshots::terminal_contract_retry::local_count(),
-            crate::snapshots::terminal_contract_retry::exhausted_count(),
         );
+        let d = self.scheduler_counts;
+        line.push_str(&format!(
+            " sched_live_checks={} sched_print={} sched_print_ms={} sched_running={} sched_walk_procs={} \
+             sched_walk_paths_peak={} sched_walk_incomplete={} sched_live_ambiguous={} sched_live_ms={} sched_matched={}",
+            d.checks, d.print, d.print_micros / 1_000, d.running, d.walk_procs, d.walk_paths_peak, d.walk_incomplete,
+            d.ambiguous, d.live_micros / 1_000, d.matched,
+        ));
         if source == "codex" {
             line.push_str(&crate::snapshots::ownership_diagnostics::line(self.causes));
             if let Some(d) = self.sidecar_reads {
@@ -542,7 +550,8 @@ impl PermanentRefusalCounts {
 
 /// Last retained-refusal log line per source. A quiet cycle that re-discloses
 /// the same list does not log it again.
-static SOURCE_REFUSAL_LOGS: Mutex<[Option<RefusalLogLine>; 3]> = Mutex::new([None, None, None]);
+static SOURCE_REFUSAL_LOGS: Mutex<PerSource<Option<RefusalLogLine>>> =
+    Mutex::new([const { None }; SnapshotSource::COUNT]);
 
 /// Retained refusal counts, the authority-downgrade share of the dominated
 /// ones, and whether they were reported as settled residue.
@@ -692,13 +701,22 @@ pub(crate) fn backend_agent_status_rows(
         .collect()
 }
 
+pub(super) fn agent_status_upload_rows(
+    snapshots: &[AgentStatusSnapshot],
+) -> Vec<AgentStatusSnapshot> {
+    let mut rows = backend_agent_status_rows(snapshots);
+    // A retry may carry newer stored-proof bits. The bits only rise.
+    crate::local_resource_diagnostics::stored_proof::append_to_claude_rows(&mut rows);
+    rows
+}
+
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
 ) -> Result<usize> {
-    let backend_snapshots = backend_agent_status_rows(snapshots);
+    let backend_snapshots = agent_status_upload_rows(snapshots);
     if backend_snapshots.is_empty() {
         return Ok(0);
     }
@@ -722,7 +740,7 @@ pub(crate) fn snapshot_source_of_kind(kind: &SourceKind) -> SnapshotSource {
     }
 }
 
-pub(super) fn source_kind(source: SnapshotSource) -> SourceKind {
+pub(crate) fn source_kind(source: SnapshotSource) -> SourceKind {
     match source {
         SnapshotSource::Codex => SourceKind::Codex,
         SnapshotSource::ClaudeCode => SourceKind::ClaudeCode,
@@ -967,12 +985,25 @@ pub(super) struct TerminalReceiptPolicy {
     pub(super) census_residue_status_admitted: bool,
 }
 
+/// `catalog`: where the MCP tool-name catalog also sees this hint (the
+/// terminal receipt's fetch), so a closed gate it shows ends consent.
 pub(super) fn current_terminal_receipt_policy(
     client: &SnapshotApiClient,
     relay_token: &str,
     source: SnapshotSource,
+    catalog: Option<(&Path, &LocalDeviceBinding)>,
 ) -> Result<TerminalReceiptPolicy> {
+    let issued_at = std::time::SystemTime::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
+    if let Some((support_dir, device)) = catalog {
+        crate::mcp_inventory::tool_catalog::observe_hint(
+            support_dir,
+            source,
+            device,
+            &activity_hint,
+            issued_at,
+        );
+    }
     Ok(TerminalReceiptPolicy {
         receipt_window_days: validated_receipt_window_days(activity_hint.backfill_window_days)?,
         census_residue_status_admitted: activity_hint.census_residue_status_contract.as_deref()
@@ -985,7 +1016,7 @@ pub(super) fn current_receipt_window_days(
     relay_token: &str,
     source: SnapshotSource,
 ) -> Result<u64> {
-    Ok(current_terminal_receipt_policy(client, relay_token, source)?.receipt_window_days)
+    Ok(current_terminal_receipt_policy(client, relay_token, source, None)?.receipt_window_days)
 }
 
 pub(super) fn refresh_terminal_manifest(
@@ -1033,7 +1064,7 @@ pub(super) fn report_status_with_fresh_relay_token(
     let TerminalReceiptPolicy {
         receipt_window_days,
         census_residue_status_admitted,
-    } = current_terminal_receipt_policy(client, &relay_token, source)?;
+    } = current_terminal_receipt_policy(client, &relay_token, source, Some((support_dir, device)))?;
     let destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
     status.counts.backfill_window_days = receipt_window_days;
     if receipt_window_days == 0 {
@@ -1073,7 +1104,8 @@ pub(super) fn report_status_with_fresh_relay_token(
 }
 
 /// Last reported status log line per source slot.
-static SOURCE_STATUS_LOGS: Mutex<[Option<StatusLogLine>; 3]> = Mutex::new([None, None, None]);
+static SOURCE_STATUS_LOGS: Mutex<PerSource<Option<StatusLogLine>>> =
+    Mutex::new([const { None }; SnapshotSource::COUNT]);
 
 /// Enabled flag and closed error-code slug of one terminal status report.
 pub(super) type StatusLogLine = (bool, Option<String>);

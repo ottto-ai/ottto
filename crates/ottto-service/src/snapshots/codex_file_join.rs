@@ -1,6 +1,7 @@
 //! Local proof for joining physical Codex rollouts. Requested-tier selectors
 //! retain the existing reader's meaning; response ownership is a separate fact.
 use super::*;
+use crate::snapshots::discovery::traversal::fresh_probe::FreshProbeMemo;
 use crate::transcript_acquisition::FileStamp;
 
 mod custody;
@@ -375,9 +376,13 @@ pub(in crate::snapshots) struct HeaderCache {
     heap_bytes: usize,
     // Pending count, drained into the next active Codex inventory carrier.
     evictions: usize,
+    /// Settled Codex fresh-data probe answers: charged and pruned with the
+    /// header facts, guarded by their own route and head-write log.
+    pub(in crate::snapshots) fresh_probes: FreshProbeMemo,
 }
 impl HeaderCache {
     pub(in crate::snapshots) fn retain_roster(&mut self, paths: &VecDeque<PathBuf>) {
+        self.fresh_probes.retain_roster(paths);
         // Pending paths preserve the roster's complete-string sort order.
         let heap_bytes = &mut self.heap_bytes;
         let evictions = &mut self.evictions;
@@ -474,11 +479,12 @@ impl HeaderCache {
     ) -> Option<()> {
         crate::heap_layout_bound::tree_nodes::<String, CachedHeader>(self.entries.len(), c)?;
         crate::heap_layout_bound::HeapLayoutBound::heap_bound(&self.durable_route, c)?;
+        crate::heap_layout_bound::HeapLayoutBound::heap_bound(&self.fresh_probes, c)?;
         c.add(self.heap_bytes)
     }
 }
 crate::heap_layout_bound::fields!(CachedHeader; stamp, owner, created_unix_ms, read_bytes, durable);
-crate::heap_layout_bound::fields!(HeaderCache; entries, durable_route, heap_bytes, evictions);
+crate::heap_layout_bound::fields!(HeaderCache; entries, durable_route, heap_bytes, evictions, fresh_probes);
 
 /// One small secure header read per existing native scan step. No transcript
 /// or header Value is parked between steps.
@@ -758,7 +764,13 @@ impl HeaderInventory {
                     let changed = route.as_deref().map(|route| {
                         (
                             route,
-                            state_v2::take_head_writes(route, consumer).ok().flatten(),
+                            state_v2::take_head_writes(
+                                route,
+                                state_v2::HeadLogConsumer::Inventory,
+                                consumer,
+                            )
+                            .ok()
+                            .flatten(),
                         )
                     });
                     cache

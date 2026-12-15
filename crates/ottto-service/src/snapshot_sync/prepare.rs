@@ -2,6 +2,8 @@
 
 use super::anyhow;
 
+use super::cache_observations_negotiated;
+
 use super::claude_contract;
 
 use super::continuation;
@@ -78,6 +80,7 @@ use super::upload_context_resend;
 use super::SnapshotItem;
 use super::SnapshotQuarantineDisposition;
 use super::MAX_SNAPSHOT_RECONSTRUCTION_FAILURES;
+use crate::local_resource_diagnostics::stage_memory::{self, Gauge, Stage};
 
 // Pinned with the replay strings in `backfill.rs`: a compiled history revision never
 // triggers a re-read of existing history; new meaning ships forward via a rule epoch.
@@ -246,7 +249,7 @@ pub(super) fn note_claude_index_rebuild_for_destination(
     index_path: &Path,
     support_dir: &Path,
 ) {
-    if source == SnapshotSource::ClaudeCode
+    if source.claude_prepare().is_some()
         && loaded_fresh
         && claude_destination_history_here(
             backfill_state,
@@ -285,7 +288,7 @@ pub(super) fn note_claude_history_cutoff_for_cycle(
     backfill_state: &crate::backfill::BackfillState,
     entries_lost: bool,
 ) {
-    if source != SnapshotSource::ClaudeCode {
+    if source.claude_prepare().is_none() {
         return;
     }
     index.note_claude_history_cutoff(
@@ -325,7 +328,7 @@ pub(super) fn first_import_alone(
         )
     };
     importing(source)
-        && super::lane::SNAPSHOT_SOURCES
+        && SnapshotSource::ALL
             .into_iter()
             .filter(|other| *other != source && super::lane::source_granted(device, *other))
             .all(|other| !importing(other))
@@ -379,6 +382,8 @@ pub(super) struct SourcePreparation {
     pub(super) backfill_state: crate::backfill::BackfillState,
     pub(super) backfill_pending: bool,
     pub(super) scan: Option<crate::snapshots::OwnedSourceScan>,
+    /// The pass's state-v2 owner; finish consumes it, a dropped frame retires it.
+    pub(super) state_v2_pass: crate::snapshots::StateV2Pass,
 }
 
 #[allow(clippy::large_enum_variant, reason = "moves the owned context unboxed")]
@@ -393,7 +398,11 @@ pub(super) enum SourcePreparationStep {
 }
 
 impl SourcePreparation {
+    /// One collection step. Steps of different sources interleave on one
+    /// thread (the lane) and a continuation steps on its worker: each step's
+    /// events are tagged with its own source here, for every caller.
     pub(super) fn step(self) -> SourcePreparationStep {
+        let _route = crate::local_resource_diagnostics::stage_memory::route(self.source);
         let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(
             self.source == SnapshotSource::ClaudeCode,
         );
@@ -595,6 +604,11 @@ pub(super) fn prepare_sync_source(
     let diagnostics = crate::local_resource_diagnostics::claude_reread::Scope::begin(
         source == SnapshotSource::ClaudeCode,
     );
+    // Every source's prepare stages; `source_prepare` reports and closes it.
+    let stages = stage_memory::open(source);
+    // The pass's state-v2 owner: a returned frame carries it to finish; any
+    // other exit retires the pass here.
+    let state_v2_pass = crate::snapshots::StateV2Pass::own(source);
     let result = crate::local_resource_diagnostics::source_prepare(
         source.api_slug(),
         || {
@@ -621,6 +635,13 @@ pub(super) fn prepare_sync_source(
                 })
         },
     );
+    drop(stages);
+    let result = result.map(|preparation| {
+        preparation.map(|mut preparation| {
+            preparation.state_v2_pass = state_v2_pass;
+            preparation
+        })
+    });
     with_source_cadence_state(source, |cadence| {
         if let Some(pulse) = cadence.collection.as_mut() {
             pulse.prepare_outcome(result.as_ref().err());
@@ -660,6 +681,7 @@ pub(super) fn load_source_checkpoints(
     crate::snapshots::ScanIndexLoadOrigin,
     SnapshotUploadProgress,
 )> {
+    let hydrate = stage_memory::interval(Stage::Hydrate);
     let custody = crate::snapshots::state_v2_custody_published(index_path)?;
     if custody {
         // Begin once at preparation admission. Claim-only nested loads must
@@ -673,7 +695,9 @@ pub(super) fn load_source_checkpoints(
     let (index, origin) =
         ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
     crate::snapshots::state_v2_before_collection(&index)?;
+    drop(hydrate);
     // A fresh store may publish during this load: progress follows the index.
+    // The load measures its own `progress` stage.
     let progress = SnapshotUploadProgress::load_for_index(
         &index,
         index_path,
@@ -713,17 +737,26 @@ pub(super) fn prepare_sync_source_inner(
         );
         return Ok(None);
     }
+    let rpc_status = stage_memory::interval(Stage::RpcStatus);
     let mut scan_started_at = current_rfc3339();
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
+    let hint_issued_at = std::time::SystemTime::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
+    // The MCP tool-name catalog sees every pass's hint, before any early
+    // return: a closed gate or a local stop ends its consent within a pass.
+    crate::mcp_inventory::tool_catalog::observe_hint(
+        support_dir,
+        source,
+        device,
+        &activity_hint,
+        hint_issued_at,
+    );
     // Treat the activity hint as the only authority for the semantic evidence
     // window. Missing/malformed hints already fail JSON decoding; future
     // out-of-contract widths fail here before any scan or receipt can
     // manufacture a fallback policy. Zero is an explicit tombstone control.
     let receipt_window_days = validated_receipt_window_days(activity_hint.backfill_window_days)?;
-    let cache_observations_enabled = source != SnapshotSource::Pi
-        && activity_hint.session_cache_observations_contract.as_deref()
-            == Some("session_cache_observations:v1");
+    let cache_observations_enabled = cache_observations_negotiated(source, &activity_hint);
     // Contract 5 is always on: every Claude cycle captures markers and keeps
     // the Desktop census witness; the hint's identity token is never read.
     let request_identity_capture = crate::snapshots::claude_request_identity::captures(source);
@@ -868,6 +901,10 @@ pub(super) fn prepare_sync_source_inner(
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
+    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
+    if let Some(counts) = scan_agent_status_collection.codex_status_counts {
+        counts.record_stage_fields();
+    }
     let mut encoded_attribution_key = activity_hint.session_attribution_hmac_key.take();
     let attribution_context = SessionAttributionContext::from_activity_hint(
         source,
@@ -881,7 +918,8 @@ pub(super) fn prepare_sync_source_inner(
     if let Some(encoded_key) = encoded_attribution_key.as_mut() {
         encoded_key.zeroize();
     }
-    if source == SnapshotSource::ClaudeCode {
+    let mode = source.claude_prepare();
+    if mode.is_some() {
         // A key change is scrubbed where a stored reduction loads
         // (`tail_source::load`): every parse, cursor and count stays, so a
         // server hint never causes a re-read.
@@ -902,15 +940,15 @@ pub(super) fn prepare_sync_source_inner(
         cache_observations_enabled,
     );
     let base_upload_context = upload_context.clone();
-    let claude = source == SnapshotSource::ClaudeCode;
     // Context adoption invalidates stale pending pages on capability downgrade.
-    let upload_context = resumed_prefix_upload_context(upload_context, claude);
+    let upload_context = resumed_prefix_upload_context(upload_context, mode.is_some());
     let destination_index_path = snapshot_destination_scoped_index_path(
         &snapshot_index_path(support_dir, source),
         &upload_destination_namespace,
     );
     let index_path = snapshot_v3_index_path(&destination_index_path);
     let upload_progress_path = snapshot_upload_progress_path(&index_path);
+    drop(rpc_status);
     let (mut index, load_origin, mut upload_progress) = load_source_checkpoints(
         &index_path,
         &upload_progress_path,
@@ -918,6 +956,7 @@ pub(super) fn prepare_sync_source_inner(
         &upload_destination_namespace,
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
     )?;
+    let claims = stage_memory::interval(Stage::Claims);
     let first_census_end = crate::backfill::record_first_census(
         support_dir,
         source,
@@ -932,7 +971,7 @@ pub(super) fn prepare_sync_source_inner(
             scan_started_at = anchor;
         }
     }
-    if source == SnapshotSource::ClaudeCode {
+    if mode.is_some() {
         daemon.transcript_cache.bind_withheld(&mut index);
     }
     // Every save of this pass, the recovery's first, reconciles copy
@@ -947,7 +986,7 @@ pub(super) fn prepare_sync_source_inner(
     upload_progress.configure_ack_capacity(&index);
     // Absent, quarantined or undecodable: every file would come back new. The
     // load origin decides it; an empty saved index counts too.
-    let claude_index_loaded_fresh = load_origin.is_fresh(&index);
+    let index_loaded_fresh = load_origin.is_fresh(&index);
     if index_path.exists()
         && upload_progress.prune_pending_cache_head_orphans_from_loaded_index(&index)
     {
@@ -956,7 +995,7 @@ pub(super) fn prepare_sync_source_inner(
     // One serialization feeds both input digests: the traversal contract
     // (Claude) and the per-item proof's input record (every source).
     let policy_bytes = serde_json::to_vec(&upload_policy).expect("upload policy is serializable");
-    if claude {
+    if mode.is_some() {
         claude_contract::prepare_context(
             &policy_bytes,
             checkpoint_namespace.as_deref(),
@@ -965,16 +1004,16 @@ pub(super) fn prepare_sync_source_inner(
     }
     continuation::observe(source, &upload_context, upload_policy);
     activate_source_upload_context(source, upload_context, &mut index, &mut upload_progress);
-    index.set_copy_prefix_base_upload_context(claude.then_some(base_upload_context));
+    index.set_copy_prefix_base_upload_context(mode.map(|_| base_upload_context));
     index.note_upload_context_inputs(crate::snapshots::UploadContextInputs::new(
         &policy_bytes,
         checkpoint_namespace.as_deref(),
         cache_observations_enabled,
-        claude,
+        mode.is_some(),
     ));
     // Read before this cycle's replay claims a generation in the upload
     // ledger: only a generation an earlier cycle left there is evidence.
-    let prior_claude_history = (source == SnapshotSource::ClaudeCode).then(|| {
+    let prior_claude_history = mode.map(|_| {
         claude_prior_history(
             &backfill_state,
             &upload_destination_namespace,
@@ -985,7 +1024,7 @@ pub(super) fn prepare_sync_source_inner(
     });
     note_claude_index_rebuild_for_destination(
         source,
-        claude_index_loaded_fresh,
+        index_loaded_fresh,
         &backfill_state,
         &upload_destination_namespace,
         &upload_progress,
@@ -994,7 +1033,7 @@ pub(super) fn prepare_sync_source_inner(
     );
     crate::local_resource_diagnostics::change_reason::index_loaded(
         source.api_slug(),
-        claude_index_loaded_fresh,
+        index_loaded_fresh,
         prior_claude_history,
     );
     let replay_generation = cycle_replay_generation(source, &upload_destination_namespace);
@@ -1030,12 +1069,7 @@ pub(super) fn prepare_sync_source_inner(
     // Due exact refusal re-offers are reserved from the loaded, committed
     // index and saved below before any lease reaches the scan or uploader.
     let reoffer_now = reason_reoffer::now_unix_seconds();
-    let reoffer_scope = reason_reoffer::Scope {
-        index: &index,
-        now: reoffer_now,
-        window_start_unix_seconds: reoffer_now
-            .saturating_sub(receipt_window_days.saturating_mul(86_400)),
-    };
+    let reoffer_scope = reason_reoffer::Scope::for_window(&index, reoffer_now, receipt_window_days);
     if prepare_upload_progress_for_cycle_with_reoffer(
         &mut upload_progress,
         &index,
@@ -1049,7 +1083,7 @@ pub(super) fn prepare_sync_source_inner(
         upload_progress.save(&upload_progress_path)?;
     }
     let quarantine_retry_paths =
-        save_terminal_contract_claims_for_scan(&mut index, &upload_progress, &index_path)?;
+        save_quarantine_retries_for_scan(&mut index, &upload_progress, &index_path)?;
     index.refusal_exposure = upload_progress.refusal_exposure(current_unix_seconds());
     index.refusal_exposure.held_terminal_entities = index.snapshot_unproven_terminal_count();
     if !quarantine_retry_paths.is_empty() {
@@ -1069,56 +1103,50 @@ pub(super) fn prepare_sync_source_inner(
             source,
             prior_history,
             &backfill_state,
-            claude_index_loaded_fresh || replay_dropped_entries,
+            index_loaded_fresh || replay_dropped_entries,
         );
     }
     // The committed state, before the scan advances it. A partial commit needs
     // both: which entries this scan produced, and which ones the server was
     // already known to hold.
     index.activate_effective_upload_body_witness_revision(cycle_body_witness_revision(source));
-    if source == SnapshotSource::ClaudeCode {
-        index.adopt_effective_upload_body_witness_revision_monotonically();
-        index.load_claude_reemission_exclusions(support_dir);
-        crate::snapshots::claude_request_money::e2::apply_money_rules(&mut index);
-        // Observe the always-on contract BEFORE the committed baseline, so an
-        // unaccepted/shed page keeps it and its latch. It re-owes no history.
-        index.observe_claude_request_identity_contract(true);
+    if let Some(mode) = mode {
+        mode.apply_witness_rules(&mut index, support_dir);
     }
     let scan_window_days = scan_request_window_days(
         receipt_window_days,
         backfill_pending || admission_reoffer_pending,
     );
-    let copy_prefix_scope = if source == SnapshotSource::ClaudeCode {
-        match crate::snapshots::claude_copy_prefix_reread::prepare(
+    let copy_prefix_scope = mode.map_or_else(Vec::new, |mode| {
+        mode.copy_priority(
             &mut index,
             support_dir,
             &roots,
             &scan_started_at,
             scan_window_days,
-        ) {
-            Ok(paths) => paths,
-            Err(_) => {
-                eprintln!("local Claude copy-prefix re-read: request_refused=1");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
+        )
+    });
     // Before the scanner and its committed baseline: identity-503 custody
     // decides whether that cause still holds this walk unsettled.
     index.reconcile_isolated_503(&mut upload_progress.identity_503_pending);
+    drop(claims);
     crate::local_resource_diagnostics::index_clone_start(source.api_slug());
+    stage_memory::gauge(Gauge::IndexedFiles, index.files.len() as u64);
+    let index_clone = stage_memory::interval(Stage::IndexClone);
     let mut committed_index = index.clone();
+    drop(index_clone);
+    // Until the frame returns: scan construction, including the selector.
+    let _scan_setup = stage_memory::interval(Stage::ScanSetup);
     let reoffer_paths =
         index.activate_reason_reoffer_retries(upload_progress.active_reason_reoffers.clone());
-    let mut cooldowns = upload_progress.reason_reoffer_cooldowns(reoffer_now);
-    if backfill_pending {
-        cooldowns.retain(|_, cooldown| cooldown.input_change_only);
-    }
-    index.activate_reason_reoffer_cooldowns(cooldowns);
-    stale_owed::rearm_held_probe_once(source, &upload_progress, &mut index);
-    upload_progress.reselect_pending_cache_heads(&mut index, cache_observations_enabled);
+    arm_selection(
+        source,
+        &mut index,
+        &mut upload_progress,
+        reoffer_now,
+        backfill_pending,
+        cache_observations_enabled,
+    );
     let mut watcher_hints = crate::snapshot_watcher::take_pending_snapshot_paths(source);
     // Leased unchanged files join the same bounded, revalidated hint queue.
     watcher_hints.paths.extend(reoffer_paths);
@@ -1163,7 +1191,7 @@ pub(super) fn prepare_sync_source_inner(
         Some("backfill")
     } else if admission_reoffer_pending {
         Some("reoffer")
-    } else if claude_index_loaded_fresh {
+    } else if index_loaded_fresh {
         Some("fresh_index")
     } else if !copy_prefix_scope.is_empty() {
         Some("copy_prefix")
@@ -1188,14 +1216,14 @@ pub(super) fn prepare_sync_source_inner(
         }),
         now,
     );
-    let mut scan = crate::snapshots::OwnedSourceScan::new_with_recovery_priority(
+    let scan = crate::snapshots::OwnedSourceScan::new_with_recovery_priority(
         source,
         &roots,
         index,
         &scan_started_at,
         scan_window_days,
         MAX_BACKFILL_FILES_PER_SOURCE,
-        (source == SnapshotSource::ClaudeCode).then_some(support_dir),
+        mode.map(|_| support_dir),
         &watcher_hints.paths,
         watcher_hints.overflowed,
         &mut watcher_hints.list_all,
@@ -1210,15 +1238,15 @@ pub(super) fn prepare_sync_source_inner(
     // A walk already running keeps the request: the first pass after it lists.
     crate::snapshot_watcher::defer_listing(source, watcher_hints.list_all);
     scan.rehome_withheld_baseline(&mut committed_index)?;
-    if source == SnapshotSource::ClaudeCode {
-        scan = scan.with_line_observer("footprint", daemon.footprint_cwds.observer());
-    } else if source == SnapshotSource::Codex {
-        scan = scan.with_line_observer("codex_prelude", daemon.codex_preludes.observer(&roots));
-    }
+    let scan = if activity_hint.context_footprint_harvest_enabled {
+        scan.attach_prepare_observer(&daemon.footprint_cwds, &daemon.codex_preludes, &roots)
+    } else {
+        scan
+    };
     Ok(Some(SourcePreparation {
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),
-        claude_scan_roots: (source == SnapshotSource::ClaudeCode).then_some(roots),
+        claude_scan_roots: mode.map(|_| roots),
         account_witness,
         scan_started_at,
         activity_hint,
@@ -1236,6 +1264,7 @@ pub(super) fn prepare_sync_source_inner(
         backfill_state,
         backfill_pending,
         scan: Some(scan),
+        state_v2_pass: Default::default(),
     }))
 }
 
@@ -1355,15 +1384,15 @@ pub(super) fn capture_codex_recovery_evidence(
     adopted
 }
 
-/// Progress claims were saved by the caller. Mirror claims and current-again
-/// ordinary retries before source acquisition, then bind each retry to one file.
+/// The caller saves progress before this step. Mirror current-again retries
+/// and stale debt before source acquisition, then bind each retry to one file.
 /// Ordinary offered/queued retries stay due; source-held ones use ordinary backoff.
-pub(super) fn save_terminal_contract_claims_for_scan(
+pub(super) fn save_quarantine_retries_for_scan(
     index: &mut ScanIndex,
     progress: &SnapshotUploadProgress,
     index_path: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let mut changed = index.merge_terminal_contract_claims(&progress.quarantined_fingerprints);
+    let mut changed = false;
     for (fingerprint, record) in &progress.quarantined_fingerprints {
         let current_again = progress.active_quarantine_retries.contains(fingerprint)
             && index
@@ -1371,7 +1400,6 @@ pub(super) fn save_terminal_contract_claims_for_scan(
                 .any(|current| current == fingerprint)
             && !index.decode_holds_entity(fingerprint)
             && !progress.permanent_rejections.contains_key(fingerprint)
-            && record.contract_retry_claims.is_none()
             && record.disposition == SnapshotQuarantineDisposition::RetryPending
             && record.failed_reconstruction_count < MAX_SNAPSHOT_RECONSTRUCTION_FAILURES
             && index
@@ -1428,6 +1456,27 @@ pub(super) fn prepare_upload_progress_for_cycle(
         historical_replay_pending,
         None,
     )
+}
+
+/// Arm this pass's selection after the reason re-offer leases are installed:
+/// install the refusal cooldowns computed at `reoffer_now` (a historical replay
+/// keeps only the input-change ones), rearm the held stale probe once, and
+/// reselect pending cache heads. Shared by the ordinary and continuation prepares.
+pub(super) fn arm_selection(
+    source: SnapshotSource,
+    index: &mut ScanIndex,
+    progress: &mut SnapshotUploadProgress,
+    reoffer_now: u64,
+    backfill_pending: bool,
+    cache_observations_enabled: bool,
+) {
+    let mut cooldowns = progress.reason_reoffer_cooldowns(reoffer_now);
+    if backfill_pending {
+        cooldowns.retain(|_, cooldown| cooldown.input_change_only);
+    }
+    index.activate_reason_reoffer_cooldowns(cooldowns);
+    stale_owed::rearm_held_probe_once(source, progress, index);
+    progress.reselect_pending_cache_heads(index, cache_observations_enabled);
 }
 
 /// Ordinary and continuation prepares bind both runtime witnesses together,
@@ -1493,7 +1542,6 @@ pub(super) fn prepare_upload_progress_for_cycle_with_reoffer(
             .iter()
             .filter(|(fingerprint, record)| {
                 parsed.contains(fingerprint)
-                    || record.contract_retry_claims.is_some()
                     || record.disposition != SnapshotQuarantineDisposition::UnprovenTerminal
             })
             .map(|(fingerprint, record)| (fingerprint.clone(), record.clone()))

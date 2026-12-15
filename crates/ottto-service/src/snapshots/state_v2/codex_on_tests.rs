@@ -2,7 +2,7 @@
 //! A source the store serves adds a row here, never a second test body.
 use super::*;
 use crate::snapshots::scan_index_persistence::Source;
-use crate::snapshots::{LoadOrigin, SnapshotSource};
+use crate::snapshots::LoadOrigin;
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -145,7 +145,7 @@ fn previous_release_layout_reopens_and_saves_each_source() {
         let holds = published.decode_holds.clone();
         drop(published);
         super::runtime::cold_close_for_test(path).unwrap();
-        let load = || ScanIndex::load_inner(path, Some(source.snapshot())).unwrap();
+        let load = || ScanIndex::load_inner(path).unwrap();
         let ((reopened, origin), events) = crate::local_resource_diagnostics::capture(load);
         assert_eq!(origin, LoadOrigin::Loaded);
         assert_eq!(std::fs::read(path).unwrap(), stored_fence);
@@ -177,7 +177,7 @@ fn v2_reload_keeps_per_path_first_load_membership() {
     assert!(state_v2_growth_retention_active(&published));
     ScanIndex::default().note_first_index_load(path);
     for _ in 0..2 {
-        let (index, origin) = ScanIndex::load_inner(path, Some(SnapshotSource::Codex)).unwrap();
+        let (index, origin) = ScanIndex::load_inner(path).unwrap();
         assert!(matches!(origin, LoadOrigin::Loaded));
         assert!(state_v2_growth_retention_active(&index));
         assert!(

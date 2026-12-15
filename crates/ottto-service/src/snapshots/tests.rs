@@ -1,4 +1,5 @@
 mod job_template;
+mod source_registration;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }
@@ -1574,8 +1575,6 @@ fn scan_index_save_drops_only_a_syntactically_valid_corrupt_activity_witness() {
 fn quarantine_deadline_never_becomes_authoritative_after_clock_rollback() {
     let original_now = 1_000_000;
     let record = SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(SnapshotSource::Codex),
         retry_after_unix_seconds: original_now
             + SNAPSHOT_QUARANTINE_RETRY_SECONDS.saturating_mul(2),
@@ -2268,9 +2267,6 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
         quarantined_snapshot_fingerprints: BTreeMap::from([(
             fingerprint,
             SnapshotQuarantineRecord {
-                contract_retry_claims: None,
-                reconstruction_contract:
-                    crate::snapshots::terminal_contract_retry::current_contract(),
                 witness: stale_witness,
                 retry_after_unix_seconds: u64::MAX,
                 upload_body_witness: None,
@@ -2728,8 +2724,6 @@ fn due_quarantine_retry_is_not_suppressed_as_a_semantic_noop() {
     index.quarantined_snapshot_fingerprints.insert(
         fingerprint.clone(),
         SnapshotQuarantineRecord {
-            contract_retry_claims: None,
-            reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
             witness: snapshot_quarantine_witness(SnapshotSource::Pi),
             retry_after_unix_seconds: 0,
             upload_body_witness: None,
@@ -6786,6 +6780,8 @@ pub(super) fn sample_session_artifact_item() -> SnapshotItem {
         claude_usage_occurrences: BTreeMap::new(),
         request_contributions: Box::new([]),
         cache_observations: None,
+        cache_pause_counts: None,
+        claude_subagent_builtin: None,
         cache_observations_state: None,
         cache_base_head_etag: None,
         cache_conflict_answer: None,
@@ -7437,6 +7433,194 @@ fn claude_settings_defaults_read_model_settings_effort_for_saved_model() {
     }
 
     let _ = fs::remove_dir_all(root);
+}
+
+/// `/autocompact` saves a per-model window under `modelSettings`; the
+/// top-level `autoCompactWindow` covers every other model. Both resolve like
+/// effort: the highest file that answers wins.
+#[test]
+fn claude_settings_defaults_read_auto_compact_window_and_switch() {
+    let root = temp_dir("claude-settings-auto-compact");
+    let claude_dir = root.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create .claude");
+    let managed = root.join("managed-settings.json");
+    let paths = claude_settings_chain(&claude_dir, &managed);
+    let configured = |paths: &[(String, PathBuf)]| {
+        let ClaudeConfigDefaultsOutcome::Configured(defaults) = load_claude_defaults(paths) else {
+            panic!("expected configured Claude defaults");
+        };
+        defaults
+    };
+
+    // No auto-compact key: nothing is reported, so the app's default applies.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"model\": \"claude-opus-5-5\"}\n",
+    )
+    .expect("write settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert_eq!(defaults.auto_compact_enabled, None);
+    assert!(!defaults
+        .selector_sources
+        .keys()
+        .any(|key| key.starts_with("auto_compact")));
+
+    // A canonical key beats its alias spelling; `"auto"` and windows Claude
+    // Code rejects (under 100K, not a number) report nothing for the model.
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"modelSettings\": {\"claude-opus-5-5-20261001\": {\"autoCompactWindow\": 500000}, \"claude-opus-5-5\": {\"autoCompactWindow\": 400000}, \"claude-sonnet-5-5\": {\"autoCompactWindow\": \"auto\"}, \"claude-haiku-5-5\": {\"autoCompactWindow\": 50000}, \"claude-fable-5-2\": {\"autoCompactWindow\": \"big\"}}}\n",
+    )
+    .expect("write user settings");
+    fs::write(
+        claude_dir.join("settings.local.json"),
+        "{\"modelSettings\": {\"claude-sonnet-5\": {\"autoCompactWindow\": 600000}}}\n",
+    )
+    .expect("write local settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, Some(300_000));
+    assert_eq!(
+        defaults
+            .selector_context
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("300000")
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactWindow")
+    );
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([
+            ("claude-opus-5-5".to_string(), 400_000),
+            ("claude-sonnet-5".to_string(), 600_000),
+        ])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.settings.modelSettings,claude_code.settings_local.modelSettings")
+    );
+    assert_eq!(defaults.auto_compact_enabled, Some(false));
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_enabled")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactEnabled")
+    );
+
+    // A higher file's top-level window replaces every lower per-model window.
+    fs::write(
+        &managed,
+        "{\"autoCompactWindow\": 200000, \"autoCompactEnabled\": true}\n",
+    )
+    .expect("write managed settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, Some(200_000));
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.managed_settings.autoCompactWindow")
+    );
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([
+            ("claude-opus-5-5".to_string(), 200_000),
+            ("claude-sonnet-5".to_string(), 200_000),
+            ("claude-sonnet-5-5".to_string(), 200_000),
+        ])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.managed_settings.autoCompactWindow")
+    );
+    assert_eq!(defaults.auto_compact_enabled, Some(true));
+
+    // A higher file's `"auto"` beats a lower file's number for that model, so
+    // the model is left out rather than reported with the lower number.
+    fs::remove_file(&managed).expect("remove managed settings");
+    fs::write(
+        claude_dir.join("settings.json"),
+        "{\"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}, \"claude-sonnet-5\": {\"autoCompactWindow\": 300000}}}\n",
+    )
+    .expect("rewrite user settings");
+    fs::write(
+        claude_dir.join("settings.local.json"),
+        "{\"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": \"auto\"}}}\n",
+    )
+    .expect("rewrite local settings");
+    let defaults = configured(&paths);
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert_eq!(
+        defaults.auto_compact_tokens_by_model,
+        BTreeMap::from([("claude-sonnet-5".to_string(), 300_000)])
+    );
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens_by_model")
+            .map(String::as_str),
+        Some("claude_code.settings.modelSettings")
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn codex_config_defaults_read_auto_compact_limit_and_context_window() {
+    let defaults = parse_codex_config_defaults(
+        "model_auto_compact_token_limit = 200000\nmodel_context_window = 272000\n",
+    )
+    .expect("configured Codex defaults");
+    assert_eq!(defaults.auto_compact_tokens, Some(200_000));
+    for (field, value, source) in [
+        (
+            "auto_compact_tokens",
+            "200000",
+            "codex.config.model_auto_compact_token_limit",
+        ),
+        (
+            "model_context_window",
+            "272000",
+            "codex.config.model_context_window",
+        ),
+    ] {
+        assert_eq!(
+            defaults.selector_context.get(field).map(String::as_str),
+            Some(value)
+        );
+        assert_eq!(
+            defaults.selector_sources.get(field).map(String::as_str),
+            Some(source)
+        );
+    }
+
+    // Non-positive or non-integer limits read as unset, and a profile value is
+    // not read: only the top level is in scope.
+    for raw in [
+        "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = 0\n",
+        "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = -1\n",
+        "model = \"gpt-5.5\"\nmodel_auto_compact_token_limit = \"200000\"\n",
+        "model = \"gpt-5.5\"\nprofile = \"deep\"\n[profiles.deep]\nmodel_auto_compact_token_limit = 100000\n",
+    ] {
+        let defaults = parse_codex_config_defaults(raw).expect("configured Codex defaults");
+        assert_eq!(defaults.auto_compact_tokens, None, "{raw}");
+        assert!(!defaults.selector_context.contains_key("auto_compact_tokens"));
+    }
 }
 
 #[test]
@@ -13416,6 +13600,7 @@ fn desktop_spawn_entry_raw(
         spawned_from_desktop_session_id: spawned_from.map(str::to_string),
         spawned_from_unresolved: false,
         scheduled_task: false,
+        scheduled_task_id: None,
     }
 }
 
@@ -13679,8 +13864,9 @@ fn claude_desktop_spawned_session_emits_starting_session_lineage() {
 
 /// [behaviour] Who started a desktop session: a task an agent suggested and
 /// the person clicked (`spawnedFrom` without `sideSession`) carries no
-/// lineage, the app's own scheduled task states `provider_scheduled_task`,
-/// and a Remote Control session driven from the phone (`promptSource: sdk`,
+/// lineage, the app's own scheduled task states `provider_scheduled_task`
+/// and `claude_scheduled`, plus a keyed schedule id only under a key and one
+/// agreed task id (records that disagree give none), and a Remote Control session driven from the phone (`promptSource: sdk`,
 /// `clientPlatform: ios`) states only its desktop surface, never a headless
 /// mode or an origin.
 #[test]
@@ -13689,6 +13875,7 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
     let clicked = "da1dc804-1c50-4401-8c3c-0898b126772f";
     let clicked_false = "0b5c9f3e-6d3a-4e8b-9a52-2f0c8d4b7e11";
     let scheduled = "5f2a7c10-8e4b-4f6d-b3a9-1c2d3e4f5a6b";
+    let conflicted = "7c3e9a21-4b5d-4f8e-a6c2-3d4e5f6a7b8c";
     let remote = "05578284-3c1d-4e7a-9b2f-6a8d0e4c1f35";
     let remote_transcript = |session_id: &str| {
         format!(
@@ -13737,6 +13924,18 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
             remote,
             remote_transcript(remote),
         ),
+        (
+            "local_desktop-5.json",
+            format!("{{\"sessionId\":\"local_conflicted_a\",\"cliSessionId\":\"{conflicted}\",\"scheduledTaskId\":\"daily-review\",\"spawnedFrom\":null}}"),
+            conflicted,
+            claude_desktop_spawn_test_transcript(conflicted),
+        ),
+        (
+            "local_desktop-6.json",
+            format!("{{\"sessionId\":\"local_conflicted_b\",\"cliSessionId\":\"{conflicted}\",\"scheduledTaskId\":\"weekly-review\",\"spawnedFrom\":null}}"),
+            conflicted,
+            claude_desktop_spawn_test_transcript(conflicted),
+        ),
     ] {
         fs::write(store_dir.join(file), record).expect("write store file");
         fs::write(project.join(format!("{session}.jsonl")), transcript)
@@ -13748,15 +13947,29 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
         "no agent opened any of them"
     );
     assert!(metadata.scheduled_task(scheduled));
+    assert!(metadata.scheduled_task(conflicted));
     for session in [parent, clicked, clicked_false, remote] {
         assert!(!metadata.scheduled_task(session), "{session}");
     }
-    let facts = |session: &str| -> BTreeMap<String, (String, String, String)> {
-        parse_claude_code_jsonl_file_with_title_metadata(
+    let key = [11_u8; 32];
+    let encoded_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let keyed = crate::session_attribution::SessionAttributionContext::from_activity_hint(
+        SnapshotSource::ClaudeCode,
+        &home,
+        true,
+        Some(&encoded_key),
+        Some(crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION),
+    )
+    .expect("attribution context");
+    let keyed_facts = |session: &str,
+                       context: Option<&crate::session_attribution::SessionAttributionContext>|
+     -> BTreeMap<String, (String, String, String)> {
+        parse_claude_code_jsonl_file_with_title_metadata_and_attribution(
             &project.join(format!("{session}.jsonl")),
             "2026-11-23T08:20:00Z",
             "fp".to_string(),
             &metadata,
+            context,
         )
         .expect("parse")
         .into_iter()
@@ -13772,6 +13985,7 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
         })
         .collect()
     };
+    let facts = |session: &str| keyed_facts(session, None);
     // Clicked tasks and the Remote Control session: the desktop surface only,
     // so the backend reads them as started by the person.
     for session in [clicked, clicked_false, remote] {
@@ -13797,6 +14011,41 @@ fn claude_desktop_click_scheduled_task_and_remote_control_state_who_started_them
     );
     assert!(!scheduled_facts.contains_key("parent_session_ref"));
     assert!(!scheduled_facts.contains_key("execution_mode"));
+    // The scheduler kind needs no key; the schedule id needs a key and one
+    // agreed task id, and is the keyed HMAC of that id.
+    let schedule_id = |facts: &BTreeMap<String, (String, String, String)>| {
+        facts
+            .get("schedule_definition_id")
+            .map(|fact| fact.0.clone())
+    };
+    for (session, context, expected) in [
+        (scheduled, None, None),
+        (
+            scheduled,
+            Some(&keyed),
+            Some(
+                crate::session_attribution::opaque_hmac_id(
+                    &key,
+                    "claude_desktop_task",
+                    "daily-review",
+                )
+                .expect("keyed id"),
+            ),
+        ),
+        (conflicted, Some(&keyed), None),
+    ] {
+        let facts = keyed_facts(session, context);
+        assert_eq!(
+            facts["scheduler_kind"],
+            (
+                "claude_scheduled".to_string(),
+                "provider_artifact".to_string(),
+                "claude_desktop_task:v1".to_string()
+            ),
+            "{session}"
+        );
+        assert_eq!(schedule_id(&facts), expected, "{session}");
+    }
     // Only the scheduled session's sidecar fingerprint carries the marker.
     let mut unmarked = metadata.clone();
     unmarked.scheduled_tasks.clear();
@@ -16327,7 +16576,6 @@ fn parse_codex_test_with_metadata(path: &Path, metadata: &CodexTitleMetadata) ->
         "2026-08-02T09:00:00Z",
         "fp".to_string(),
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(metadata),
         None,
         None,
@@ -18045,7 +18293,6 @@ fn parse_parentless_created_thread(
         &clock.at(3_600_000),
         "fp".to_string(),
         SnapshotSource::Codex,
-        apply_codex_line,
         Some(&metadata),
         None,
         None,
@@ -19454,6 +19701,8 @@ fn v6_snapshot_batch_matches_backend_contract() {
         claude_usage_occurrences: BTreeMap::new(),
         request_contributions: Box::new([]),
         cache_observations: None,
+        cache_pause_counts: None,
+        claude_subagent_builtin: None,
         cache_observations_state: None,
         cache_base_head_etag: None,
         cache_conflict_answer: None,
@@ -21248,6 +21497,8 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
             claude_usage_occurrences: BTreeMap::new(),
             request_contributions: Box::new([]),
             cache_observations: None,
+            cache_pause_counts: None,
+            claude_subagent_builtin: None,
             cache_observations_state: None,
             cache_base_head_etag: None,
             cache_conflict_answer: None,
@@ -22219,8 +22470,6 @@ fn reason_reoffer_lease_reparses_unchanged_file_but_never_bypasses_a_family_hold
     index.quarantined_snapshot_fingerprints.insert(
         "old-entity".into(),
         SnapshotQuarantineRecord {
-            contract_retry_claims: None,
-            reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
             witness: snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
             retry_after_unix_seconds: 0,
             upload_body_witness: Some("old-body".into()),
@@ -22297,8 +22546,6 @@ fn reason_reoffer_cooldown_defers_only_the_retained_exact_body_retry() {
         .insert("refused-entity".into(), Some("2026-10-14T10:00:00Z".into()));
     // The newer conflict on the exact refused body, its timer due.
     let conflict = SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(SnapshotSource::ClaudeCode),
         retry_after_unix_seconds: 0,
         upload_body_witness: Some("refused-body".into()),

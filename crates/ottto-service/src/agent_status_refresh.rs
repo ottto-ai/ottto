@@ -6,6 +6,8 @@ use crate::agent_status::{
     CodexHomeBinding,
 };
 use crate::local_resource_diagnostics::StageWindow;
+use crate::snapshot_sync;
+use crate::snapshots::{PerSource, SnapshotSource};
 use crate::{LocalApiError, LocalDaemon};
 use ottto_protocol::SourceKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -23,7 +25,7 @@ const RESET_READ_MARGIN: Duration = Duration::from_secs(5);
 static OWNER: Mutex<Option<Arc<Owner>>> = Mutex::new(None);
 
 struct Owner {
-    lanes: [Arc<StatusLane>; 3],
+    lanes: PerSource<Arc<StatusLane>>,
 }
 
 /// All times are elapsed monotonic durations. A late tick performs one pass,
@@ -404,11 +406,7 @@ impl StatusLane {
     }
 }
 fn index(source: &SourceKind) -> usize {
-    match source {
-        SourceKind::Codex => 0,
-        SourceKind::ClaudeCode => 1,
-        SourceKind::Pi => 2,
-    }
+    snapshot_sync::snapshot_source_of_kind(source).slot()
 }
 
 pub fn start(daemon: LocalDaemon) -> anyhow::Result<()> {
@@ -432,11 +430,12 @@ fn start_with(
         return Ok(());
     }
     let owner = Arc::new(Owner {
-        lanes: [SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi]
+        lanes: SnapshotSource::ALL
+            .map(snapshot_sync::source_kind)
             .map(|source| Arc::new(StatusLane::for_source(&source))),
     });
     let mut workers = Vec::new();
-    for source in [SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi] {
+    for source in SnapshotSource::ALL.map(snapshot_sync::source_kind) {
         let lane = owner.lanes[index(&source)].clone();
         match spawn(lane, source) {
             Ok(worker) => workers.push(worker),
@@ -565,7 +564,8 @@ fn cached_from_owner(
     let Some(owner) = owner else {
         return Vec::new();
     };
-    [SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi]
+    SnapshotSource::ALL
+        .map(snapshot_sync::source_kind)
         .iter()
         .filter(|candidate| source.map_or(true, |source| source == *candidate))
         .filter_map(|source| owner.lanes[index(source)].cached())
@@ -777,6 +777,7 @@ mod tests {
             runtime_defaults: None,
         };
         AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![snapshot.clone()],
             source_health_snapshot: snapshot,
             codex_scan_homes: Vec::new(),

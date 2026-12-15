@@ -32,7 +32,10 @@ on:
       - scripts/test_previous_release_carry.py
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target }}
+  # One group per (target, previous) pair. A release cut dispatches one run
+  # per previous release; with only the target in the key, a third dispatch
+  # replaced the pending second one, so that carry never ran.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target }}-${{ inputs.previous }}
   cancel-in-progress: false
 
 permissions:

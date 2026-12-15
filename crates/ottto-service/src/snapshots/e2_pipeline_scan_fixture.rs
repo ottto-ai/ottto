@@ -273,6 +273,64 @@ pub(crate) fn publish_store_for_test(
     );
 }
 
+/// The quarantine record written by 0.1.272, with the old decoder's
+/// malformed scalar and container cases alongside its well-formed rows.
+pub(crate) fn released_quarantine_rows() -> (
+    BTreeMap<String, serde_json::Value>,
+    BTreeMap<String, serde_json::Value>,
+) {
+    use serde_json::json;
+
+    let mut released = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    let due = Some(1_795_000_000);
+    let future = Some(crate::scan_clock::utc_seconds() + SNAPSHOT_QUARANTINE_RETRY_SECONDS);
+    for (n, (version, claim, deadline)) in [
+        (json!(1), None, due),
+        (json!(1), None, future),
+        (json!(1), Some(json!(0)), due),
+        (json!(1), Some(json!(1)), due),
+        (json!(1), Some(json!(2)), due),
+        (json!(1), Some(json!(0)), None),
+        (json!(0), Some(json!(0)), None),
+        (json!(null), Some(json!(null)), due),
+        (json!("1"), Some(json!("1")), due),
+        (json!(-1), Some(json!(-1)), due),
+        (json!(65536), Some(json!(65536)), due),
+        (json!([1]), Some(json!([1])), due),
+        (json!({"version": 1}), Some(json!({"claim": 1})), due),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fingerprint = format!("{:064x}", n + 16);
+        let terminal = deadline.is_none();
+        let record = json!({
+            "witness": {
+                "contract": "snapshot_quarantine:v1",
+                "collector_version": "0.1.272",
+                "parser_version": "claude_code_jsonl:v40",
+                "scan_identity_version": "claude_code_jsonl:v30",
+                "snapshot_schema_version": 6,
+                "entity_ack_contract": "snapshot_entity_ack:v1",
+                "item_wire_byte_limit": 655360,
+            },
+            "retry_after_unix_seconds": deadline.unwrap_or_default(),
+            "upload_body_witness": "f".repeat(64),
+            "failed_reconstruction_count": if terminal { 4 } else { 3 },
+            "disposition": if terminal { "unproven_terminal" } else { "retry_pending" },
+        });
+        let mut old = record.clone();
+        old["reconstruction_contract"] = version;
+        if let Some(claim) = claim {
+            old["contract_retry_claims"] = claim;
+        }
+        released.insert(fingerprint.clone(), old);
+        expected.insert(fingerprint, record);
+    }
+    (released, expected)
+}
+
 /// Put an exact raw slot into synthetic native custody for hydration.
 pub(crate) fn attach_raw_for_test(index: &mut ScanIndex, field: &str, key: &str, raw: &str) {
     index.decode_holds.insert_fixture_raw(field, key, raw);
@@ -837,10 +895,21 @@ fn same_location(a: &Path, b: &Path) -> bool {
 
 /// Save and reload on this owner's native route; an unrouted seed is first
 /// attached to an empty store under the supplied fixture directory.
+/// `run` as `phase` of a resource pass the resource fixture observes.
+fn resource_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    let run = || super::resource_fixture::timed(phase, run);
+    #[cfg(not(unix))]
+    let _ = phase;
+    run()
+}
+
 pub(crate) fn save_reload_for_test(index: &mut ScanIndex, path: &Path) -> ScanIndex {
     let was_routed = route_of(index).is_some();
-    let route = save_owner_for_test(SnapshotSource::ClaudeCode, index, path);
-    let mut loaded = ScanIndex::load(&route).unwrap();
+    let route = resource_phase("finish", || {
+        save_owner_for_test(SnapshotSource::ClaudeCode, index, path)
+    });
+    let mut loaded = resource_phase("hydrate", || ScanIndex::load(&route).unwrap());
     if was_routed {
         carry_runtime(index, &mut loaded);
     }
@@ -1046,29 +1115,33 @@ impl E2ScanFixture {
             crate::snapshot_sync::effective_upload_body_witness_revision(source),
         );
         let (scope, _) = scan_binding(source);
-        let mut scan = OwnedSourceScan::new_with_recovery_priority(
-            source,
-            roots,
-            index,
-            &self.collection_time("2026-10-27T08:00:00Z"),
-            self.collection_window_days.unwrap_or(183),
-            limit,
-            Some(support),
-            hints,
-            false,
-            &mut ListingRequest::default(),
-            false,
-            &[],
-            sampled.then_some((self.cache.as_ref(), &scope)),
-            false,
-        );
+        let mut scan = resource_phase("select", || {
+            OwnedSourceScan::new_with_recovery_priority(
+                source,
+                roots,
+                index,
+                &self.collection_time("2026-10-27T08:00:00Z"),
+                self.collection_window_days.unwrap_or(183),
+                limit,
+                Some(support),
+                hints,
+                false,
+                &mut ListingRequest::default(),
+                false,
+                &[],
+                sampled.then_some((self.cache.as_ref(), &scope)),
+                false,
+            )
+        });
+        #[cfg(unix)]
+        super::resource_fixture::record_selected(scan.selected_flags.keys());
         if sampled {
             scan = scan.with_sampled_acquisition(self.cache.clone(), scope);
         }
         if let Some(versions) = self.versions.as_ref() {
             scan = scan.with_codex_versions(versions.clone());
         }
-        self.drive(scan, &BTreeMap::new())
+        resource_phase("step", || self.drive(scan, &BTreeMap::new()))
     }
 
     fn drive(
@@ -1426,13 +1499,7 @@ pub(in crate::snapshots) fn parse_ordinary_with_metadata(
 ) -> Result<Vec<SnapshotItem>> {
     let mut file = File::open(path)?;
     let opened = opened_object_identity(SnapshotSource::ClaudeCode, &mut file)?;
-    let mut parser = OwnedJsonlParser::new(
-        file,
-        path,
-        SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
-        None,
-    )?;
+    let mut parser = OwnedJsonlParser::open_plain(file, path, SnapshotSource::ClaudeCode, None)?;
     while !parser.step()? {}
     let index = ordinary_index(ScanIndex::default());
     parser

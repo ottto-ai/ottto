@@ -496,7 +496,14 @@ impl ScanIndex {
         scan_result.terminal_ownership_incomplete_file_count = scan_result
             .terminal_ownership_incomplete_file_count
             .saturating_add(terminal_entity_count);
-        self.claude_usage_authority_pending_count() > 0
+        let pending_count = self.claude_usage_authority_pending_count();
+        crate::local_resource_diagnostics::stored_proof::census(
+            (pending_count as u64)
+                .saturating_add(terminal_entity_count as u64)
+                .saturating_add(self.stored_proof_decode_hold_count() as u64),
+            self.claude_usage_family_witnesses.len(),
+        );
+        pending_count > 0
     }
 }
 

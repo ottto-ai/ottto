@@ -519,8 +519,8 @@ impl ApcFixture {
             .iter()
             .map(|item| item.source_session_id.clone())
             .collect();
-        let (mut disposition, _, _) =
-            apply_claude_local_evidence_to_scan(&self.support, &mut scan, &mut index);
+        let (mut disposition, _) =
+            stored_proof::counted_evidence(&self.support, &mut scan, &mut index);
         self.trace_stage(collected_at, "after_evidence", &index);
         self.stamp_owners(&mut scan);
         let deferred_accounts = index.bind_session_accounts_with_mixed(
@@ -1521,7 +1521,12 @@ fn crash_and_shed_before_settlement_keep_the_grant_unchanged() {
     let _source_manifests = SourceManifestTestGuard::new();
     let fixture = ApcFixture::new("claude-authority-proof-correction-shed", false);
     let (_, grant) = fixture.reach_grant();
+    let _flags = stored_proof::isolate_for_test();
     let pages = fixture.shed_until(grant.hour + 1, ApcUpload::Crash, None, &grant.owed);
+    assert!(stored_proof::diagnostic().unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .contains("placements=1"));
     assert_eq!(pages[0].upload, ApcUpload::Crash);
     let mut offered_owed = BTreeSet::new();
     let mut noop_drained = BTreeSet::new();

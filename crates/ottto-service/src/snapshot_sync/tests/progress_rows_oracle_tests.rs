@@ -1093,7 +1093,7 @@ fn progress_rows_own_graph_saves_never_reload_the_next_page() {
 /// Pre-publication progress cannot advance a JSON ledger or its pending ACK.
 #[test]
 fn unpublished_progress_holds_without_touching_legacy_ack_input() {
-    for (slot, source) in SOURCES.into_iter().enumerate() {
+    for source in SOURCES {
         let c = corpus(&format!("unpublished-progress-{}", source.api_slug()));
         let index_path = c.base.join("unpublished").join("index.json");
         std::fs::create_dir_all(index_path.parent().unwrap()).unwrap();
@@ -1125,9 +1125,11 @@ fn unpublished_progress_holds_without_touching_legacy_ack_input() {
                 Some(&v2::Hold::ReloadRequired)
             );
             crate::snapshots::scan_index_health::observe_failure(source, &error);
-            assert!(crate::snapshots::scan_index_health::observations()[2][slot]
-                .0
-                .is_some());
+            assert!(
+                crate::snapshots::scan_index_health::observations()[2][source.slot()]
+                    .0
+                    .is_some()
+            );
             assert_eq!(serde_json::to_vec(&progress).unwrap(), before);
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(std::fs::read(&ack_path).unwrap(), ack);
@@ -1263,6 +1265,67 @@ fn progress_rows_first_rows_are_pinned_byte_for_byte() {
                 namespace()
             )
         );
+    });
+}
+
+/// [format] The previous writer's refused bodies survive a native progress
+/// load and ordinary save with the two retired keys removed from storage.
+#[test]
+#[serial]
+fn progress_rows_drop_retired_quarantine_leaves_without_changing_custody() {
+    use crate::snapshots::e2_pipeline_scan_fixture::released_quarantine_rows;
+
+    with_e2(|| {
+        let (c, _) = native_corpus_in(corpus("progress-rows-old-quarantine"), SOURCE, &SESSIONS);
+        let (session, mut seeded, sessions) = published_with_rows(SOURCE, &c);
+        let path = session.path();
+        let identity = placement(SOURCE, &mut seeded, sessions.iter().cloned());
+        let mut expected_progress = without_generation(durable(&seeded));
+        drop(seeded);
+
+        let read_ledger = || {
+            crate::snapshot_sync::with_state_v2_progress_owner(path, None, |owner, _| {
+                crate::snapshots::read_progress_ledger(path, owner)
+            })
+            .unwrap()
+            .0
+            .unwrap()
+        };
+        let (released, expected) = released_quarantine_rows();
+        let mut expected_ledger = read_ledger();
+        expected_ledger["quarantined_fingerprints"]
+            .as_object_mut()
+            .unwrap()
+            .extend(expected);
+        expected_progress["quarantined_fingerprints"] =
+            expected_ledger["quarantined_fingerprints"].clone();
+
+        let (index, _) = load(SOURCE, path).unwrap();
+        v2::edit_progress_rows_for_test(path, &index, |_, _, ledger| {
+            ledger["quarantined_fingerprints"]
+                .as_object_mut()
+                .unwrap()
+                .extend(released);
+        });
+        drop(index);
+        v2::cold_close_for_test(path).unwrap();
+
+        let check = |progress: &mut SnapshotUploadProgress| {
+            assert_eq!(without_generation(durable(progress)), expected_progress);
+            assert_eq!(
+                placement(SOURCE, progress, sessions.iter().cloned()),
+                identity
+            );
+        };
+        let (_, mut progress) = load(SOURCE, path).unwrap();
+        check(&mut progress);
+        progress.save(&progress_path(path)).unwrap();
+        drop(progress);
+        v2::cold_close_for_test(path).unwrap();
+
+        let (_, mut reopened) = load(SOURCE, path).unwrap();
+        check(&mut reopened);
+        assert_eq!(read_ledger(), expected_ledger);
     });
 }
 
@@ -1841,9 +1904,6 @@ fn progress_rows_retired_reoffer_token_hydrates_as_done_beside_its_sibling() {
             scope_index.quarantined_snapshot_fingerprints.insert(
                 fingerprint.clone(),
                 SnapshotQuarantineRecord {
-                    contract_retry_claims: None,
-                    reconstruction_contract:
-                        crate::snapshots::terminal_contract_retry::current_contract(),
                     witness: snapshot_quarantine_witness(SOURCE),
                     retry_after_unix_seconds: 0,
                     upload_body_witness: Some(body),

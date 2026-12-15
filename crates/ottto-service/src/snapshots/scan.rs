@@ -3,8 +3,6 @@
 //! gates and listing/retry limits.
 
 pub(super) mod accumulator;
-#[cfg(unix)]
-pub(crate) mod durable_sources;
 pub(super) mod entry;
 pub(super) mod identity;
 pub(super) mod json_fields;

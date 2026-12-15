@@ -29,15 +29,14 @@
 //! Bad state is quarantined and counted. On a later run its files restart
 //! at their current ends; no prior generation or transcript history is replayed.
 //!
-//! Every wake (even when no run is due) records the linked worktrees of each
-//! repository scope, read from the shared git folder without starting git,
+//! Every wake (even when no run is due) uses the saved harvest setting before
+//! reading the linked worktrees of each repository scope from its shared git folder,
 //! so a session whose worktree is removed before the next run still counts
 //! in its repository.
 
 use super::super::discovery::transcript_copy_key;
 use super::super::harvest::{
     agent_source_label, destination_identity, local_harvest_disabled, org_disabled_marker_path,
-    read_marker, write_marker,
 };
 use super::aggregate::{day_of, Aggregate, Day, StoredContribution, Window};
 use super::checkpoint::{
@@ -66,7 +65,7 @@ use crate::composition_kinds::GitRootCache;
 use crate::local_resource_diagnostics::StageWindow;
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::FootprintRules;
+use crate::upload_policy::{harvest_allowed, saved_harvest_setting, FootprintRules};
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -129,7 +128,7 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     };
     // After the worker exited, so its scopes have committed (or it died).
     let health = post_run_health(WorkerCounts { timeouts, failures });
-    eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={}", health.sent, health.failed);
+    eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={} health_refused={}", health.sent, health.failed, health.refused);
     *worktrees = result?;
     Ok(())
 }
@@ -150,8 +149,8 @@ fn post_run_health(worker: WorkerCounts) -> PostCounts {
                 crate::snapshot_sync::safe_error(&error)
             );
             return PostCounts {
-                sent: 0,
                 failed: record.entries.len() as u64,
+                ..PostCounts::default()
             };
         }
     };
@@ -424,6 +423,9 @@ pub(super) fn lock_state(dir: &Path) -> std::io::Result<Option<File>> {
 /// collector.
 #[doc(hidden)]
 pub fn run_context_composition_worker() -> Result<()> {
+    // The MCP tool-name catalog belongs to the daemon: this process never
+    // reads its hint fields or writes its record.
+    crate::mcp_inventory::tool_catalog::off_in_this_process();
     set_utility_qos();
     let support_dir = ottto_core::default_support_dir();
     let Some(_lease) = lock_state(&state_dir(&support_dir))? else {
@@ -456,22 +458,34 @@ fn set_utility_qos() {
     }
 }
 
-/// CPU time of the calling thread, in microseconds.
+/// CPU time (user+system) of the calling thread, in microseconds: one clock read.
+/// `None` where unsupported, on error, or for an out-of-range value.
 pub(crate) fn thread_cpu_micros() -> Option<u64> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let mut spec = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: clock_gettime writes the struct it is given.
-        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut spec) } != 0 {
+        let mut spec = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: clock_gettime initializes the struct on success.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, spec.as_mut_ptr()) } != 0 {
             return None;
         }
-        Some(spec.tv_sec as u64 * 1_000_000 + spec.tv_nsec as u64 / 1_000)
+        // SAFETY: the call above succeeded.
+        let spec = unsafe { spec.assume_init() };
+        timespec_micros(spec.tv_sec, spec.tv_nsec)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     None
+}
+
+/// Whole microseconds of a clock reading; `None` for a negative or out-of-range part.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn timespec_micros(secs: libc::time_t, nanos: libc::c_long) -> Option<u64> {
+    let nanos = u64::try_from(nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)?;
+    u64::try_from(secs)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(nanos / 1_000)
 }
 
 /// The run slot of a moment: 8-hour UTC slots counted from the epoch.
@@ -508,10 +522,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let Some(mut record) = begin_run(&dir, now)? else {
-        map_worktrees(&dir, today, worktrees);
-        return Ok(());
-    };
+    let record = begin_run(&dir, now)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -523,10 +534,14 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let api_base_url = crate::snapshot_sync::snapshot_api_base_url()?;
     let enabled = crate::snapshot_sync::enabled_snapshot_sources(&device);
     let destination = destination_identity(&device, &machine_id, &api_base_url);
+    let Some(mut record) = record else {
+        map_worktrees(support_dir, &destination, &enabled, today, worktrees);
+        return Ok(());
+    };
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
     let mut health = begin_run_health(support_dir, &dir, &destination, &enabled, now);
-    map_worktrees(&dir, today, worktrees);
+    map_worktrees(support_dir, &destination, &enabled, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
     if current_device != device {
         return Err(anyhow!("relay device binding changed during setup"));
@@ -578,27 +593,19 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .issue_relay_token(&device, &device_secret, snapshot_source)
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
-        let mut fetched = None;
-        if let Some(token) = relay_token.as_deref() {
-            match crate::snapshot_sync::small_source_upload(snapshot_source, || {
+        let fetched = relay_token.as_deref().and_then(|token| {
+            crate::snapshot_sync::small_source_upload(snapshot_source, || {
                 client.get_activity_hint(token)
-            }) {
-                Ok(hint) if !hint.context_footprint_harvest_enabled => {
-                    write_marker(&marker, &destination);
-                    health.remove(agent_source_label(snapshot_source));
-                    continue;
-                }
-                Ok(hint) => {
-                    let _ = fs::remove_file(&marker);
-                    fetched = Some(hint);
-                }
-                Err(_) if read_marker(&marker).as_deref() == Some(destination.as_str()) => {
-                    health.remove(agent_source_label(snapshot_source));
-                    continue;
-                }
-                Err(_) => {}
-            }
-        } else if read_marker(&marker).as_deref() == Some(destination.as_str()) {
+            })
+            .ok()
+        });
+        if !harvest_allowed(
+            &marker,
+            &destination,
+            fetched
+                .as_ref()
+                .map(|hint| hint.context_footprint_harvest_enabled),
+        ) {
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
@@ -651,8 +658,8 @@ pub(super) fn begin_run_health(
     let mut entries = Vec::new();
     for (source, _) in source_order(run_slot(now.unix_timestamp())) {
         if enabled.contains(&source)
-            && read_marker(&org_disabled_marker_path(support_dir, source)).as_deref()
-                != Some(destination)
+            && saved_harvest_setting(&org_disabled_marker_path(support_dir, source), destination)
+                != Some(false)
         {
             entries.push(HealthEntry::started(agent_source_label(source), now));
         }
@@ -832,10 +839,26 @@ fn index_witness(path: &Path) -> Option<(u64, Stamp)> {
 
 /// Record every linked worktree of each live repository scope in the pins'
 /// folder map. Returns the folders added.
-pub(super) fn map_worktrees(state_dir: &Path, today: Day, cache: &mut WorktreeCache) -> u64 {
+pub(super) fn map_worktrees(
+    support_dir: &Path,
+    destination: &str,
+    enabled: &[SnapshotSource],
+    today: Day,
+    cache: &mut WorktreeCache,
+) -> u64 {
+    let dir = state_dir(support_dir);
     let mut added = 0;
-    for source in [Source::Claude, Source::Codex] {
-        let path = index_path(state_dir, source);
+    for (snapshot_source, source) in source_order(0) {
+        if !enabled.contains(&snapshot_source)
+            || !harvest_allowed(
+                &org_disabled_marker_path(support_dir, snapshot_source),
+                destination,
+                None,
+            )
+        {
+            continue;
+        }
+        let path = index_path(&dir, source);
         let Some(witness) = index_witness(&path) else {
             cache.seen.remove(&source);
             continue;
@@ -2741,6 +2764,32 @@ fn upload_other_scopes(
 pub(super) mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
+
+    /// [regress] Valid clock readings convert exactly as before the range checks;
+    /// negative, out-of-range and overflowing readings are `None`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn thread_clock_conversion_is_unchanged_for_valid_readings() {
+        let valid = [
+            (0, 0),
+            (0, 999),
+            (0, 1_000),
+            (1, 999_999_999),
+            (12_345, 678_901_234),
+            (i64::MAX / 1_000_000, 999_999_999),
+        ];
+        for (secs, nanos) in valid {
+            let before = secs as u64 * 1_000_000 + nanos as u64 / 1_000;
+            assert_eq!(
+                super::timespec_micros(secs, nanos),
+                Some(before),
+                "{secs}.{nanos}"
+            );
+        }
+        for (secs, nanos) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i64::MAX, 0)] {
+            assert_eq!(super::timespec_micros(secs, nanos), None, "{secs}.{nanos}");
+        }
+    }
 
     fn composition_reply(body: &'static str) -> (super::super::upload::UploadResult, bool) {
         use super::super::{

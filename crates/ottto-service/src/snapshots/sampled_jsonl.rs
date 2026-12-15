@@ -125,25 +125,22 @@ impl OwnedJsonlParser {
             self.reader.reader.buffer().is_empty() && !self.reader.finished,
             "acquisition must begin before native parsing"
         );
+        #[cfg(unix)]
         let reusable = old.as_deref().map_or(true, |old| {
             // Capture is a function of the source (contract 5 always on,
             // `claude_request_identity::captures`), so the same source keeps
             // the capture mode its markers were built in.
             old.state.accumulator.source == self.source
-            // A retained reduction continues only under the counting rule
-            // this parse's own evidence selects. Both unset while inactive.
-            && sources::codex::counting::version::reusable(
-                &old.state.accumulator,
-                &self.accumulator,
-            )
-            && (self.source != SnapshotSource::Codex
-                || old
-                    .state
-                    .accumulator
-                    .codex_observed_priority_turns
-                    .as_ref()
-                    .is_some_and(sampled_scan::codex_cursor::priority_decisions_hold))
+                && tail_source::reuse_compatible(
+                    self.source,
+                    &old.state.accumulator,
+                    &self.accumulator,
+                )
+                .is_ok()
         });
+        // No retained reduction is reused off Unix.
+        #[cfg(not(unix))]
+        let reusable = old.is_none();
         if !reusable {
             old = None;
         }

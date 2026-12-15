@@ -2162,11 +2162,10 @@ fn first_page_shed_checkpoint_refuses_only_a_concurrent_progress_writer() {
         // An earlier pass saved this exact ACK before its index settled.
         f.upload(&mut progress, std::slice::from_ref(&acked), exact_ack)
             .unwrap();
-        // This pass adopts an index-only contract-1 quarantine record in
+        // This pass adopts an index-only quarantine record in
         // memory and reports no change, so nothing saves it.
         let merged = "e".repeat(64);
-        let mut record = crate::snapshots::snapshot_quarantine_record(SnapshotSource::ClaudeCode);
-        record.reconstruction_contract = 1;
+        let record = crate::snapshots::snapshot_quarantine_record(SnapshotSource::ClaudeCode);
         assert!(!progress.prepare_quarantine_retries(&BTreeMap::from([(merged.clone(), record)])));
         assert!(progress.quarantined_fingerprints.contains_key(&merged));
         let stopped = f.upload(&mut progress, std::slice::from_ref(&owed), |_| {

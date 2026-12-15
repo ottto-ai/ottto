@@ -195,10 +195,7 @@ fn trusted_companion_pid(pid: u32) -> bool {
         return false;
     };
 
-    if !trusted_companion_paths()
-        .iter()
-        .any(|trusted_path| same_path(trusted_path, &path))
-    {
+    if !trusted_companion_location(&path) {
         return false;
     }
 
@@ -258,6 +255,13 @@ fn log_companion_code_requirement_denial(path: &Path, reason: &str) {
 #[cfg(not(target_os = "macos"))]
 fn trusted_companion_pid(_pid: u32) -> bool {
     false
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn trusted_companion_location(path: &Path) -> bool {
+    trusted_companion_paths()
+        .iter()
+        .any(|expected| same_path(expected, path))
 }
 
 #[cfg(target_os = "macos")]

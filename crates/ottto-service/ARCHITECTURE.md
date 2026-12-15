@@ -293,12 +293,32 @@ the saved ACK head etag; an owed conflict challenge replaces that base in the
 semantic envelope after the ordinary evidence chunk rebuilds the telemetry body.
 Normal source requests retain their existing batch classes and ACK contracts.
 
+**Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
+optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
+time the item is built, from the requests the cache detector already reads, less those the money
+fold does not count (a set-aside copy or zero usage); each request is keyed by its money hour,
+model and context bucket. A cell sums the requests and tokens of one hour, model, context bucket,
+cache lifetime (from the request's own cache writes, carried forward when it wrote none, unknown
+before the first write or when it wrote both buckets), pause since the previous counted request
+(first, under 5 minutes, 5 to 60 minutes, over 60 minutes), outcome (warm, rebuilt, or other by
+the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
+previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
+Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+travels with the session's next upload that changes usage. Coverage is complete or partial, never
+silent, and the schema version changes with any counting rule.
+
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
-unchanged. Owed entities never grant an automatic rebuild or re-offer. Retries
-use retained bodies; transcripts are read again only for changed input. Unknown
-non-permanent reasons hold their entity without invalidating sibling ACKs.
-Eligible superseded quarantines that become current again resume their remaining ordinary retry budget, saved before source acquisition.
+unchanged. Owed entities never grant an automatic rebuild or re-offer. For
+stale-body debt, retries use retained bodies and the scanner reads transcripts
+again only when the input changes. Unknown non-permanent reasons hold their
+entity without invalidating sibling ACKs.
+Ordinary quarantine retries use the saved failure count, deadline and witness.
+Eligible superseded quarantines that become current again resume their remaining
+retry budget. Preparation saves progress before leasing an indexed owning file,
+and an exact ACK in progress supersedes older index retry debt.
+Older quarantine records open with their refusal evidence intact. An ordinary
+save omits the retired reconstruction version and acquisition budget.
 
 **Refusal custody.** A fresh permanent `accepted_log_stale_older_upload` refusal
 follows the existing dominated, terminal residue path and never becomes an
@@ -343,7 +363,49 @@ Desktop metadata cache.
 The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
-when Readable labels is off. Under item-size pressure an oversize item
+when Readable labels is off. The method and the list travel together. An empty
+list is sent only when request 1 was measured with no MCP tool names or
+instructions, the roster saw a tool list (the measured request shape for Claude
+Code, a world-state tool section for Codex), never overflowed, and has no row.
+Otherwise an empty roster sends neither key. Item-size shedding drops the empty
+pair like any roster. Two cases still read as empty because the roster fact
+keeps no bit for them: a Codex tool section first seen after the opening, and a
+Claude MCP tool sent only as a deferred entry of the request shape with no
+deferred-tools text, tool addition or attachment. Claude Code's full tool
+rows can also come from a matching request-1 shape when every tail blob is
+present, none is an assistant message, and the request has no base. Images
+and documents still leave the request's size breakdown unknown. In that
+case, instruction sizes come only from attachments, and only servers with
+observed full definitions carry full counts and sizes. A Codex row also carries
+`deferred_tokens`: the tokens of the start's one count of its request-1
+deferred block that lie wholly inside the row's namespace line (the line
+`deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token
+across a line edge is in no row. A Codex full row can also carry
+`full_tokens` when the rendered request-1 tools, metered text parts and
+framing reconcile with the paired input usage to within 3 tokens. One
+built-in Codex tool description meters a few tokens off its logged text,
+partly on the provider side. The MCP namespace counts matched the meter on
+every checked start but one, which the band still refuses. The band bounds
+the whole-request gap, not each server: an MCP-side error offset by an
+opposite built-in miss can leave one server more than 3 tokens off (an MCP
+error of -7 with a built-in miss of +4 passes at -3). No wrong count was
+observed among accepted openings. The renderer keeps the transcript's
+property order and adds five tokens to the first MCP namespace in list order.
+A split across several MCP namespaces requires calibrated schema forms in
+every namespace. A sole MCP namespace can try a
+rendering outside those forms. Its count must still reconcile, and each
+builtin section must use calibrated forms. The row and grouped counts must
+fit the receiver's signed integer range. The whole-input proof still requires
+both usage halves. An eligible opening's v4 roster carries its input message
+count from the header across Tail and restart, and its provisional tool counts
+once the tool list is counted. Contradictory repeated opening metadata clears
+that evidence. A v3 roster carries proved counts after the seal. Both versions
+require a binding to the matching restored opening.
+Local source-pass diagnostics count unavailable renderings, exact matches,
+matches inside the band, drift beyond it and restored binding mismatches
+without logging tool definitions. A Full re-read whose meter fails and that
+re-sends the stored group sends no row tokens: they come only from a count of
+the block on that read. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
@@ -357,10 +419,33 @@ no MCP servers. They keep its checkpoint and facts as stored and update only
 its upload-debt record, as for any held file. After upgrading again, a held
 file continues from its checkpoint and collects what was deferred.
 
+The MCP tool-name catalog (`mcp_inventory/tool_catalog.rs`) runs in the 6-hour
+inventory job. Under a permit from one owner (fresh hint with its contract,
+Readable labels, MCP harvesting, local uploads; Claude source on, kill switch
+absent) it reads each new Claude transcript's opening once, from byte 0 to the
+first response, through the scan's parser into a fresh accumulator
+(`snapshots/session_start/catalog_replay.rs`). A thread-local sink in the roster
+captures the names behind each row's `deferred_count`/`deferred_chars` during
+that read only. Consent and the cursor live in memory for one daemon run: the
+run's first On hint starts consent, any Off hint, gate refusal or local stop
+ends it. The cursor is the file birth: a tick lists files born in
+`[cursor, now - 10 min)`, moves the cursor to the end, then reads them, so no
+file is read twice except for one pass after a server epoch change in the same
+run. Lists not yet settled stay in memory; the record on disk holds the
+destination hash, the epoch and the accepted and refused list hashes only. Only
+the daemon owns the catalog: worker processes (context composition) turn it off
+for themselves and never observe a hint or write the record. Each POST's last
+permit check and the POST hold one dispatch lock that every local stop waits
+on; logout, forget and account change hold permits off until the new
+credentials are in.
+
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
 unfamiliar model index in an open start fact as unsupported.
+The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
+a logged System copy. Tested `codex_exec` versions may fall back to the
+System text in session metadata.
 
 ## Codex sidecar facts
 
@@ -539,10 +624,39 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   label and prelude) among them: no transcript byte is
   read back for content. Corrupt saved state triggers a counted Full. A newer head
   format or unknown session-fact kind or version holds the file. This build decodes the
-  MCP start-server roster as fact kind 6 version 1. The Codex prelude fact is v1, or v2 (v1 followed by one length-prefixed
-  extension). This build writes v2 for every start it reads from its first owned header:
+  MCP start-server roster as fact kind 6 version 1, or version 2: version 1 followed by one
+  varint per row holding its Codex `deferred_tokens` (0 none, else tokens + 1), written only
+  while a row holds them (an open Codex start whose deferred block was counted, or one sealed
+  with its token group; a start sealed with a reason drops them). Rollback floor for version 2:
+  0.1.279 (the first build that writes and reads it); an older build holds a file whose roster fact is
+  version 2 like any newer fact, and continues from its checkpoint after upgrading again.
+  Version 3 adds the proof flag, a 32-byte binding to the sealed opening, and one
+  full-token varint per row after the base roster and deferred-token slots. A
+  missing or mismatched opening drops the full-token counts after all fact
+  pages load. Malformed proof flags and full-token slots are corrupt.
+  V1 and v2 contain no full-token proof. A reader that supports only v1 and v2
+  holds v3 or v4 files through the same future-fact path when it checks
+  their tags. In 0.1.281 this covers singletons, first group members and
+  independent members. A v3 or v4 first member of a continuous Codex group
+  makes group boot return unavailable, so the census can stay pending until
+  re-upgrade. A future fact on a later continuous member alone does not hold
+  the group.
+  Version 4 uses the same slots with message and rendered tool-token totals
+  in place of the proof flag. Zero tool tokens and empty full slots mark an
+  eligible opening before the list. The binding covers the session identity,
+  open block and metadata witnesses, and the tool-list digest once counted.
+  A mismatch drops the provisional evidence. A proven seal replaces it with
+  v3, and an unproven seal drops it. V4 adds at most 3,892 bytes to the base
+  roster. The counted prelude extension adds 32 payload bytes and at most
+  33 encoded bytes including the length prefix. Rollback floor for v3 and v4:
+  0.1.282. Don't downgrade below 0.1.282. The Codex prelude fact is v1, or v2
+  (v1 followed by one length-prefixed extension). This build writes v2 for every start it reads from its first owned header:
   layout 1 holds its token state, open (`0,0,0`) or sealed (`1,1,1` with the request-1
   breakdown, or `1,2,0` with none), then the sealed group or reason and the opening proof.
+  Layout 2 carries the same open state followed by the 32-byte digest of the
+  counted tool-list row. It is written only with a counted v4 roster.
+  Pre-floor readers would drop layout 2 as a later provisional extension.
+  When they check the roster tag, v4 already holds the file.
   A start a non-counting build began stays v1, sends today's breakdown and
   `counted_before_update`. A later layout's sealed extension is kept opaque, byte for byte,
   with its breakdown; a later provisional one is dropped. A Full read learns the stored
@@ -778,12 +892,14 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Provider sign-in upkeep**: `claude_browser_auth`, `claude_refresher`, `claude_spawn_gate`,
   `claude_upkeep`, `codex_sign_in`.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
-  `context_footprint`, `context_posture`, `context_file_counts`, `instruction_inventory`,
+  `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
+  which also posts the Claude desktop scheduled task lists),
+  `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
   `control_plane_health`, `session_launch/`, `launch_events`, `agent_configs/`.
 - **Process host and install**: `main.rs`, `lib.rs`, `daemon/`, `macos_service/`,
-  `legacy_service`, `service_bootstrap`, `homebrew_step_aside`, `locked_state_dir`,
+  `service_bootstrap`, `homebrew_step_aside`, `locked_state_dir`,
   `local_state_sweep`, `process_guard`, `keychain`, `app_bundle_version`, `command_env`.
 - **Local telemetry and diagnostics**: `claude_local_otel/`, `otlp_relay/`,
   `claude_shell_telemetry`, `local_resource_diagnostics/`, `codex_scan_diagnostics`,
@@ -979,13 +1095,15 @@ head stores none, earns no credit and is not resent until it changes. Fixed
 expiry permits safe re-offering; the server returns no-op for an exact repeat
 even after ACK loss or restart. Requests are packed under 200 tasks and the
 server's 512 KiB body ceiling. The cache contains no task payloads, titles or
-raw IDs and never enters local graph load/save or receipt settlement. The file
-stays at `user_version` 1: its cloud tables are created if missing at open, and
-older builds open the file and ignore them. Cloud failures and retry deadlines
-do not change local delivery. Every hint, provider, send and cache admission
-validates current local identity; identity changes close admission and drain
-admitted I/O before replacing account or device state. Startup removes the
-retired per-Mac grant files under `cloud_sessions/` and nothing else.
+raw IDs and never enters local graph load/save or receipt settlement. History
+uses `user_version` 1. Opening an initialized v1 file adds any missing Cloud
+tables. Files at v2 are normalized to v1. Version 0.1.268 already uses the
+same Cloud tables. An unsupported history schema makes Cloud collection back
+off before delivery. Cloud failures and retry deadlines do not change local
+delivery. Every hint, provider, send and cache admission validates current
+local identity. Identity changes close admission and drain admitted I/O
+before replacing account or device state. Startup removes the retired
+per-Mac grant files under `cloud_sessions/` and nothing else.
 
 ### Collector approval continuity
 
@@ -1155,7 +1273,9 @@ of ottto.net, www.ottto.net or app.ottto.net and a loopback Host with the
 listener's port. Probes return their existing identity and detailed health
 replies with that same Origin/Host boundary, without a token.
 Other probe callers receive only liveness/version. Duplicate Host, Origin and Authorization
-headers are refused.
+headers are refused. The OTLP routes refuse any request that carries an Origin header, on
+every relay listener, before export capture and successful-export bookkeeping. The exporter
+settings Ottto manages send no Origin header.
 
 Local health events retain only the latest observation per Upload, SetupRead and
 SnapshotSync family, per Verify source, and per ScanIndex source/reason/polarity.

@@ -125,6 +125,10 @@ impl SnapshotUploadPolicy {
         self.session_attribution_enabled && self.titles() && self.session_attribution_labels_enabled
     }
 
+    fn scheduler_labels(self, receiver_supports: bool) -> bool {
+        self.private_labels() && self.names() && receiver_supports
+    }
+
     pub(crate) fn links(self) -> bool {
         self.session_artifacts_enabled
     }
@@ -156,6 +160,32 @@ fn remembered_policy_path(support_dir: &Path, destination: &str) -> PathBuf {
     support_dir
         .join("upload_policy")
         .join(format!("{}.json", sha256_hex(&[destination])))
+}
+
+/// The existing marker is scoped to the destination. Legacy markers mean Off.
+pub(crate) fn saved_harvest_setting(path: &Path, identity: &str) -> Option<bool> {
+    let marker = fs::read_to_string(path).ok()?;
+    let marker = marker.trim();
+    let (saved, enabled) = marker
+        .strip_prefix("on\n")
+        .map_or((marker, false), |saved| (saved, true));
+    (saved == identity).then_some(enabled)
+}
+
+pub(crate) fn harvest_allowed(path: &Path, identity: &str, hint: Option<bool>) -> bool {
+    let Some(enabled) = hint else {
+        return saved_harvest_setting(path, identity) == Some(true);
+    };
+    let marker = if enabled {
+        format!("on\n{identity}")
+    } else {
+        identity.to_owned()
+    };
+    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err() && !enabled
+    {
+        let _ = fs::remove_file(path);
+    }
+    enabled
 }
 
 /// Whether this pass's server accepts withheld totals. A failed hint says no.
@@ -260,9 +290,19 @@ pub fn apply_upload_policy(
     snapshots: &mut [SnapshotItem],
     policy: SnapshotUploadPolicy,
 ) {
+    apply_upload_policy_with_scheduler_labels(source, snapshots, policy, false);
+}
+
+pub(crate) fn apply_upload_policy_with_scheduler_labels(
+    source: SnapshotSource,
+    snapshots: &mut [SnapshotItem],
+    policy: SnapshotUploadPolicy,
+    receiver_supports: bool,
+) {
+    let scheduler_labels = policy.scheduler_labels(receiver_supports);
     let mut links_over_limit = 0_u64;
     for item in snapshots {
-        let mut fingerprint_needs_refresh = apply_released_rules(item, policy);
+        let mut fingerprint_needs_refresh = apply_released_rules(item, policy, scheduler_labels);
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -302,13 +342,17 @@ pub(crate) fn apply_upload_policy_v1(
     policy: SnapshotUploadPolicy,
 ) {
     for item in snapshots {
-        if apply_released_rules(item, policy) {
+        if apply_released_rules(item, policy, false) {
             item.snapshot_fingerprint = snapshot_fingerprint(source, item);
         }
     }
 }
 
-fn apply_released_rules(item: &mut SnapshotItem, policy: SnapshotUploadPolicy) -> bool {
+fn apply_released_rules(
+    item: &mut SnapshotItem,
+    policy: SnapshotUploadPolicy,
+    scheduler_labels: bool,
+) -> bool {
     let mut changed = false;
     if !policy.titles()
         && (item.session_display_name.is_some() || item.session_display_name_source.is_some())
@@ -333,15 +377,19 @@ fn apply_released_rules(item: &mut SnapshotItem, policy: SnapshotUploadPolicy) -
         item.session_artifacts.clear();
         changed = true;
     }
+    let private_labels = policy.private_labels();
     if !policy.session_attribution_enabled && !item.attribution_facts.is_empty() {
         item.attribution_facts.clear();
         changed = true;
-    } else if !policy.private_labels()
-        && crate::session_attribution::strip_display_labels(&mut item.attribution_facts)
-    {
-        changed = true;
+    } else if !private_labels || !scheduler_labels {
+        for fact in &mut item.attribution_facts {
+            if !private_labels || fact.display_label_source.as_deref() == Some("scheduler_label") {
+                changed |= fact.display_label.take().is_some();
+                changed |= fact.display_label_source.take().is_some();
+            }
+        }
     }
-    if !policy.private_labels() {
+    if !private_labels {
         if let Some(summary) = item.activity_summary.as_mut() {
             if !summary.skills.is_empty() {
                 summary.skills.clear();

@@ -5,8 +5,6 @@
 use crate::agent_status::claude_credit_pools;
 use crate::agent_status::claude_oauth_account_state_lock;
 use crate::agent_status::claude_oauth_usage_cache_path;
-use crate::agent_status::claude_oauth_usage_legacy_breaker_path;
-use crate::agent_status::claude_oauth_usage_legacy_cache_path;
 use crate::agent_status::claude_oauth_usage_serve_gate_seconds;
 use crate::agent_status::compiled_release_version;
 use crate::agent_status::credit_amount_input;
@@ -31,57 +29,21 @@ use crate::agent_status::AgentStatusSnapshot;
 use crate::agent_status::ClaudeOAuthUsage;
 use crate::agent_status::ClaudeOAuthUsageCache;
 use crate::agent_status::CreditAmount;
-use crate::agent_status::Mutex;
 use crate::agent_status::Value;
 use crate::agent_status::CLAUDE_ACCOUNT_SESSION_NOT_OFFERED_CAPABILITY;
 use crate::agent_status::CLAUDE_ACCOUNT_WEEKLY_NOT_OFFERED_CAPABILITY;
-use crate::agent_status::CLAUDE_OAUTH_LEGACY_MIGRATION_LOCK;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION;
-use crate::agent_status::CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_RETRY_AFTER_FALLBACK_SECONDS;
 
-#[cfg(test)]
 pub(in crate::agent_status) fn read_claude_oauth_usage_cache(
     account_identifier_hash: &str,
     organization_identifier_hash: &str,
-) -> Option<ClaudeOAuthUsageCache> {
-    read_claude_oauth_usage_cache_with_legacy_migration(
-        account_identifier_hash,
-        organization_identifier_hash,
-        true,
-    )
-}
-
-pub(in crate::agent_status) fn read_claude_oauth_usage_cache_with_legacy_migration(
-    account_identifier_hash: &str,
-    organization_identifier_hash: &str,
-    legacy_root_migration: bool,
 ) -> Option<ClaudeOAuthUsageCache> {
     let lock =
         claude_oauth_account_state_lock(account_identifier_hash, organization_identifier_hash);
     let _transaction = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    read_claude_oauth_usage_cache_locked(
-        account_identifier_hash,
-        organization_identifier_hash,
-        legacy_root_migration,
-    )
-}
-
-pub(in crate::agent_status) fn read_claude_oauth_usage_cache_locked(
-    account_identifier_hash: &str,
-    organization_identifier_hash: &str,
-    legacy_root_migration: bool,
-) -> Option<ClaudeOAuthUsageCache> {
-    if legacy_root_migration {
-        static CLEANUP: std::sync::Once = std::sync::Once::new();
-        migrate_and_clean_up_legacy_claude_oauth_usage_locked(
-            account_identifier_hash,
-            organization_identifier_hash,
-            &CLEANUP,
-        );
-    }
     let path = claude_oauth_usage_cache_path(account_identifier_hash, organization_identifier_hash);
     let body = fs::read_to_string(path).ok()?;
     let cache: ClaudeOAuthUsageCache = serde_json::from_str(&body).ok()?;
@@ -137,76 +99,12 @@ pub(in crate::agent_status) fn write_claude_oauth_usage_cache(
     let _transaction = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    write_claude_oauth_usage_cache_locked(cache)
-}
-
-pub(in crate::agent_status) fn write_claude_oauth_usage_cache_locked(
-    cache: &ClaudeOAuthUsageCache,
-) -> std::io::Result<()> {
     let path = claude_oauth_usage_cache_path(
         &cache.account_identifier_hash,
         &cache.organization_identifier_hash,
     );
     let body = serde_json::to_vec_pretty(cache).map_err(std::io::Error::other)?;
     write_owner_only_file_atomic_if_changed(&path, &body)
-}
-
-pub(in crate::agent_status) fn migrate_and_clean_up_legacy_claude_oauth_usage_locked(
-    account_identifier_hash: &str,
-    organization_identifier_hash: &str,
-    cleanup: &std::sync::Once,
-) {
-    let _migration = CLAUDE_OAUTH_LEGACY_MIGRATION_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    migrate_legacy_claude_oauth_usage_cache_locked(
-        account_identifier_hash,
-        organization_identifier_hash,
-    );
-    // Old-release leftover cleanup; remove in the first release after 2026-12-31.
-    // Try once after the cache decoder has had its chance, under the same lock.
-    // Missing files and all other removal errors must not fail the caller.
-    cleanup.call_once(|| {
-        let _ = fs::remove_file(claude_oauth_usage_legacy_cache_path());
-        let _ = fs::remove_file(claude_oauth_usage_legacy_breaker_path());
-    });
-}
-
-// Old-release root-cache migration; remove in the first release after 2026-12-31.
-// Caller holds the account-state and legacy-migration locks.
-pub(in crate::agent_status) fn migrate_legacy_claude_oauth_usage_cache_locked(
-    account_identifier_hash: &str,
-    organization_identifier_hash: &str,
-) {
-    let target =
-        claude_oauth_usage_cache_path(account_identifier_hash, organization_identifier_hash);
-    if target.exists() {
-        return;
-    }
-    let legacy = claude_oauth_usage_legacy_cache_path();
-    let Some(mut cache) = fs::read_to_string(&legacy)
-        .ok()
-        .and_then(|body| serde_json::from_str::<ClaudeOAuthUsageCache>(&body).ok())
-        .filter(|cache| {
-            matches!(
-                cache.schema_version,
-                CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION
-                    | CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION
-            ) && !cache.windows.is_empty()
-                && claude_oauth_usage_cache_belongs_to_identity(
-                    cache,
-                    account_identifier_hash,
-                    organization_identifier_hash,
-                )
-        })
-    else {
-        return;
-    };
-    cache.schema_version = CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION;
-    if write_claude_oauth_usage_cache_locked(&cache).is_ok() {
-        let _ = fs::remove_file(legacy);
-    }
 }
 
 pub(in crate::agent_status) fn claude_oauth_retry_after_epoch_seconds(

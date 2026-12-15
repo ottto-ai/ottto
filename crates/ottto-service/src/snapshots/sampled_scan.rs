@@ -29,7 +29,7 @@ pub(crate) struct SharedCache {
     cursor: Mutex<codex_cursor::CursorState>,
     /// Per `SnapshotSource::slot`: the source began a pass in this process.
     #[cfg(unix)]
-    begun_passes: [std::sync::atomic::AtomicBool; 3],
+    begun_passes: PerSource<std::sync::atomic::AtomicBool>,
     /// The state database this owner's fixture scans continue from: Claude's
     /// continuation lives there, not in RAM.
     #[cfg(test)]
@@ -410,15 +410,10 @@ pub(super) fn new_source_parser(
     } else {
         OpenedInput::plain(file)
     };
-    let mut parser = OwnedJsonlParser::new_opened(
+    let mut parser = OwnedJsonlParser::open_input(
         input,
         &candidate.path,
         source,
-        match source {
-            SnapshotSource::Codex => apply_codex_line,
-            SnapshotSource::ClaudeCode => apply_claude_code_line,
-            SnapshotSource::Pi => apply_pi_line,
-        },
         (source == SnapshotSource::Codex).then_some(metadata),
     )?;
     parser.accumulator.claude_request_identity_capture = identity_capture;

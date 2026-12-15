@@ -237,7 +237,6 @@ fn upload_context_pending_refusal_preserves_cooldown_through_prepare_and_reproje
         rebound.failed_reconstruction_count,
         record.failed_reconstruction_count
     );
-    assert_eq!(rebound.contract_retry_claims, record.contract_retry_claims);
     assert!(progress.contains_body(&entity, &body));
     assert!(progress.fresh_context_body_acks.is_empty());
 }

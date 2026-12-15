@@ -10,6 +10,8 @@ use crate::detected_uses::prune_stale_detected_uses;
 use crate::detected_uses::DETECTED_USE_RETENTION_DAYS;
 use crate::keychain;
 use crate::preserve_blocking_verification_state;
+use crate::snapshot_sync;
+use crate::snapshots::SnapshotSource;
 use crate::usage_checks_paused_problem;
 use crate::DaemonState;
 use crate::CODEX_USAGE_READ_RETRYING_TITLE;
@@ -169,7 +171,7 @@ fn config_path_hint(source: &SourceKind) -> Option<&'static str> {
 pub(crate) fn load_source_state(state: &mut DaemonState, dir: &Path) {
     state.source_first_seen.clear();
     state.sources.clear();
-    for source in [SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi] {
+    for source in SnapshotSource::ALL.map(snapshot_sync::source_kind) {
         let slug = source_slug(&source);
         let store = FileSourceStateStore::new(dir.join(source_state_file_name(slug)));
         let Ok(Some(saved)) = store.load() else {

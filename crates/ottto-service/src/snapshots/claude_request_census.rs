@@ -75,10 +75,21 @@ pub(crate) const CLAUDE_REQUEST_CENSUS_CANARY: (u16, &str) = (
     1,
     "13c57766a314142a46296ef186e752768a2e5dd18822bb8c0a9300bcfc74af76",
 );
-/// Alarm base only: the per-pass `claude_state_v2` line flags census
+/// Alarm base only: the per-pass `state_v2` line flags census
 /// occupancy at 75% of this many request hashes. Nothing refuses, strips or
 /// tombstones a record by it; a record lives while its file is indexed.
 pub(crate) const CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE: usize = 2_097_152;
+/// Request hashes the census holds, and the one occupancy alarm: at least
+/// 75% of `CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE`. Nothing is capped.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct RetainedCensus {
+    pub(crate) census_hashes: u64,
+    pub(crate) census_occupancy_alarm: bool,
+}
+/// The Claude adapter's retained-heap observation of a state-v2 graph.
+pub(crate) fn retained_heap(index: &ScanIndex) -> Option<serde_json::Value> {
+    serde_json::to_value(index.claude_request_census.retained()).ok()
+}
 const MAX_CLAUDE_REQUEST_CENSUS_KEY_BYTES: usize = 4_096;
 /// Longest scalar string the decoder copies (a fingerprint is 64 bytes).
 const MAX_CLAUDE_REQUEST_CENSUS_SCALAR_BYTES: usize = 128;
@@ -531,6 +542,24 @@ impl ClaudeRequestCensus {
     /// Request hashes held, for the occupancy alarm.
     pub(crate) fn hash_total(&self) -> usize {
         self.hash_total
+    }
+
+    /// The census's retained-heap observation on the `state_v2` row.
+    pub(crate) fn retained(&self) -> RetainedCensus {
+        let hashes = self.hash_total();
+        RetainedCensus {
+            census_hashes: hashes as u64,
+            census_occupancy_alarm: hashes >= CLAUDE_REQUEST_CENSUS_HASH_ALARM_BASE / 4 * 3,
+        }
+    }
+
+    /// The Claude adapter's field of the open prepare scope: request hashes
+    /// the census holds at scan setup.
+    pub(crate) fn record_stage_hashes(&self) {
+        crate::local_resource_diagnostics::stage_memory::adapter_count(
+            "claude_census_hashes",
+            self.hash_total() as u64,
+        );
     }
 
     /// The one insert: replaces `key`'s record whole. No budget refuses,

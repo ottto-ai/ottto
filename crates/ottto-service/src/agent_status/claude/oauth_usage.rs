@@ -37,7 +37,7 @@ use crate::agent_status::current_unix_seconds;
 use crate::agent_status::note_claude_explicit_refresh_attempt;
 use crate::agent_status::ottto_user_agent;
 use crate::agent_status::read_claude_oauth_usage_breaker;
-use crate::agent_status::read_claude_oauth_usage_cache_with_legacy_migration;
+use crate::agent_status::read_claude_oauth_usage_cache;
 use crate::agent_status::record_claude_oauth_usage_auth_failure;
 use crate::agent_status::record_claude_oauth_usage_failure;
 use crate::agent_status::rfc3339_from_unix_seconds;
@@ -172,7 +172,6 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
     clock: fn() -> u64,
 ) -> ClaudeOAuthUsageOutcome {
     let now = clock();
-    let legacy_root_migration = caller.legacy_root_migration();
     // Every pass is evidence of where this caller's login is signed in; a
     // passive reading must have been fetched inside that continuous run.
     claude_oauth_pass_reached_collector(caller);
@@ -210,11 +209,8 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
             AgentDiagnosticSeverity::Info,
             "This Claude account's quota is read through its registered account slot; the default Claude Code login made no provider request.",
         );
-        let cache = read_claude_oauth_usage_cache_with_legacy_migration(
-            account_identifier_hash,
-            organization_identifier_hash,
-            legacy_root_migration,
-        );
+        let cache =
+            read_claude_oauth_usage_cache(account_identifier_hash, organization_identifier_hash);
         if let Some(cache) = cache.filter(|cache| {
             !cache.windows.is_empty()
                 && now.saturating_sub(cache.observed_at_epoch_seconds)
@@ -242,16 +238,14 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
     let Some(_collection_attempt) =
         try_claude_oauth_collection_attempt(account_identifier_hash, organization_identifier_hash)
     else {
-        if let Some(cache) = read_claude_oauth_usage_cache_with_legacy_migration(
-            account_identifier_hash,
-            organization_identifier_hash,
-            legacy_root_migration,
-        )
-        .filter(|cache| {
-            !cache.windows.is_empty()
-                && now.saturating_sub(cache.observed_at_epoch_seconds)
-                    <= CLAUDE_OAUTH_USAGE_CACHE_MAX_AGE_SECONDS
-        }) {
+        if let Some(cache) =
+            read_claude_oauth_usage_cache(account_identifier_hash, organization_identifier_hash)
+                .filter(|cache| {
+                    !cache.windows.is_empty()
+                        && now.saturating_sub(cache.observed_at_epoch_seconds)
+                            <= CLAUDE_OAUTH_USAGE_CACHE_MAX_AGE_SECONDS
+                })
+        {
             return ClaudeOAuthUsageOutcome::from(Ok(claude_oauth_usage_from_cache(cache, now)))
                 .with_check_outcome("claude_oauth_usage_cache_reused", "A locally cached quota reading was reused while collection is in progress; no duplicate provider check was made.", now);
         }
@@ -343,11 +337,9 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
 
     let mut exact_stale_fallback = None;
     let mut explicit_refresh_due = false;
-    if let Some(cache) = read_claude_oauth_usage_cache_with_legacy_migration(
-        account_identifier_hash,
-        organization_identifier_hash,
-        legacy_root_migration,
-    ) {
+    if let Some(cache) =
+        read_claude_oauth_usage_cache(account_identifier_hash, organization_identifier_hash)
+    {
         // The last stored reading: its sections are re-sent by a read that
         // does not carry them.
         previous_credit_balances = cache.credit_balances.clone();
@@ -507,7 +499,6 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
                 previous_credit_balances: &previous_credit_balances,
                 latest_activity_at,
                 now,
-                legacy_root_migration,
             },
             &mut read_schedule,
         ) {
@@ -640,10 +631,9 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
         );
     }
     if claude_transient_failure_held(account_identifier_hash, organization_identifier_hash, now) {
-        let result = match read_claude_oauth_usage_cache_with_legacy_migration(
+        let result = match read_claude_oauth_usage_cache(
             account_identifier_hash,
             organization_identifier_hash,
-            legacy_root_migration,
         )
         .filter(|cache| {
             !cache.windows.is_empty()
@@ -749,7 +739,6 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
                     previous_credit_balances: &previous_credit_balances,
                     latest_activity_at,
                     now,
-                    legacy_root_migration,
                 },
                 caller,
                 &config_fingerprint,
@@ -784,7 +773,6 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
             return claude_oauth_saved_resets_variant_unusable(
                 account_identifier_hash,
                 organization_identifier_hash,
-                legacy_root_migration,
                 slot_seconds,
                 &mut read_schedule,
                 now,
@@ -802,10 +790,9 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
             // `unwrap_or` replaces it with an empty cache for the current
             // account, so the write below also clears the stale payload off
             // disk instead of leaving it to be reconsidered next tick.
-            let mut cache = read_claude_oauth_usage_cache_with_legacy_migration(
+            let mut cache = read_claude_oauth_usage_cache(
                 account_identifier_hash,
                 organization_identifier_hash,
-                legacy_root_migration,
             )
             .unwrap_or(ClaudeOAuthUsageCache {
                 schema_version: CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION,
@@ -884,11 +871,9 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
                 }
             };
             diagnostics.push(claude_quota_check_diagnostic("claude_oauth_usage_check_failed", "The latest Claude OAuth quota request failed; any served readings remain locally cached evidence.", clock()));
-            if let Some(cache) = read_claude_oauth_usage_cache_with_legacy_migration(
-                account_identifier_hash,
-                organization_identifier_hash,
-                legacy_root_migration,
-            ) {
+            if let Some(cache) =
+                read_claude_oauth_usage_cache(account_identifier_hash, organization_identifier_hash)
+            {
                 if !cache.windows.is_empty()
                     && now.saturating_sub(cache.observed_at_epoch_seconds)
                         <= CLAUDE_OAUTH_USAGE_CACHE_MAX_AGE_SECONDS
@@ -936,7 +921,6 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
             previous_credit_balances: &previous_credit_balances,
             latest_activity_at,
             now,
-            legacy_root_migration,
         },
         caller,
         &config_fingerprint,
@@ -1031,7 +1015,6 @@ pub(in crate::agent_status) fn claude_oauth_usage_after_response(
     let account_identifier_hash = reading.account_identifier_hash;
     let organization_identifier_hash = reading.organization_identifier_hash;
     let now = reading.now;
-    let legacy_root_migration = reading.legacy_root_migration;
     let variant_recognized = (reading.read == claude_credit_pools::ClaudeUsageRead::SavedResets)
         .then(|| claude_credit_pools::claude_saved_resets_recognized(reading.body));
     if let Some(recognized) = variant_recognized {
@@ -1061,7 +1044,6 @@ pub(in crate::agent_status) fn claude_oauth_usage_after_response(
             return claude_oauth_saved_resets_variant_unusable(
                 account_identifier_hash,
                 organization_identifier_hash,
-                legacy_root_migration,
                 slot_seconds,
                 read_schedule,
                 now,
@@ -1143,11 +1125,8 @@ pub(in crate::agent_status) fn claude_oauth_saved_resets_without_windows(
         claude_credit_pools::ClaudeUsageRead::SavedResets,
         &observed_at,
     );
-    let stored = read_claude_oauth_usage_cache_with_legacy_migration(
-        account_identifier_hash,
-        organization_identifier_hash,
-        reading.legacy_root_migration,
-    );
+    let stored =
+        read_claude_oauth_usage_cache(account_identifier_hash, organization_identifier_hash);
     let mut usage = ClaudeOAuthUsage {
         windows: Vec::new(),
         credit_balances: claude_credit_pools::claude_merge_credit_sections(
@@ -1223,7 +1202,6 @@ pub(in crate::agent_status) fn claude_oauth_saved_resets_without_windows(
 pub(in crate::agent_status) fn claude_oauth_saved_resets_variant_unusable(
     account_identifier_hash: &str,
     organization_identifier_hash: &str,
-    legacy_root_migration: bool,
     slot_seconds: u64,
     read_schedule: &mut claude_credit_pools::ClaudeReadSchedule,
     now: u64,
@@ -1243,11 +1221,8 @@ pub(in crate::agent_status) fn claude_oauth_saved_resets_variant_unusable(
         CLAUDE_SAVED_RESET_VARIANT_UNRECOGNIZED_MESSAGE,
         now,
     )];
-    let stored = read_claude_oauth_usage_cache_with_legacy_migration(
-        account_identifier_hash,
-        organization_identifier_hash,
-        legacy_root_migration,
-    );
+    let stored =
+        read_claude_oauth_usage_cache(account_identifier_hash, organization_identifier_hash);
     let result = match stored {
         Some(mut cache) => {
             cache.next_refresh_after_epoch_seconds = now.saturating_add(slot_seconds);

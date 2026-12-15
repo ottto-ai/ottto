@@ -81,6 +81,8 @@ struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Registry {
+    #[cfg(test)]
+    fixture_user: Option<ottto_core::session_launch::LaunchUser>,
     entries: BTreeMap<String, Entry>,
     recent: recent::Cache,
 }
@@ -127,6 +129,7 @@ impl Registry {
         folder: SessionLaunchFolderV1,
         ottto: Option<PathBuf>,
         support: &Path,
+        work: Option<&dyn crate::control::app_work::AppWork>,
     ) -> SessionLaunchPrepareResultV1 {
         let result = self.prepare_inner(
             provider,
@@ -136,6 +139,7 @@ impl Registry {
             folder,
             ottto,
             support,
+            work,
         );
         result.unwrap_or_else(|error| SessionLaunchPrepareResultV1 {
             outcome: Some(Outcome::Blocked),
@@ -154,9 +158,14 @@ impl Registry {
         folder: SessionLaunchFolderV1,
         ottto: Option<PathBuf>,
         support: &Path,
+        work: Option<&dyn crate::control::app_work::AppWork>,
     ) -> Result<SessionLaunchPrepareResultV1, Block> {
-        let user = launch_user().ok_or_else(|| block(Reason::SlotNotVerified))?;
-        self.prepare_for_user(
+        #[cfg(test)]
+        let user = self.fixture_user.clone().or_else(launch_user);
+        #[cfg(not(test))]
+        let user = launch_user();
+        let user = user.ok_or_else(|| block(Reason::SlotNotVerified))?;
+        self.prepare_for_user_with_work(
             provider,
             slot_id,
             account,
@@ -165,9 +174,11 @@ impl Registry {
             ottto,
             support,
             user,
+            work,
         )
     }
 
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
     fn prepare_for_user(
         &mut self,
@@ -179,6 +190,32 @@ impl Registry {
         ottto: Option<PathBuf>,
         support: &Path,
         user: ottto_core::session_launch::LaunchUser,
+    ) -> Result<SessionLaunchPrepareResultV1, Block> {
+        self.prepare_for_user_with_work(
+            provider,
+            slot_id,
+            account,
+            organization,
+            folder,
+            ottto,
+            support,
+            user,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+    fn prepare_for_user_with_work(
+        &mut self,
+        provider: Provider,
+        slot_id: &str,
+        account: &str,
+        organization: &str,
+        folder: SessionLaunchFolderV1,
+        ottto: Option<PathBuf>,
+        support: &Path,
+        user: ottto_core::session_launch::LaunchUser,
+        work: Option<&dyn crate::control::app_work::AppWork>,
     ) -> Result<SessionLaunchPrepareResultV1, Block> {
         let now = Instant::now();
         self.sweep(now);
@@ -248,6 +285,9 @@ impl Registry {
         }
         if generation != crate::account_nicknames::launch_generation() {
             return Err(block(Reason::AccountMismatch));
+        }
+        if work.is_some_and(|work| !work.live()) {
+            return Err(block(Reason::LaunchCancelled));
         }
         let dir = launcher_directory(support, true)?;
         let secret = generate_control_token().map_err(|_| block(Reason::LauncherDirUnsafe))?;
@@ -599,6 +639,8 @@ fn supported_version(
     for key in unset {
         command.env_remove(key);
     }
+    // The daemon's own control token never reaches a provider CLI.
+    command.env_remove(ottto_core::OTTTO_CONTROL_TOKEN_ENV);
     // Reapply selectors after scrubbing, exactly as the terminal executor does.
     command.envs(environment(binding).1);
     use std::os::unix::process::CommandExt;

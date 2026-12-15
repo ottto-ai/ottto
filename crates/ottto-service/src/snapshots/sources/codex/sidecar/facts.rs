@@ -2,6 +2,7 @@
 use super::*;
 use crate::codex_scan_diagnostics::{LoaderEvidence, LoaderStage};
 use crate::heap_layout_bound::{Counter, HeapLayoutBound};
+use crate::local_resource_diagnostics::stage_memory;
 
 type ThreadRows = Vec<(String, Shared<CodexStateThread>)>;
 type TitleRows = Vec<(String, Option<String>)>;
@@ -47,8 +48,28 @@ fn witness(stamps: &[Option<SourceStamp>; 3]) -> Option<[SourceStamp; 3]> {
     Some([stamps[0].clone()?, stamps[1].clone()?, stamps[2].clone()?])
 }
 
+/// The Codex adapter's field of the open prepare scope: heap of the sidecar
+/// facts this load read from disk, every reloaded home and a cold fallback
+/// load included. Absent when any reloaded home's charge is unknown.
+const RELOAD_HEAP_BYTES: &str = "codex_sidecar_reload_heap_bytes";
+
 impl SidecarFacts {
     pub fn load(&mut self, roots: &[PathBuf]) -> CodexTitleMetadata {
+        // The charge walks each reloaded home: only inside a prepare.
+        let mut reload_bytes = stage_memory::active().then_some(0);
+        let metadata = self.load_charged(roots, &mut reload_bytes);
+        if let Some(bytes) = reload_bytes {
+            stage_memory::adapter_count(RELOAD_HEAP_BYTES, bytes);
+        }
+        metadata
+    }
+    /// `load`, adding each reloaded home's charge to `reload_bytes` while it
+    /// is known; one unknown charge makes the sum unknown.
+    fn load_charged(
+        &mut self,
+        roots: &[PathBuf],
+        reload_bytes: &mut Option<u64>,
+    ) -> CodexTitleMetadata {
         let listed = roots
             .iter()
             .filter_map(|root| root.parent().map(Path::to_path_buf))
@@ -73,6 +94,11 @@ impl SidecarFacts {
                 _ => {
                     let (facts, witness) = load_home(home, &before[home]);
                     after.insert(home.clone(), witness);
+                    // Charged as `charge_homes` charges a kept home.
+                    *reload_bytes = reload_bytes.and_then(|sum| {
+                        let bytes = crate::heap_layout_bound::completed_bound(&facts, usize::MAX)?;
+                        Some(sum.saturating_add(bytes as u64))
+                    });
                     Arc::new(facts)
                 }
             };
@@ -101,7 +127,8 @@ impl SidecarFacts {
             };
             if !fallback.is_empty() {
                 self.homes.kept.clear();
-                let mut metadata = self.load(roots);
+                // The fallback's reloads add to this round's.
+                let mut metadata = self.load_charged(roots, reload_bytes);
                 let d = &mut metadata.local_diagnostics;
                 (d.sidecar_reload_cause, d.sidecar_changed_homes) = (fallback, cause.1);
                 return metadata;

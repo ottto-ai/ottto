@@ -132,7 +132,10 @@ pub(crate) fn elapsed(from: &str, to: &str) -> Option<time::Duration> {
 pub(crate) fn elapsed_seconds(from: &str, to: &str) -> Option<u64> {
     u64::try_from(elapsed(from, to)?.whole_seconds()).ok()
 }
-fn comparable(a: &OwnedRequest, b: &OwnedRequest) -> bool {
+/// The detector's one boundary rule: `b` is comparable with `a`, the request
+/// before it (both ordered, one known model, no compaction, effort or
+/// configuration change before `b`, and `b`'s prompt at least half of `a`'s).
+pub(in crate::snapshots) fn comparable(a: &OwnedRequest, b: &OwnedRequest) -> bool {
     a.ordering != "ambiguous"
         && b.ordering != "ambiguous"
         && a.slot.model.is_some()

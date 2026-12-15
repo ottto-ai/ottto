@@ -473,14 +473,8 @@ pub(crate) fn refresh_canonical_local_health_with_started_at(
     // A refusal may precede the first agent-status/verification observation.
     // The actual loader already identified the source; do not hide its warning
     // merely because the legacy source-health row has not arrived yet.
-    for (app, source) in [
-        (
-            SourceKind::ClaudeCode,
-            snapshots::SnapshotSource::ClaudeCode,
-        ),
-        (SourceKind::Codex, snapshots::SnapshotSource::Codex),
-        (SourceKind::Pi, snapshots::SnapshotSource::Pi),
-    ] {
+    for source in snapshots::SnapshotSource::CLAUDE_FIRST {
+        let app = crate::snapshot_sync::source_kind(source);
         if !sources.iter().any(|row| row.app == app) {
             if let Some((reason, since)) =
                 projected_scan_index_refusal(&status.local_health_events, source)

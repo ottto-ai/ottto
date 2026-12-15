@@ -41,7 +41,6 @@ mod instruction_inventory;
 mod internal_session;
 pub mod keychain;
 mod launch_events;
-pub mod legacy_service;
 mod local_resource_diagnostics;
 #[cfg(unix)]
 mod local_state_sweep;

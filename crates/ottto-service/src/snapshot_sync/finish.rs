@@ -109,6 +109,7 @@ use super::SnapshotUploadPolicy;
 use super::SnapshotUploadProgress;
 use crate::local_resource_diagnostics::pass_outcomes;
 
+mod claude;
 mod steps;
 
 use self::steps::{
@@ -1169,7 +1170,12 @@ pub(super) fn finish_sync_source(
         backfill_state,
         backfill_pending,
         scan: _,
+        state_v2_pass: _,
     } = preparation;
+    #[cfg(target_os = "macos")]
+    if let Some(context) = attribution_context.as_ref() {
+        scan_result.scheduler_counts = context.scheduler_scan_counts();
+    }
     let cache_full_replacement = cache_full_replacement_negotiated(source, &activity_hint);
     let scan_agent_status_collection =
         scan_agent_status_collection.context("a continuation preparation reached its finish")?;
@@ -1333,18 +1339,22 @@ pub(super) fn finish_sync_source(
         },
     );
     index.advance_empty_claude_proof_corrections(&scan_result);
-    let mut capture_adopted = false;
-    if source == SnapshotSource::Codex {
-        capture_adopted = capture_codex_recovery_evidence(
-            &mut index,
-            &mut committed_index,
-            &mut scan_result,
-            &index_path,
-            &upload_progress_path,
-            ensure_authority,
-        );
-        backfill_succeeded &= scan_result.census_complete;
-    }
+    let capture_adopted = match source {
+        SnapshotSource::Codex => {
+            let adopted = capture_codex_recovery_evidence(
+                &mut index,
+                &mut committed_index,
+                &mut scan_result,
+                &index_path,
+                &upload_progress_path,
+                ensure_authority,
+            );
+            backfill_succeeded &= scan_result.census_complete;
+            adopted
+        }
+        // Claude settles through its usage-authority fold; Pi through its ledger.
+        SnapshotSource::ClaudeCode | SnapshotSource::Pi => false,
+    };
     // An adopted capture moved this graph to the generation it saved, and the
     // guard built before it refuses that graph. Every later boundary takes a
     // new guard from the same constructor, as after any adopted save.
@@ -1518,7 +1528,7 @@ pub(super) fn finish_sync_source(
     });
     let ack_admission_limited =
         upload_progress.admit_upload_input(&mut scan_result.snapshots, &index);
-    if matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex)
+    if source.context_refusal_reprojection()
         && upload_progress.note_reprojected_context_refusals(&scan_result.snapshots)
     {
         upload_progress.save(&upload_progress_path)?;

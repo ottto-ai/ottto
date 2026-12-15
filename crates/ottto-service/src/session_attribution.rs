@@ -116,7 +116,7 @@ impl SessionFieldEvidence {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct SessionAttributionFact {
     pub field: String,
     pub value: String,
@@ -125,6 +125,19 @@ pub struct SessionAttributionFact {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_label_source: Option<String>,
     pub evidence: SessionFieldEvidence,
+}
+
+impl std::fmt::Debug for SessionAttributionFact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label_bytes = self.display_label.as_ref().map(String::len);
+        f.debug_struct("SessionAttributionFact")
+            .field("field", &self.field)
+            .field("value", &self.value)
+            .field("display_label_bytes", &label_bytes)
+            .field("display_label_source", &self.display_label_source)
+            .field("evidence", &self.evidence)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -201,14 +214,7 @@ impl SessionAttributionContext {
         encoded_key: Option<&str>,
         key_version: Option<&str>,
     ) -> Option<Self> {
-        if !enabled || key_version != Some(SESSION_ATTRIBUTION_HMAC_KEY_VERSION) {
-            return None;
-        }
-        let key = URL_SAFE_NO_PAD.decode(encoded_key?).ok()?;
-        if key.len() != 32 {
-            return None;
-        }
-        let key = Zeroizing::new(key);
+        let key = attribution_key(enabled, encoded_key, key_version)?;
         let provider_schedules = if source == SnapshotSource::Codex {
             cached_codex_schedule_inventory(home, &key)
         } else {
@@ -230,6 +236,13 @@ impl SessionAttributionContext {
 
     pub(crate) fn launch_events(&self) -> &crate::launch_events::LaunchEventInventory {
         &self.launch_events
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scheduler_scan_counts(
+        &self,
+    ) -> crate::external_scheduler_attribution::SchedulerScanCounts {
+        self.external_schedulers.scan_counts()
     }
 
     /// Direct lineage facts for a worker session an instrumented launcher
@@ -453,10 +466,14 @@ impl SessionAttributionContext {
                 matched.evidence_strength,
                 &evidence_context,
             );
-            push_fact(
+            push_labeled_fact(
                 &mut facts,
                 "schedule_definition_id",
                 &matched.schedule_definition_id,
+                matched.launchd_label.and_then(|label| {
+                    token_display_label(label, MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES)
+                }),
+                Some("scheduler_label"),
                 matched.evidence_kind,
                 matched.evidence_strength,
                 &evidence_context,
@@ -666,6 +683,20 @@ fn read_bounded_toml(path: &Path) -> Option<DocumentMut> {
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
+/// The hint's attribution key: only while attribution is enabled, at the
+/// current key version and exactly 32 bytes. Never serialized or logged.
+pub(crate) fn attribution_key(
+    enabled: bool,
+    encoded_key: Option<&str>,
+    key_version: Option<&str>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    if !enabled || key_version != Some(SESSION_ATTRIBUTION_HMAC_KEY_VERSION) {
+        return None;
+    }
+    let key = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded_key?).ok()?);
+    (key.len() == 32).then_some(key)
+}
+
 pub(crate) fn opaque_hmac_id(key: &[u8], domain: &str, material: &str) -> Option<String> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
     mac.update(b"ottto:session-attribution:");
@@ -788,16 +819,19 @@ fn prompt_prefix_display_label(raw: &str) -> Option<String> {
 }
 
 fn skill_name_display_label(raw: &str) -> Option<String> {
-    let label = raw.trim().trim_start_matches('/');
+    token_display_label(raw.trim().trim_start_matches('/'), 64).map(str::to_owned)
+}
+
+fn token_display_label(label: &str, max_bytes: usize) -> Option<&str> {
     if label.is_empty()
-        || label.len() > 64
+        || label.len() > max_bytes
         || !label
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
         return None;
     }
-    Some(label.to_string())
+    Some(label)
 }
 
 fn contains_private_prompt_scaffolding(value: &str) -> bool {
@@ -1163,10 +1197,48 @@ pub(crate) fn drop_superseded_scheduler_match(
 /// app's per-session store.
 pub const CLAUDE_DESKTOP_SCHEDULED_SOURCE_VERSION: &str = "claude_desktop_task:v1";
 
-/// The launch fact for a session the Claude desktop app ran as one of its own
-/// scheduled tasks (`scheduledTaskId` in its store): a provider-owned artifact.
-/// No scheduler kind or schedule id is stated yet.
+/// A Claude desktop scheduled task id the daemon keys: the exact JSON string,
+/// 1-128 ASCII letters, digits, `-`, `_` or `.`. Any other id keeps the
+/// scheduled marker without an id.
+pub(crate) fn is_claude_desktop_task_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// A Claude desktop task id that passed [`is_claude_desktop_task_id`]. It is
+/// stored as the bare string and is local-only: `Debug` shows its length.
+#[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ClaudeDesktopTaskId {
+    id: String,
+}
+
+impl ClaudeDesktopTaskId {
+    pub(crate) fn new(id: &str) -> Option<Self> {
+        is_claude_desktop_task_id(id).then(|| Self { id: id.to_string() })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.id
+    }
+}
+
+impl std::fmt::Debug for ClaudeDesktopTaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClaudeDesktopTaskId(len={})", self.id.len())
+    }
+}
+crate::heap_layout_bound::fields!(ClaudeDesktopTaskId; id);
+
+/// The launch facts for a session the Claude desktop app ran as one of its
+/// own scheduled tasks (`scheduledTaskId` in its store): provider-owned
+/// artifacts. The schedule id is a tenant-keyed HMAC of the task id, stated
+/// only with an attribution key and an agreed valid id.
 pub fn claude_desktop_scheduled_task_facts(
+    attribution_context: Option<&SessionAttributionContext>,
+    task_id: Option<&str>,
     source_session_id: &str,
     observed_at: &str,
 ) -> Vec<SessionAttributionFact> {
@@ -1184,6 +1256,28 @@ pub fn claude_desktop_scheduled_task_facts(
         "direct",
         &evidence_context,
     );
+    push_fact(
+        &mut facts,
+        "scheduler_kind",
+        "claude_scheduled",
+        "provider_artifact",
+        "direct",
+        &evidence_context,
+    );
+    if let Some(schedule_id) = task_id
+        .filter(|id| is_claude_desktop_task_id(id))
+        .zip(attribution_context)
+        .and_then(|(id, context)| context.opaque_id("claude_desktop_task", id))
+    {
+        push_fact(
+            &mut facts,
+            "schedule_definition_id",
+            &schedule_id,
+            "provider_artifact",
+            "direct",
+            &evidence_context,
+        );
+    }
     facts
 }
 
@@ -1461,19 +1555,6 @@ pub(crate) fn enforce_fact_limits(facts: &mut Vec<SessionAttributionFact>) {
     );
 }
 
-pub(crate) fn strip_display_labels(facts: &mut [SessionAttributionFact]) -> bool {
-    let mut changed = false;
-    for fact in facts {
-        if fact.display_label.take().is_some() {
-            changed = true;
-        }
-        if fact.display_label_source.take().is_some() {
-            changed = true;
-        }
-    }
-    changed
-}
-
 pub(crate) fn validate_fact_limits(facts: &[SessionAttributionFact]) -> Result<(), String> {
     if facts.len() > MAX_SESSION_ATTRIBUTION_FACTS {
         return Err(format!(
@@ -1517,6 +1598,7 @@ pub(crate) fn validate_fact_limits(facts: &[SessionAttributionFact]) -> Result<(
                     ("agent_kind", "agent_label")
                         | ("template_group_id", "prompt_prefix")
                         | ("skill_id", "skill_name")
+                        | ("schedule_definition_id", "scheduler_label")
                 );
                 if !allowed {
                     return Err("attribution display label source is invalid for field".to_string());
@@ -1723,7 +1805,8 @@ mod tests {
                 &context,
             );
         }
-        let stated = claude_desktop_scheduled_task_facts("session-x", "2026-11-23T00:00:00Z");
+        let stated =
+            claude_desktop_scheduled_task_facts(None, None, "session-x", "2026-11-23T00:00:00Z");
         let mut grouping = matched.clone();
         drop_superseded_scheduler_match(&stated, &mut grouping);
         assert_eq!(
@@ -1738,17 +1821,59 @@ mod tests {
         assert_eq!(unstated, matched);
     }
 
-    /// [behaviour] The desktop app's own scheduled task is one direct,
-    /// provider-artifact launch fact, with no scheduler kind or schedule id.
+    /// [behaviour] The desktop app's own scheduled task states its origin and
+    /// scheduler kind as direct provider artifacts, and a schedule id only for
+    /// a valid task id under an attribution key: the tenant-keyed HMAC of the
+    /// exact id bytes in the Claude desktop task domain.
     #[test]
-    fn claude_desktop_scheduled_task_facts_state_a_provider_scheduled_task() {
-        let facts = claude_desktop_scheduled_task_facts("session-task", "2026-11-23T00:00:00Z");
-        assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].field, "origin_kind");
-        assert_eq!(facts[0].value, "provider_scheduled_task");
-        assert_eq!(facts[0].evidence.kind, "provider_artifact");
-        assert_eq!(facts[0].evidence.strength, "direct");
-        assert_eq!(facts[0].evidence.source_version, "claude_desktop_task:v1");
+    fn claude_desktop_scheduled_task_facts_state_kind_and_keyed_task_id() {
+        let key = [7_u8; 32];
+        let context = SessionAttributionContext {
+            key: Zeroizing::new(key.to_vec()),
+            provider_schedules: ProviderScheduleInventory::default(),
+            external_schedulers:
+                crate::external_scheduler_attribution::ExternalSchedulerInventory::default(),
+            launch_events: crate::launch_events::LaunchEventInventory::default(),
+        };
+        let keyed = opaque_hmac_id(&key, "claude_desktop_task", "nightly-report").unwrap();
+        let too_long = "a".repeat(129);
+        for (context, task_id, schedule_id) in [
+            (Some(&context), Some("nightly-report"), Some(keyed.as_str())),
+            (None, Some("nightly-report"), None),
+            (Some(&context), None, None),
+            (Some(&context), Some(" nightly-report"), None),
+            (Some(&context), Some("nightly report"), None),
+            (Some(&context), Some("nightly/report"), None),
+            (Some(&context), Some(too_long.as_str()), None),
+        ] {
+            let facts = claude_desktop_scheduled_task_facts(
+                context,
+                task_id,
+                "session-task",
+                "2026-11-23T00:00:00Z",
+            );
+            let mut expected = vec![
+                ("origin_kind", "provider_scheduled_task"),
+                ("scheduler_kind", "claude_scheduled"),
+            ];
+            expected.extend(schedule_id.map(|id| ("schedule_definition_id", id)));
+            assert_eq!(
+                facts
+                    .iter()
+                    .map(|fact| (fact.field.as_str(), fact.value.as_str()))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{task_id:?}"
+            );
+            for fact in &facts {
+                assert_eq!(fact.evidence.kind, "provider_artifact");
+                assert_eq!(fact.evidence.strength, "direct");
+                assert_eq!(fact.evidence.source_version, "claude_desktop_task:v1");
+            }
+        }
+        assert!(is_claude_desktop_task_id(&"a".repeat(128)));
+        assert!(is_claude_desktop_task_id("Nightly_report.v2-1"));
+        assert!(!is_claude_desktop_task_id(""));
     }
 
     /// [behaviour] A Remote Control session driven from the phone reaches
@@ -2118,6 +2243,49 @@ mod tests {
         assert!(label.len() <= MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES);
     }
 
+    /// [behaviour] Unsupported scheduler labels leave the opaque fact intact.
+    #[test]
+    fn scheduler_display_labels_are_bounded_ascii_tokens() {
+        let context = EvidenceContext {
+            source_session_id: "synthetic-session",
+            observed_at: "2026-12-10T12:00:00Z",
+            source_version: "test_scheduler:v1",
+        };
+        for (label, accepted) in [
+            ("a".repeat(96), true),
+            ("a".repeat(97), false),
+            ("org.example:synthetic_job".into(), true),
+            ("org.example.é".into(), false),
+            ("org.example.claude".into(), false),
+            ("org.example/work".into(), false),
+            ("org.example job".into(), false),
+            (String::new(), false),
+        ] {
+            let token = token_display_label(&label, MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES);
+            let mut facts = Vec::new();
+            push_labeled_fact(
+                &mut facts,
+                "schedule_definition_id",
+                "opaque-id",
+                token,
+                Some("scheduler_label"),
+                "scheduler_inventory",
+                "corroborated",
+                &context,
+            );
+            assert_eq!(facts[0].value, "opaque-id");
+            assert_eq!(
+                facts[0].display_label.as_deref(),
+                accepted.then_some(label.as_str())
+            );
+            assert_eq!(
+                facts[0].display_label_source.as_deref(),
+                accepted.then_some("scheduler_label")
+            );
+            validate_fact_limits(&facts).unwrap();
+        }
+    }
+
     /// Mirror of the backend's display-label path check: a plain,
     /// case-insensitive substring match over the whole label.
     fn backend_rejects_label(label: &str) -> bool {
@@ -2250,6 +2418,39 @@ status = "ACTIVE"
             surviving_skills < skills_before,
             "expected skill evidence to be dropped"
         );
+
+        let protected = [
+            budget_fact("provider_surface"),
+            budget_fact("execution_mode"),
+            budget_fact("parent_session_ref"),
+        ];
+        for wide in [false, true] {
+            for label in [None, Some("org.example.synthetic")] {
+                let mut facts = protected.to_vec();
+                facts.resize_with(MAX_SESSION_ATTRIBUTION_FACTS - 1, || {
+                    if wide {
+                        wide_budget_fact("skill_id")
+                    } else {
+                        budget_fact("skill_id")
+                    }
+                });
+                let mut scheduler = budget_fact("schedule_definition_id");
+                scheduler.display_label = label.map(str::to_owned);
+                scheduler.display_label_source = label.map(|_| "scheduler_label".to_owned());
+                facts.push(scheduler);
+                facts.push(budget_fact("job_template_id"));
+                enforce_fact_limits(&mut facts);
+                assert_eq!(facts[..protected.len()], protected);
+                assert_eq!(facts.len() == MAX_SESSION_ATTRIBUTION_FACTS, !wide);
+                assert_eq!(
+                    facts
+                        .iter()
+                        .any(|fact| fact.field == "schedule_definition_id"),
+                    !wide
+                );
+                validate_fact_limits(&facts).unwrap();
+            }
+        }
     }
 
     /// The near-limit attribution case of the two-language fixture corpus.

@@ -54,6 +54,4 @@ pub(super) struct SnapshotUploadProgress {
     attempted_reason_reoffers: BTreeSet<String>,
     #[serde(skip)]
     reason_reoffer_counts: reason_reoffer::ReofferCounts,
-    #[serde(skip)]
-    terminal_contract_retry_pending_save: bool,
 }

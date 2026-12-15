@@ -40,10 +40,16 @@ NATIVE_FIXTURES = frozenset({
 # any other fixture and can be removed here.
 HEAD_ONLY_FIXTURES = (
     "claude_bad_record_sibling", "claude_paused_suffix", "codex_bad_record_sibling",
+    "claude_witnessed_family_growth", "claude_witness_legacy_owner_root",
+    "claude_listed_witness_placement",
     "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
     "claude_copy_decision_rows",
     "claude_mcp_session_start",
+    "claude_mcp_image_session_start",
     "codex_gpt_6_2_long_context",
+    "codex_desktop_root_start",
+    "codex_desktop_subagent_start",
+    "codex_mcp_full_tokens",
     "claude_status_s01_default_only",
     "claude_status_s02_lexical_tie",
     "claude_status_s03_health_first",
@@ -155,6 +161,9 @@ REQUIRED_STEP_TRACES = {
 } | {
     f"{row}-result-{run}" for row in _SCHEDULE_RESULT_ROWS
     for run in range(len(_SCHEDULE_RUN_CYCLES[row]))
+} | {
+    "codex_continuation_prepare", "ordinary_prepare_claude", "ordinary_prepare_codex",
+    "ordinary_prepare_pi",
 }
 # A new row is required on the head and can be uncompared only when absent
 # from the base. Once present on both sides its receipt must match.

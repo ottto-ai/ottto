@@ -48,7 +48,6 @@ fn parsed_items(rows: &[Value]) -> Vec<SnapshotItem> {
         "2026-10-08T00:00:00Z",
         "fp".to_string(),
         SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
         None,
         None,
         None,

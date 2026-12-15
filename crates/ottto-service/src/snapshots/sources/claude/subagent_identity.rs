@@ -158,6 +158,9 @@ pub(crate) struct ClaudeAgentMeta {
     /// `description` — the short title-shaped Task summary (e.g. "Fix flaky
     /// backend tests"). Sanitized display-label material, never a prompt body.
     pub(in crate::snapshots) description: Option<String>,
+    /// `isBuiltIn`: the provider ships this agent type. Only the boolean is
+    /// read; absent on older Claude Code versions.
+    pub(in crate::snapshots) built_in: Option<bool>,
 }
 
 /// Best-effort read of a subagent's `*.meta.json` sidecar.
@@ -198,6 +201,7 @@ pub(in crate::snapshots) fn read_claude_agent_meta(transcript_path: &Path) -> Cl
             .map(|depth| depth.to_string()),
         parent_agent_id: string_at(&value, &["parentAgentId"]).and_then(safe_attribution_token),
         description: string_at(&value, &["description"]).and_then(safe_claude_agent_display_label),
+        built_in: value.get("isBuiltIn").and_then(Value::as_bool),
     }
 }
 

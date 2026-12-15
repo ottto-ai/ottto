@@ -95,3 +95,8 @@ const UPLOAD_STALENESS_SECS: i64 = 7 * 24 * 60 * 60;
 mod tests;
 
 pub(crate) use harvest::thread_cpu_micros;
+
+#[cfg(test)]
+pub(crate) fn source_labels_for_test() -> [&'static str; 2] {
+    [file::Source::Claude.label(), file::Source::Codex.label()]
+}

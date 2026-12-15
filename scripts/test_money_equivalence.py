@@ -992,6 +992,7 @@ def receipt_dirs(testcase, base, head, bodies=None):
 
 
 @mock.patch.object(money_equivalence, "REQUIRED_STEP_TRACES", {"existing-0"})
+@mock.patch.object(money_equivalence, "HEAD_ONLY_STEP_TRACES", frozenset())
 class StepTraceTests(unittest.TestCase):
     def compare(self, base, head, missing_file=None, log=None, on_disk=None, declared=()):
         left, right = receipt_dirs(self, [], [])
@@ -1103,7 +1104,10 @@ class StepTraceTests(unittest.TestCase):
 class RequiredStepTraceTests(unittest.TestCase):
     def test_the_required_list_is_every_fixed_and_scheduling_cycle(self):
         required = money_equivalence.REQUIRED_STEP_TRACES
-        self.assertEqual(len(required), 897)
+        self.assertEqual(len(required), 901)
+        self.assertLessEqual({"codex_continuation_prepare", "ordinary_prepare_claude",
+                              "ordinary_prepare_codex", "ordinary_prepare_pi"}, required)
+        self.assertEqual(money_equivalence.HEAD_ONLY_STEP_TRACES, frozenset())
         self.assertEqual(sum(name.startswith("schedule_") for name in required), 848)
         self.assertFalse({name for name in required if name.startswith("c11_")})
         # Each scheduling run is listed at its full length, and each result row once per run.
@@ -1329,9 +1333,13 @@ class StatusFixtureCatalogTests(unittest.TestCase):
                          STATUS_FIXTURE_NAMES)
         self.assertEqual(tuple(n for n in registered if not n.startswith("claude_status_")), (
             "claude_bad_record_sibling", "claude_paused_suffix", "codex_bad_record_sibling",
+            "claude_witnessed_family_growth", "claude_witness_legacy_owner_root",
+            "claude_listed_witness_placement",
             "resumed_prefix_sidecar_receipt", "root_twin_scoped_family",
             "claude_copy_decision_rows", "claude_mcp_session_start",
-            "codex_gpt_6_2_long_context"))
+            "claude_mcp_image_session_start", "codex_gpt_6_2_long_context",
+            "codex_desktop_root_start", "codex_desktop_subagent_start",
+            "codex_mcp_full_tokens"))
         self.assertEqual(len(require_disjoint_head_only()), len(registered))
 
     def test_status_catalog_rejects_missing_duplicate_extra_and_unexecuted(self):

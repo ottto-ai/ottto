@@ -1,0 +1,96 @@
+{
+  "schema": "ottto.plain_text_cases.v1",
+  "rule": "plain unless the value holds a Unicode Cc character or one of U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069 (the daemon's memory scan plain_text)",
+  "cases": [
+    {
+      "text": "web",
+      "plain": true,
+      "why": "plain name"
+    },
+    {
+      "text": "\ud83d\udc69\u200d\ud83d\udcbb notes",
+      "plain": true,
+      "why": "ZWJ inside an emoji (format character)"
+    },
+    {
+      "text": "a\u00a0b",
+      "plain": true,
+      "why": "no-break space"
+    },
+    {
+      "text": "a\u202fb",
+      "plain": true,
+      "why": "narrow no-break space, just past the embedding controls"
+    },
+    {
+      "text": "a\u200bb",
+      "plain": true,
+      "why": "zero-width space (format, not bidi)"
+    },
+    {
+      "text": "a\u206ab",
+      "plain": true,
+      "why": "U+206A, just past the isolates"
+    },
+    {
+      "text": "a\u2028b",
+      "plain": true,
+      "why": "line separator is not Cc (the daemon admits it too)"
+    },
+    {
+      "text": "tab\there",
+      "plain": false,
+      "why": "TAB (Cc)"
+    },
+    {
+      "text": "bell\u0007",
+      "plain": false,
+      "why": "BEL (Cc)"
+    },
+    {
+      "text": "del\u007f",
+      "plain": false,
+      "why": "DEL (Cc)"
+    },
+    {
+      "text": "nel\u0085",
+      "plain": false,
+      "why": "NEL (C1 Cc)"
+    },
+    {
+      "text": "a\u061cb",
+      "plain": false,
+      "why": "ARABIC LETTER MARK"
+    },
+    {
+      "text": "a\u200eb",
+      "plain": false,
+      "why": "LEFT-TO-RIGHT MARK"
+    },
+    {
+      "text": "a\u200fb",
+      "plain": false,
+      "why": "RIGHT-TO-LEFT MARK"
+    },
+    {
+      "text": "a\u202ab",
+      "plain": false,
+      "why": "LEFT-TO-RIGHT EMBEDDING"
+    },
+    {
+      "text": "cod\u202egnp.md",
+      "plain": false,
+      "why": "RIGHT-TO-LEFT OVERRIDE"
+    },
+    {
+      "text": "a\u2066b",
+      "plain": false,
+      "why": "LEFT-TO-RIGHT ISOLATE"
+    },
+    {
+      "text": "a\u2069b",
+      "plain": false,
+      "why": "POP DIRECTIONAL ISOLATE"
+    }
+  ]
+}

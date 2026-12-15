@@ -204,11 +204,10 @@ fn realistic_rows(responses: Range<usize>, tools: &[&str]) -> Vec<Value> {
 fn native_parser(path: &Path) -> (OwnedJsonlParser, String) {
     let mut file = File::open(path).unwrap();
     let expected = opened_object_identity(SnapshotSource::ClaudeCode, &mut file).unwrap();
-    let parser = OwnedJsonlParser::new(
+    let parser = OwnedJsonlParser::open_plain(
         file,
         path,
         SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
         Some(&CodexTitleMetadata::default()),
     )
     .unwrap();

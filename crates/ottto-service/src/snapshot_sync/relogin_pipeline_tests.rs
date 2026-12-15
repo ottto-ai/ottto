@@ -35,6 +35,7 @@ fn relogin_alias_keeps_accepted_history_without_a_reread() {
     std::fs::write(secrets.join(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT), "secret-a").unwrap();
     write_native_bootstrap_sidecars(&fixture, &support);
     let collection = || AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
         source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
         codex_scan_homes: Vec::new(),
@@ -346,6 +347,7 @@ fn owner_return_preserves_all_source_carry() {
             })
             .unwrap();
             let collection = || AgentStatusCollection {
+                codex_status_counts: None,
                 snapshots: vec![test_agent_status(source_kind(source))],
                 source_health_snapshot: test_agent_status(source_kind(source)),
                 codex_scan_homes: vec![fixture.home.join(".codex")],
@@ -864,6 +866,7 @@ fn account_return_history_row(recorded_a: bool) {
         })
         .unwrap();
         let collection = || AgentStatusCollection {
+            codex_status_counts: None,
             snapshots: vec![test_agent_status(source_kind(source))],
             source_health_snapshot: test_agent_status(source_kind(source)),
             codex_scan_homes: vec![fixture.home.join(".codex")],

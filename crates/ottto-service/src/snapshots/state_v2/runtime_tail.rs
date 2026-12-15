@@ -209,15 +209,34 @@ pub(in crate::snapshots) fn carried_sessions(index: &ScanIndex, keys: &[&str]) -
     })
     .ok()?
 }
+/// A kind of RAM cache that keeps facts derived from committed heads. Each
+/// kind has its own head-write log on a route, so one kind's take never
+/// drains another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::snapshots) enum HeadLogConsumer {
+    /// The Codex header inventory's durable facts.
+    Inventory,
+    /// The Codex fresh-data probe's settled answers.
+    FreshProbe,
+}
+impl HeadLogConsumer {
+    fn slot(self) -> usize {
+        match self {
+            Self::Inventory => 0,
+            Self::FreshProbe => 1,
+        }
+    }
+}
 /// Files whose committed head a commit may have changed since `consumer`'s
-/// last call, for the Codex header inventory's durable facts. `None` (its
-/// first call, another consumer's since, or a new session): any head may have.
+/// last call for `kind`. `None` (its first call, another consumer's of the
+/// same kind since, or a new session): any head may have.
 pub(in crate::snapshots) fn take_head_writes(
     path: &Path,
+    kind: HeadLogConsumer,
     consumer: usize,
 ) -> Result<Option<Vec<String>>> {
     with_state(path, |state| {
-        let previous = state.head_writes.replace((consumer, BTreeSet::new()));
+        let previous = state.head_writes[kind.slot()].replace((consumer, BTreeSet::new()));
         Ok(previous
             .filter(|(owner, _)| *owner == consumer)
             .map(|(_, keys)| {
@@ -245,6 +264,12 @@ pub(in crate::snapshots) fn load_tail_pages(
     include: impl Fn(Collection) -> bool,
     mut visit: impl FnMut(Collection, u64, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
+    // The read and its report after the transaction are the route's.
+    let _route = index
+        .v2()
+        .persistence_v2
+        .as_ref()
+        .map(|runtime| runtime.routed());
     let started = Instant::now();
     let mut bytes = 0u64;
     read_txn_at(index, |tx, stamp| {
@@ -325,6 +350,7 @@ pub(super) fn discard_at_exit(path: &Path) {
 /// only a confirmed G+1 promotes it, so stale siblings at G then refuse.
 fn exit_commit(path: &Path, runtime: &std::sync::Weak<Runtime>) -> Result<()> {
     let runtime = runtime.upgrade().ok_or(Hold::ReloadRequired)?;
+    let _route = runtime.routed();
     let _owner = super::super::super::CheckpointLock::acquire(path)?;
     let expected = runtime
         .session

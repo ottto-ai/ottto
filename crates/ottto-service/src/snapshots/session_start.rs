@@ -38,10 +38,18 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+mod catalog_replay;
+mod codex_full_tools;
 mod mcp_roster;
 
+pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
 pub(crate) use mcp_roster::McpServerRow;
+pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
+pub(super) use mcp_roster::{
+    McpRosterFact, MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_OPEN_TOKENS_VERSION,
+    MCP_SERVER_TOKENS_VERSION,
+};
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
 /// `start_config_fingerprint`: the first 16 hex digits of
@@ -85,6 +93,8 @@ enum Part {
     Other,
 }
 const PARTS: usize = 11;
+/// Blob-only count of image and document items whose size is unknown.
+const BLOB_OPAQUE: usize = PARTS;
 
 impl Part {
     /// "Yours": the configuration text a user controls. Feeds the start
@@ -250,9 +260,16 @@ fn node_bytes<V>() -> usize {
         + 11 * (std::mem::size_of::<String>() + std::mem::size_of::<V>())
 }
 
+/// Keep opening admission at the same boundary after adding the blob-only
+/// slot. Its extra space is bounded by the existing blob admission limit
+/// and is included in the structural heap accounting.
+fn blob_node_charge() -> usize {
+    node_bytes::<ClaudeBlob>() - 11 * std::mem::size_of::<u64>()
+}
+
 /// The empty root each map is charged even before its first entry.
 fn root_bytes() -> usize {
-    node_bytes::<OpeningFileState>() + node_bytes::<OpeningCall>() + node_bytes::<ClaudeBlob>()
+    node_bytes::<OpeningFileState>() + node_bytes::<OpeningCall>() + blob_node_charge()
 }
 
 fn file_bytes(key: &str, file: &OpeningFileState) -> usize {
@@ -273,7 +290,7 @@ fn call_bytes(id: &str, call: &OpeningCall) -> usize {
 /// A blob entry: its node plus its inline key, charged in full (the node
 /// estimate already holds a `String`-sized key slot).
 fn blob_bytes() -> usize {
-    node_bytes::<ClaudeBlob>() + std::mem::size_of::<ClaudeRequestKey>()
+    blob_node_charge() + std::mem::size_of::<ClaudeRequestKey>()
 }
 
 /// A Claude `api-request-shape` or `api-request-blob` key (`shapeHash`, blob
@@ -486,7 +503,8 @@ impl OpeningRequest {
 /// holds message text.
 #[derive(Debug, Clone, Default)]
 struct ClaudeBlob {
-    parts: [u64; PARTS],
+    parts: [u64; PARTS + 1],
+    // Assistant history, or a legacy blob refused by its writer.
     unmeasurable: bool,
     config_digest: Option<ConfigDigest>,
 }
@@ -587,7 +605,7 @@ crate::durable_tail_codec::durable_struct!(OpeningRequest {
 });
 crate::heap_layout_bound::fields!(ClaudeBlob; parts, unmeasurable, config_digest);
 crate::durable_tail_codec::durable_struct!(ClaudeBlob {
-    G parts: [u64; PARTS],
+    G parts: [u64; PARTS + 1],
     N unmeasurable: bool,
     // A reversible rolling digest of instruction text: content, never
     // in a record body; stored with the opening-settings session fact.
@@ -673,6 +691,19 @@ impl SessionStartState {
     /// The transcript starts with records copied from another session.
     pub(in crate::snapshots) fn note_inherited_prefix(&mut self) {
         self.inherited_prefix = true;
+    }
+
+    pub(in crate::snapshots) fn inherited_prefix(&self) -> bool {
+        self.inherited_prefix
+    }
+
+    /// The MCP tool-name catalog's lists from `sink` against this roster's
+    /// rows; `None` without a roster or once it saturated.
+    fn mcp_catalog_lists(
+        &self,
+        sink: mcp_roster::CatalogSink,
+    ) -> Option<Vec<Result<CatalogList, CatalogSkip>>> {
+        self.mcp_roster.as_ref()?.catalog_lists(sink)
     }
 
     fn note_client_version(&mut self, version: Option<&str>) {
@@ -788,85 +819,6 @@ impl SessionStartState {
     /// sealed start kept opaque.
     pub(in crate::snapshots) fn has_sealed_codex_start(&self) -> bool {
         self.codex_sealed_start.is_some() || self.codex_tokens.stored()
-    }
-
-    /// The sealed start's extension, byte for byte, after the prelude fact's
-    /// version 1 fields.
-    pub(in crate::snapshots) fn put_sealed_codex_start(
-        &self,
-        e: &mut crate::durable_tail_codec::Enc<'_>,
-    ) -> Result<(), crate::durable_tail_codec::Refuse> {
-        use crate::durable_tail_codec::Enc;
-        if let Some(sealed) = &self.codex_sealed_start {
-            return e.len_prefixed(&sealed.extension);
-        }
-        if !self.codex_tokens.stored() {
-            return Ok(());
-        }
-        let extension = Enc::count_write(usize::MAX, |e| {
-            e.varint(CODEX_START_EXTENSION_LAYOUT)?;
-            self.codex_tokens.put_header(e)?;
-            let state = Enc::count_write(usize::MAX, |e| self.codex_tokens.put_state(e))?;
-            e.len_prefixed(&state)
-        })?;
-        e.len_prefixed(&extension)
-    }
-
-    /// Restores a version 2 prelude fact's extension. A sealed start is kept
-    /// with its bytes, whatever this build later reads in the prelude; a
-    /// provisional one is dropped, so the fact is written back as version 1
-    /// and this build's own reading of the prelude stands. A header outside
-    /// its rules, or a layout 1 extension with bytes after its token state,
-    /// is corrupt.
-    pub(in crate::snapshots) fn take_codex_prelude_extension(
-        &mut self,
-        extension: &[u8],
-    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
-        use crate::durable_tail_codec::{Corrupt, Dec, Durable};
-        let mut d = Dec::new(extension);
-        let layout = d.varint()?;
-        let (seal, request1) = (d.raw(1)?[0], d.raw(1)?[0]);
-        if layout == 0 || !matches!((seal, request1), (0, 0) | (1, 1) | (1, 2)) {
-            return Err(Corrupt);
-        }
-        let first_request = if bool::take(&mut d)? {
-            Some(FirstRequestParts {
-                uncached_input: Durable::take(&mut d)?,
-                cache_read: Durable::take(&mut d)?,
-                cache_write_5m: Durable::take(&mut d)?,
-                cache_write_1h: Durable::take(&mut d)?,
-            })
-        } else {
-            None
-        };
-        if first_request.is_some() != (request1 == 1) {
-            return Err(Corrupt);
-        }
-        if layout == CODEX_START_EXTENSION_LAYOUT {
-            // This build's own layout: its token state, open or sealed.
-            let state = d.len_prefixed()?;
-            d.finish()?;
-            if first_request.is_some_and(|first| {
-                first.cache_write_5m.is_some() || first.cache_write_1h.is_some()
-            }) {
-                return Err(Corrupt);
-            }
-            let breakdown = first_request.map(|first| codex_tokens::Breakdown {
-                uncached_input: first.uncached_input,
-                cache_read: first.cache_read,
-            });
-            self.codex_tokens = CodexStartTokens::take_state(seal, breakdown, state)?;
-            self.codex_sealed_start = None;
-            return Ok(());
-        }
-        // A later layout: a sealed start is kept with its bytes and its
-        // breakdown; a provisional one is dropped (the start stays as its
-        // version 1 fields leave it).
-        self.codex_sealed_start = (seal == 1).then(|| SealedCodexStart {
-            extension: extension.to_vec(),
-            first_request,
-        });
-        Ok(())
     }
 
     /// Replaces the start's token state (tests: a start as a non-counting
@@ -1109,9 +1061,9 @@ impl SessionStartState {
                 self.claude_blob(value)
             }
             Some("api-request") if responses == 0 && !self.parts_closed => {
-                self.claude_request(value);
+                let shape_proven = self.claude_request(value);
                 if let Some(roster) = &mut self.mcp_roster {
-                    roster.finish_shape(self.mcp_schemas.is_some());
+                    roster.finish_shape(shape_proven);
                 }
             }
             Some("assistant") if responses >= 1 => {
@@ -1272,32 +1224,53 @@ impl SessionStartState {
                     let digest = blob.config_digest.get_or_insert_with(ConfigDigest::default);
                     blob.parts[Part::McpNames as usize] += json_units_digest(tool, Some(digest));
                 }
-                (Some("image" | "document"), _) => blob.unmeasurable = true,
+                (Some("image" | "document"), _) => blob.parts[BLOB_OPAQUE] += 1,
                 _ => blob.parts[Part::Other as usize] += json_units(item),
             }
         }
         self.claude_blobs.insert(key, blob);
     }
 
-    /// The first `api-request`: request 1's tail of measured blobs.
-    fn claude_request(&mut self, value: &Value) {
+    /// A fresh request binds the staged tools even if a user blob's size
+    /// is unknown. Check the whole tail before committing any roster row.
+    fn request_one_shape_proven(&self, value: &Value, tail: Option<&[Value]>) -> bool {
+        if self.parts_unmeasurable || value.get("base").is_some() {
+            return false;
+        }
+        let (Some((key, ..)), Some(tail)) = (self.claude_shape, tail) else {
+            return false;
+        };
+        str_at(value, "shapeHash").map(ClaudeRequestKey::shape) == Some(key)
+            && tail.iter().all(|hash| {
+                hash.as_str()
+                    .and_then(|hash| self.claude_blobs.get(&ClaudeRequestKey::blob(hash)))
+                    .is_some_and(|blob| !blob.unmeasurable)
+            })
+    }
+
+    /// The first `api-request`: prove the tools and measure what the tail allows.
+    fn claude_request(&mut self, value: &Value) -> bool {
+        let tail = value
+            .get("tail")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice);
+        let shape_proven = self.request_one_shape_proven(value, tail);
         self.parts_closed = true;
         let shape = self.claude_shape.take();
         // Kept below only when request 1 measures in full.
         let mcp_schemas = self.mcp_schemas.take();
         let blobs = std::mem::take(&mut self.claude_blobs);
         self.recount_held();
-        let tail = value.get("tail").and_then(Value::as_array);
         let (Some((shape_key, system, tools)), Some(tail)) = (shape, tail) else {
             self.parts_unmeasurable = true;
-            return;
+            return shape_proven;
         };
         // A `base` continues an earlier request: history was copied in.
         if value.get("base").is_some()
             || str_at(value, "shapeHash").map(ClaudeRequestKey::shape) != Some(shape_key)
         {
             self.parts_unmeasurable = true;
-            return;
+            return shape_proven;
         }
         self.parts[Part::System as usize] += system;
         self.parts[Part::Tools as usize] += tools;
@@ -1306,8 +1279,8 @@ impl SessionStartState {
                 .as_str()
                 .and_then(|hash| blobs.get(&ClaudeRequestKey::blob(hash)))
             {
-                Some(blob) if !blob.unmeasurable => {
-                    for (total, part) in self.parts.iter_mut().zip(blob.parts) {
+                Some(blob) if !blob.unmeasurable && blob.parts[BLOB_OPAQUE] == 0 => {
+                    for (total, part) in self.parts.iter_mut().zip(&blob.parts[..PARTS]) {
                         *total += part;
                     }
                     if let Some(digest) = blob.config_digest {
@@ -1316,11 +1289,12 @@ impl SessionStartState {
                 }
                 _ => {
                     self.parts_unmeasurable = true;
-                    return;
+                    return shape_proven;
                 }
             }
         }
         self.mcp_schemas = mcp_schemas.filter(|_| !self.parts_unmeasurable);
+        shape_proven
     }
 
     fn claude_tool_uses(&mut self, value: &Value, response: u8, cwd: Option<&Path>) {
@@ -1412,97 +1386,57 @@ impl SessionStartState {
         if self.frozen {
             return;
         }
-        self.feed_codex_prelude(row);
+        self.feed_codex_prelude(row, &[]);
+        if matches!(self.codex_tokens, CodexStartTokens::Open(_))
+            && self
+                .codex_prelude
+                .as_ref()
+                .is_some_and(|parser| parser.prelude().is_fork)
+            && let Some(roster) = &mut self.mcp_roster
+        {
+            roster.invalidate_codex_tools();
+        }
     }
 
     /// Feeds the one Codex prelude parser and folds the
-    /// configuration blocks it counts into the start fingerprint.
-    fn feed_codex_prelude(&mut self, row: &Value) {
+    /// configuration blocks it counts into the start fingerprint. The count
+    /// of a deferred block fills the tokens of the roster rows whose
+    /// `deferred_chars` took one of its `lines`.
+    fn feed_codex_prelude(&mut self, row: &Value, lines: &[mcp_roster::NamespaceLine<'_>]) {
         let parser = self.codex_prelude.get_or_insert_with(|| {
             Box::new(CodexPreludeParser::matching_only(MAX_CODEX_AGENTS_MD_BYTES))
         });
         let digest = &mut self.config_digest;
         let tokens = &mut self.codex_tokens;
+        let mut line_tokens = Vec::new();
+        let mut duplicate_system = false;
         parser.observe_with(row, |kind, text| {
             if codex_part(kind).is_some_and(Part::is_config) {
                 fold_digest(&mut *digest, text.as_bytes());
             }
             if let CodexStartTokens::Open(open) = tokens {
-                count_codex_block(open, kind, text);
+                // The existing meter coalesces identical System copies. A
+                // whole-request proof cannot use the coalesced text as input.
+                duplicate_system |= kind == BlockKind::BaseInstructions
+                    && !open.input_closed
+                    && open.logged.is_some();
+                count_codex_block(open, kind, text, lines, &mut line_tokens);
             }
         });
+        if let Some(roster) = &mut self.mcp_roster {
+            if duplicate_system {
+                roster.invalidate_codex_tools();
+            }
+            for (row, tokens) in line_tokens {
+                roster.set_line_tokens(row, tokens);
+            }
+        }
     }
 
     fn codex_input_closed(&self) -> bool {
         self.codex_prelude
             .as_ref()
             .is_some_and(|parser| parser.prelude().input_closed)
-    }
-
-    /// One owned Codex line.
-    pub(in crate::snapshots) fn observe_codex_line(&mut self, value: &Value, cwd: Option<&Path>) {
-        let opening = self.codex_requests == 0 && !self.codex_input_closed();
-        if let Some(roster) = &mut self.mcp_roster {
-            roster.observe_codex(value, opening);
-        }
-        if self.frozen {
-            return;
-        }
-        // `session_meta` rows reach the parser before ownership.
-        if str_at(value, "type") != Some("session_meta") {
-            self.feed_codex_prelude(value);
-        }
-        let Some(payload) = value.get("payload") else {
-            return;
-        };
-        match (str_at(value, "type"), str_at(payload, "type")) {
-            (Some("response_item"), Some("additional_tools")) if !self.codex_input_closed() => {
-                self.codex_tools_logged = true;
-                self.parts[Part::Tools as usize] += payload
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(json_units)
-                    .sum::<u64>();
-            }
-            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
-                let response = self.codex_requests + 1;
-                if response <= 2 {
-                    self.response_tool_calls[usize::from(response - 1)] += 1;
-                    if let (Some(id), Some(name)) =
-                        (str_at(payload, "call_id"), str_at(payload, "name"))
-                    {
-                        self.open_call(id, response, name);
-                        self.last_codex_call = self.calls.contains_key(id).then(|| id.to_string());
-                    }
-                }
-            }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                if let Some(id) = str_at(payload, "call_id") {
-                    let output = payload.get("output");
-                    self.answer_call(
-                        id,
-                        tool_output_units(output),
-                        codex_output_truncated(output),
-                    );
-                }
-            }
-            (Some("event_msg"), Some("exec_command_end")) => {
-                if let Some(id) = str_at(payload, "call_id").map(str::to_string) {
-                    self.codex_parsed_command(&id, payload, cwd);
-                }
-            }
-            (Some("event_msg"), Some("item_completed")) => {
-                let item = payload.get("item").unwrap_or(&Value::Null);
-                if str_at(item, "type") == Some("CommandExecution") {
-                    if let Some(id) = self.last_codex_call.clone() {
-                        self.codex_parsed_command(&id, item, cwd);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     fn codex_parsed_command(&mut self, call_id: &str, record: &Value, cwd: Option<&Path>) {
@@ -1638,6 +1572,9 @@ impl SessionStartState {
             };
             let mut open = open_codex_tokens(payload, fork);
             open.prior = prior;
+            if let Some(roster) = self.mcp_roster.as_deref_mut().filter(|_| open.counting) {
+                roster.begin_codex_tools();
+            }
             self.codex_tokens = CodexStartTokens::Open(open);
             return;
         }
@@ -1718,6 +1655,7 @@ impl SessionStartState {
                     codex_tokens::Reason::CountedBeforeUpdate as usize,
                 );
                 self.codex_tokens = CodexStartTokens::RestoredV1;
+                self.drop_mcp_line_tokens();
                 return;
             }
         }
@@ -1725,7 +1663,33 @@ impl SessionStartState {
             codex_tokens::Outcome::Group(_) => 0,
             codex_tokens::Outcome::Reason(reason) => reason as usize,
         });
+        let group = matches!(sealed.outcome, codex_tokens::Outcome::Group(_));
+        if let Some(roster) = &mut self.mcp_roster {
+            if let (codex_tokens::Outcome::Group(parts), Some(first_turn), false) =
+                (sealed.outcome, first_turn, open.meter_failed)
+            {
+                roster.prove_codex_tools(
+                    parts,
+                    sealed.system_source == codex_tokens::SystemSource::Metadata,
+                    first_turn,
+                );
+            } else {
+                roster.invalidate_codex_tools();
+            }
+        }
         self.codex_tokens = CodexStartTokens::Sealed(sealed);
+        if !group {
+            self.drop_mcp_line_tokens();
+        }
+    }
+
+    /// A start sealed without its token group sends no row tokens: its
+    /// roster keeps none, so its fact stays version 1.
+    fn drop_mcp_line_tokens(&mut self) {
+        if let Some(roster) = &mut self.mcp_roster {
+            roster.clear_line_tokens();
+            roster.invalidate_codex_tools();
+        }
     }
 
     /// A complete owned row that did not parse: while input is open the
@@ -2004,6 +1968,7 @@ impl SessionStartState {
         device_salt: Option<&[u8; 32]>,
         counted_sizes: Option<[Option<u64>; 3]>,
     ) -> Option<SnapshotSessionStart> {
+        let mcp_full_tokens_bindable = matches!(self.mcp_roster_fact(), McpRosterFact::V3(_));
         let matching_incomplete = self.file_matching_incomplete();
         let parts = if method == CODEX_PARTS_METHOD {
             self.codex_parts()
@@ -2183,10 +2148,13 @@ impl SessionStartState {
                 start.counted_request_50_context_tokens,
             ] = counted_sizes.unwrap_or_default();
         }
-        if let Some(roster) = self.mcp_roster {
+        if let Some(mut roster) = self.mcp_roster {
+            roster.require_full_tokens_binding(mcp_full_tokens_bindable);
             (start.mcp_roster_rows, start.mcp_roster_changed) = roster.into_rows(
                 start.start_chars_mcp_schemas.is_some(),
                 start.start_chars_mcp_instructions,
+                start.start_chars_mcp_names,
+                start.start_tokens_mcp_names,
             );
         }
         start.into_measured()
@@ -2221,10 +2189,13 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
     if str_at(meta, "model_provider") != Some(codex_tokens::SUPPORTED_PROVIDER) {
         open.reason = worst(open.reason, Reason::ProviderNotSupported);
     }
-    if originator != Some(codex_tokens::SUPPORTED_ORIGINATOR) {
+    if !matches!(
+        originator,
+        Some(codex_tokens::CODEX_EXEC_ORIGINATOR | "Codex Desktop")
+    ) {
         open.reason = worst(open.reason, Reason::OriginatorGated);
     }
-    open.metadata_tested = originator == Some(codex_tokens::SUPPORTED_ORIGINATOR)
+    open.metadata_tested = originator == Some(codex_tokens::CODEX_EXEC_ORIGINATOR)
         && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested);
     // The meter runs only past these gates; a fork sends `not_fresh_start`.
     open.counting = open.reason.is_none() && !fork;
@@ -2274,8 +2245,16 @@ fn codex_token_part(kind: BlockKind) -> usize {
 
 /// Counts one request-1 block the prelude parser lends (only while its
 /// input is open). A logged System copy is kept apart; System is chosen at
-/// the seal.
-fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text: &str) {
+/// the seal. A deferred block's count also gives, for each of `lines` in
+/// this very block, the tokens wholly inside that line (`line_tokens`, by
+/// roster row).
+fn count_codex_block(
+    open: &mut codex_tokens::Provisional,
+    kind: BlockKind,
+    text: &str,
+    lines: &[mcp_roster::NamespaceLine<'_>],
+    line_tokens: &mut Vec<(usize, u64)>,
+) {
     use codex_tokens::SYSTEM;
     if open.input_closed {
         return;
@@ -2313,10 +2292,22 @@ fn count_codex_block(open: &mut codex_tokens::Provisional, kind: BlockKind, text
     if !open.counting {
         return;
     }
-    match crate::start_token_meter::count(text)
-        .and_then(|tokens| open.parts[part].checked_add(tokens))
+    // The roster's lines in this block (the same text, not an equal copy),
+    // in byte order: at most one per row.
+    let mut rows: Vec<_> = lines
+        .iter()
+        .filter(|line| kind == BlockKind::DeferredTools && std::ptr::eq(line.block, text))
+        .map(|line| (line.span.clone(), line.row))
+        .collect();
+    rows.sort_unstable_by_key(|(span, _)| span.start);
+    let spans: Vec<_> = rows.iter().map(|(span, _)| span.clone()).collect();
+    match crate::start_token_meter::count_within(text, &spans)
+        .and_then(|(tokens, within)| Some((open.parts[part].checked_add(tokens)?, within)))
     {
-        Some(total) => open.parts[part] = total,
+        Some((total, within)) => {
+            open.parts[part] = total;
+            line_tokens.extend(rows.iter().map(|(_, row)| *row).zip(within));
+        }
         None => {
             open.meter_failed = true;
             open.counting = false;
@@ -2682,10 +2673,13 @@ pub struct SnapshotSessionStart {
     pub start_tokens_unavailable: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_config_fingerprint: Option<String>,
+    /// The roster method and its list travel together: present only when
+    /// the upload policy sent a list, which is empty when the complete
+    /// roster found no MCP server at start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) start_mcp_servers_method: Option<&'static str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) start_mcp_servers: Vec<McpServerRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) start_mcp_servers: Option<Vec<McpServerRow>>,
     #[serde(skip)]
     pub(crate) mcp_roster_rows: LocalRosterRows,
     #[serde(skip)]
@@ -2920,6 +2914,9 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{add_desktop_subagent_input, desktop_root_rows};
 
 #[cfg(test)]
 #[path = "session_start/tests/mcp_roster.rs"]

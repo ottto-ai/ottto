@@ -15,6 +15,8 @@ use crate::problem_detail_is_usage_limited;
 use crate::repair_authority_for_state;
 use crate::retain_latest_local_health_events;
 use crate::setup_safe_repair_approval;
+use crate::snapshot_sync;
+use crate::snapshots::SnapshotSource;
 use crate::source_descriptor;
 use crate::source_display_name;
 use crate::source_slug;
@@ -304,7 +306,7 @@ impl LocalDaemon {
     ) -> Result<Vec<AgentStatusSnapshot>, LocalApiError> {
         let sources = match source {
             Some(source) => vec![source],
-            None => vec![SourceKind::Codex, SourceKind::ClaudeCode, SourceKind::Pi],
+            None => SnapshotSource::ALL.map(snapshot_sync::source_kind).to_vec(),
         };
         let collections = sources
             .iter()

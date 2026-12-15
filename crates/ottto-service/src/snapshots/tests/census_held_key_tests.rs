@@ -217,6 +217,15 @@ fn locally_held_keys_revert_to_committed_revision_and_keep_manifest() {
         &held,
         &BTreeSet::new()
     ));
+    fresh_family_evidence
+        .claude_usage_authority_quarantine
+        .remove("fresh-held");
+    let (restorable, counts) =
+        crate::local_resource_diagnostics::stored_proof::tests::observe(|| {
+            fresh_family_evidence.locally_held_keys_restorable(&previous, &held, &BTreeSet::new())
+        });
+    assert!(!restorable);
+    assert_eq!(counts["holds"], 1);
     let mut previous_family_evidence = previous.clone();
     previous_family_evidence
         .insert_unproven_terminal_claude_authority_for_test("fresh-held", &hex64('a'));

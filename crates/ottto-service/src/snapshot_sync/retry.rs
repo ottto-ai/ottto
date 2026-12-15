@@ -202,22 +202,19 @@ pub(super) fn source_paced_due(source: SnapshotSource) -> Option<Instant> {
 
 /// The earliest paced scan across sources, for the cycle's wake time.
 pub(super) fn paced_scan_due() -> Option<Instant> {
-    [
-        SnapshotSource::ClaudeCode,
-        SnapshotSource::Codex,
-        SnapshotSource::Pi,
-    ]
-    .into_iter()
-    .filter_map(|source| {
-        let paced = with_source_cadence(source, |cadence| cadence.paced_scan_due()).flatten()?;
-        let deadlines = source_upload_deadlines().lock().ok()?;
-        Some(
-            deadlines
-                .get(source.api_slug())
-                .map_or(paced, |due| paced.max(*due)),
-        )
-    })
-    .min()
+    SnapshotSource::CLAUDE_FIRST
+        .into_iter()
+        .filter_map(|source| {
+            let paced =
+                with_source_cadence(source, |cadence| cadence.paced_scan_due()).flatten()?;
+            let deadlines = source_upload_deadlines().lock().ok()?;
+            Some(
+                deadlines
+                    .get(source.api_slug())
+                    .map_or(paced, |due| paced.max(*due)),
+            )
+        })
+        .min()
 }
 
 pub(super) fn source_cadence_wait(source: SnapshotSource) -> Option<Duration> {
@@ -427,8 +424,14 @@ pub(super) fn source_upload_backoff_remaining(source: SnapshotSource) -> Option<
     Some(deadline - now)
 }
 
+/// Whether `source` is deferred by a shed now (tests outside this module).
 #[cfg(test)]
-pub(super) fn clear_source_upload_deadlines_for_test() {
+pub(crate) fn source_upload_deferred_for_test(source: SnapshotSource) -> bool {
+    source_upload_backoff_remaining(source).is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_source_upload_deadlines_for_test() {
     if let Ok(mut deadlines) = source_upload_deadlines().lock() {
         deadlines.clear();
     }

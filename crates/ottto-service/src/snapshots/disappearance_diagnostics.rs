@@ -2,7 +2,7 @@
 //! Independent relaxed loads are non-atomic across counters and overflow. A wrap
 //! can be visible before its sticky flag: even false cannot prove exact concurrent
 //! conservation. First/reset/gap/missing-field/restored-window attribution is UNKNOWN.
-use super::SnapshotSource;
+use super::{PerSource, SnapshotSource};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -114,7 +114,7 @@ impl Counters {
     }
 }
 
-static TOTALS: [Counters; 3] = [const { Counters::new() }; 3];
+static TOTALS: PerSource<Counters> = [const { Counters::new() }; SnapshotSource::COUNT];
 
 /// Fixed order: NotFound, unresolved root, changed preflight, changed target.
 /// `not_found_sites` splits the walk, candidate and open NotFounds by site in
@@ -191,25 +191,26 @@ pub(super) fn snapshot(source: SnapshotSource) -> Totals {
 }
 
 #[cfg(test)]
-pub(crate) type SiteEvents = [[[u64; OUTCOMES]; SITES]; 3];
+pub(crate) type SiteEvents = PerSource<[[u64; OUTCOMES]; SITES]>;
 
 #[cfg(test)]
 thread_local! {
-    static TEST_EVENTS: std::cell::Cell<Option<[[u64; 4]; 3]>> = const { std::cell::Cell::new(None) };
+    static TEST_EVENTS: std::cell::Cell<Option<PerSource<[u64; 4]>>> = const { std::cell::Cell::new(None) };
     static TEST_SITE_EVENTS: std::cell::Cell<Option<SiteEvents>> = const { std::cell::Cell::new(None) };
-    static TEST_VANISHED_EVENTS: std::cell::Cell<Option<[[u64; VANISHED]; 3]>> = const { std::cell::Cell::new(None) };
+    static TEST_VANISHED_EVENTS: std::cell::Cell<Option<PerSource<[u64; VANISHED]>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Observe actual caller-thread producers without global resets or decision hooks.
 #[cfg(test)]
-pub(super) fn observe<T>(f: impl FnOnce() -> T) -> (T, [[u64; 4]; 3]) {
-    struct Reset(Option<[[u64; 4]; 3]>);
+pub(super) fn observe<T>(f: impl FnOnce() -> T) -> (T, PerSource<[u64; 4]>) {
+    struct Reset(Option<PerSource<[u64; 4]>>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_EVENTS.with(|events| events.set(self.0));
         }
     }
-    let reset = Reset(TEST_EVENTS.with(|events| events.replace(Some([[0; 4]; 3]))));
+    let reset =
+        Reset(TEST_EVENTS.with(|events| events.replace(Some([[0; 4]; SnapshotSource::COUNT]))));
     let result = f();
     let counts = TEST_EVENTS.with(|events| events.get().unwrap());
     drop(reset);
@@ -225,8 +226,10 @@ pub(crate) fn observe_sites<T>(f: impl FnOnce() -> T) -> (T, SiteEvents) {
             TEST_SITE_EVENTS.with(|events| events.set(self.0));
         }
     }
-    let reset =
-        Reset(TEST_SITE_EVENTS.with(|events| events.replace(Some([[[0; OUTCOMES]; SITES]; 3]))));
+    let reset = Reset(
+        TEST_SITE_EVENTS
+            .with(|events| events.replace(Some([[[0; OUTCOMES]; SITES]; SnapshotSource::COUNT]))),
+    );
     let result = f();
     let counts = TEST_SITE_EVENTS.with(|events| events.get().unwrap());
     drop(reset);
@@ -235,14 +238,17 @@ pub(crate) fn observe_sites<T>(f: impl FnOnce() -> T) -> (T, SiteEvents) {
 
 /// The caller-thread vanished-member retirement counts, per source, `Vanished` order.
 #[cfg(test)]
-pub(super) fn observe_vanished<T>(f: impl FnOnce() -> T) -> (T, [[u64; VANISHED]; 3]) {
-    struct Reset(Option<[[u64; VANISHED]; 3]>);
+pub(super) fn observe_vanished<T>(f: impl FnOnce() -> T) -> (T, PerSource<[u64; VANISHED]>) {
+    struct Reset(Option<PerSource<[u64; VANISHED]>>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_VANISHED_EVENTS.with(|events| events.set(self.0));
         }
     }
-    let reset = Reset(TEST_VANISHED_EVENTS.with(|events| events.replace(Some([[0; VANISHED]; 3]))));
+    let reset = Reset(
+        TEST_VANISHED_EVENTS
+            .with(|events| events.replace(Some([[0; VANISHED]; SnapshotSource::COUNT]))),
+    );
     let result = f();
     let counts = TEST_VANISHED_EVENTS.with(|events| events.get().unwrap());
     drop(reset);

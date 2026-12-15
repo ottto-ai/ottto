@@ -213,7 +213,7 @@ fn unchanged_stale_debt_never_reads_on_automatic_retry_passes() {
             progress.quarantined_fingerprints[&fp].disposition,
             disposition
         );
-        assert!(save_terminal_contract_claims_for_scan(
+        assert!(save_quarantine_retries_for_scan(
             &mut index,
             &progress,
             &scratch.join("index.json")

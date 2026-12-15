@@ -4,7 +4,7 @@
 
 #[cfg(test)]
 use super::CodexAppServerTestTimeouts;
-use super::{AgentStatusCollection, ClaudePass, CodexHomeBinding};
+use super::{AgentStatusCollection, ClaudePass, CodexHomeBinding, CodexStatusCounts};
 
 #[cfg(test)]
 thread_local! {
@@ -23,6 +23,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-crate::heap_layout_bound::fields!(AgentStatusCollection; snapshots, source_health_snapshot, codex_scan_homes, codex_home_bindings, setup_snapshot_index);
+crate::heap_layout_bound::fields!(AgentStatusCollection; snapshots, source_health_snapshot, codex_scan_homes, codex_home_bindings, setup_snapshot_index, codex_status_counts);
+
+crate::heap_layout_bound::no_heap!(true; CodexStatusCounts { homes, bindings });
 
 crate::heap_layout_bound::fields!(CodexHomeBinding; home, account_identifier_hash, workspace_identifier_hash, auth_modified_at);

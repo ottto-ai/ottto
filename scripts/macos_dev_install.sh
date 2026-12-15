@@ -132,31 +132,6 @@ wait_for_daemon() {
   return 1
 }
 
-cleanup_legacy_service() {
-  local legacy_label="net.ottto.locald"
-  local legacy_target="$BIN_DIR/ottto-locald"
-  local legacy_plist="$HOME/Library/LaunchAgents/$legacy_label.plist"
-  local legacy_domain
-  legacy_domain="gui/$(id -u)/$legacy_label"
-
-  if command -v launchctl >/dev/null 2>&1; then
-    launchctl disable "$legacy_domain" >/dev/null 2>&1 || true
-    launchctl bootout "$legacy_domain" >/dev/null 2>&1 || true
-  fi
-  /usr/bin/pkill -x ottto-locald >/dev/null 2>&1 || true
-  rm -f "$legacy_target" "$legacy_plist"
-}
-
-deregister_legacy_smappservice() {
-  local app_daemon="$app_target/Contents/Helpers/ottto-service"
-  if [[ ! -x "$app_daemon" ]]; then
-    return 0
-  fi
-  if ! "$app_daemon" service cleanup-legacy --json >/dev/null; then
-    echo "Warning: could not de-register the retired net.ottto.locald login item; Ottto will retry at daemon startup." >&2
-  fi
-}
-
 # True when the bundle satisfies Apple's Developer ID designated-requirement
 # fragment, i.e. it could satisfy the daemon's baked-in team requirement. An
 # ad-hoc sealed dev/preview bundle does not.
@@ -343,7 +318,6 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 mkdir -p "$APP_DIR" "$BIN_DIR"
 
-cleanup_legacy_service
 copy_app_artifact "$app_zip" "$app_target" "$old_app_target"
 
 ditto -x -k "$cli_zip" "$tmp_dir/cli"
@@ -364,7 +338,6 @@ if [[ "$CLEAR_QUARANTINE" == "true" ]] && command -v xattr >/dev/null 2>&1; then
 fi
 
 register_installed_app "$app_target"
-deregister_legacy_smappservice
 
 launch_agent_companion_args=()
 if [[ "$TRUST_DEV_COMPANION" == "true" ]]; then

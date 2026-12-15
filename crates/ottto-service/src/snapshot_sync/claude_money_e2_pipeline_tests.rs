@@ -4865,11 +4865,13 @@ fn without_file_fingerprint(body: &impl Serialize) -> serde_json::Value {
         .expect("bodies carry a source file fingerprint");
     body
 }
-/// [`without_file_fingerprint`] without cache rows either: the released
-/// fixture predates Claude cache rows.
+/// [`without_file_fingerprint`] without cache rows or cache pause counts
+/// either: the released fixture predates both. Callers assert the pause
+/// counts on their own.
 fn without_file_fingerprint_or_cache(body: &impl Serialize) -> serde_json::Value {
     let mut body = without_file_fingerprint(body);
     body.as_object_mut().unwrap().remove("cache_observations");
+    body.as_object_mut().unwrap().remove("cache_pause_counts");
     body
 }
 /// The five token counters of a serialized body.
@@ -5221,6 +5223,17 @@ fn e2_pipeline_audit_shaped_resume_reread_removes_exactly_its_copies() {
             canonical(&without_file_fingerprint_or_cache(&other)),
             canonical(&without_file_fingerprint_or_cache(&released("audit.other"))),
             "unrelated body unchanged"
+        );
+        // Its one response wrote both buckets: lifetime unknown, rebuilt.
+        assert_eq!(
+            serde_json::to_value(&other.cache_pause_counts).unwrap(),
+            json!({"schema_version": 1, "coverage": "complete", "cells": [{
+                "bucket_start": "2026-08-02T07:00:00Z", "model": "claude-haiku-4-5",
+                "lifetime": "unknown", "gap_bin": "first", "outcome": "rebuilt",
+                "switched": false, "requests": 1, "prefix_tokens": 20,
+                "cache_read_tokens": 3, "write_5m_tokens": 5, "write_1h_tokens": 2,
+                "reusable_tokens": 0}]}),
+            "the unrelated body's pause counts"
         );
     });
 }

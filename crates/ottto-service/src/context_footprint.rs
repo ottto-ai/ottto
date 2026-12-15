@@ -2,10 +2,19 @@
 //!
 //! This is a low-cadence, per-workspace collector for the static context
 //! footprint Claude Code reports from `/context`: category totals plus memory
-//! files, skills, custom agents, and a bounded sample of MCP tool token costs.
+//! files, skills, custom agents, and MCP tool token costs. Every MCP tool row
+//! the parser admits is kept, with no row limit; MCP servers load only in the
+//! one sampled workspace per cycle.
 //! It is intentionally separate from
 //! `AgentContextStatus`/`context_live`, which reflects active session load from
 //! statusLine `context_window`.
+
+mod memory_inventory;
+pub(crate) use memory_inventory::{
+    end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
+    fence_for_uninstall as fence_memory_inventory_for_uninstall,
+    forget_root as forget_memory_inventory_root,
+};
 
 use crate::command_env::SpawnEnv;
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
@@ -23,7 +32,7 @@ use crate::snapshots::line_delivery::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use crate::transcript_acquisition::FileObject;
-use crate::upload_policy::{filter_footprint, FootprintRules, NamesWithheld};
+use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules, NamesWithheld};
 use anyhow::{anyhow, Result};
 use ottto_core::{compiled_release_version, default_support_dir, LocalDeviceBinding};
 use serde::{Deserialize, Serialize};
@@ -48,7 +57,6 @@ const GIT_STDOUT_MAX_BYTES: usize = 1024 * 1024;
 const CONTEXT_MAX_STALENESS_SECS: i64 = 7 * 24 * 60 * 60;
 const RECENT_WORKSPACE_WINDOW: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_WORKSPACES_PER_CYCLE: usize = 12;
-const MAX_MCP_TOOLS_PER_CAPTURE: usize = 500;
 // One MCP-enabled capture may use its full cold-start allowance while every
 // other workspace uses the existing strict allowance. Thirty seconds covers
 // bounded git identity checks and uploads without pretending all 12 commands
@@ -400,28 +408,59 @@ fn harvest_source(
     let mint = || client.issue_relay_token(device, device_secret, SnapshotSource::ClaudeCode);
     let identity = destination_identity(device, machine_id, api_base_url);
     let marker = org_disabled_marker_path(support_dir);
+    let issued_at = std::time::SystemTime::now();
     match crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         client.get_activity_hint(&relay_token)
     }) {
         Ok(hint) => {
-            if !hint.context_footprint_harvest_enabled {
-                write_marker(&marker, &identity);
+            // The MCP tool-name catalog sees every Claude hint: an Off it
+            // shows ends catalog consent.
+            crate::mcp_inventory::tool_catalog::observe_hint(
+                support_dir,
+                SnapshotSource::ClaudeCode,
+                device,
+                &hint,
+                issued_at,
+            );
+            if !harvest_allowed(
+                &marker,
+                &identity,
+                Some(hint.context_footprint_harvest_enabled),
+            ) {
                 return Ok(ContextHarvestOutcome::default());
             }
-            let _ = fs::remove_file(&marker);
-            return harvest_recent_workspaces(
+            let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
+            let harvested = harvest_recent_workspaces(
                 client,
                 &mint,
                 support_dir,
                 &identity,
                 home,
                 machine_id,
-                FootprintRules::for_pass(support_dir, &identity, Some(&hint)),
+                rules,
                 inventory_paths(Some(&hint)),
                 projection,
             );
+            // The auto memory inventory needs a fresh hint (its contract gate).
+            let eligible = || memory_inventory_may_run(device, support_dir);
+            let memory = memory_inventory::harvest(
+                &memory_inventory::Pass {
+                    client,
+                    mint_relay_token: &mint,
+                    eligible: &eligible,
+                    support_dir,
+                    identity: &identity,
+                    home,
+                    machine_id,
+                    hint: &hint,
+                    policy: rules.policy,
+                },
+                projection,
+            );
+            eprintln!("memory_inventory_metrics {memory}");
+            return harvested;
         }
-        Err(_) if read_marker(&marker).as_deref() == Some(identity.as_str()) => {
+        Err(_) if !harvest_allowed(&marker, &identity, None) => {
             return Ok(ContextHarvestOutcome::default())
         }
         Err(_) => {}
@@ -804,6 +843,10 @@ fn configure_claude_context_command(command: &mut Command, include_mcp_servers: 
         command.arg("--strict-mcp-config");
     }
     if include_mcp_servers {
+        // Print mode no longer waits for MCP servers by default, and `/context`
+        // is local: it would render before any server connected and report no
+        // MCP tools. The sampled run waits for them, bounded by its timeout.
+        command.env("MCP_CONNECTION_NONBLOCKING", "0");
         CONTEXT_MCP_COMMAND_TIMEOUT
     } else {
         CONTEXT_COMMAND_TIMEOUT
@@ -1096,7 +1139,7 @@ fn parse_context_markdown(markdown: &str) -> Result<ParsedContextFootprint> {
                     custom_agents.push(item);
                 }
             }
-            "mcp tools" if mcp_tools.len() < MAX_MCP_TOOLS_PER_CAPTURE => {
+            "mcp tools" => {
                 if let Some(item) = parse_mcp_tool_row(&cells) {
                     mcp_tools.push(item);
                 }
@@ -1848,19 +1891,6 @@ fn org_disabled_marker_path(support_dir: &Path) -> PathBuf {
     support_dir.join("context_footprint").join("org_disabled")
 }
 
-fn read_marker(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
-fn write_marker(path: &Path, identity: &str) {
-    if let Some(dir) = path.parent() {
-        if fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = fs::write(path, identity.as_bytes());
-}
-
 pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
     workspace
         .file_name()
@@ -1876,6 +1906,31 @@ pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
             let lower = label.to_ascii_lowercase();
             !lower.contains(".claude") && !lower.contains(".codex") && !label.contains('\\')
         })
+}
+
+/// The local switches may change during a footprint pass, and the device
+/// must still be the one the pass started with: the device file is
+/// unchanged, the Claude source is on and no identity change (logout,
+/// registration, claim) is in progress.
+pub(crate) fn memory_inventory_may_run(device: &LocalDeviceBinding, support_dir: &Path) -> bool {
+    memory_inventory_admitted_after(|| {
+        ottto_core::FileDeviceStore::default()
+            .load()
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(device)
+            && !local_harvest_disabled(support_dir)
+            && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
+                .into_iter()
+                .any(|source| matches!(source, SnapshotSource::ClaudeCode))
+    })
+}
+
+/// `reads` first, then the identity reservation, so an identity change
+/// reserved while the files are read still refuses the pass.
+pub(crate) fn memory_inventory_admitted_after(reads: impl FnOnce() -> bool) -> bool {
+    reads() && !crate::control::identity_mutation_in_progress()
 }
 
 #[cfg(test)]

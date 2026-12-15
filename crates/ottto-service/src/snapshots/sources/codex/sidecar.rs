@@ -529,6 +529,24 @@ impl CodexTitleMetadata {
         metadata
     }
 
+    /// The Codex adapter's sidecar fields of the open prepare scope at scan
+    /// setup: the facts kept across passes and why kept facts were not reused.
+    pub(in crate::snapshots) fn record_stage_fields(&self) {
+        use crate::local_resource_diagnostics::stage_memory;
+        let d = &self.local_diagnostics;
+        // The cache charge saturates at the admission sentinel when a home's
+        // bound is unknown; an unknown size is not reported as bytes.
+        if d.sidecar_facts_heap_bytes < usize::MAX as u64 {
+            stage_memory::adapter_count(
+                "codex_sidecar_retained_heap_bytes",
+                d.sidecar_facts_heap_bytes,
+            );
+        }
+        if !d.sidecar_reload_cause.is_empty() {
+            stage_memory::adapter_label("codex_sidecar_reload_cause", d.sidecar_reload_cause);
+        }
+    }
+
     fn merge_roots(
         homes: BTreeMap<PathBuf, Arc<sources::codex::root_copies::RootSidecar>>,
         reused: &BTreeSet<PathBuf>,

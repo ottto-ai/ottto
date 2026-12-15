@@ -36,9 +36,10 @@ pub(crate) use cloud::{CloudAck, CloudAckWrite};
 pub(crate) const FILE_NAME: &str = "upload_history.sqlite";
 /// Rows older than this expire at the next append, except each source's newest.
 pub(crate) const RETENTION_NS: i64 = 30 * 24 * 60 * 60 * 1_000_000_000;
-/// Never raised: released builds refuse any other version.
+/// Schema 1 is the persisted format. Opening schema 2 rewrites it to 1.
 const USER_VERSION: i64 = 1;
 const VALUE_VERSION: u32 = 1;
+// Keep ring_imported because the 0.1.268 rollback floor still queries and writes it.
 const SCHEMA: &str = "
 CREATE TABLE upload_history(
  seq INTEGER PRIMARY KEY,
@@ -269,40 +270,6 @@ impl Store {
             self.next_truncate = Some(Instant::now() + wait);
         }
         Ok(seq)
-    }
-
-    /// Import ring rows (oldest first) in one transaction, skipping any row
-    /// an earlier import of the same ring already stored. Old rows expire at
-    /// the next append like any other.
-    pub(crate) fn import_ring(&mut self, rows: &[Encoded]) -> Result<usize> {
-        self.check_object()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut known = Vec::with_capacity(rows.len());
-        {
-            let mut seen =
-                tx.prepare_cached("SELECT 1 FROM ring_imported WHERE value_digest=?1")?;
-            for row in rows {
-                known.push(seen.exists([&row.digest[..]])?);
-            }
-        }
-        let mut imported = 0;
-        for (row, known) in rows.iter().zip(known) {
-            if !known {
-                insert(&tx, row)?;
-                imported += 1;
-            }
-        }
-        {
-            let mut mark =
-                tx.prepare_cached("INSERT OR IGNORE INTO ring_imported(value_digest) VALUES(?1)")?;
-            for row in rows {
-                mark.execute([&row.digest[..]])?;
-            }
-        }
-        tx.commit()?;
-        Ok(imported)
     }
 
     /// One page newest first, in its own short read transaction.

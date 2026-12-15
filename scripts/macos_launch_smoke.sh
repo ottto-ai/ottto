@@ -154,7 +154,12 @@ mkdir -p "$SMOKE_HOME/Library/Application Support"
 touch "$MARKER"
 
 PID=""
+# Set right before this script's successful exit. bash 3.2 ends a script with
+# status 0 after an expansion error (an unset variable, say) once an EXIT
+# trap is set; cleanup fails a run that ended that way.
+SMOKE_DONE=false
 cleanup() {
+  local rc=$?
   if [[ -n "$PID" ]] && kill -0 "$PID" >/dev/null 2>&1; then
     disown "$PID" 2>/dev/null || true
     kill "$PID" >/dev/null 2>&1 || true
@@ -167,6 +172,9 @@ cleanup() {
     kill -9 "$PID" >/dev/null 2>&1 || true
   fi
   rm -rf "$TMP_DIR"
+  if [[ "$rc" -eq 0 && "$SMOKE_DONE" != "true" ]]; then
+    exit 1
+  fi
 }
 trap cleanup EXIT
 
@@ -285,3 +293,4 @@ MSG
 fi
 
 echo "Packaged app launch smoke passed for $APP; evidence: $OUTPUT"
+SMOKE_DONE=true

@@ -35,13 +35,14 @@ use crate::agent_status::effective_user_account_name;
 use crate::agent_status::fs;
 use crate::agent_status::home_dir;
 use crate::agent_status::home_path;
+use crate::agent_status::keychain_tool_path;
 use crate::agent_status::not_installed_snapshot;
 use crate::agent_status::parse_claude_auth_json;
 use crate::agent_status::prefer_newer_exact_claude_statusline_windows;
 use crate::agent_status::read_claude_slot_locally;
 use crate::agent_status::refine_claude_local_plan_metadata;
 use crate::agent_status::require_claude_auth_identity_agreement;
-use crate::agent_status::run_command_capture;
+use crate::agent_status::run_keychain_tool_capture;
 use crate::agent_status::stable_claude_slot_credential;
 use crate::agent_status::stamp_claude_cli_account_identity;
 use crate::agent_status::supported_capability;
@@ -173,6 +174,11 @@ pub(in crate::agent_status) fn claude_runtime_defaults_from_paths(
                     reasoning_effort_by_model: defaults.reasoning_effort_by_model,
                     approval_policy: defaults.approval_policy,
                     sandbox_mode: defaults.sandbox_mode,
+                    auto_compact_tokens: defaults.auto_compact_tokens,
+                    auto_compact_tokens_by_model: defaults.auto_compact_tokens_by_model,
+                    auto_compact_enabled: defaults.auto_compact_enabled,
+                    idle_compaction_enabled: defaults.idle_compaction_enabled,
+                    precompute_compaction_enabled: defaults.precompute_compaction_enabled,
                     selector_context: defaults.selector_context,
                     selector_sources: defaults.selector_sources,
                 }),
@@ -410,16 +416,13 @@ pub(in crate::agent_status) fn claude_stored_console_key_present(
     if in_config {
         return true;
     }
-    if !claude_credentials_in_keychain()
-        || crate::command_env::executable_path("security").is_none()
-    {
+    if !claude_credentials_in_keychain() || keychain_tool_path().is_none() {
         return false;
     }
     let Some(account) = effective_user_account_name() else {
         return false;
     };
-    run_command_capture(
-        "security",
+    run_keychain_tool_capture(
         &[
             "find-generic-password",
             "-a",

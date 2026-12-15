@@ -17,7 +17,7 @@ use crate::agent_status::current_unix_seconds;
 use crate::agent_status::default_support_dir;
 use crate::agent_status::fs;
 use crate::agent_status::home_dir;
-use crate::agent_status::read_claude_oauth_usage_cache_with_legacy_migration;
+use crate::agent_status::read_claude_oauth_usage_cache;
 use crate::agent_status::read_claude_statusline_cache;
 use crate::agent_status::rfc3339_from_unix_seconds;
 use crate::agent_status::write_claude_oauth_usage_cache;
@@ -64,8 +64,7 @@ pub(crate) fn claude_next_reset_read_at(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter_map(|(account, organization)| {
-            let cache =
-                read_claude_oauth_usage_cache_with_legacy_migration(account, organization, false)?;
+            let cache = read_claude_oauth_usage_cache(account, organization)?;
             claude_credit_pools::claude_reset_read_at(
                 &cache.windows,
                 cache.observed_at_epoch_seconds,
@@ -174,7 +173,6 @@ pub(in crate::agent_status) struct ClaudeOAuthReading<'a> {
     pub(in crate::agent_status) previous_credit_balances: &'a [AgentCreditBalance],
     pub(in crate::agent_status) latest_activity_at: Option<u64>,
     pub(in crate::agent_status) now: u64,
-    pub(in crate::agent_status) legacy_root_migration: bool,
 }
 
 /// Parse, merge and store one reading. `Err` carries the unstored parse when

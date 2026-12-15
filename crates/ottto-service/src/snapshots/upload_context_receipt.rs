@@ -272,8 +272,8 @@ enum Exempt {
 }
 
 const OWED_LOG_INTERVAL_SECONDS: u64 = 3_600;
-static OWED_LOGGED_AT: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static OWED_LOGGED_AT: PerSource<std::sync::atomic::AtomicU64> =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SnapshotSource::COUNT];
 
 /// Captured from the final admitted bodies under their own context, before POST.
 /// Never serialized. A restored ACK counts only through `prior_acks`: its

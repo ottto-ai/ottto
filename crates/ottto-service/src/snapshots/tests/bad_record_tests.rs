@@ -44,7 +44,6 @@ impl SourceFixture for Codex {
 }
 impl FixtureSource for Pi {
     const INDEX: Source = Source::Pi;
-    const APPLY: fn(&Value, &mut SnapshotAccumulator) = apply_pi_line;
     fn name() -> String {
         "session.jsonl".into()
     }
@@ -1186,4 +1185,30 @@ fn codex_renumbered_device_restores_unchanged() {
 #[test]
 fn pi_renumbered_device_restores_unchanged() {
     remount::<Pi>();
+}
+
+#[test]
+fn malformed_codex_row_disqualifies_open_request_one() {
+    use crate::snapshots::session_start::CodexStartTokens;
+    let route = route_for(Source::Codex);
+    let path = route.dir.join(Codex::name());
+    for (line, bad, counting, reason) in [
+        ("\n", 0, true, None),
+        ("{broken\n", 1, false, Some("input_not_supported")),
+    ] {
+        let header = json!({"type":"session_meta","payload":{"id":"synthetic-start",
+            "model_provider":"openai","originator":"codex_exec"}});
+        fs::write(&path, format!("{header}\n{line}")).unwrap();
+        let mut p = parser::<Codex>(&path);
+        while !p.step().unwrap() {}
+        assert_eq!(p.reader.report.malformed_json_line_count, bad);
+        let CodexStartTokens::Open(open) = p.accumulator.session_start.codex_tokens_for_test()
+        else {
+            panic!("request one is still reading its input")
+        };
+        assert_eq!(
+            (open.counting, open.reason.map(|r| r.wire())),
+            (counting, reason)
+        );
+    }
 }

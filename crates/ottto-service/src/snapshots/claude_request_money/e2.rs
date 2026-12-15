@@ -1472,7 +1472,7 @@ impl FileFold {
     }
 
     /// The estimated grain key `observe` gave this transcript occurrence.
-    fn occurrence_key(
+    pub(in crate::snapshots) fn occurrence_key(
         &self,
         occurrence: &ClaudeTranscriptUsageOccurrence,
     ) -> Option<ClaudeLiveKey> {

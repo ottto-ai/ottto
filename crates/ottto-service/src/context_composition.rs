@@ -22,6 +22,8 @@ mod harvest;
 mod measure;
 mod v2;
 pub(crate) use v2::recent_scopes;
+#[cfg(test)]
+pub(crate) use v2::source_labels_for_test;
 
 pub use harvest::spawn_context_composition_sync;
 pub use v2::run_context_composition_worker;

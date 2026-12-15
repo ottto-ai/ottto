@@ -382,6 +382,11 @@ impl OwnedSourceScan {
         let authority_debt_withholds_census = raw_census_complete
             && self.source == SnapshotSource::ClaudeCode
             && self.index.claude_usage_authority_pending_count() > 0;
+        if authority_debt_withholds_census && !needs_clean_followup {
+            crate::local_resource_diagnostics::stored_proof::holds(
+                self.index.claude_usage_authority_pending_count(),
+            );
+        }
         let census_complete =
             raw_census_complete && !needs_clean_followup && !authority_debt_withholds_census;
         let reconciliation_pending = traversal_discovery_done
@@ -710,6 +715,7 @@ impl OwnedSourceScan {
             codex_join_validation,
             // Moved, not copied: the box was charged with the census.
             codex_counting_v2: self.census.codex_counting_v2.take(),
+            scheduler_counts: Default::default(),
             local_codex_diagnostics: (self.source == SnapshotSource::Codex).then_some(
                 CodexScanDiagnostics {
                     version: 1,

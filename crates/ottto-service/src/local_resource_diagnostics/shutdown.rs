@@ -29,7 +29,7 @@ fn line() -> &'static Line {
             schema_version: SCHEMA_VERSION,
             process_id: std::process::id(),
             stage: "shutdown",
-            source: Source::Unknown,
+            source: Source::UNKNOWN,
             observation,
             counts: serde_json::json!({}),
         })

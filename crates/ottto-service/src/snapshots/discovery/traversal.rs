@@ -2,7 +2,10 @@
 //!
 //! `state` holds what the walk persists between pages: its checkpoint, queued
 //! paths, counts and residue, with the records kept beside them.
+//! `fresh_probe` keeps the Codex fresh-data probe's settled answers across
+//! passes.
 
+pub(in crate::snapshots) mod fresh_probe;
 pub(in crate::snapshots) mod state;
 
 use crate::snapshots::*;
@@ -484,16 +487,29 @@ pub(in crate::snapshots) fn codex_fresh_data_pending(
     fs::symlink_metadata(&candidate.path).is_ok_and(|metadata| {
         metadata.is_file()
             && !metadata.file_type().is_symlink()
-            && index
-                .codex_physical_matches(&key, &metadata)
-                .ok()
-                .flatten()
-                .map(|(matched, _)| matched)
-                .map_or_else(
-                    || entry.map_or(true, |entry| entry.size_bytes != metadata.len()),
-                    |unchanged| !unchanged,
-                )
+            && codex_fresh_answer(index, &key, entry.map(|entry| entry.size_bytes), &metadata).0
     })
+}
+
+/// The fresh-data answer for a regular file's `metadata`, and whether it is
+/// settled: `false` from a readable committed head that matched physically,
+/// with the index entry's size (`entry_size`) equal to the file's length. A
+/// settled answer stays the same if the head becomes unreadable, since the
+/// size fallback then agrees.
+pub(in crate::snapshots) fn codex_fresh_answer(
+    index: &ScanIndex,
+    key: &str,
+    entry_size: Option<u64>,
+    metadata: &fs::Metadata,
+) -> (bool, bool) {
+    let physical = index
+        .codex_physical_matches(key, metadata)
+        .ok()
+        .flatten()
+        .map(|(matched, _)| matched);
+    let size_changed = entry_size.map_or(true, |size| size != metadata.len());
+    let pending = physical.map_or(size_changed, |unchanged| !unchanged);
+    (pending, physical == Some(true) && !size_changed)
 }
 
 /// Once a kept generation's latest walk has finished, re-list its roots

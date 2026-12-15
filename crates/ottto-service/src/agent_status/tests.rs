@@ -2682,6 +2682,7 @@ fn a_signed_in_raw_only_codex_row_keeps_is_current_when_filled() {
             "2026-08-23T00:15:00Z",
         );
         let collection = AgentStatusCollection {
+            codex_status_counts: None,
             snapshots,
             source_health_snapshot,
             codex_scan_homes: Vec::new(),
@@ -10285,213 +10286,180 @@ fn claude_oauth_usage_cache_identity_match_is_exact_both_ways() {
     ));
 }
 
+// Synthetic documents in the released scoped writer's v4/v1 shapes.
+const SCOPED_USAGE_PAIR: (&str, &str) = ("account-scoped-fixture", "org-scoped-fixture");
+const SCOPED_USAGE_SLOT_ID: &str = "claude_slot_scoped_fixture";
+const SCOPED_USAGE_CACHE: &str = r#"{
+  "schema_version": 4,
+  "account_identifier_hash": "account-scoped-fixture",
+  "organization_identifier_hash": "org-scoped-fixture",
+  "observed_at_epoch_seconds": 1785884400,
+  "next_refresh_after_epoch_seconds": 1785884700,
+  "windows": [
+    {
+      "name": "session",
+      "scope": "account",
+      "status": "ok",
+      "freshness": "fresh",
+      "observed_at": "2026-08-04T23:00:00Z",
+      "account_identifier_hash": "account-scoped-fixture",
+      "organization_identifier_hash": "org-scoped-fixture",
+      "window_seconds": 18000,
+      "started_at": "2026-08-04T23:00:00Z",
+      "started_at_basis": "assumed_duration",
+      "resets_at": "2026-08-05T04:00:00Z",
+      "quota": null,
+      "remaining": null,
+      "used_percent": 12,
+      "left_percent": 88
+    }
+  ],
+  "credit_balances": [
+    {
+      "name": "Usage credits",
+      "status": "ok",
+      "freshness": "fresh",
+      "unit": "usd",
+      "account_identifier_hash": "account-scoped-fixture",
+      "organization_identifier_hash": "org-scoped-fixture",
+      "remaining": 9,
+      "used": 1,
+      "quota": 10,
+      "currency": "USD",
+      "used_percent": 10,
+      "enabled": true,
+      "observed_at": "2026-08-04T23:00:00Z",
+      "kind": "usage_credits"
+    }
+  ]
+}"#;
+const SCOPED_USAGE_BREAKER: &str = r#"{
+  "schema_version": 1,
+  "account_identifier_hash": "account-scoped-fixture",
+  "organization_identifier_hash": "org-scoped-fixture",
+  "config_fingerprint": "0123456789abcdef",
+  "auth_failures": 0,
+  "shape_failures": 0,
+  "rate_limit_failures": 0,
+  "opened_at_epoch_seconds": 0,
+  "reopen_after_epoch_seconds": 0,
+  "opened_by": "",
+  "auth_callers": {
+    "default": {
+      "consecutive_failures": 1,
+      "last_status": 401,
+      "last_failure_at_epoch_seconds": 1000,
+      "backoff_until_epoch_seconds": 1900
+    },
+    "slot-sha256:2435bd23747e0b0c27a2709429ef3312": {
+      "consecutive_failures": 1,
+      "last_status": 403,
+      "last_failure_at_epoch_seconds": 1001,
+      "backoff_until_epoch_seconds": 1901
+    }
+  },
+  "last_auth_failure": {
+    "caller": "slot-sha256:2435bd23747e0b0c27a2709429ef3312",
+    "status": 403,
+    "at_epoch_seconds": 1001
+  }
+}"#;
+
 #[test]
 #[serial]
-fn legacy_usage_cache_migrates_into_its_physical_account_store() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-cache-migration-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
-    let _guard = EnvVarGuard::set_os(
+fn root_only_claude_oauth_state_is_ignored_and_left_intact() {
+    let scratch = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-root-only");
+    let _support = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+        scratch.to_path_buf().into_os_string(),
     );
-    let cache = ClaudeOAuthUsageCache {
-        schema_version: CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION,
-        account_identifier_hash: "account-a".to_string(),
-        organization_identifier_hash: "organization-a".to_string(),
-        observed_at_epoch_seconds: 100,
-        next_refresh_after_epoch_seconds: 200,
-        windows: vec![AgentQuotaWindow {
-            name: "session".to_string(),
-            account_identifier_hash: Some("account-a".to_string()),
-            organization_identifier_hash: Some("organization-a".to_string()),
-            ..Default::default()
-        }],
-        credit_balances: Vec::new(),
-        account_weekly_not_offered: false,
-        account_session_not_offered: false,
-    };
-    fs::write(
-        claude_oauth_usage_legacy_cache_path(),
-        serde_json::to_vec_pretty(&cache).expect("serialize legacy cache"),
-    )
-    .expect("write legacy cache");
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let root_cache = scratch.join("claude-code-oauth-usage-cache.json");
+    let root_breaker = scratch.join("claude-oauth-usage-breaker.json");
+    fs::write(&root_cache, SCOPED_USAGE_CACHE).unwrap();
+    fs::write(&root_breaker, SCOPED_USAGE_BREAKER).unwrap();
 
-    {
-        let lock = claude_oauth_account_state_lock("account-b", "organization-b");
-        let _transaction = lock.lock().expect("account lock");
-        let _migration = CLAUDE_OAUTH_LEGACY_MIGRATION_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("migration lock");
-        claude::oauth_cache::migrate_legacy_claude_oauth_usage_cache_locked(
-            "account-b",
-            "organization-b",
-        );
-    }
-    assert!(read_claude_oauth_usage_cache_with_legacy_migration(
-        "account-b",
-        "organization-b",
-        false,
-    )
-    .is_none());
-    assert!(claude_oauth_usage_legacy_cache_path().is_file());
+    assert!(read_claude_oauth_usage_cache(account, organization).is_none());
+    assert!(read_claude_oauth_usage_breaker(account, organization, "0123456789abcdef").is_none());
+    assert_eq!(fs::read(root_cache).unwrap(), SCOPED_USAGE_CACHE.as_bytes());
     assert_eq!(
-        read_claude_oauth_usage_cache("account-a", "organization-a")
-            .expect("migrated cache")
-            .account_identifier_hash,
-        "account-a"
+        fs::read(root_breaker).unwrap(),
+        SCOPED_USAGE_BREAKER.as_bytes()
     );
-    assert!(claude_oauth_usage_cache_path("account-a", "organization-a").is_file());
-    assert!(!claude_oauth_usage_legacy_cache_path().exists());
-    let _ = fs::remove_dir_all(support_dir);
+    assert!(!claude_oauth_usage_account_state_dir(account, organization).exists());
 }
 
 #[test]
 #[serial]
-fn legacy_root_cleanup_removes_leftovers_and_preserves_account_files() {
-    let support_dir = single_caller_test_support_dir("root-cleanup");
-    let _support_guard = EnvVarGuard::set_os(
+fn scoped_claude_oauth_release_files_round_trip() {
+    let scratch = crate::test_scratch::ScratchDir::new("ottto-claude-oauth-scoped-release");
+    let _support = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+        scratch.to_path_buf().into_os_string(),
     );
-    let (account, organization) = ("account-cleanup", "organization-cleanup");
+    let (account, organization) = SCOPED_USAGE_PAIR;
+    let fingerprint = "0123456789abcdef";
     let cache_path = claude_oauth_usage_cache_path(account, organization);
     let breaker_path = claude_oauth_usage_breaker_path(account, organization);
-    fs::create_dir_all(cache_path.parent().expect("account dir")).expect("create account dir");
-    fs::write(&cache_path, b"account cache").expect("write account cache");
-    fs::write(&breaker_path, b"account breaker").expect("write account breaker");
-    let root_cache = claude_oauth_usage_legacy_cache_path();
-    let root_breaker = claude_oauth_usage_legacy_breaker_path();
-    fs::write(&root_cache, b"old cache").expect("write root cache");
-    fs::write(&root_breaker, b"old breaker").expect("write root breaker");
+    fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    fs::write(&cache_path, SCOPED_USAGE_CACHE).unwrap();
+    fs::write(&breaker_path, SCOPED_USAGE_BREAKER).unwrap();
 
-    let lock = claude_oauth_account_state_lock(account, organization);
-    let _transaction = lock.lock().expect("account lock");
-    let cleanup = std::sync::Once::new();
-    claude::oauth_cache::migrate_and_clean_up_legacy_claude_oauth_usage_locked(
-        account,
-        organization,
-        &cleanup,
-    );
-    assert!(!root_cache.exists());
-    assert!(!root_breaker.exists());
+    let cache = read_claude_oauth_usage_cache(account, organization).expect("released cache");
+    let breaker = read_claude_oauth_usage_breaker(account, organization, fingerprint)
+        .expect("released breaker");
     assert_eq!(
-        fs::read(&cache_path).expect("account cache"),
-        b"account cache"
+        serde_json::to_string_pretty(&cache).unwrap(),
+        SCOPED_USAGE_CACHE
     );
     assert_eq!(
-        fs::read(&breaker_path).expect("account breaker"),
-        b"account breaker"
+        serde_json::to_string_pretty(&breaker).unwrap(),
+        SCOPED_USAGE_BREAKER
+    );
+    assert!(read_claude_oauth_usage_breaker(account, organization, "fedcba9876543210").is_none());
+    assert_eq!(
+        fs::read(&cache_path).unwrap(),
+        SCOPED_USAGE_CACHE.as_bytes()
+    );
+    assert_eq!(
+        fs::read(&breaker_path).unwrap(),
+        SCOPED_USAGE_BREAKER.as_bytes()
     );
 
-    // The process makes only one removal attempt, even if a root file reappears.
-    fs::write(&root_breaker, b"reappeared").expect("recreate root breaker");
-    claude::oauth_cache::migrate_and_clean_up_legacy_claude_oauth_usage_locked(
+    fs::remove_file(&cache_path).unwrap();
+    fs::remove_file(&breaker_path).unwrap();
+    write_claude_oauth_usage_cache(&cache).unwrap();
+    record_claude_oauth_usage_auth_failure(
+        &ClaudeOAuthUsageCaller::Default,
+        401,
         account,
         organization,
-        &cleanup,
+        fingerprint,
+        1_000,
+        None,
     );
-    assert_eq!(fs::read(&root_breaker).expect("one attempt"), b"reappeared");
-    let _ = fs::remove_dir_all(support_dir);
-}
-
-#[test]
-#[serial]
-fn legacy_root_cleanup_tolerates_missing_files() {
-    let support_dir = single_caller_test_support_dir("root-cleanup-missing");
-    let _support_guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+    record_claude_oauth_usage_auth_failure(
+        &ClaudeOAuthUsageCaller::RegisteredSlot(SCOPED_USAGE_SLOT_ID.to_string()),
+        403,
+        account,
+        organization,
+        fingerprint,
+        1_001,
+        None,
     );
-    let root_cache = claude_oauth_usage_legacy_cache_path();
-    let root_breaker = claude_oauth_usage_legacy_breaker_path();
-    assert!(!root_cache.exists());
-    assert!(!root_breaker.exists());
-    // A missing cache must not prevent removal of the other leftover file.
-    fs::write(&root_breaker, b"old breaker").expect("write root breaker");
-    let lock = claude_oauth_account_state_lock("account-missing", "organization-missing");
-    let _transaction = lock.lock().expect("account lock");
-    let cleanup = std::sync::Once::new();
-    claude::oauth_cache::migrate_and_clean_up_legacy_claude_oauth_usage_locked(
-        "account-missing",
-        "organization-missing",
-        &cleanup,
+    assert_eq!(
+        fs::read(&cache_path).unwrap(),
+        SCOPED_USAGE_CACHE.as_bytes()
     );
-    assert!(cleanup.is_completed());
-    assert!(!root_cache.exists());
-    assert!(!root_breaker.exists());
-    assert!(!claude_oauth_usage_cache_path("account-missing", "organization-missing").exists());
-    assert!(!claude_oauth_usage_breaker_path("account-missing", "organization-missing").exists());
-    let _ = fs::remove_dir_all(support_dir);
-}
-
-#[test]
-#[serial]
-fn concurrent_legacy_cache_migration_is_single_copy_and_owner_only() {
-    let support_dir = std::env::temp_dir().join(format!(
-        "ottto-claude-oauth-cache-concurrent-migration-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&support_dir);
-    fs::create_dir_all(&support_dir).expect("create support dir");
-    let _guard = EnvVarGuard::set_os(
-        "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
-        support_dir.as_os_str().to_os_string(),
+    assert_eq!(
+        fs::read(&breaker_path).unwrap(),
+        SCOPED_USAGE_BREAKER.as_bytes()
     );
-    let cache = ClaudeOAuthUsageCache {
-        schema_version: CLAUDE_OAUTH_USAGE_LEGACY_CACHE_SCHEMA_VERSION,
-        account_identifier_hash: "account-concurrent".to_string(),
-        organization_identifier_hash: "organization-concurrent".to_string(),
-        observed_at_epoch_seconds: 100,
-        next_refresh_after_epoch_seconds: 200,
-        windows: vec![AgentQuotaWindow {
-            name: "session".to_string(),
-            account_identifier_hash: Some("account-concurrent".to_string()),
-            organization_identifier_hash: Some("organization-concurrent".to_string()),
-            ..Default::default()
-        }],
-        credit_balances: Vec::new(),
-        account_weekly_not_offered: false,
-        account_session_not_offered: false,
-    };
-    fs::write(
-        claude_oauth_usage_legacy_cache_path(),
-        serde_json::to_vec_pretty(&cache).expect("serialize legacy cache"),
-    )
-    .expect("write legacy cache");
-
-    let workers: Vec<_> = (0..12)
-        .map(|_| {
-            std::thread::spawn(|| {
-                read_claude_oauth_usage_cache("account-concurrent", "organization-concurrent")
-                    .expect("migrated cache")
-                    .account_identifier_hash
-            })
-        })
-        .collect();
-    for worker in workers {
-        assert_eq!(worker.join().expect("worker"), "account-concurrent");
-    }
-    let target = claude_oauth_usage_cache_path("account-concurrent", "organization-concurrent");
-    assert!(target.is_file());
-    assert!(!claude_oauth_usage_legacy_cache_path().exists());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&target)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-    let _ = fs::remove_dir_all(support_dir);
+    assert!(read_claude_oauth_usage_cache(account, organization).is_some());
+    assert_eq!(
+        read_claude_oauth_usage_breaker(account, organization, fingerprint),
+        Some(breaker)
+    );
 }
 
 #[test]
@@ -11607,7 +11575,7 @@ fn breaker_file_stays_compatible_in_both_directions() {
 
 #[test]
 #[serial]
-fn breaker_files_never_persist_the_raw_slot_id_and_migrate_raw_keys() {
+fn breaker_files_never_persist_raw_slot_ids() {
     let support_dir = single_caller_test_support_dir("opaque-key");
     let _support_guard = EnvVarGuard::set_os(
         "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
@@ -11647,50 +11615,6 @@ fn breaker_files_never_persist_the_raw_slot_id_and_migrate_raw_keys() {
         claude_oauth_usage_slot_caller_key("claude_slot_other")
     );
 
-    // A file already written with raw `slot:<id>` keys is migrated on read.
-    let (account, organization) = ("account-raw", "organization-raw");
-    let path = claude_oauth_usage_breaker_path(account, organization);
-    fs::create_dir_all(path.parent().expect("parent")).expect("state dir");
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CLAUDE_OAUTH_USAGE_BREAKER_SCHEMA_VERSION,
-            "account_identifier_hash": account,
-            "organization_identifier_hash": organization,
-            "config_fingerprint": fingerprint,
-            "auth_callers": {
-                format!("slot:{raw_slot_id}"): {
-                    "consecutive_failures": 2,
-                    "last_status": 403,
-                    "last_failure_at_epoch_seconds": 1_000,
-                    "backoff_until_epoch_seconds": 2_800
-                }
-            },
-            "last_auth_failure": {
-                "caller": format!("slot:{raw_slot_id}"),
-                "status": 403,
-                "at_epoch_seconds": 1_000
-            }
-        }))
-        .expect("raw fixture"),
-    )
-    .expect("write raw-key breaker");
-    let migrated = read_claude_oauth_usage_breaker(account, organization, fingerprint)
-        .expect("migrated breaker");
-    assert_eq!(
-        migrated.auth_callers[&slot.breaker_key()].consecutive_failures,
-        2
-    );
-    assert_eq!(
-        migrated.last_auth_failure.expect("history").caller,
-        slot.breaker_key()
-    );
-    assert!(
-        !fs::read_to_string(&path)
-            .expect("rewritten")
-            .contains(raw_slot_id),
-        "the migration is persisted"
-    );
     let _ = fs::remove_dir_all(support_dir);
 }
 
@@ -14008,6 +13932,306 @@ fn claude_runtime_defaults_carry_config_file_provenance() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The auto-compact window and switch reach the upload as numbers and
+/// booleans and survive the backend-facing guard.
+#[test]
+fn claude_runtime_defaults_carry_auto_compact_settings() {
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact",
+        "{\"autoCompactWindow\": 300000, \"autoCompactEnabled\": false, \"idleCompaction\": false, \"precomputeCompactionEnabled\": true, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let mut snapshot = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-25T10:00:00Z".to_string(),
+        "2026-07-25T10:05:00Z".to_string(),
+    );
+    snapshot.runtime_defaults = Some(defaults);
+    let survived = snapshot
+        .redacted_for_backend()
+        .runtime_defaults
+        .expect("survives redaction");
+    assert_eq!(survived.auto_compact_tokens, Some(300_000));
+    assert_eq!(
+        survived.auto_compact_tokens_by_model,
+        std::collections::BTreeMap::from([("claude-opus-5-5".to_string(), 400_000)])
+    );
+    assert_eq!(survived.auto_compact_enabled, Some(false));
+    assert_eq!(survived.idle_compaction_enabled, Some(false));
+    assert_eq!(survived.precompute_compaction_enabled, Some(true));
+    // On the wire an explicit `false` stays a JSON boolean.
+    let wire = serde_json::to_value(&survived).expect("serialize runtime defaults");
+    for (key, value) in [
+        ("auto_compact_enabled", false),
+        ("idle_compaction_enabled", false),
+        ("precompute_compaction_enabled", true),
+    ] {
+        assert_eq!(
+            wire.get(key),
+            Some(&serde_json::Value::Bool(value)),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        survived
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("claude_code.settings.autoCompactWindow")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A higher file's top-level `"auto"` answers for that file: the lower file's
+/// top-level and per-model numbers do not win, so no window is uploaded.
+#[test]
+fn claude_runtime_defaults_top_level_auto_window_beats_lower_numbers() {
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact-top-level-auto",
+        "{\"autoCompactWindow\": 300000, \"modelSettings\": {\"claude-opus-5-5\": {\"autoCompactWindow\": 400000}}}\n",
+    );
+    std::fs::write(&paths[1].1, "{\"autoCompactWindow\": \"auto\"}\n").expect("write local");
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    assert_eq!(defaults.auto_compact_tokens, None);
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert!(!defaults
+        .selector_sources
+        .contains_key("auto_compact_tokens"));
+    assert!(!defaults
+        .selector_sources
+        .contains_key("auto_compact_tokens_by_model"));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The 16-entry cap counts uploaded windows only: models whose window is
+/// `"auto"` sort first but do not use up slots.
+#[test]
+fn claude_runtime_defaults_auto_compact_cap_counts_reported_models() {
+    let models = (0..20)
+        .map(|index| format!("\"m{index:02}\": {{\"autoCompactWindow\": \"auto\"}}"))
+        .chain((0..20).map(|index| format!("\"z{index:02}\": {{\"autoCompactWindow\": 200000}}")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (root, paths) = claude_settings_fixture(
+        "auto-compact-cap",
+        &format!("{{\"modelSettings\": {{{models}}}}}\n"),
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let keys = defaults
+        .auto_compact_tokens_by_model
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let expected = (0..16)
+        .map(|index| format!("z{index:02}"))
+        .collect::<Vec<_>>();
+    assert_eq!(keys, expected);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The Codex auto-compact limit reaches the upload with its source, and the
+/// context window travels in `selector_context` only.
+#[cfg(unix)]
+#[test]
+fn codex_runtime_defaults_carry_auto_compact_limit() {
+    let (root, home) = synthetic_codex_collector_home("runtime-defaults-auto-compact", 0o600);
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        "model_auto_compact_token_limit = 250000\nmodel_context_window = 400000\n",
+    )
+    .expect("write config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+        .expect("owner-only config");
+
+    let defaults = super::codex::collect::build_codex_runtime_defaults_at(
+        "2026-07-25T10:00:00Z",
+        &home,
+        CodexHomeTrust::ProviderDefault,
+    )
+    .expect("runtime defaults present");
+    assert_eq!(defaults.auto_compact_tokens, Some(250_000));
+    assert!(defaults.auto_compact_tokens_by_model.is_empty());
+    assert_eq!(defaults.auto_compact_enabled, None);
+    assert_eq!(
+        defaults
+            .selector_sources
+            .get("auto_compact_tokens")
+            .map(String::as_str),
+        Some("codex.config.model_auto_compact_token_limit")
+    );
+    assert_eq!(
+        defaults
+            .selector_context
+            .get("model_context_window")
+            .map(String::as_str),
+        Some("400000")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Unset and non-boolean compaction switches are left off the wire entirely,
+/// never sent as `false` or `null`.
+#[test]
+fn claude_runtime_defaults_omit_unset_compaction_switches() {
+    let (root, paths) = claude_settings_fixture(
+        "compaction-switches-unset",
+        "{\"model\": \"claude-opus-5-5\", \"idleCompaction\": \"false\", \"autoCompactEnabled\": 0}\n",
+    );
+
+    let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths);
+    let defaults = capture.defaults.expect("runtime defaults present");
+    let mut snapshot = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-25T10:00:00Z".to_string(),
+        "2026-07-25T10:05:00Z".to_string(),
+    );
+    snapshot.runtime_defaults = Some(defaults);
+    let survived = snapshot
+        .redacted_for_backend()
+        .runtime_defaults
+        .expect("survives redaction");
+    let wire = serde_json::to_value(&survived).expect("serialize runtime defaults");
+    for key in [
+        "auto_compact_enabled",
+        "idle_compaction_enabled",
+        "precompute_compaction_enabled",
+    ] {
+        assert_eq!(wire.get(key), None, "{key}");
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `idleCompaction` and `precomputeCompactionEnabled` are read like
+/// `autoCompactEnabled`: booleans only, the highest file with a boolean wins, and
+/// a chain without one omits the field rather than reporting `false`.
+#[test]
+fn claude_runtime_defaults_read_idle_and_precompute_compaction_switches() {
+    let (root, paths) = claude_settings_fixture("compaction-switches", "");
+    // Each switch with its `selector_context` value and `selector_sources` key.
+    let switches = |paths: &[(String, PathBuf)]| {
+        let capture = claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", paths);
+        let defaults = capture.defaults.expect("runtime defaults present");
+        let entry = |field: &str| {
+            (
+                defaults.selector_context.get(field).cloned(),
+                defaults.selector_sources.get(field).cloned(),
+            )
+        };
+        (
+            (
+                defaults.idle_compaction_enabled,
+                entry("idle_compaction_enabled"),
+            ),
+            (
+                defaults.precompute_compaction_enabled,
+                entry("precompute_compaction_enabled"),
+            ),
+        )
+    };
+    let unset: (Option<bool>, (Option<String>, Option<String>)) = (None, (None, None));
+    let set = |enabled: bool, source: &str| {
+        (
+            Some(enabled),
+            (Some(enabled.to_string()), Some(source.to_string())),
+        )
+    };
+    let [user, local, managed] = [0, 1, 2].map(|index| paths[index].1.clone());
+
+    // Unset: both fields are omitted, with no selector entry.
+    std::fs::write(&user, "{\"model\": \"claude-opus-5-5\"}\n").expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // Set true and set false are both reported, each with its settings key.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.settings.idleCompaction"),
+            set(false, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings.idleCompaction"),
+            set(true, "claude_code.settings.precomputeCompactionEnabled"),
+        )
+    );
+
+    // A non-boolean value counts as unset: omitted, never `false`.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": \"false\", \"precomputeCompactionEnabled\": 0}\n",
+    )
+    .expect("write settings");
+    assert_eq!(switches(&paths), (unset.clone(), unset.clone()));
+
+    // A higher file's boolean wins per key; a key a higher file leaves out or
+    // sets to a non-boolean keeps the lower file's value.
+    std::fs::write(
+        &user,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": true}\n",
+    )
+    .expect("write user settings");
+    std::fs::write(
+        &local,
+        "{\"idleCompaction\": false, \"precomputeCompactionEnabled\": false}\n",
+    )
+    .expect("write local settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(false, "claude_code.settings_local.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+    std::fs::write(
+        &managed,
+        "{\"idleCompaction\": true, \"precomputeCompactionEnabled\": \"on\"}\n",
+    )
+    .expect("write managed settings");
+    assert_eq!(
+        switches(&paths),
+        (
+            set(true, "claude_code.managed_settings.idleCompaction"),
+            set(
+                false,
+                "claude_code.settings_local.precomputeCompactionEnabled"
+            ),
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Claude Code's legacy top-level `effortLevel` still maps straight through
 /// to `reasoning_effort` when no `modelSettings` entry applies. Current
 /// `/effort` saves per model; see the `modelSettings` tests in snapshots.
@@ -14760,6 +14984,7 @@ fn claude_status_lane_wakes_for_a_reset_read_behind_the_spacing_gate() {
     );
     snapshot.quota_windows = vec![window.clone()];
     let collection = AgentStatusCollection {
+        codex_status_counts: None,
         snapshots: vec![snapshot.clone()],
         source_health_snapshot: snapshot,
         codex_scan_homes: Vec::new(),
@@ -16976,6 +17201,7 @@ fn setup_scan_sends_the_default_logins_selected_row_or_nothing() {
         |snapshots: Vec<AgentStatusSnapshot>,
          source_health_snapshot: AgentStatusSnapshot,
          setup_snapshot_index: Option<usize>| AgentStatusCollection {
+            codex_status_counts: None,
             snapshots,
             source_health_snapshot,
             codex_scan_homes: Vec::new(),
@@ -17172,4 +17398,38 @@ fn durable_status_writes_keep_fsync_and_count_as_durable() {
     assert_eq!(counts.small_file_writes_skipped_unchanged_durable, 1);
     assert_eq!(counts.small_file_write_bytes_durable, 5);
     assert_eq!(counts.small_file_writes_pure_cache, 0);
+}
+
+/// [regress] The daemon runs the system keychain tool by absolute path, never
+/// a `security` placed first on the command search path; only unit tests
+/// resolve it through the search path.
+#[test]
+#[serial]
+fn keychain_tool_is_the_system_copy_not_a_search_path_one() {
+    use super::collect::{keychain_tool_command, KeychainToolSource};
+    let scratch = crate::test_scratch::ScratchDir::new("keychain-tool-path");
+    let bin = scratch.join("bin");
+    fs::create_dir_all(&bin).expect("create command dir");
+    let fake = bin.join("security");
+    fs::write(&fake, "#!/bin/sh\nexit 0\n").expect("write fake security");
+    let mut permissions = fs::metadata(&fake).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fake, permissions).expect("chmod fake security");
+    let _command_guard =
+        EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", bin.as_os_str().to_os_string());
+    let program = |source| {
+        keychain_tool_command(source, &["find-generic-password"])
+            .map(|command| PathBuf::from(command.get_program()))
+    };
+
+    // Unit tests' seam: the fake on the search path.
+    assert_eq!(program(KeychainToolSource::SearchPath), Some(fake.clone()));
+    assert_eq!(keychain_tool_path(), Some(fake.clone()));
+    // The daemon's command runs the system copy even with the fake first on
+    // the search path, and nothing at all on a machine without one.
+    let system = Path::new("/usr/bin/security");
+    assert_eq!(
+        program(KeychainToolSource::System),
+        system.is_file().then(|| system.to_path_buf())
+    );
 }

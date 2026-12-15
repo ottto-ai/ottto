@@ -12,15 +12,16 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::usage::cache_pause_counts::CachePauseCounts;
 use super::{
-    claude_history_upgrade, claude_request_identity, claude_request_money,
-    snapshot_source_from_api_slug, CacheObservations, ClaudeCompactionObservation, ClaudeFileBirth,
-    ClaudeFileBirthVerdict, ClaudeTranscriptUsageOccurrence, LocalContextPoint, OwnedRequest,
-    SnapshotCompactionEvent, SnapshotContextCurve, SnapshotSessionStart, SnapshotUploadPolicy,
-    CACHE_STATE_ACK_CONTRACT, CLAUDE_CODE_SCAN_IDENTITY_VERSION,
-    CLAUDE_CODE_SNAPSHOT_PARSER_VERSION, CODEX_SCAN_IDENTITY_VERSION,
-    CODEX_SNAPSHOT_PARSER_VERSION, PI_SCAN_IDENTITY_VERSION, PI_SNAPSHOT_PARSER_VERSION,
-    SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT, USAGE_DECREASE_HOLD_ACK_CONTRACT,
+    claude_history_upgrade, claude_request_identity, claude_request_money, CacheObservations,
+    ClaudeCompactionObservation, ClaudeFileBirth, ClaudeFileBirthVerdict,
+    ClaudeTranscriptUsageOccurrence, LocalContextPoint, OwnedRequest, SnapshotCompactionEvent,
+    SnapshotContextCurve, SnapshotSessionStart, SnapshotUploadPolicy, CACHE_STATE_ACK_CONTRACT,
+    CLAUDE_CODE_SCAN_IDENTITY_VERSION, CLAUDE_CODE_SNAPSHOT_PARSER_VERSION,
+    CODEX_SCAN_IDENTITY_VERSION, CODEX_SNAPSHOT_PARSER_VERSION, PI_SCAN_IDENTITY_VERSION,
+    PI_SNAPSHOT_PARSER_VERSION, SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT,
+    USAGE_DECREASE_HOLD_ACK_CONTRACT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +36,38 @@ crate::durable_tail_codec::durable_enum!(SnapshotSource {
     1 => ClaudeCode,
     2 => Pi,
 });
+pub(crate) type PerSource<T> = [T; SnapshotSource::COUNT];
+
+const _: () = {
+    let mut slot = 0;
+    while slot < SnapshotSource::ALL.len() {
+        assert!(SnapshotSource::ALL[slot].slot() == slot);
+        slot += 1;
+    }
+    let mut seen = [false; SnapshotSource::COUNT];
+    let mut i = 0;
+    while i < SnapshotSource::CLAUDE_FIRST.len() {
+        let slot = SnapshotSource::CLAUDE_FIRST[i].slot();
+        assert!(!seen[slot]);
+        seen[slot] = true;
+        i += 1;
+    }
+};
 
 impl SnapshotSource {
+    /// Every source, at its `slot`.
+    pub(crate) const ALL: [SnapshotSource; 3] = [
+        SnapshotSource::Codex,
+        SnapshotSource::ClaudeCode,
+        SnapshotSource::Pi,
+    ];
+
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    /// Walk order for Claude-first event and side-effect sequences; storage is always by `slot()`.
+    pub(crate) const CLAUDE_FIRST: [SnapshotSource; Self::COUNT] =
+        [Self::ClaudeCode, Self::Codex, Self::Pi];
+
     pub fn api_slug(self) -> &'static str {
         match self {
             SnapshotSource::Codex => "codex",
@@ -45,12 +76,30 @@ impl SnapshotSource {
         }
     }
 
-    /// The index of a process-local per-source array.
-    pub(crate) fn slot(self) -> usize {
+    pub(crate) fn from_api_slug(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.api_slug() == slug)
+    }
+
+    /// Matches only entries of `ALL`, so omitting any variant makes the match
+    /// non-exhaustive. `COUNT` sizes every `PerSource`, and the const check
+    /// pins each entry's slot to its position in `ALL`.
+    pub(crate) const fn slot(self) -> usize {
+        const S0: SnapshotSource = SnapshotSource::ALL[0];
+        const S1: SnapshotSource = SnapshotSource::ALL[1];
+        const S2: SnapshotSource = SnapshotSource::ALL[2];
         match self {
-            SnapshotSource::Codex => 0,
-            SnapshotSource::ClaudeCode => 1,
-            SnapshotSource::Pi => 2,
+            S0 => 0,
+            S1 => 1,
+            S2 => 2,
+        }
+    }
+
+    pub(crate) const fn first_read_newest_first(self) -> bool {
+        match self {
+            Self::ClaudeCode => false,
+            Self::Codex | Self::Pi => true,
         }
     }
 
@@ -79,6 +128,31 @@ impl SnapshotSource {
     pub(super) fn derives_context_posture(self) -> bool {
         match self {
             SnapshotSource::Codex | SnapshotSource::ClaudeCode => true,
+            SnapshotSource::Pi => false,
+        }
+    }
+
+    /// Whether this source may negotiate the server's session cache
+    /// observation contract. The capability alone grants nothing: the hint must
+    /// still name the exact contract. Every source answers explicitly, so a new
+    /// source does not compile until it decides.
+    pub(crate) const fn session_cache_observations(self) -> bool {
+        match self {
+            SnapshotSource::ClaudeCode | SnapshotSource::Codex => true,
+            // Pi has no session cache observation contract.
+            SnapshotSource::Pi => false,
+        }
+    }
+
+    /// Whether this source re-projects held refusals under the active upload
+    /// context: its refusal witness contract carries the context suffix, and
+    /// finish re-records held refusals when that context changes. Every source
+    /// answers explicitly, so a new source does not compile until it decides.
+    pub(crate) const fn context_refusal_reprojection(self) -> bool {
+        match self {
+            SnapshotSource::ClaudeCode | SnapshotSource::Codex => true,
+            // Pi refusals are not re-projected under an upload context; its
+            // refusal witness stays the plain source contract.
             SnapshotSource::Pi => false,
         }
     }
@@ -239,7 +313,7 @@ impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
 pub(crate) fn declares_usage_decrease_hold_ack(
     request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
 ) -> bool {
-    snapshot_source_from_api_slug(&request.source) == Some(SnapshotSource::ClaudeCode)
+    SnapshotSource::from_api_slug(&request.source) == Some(SnapshotSource::ClaudeCode)
         && request
             .items()
             .any(claude_history_upgrade::is_request_owned_literal)
@@ -250,7 +324,7 @@ fn serialize_snapshot_batch<S: Serializer>(
     enforce_head_cas: bool,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let source = snapshot_source_from_api_slug(&request.source)
+    let source = SnapshotSource::from_api_slug(&request.source)
         .ok_or_else(|| serde::ser::Error::custom("unsupported snapshot source"))?;
     let snapshots = request
         .items()
@@ -504,6 +578,15 @@ pub struct SnapshotItem {
     pub(crate) request_contributions: super::upload_context_receipt::RequestRows,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_observations: Option<CacheObservations>,
+    /// Claude Code only: this owned file's cache pause cells
+    /// (`usage/cache_pause_counts.rs`), rebuilt on every item build. Wire-only:
+    /// outside every semantic component, the fingerprint and the body witness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_pause_counts: Option<CachePauseCounts>,
+    /// Local-only: the subagent sidecar's `isBuiltIn`, read when the item is
+    /// built. Never serialized; only `cache_pause_counts` carries it.
+    #[serde(skip)]
+    pub(crate) claude_subagent_builtin: Option<bool>,
     #[serde(skip)]
     pub(crate) cache_observations_state: Option<Value>,
     #[serde(skip)]
@@ -933,7 +1016,7 @@ crate::heap_layout_bound::fields!(SnapshotActivitySummary; capability_collection
 crate::heap_layout_bound::fields!(SnapshotCapabilityBucket; bucket_start, capability_id, raw_origin, call_count);
 crate::heap_layout_bound::fields!(SnapshotCapabilityCount; capability_id, raw_origin, count);
 crate::heap_layout_bound::fields!(SnapshotCost; total_cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, evidence_source);
-crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cache_requests_complete, claude_context_curve_identity_complete, claude_context_curve_request_index_complete, claude_context_curve_owned_start_proven, claude_file_birth, tool_usage_truncated, request_identity_refusals]; heap: [evidence_basis, session_account_evidence, source_session_id, snapshot_fingerprint, status, usage_accounting_contract, removed_request_count, removed_usage, telemetry_owned_complete, resolver_conflict_count, claude_money, claude_usage_request_ids, claude_usage_occurrences, request_contributions, cache_observations, cache_observations_state, cache_base_head_etag, cache_conflict_answer, cache_requests, avg_duration_ms, avg_time_to_first_token_ms, max_duration_ms, max_time_to_first_token_ms, peak_context_fill_tokens, first_turn_context_tokens, last_turn_context_tokens, context_request_count, claude_counted_request_candidates, first_turn_context_window_tokens, peak_context_fill_window_tokens, last_turn_context_window_tokens, compaction_count, compaction_timestamps, compaction_events, first_own_request_at, local_context_points, compaction_total_pre_tokens, compaction_total_post_tokens, compaction_total_cumulative_dropped_tokens, compaction_total_duration_ms, context_curve, claude_context_curve_boundaries, claude_file_birth_verdict, activity_summary, tool_usage, session_start, model_usage, usage_buckets, cost, session_display_name, session_display_name_source, source_started_at, source_ended_at, source_last_activity_at, collected_at, workspace_hash, workspace_display_label, workspace_label_source, repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind, source_file_fingerprint, session_artifacts, provenance, origin, originator, attribution_facts, request_evidence, claude_org_markers, claude_account_withheld_reason, claude_account_display]);
+crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cache_requests_complete, claude_context_curve_identity_complete, claude_context_curve_request_index_complete, claude_context_curve_owned_start_proven, claude_file_birth, tool_usage_truncated, request_identity_refusals]; heap: [evidence_basis, session_account_evidence, source_session_id, snapshot_fingerprint, status, usage_accounting_contract, removed_request_count, removed_usage, telemetry_owned_complete, resolver_conflict_count, claude_money, claude_usage_request_ids, claude_usage_occurrences, request_contributions, cache_observations, cache_pause_counts, claude_subagent_builtin, cache_observations_state, cache_base_head_etag, cache_conflict_answer, cache_requests, avg_duration_ms, avg_time_to_first_token_ms, max_duration_ms, max_time_to_first_token_ms, peak_context_fill_tokens, first_turn_context_tokens, last_turn_context_tokens, context_request_count, claude_counted_request_candidates, first_turn_context_window_tokens, peak_context_fill_window_tokens, last_turn_context_window_tokens, compaction_count, compaction_timestamps, compaction_events, first_own_request_at, local_context_points, compaction_total_pre_tokens, compaction_total_post_tokens, compaction_total_cumulative_dropped_tokens, compaction_total_duration_ms, context_curve, claude_context_curve_boundaries, claude_file_birth_verdict, activity_summary, tool_usage, session_start, model_usage, usage_buckets, cost, session_display_name, session_display_name_source, source_started_at, source_ended_at, source_last_activity_at, collected_at, workspace_hash, workspace_display_label, workspace_label_source, repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind, source_file_fingerprint, session_artifacts, provenance, origin, originator, attribution_facts, request_evidence, claude_org_markers, claude_account_withheld_reason, claude_account_display]);
 crate::heap_layout_bound::split_fields!(SnapshotModelUsage; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count]; heap: [model, reasoning_effort, selector_context, selector_sources, auth_mode, billing_channel, billing_provider, gateway_provider, model_provider, subscription_product, account_identifier_hash, evidence_ref, identity_parts, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd]);
 crate::heap_layout_bound::fields!(SnapshotIdentityPart; account_identifier_hash, evidence_ref, input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd);
 crate::heap_layout_bound::fields!(SnapshotRequestEvidence; identity_basis, provider_workspace_hash, account_source);

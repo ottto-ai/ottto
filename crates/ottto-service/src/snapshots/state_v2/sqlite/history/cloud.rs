@@ -2,7 +2,7 @@
 //! etag of each task's last exact server ACK, and the UTC day of the last
 //! finished daily crawl. A discardable dedupe aid: provider facts and the
 //! server stay the truth, and these rows never enter diagnostic receipt
-//! pages, appends, ring import or retention.
+//! pages, appends or retention.
 use super::Store;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};

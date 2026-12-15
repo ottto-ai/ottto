@@ -1,6 +1,6 @@
 //! Upload-side retry state of the scan index: the effective upload body
 //! witness stamps, admission and reason re-offers, quarantine witnesses,
-//! terminal-contract and head-conflict retries, and the quarantine records a
+//! ordinary quarantine and head-conflict retries, and the quarantine records a
 //! committed index keeps.
 
 use crate::snapshots::*;
@@ -232,9 +232,6 @@ impl ScanIndex {
             .get(fingerprint)
             .zip(self.active_quarantine_witness.as_ref())
             .is_some_and(|(persisted, active)| {
-                if persisted.contract_retry_claims.is_some() {
-                    return self.terminal_contract_retries.contains_key(fingerprint);
-                }
                 persisted.disposition == SnapshotQuarantineDisposition::RetryPending
                     && (self.terminal_contract_retries.contains_key(fingerprint)
                         || !persisted.witness.same_retry_contract_any_context(active)
@@ -242,21 +239,12 @@ impl ScanIndex {
             })
     }
 
-    /// Merge the already saved upload claims before source acquisition. The caller
-    /// saves changes before activating these runtime-only leases or reading files.
-    pub(crate) fn merge_terminal_contract_claims(
-        &mut self,
-        records: &BTreeMap<String, SnapshotQuarantineRecord>,
-    ) -> bool {
-        terminal_contract_retry::merge_maps(&mut self.quarantined_snapshot_fingerprints, records)
-    }
-
     pub(crate) fn activate_terminal_contract_retries(
         &mut self,
         leases: BTreeSet<String>,
     ) -> Vec<PathBuf> {
         self.terminal_contract_retries.clear();
-        // A fingerprint can have more than one indexed incidence. One claim
+        // A fingerprint can have more than one indexed incidence. One lease
         // selects one owning file, never every duplicate incidence.
         for (key, fingerprints) in &self.file_snapshot_fingerprints {
             for fingerprint in fingerprints.intersection(&leases) {
@@ -500,12 +488,6 @@ impl ScanIndex {
             })
             .map(|(fingerprint, record)| (fingerprint.clone(), record.clone()))
             .collect::<BTreeMap<_, _>>();
-        let previous_claims = self
-            .quarantined_snapshot_fingerprints
-            .iter()
-            .filter(|(_, record)| record.contract_retry_claims.is_some())
-            .map(|(fp, record)| (fp.clone(), record.clone()))
-            .collect();
         self.quarantined_snapshot_fingerprints = quarantined
             .iter()
             .filter(|(fingerprint, record)| {
@@ -519,10 +501,6 @@ impl ScanIndex {
                 .entry(fingerprint)
                 .or_insert(record);
         }
-        terminal_contract_retry::merge_maps(
-            &mut self.quarantined_snapshot_fingerprints,
-            &previous_claims,
-        );
         let opaque_incidence = self.decode_has_opaque_file_incidence();
         let carried = self.carried_ack_fingerprints();
         self.accepted_snapshot_fingerprints.retain(|fingerprint| {

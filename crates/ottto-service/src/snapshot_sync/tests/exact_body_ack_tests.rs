@@ -1015,6 +1015,162 @@ fn batch_ack_boundary_keeps_receipts_and_credits_only_saved_exact_bodies() {
         }
     }
     retain_counted_poison_fingerprints(&poison_scope, &BTreeSet::new());
+    assert_receipt_residue_does_not_change_exact_ack_or_restart();
+}
+
+fn assert_receipt_residue_does_not_change_exact_ack_or_restart() {
+    use crate::snapshots::{
+        e2_pipeline_scan_fixture::E2ScanFixture, finalize_scan_after_policy,
+        sampled_scan::transition_fixture as oracle, scan_index_persistence::Source,
+        StateV2ColdSession,
+    };
+    use crate::upload_receipts::{self, LEGACY_RECEIPT_JSON};
+    use serde_json::json;
+
+    const SOURCE: SnapshotSource = SnapshotSource::Codex;
+    let root = crate::test_scratch::ScratchDir::canonical("exact-ack-transcripts");
+    // Use the same physical transcript in both arms so the initial POSTs can
+    // be compared byte for byte.
+    let roots = [root.to_path_buf()];
+    std::fs::write(
+        root.join("rollout-2026-10-27T07-00-00-019e5a00-0000-7000-8000-00000000000a.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-10-27T07:00:00Z","type":"session_meta","payload":{"id":"019e5a00-0000-7000-8000-00000000000a","timestamp":"2026-10-27T06:59:00Z","creator_user_id":"synthetic-user","creator_account_id":"synthetic-workspace"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-10-27T07:30:00Z","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.2","total_token_usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10},"last_token_usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10}}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let [(clean_posts, clean_credit, clean_quiet), (ring_posts, ring_credit, ring_quiet)] =
+        [false, true].map(|legacy_ring| {
+            let dir = crate::test_scratch::ScratchDir::canonical("exact-ack-restart");
+            let legacy = dir.join("snapshot_upload_receipts.json");
+            if legacy_ring {
+                std::fs::write(&legacy, LEGACY_RECEIPT_JSON).unwrap();
+            }
+            assert!(!upload_receipts::upload_history_path(&dir).exists());
+            let page = |prior| {
+                let (mut index, mut scan, modes) =
+                    E2ScanFixture::default().scan_other(SOURCE, &roots, &dir, prior, true);
+                index.bind_session_accounts(SOURCE, "synthetic", &mut scan.snapshots, &[]);
+                apply_upload_policy(SOURCE, &mut scan.snapshots, SnapshotUploadPolicy::default());
+                finalize_scan_after_policy(SOURCE, &mut scan, &mut index);
+                scan.finish_codex_capture_boundary(&mut index);
+                (index, scan, modes)
+            };
+            let (session, prior) =
+                StateV2ColdSession::publish(Source::Codex, &ScanIndex::default(), &dir);
+            let (path, mut ledger) =
+                super::tests::routed_progress(&prior, session.path(), progress());
+            let (mut index, scan, _) = page(prior);
+            let offered = scan.snapshots;
+            assert_eq!(offered.len(), 1);
+            let entity = reference(&offered[0]);
+            assert!(entity.body_witness_digest.is_some());
+            let (url, server) = serve_batch_reply(
+                json!({
+                    "accepted": 1,
+                    "disabled": false,
+                    "entity_ack_contract": crate::snapshots::SNAPSHOT_ENTITY_ACK_CONTRACT,
+                    "accepted_entities": [{
+                        "source_session_id": entity.source_session_id,
+                        "snapshot_fingerprint": entity.snapshot_fingerprint,
+                        "body_witness_version": entity.body_witness_version,
+                        "body_witness_digest": entity.body_witness_digest,
+                        "head_etag": "e".repeat(64),
+                    }],
+                })
+                .to_string(),
+                1,
+            );
+            let client = SnapshotApiClient::new(url)
+                .with_receipt_state_dir(dir.to_path_buf())
+                .with_receipt_destination_namespace(ledger.destination_namespace_hash.clone());
+            let scope = crate::test_scratch::unique_name("exact-ack-restart");
+            let mut accepted = 0;
+            let outcome = upload_resumable_batches_with_body_witness(
+                &offered,
+                &scope,
+                &mut ledger,
+                &mut accepted,
+                |item| item.snapshot_fingerprint.as_str(),
+                snapshot_upload_body_witness,
+                |batch| client.upload_batch("synthetic-only", &request(batch.to_vec()), false),
+                |state| state.save(&path),
+            )
+            .unwrap();
+            assert_eq!(outcome, ResumableUploadResult::Completed);
+            assert_eq!(accepted, 1);
+            let posts = server.join().unwrap();
+            let receipts = upload_receipts::read(&dir, 10, None, None).unwrap();
+            assert_eq!(receipts.receipts.len(), 1);
+            if legacy_ring {
+                assert_eq!(std::fs::read(&legacy).unwrap(), LEGACY_RECEIPT_JSON);
+            }
+
+            index.record_accepted_snapshot_fingerprints(&ledger.accepted_fingerprints);
+            // Cold reload of a settled singleton.
+            let prior = session.save_reload(&mut index);
+            let mut saved = reload_ledger(session.path(), snapshot_quarantine_witness(SOURCE));
+            assert_eq!(
+                saved.destination_namespace_hash,
+                ledger.destination_namespace_hash
+            );
+            assert!(saved.contains_body(
+                &offered[0].snapshot_fingerprint,
+                &snapshot_upload_body_witness(&offered[0])
+            ));
+            assert_eq!(
+                saved.accepted_body_witnesses,
+                ledger.accepted_body_witnesses
+            );
+            let (((_, quiet, modes), io), rows) =
+                crate::local_resource_diagnostics::capture(|| {
+                    oracle::observe_codex_quiet(|| page(prior.clone()))
+                });
+            assert!(
+                quiet.census_complete,
+                "quiet restart must complete the census"
+            );
+            // A singleton's metadata-only no-op is counted as a selection Skip.
+            let counts = &rows
+                .iter()
+                .find(|row| row["stage"] == "native_collection_page")
+                .unwrap()["counts"];
+            assert_eq!(counts["page_selection"]["skipped"], 1);
+
+            let mut result = oracle::scan_money(SOURCE, &prior, &quiet);
+            result.mode = oracle::Mode::Restart;
+            result.modes = modes;
+            result.io = io;
+            let outcome = upload_resumable_batches_with_body_witness(
+                &quiet.snapshots,
+                &scope,
+                &mut saved,
+                &mut accepted,
+                |item| item.snapshot_fingerprint.as_str(),
+                snapshot_upload_body_witness,
+                |_| panic!("quiet restart offered another body"),
+                |_| panic!("quiet restart wrote upload progress"),
+            )
+            .unwrap();
+            assert_eq!(outcome, ResumableUploadResult::Completed);
+            assert_eq!(accepted, 1);
+            (posts, saved.accepted_body_witnesses, result)
+        });
+    assert_eq!(ring_posts, clean_posts);
+    assert_eq!(ring_credit, clean_credit);
+    // The settled Codex singleton reuses its physical stamp with zero samples.
+    assert_eq!(
+        ring_quiet.io.identity_sample_calls,
+        clean_quiet.io.identity_sample_calls
+    );
+    assert_eq!(clean_quiet.io.identity_sample_calls, Some(0));
+    for quiet in [&clean_quiet, &ring_quiet] {
+        oracle::money_oracle::assert_quiet_restart_zero_bytes(quiet);
+    }
 }
 
 #[test]

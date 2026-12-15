@@ -390,13 +390,13 @@ mod tests {
             ("prefix", Some(prefix.as_str())),
         ]);
         index.save_fixture(&path).unwrap();
-        let (raw, _) = ScanIndex::load_inner(&path, None).unwrap();
+        let (raw, _) = ScanIndex::load_inner(&path).unwrap();
         assert_eq!(version(&raw, "complete"), Some(complete));
         let mut loaded = ScanIndex::load(&path).unwrap();
         assert_eq!(version(&loaded, "complete").as_deref(), Some(PLAIN));
         assert_eq!(version(&loaded, "prefix"), Some(prefix.clone()));
         loaded.save(&path).unwrap();
-        let (raw, _) = ScanIndex::load_inner(&path, None).unwrap();
+        let (raw, _) = ScanIndex::load_inner(&path).unwrap();
         assert_eq!(version(&raw, "complete").as_deref(), Some(PLAIN));
         assert_eq!(version(&raw, "prefix"), Some(prefix));
         let restarted = ScanIndex::load(&path).unwrap();
@@ -1166,9 +1166,10 @@ fn reclaim_growth(
 }
 fn note_growth_reclaimed(reclaimed: usize) {
     if reclaimed > 0 {
-        crate::local_resource_diagnostics::claude_state_v2(&serde_json::json!({
-            "growth_claim_reclaimed": reclaimed
-        }));
+        crate::local_resource_diagnostics::state_v2(
+            crate::local_resource_diagnostics::stage_memory::source(),
+            &serde_json::json!({ "growth_claim_reclaimed": reclaimed }),
+        );
     }
 }
 

@@ -145,14 +145,8 @@ fn money_birth_is_the_open_time_read_shared_with_the_birth_rule() {
     fs::write(&path, "{}\n").expect("write transcript fixture");
     let file = File::open(&path).expect("open transcript fixture");
     let expected = file.metadata().expect("opened metadata");
-    let parser = OwnedJsonlParser::new(
-        file,
-        &path,
-        SnapshotSource::ClaudeCode,
-        apply_claude_code_line,
-        None,
-    )
-    .expect("claude parser");
+    let parser = OwnedJsonlParser::open_plain(file, &path, SnapshotSource::ClaudeCode, None)
+        .expect("claude parser");
     fs::remove_file(&path).expect("remove transcript fixture");
     let birth = parser
         .claude_opened_birth

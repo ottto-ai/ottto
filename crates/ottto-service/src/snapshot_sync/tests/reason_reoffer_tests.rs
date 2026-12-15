@@ -23,8 +23,6 @@ fn ledger() -> SnapshotUploadProgress {
 
 fn terminal_record(body: &str) -> SnapshotQuarantineRecord {
     SnapshotQuarantineRecord {
-        contract_retry_claims: None,
-        reconstruction_contract: crate::snapshots::terminal_contract_retry::current_contract(),
         witness: snapshot_quarantine_witness(SnapshotSource::Codex),
         retry_after_unix_seconds: 0,
         upload_body_witness: Some(body.to_string()),
@@ -237,7 +235,7 @@ fn old_daemon_reads_new_refusal_records_and_receipt_reason() {
             .unwrap();
     assert_eq!(rewritten.reoffer, None);
 
-    // The private receipt ring keeps the old vocabulary too.
+    // Private upload history uses the same rejection vocabulary.
     let rejection = crate::snapshot_client::SnapshotEntityRejection {
         source_session_id: "synthetic".into(),
         snapshot_fingerprint: fp(2),

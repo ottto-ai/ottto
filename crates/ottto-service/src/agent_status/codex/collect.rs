@@ -237,7 +237,12 @@ pub(in crate::agent_status) fn collect_codex_status_snapshots(
 
     let (snapshots, setup_snapshot_index, source_health_snapshot) =
         codex_status_selection(&candidates, &captured_at, &expires_at);
+    let codex_status_counts = Some(crate::agent_status::CodexStatusCounts {
+        homes: codex_scan_homes.len(),
+        bindings: codex_home_bindings.len(),
+    });
     AgentStatusCollection {
+        codex_status_counts,
         snapshots,
         source_health_snapshot,
         codex_scan_homes,
@@ -1343,6 +1348,11 @@ pub(in crate::agent_status) fn build_codex_runtime_defaults_at(
         reasoning_effort_by_model: BTreeMap::new(),
         approval_policy: defaults.approval_policy,
         sandbox_mode: None,
+        auto_compact_tokens: defaults.auto_compact_tokens,
+        auto_compact_tokens_by_model: BTreeMap::new(),
+        auto_compact_enabled: None,
+        idle_compaction_enabled: None,
+        precompute_compaction_enabled: None,
         selector_context: defaults.selector_context,
         selector_sources: defaults.selector_sources,
     })

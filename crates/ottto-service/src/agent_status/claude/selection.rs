@@ -585,6 +585,7 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
     }
 
     AgentStatusCollection {
+        codex_status_counts: None,
         snapshots,
         source_health_snapshot,
         codex_scan_homes: Vec::new(),

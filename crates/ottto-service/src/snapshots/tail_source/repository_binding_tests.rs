@@ -82,9 +82,8 @@ fn git_init(cwd: &Path) {
 fn unchanged_finish<S: TailSource>(
     route: &Route,
     path: &Path,
-    apply: fn(&Value, &mut SnapshotAccumulator),
 ) -> (seam::PendingTail, Result<ParsedJsonlFile>) {
-    let mut parser = native_cold::parser(S::SOURCE, path, File::open(path).unwrap(), apply);
+    let mut parser = native_cold::parser(S::SOURCE, path, File::open(path).unwrap());
     let load::Load::Reused(taken, base) = load::load::<S>(
         &route.index,
         &route.path,
@@ -119,12 +118,7 @@ fn staged_workspace_version(tail: &seam::PendingTail) -> Option<u8> {
 /// is absent at the first read, so the session keeps a path-only v1 fact (what
 /// earlier releases saved for every non-Git folder); the folder then appears,
 /// not under Git, before an Unchanged finish.
-fn capture_restore<S: TailSource>(
-    source: Source,
-    lines: Vec<String>,
-    apply: fn(&Value, &mut SnapshotAccumulator),
-    git: bool,
-) {
+fn capture_restore<S: TailSource>(source: Source, lines: Vec<String>, git: bool) {
     let mut route = route_for(source);
     let cwd = route.dir.join("workspace");
     if git {
@@ -145,7 +139,7 @@ fn capture_restore<S: TailSource>(
         })
         .collect();
     fs::write(&path, lines.join("\n") + "\n").unwrap();
-    let mut parser = native_cold::parser(S::SOURCE, &path, File::open(&path).unwrap(), apply);
+    let mut parser = native_cold::parser(S::SOURCE, &path, File::open(&path).unwrap());
     parser.prepare_acquisition(None, &scope(), NOW).unwrap();
     while !parser.step().unwrap() {}
     assert_eq!(
@@ -165,7 +159,7 @@ fn capture_restore<S: TailSource>(
     route.index = ScanIndex::load(&route.path).unwrap();
     if !git {
         fs::create_dir(&cwd).unwrap();
-        let (tail, native) = unchanged_finish::<S>(&route, &path, apply);
+        let (tail, native) = unchanged_finish::<S>(&route, &path);
         assert_eq!(staged_workspace_version(&tail), Some(2));
         first = native.as_ref().unwrap().snapshots[0].clone();
         assert_eq!(first.workspace_kind.as_deref(), Some("non_git"));
@@ -224,7 +218,7 @@ fn capture_restore<S: TailSource>(
     assert_eq!(missing.workspace_kind.as_deref(), Some("unknown"));
     // Exercise the production load and native finish, including forwarding
     // the restored binding to into_items, without reading transcript bytes.
-    let (tail, native) = unchanged_finish::<S>(&route, &path, apply);
+    let (tail, native) = unchanged_finish::<S>(&route, &path);
     let items = &native.as_ref().unwrap().snapshots;
     assert_eq!(items[0].repository_hash, expected.repository_hash);
     assert_eq!(items[0].repository_label, expected.repository_label);
@@ -242,7 +236,7 @@ fn capture_restore<S: TailSource>(
     route.save(false);
     route.index = ScanIndex::load(&route.path).unwrap();
     git_init(&cwd);
-    let (tail, native) = unchanged_finish::<S>(&route, &path, apply);
+    let (tail, native) = unchanged_finish::<S>(&route, &path);
     assert_eq!(staged_workspace_version(&tail), Some(2));
     let item = &native.as_ref().unwrap().snapshots[0];
     assert_eq!(item.workspace_kind.as_deref(), Some("repository_root"));
@@ -272,17 +266,12 @@ fn every_source_keeps_a_non_git_folder_after_deletion() {
 }
 
 fn every_source(git: bool) {
-    capture_restore::<claude::Claude>(
-        Source::Claude,
-        claude::tests::lines(2),
-        apply_claude_code_line,
-        git,
-    );
-    capture_restore::<codex::Codex>(Source::Codex, codex::tests::lines(2), apply_codex_line, git);
+    capture_restore::<claude::Claude>(Source::Claude, claude::tests::lines(2), git);
+    capture_restore::<codex::Codex>(Source::Codex, codex::tests::lines(2), git);
     capture_restore::<pi::Pi>(Source::Pi, vec![
         json!({"type":"session","version":3,"id":"synthetic-folder-session","timestamp":"2026-10-20T16:00:00Z","cwd":"/tmp/pi-folder"}).to_string(),
         json!({"type":"message","id":"a1","timestamp":"2026-10-20T16:01:00Z","message":{"role":"assistant","provider":"openai","model":"gpt-5","responseId":"r1","usage":{"input":10,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":19,"cost":{"total":0.001}}}}).to_string(),
-    ], apply_pi_line, git);
+    ], git);
 }
 
 /// [behaviour] Folder labels use the shared sanitizer and current upload policy.

@@ -7,11 +7,11 @@ use super::content_hash::{
     snapshot_fingerprint_from_component_hashes, snapshot_semantic_component_hashes,
     snapshot_semantic_envelope,
 };
-use super::{SnapshotBatchRequest, SnapshotItem, SnapshotItemWire};
+use super::{SnapshotBatchRequest, SnapshotItem, SnapshotItemWire, SnapshotSource};
 use crate::snapshots::{
-    row_key_from_model_usage, snapshot_source_from_api_slug, usage_totals_equal,
-    usage_totals_from_item, usage_totals_from_model_usage, usage_totals_has_usage, RowKey,
-    UsageTotals, MAX_COMPACTION_TIMESTAMPS, MAX_MODEL_USAGE_ROWS, MAX_SEMANTIC_ENVELOPE_BYTES,
+    row_key_from_model_usage, usage_totals_equal, usage_totals_from_item,
+    usage_totals_from_model_usage, usage_totals_has_usage, RowKey, UsageTotals,
+    MAX_COMPACTION_TIMESTAMPS, MAX_MODEL_USAGE_ROWS, MAX_SEMANTIC_ENVELOPE_BYTES,
     MAX_SNAPSHOT_BATCH_WIRE_BYTES, MAX_SNAPSHOT_ITEM_WIRE_BYTES, SNAPSHOT_SCHEMA_VERSION,
 };
 
@@ -34,7 +34,7 @@ pub(crate) fn validate_snapshot_batch_request_with_item_limit(
     if request.snapshots.is_empty() {
         return Err("snapshots must not be empty".to_string());
     }
-    let source = snapshot_source_from_api_slug(&request.source)
+    let source = SnapshotSource::from_api_slug(&request.source)
         .ok_or_else(|| "unsupported snapshot source".to_string())?;
     for (index, item) in request.items().enumerate() {
         validate_snapshot_item(index, item)?;
@@ -94,7 +94,7 @@ pub(crate) fn snapshot_items_refused_at(
     item_limit: usize,
     select: impl Fn(&SnapshotItem) -> bool,
 ) -> Vec<usize> {
-    let Some(source) = snapshot_source_from_api_slug(&request.source) else {
+    let Some(source) = SnapshotSource::from_api_slug(&request.source) else {
         return Vec::new();
     };
     request

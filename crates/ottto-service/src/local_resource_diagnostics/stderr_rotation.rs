@@ -10,12 +10,16 @@
 //! fails after the rename, stderr keeps writing to the archive until the next
 //! start and pruning is skipped. Nothing is lost. While running, only the
 //! path fd 2 named at startup rotates, so such an archive is never rotated
-//! again, and pruning follows only a rotation.
+//! again, and pruning follows only a rotation. At startup the other stderr log
+//! family is removed once nothing has written it for [`KEEP_FOR`]
+//! ([`stale_family`]).
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
+
+mod stale_family;
 
 const ROTATE_AT_BYTES: u64 = 64 * 1024 * 1024;
 const KEEP_FOR: Duration = Duration::days(7);
@@ -27,6 +31,7 @@ static STARTUP_LOG: OnceLock<PathBuf> = OnceLock::new();
 
 pub(super) fn rotate_at_startup() {
     if let Some(live) = rotate(libc::STDERR_FILENO, OffsetDateTime::now_utc(), None) {
+        stale_family::prune_at_startup(&live, std::time::SystemTime::now());
         let _ = STARTUP_LOG.set(live);
     }
 }

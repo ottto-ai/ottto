@@ -459,15 +459,41 @@ pub(in crate::control) fn setup_run_request_with_refresh_mut<T>(
     credentials: &mut SetupRunCredentials,
     request: impl Fn(&LocalConnectionBinding, &str) -> Result<T, LocalApiError>,
 ) -> Result<T, LocalApiError> {
+    setup_run_request_with_app_work(api_base_url, credentials, None, request)
+}
+
+pub(in crate::control) fn setup_run_request_with_app_work<T>(
+    api_base_url: &str,
+    credentials: &mut SetupRunCredentials,
+    work: Option<&dyn crate::control::app_work::AppWork>,
+    request: impl Fn(&LocalConnectionBinding, &str) -> Result<T, LocalApiError>,
+) -> Result<T, LocalApiError> {
+    setup_run_request_with_live_refresh(credentials, work, request, |connection| {
+        refresh_setup_run_token_via_device_secret(api_base_url, connection)
+    })
+}
+
+#[cfg(test)]
+mod retry_tests;
+
+fn setup_run_request_with_live_refresh<T>(
+    credentials: &mut SetupRunCredentials,
+    work: Option<&dyn crate::control::app_work::AppWork>,
+    request: impl Fn(&LocalConnectionBinding, &str) -> Result<T, LocalApiError>,
+    refresh: impl FnOnce(&LocalConnectionBinding) -> Result<RefreshedSetupRunToken, LocalApiError>,
+) -> Result<T, LocalApiError> {
+    crate::control::app_work::check(work)?;
     match request(&credentials.connection, &credentials.setup_run_token) {
         Ok(response) => Ok(response),
         Err(original) if is_setup_run_token_auth_error(&original) => {
-            match refresh_setup_run_token_via_device_secret(api_base_url, &credentials.connection) {
+            crate::control::app_work::check(work)?;
+            match refresh(&credentials.connection) {
                 Ok(refreshed) => {
                     *credentials = SetupRunCredentials {
                         setup_run_token: refreshed.setup_run_token,
                         connection: refreshed.connection,
                     };
+                    crate::control::app_work::check(work)?;
                     request(&credentials.connection, &credentials.setup_run_token)
                 }
                 Err(LocalApiError::SetupRunConnectionMissing) => Err(original),
@@ -674,6 +700,7 @@ pub(in crate::control) fn prepare_telemetry_device_registration(
     api_base_url: &str,
     install_session: &InstallSessionApiResponse,
     machine: &MachineIdentity,
+    work: Option<&dyn crate::control::app_work::AppWork>,
 ) -> Result<
     (
         DeviceCredentialPreparationApiResponse,
@@ -700,6 +727,7 @@ pub(in crate::control) fn prepare_telemetry_device_registration(
     body["credential_preparation_idempotency_key"] = json!(request_authority
         .credential_preparation_idempotency_key
         .clone());
+    crate::control::app_work::check(work)?;
     let prepared =
         backend_post_json(&url, &body, &[]).map_err(registration_history_choice_error)?;
     validate_device_credential_preparation(&url, &prepared, prior.as_ref())?;

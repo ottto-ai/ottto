@@ -145,19 +145,36 @@ fn system_is_chosen_once() {
         open.seal(&inputs).outcome,
         Outcome::Reason(Reason::SystemMismatch)
     );
-    // No logged copy, tested version: metadata stands.
-    let (mut open, inputs) = passing();
-    open.logged = None;
-    open.logged_copies = 0;
-    let sealed = open.seal(&inputs);
-    assert_eq!(sealed.system_source, SystemSource::Metadata);
-    assert!(matches!(sealed.outcome, Outcome::Group(_)));
-    // No logged copy, untested version: not yet lab-tested.
-    open.metadata_tested = false;
-    assert_eq!(
-        open.seal(&inputs).outcome,
-        Outcome::Reason(Reason::InputNotSupported)
-    );
+    // Without a logged copy, only a tested codex_exec release can use metadata.
+    for (originator, version, expected) in [
+        (
+            "codex_exec",
+            "0.165.0",
+            Outcome::Group([100, 30, 20, 10, 40, 5, 15]),
+        ),
+        (
+            "codex_exec",
+            "0.165.0-pre",
+            Outcome::Reason(Reason::InputNotSupported),
+        ),
+        (
+            "Codex Desktop",
+            "0.165.0",
+            Outcome::Reason(Reason::InputNotSupported),
+        ),
+    ] {
+        let header = serde_json::json!({"originator": originator, "cli_version": version,
+            "model_provider": "openai"});
+        let (mut open, inputs) = passing();
+        let gates = super::super::open_codex_tokens(&header, false);
+        open.reason = gates.reason;
+        open.metadata_tested = gates.metadata_tested;
+        open.logged = None;
+        open.logged_copies = 0;
+        let sealed = open.seal(&inputs);
+        assert_eq!(sealed.system_source, SystemSource::Metadata);
+        assert_eq!(sealed.outcome, expected, "{originator} {version}");
+    }
     // A logged copy without metadata is System; its chars replace metadata's.
     let (mut open, mut inputs) = passing();
     open.metadata = None;
@@ -402,6 +419,7 @@ mod previous_writer {
 fn layout_one_token_states() -> [CodexStartTokens; 7] {
     let (open, inputs) = passing();
     let group = open.seal(&inputs);
+    // Unknown originators still use the same stored reason discriminant.
     let mut populated = Provisional {
         reason: Some(Reason::OriginatorGated),
         counting: false,

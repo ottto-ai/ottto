@@ -7,7 +7,7 @@ use crate::snapshots::line_delivery::{
 use crate::transcript_acquisition::FileObject;
 use std::collections::HashMap;
 use std::mem::{align_of, size_of};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 const STALE: Duration = Duration::from_secs(14 * 86400);
 const FEED_BYTES: usize = 4 * 1024 * 1024;
 const ROOT_BYTES: usize = 16 * 1024;
@@ -25,11 +25,7 @@ pub(super) type Start = (
 );
 type Scopes = Vec<(String, String)>;
 #[derive(Default)]
-pub(crate) struct CodexPreludeFeed(
-    Mutex<Feed>,
-    OnceLock<std::io::Result<()>>,
-    Arc<FootprintInputs>,
-);
+pub(crate) struct CodexPreludeFeed(Mutex<Feed>, Arc<FootprintInputs>);
 impl std::fmt::Debug for CodexPreludeFeed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CodexPreludeFeed(..)")
@@ -162,7 +158,7 @@ impl Feed {
 impl CodexPreludeFeed {
     /// A feed whose usable starts wake the shared footprint harvest thread.
     pub(crate) fn new(inputs: Arc<FootprintInputs>) -> Self {
-        Self(Mutex::default(), OnceLock::new(), inputs)
+        Self(Mutex::default(), inputs)
     }
     fn lock(&self) -> MutexGuard<'_, Feed> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -244,15 +240,9 @@ impl CodexPreludeFeed {
         }
         f.trim(0);
     }
-    // TODO: remove this exact-file migration after two stable releases.
-    pub(super) fn cleanup_index(&self, support: &Path) {
-        self.1
-            .get_or_init(|| fs::remove_file(support.join(STATE_DIR).join("index.json")));
-    }
     pub(crate) fn metrics(&self) -> String {
         let f = self.lock();
-        let cleanup = self.1.get();
-        format!("feed_files={} feed_bytes={} pending={} evicted={} text_capped={} codex_prelude_unseen_prefix={} codex_prelude_gap_dropped={} root_missing={} index_cleanup_removed={} index_cleanup_absent={} index_cleanup_failed={}", f.files.len(), f.bytes(), f.files.iter().filter(|(_, e)| matches!(e.state, State::Pending(_))).count(), f.evicted, f.text_capped, f.unseen, f.gaps, f.root_missing, u8::from(matches!(cleanup, Some(Ok(())))), u8::from(matches!(cleanup, Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound)), u8::from(matches!(cleanup, Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound)))
+        format!("feed_files={} feed_bytes={} pending={} evicted={} text_capped={} codex_prelude_unseen_prefix={} codex_prelude_gap_dropped={} root_missing={}", f.files.len(), f.bytes(), f.files.iter().filter(|(_, e)| matches!(e.state, State::Pending(_))).count(), f.evicted, f.text_capped, f.unseen, f.gaps, f.root_missing)
     }
 }
 // Daemon-owned, capped at 4 MiB; no ticket discard frees it (18b precedent).
@@ -378,7 +368,7 @@ impl LineObserver for Observer {
             f.put(file, home, state);
         }
         if notify {
-            self.feed.2.deliver(FootprintInputs::CODEX);
+            self.feed.1.deliver(FootprintInputs::CODEX);
         }
     }
 }

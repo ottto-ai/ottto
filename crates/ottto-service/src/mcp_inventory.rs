@@ -21,10 +21,12 @@
 use crate::command_env::SpawnEnv;
 use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
-use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
+use crate::snapshot_client::{
+    load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
+};
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::remembered_policy;
+use crate::upload_policy::{harvest_allowed, remembered_policy};
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
 use serde::{Deserialize, Serialize};
@@ -132,7 +134,8 @@ struct ConfiguredServer {
     source: ServerSource,
 }
 
-/// Where Claude Code reads a configured server from.
+/// Where the agent reads a configured server from. Only Claude Code has
+/// scopes; every other agent's servers are `UserSettings` or `Plugin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServerSource {
     /// A home settings file (and every non-Claude source).
@@ -143,8 +146,8 @@ enum ServerSource {
     Local(PathBuf),
     /// `<dir>/.mcp.json` (project scope).
     Project(PathBuf),
-    /// Declared by the installed plugin `plugin`; the client names it
-    /// `plugin:<plugin>:<server>`.
+    /// Declared by the installed plugin `plugin` under its own name `server`;
+    /// Claude Code names it `plugin:<plugin>:<server>`.
     Plugin { plugin: String, server: String },
 }
 
@@ -153,6 +156,53 @@ impl ConfiguredServer {
         self.source = source;
         self
     }
+
+    /// The wire `plugin` label: the name of the plugin that declared this
+    /// server, when it is a safe label (see [`plugin_label`]).
+    fn plugin_label(&self) -> Option<String> {
+        match &self.source {
+            ServerSource::Plugin { plugin, .. } => plugin_label(plugin),
+            _ => None,
+        }
+    }
+}
+
+/// Longest plugin name the inventory carries, in characters.
+const MAX_PLUGIN_LABEL_CHARS: usize = 128;
+
+/// `name` when the backend keeps it as a label: 1 to 128 characters, all
+/// printable, no leading or trailing space, no `/` or `\`. Anything else is
+/// not sent.
+///
+/// Printable is Python's `str.isprintable()`, the backend's rule: no
+/// character in an Other (`Cc`, `Cf`, `Cs`, `Co`, `Cn`) or Separator (`Zl`,
+/// `Zp`, `Zs`) category except the ASCII space. Categories come from Unicode
+/// 15.0, older than the backend's, so a character assigned since then counts
+/// as unassigned and a name the backend would withhold is never sent. Every
+/// other character `str.strip()` removes is a control or separator, so only
+/// the space needs the edge check.
+fn plugin_label(name: &str) -> Option<String> {
+    use unicode_general_category::{get_general_category, GeneralCategory};
+    let printable = |c: char| {
+        c == ' '
+            || !matches!(
+                get_general_category(c),
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::Surrogate
+                    | GeneralCategory::PrivateUse
+                    | GeneralCategory::Unassigned
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+                    | GeneralCategory::SpaceSeparator
+            )
+    };
+    let chars = name.chars().count();
+    ((1..=MAX_PLUGIN_LABEL_CHARS).contains(&chars)
+        && name.chars().all(|c| printable(c) && c != '/' && c != '\\')
+        && !name.starts_with(' ')
+        && !name.ends_with(' '))
+    .then(|| name.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +225,11 @@ struct McpToolInput {
 struct McpServerInput {
     disabled: bool,
     server: String,
+    /// The plugin that declared this server (Claude Code or Codex). A label
+    /// like `server`; omitted for a server no plugin declared, or whose plugin
+    /// name is not a safe label, so those payloads (and hashes) are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
     transport: Option<String>,
     reachable: bool,
     /// `always_on` (schemas sent every session), `on_demand` (deferred: only
@@ -1033,7 +1088,13 @@ fn discover_codex(home: &Path) -> Vec<ConfiguredServer> {
             continue;
         };
         for server in plugin_servers(&file, &root, "", normalize_codex_server) {
-            servers.entry(server.name.clone()).or_insert(server);
+            let source = ServerSource::Plugin {
+                plugin: name.to_string(),
+                server: server.name.clone(),
+            };
+            servers
+                .entry(server.name.clone())
+                .or_insert(server.with_source(source));
         }
     }
     servers.into_values().collect()
@@ -1142,6 +1203,7 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+pub(crate) mod tool_catalog;
 
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
     discover_servers_in(
@@ -1793,6 +1855,7 @@ fn harvest_servers(
 fn unreachable_server(server: &ConfiguredServer) -> McpServerInput {
     McpServerInput {
         server: server.name.clone(),
+        plugin: server.plugin_label(),
         transport: Some(server.transport.label().to_string()),
         reachable: false,
         loading_mode: "unknown".to_string(),
@@ -2186,37 +2249,15 @@ fn is_truthy(value: &str) -> bool {
     )
 }
 
-/// Path of the per-source marker recording that the org last disabled the harvest
-/// for this source. The file stores the destination identity it applies to, so a
-/// transient activity-hint failure keeps honoring a prior opt-out only for the
-/// SAME destination — a re-claim/re-onboard/repoint never inherits a stale marker.
+/// Per-source marker for the hint's last harvest setting.
 fn org_disabled_marker_path(support_dir: &Path, source: SnapshotSource) -> PathBuf {
     support_dir
         .join("mcp_inventory")
         .join(format!("{}.org_disabled", source.api_slug()))
 }
 
-/// Read the destination identity an org-disabled marker applies to, if present.
-fn read_org_disabled_marker(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-/// Record that the org disabled the harvest for `identity`. Best-effort: a write
-/// error is non-fatal (it only weakens the outage fallback, never blocks harvest).
-fn write_org_disabled_marker(path: &Path, identity: &str) {
-    if let Some(dir) = path.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::write(path, identity.as_bytes());
-}
-
-/// Clear any org-disabled marker (the org re-enabled, or a fresh observation).
-fn clear_org_disabled_marker(path: &Path) {
-    let _ = std::fs::remove_file(path);
+fn inventory_harvest_enabled(hint: &ActivityHintResponse) -> bool {
+    hint.context_footprint_harvest_enabled && hint.mcp_inventory_harvest_enabled
 }
 
 // ---------------------------------------------------------------------------
@@ -2262,8 +2303,9 @@ fn harvest_all_once(
     // dropping `<support>/mcp_inventory/disabled`. Checked first, so a disabled
     // machine does nothing — no credentials read, no network.
     if local_harvest_disabled(support_dir) {
-        return Ok(());
+        return tool_catalog::stop_for_kill_switch(support_dir);
     }
+    let _catalog_pass = tool_catalog::begin_pass(support_dir); // before the credentials
     let (device, device_secret) = load_snapshot_device_credentials()?;
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
@@ -2331,29 +2373,22 @@ fn harvest_source(
     let relay_token = client.issue_relay_token(device, device_secret, source)?;
     let identity = destination_identity(device, machine_id, api_base_url);
 
-    // Honor the org opt-out within one cycle. The activity hint resolves the full
-    // cascade (telemetry-off / source-disabled / harvest-off ⇒ false). The marker
-    // records the destination that last opted out, so a transient hint failure
-    // still respects a prior opt-out — but only for the SAME destination. A
-    // re-claim/re-onboard/repoint (different identity) never inherits the marker
-    // and falls through to harvesting, the default-on behavior.
     let marker = org_disabled_marker_path(support_dir, source);
-    let policy = match crate::snapshot_sync::small_source_upload(source, || {
+    let catalog = tool_catalog::Inventory::new(support_dir, source, device, &identity);
+    let hint = crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
-    }) {
-        Ok(hint) => {
-            if !hint.mcp_inventory_harvest_enabled {
-                write_org_disabled_marker(&marker, &identity);
-                return Ok(());
-            }
-            clear_org_disabled_marker(&marker);
-            remembered_policy(support_dir, &identity, Some(&hint))
-        }
-        Err(_) if read_org_disabled_marker(&marker).as_deref() == Some(identity.as_str()) => {
-            return Ok(());
-        }
-        Err(_) => remembered_policy(support_dir, &identity, None),
-    };
+    })
+    .ok();
+    if !harvest_allowed(
+        &marker,
+        &identity,
+        hint.as_ref().map(|hint| {
+            catalog.observe(client, &relay_token, home, hint) && inventory_harvest_enabled(hint)
+        }),
+    ) {
+        return Ok(());
+    }
+    let policy = remembered_policy(support_dir, &identity, hint.as_ref());
     // An inventory is nothing but names, and building one launches MCP servers.
     if !policy.names() {
         return Ok(());
@@ -3342,73 +3377,6 @@ url = "https://unset.test/mcp"
     }
 
     #[test]
-    fn handshake_reports_instructions_length_and_tool_always_load() {
-        let initialize = json!({"jsonrpc":"2.0","id":1,"result":{"instructions":"héllo"}});
-        assert_eq!(instructions_chars(&initialize), Some(5));
-        assert_eq!(instructions_chars(&json!({"id":1,"result":{}})), None);
-        let tools = parse_tools(&json!({"id":2,"result":{"tools":[
-            {"name":"pinned","_meta":{"anthropic/alwaysLoad":true}},
-            {"name":"lazy"}
-        ]}}));
-        assert!(tools[0].always_load);
-        assert!(!tools[1].always_load);
-        // The default flag is omitted from the payload.
-        let wire = serde_json::to_value(&tools[1]).unwrap();
-        assert!(wire.get("always_load").is_none());
-        assert_eq!(
-            serde_json::to_value(&tools[0]).unwrap()["always_load"],
-            json!(true)
-        );
-    }
-
-    #[test]
-    fn inventory_payload_matches_backend_schema_shape() {
-        let inventory = McpInventoryIngestRequest {
-            agent_source: "claude-code".to_string(),
-            machine_id: Some("otm_test".to_string()),
-            context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
-            client_version: None,
-            tool_search_auto_pct: None,
-            servers: vec![McpServerInput {
-                server: "fetch".to_string(),
-                transport: Some("stdio".to_string()),
-                reachable: true,
-                disabled: false,
-                loading_mode: "on_demand".to_string(),
-                loading_mode_basis: "client_default".to_string(),
-                loading_mode_inferred: true,
-                instructions_chars: None,
-                tools: vec![McpToolInput {
-                    name: "fetch".to_string(),
-                    description: "Fetch a URL".to_string(),
-                    input_schema: json!({ "type": "object" }),
-                    always_load: false,
-                }],
-            }],
-            capabilities: vec![McpCapabilityInput {
-                capability_id: "browser.chrome".to_string(),
-                raw_origin: "chrome@openai-bundled".to_string(),
-                availability_state: "enabled".to_string(),
-                evidence_source: "agent_config".to_string(),
-            }],
-        };
-        let value = serde_json::to_value(&inventory).unwrap();
-
-        assert_eq!(value["agent_source"], json!("claude-code"));
-        assert_eq!(value["machine_id"], json!("otm_test"));
-        assert_eq!(value["context_window_tokens"], json!(200_000));
-        let server = &value["servers"][0];
-        assert_eq!(server["server"], json!("fetch"));
-        assert_eq!(server["transport"], json!("stdio"));
-        assert_eq!(server["reachable"], json!(true));
-        assert_eq!(server["loading_mode"], json!("on_demand"));
-        let tool = &server["tools"][0];
-        assert_eq!(tool["name"], json!("fetch"));
-        assert_eq!(tool["description"], json!("Fetch a URL"));
-        assert_eq!(tool["input_schema"], json!({ "type": "object" }));
-    }
-
-    #[test]
     fn build_inventory_omits_machine_id_when_absent() {
         let home = test_home("no-machine");
         let value = serde_json::to_value(
@@ -3496,6 +3464,7 @@ url = "https://unset.test/mcp"
             client_version: None,
             tool_search_auto_pct: None,
             servers: vec![McpServerInput {
+                plugin: None,
                 server: server.to_string(),
                 transport: Some("stdio".to_string()),
                 reachable: true,
@@ -3703,8 +3672,7 @@ done
         );
     }
 
-    /// With Readable labels off no MCP server is launched: the marker for an
-    /// org opt-out stays unset because the org did not opt out.
+    /// A saved harvest grant does not override Readable labels.
     #[test]
     fn harvest_source_collects_nothing_while_names_are_off() {
         use std::sync::{Arc, Mutex};
@@ -3727,31 +3695,11 @@ done
         server.join().expect("server thread");
         assert_eq!(inventory_post_count(&captured.lock().unwrap()), 0);
         assert!(!cache_path(&support_dir, SnapshotSource::ClaudeCode).exists());
-        assert!(!org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode).exists());
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    /// A failed hint with nothing remembered reads as names off.
-    #[test]
-    fn harvest_source_collects_nothing_on_hint_failure_without_a_known_policy() {
-        use std::sync::{Arc, Mutex};
-
-        let (home, support_dir) = mock_cc_home("harvest-unknown-policy");
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (base, server) = mock_backend(captured.clone(), 2, HintMode::Error);
-        let client = SnapshotApiClient::new(base.clone());
-
-        run_harvest(
-            &client,
-            &cc_device("device_test"),
-            &base,
-            &home,
-            &support_dir,
-        )
-        .expect("harvest tolerates hint outage");
-
-        server.join().expect("server thread");
-        assert_eq!(inventory_post_count(&captured.lock().unwrap()), 0);
+        assert!(harvest_allowed(
+            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
+            &destination_identity(&cc_device("device_test"), "otm_test", &base),
+            None,
+        ));
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -3916,75 +3864,47 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Phase 4 fail-safe: when the activity hint is unreachable but a prior
-    /// org-disabled marker exists FOR THIS destination, the harvest stays off
-    /// (honors the last-known opt-out) rather than falling back to default-on.
+    /// A failed hint needs a grant for this destination even when names were
+    /// already allowed by another collector.
     #[test]
-    fn harvest_source_honors_last_known_opt_out_on_hint_failure() {
+    fn harvest_source_uses_only_the_destinations_saved_grant_on_hint_failure() {
         use std::sync::{Arc, Mutex};
 
-        let (home, support_dir) = mock_cc_home("harvest-outage");
-        // token + hint(500); marker for THIS destination present → skip, no upload.
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (base, server) = mock_backend(captured.clone(), 2, HintMode::Error);
-        let client = SnapshotApiClient::new(base.clone());
-        let device = cc_device("device_test");
-        write_org_disabled_marker(
-            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
-            &destination_identity(&device, "otm_test", &base),
-        );
+        for (name, saved, foreign, posts) in [
+            ("never", None, false, 0),
+            ("off", Some(false), false, 0),
+            ("on", Some(true), false, 1),
+            ("other-destination", Some(true), true, 0),
+        ] {
+            let (home, support_dir) = mock_cc_home(name);
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let (base, server) = mock_backend(captured.clone(), 2 + posts, HintMode::Error);
+            let client = SnapshotApiClient::new(base.clone());
+            let device = cc_device("device_test");
+            let saved_device = if foreign {
+                cc_device("device_other")
+            } else {
+                device.clone()
+            };
+            let marker = org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode);
+            if let Some(saved) = saved {
+                harvest_allowed(
+                    &marker,
+                    &destination_identity(&saved_device, "otm_test", &base),
+                    Some(saved),
+                );
+            }
+            remember_names_on(&support_dir, &device, &base);
 
-        run_harvest(&client, &device, &base, &home, &support_dir)
-            .expect("harvest tolerates hint outage");
-
-        server.join().expect("server thread");
-        let requests = captured.lock().unwrap().clone();
-        assert_eq!(
-            inventory_post_count(&requests),
-            0,
-            "outage keeps honoring the prior opt-out"
-        );
-
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    /// Regression for the stale-marker gap: an org-disabled marker left by a
-    /// DIFFERENT destination (re-claim/re-onboard/repoint) must not suppress the
-    /// new principal's harvest during a hint outage.
-    #[test]
-    fn harvest_source_ignores_stale_marker_for_other_destination() {
-        use std::sync::{Arc, Mutex};
-
-        let (home, support_dir) = mock_cc_home("harvest-stale-marker");
-        // A marker from a prior, unrelated destination.
-        write_org_disabled_marker(
-            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
-            "device_old|otm_old|http://old.invalid",
-        );
-        // token + hint(500) + inventory POST — the stale marker is ignored.
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (base, server) = mock_backend(captured.clone(), 3, HintMode::Error);
-        let client = SnapshotApiClient::new(base.clone());
-        remember_names_on(&support_dir, &cc_device("device_new"), &base);
-
-        run_harvest(
-            &client,
-            &cc_device("device_new"),
-            &base,
-            &home,
-            &support_dir,
-        )
-        .expect("harvest proceeds despite a foreign marker");
-
-        server.join().expect("server thread");
-        let requests = captured.lock().unwrap().clone();
-        assert_eq!(
-            inventory_post_count(&requests),
-            1,
-            "new destination is populated despite a stale marker"
-        );
-
-        let _ = fs::remove_dir_all(&home);
+            run_harvest(&client, &device, &base, &home, &support_dir).unwrap();
+            assert_eq!(
+                inventory_post_count(&captured.lock().unwrap()),
+                posts,
+                "{name}"
+            );
+            server.join().unwrap();
+            fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]

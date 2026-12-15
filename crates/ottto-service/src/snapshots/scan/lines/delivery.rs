@@ -77,6 +77,11 @@ pub(in crate::snapshots) struct LineDelivery {
     declared_heap_bytes: usize,
 }
 impl OwnedSourceScan {
+    #[cfg(test)]
+    pub(crate) fn observer_name_for_test(&self) -> Option<&'static str> {
+        self.line_delivery.as_ref().map(|delivery| delivery.name)
+    }
+
     /// `name` keys the page counts (`line_delivery.<name>`).
     pub(crate) fn with_line_observer(
         mut self,

@@ -1,5 +1,5 @@
 //! Content-free, process-local collection posture. Never changes load policy.
-use super::{lenient_decode, LoadOrigin, ScanIndex, SnapshotSource};
+use super::{lenient_decode, LoadOrigin, PerSource, ScanIndex, SnapshotSource};
 
 pub(crate) const CODE: &str = "scan_index_newer_than_app";
 pub(crate) const LABEL: &str = "Not collecting: update Ottto";
@@ -69,11 +69,11 @@ impl Reason {
     pub(crate) fn from_code(code: &str) -> Option<Self> {
         REASONS.into_iter().find(|reason| reason.code() == code)
     }
-    fn offset(self) -> usize {
+    fn index(self) -> usize {
         match self {
             Self::NewerApp => 0,
-            Self::ShardUnavailable => 3,
-            Self::Retrying => 6,
+            Self::ShardUnavailable => 1,
+            Self::Retrying => 2,
         }
     }
 }
@@ -88,34 +88,29 @@ struct State {
 pub(crate) struct Refusal {
     pub(crate) since: String,
 }
+type States = [PerSource<State>; REASONS.len()];
+
 #[cfg(not(test))]
-fn with_states<T>(f: impl FnOnce(&mut [State; 9]) -> T) -> T {
-    static STATES: std::sync::OnceLock<std::sync::Mutex<[State; 9]>> = std::sync::OnceLock::new();
+fn with_states<T>(f: impl FnOnce(&mut States) -> T) -> T {
+    static STATES: std::sync::OnceLock<std::sync::Mutex<States>> = std::sync::OnceLock::new();
     let mut states = STATES
-        .get_or_init(|| std::sync::Mutex::new(std::array::from_fn(|_| State::default())))
+        .get_or_init(|| std::sync::Mutex::new(std::array::from_fn(|_| PerSource::default())))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut states)
 }
 #[cfg(test)]
-fn with_states<T>(f: impl FnOnce(&mut [State; 9]) -> T) -> T {
+fn with_states<T>(f: impl FnOnce(&mut States) -> T) -> T {
     thread_local! {
-        static STATES: std::cell::RefCell<[State; 9]> = std::cell::RefCell::new(std::array::from_fn(|_| State::default()));
+        static STATES: std::cell::RefCell<States> = std::cell::RefCell::new(std::array::from_fn(|_| PerSource::default()));
     }
     STATES.with(|states| f(&mut states.borrow_mut()))
 }
-fn slot(source: SnapshotSource) -> usize {
-    match source {
-        SnapshotSource::ClaudeCode => 0,
-        SnapshotSource::Codex => 1,
-        SnapshotSource::Pi => 2,
-    }
-}
-pub(crate) fn observations() -> [[(Option<String>, u64); 3]; 3] {
+pub(crate) fn observations() -> [PerSource<(Option<String>, u64)>; REASONS.len()] {
     with_states(|states| {
         std::array::from_fn(|reason| {
-            std::array::from_fn(|source| {
-                let state = &states[reason * 3 + source];
+            SnapshotSource::ALL.map(|source| {
+                let state = &states[reason][source.slot()];
                 (state.since.clone(), state.transitions)
             })
         })
@@ -124,7 +119,7 @@ pub(crate) fn observations() -> [[(Option<String>, u64); 3]; 3] {
 #[cfg(test)]
 pub(crate) fn current(source: SnapshotSource) -> Option<Refusal> {
     with_states(|states| {
-        states[slot(source)]
+        states[Reason::NewerApp.index()][source.slot()]
             .since
             .clone()
             .map(|since| Refusal { since })
@@ -183,7 +178,7 @@ fn set_refusal(source: SnapshotSource, reason: Reason) {
 }
 fn set(source: SnapshotSource, reason: Reason, blocked: bool) {
     with_states(|states| {
-        let state = &mut states[reason.offset() + slot(source)];
+        let state = &mut states[reason.index()][source.slot()];
         if state.since.is_some() == blocked {
             return;
         }
@@ -216,11 +211,11 @@ fn set(source: SnapshotSource, reason: Reason, blocked: bool) {
 }
 #[cfg(test)]
 pub(crate) fn shard_transitions(source: SnapshotSource) -> u64 {
-    with_states(|states| states[3 + slot(source)].transitions)
+    with_states(|states| states[Reason::ShardUnavailable.index()][source.slot()].transitions)
 }
 #[cfg(test)]
 pub(crate) fn transitions(source: SnapshotSource) -> u64 {
-    with_states(|states| states[slot(source)].transitions)
+    with_states(|states| states[Reason::NewerApp.index()][source.slot()].transitions)
 }
 
 #[cfg(test)]
@@ -229,11 +224,7 @@ mod repair_refusal_tests {
 
     #[test]
     fn native_repair_shares_source_blocker_alarm_once_and_clears_on_good_load() {
-        for source in [
-            SnapshotSource::ClaudeCode,
-            SnapshotSource::Codex,
-            SnapshotSource::Pi,
-        ] {
+        for source in SnapshotSource::CLAUDE_FIRST {
             let scratch = crate::test_scratch::private_dir("repair-refusal-health");
             let root = scratch.join("index.json");
             super::super::e2_pipeline_scan_fixture::bind_source_for_test(&root, source);
@@ -248,11 +239,11 @@ mod repair_refusal_tests {
                 observe(source, &failed);
             });
             let blocked = observations();
-            assert!(blocked[1][slot(source)].0.is_some());
-            assert_eq!(blocked[1][slot(source)].1, before[1][slot(source)].1 + 1);
+            assert!(blocked[1][source.slot()].0.is_some());
+            assert_eq!(blocked[1][source.slot()].1, before[1][source.slot()].1 + 1);
             assert_eq!(blocked[0], before[0], "never update-app advice");
-            for sibling in 0..3 {
-                if sibling != slot(source) {
+            for sibling in 0..SnapshotSource::COUNT {
+                if sibling != source.slot() {
                     assert_eq!(blocked[1][sibling], before[1][sibling]);
                 }
             }
@@ -290,10 +281,10 @@ mod repair_refusal_tests {
             let (_, records) = crate::local_resource_diagnostics::capture(|| {
                 good_load();
             });
-            assert!(observations()[1][slot(source)].0.is_none());
+            assert!(observations()[1][source.slot()].0.is_none());
             assert_eq!(
-                observations()[1][slot(source)].1,
-                before[1][slot(source)].1 + 2
+                observations()[1][source.slot()].1,
+                before[1][source.slot()].1 + 2
             );
             assert!(records
                 .iter()

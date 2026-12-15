@@ -8,15 +8,23 @@ pub(in crate::snapshots) mod tests;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+use super::claude::ClaudePrepare;
+use super::SelectionMetadata;
+use crate::codex_prelude_footprint::CodexPreludeFeed;
+use crate::context_footprint::CwdProjection;
+use crate::snapshots::sampled_scan::SharedCache;
 use crate::snapshots::scan::json_fields::{string_at, string_eq_at, u64_at};
 use crate::snapshots::scan_index::file_set_digest::update_length_prefixed;
 use crate::snapshots::{
     bounded_rfc3339_millis, normalize_title, pi_prompt_content, pi_selector_from_custom,
-    pi_selector_from_usage_message, usage_object_has_numeric_field, SelectorCapture,
-    SnapshotAccumulator, UsageCosts, UsageTotals, PI_COST_FIELD_CEILING_PICOS,
+    pi_selector_from_usage_message, usage_object_has_numeric_field, OwnedSourceScan, ScanIndex,
+    SelectorCapture, SnapshotAccumulator, UsageCosts, UsageTotals, PI_COST_FIELD_CEILING_PICOS,
 };
+use crate::transcript_acquisition::Scope;
 
 pub(in crate::snapshots) fn apply_pi_line(value: &Value, accumulator: &mut SnapshotAccumulator) {
     // Count per observed usage line, before response deduplication and timestamp
@@ -808,3 +816,111 @@ impl crate::heap_layout_bound::HeapLayoutBound for PiLedger {
     }
 }
 crate::heap_layout_bound::fields!(PiFork; header_nanos);
+
+/// The Pi source: a marker type, never a value.
+pub(in crate::snapshots) enum Pi {}
+
+impl Pi {
+    pub(in crate::snapshots) const CLAUDE_PREPARE: Option<ClaudePrepare> = None;
+
+    pub(in crate::snapshots) fn selection_metadata(
+        _roots: &[PathBuf],
+        _index: &mut ScanIndex,
+        _collected_at: &str,
+        _carry_cache: Option<(&SharedCache, &Scope)>,
+    ) -> SelectionMetadata {
+        SelectionMetadata::default()
+    }
+
+    pub(in crate::snapshots) fn attach_observer(
+        scan: OwnedSourceScan,
+        _cwds: &Arc<CwdProjection>,
+        _preludes: &Arc<CodexPreludeFeed>,
+        _roots: &[PathBuf],
+    ) -> OwnedSourceScan {
+        scan
+    }
+}
+
+mod native_lines {
+    use super::Pi;
+    use crate::snapshots::{
+        apply_pi_line, claude_request_census, pi_message_usage, pi_usage_event, pi_usage_value,
+        CodexTitleMetadata, FinishCapture, FinishFacts, FinishInputs, NativeLines,
+        SnapshotAccumulator, UsageEvidence, UsageShape,
+    };
+    use serde_json::Value;
+    use std::fs::File;
+    use std::path::Path;
+
+    impl Pi {
+        pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
+            let dropped = pi_usage_event(value)
+                && pi_usage_value(value).is_some()
+                && pi_message_usage(value).is_none();
+            let positive = pi_usage_event(value)
+                && pi_message_usage(value)
+                    .map(|usage| !usage.is_zero())
+                    .unwrap_or(false);
+            UsageShape { dropped, positive }
+        }
+    }
+
+    impl NativeLines for Pi {
+        const REVISION: u32 = 1;
+
+        fn prepare_open(
+            _acc: &mut SnapshotAccumulator,
+            _held: &File,
+            _path: &Path,
+            _title: Option<&CodexTitleMetadata>,
+        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
+            Ok(None)
+        }
+
+        /// A fork's copied usage line is no evidence of this file's usage.
+        fn apply_line(
+            value: &Value,
+            _raw: &str,
+            acc: &mut SnapshotAccumulator,
+            evidence: &mut UsageEvidence<'_>,
+        ) {
+            if !(pi_usage_event(value) && acc.seen_pi_usage_keys.is_fork_copy(value)) {
+                evidence.observe(value, Self::usage_shape(value));
+            }
+            apply_pi_line(value, acc);
+        }
+
+        fn finish_facts(
+            acc: &mut SnapshotAccumulator,
+            mut input: FinishInputs<'_>,
+        ) -> (FinishFacts, FinishCapture) {
+            acc.apply_first_prompt_fallback();
+            let conflicts = acc
+                .seen_pi_usage_keys
+                .usage_keys()
+                .values()
+                .filter(|state| state.has_cross_shape_conflict())
+                .count();
+            let ownership_incomplete = usize::from(conflicts > 0);
+            *input.recognized_usage_drop_count += conflicts;
+            let recognized_usage_drop_count = input.add_final_drops(acc);
+            let capture = input.capture_common(acc);
+            // A fully read Pi fork whose positive usage was all copied must
+            // publish zero too: an earlier accepted revision can be inflated.
+            let (has_parent, header_nanos) = acc.seen_pi_usage_keys.fork_parts();
+            let pi_allow_zero = has_parent
+                && header_nanos.is_some()
+                && input.report.complete()
+                && recognized_usage_drop_count == 0
+                && acc.dropped_usage_record_count == 0
+                && !input.positive_usage_evidence;
+            let facts = FinishFacts {
+                ownership_incomplete,
+                inherited_empty: false,
+                pi_allow_zero,
+            };
+            (facts, capture)
+        }
+    }
+}

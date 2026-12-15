@@ -8,14 +8,9 @@ pub(super) fn parser(
     cache: Option<&Arc<sampled_scan::SharedCache>>,
 ) -> std::result::Result<Box<OwnedJsonlParser>, GroupEnd> {
     let input = OpenedInput::encoded(file, &member.path, cache).map_err(|_| GroupEnd::Strict)?;
-    let parser = OwnedJsonlParser::new_opened(
-        input,
-        &member.path,
-        SnapshotSource::Codex,
-        apply_codex_line,
-        Some(metadata),
-    )
-    .map_err(|_| GroupEnd::Strict)?;
+    let parser =
+        OwnedJsonlParser::open_input(input, &member.path, SnapshotSource::Codex, Some(metadata))
+            .map_err(|_| GroupEnd::Strict)?;
 
     Ok(Box::new(parser))
 }

@@ -235,13 +235,12 @@ impl LocalDaemon {
         let eligible = crate::snapshot_sync::enabled_snapshot_sources(device);
         let mut state = self.state()?;
         state.registered_source_grants.clone_from(&device.sources);
-        for source in [SourceKind::ClaudeCode, SourceKind::Codex, SourceKind::Pi] {
-            if !eligible.contains(&crate::snapshot_sync::snapshot_source_of_kind(&source)) {
-                crate::snapshot_sync::reset_collection_health(
-                    crate::snapshot_sync::snapshot_source_of_kind(&source),
-                );
-                if state.tracking_confirmation.clear(&source) {
-                    state.persist_source_state(&source);
+        for source in crate::snapshots::SnapshotSource::CLAUDE_FIRST {
+            if !eligible.contains(&source) {
+                crate::snapshot_sync::reset_collection_health(source);
+                let kind = crate::snapshot_sync::source_kind(source);
+                if state.tracking_confirmation.clear(&kind) {
+                    state.persist_source_state(&kind);
                 }
             }
         }

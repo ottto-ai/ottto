@@ -431,6 +431,13 @@ pub(crate) fn remove_claude_registration_with_relay_cleanup(
         .remove(schema_version, slot_id)
         .map_err(claude_config_slot_settings_error)?;
     drop(settings_guard);
+    // A user-triggered erasure is immediate: the memory inventory record
+    // drops this folder now, and a pass that read the registry before the
+    // removal sends nothing.
+    crate::context_footprint::forget_memory_inventory_root(
+        &ottto_core::default_support_dir(),
+        slot_id,
+    );
     Ok(status)
 }
 

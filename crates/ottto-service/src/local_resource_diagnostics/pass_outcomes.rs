@@ -11,6 +11,17 @@ pub(crate) struct PassOutcomes {
     pub(crate) mcp_rows_trimmed_items: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_roster_saturated: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_unavailable: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_reconciled: u64,
+    /// Accepted within the meter band but not equal to the meter.
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_banded: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_drift: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) codex_mcp_full_tokens_binding_mismatch: u64,
     /// Distinct measured request-1 servers beyond the local 256-server roster.
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) mcp_request_one_servers_over_limit: u64,
@@ -40,6 +51,8 @@ pub(crate) struct PassOutcomes {
     pub(crate) tier_pulled_family: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) tier_pulled_folder: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stored_proof: Option<super::stored_proof::Counts>,
 }
 thread_local! {
     // Rotation owns a source from prepare through finish on the same thread.

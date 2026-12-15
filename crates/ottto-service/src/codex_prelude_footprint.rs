@@ -40,7 +40,7 @@ use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshot_roots::registered_scan_roots;
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{filter_footprint, FootprintRules};
+use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules};
 use anyhow::{anyhow, Result};
 use ottto_core::{
     compiled_release_version, read_codex_config_file_secure, CodexHomeTrust, LocalDeviceBinding,
@@ -433,16 +433,19 @@ fn note_session_meta(prelude: &mut CodexPrelude, session_id: &mut Option<String>
     *session_id = id.or_else(|| Some(String::new()));
     prelude.cwd = small_text(meta.get("cwd"));
     prelude.context_window = meta.get("context_window").and_then(Value::as_u64);
+    prelude.is_fork = declares_fork(meta);
+    prelude.base_instructions_chars = base_instructions(meta).map_or(0, char_count);
+}
+
+pub(crate) fn declares_fork(meta: &Value) -> bool {
     let present = |key: &str| meta.get(key).is_some_and(|value| !value.is_null());
-    prelude.is_fork = meta.get("thread_source").and_then(Value::as_str)
-        == Some("agent_created_thread")
+    meta.get("thread_source").and_then(Value::as_str) == Some("agent_created_thread")
         || meta
             .get("forked_from_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
         || present("history_base")
-        || present("subagent_history_start_ordinal");
-    prelude.base_instructions_chars = base_instructions(meta).map_or(0, char_count);
+        || present("subagent_history_start_ordinal")
 }
 
 pub(crate) fn base_instructions(meta: &Value) -> Option<&str> {
@@ -1357,7 +1360,6 @@ fn upload_cache_path(support_dir: &Path, workspace_hash: &str) -> PathBuf {
 
 /// One pass, called from the Claude Code footprint thread after its cycle.
 pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeFeed) -> Result<()> {
-    feed.cleanup_index(support_dir);
     if local_harvest_disabled(support_dir) {
         return Ok(());
     }
@@ -1373,21 +1375,21 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let relay_token = client.issue_relay_token(&device, &device_secret, SnapshotSource::Codex)?;
     let identity = destination_identity(&device, &machine_id, &api_base_url);
     let marker = support_dir.join(STATE_DIR).join("org_disabled");
-    // Same backend opt-out cascade as the Claude Code footprint.
-    let rules = match crate::snapshot_sync::small_source_upload(SnapshotSource::Codex, || {
+    // This marker historically stored the disabled destination as a JSON string.
+    let marker_identity = serde_json::to_string(&identity)?;
+    let hint = crate::snapshot_sync::small_source_upload(SnapshotSource::Codex, || {
         client.get_activity_hint(&relay_token)
-    }) {
-        Ok(hint) => {
-            if !hint.context_footprint_harvest_enabled {
-                write_json_atomic(&marker, &identity, JsonCacheKind::CodexPreludeFootprint);
-                return Ok(());
-            }
-            let _ = fs::remove_file(&marker);
-            FootprintRules::for_pass(support_dir, &identity, Some(&hint))
-        }
-        Err(_) if marker_matches(&marker, &identity) => return Ok(()),
-        Err(_) => FootprintRules::for_pass(support_dir, &identity, None),
-    };
+    })
+    .ok();
+    if !harvest_allowed(
+        &marker,
+        &marker_identity,
+        hint.as_ref()
+            .map(|hint| hint.context_footprint_harvest_enabled),
+    ) {
+        return Ok(());
+    }
+    let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
     let labels_enabled = rules.policy.workspace();
 
     let roots = registered_scan_roots(SnapshotSource::Codex, home)?;
@@ -1558,14 +1560,6 @@ fn destination_identity(
     api_base_url: &str,
 ) -> String {
     format!("{}|{}|{}", device.device_id, machine_id, api_base_url)
-}
-
-fn marker_matches(path: &Path, identity: &str) -> bool {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
-        .as_deref()
-        == Some(identity)
 }
 
 fn local_harvest_disabled(support_dir: &Path) -> bool {
