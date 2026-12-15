@@ -110,6 +110,22 @@ pub(super) struct Scope<'a> {
     pub(super) window_start_unix_seconds: u64,
 }
 
+impl<'a> Scope<'a> {
+    /// The scope at `now` for a negotiated window of `receipt_window_days`.
+    pub(super) fn for_window(
+        index: &'a crate::snapshots::ScanIndex,
+        now: u64,
+        receipt_window_days: u64,
+    ) -> Self {
+        Self {
+            index,
+            now,
+            window_start_unix_seconds: now
+                .saturating_sub(receipt_window_days.saturating_mul(86_400)),
+        }
+    }
+}
+
 /// Local scheduling clock. Tests inject a synthetic wall clock; production
 /// reads the system clock. Never authority for acceptance.
 pub(super) fn now_unix_seconds() -> u64 {

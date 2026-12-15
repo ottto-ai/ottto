@@ -25,13 +25,13 @@ pub(in crate::snapshots) fn new_group_parser(
     member: &CandidateFile,
     metadata: &CodexTitleMetadata,
 ) -> Result<Box<OwnedJsonlParser>> {
-    let parser = OwnedJsonlParser::new(
-        file,
-        &member.path,
-        SnapshotSource::Codex,
-        apply_codex_line,
-        Some(metadata),
+    refuse_compressed_codex(
+        Some(&member.path),
+        None,
+        CodexZstCause::CompatibilityUnfunded,
     )?;
+    let parser =
+        OwnedJsonlParser::open_plain(file, &member.path, SnapshotSource::Codex, Some(metadata))?;
     Ok(Box::new(parser))
 }
 
@@ -1320,7 +1320,7 @@ fn apply_live_eof_record(active: &mut OwnedActiveFile) {
         {
             join.set_record_start(offset);
         }
-        parser.with_line_sink(|_| {}, |reader, sink| reader.apply_sealed_fragment(sink))
+        parser.apply_sealed_fragment()
     };
     if applied {
         cursor::mark_eof_applied(active);

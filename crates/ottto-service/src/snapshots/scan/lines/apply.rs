@@ -56,10 +56,13 @@ pub(in crate::snapshots) fn claude_workspace_content(
 pub(in crate::snapshots) fn codex_opening_content(
     value: &Value,
     accumulator: &mut SnapshotAccumulator,
+    raw: Option<&str>,
 ) {
-    accumulator
-        .session_start
-        .observe_codex_line(value, accumulator.workspace_path.as_deref());
+    accumulator.session_start.observe_codex_line_with_raw(
+        value,
+        accumulator.workspace_path.as_deref(),
+        raw,
+    );
 }
 pub(in crate::snapshots) fn codex_user_turn_content(
     _: &Value,

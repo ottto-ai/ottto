@@ -28,12 +28,10 @@ const COLLECTIONS: [CollectionSpec; 3] = [
     SESSION_FACTS,
 ];
 
-/// The Pi source: a marker type, never a value.
-pub(in crate::snapshots) enum Pi {}
+pub(in crate::snapshots) use crate::snapshots::sources::pi::Pi;
 
 impl TailSource for Pi {
     const SOURCE: SnapshotSource = SnapshotSource::Pi;
-    const REDUCTION_REVISION: u32 = 1;
     const USAGE_BEFORE_FINISH: bool = true;
 
     fn collections() -> &'static [CollectionSpec] {

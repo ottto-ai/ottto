@@ -1172,6 +1172,10 @@ pub(super) fn finish_sync_source(
         scan: _,
         state_v2_pass: _,
     } = preparation;
+    #[cfg(target_os = "macos")]
+    if let Some(context) = attribution_context.as_ref() {
+        scan_result.scheduler_counts = context.scheduler_scan_counts();
+    }
     let cache_full_replacement = cache_full_replacement_negotiated(source, &activity_hint);
     let scan_agent_status_collection =
         scan_agent_status_collection.context("a continuation preparation reached its finish")?;
@@ -1524,7 +1528,7 @@ pub(super) fn finish_sync_source(
     });
     let ack_admission_limited =
         upload_progress.admit_upload_input(&mut scan_result.snapshots, &index);
-    if matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex)
+    if source.context_refusal_reprojection()
         && upload_progress.note_reprojected_context_refusals(&scan_result.snapshots)
     {
         upload_progress.save(&upload_progress_path)?;

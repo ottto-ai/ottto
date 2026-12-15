@@ -639,6 +639,8 @@ fn supported_version(
     for key in unset {
         command.env_remove(key);
     }
+    // The daemon's own control token never reaches a provider CLI.
+    command.env_remove(ottto_core::OTTTO_CONTROL_TOKEN_ENV);
     // Reapply selectors after scrubbing, exactly as the terminal executor does.
     command.envs(environment(binding).1);
     use std::os::unix::process::CommandExt;

@@ -1777,6 +1777,7 @@ pub(crate) fn index_clone_start(source: &str) {
     });
 }
 mod pass_outcomes;
+use crate::context_composition::thread_cpu_micros;
 pub(crate) use pass_outcomes::pass_outcomes;
 use pass_outcomes::{PassOutcomes, PASS_OUTCOMES};
 process_static!(fn with_passes: std::sync::Mutex<PerSource<Option<PassStart>>> = std::sync::Mutex::new([const { None }; SnapshotSource::COUNT]));
@@ -1821,6 +1822,7 @@ struct PassSummary {
 }
 /// Named stage window, emitted on normal drop; unwinding emits nothing.
 /// `offpass_` stages add CPU split scalars and do not start footprint sampling.
+/// Not `Send`: an off-pass window reads one thread's clock at open and close.
 pub(crate) struct StageWindow {
     stage: &'static str,
     source: Source,
@@ -1829,11 +1831,16 @@ pub(crate) struct StageWindow {
     jsonl: Option<jsonl::Scope>,
     evidence_mem: Option<EvidenceMem>,
     offpass_cpu: Option<Option<StateV2Cpu>>,
+    /// Off-pass: the opening thread's CPU clock at open (`Some(None)`: unreadable).
+    offpass_thread: Option<Option<u64>>,
+    /// CPU of joined workers this window waited for; `None`: one was unavailable.
+    worker_cpu_us: Option<u64>,
     offpass_passes: Option<(u64, bool)>,
     finish_sample: Option<Option<ProcessSample>>,
     pass: Option<PassSummary>,
     /// Off-pass control request counts from `take_control` (no ids or args).
     pub(crate) control: BTreeMap<&'static str, u64>,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 /// Evidence-read memory checkpoints, scalars only. Raw allocator in-use bytes
 /// at A (API evidence attached), B (root loop done) and C (cross-root finish
@@ -1895,9 +1902,22 @@ impl StageWindow {
             finish_sample: None,
             pass: None,
             offpass_cpu: offpass.then(|| process_usage().map(|(_, cpu)| cpu)),
+            // Read after the process sample, so the thread interval sits inside it.
+            offpass_thread: offpass.then(thread_cpu_micros),
+            worker_cpu_us: Some(0),
             offpass_passes,
             control: BTreeMap::new(),
+            _not_send: std::marker::PhantomData,
         }
+    }
+    /// Adds the own CPU of a worker thread this window waited for; `None` (unreadable)
+    /// makes the row's `thread_cpu_us` null.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn add_worker_cpu(&mut self, us: Option<u64>) {
+        self.worker_cpu_us = self
+            .worker_cpu_us
+            .zip(us)
+            .and_then(|(a, b)| a.checked_add(b));
     }
     /// A window that also scopes and reports JSONL line scalars for `source`.
     pub(crate) fn begin_jsonl(source: &str, stage: &'static str) -> Self {
@@ -1912,6 +1932,14 @@ impl Drop for StageWindow {
             return;
         }
         if let Some(before) = self.offpass_cpu {
+            // Read before the process sample, so the thread interval sits inside it.
+            let thread_cpu_us = self
+                .offpass_thread
+                .flatten()
+                .zip(thread_cpu_micros())
+                .and_then(|(a, b)| b.checked_sub(a))
+                .zip(self.worker_cpu_us)
+                .and_then(|(own, worker)| own.checked_add(worker));
             let samples = before.zip(process_usage().map(|(_, cpu)| cpu));
             let observation = self.probe.observation();
             let (started, open) = pass_state();
@@ -1930,6 +1958,7 @@ impl Drop for StageWindow {
                     cpu_user_us: samples
                         .and_then(|(a, b)| b.cpu_user_us.checked_sub(a.cpu_user_us)),
                     cpu_sys_us: samples.and_then(|(a, b)| b.cpu_sys_us.checked_sub(a.cpu_sys_us)),
+                    thread_cpu_us,
                     control: std::mem::take(&mut self.control),
                     pass_overlap,
                 },
@@ -1985,6 +2014,9 @@ struct OffpassCounts {
     count: u64,
     cpu_user_us: Option<u64>,
     cpu_sys_us: Option<u64>,
+    /// The opening thread's own CPU, plus joined workers handed back with
+    /// `add_worker_cpu`; null when unavailable. The process-wide fields stay.
+    thread_cpu_us: Option<u64>,
     wall_max_us: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     control: BTreeMap<&'static str, u64>,
@@ -2047,6 +2079,11 @@ fn aggregate_offpass(mut row: Record<OffpassCounts>) {
             ] {
                 *sum = sum.zip(prior).map(|(a, b)| a + b);
             }
+            row.counts.thread_cpu_us = row
+                .counts
+                .thread_cpu_us
+                .zip(previous.counts.thread_cpu_us)
+                .and_then(|(a, b)| a.checked_add(b));
             row.observation.shared_process_disk_delta = row
                 .observation
                 .shared_process_disk_delta
@@ -2688,8 +2725,35 @@ pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
     )
 }
 
+/// Spins until this thread's own CPU clock advanced at least `target_us`, checking it
+/// never runs backwards; returns the advance. Fails clearly past a 30 s wall cap.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn burn_thread_cpu(target_us: u64) -> u64 {
+    let cap = Instant::now() + std::time::Duration::from_secs(30);
+    let start = thread_cpu_micros().expect("thread clock");
+    let (mut last, mut spin) = (start, 0u64);
+    loop {
+        for i in 0..10_000u64 {
+            spin = std::hint::black_box(spin.wrapping_mul(31).wrapping_add(i));
+        }
+        let now = thread_cpu_micros().expect("thread clock");
+        assert!(now >= last, "thread clock ran backwards: {last} -> {now}");
+        last = now;
+        if now - start >= target_us {
+            return now - start;
+        }
+        assert!(
+            Instant::now() < cap,
+            "thread clock advanced only {} us of {target_us} us in 30 s",
+            now - start
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod thread_cpu;
+
     /// [behaviour] Startup settings use the versioned content-free diagnostic carrier.
     #[test]
     fn startup_resources_use_the_shared_carrier() {
@@ -3123,7 +3187,7 @@ mod tests {
             assert_eq!(row["source"], source);
             assert!(row["observation"]["wall_elapsed_us"].is_u64());
             assert!(row["observation"].get("cli_children").is_none());
-            for field in ["cpu_user_us", "cpu_sys_us"] {
+            for field in ["cpu_user_us", "cpu_sys_us", "thread_cpu_us"] {
                 assert!(row["counts"].get(field).is_some());
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 assert!(row["counts"][field].is_u64());
@@ -3176,6 +3240,7 @@ mod tests {
                         count: 1,
                         cpu_user_us: Some(2),
                         cpu_sys_us: Some(5),
+                        thread_cpu_us: Some(4),
                         wall_max_us: 7,
                         control: BTreeMap::new(),
                         pass_overlap: false,
@@ -3188,7 +3253,9 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0]["counts"],
-            serde_json::json!({"count": 3, "cpu_user_us": 6, "cpu_sys_us": 15, "wall_max_us": 7})
+            serde_json::json!(
+                {"count": 3, "cpu_user_us": 6, "cpu_sys_us": 15, "thread_cpu_us": 12, "wall_max_us": 7}
+            )
         );
         assert_eq!(rows[0]["observation"]["wall_elapsed_us"], 21);
         for key in &METRIC_KEYS[..4] {
@@ -3229,6 +3296,7 @@ mod tests {
                         count: 1,
                         cpu_user_us: Some(d),
                         cpu_sys_us: Some(2 * d),
+                        thread_cpu_us: Some(3 * d),
                         wall_max_us: 7,
                         control: BTreeMap::new(),
                         pass_overlap,
@@ -3270,7 +3338,8 @@ mod tests {
         );
         for (row, d) in offpass[..2].iter().zip([10, 44]) {
             let mut counts = serde_json::json!(
-                {"count": 2, "cpu_user_us": 2 * d, "cpu_sys_us": 4 * d, "wall_max_us": 7}
+                {"count": 2, "cpu_user_us": 2 * d, "cpu_sys_us": 4 * d, "thread_cpu_us": 6 * d,
+                 "wall_max_us": 7}
             );
             if d == 44 {
                 counts["pass_overlap"] = true.into();

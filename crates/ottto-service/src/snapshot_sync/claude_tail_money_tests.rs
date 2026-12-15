@@ -6,6 +6,9 @@ use super::*;
 use serde_json::Value;
 
 mod tests {
+    #[cfg(unix)]
+    mod claude_mcp_image_start;
+    mod codex_desktop_start;
     pub(in super::super) mod witness_upgrade;
 }
 pub(super) use self::tests::witness_upgrade as witness_upgrade_fixtures;
@@ -708,7 +711,7 @@ fn mcp_record(mut value: Value) -> String {
 /// instructions delta, the request shape (a built-in tool, an MCP tool in
 /// full, a deferred MCP tool and a deferred built-in tool), its system blob
 /// with the matching instructions section, and the request record.
-fn mcp_request_one() -> String {
+fn mcp_request_one() -> [Value; 5] {
     let opaque_tool = format!("mcp__{MCP_OPAQUE}__ping");
     let system = format!(
         "intro\n# Environment\n\n{MCP_INSTRUCTIONS_PREAMBLE}{}\n\n{}\n",
@@ -731,9 +734,6 @@ fn mcp_request_one() -> String {
             "content": [{"type": "text", "text": system}]}}),
         json!({"type": "api-request", "shapeHash": "mcp-shape", "tail": ["mcp-blob"]}),
     ]
-    .into_iter()
-    .map(mcp_record)
-    .collect()
 }
 
 /// A deferred tool delta after response 1: a server that arrives late.
@@ -781,7 +781,8 @@ pub(super) fn claude_corpus(name: &str) -> (Corpus, PathBuf) {
         std::fs::create_dir_all(&c.root).unwrap();
     }
     let path = if name == MCP_START {
-        let contents = mcp_request_one() + &line(ROOT, "r1", AT, 10) + &mcp_after_response_one();
+        let opening: String = mcp_request_one().into_iter().map(mcp_record).collect();
+        let contents = opening + &line(ROOT, "r1", AT, 10) + &mcp_after_response_one();
         c.root(ROOT, &contents)
     } else {
         c.root(ROOT, &line(ROOT, "r1", AT, 10))

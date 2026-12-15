@@ -200,6 +200,15 @@ write_manifest() {
     }' > "$manifest"
 }
 
+# [behaviour] An option without its value is a usage error that fails, also
+# under the system bash with the gate's exit trap in place.
+for system_bash in /bin/bash bash; do
+  if "$system_bash" "$GATE" --manifest >/dev/null 2>&1 || "$system_bash" "$GATE" --manifest "" >/dev/null 2>&1; then
+    echo "Expected the release gate to refuse --manifest without a value ($system_bash)" >&2
+    exit 1
+  fi
+done
+
 dev_manifest="$REL/dev-manifest.json"
 write_manifest "dev" "$sha" "false" "false" "false" "$dev_manifest"
 "$GATE" --manifest "$dev_manifest" >/dev/null
@@ -571,6 +580,43 @@ PLIST
 
   codesign --force --sign - "$app_bundle" >/dev/null 2>&1
   "$GATE" --manifest "$app_manifest" >/dev/null
+
+  # [behaviour] A stable app must be the Developer ID release build: an
+  # ad-hoc app without the release entitlements and embedded provisioning
+  # profile fails the gate, since it could not use its keychain group and a
+  # mismatched profile would stop it launching.
+  stable_app_manifest="$REL/stable-app-manifest.json"
+  jq '.channel = "stable"
+      | .version = "0.1.0"
+      | .rollback.immutable_prefix = "https://install.ottto.net/ottto-local-platform/releases/stable/0.1.0"
+      | .rollback.latest_manifest_url = "https://install.ottto.net/ottto-local-platform/releases/stable/latest/release-manifest.json"
+      | .artifacts[0].url = "https://install.ottto.net/ottto-local-platform/releases/stable/0.1.0/Fake.zip"
+      | .artifacts[0].signed = true
+      | .artifacts[0].notarized = true
+      | .artifacts[0].gatekeeper_assessed = true
+      | .supply_chain.sbom.url = "https://install.ottto.net/ottto-local-platform/releases/stable/0.1.0/ottto-local-platform-sbom.cdx.json"
+      | .supply_chain.slsa_build.attested = true
+      | .supply_chain.slsa_build.verified = true
+      | .supply_chain.sbom.attested = true
+      | .supply_chain.sbom.verified = true' \
+    "$app_manifest" > "$stable_app_manifest"
+  if "$GATE" --manifest "$stable_app_manifest" >"$TMP_DIR/stable-app.out" 2>&1; then
+    echo "Expected an ad-hoc stable app to fail the release gate" >&2
+    exit 1
+  fi
+  grep -Fq "Stable macOS app failed the Companion release signing check: Fake.app" "$TMP_DIR/stable-app.out" || {
+    echo "Release gate did not run the Companion release signing check: $(cat "$TMP_DIR/stable-app.out")" >&2
+    exit 1
+  }
+  # [behaviour] The gate names the failed check in typed status lines.
+  if ! grep -Fxq "check: name=signed-entitlements result=fail reason=not-release-entitlements" "$TMP_DIR/stable-app.out" ||
+    ! grep -Fxq "check: name=companion-release-signing result=fail" "$TMP_DIR/stable-app.out" ||
+    ! grep -Fxq "check: name=app-seal-verifies result=pass" "$TMP_DIR/stable-app.out" ||
+    ! grep -Fxq "check: name=service-handoff result=fail reason=helper-missing" "$TMP_DIR/stable-app.out" ||
+    ! grep -Exq "check: name=release-gate result=fail detail=failures-[0-9]+" "$TMP_DIR/stable-app.out"; then
+    echo "Release gate did not report the failed signing check as a status line: $(cat "$TMP_DIR/stable-app.out")" >&2
+    exit 1
+  fi
 
   # Launch evidence must name the app this manifest verifies.
   other_app_evidence="$REL/other-app-launch-smoke.json"

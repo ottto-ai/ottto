@@ -169,6 +169,7 @@ pub(super) struct SyncCounts {
     pub(super) census_residue_archived_rollout_count: u64,
     pub(super) uploaded_count: u64,
     pub(super) sidecar_reads: Option<CodexScanDiagnostics>,
+    pub(super) scheduler_counts: crate::external_scheduler_attribution::SchedulerScanCounts,
 }
 
 /// How the loss a completed cycle discloses reads on its terminal receipt.
@@ -315,6 +316,7 @@ impl SyncCounts {
                 as u64,
             uploaded_count,
             sidecar_reads: scan_result.local_codex_diagnostics,
+            scheduler_counts: scan_result.scheduler_counts,
         }
     }
 
@@ -335,6 +337,13 @@ impl SyncCounts {
             self.dropped_usage_record_count,
             self.cooldown_conflict_deferred,
         );
+        let d = self.scheduler_counts;
+        line.push_str(&format!(
+            " sched_live_checks={} sched_print={} sched_print_ms={} sched_running={} sched_walk_procs={} \
+             sched_walk_paths_peak={} sched_walk_incomplete={} sched_live_ambiguous={} sched_live_ms={} sched_matched={}",
+            d.checks, d.print, d.print_micros / 1_000, d.running, d.walk_procs, d.walk_paths_peak, d.walk_incomplete,
+            d.ambiguous, d.live_micros / 1_000, d.matched,
+        ));
         if source == "codex" {
             line.push_str(&crate::snapshots::ownership_diagnostics::line(self.causes));
             if let Some(d) = self.sidecar_reads {
@@ -976,12 +985,25 @@ pub(super) struct TerminalReceiptPolicy {
     pub(super) census_residue_status_admitted: bool,
 }
 
+/// `catalog`: where the MCP tool-name catalog also sees this hint (the
+/// terminal receipt's fetch), so a closed gate it shows ends consent.
 pub(super) fn current_terminal_receipt_policy(
     client: &SnapshotApiClient,
     relay_token: &str,
     source: SnapshotSource,
+    catalog: Option<(&Path, &LocalDeviceBinding)>,
 ) -> Result<TerminalReceiptPolicy> {
+    let issued_at = std::time::SystemTime::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
+    if let Some((support_dir, device)) = catalog {
+        crate::mcp_inventory::tool_catalog::observe_hint(
+            support_dir,
+            source,
+            device,
+            &activity_hint,
+            issued_at,
+        );
+    }
     Ok(TerminalReceiptPolicy {
         receipt_window_days: validated_receipt_window_days(activity_hint.backfill_window_days)?,
         census_residue_status_admitted: activity_hint.census_residue_status_contract.as_deref()
@@ -994,7 +1016,7 @@ pub(super) fn current_receipt_window_days(
     relay_token: &str,
     source: SnapshotSource,
 ) -> Result<u64> {
-    Ok(current_terminal_receipt_policy(client, relay_token, source)?.receipt_window_days)
+    Ok(current_terminal_receipt_policy(client, relay_token, source, None)?.receipt_window_days)
 }
 
 pub(super) fn refresh_terminal_manifest(
@@ -1042,7 +1064,7 @@ pub(super) fn report_status_with_fresh_relay_token(
     let TerminalReceiptPolicy {
         receipt_window_days,
         census_residue_status_admitted,
-    } = current_terminal_receipt_policy(client, &relay_token, source)?;
+    } = current_terminal_receipt_policy(client, &relay_token, source, Some((support_dir, device)))?;
     let destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
     status.counts.backfill_window_days = receipt_window_days;
     if receipt_window_days == 0 {

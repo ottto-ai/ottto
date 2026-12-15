@@ -1,0 +1,38 @@
+[
+  {
+    "name": "d_base",
+    "namespace": {"type": "namespace", "name": "mcp__rf7", "description": "Tools in the mcp__rf7 namespace.", "tools": [{"type": "function", "name": "rf7_base", "description": "Baseline tool with one string.", "strict": false, "parameters": {"type": "object", "properties": {"q": {"type": "string", "description": "Query text."}}, "required": ["q"]}}]},
+    "section": "## mcp__rf7\n\n// Tools in the mcp__rf7 namespace.\nnamespace mcp__rf7 {\n\n// Baseline tool with one string.\ntype rf7_base = (_: {\n// Query text.\nq: string,\n}) => any;\n\n} // namespace mcp__rf7",
+    "tokens": 59
+  },
+  {
+    "name": "d_simple5",
+    "namespace": {"type": "namespace", "name": "mcp__rf7", "description": "Tools in the mcp__rf7 namespace.", "tools": [{"type": "function", "name": "rf7_base", "description": "Baseline tool with one string.", "strict": false, "parameters": {"type": "object", "properties": {"q": {"type": "string", "description": "Query text."}}, "required": ["q"]}}, {"type": "function", "name": "rf7_format", "description": "Format and pattern test.", "strict": false, "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "when": {"type": "string", "description": "Timestamp."}}, "required": ["when"]}}, {"type": "function", "name": "rf7_nullflag", "description": "nullable flag test.", "strict": false, "parameters": {"type": "object", "properties": {"tag": {"type": "string", "description": "Tag or null."}}}}, {"type": "function", "name": "rf7_numbool", "description": "Number and boolean test.", "strict": false, "parameters": {"type": "object", "properties": {"on": {"type": "boolean"}, "ratio": {"type": "number", "description": "A ratio."}}, "required": ["ratio", "on"]}}, {"type": "function", "name": "rf7_title", "description": "Title and examples test.", "strict": false, "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name."}}}}]},
+    "section": "## mcp__rf7\n\n// Tools in the mcp__rf7 namespace.\nnamespace mcp__rf7 {\n\n// Baseline tool with one string.\ntype rf7_base = (_: {\n// Query text.\nq: string,\n}) => any;\n\n// Format and pattern test.\ntype rf7_format = (_: {\ncode?: string,\n// Timestamp.\nwhen: string,\n}) => any;\n\n// nullable flag test.\ntype rf7_nullflag = (_: {\n// Tag or null.\ntag?: string,\n}) => any;\n\n// Number and boolean test.\ntype rf7_numbool = (_: {\non: boolean,\n// A ratio.\nratio: number,\n}) => any;\n\n// Title and examples test.\ntype rf7_title = (_: {\n// City name.\ncity?: string,\n}) => any;\n\n} // namespace mcp__rf7",
+    "tokens": 165
+  },
+  {
+    "name": "d_enum",
+    "namespace": {"type": "namespace", "name": "mcp__rf7", "description": "Tools in the mcp__rf7 namespace.", "tools": [{"type": "function", "name": "rf7_enum", "description": "Enum test.", "strict": false, "parameters": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["a", "b"]}, "level": {"type": "integer", "enum": [1, 2, 3]}, "mode": {"type": "string", "description": "Speed mode.", "enum": ["fast", "slow", "auto"]}}, "required": ["mode"]}}]},
+    "section": "## mcp__rf7\n\n// Tools in the mcp__rf7 namespace.\nnamespace mcp__rf7 {\n\n// Enum test.\ntype rf7_enum = (_: {\nkind?: \"a\" | \"b\",\nlevel?: 1 | 2 | 3,\n// Speed mode.\nmode: \"fast\" | \"slow\" | \"auto\",\n}) => any;\n\n} // namespace mcp__rf7",
+    "tokens": 84
+  },
+  {
+    "name": "d_nested",
+    "namespace": {"type": "namespace", "name": "mcp__rf7", "description": "Tools in the mcp__rf7 namespace.", "tools": [{"type": "function", "name": "rf7_nested", "description": "Nested object test.", "strict": false, "parameters": {"type": "object", "properties": {"outer": {"type": "object", "description": "Outer box.", "properties": {"inner": {"type": "object", "description": "Inner box.", "properties": {"leaf": {"type": "string", "description": "Leaf."}}, "required": ["leaf"]}, "n": {"type": "integer"}}}}, "required": ["outer"]}}]},
+    "section": "## mcp__rf7\n\n// Tools in the mcp__rf7 namespace.\nnamespace mcp__rf7 {\n\n// Nested object test.\ntype rf7_nested = (_: {\n// Outer box.\nouter: {\n// Inner box.\ninner?: {\n// Leaf.\nleaf: string,\n},\nn?: number,\n},\n}) => any;\n\n} // namespace mcp__rf7",
+    "tokens": 73
+  },
+  {
+    "name": "b_minitems",
+    "namespace": {"type": "namespace", "name": "mcp__rf7", "description": "Tools in the mcp__rf7 namespace.", "tools": [{"type": "function", "name": "rf7_minitems", "description": "minItems only.", "strict": false, "parameters": {"type": "object", "properties": {"vals": {"type": "array", "items": {"type": "string"}, "minItems": 2}}, "required": ["vals"]}}]},
+    "section": "## mcp__rf7\n\n// Tools in the mcp__rf7 namespace.\nnamespace mcp__rf7 {\n\n// minItems only.\ntype rf7_minitems = (_: {\nvals: string[], // minItems: 2\n}) => any;\n\n} // namespace mcp__rf7",
+    "tokens": 61
+  },
+  {
+    "name": "b_defs2",
+    "namespace": {"type": "namespace", "name": "mcp__rf7", "description": "Tools in the mcp__rf7 namespace.", "tools": [{"type": "function", "name": "rf7_defs2", "description": "Defs enum and object.", "strict": false, "parameters": {"type": "object", "properties": {"box": {"$ref": "#/$defs/Box"}, "mode": {"$ref": "#/$defs/Mode"}}, "required": ["mode"], "$defs": {"Box": {"type": "object", "properties": {"w": {"type": "number", "description": "Width."}}}, "Mode": {"type": "string", "enum": ["m", "n"]}}}}]},
+    "section": "## mcp__rf7\n\n// Tools in the mcp__rf7 namespace.\nnamespace mcp__rf7 {\n\n// Defs enum and object.\ntype rf7_defs2 = (_: {\nbox?: {\n// Width.\nw?: number,\n},\nmode: \"m\" | \"n\",\n}) => any;\n\n} // namespace mcp__rf7",
+    "tokens": 71
+  }
+]

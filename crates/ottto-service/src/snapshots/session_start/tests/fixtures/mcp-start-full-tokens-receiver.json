@@ -1,0 +1,10 @@
+[
+  {"case":"within_chars","full_count":2,"full_chars":4,"full_tokens":9,"kept":9},
+  {"case":"exceeds_chars","full_count":2,"full_chars":2,"full_tokens":7,"kept":null},
+  {"case":"without_chars","full_count":2,"full_chars":null,"full_tokens":7,"kept":null},
+  {"case":"without_full_tools","full_count":0,"full_chars":4,"full_tokens":9,"kept":null},
+  {"case":"measured_zero","full_count":0,"full_chars":4,"full_tokens":0,"kept":0},
+  {"case":"integer_column_limit","full_count":2,"full_chars":715827883,"full_tokens":2147483647,"kept":2147483647},
+  {"case":"over_integer_column_limit","full_count":2,"full_chars":715827883,"full_tokens":2147483648,"kept":null},
+  {"case":"over_integer_column_range","full_count":2,"full_chars":6148914691236517205,"full_tokens":18446744073709551615,"kept":null}
+]

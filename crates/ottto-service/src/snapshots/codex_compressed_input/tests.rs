@@ -1746,9 +1746,9 @@ fn archive_empty_requires_zero_usage_evidence() {
 /// [money] A closed subagent archive whose exact ordinals end at its
 /// declared start holds only inherited parent usage: confirmed-empty with
 /// no snapshot, and the next unchanged pass reads 0 bytes. A gap, an owned
-/// record or a truncated tail keeps the main behaviour.
+/// record, a truncated tail or a bad row keeps the main behaviour.
 fn archive_prefix_only_subagent_is_empty_and_any_doubt_holds() {
-    for case in ["prefix-only", "gap", "owned", "truncated"] {
+    for case in ["prefix-only", "gap", "owned", "truncated", "bad-row"] {
         let mut rows: Vec<Value> = String::from_utf8(synthetic_rollout())
             .unwrap()
             .lines()
@@ -1773,6 +1773,12 @@ fn archive_prefix_only_subagent_is_empty_and_any_doubt_holds() {
             .collect::<String>();
         if case == "truncated" {
             bytes.push_str(r#"{"ordinal":4,"type":"event_msg","payload":{"type":"tok"#);
+        }
+        if case == "bad-row" {
+            // A terminated bad row between prefix records: the parsed ordinals
+            // still end exactly at the start, so only the read report doubts it.
+            let after_second = bytes.match_indices('\n').nth(1).unwrap().0 + 1;
+            bytes.insert_str(after_second, "{\"ordinal\":\n");
         }
         let f = ArchiveFixture::new(&zstd::stream::encode_all(bytes.as_bytes(), 1).unwrap());
         let mut file = File::open(&f.0).unwrap();

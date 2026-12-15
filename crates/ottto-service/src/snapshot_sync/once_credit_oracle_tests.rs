@@ -79,19 +79,16 @@ enum Answer {
     Unstored,
     /// `unchanged` with `unchanged_basis: dominated_by_head`: nothing stored.
     Dominated,
-    /// The server's own per-entity judgement against its placed head
-    /// (`by_head`).
+    /// The server's own per-entity judgement against its placed head (`by_head`).
     ByHead,
     Refuse(&'static str),
     Conflict,
     LostAck,
     Dropped,
     Shed,
-    /// A non-permanent `other` rejection: a valid answer that keeps only this
-    /// entity owed.
+    /// A non-permanent `other` rejection: a valid answer that keeps only this entity owed.
     Retry,
-    /// No reference at all for this entity: the reply no longer covers the
-    /// request exactly.
+    /// No reference at all for this entity: the reply no longer covers the request exactly.
     Omit,
     /// The whole POST answers the identity-unavailable 503 naming this entity.
     Identity,
@@ -99,9 +96,8 @@ enum Answer {
     Transient,
 }
 
-/// Equal usage at the placed head is `usage_identical`; a head holding at
-/// least the offered usage in every counter is `dominated_by_head`; no head,
-/// or growth past it, is stored.
+/// Equal usage at the placed head is `usage_identical`; a head holding at least the offered usage
+/// in every counter is `dominated_by_head`; no head, or growth past it, is stored.
 fn by_head(placed: &BTreeMap<String, Value>, item: &Value) -> Answer {
     const COUNTS: [&str; 6] = [
         "input_tokens",
@@ -150,6 +146,8 @@ struct OracleServer {
     window_days: Arc<std::sync::atomic::AtomicU64>,
     /// Windows for the next hints, in order, before `window_days` answers.
     window_script: Arc<Mutex<VecDeque<u64>>>,
+    /// Extra keys every activity hint carries, such as offered contracts.
+    hint_extra: Arc<Mutex<serde_json::Map<String, Value>>>,
 }
 impl OracleServer {
     fn new(source: SnapshotSource, handle: Handle) -> Self {
@@ -181,6 +179,8 @@ impl OracleServer {
         let window = window_days.clone();
         let window_script = Arc::new(Mutex::new(VecDeque::<u64>::new()));
         let scripted_window = window_script.clone();
+        let hint_extra = Arc::new(Mutex::new(serde_json::Map::new()));
+        let extra = hint_extra.clone();
         let worker = std::thread::spawn(move || {
             let _entered = handle.enter();
             while !done.load(Ordering::Relaxed) {
@@ -217,6 +217,9 @@ impl OracleServer {
                         "local_usage_reconciliation_enabled":true,
                         "backfill_window_days":window_days,
                         "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                    hint.as_object_mut()
+                        .unwrap()
+                        .extend(extra.lock().unwrap().clone());
                     // Production still advertises this key to Claude Code
                     // only; the daemon no longer reads it (decode tolerates it).
                     if source == SnapshotSource::ClaudeCode {
@@ -399,6 +402,7 @@ impl OracleServer {
             status_fails,
             window_days,
             window_script,
+            hint_extra,
         }
     }
 }
@@ -512,8 +516,7 @@ struct Cycle {
     unacked_lost: BTreeMap<String, u64>,
     /// Pages of this pass that read the Codex first-import page total.
     first_import_pages: usize,
-    /// This pass's `codex_side_only_reselect` and
-    /// `codex_side_only_first_binding` counts.
+    /// This pass's `codex_side_only_reselect` and `codex_side_only_first_binding` counts.
     side_only: [u64; 2],
 }
 
@@ -1393,9 +1396,8 @@ fn fresh_destination_requires_its_own_exact_ack() {
         quiet.index.quarantined_snapshot_fingerprints[&fingerprint], *held,
         "restart preserves the exact held body"
     );
-    // Past the 6 h and 12 h retries a context candidate used to get, the
-    // body is still not offered, and no stored-body credit exists without
-    // this destination's own exact ACK.
+    // Past the 6 h and 12 h retries a context candidate used to get, the body is still not offered,
+    // and no stored-body credit exists without this destination's own exact ACK.
     home.now += 2 * crate::snapshots::SNAPSHOT_QUARANTINE_RETRY_SECONDS + 1;
     let later = home.cycle(&server, &recording);
     assert!(later.finish.is_ok(), "{:?}", later.finish);
@@ -1516,9 +1518,8 @@ fn money_and_identity(item: &Value) -> Value {
         .into()
 }
 
-/// `route`'s rows for one session: its emitted body, and its POST items
-/// without the envelope (whose client report discloses each home's own
-/// history).
+/// `route`'s rows for one session: its emitted body, and its POST items without the envelope (whose
+/// client report discloses each home's own history).
 fn entity_rows(route: &transition::RouteResult, session: &str) -> transition::RouteResult {
     let mut rows = route.clone();
     rows.snapshots.retain(|entity, _| entity == session);
@@ -1539,10 +1540,9 @@ fn entity_rows(route: &transition::RouteResult, session: &str) -> transition::Ro
     rows
 }
 
-/// `server`'s placed bodies for comparison with another home's server. Each
-/// home reads its own copy of a transcript, so the file's physical identity
-/// (`source_file_fingerprint`) differs by construction; every other field,
-/// money and identity included, is compared exactly.
+/// `server`'s placed bodies for comparison with another home's server. Each home reads its own copy
+/// of a transcript, so the file's physical identity (`source_file_fingerprint`) differs by
+/// construction; every other field, money and identity included, is compared exactly.
 fn placed_bodies(server: &OracleServer) -> BTreeMap<String, Value> {
     let mut placed = server.placement.lock().unwrap().clone();
     for fingerprint in placed
@@ -1613,16 +1613,14 @@ fn assert_terminal(cycle: &Cycle, fingerprint: &str, body: &str) {
     assert_eq!(hold.upload_body_witness.as_deref(), Some(body));
 }
 
-/// [money] The server answers each entity against its own placed head. At a
-/// moved destination, one session's equal usage is `usage_identical` (held
-/// terminally at once) and the other's dominated usage is `dominated_by_head`
-/// (6 h retry). Restarts, a durable restore, the clock past 6 h and 12 h and
-/// a pre-change retry hold never get the `usage_identical` body stored, nor
-/// re-emit it smaller. The dominated body, once due with its head gone, earns
-/// its own exact ACK. Growth then earns its own ACK through a crash between
-/// that ACK and the index commit. Its POST item, placement, accepted rows,
-/// identity buckets, receipts, stamps and an empty sibling's proof all equal
-/// a cold Full of the same files at the same destination.
+/// [money] The server answers each entity against its own placed head. At a moved destination, one
+/// session's equal usage is `usage_identical` (held terminally at once) and the other's dominated
+/// usage is `dominated_by_head` (6 h retry). Restarts, a durable restore, the clock past 6 h and
+/// 12 h and a pre-change retry hold never get the `usage_identical` body stored, nor re-emit it
+/// smaller. The dominated body, once due with its head gone, earns its own exact ACK. Growth then
+/// earns its own ACK through a crash between that ACK and the index commit. Its POST item,
+/// placement, accepted rows, identity buckets, receipts, stamps and an empty sibling's proof all
+/// equal a cold Full of the same files at the same destination.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
@@ -1715,10 +1713,9 @@ fn head_unstored_answers_hold_until_growth_earns_its_own_ack() {
         let last = &cycle.steps.last().unwrap()["before"];
         ["full_files", "tail_files", "unchanged_files"].map(|key| last[key].as_u64().unwrap_or(0))
     };
-    // Before D's deadline (both the index timer and the ledger read the scan
-    // clock), a restart or a durable restore reads no file, finalizes nothing,
-    // offers nothing, and keeps both holds exactly. `before` items are pre-fold
-    // by design; compare finished bodies.
+    // Before D's deadline (both the index timer and the ledger read the scan clock), a restart or a
+    // durable restore reads no file, finalizes nothing, offers nothing, and keeps both holds
+    // exactly. `before` items are pre-fold by design; compare finished bodies.
     let assert_untouched = |cycle: &Cycle| {
         assert!(cycle.finish.is_ok(), "{:?}", cycle.finish);
         assert_eq!(modes(cycle), [0, 0, 0], "a held file was read");
@@ -1747,16 +1744,14 @@ fn head_unstored_answers_hold_until_growth_earns_its_own_ack() {
         true,
     );
 
-    // A durable restore (cold close, reload) keeps both holds exactly. No
-    // earlier Cycle or index survives into the cold-close seam; what later
-    // checks need was taken above as owned values.
+    // A durable restore (cold close, reload) keeps both holds exactly. No earlier Cycle or index
+    // survives into the cold-close seam; what later checks need was taken above as owned values.
     drop((first, answered, before, quiet));
     home.cold_restart();
     let restored = home.cycle(&server, &recording);
     assert_untouched(&restored);
     assert_eq!(*server.placement.lock().unwrap(), placed);
-    // Only D's hold can select a read below, and a Full read cannot stand in
-    // for the due retry.
+    // Only D's hold can select a read below, and a Full read cannot stand in for the due retry.
 
     // Past 6 h on both clocks the dominated hold is due, and its head is gone:
     // the retry re-reads D's unchanged file without a Full read and POSTs the
@@ -1786,9 +1781,8 @@ fn head_unstored_answers_hold_until_growth_earns_its_own_ack() {
     assert!(!due.progress.active_quarantine_retries.contains(&e));
     assert_terminal(&due, &e, &main_body);
 
-    // Past 12 h, an unchanged same-generation restart reads and offers
-    // nothing: the covered revision keeps its accepted head and is never
-    // re-emitted smaller.
+    // Past 12 h, an unchanged same-generation restart reads and offers nothing: the covered
+    // revision keeps its accepted head and is never re-emitted smaller.
     home.now += SIX_HOURS;
     home.restart();
     let later = home.cycle(&server, &recording);
@@ -4768,6 +4762,11 @@ mod walk_gate_oracle_tests {
 // Every way one finish can end, on the scripted and oracle fixtures above.
 mod finish_outcome_tests {
     include!("tests/finish_outcome_tests.rs");
+}
+
+// Cache contracts, refusal witnesses and the replacement marker, per source.
+mod tests {
+    mod source_cache_contract_tests;
 }
 
 /// One line for a tier row's failure: the backfill state, the saved queue
