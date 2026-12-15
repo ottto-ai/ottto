@@ -7,6 +7,8 @@ use serde_json::Value;
 
 mod tests {
     #[cfg(unix)]
+    mod claude_advisor_identity_move;
+    #[cfg(unix)]
     mod claude_mcp_image_start;
     mod codex_desktop_start;
     pub(in super::super) mod witness_upgrade;
