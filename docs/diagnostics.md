@@ -1361,16 +1361,23 @@ counts, with no paths or values:
 - `probe_folder` (this cycle, when at least one workspace was found): `ok`, or
   why the fixed working folder `<support>/claude-empty-cwd` stopped the
   cycle's empty-folder `/context` reads: `not_empty`, `symlink`,
-  `not_a_directory`, `not_owned` or `unavailable`. Reads of folders you
-  trusted in Claude Code still run. Nothing in the folder is changed; every
-  later cycle stops the same way until it is an empty folder owned by you
-  again (empty it, or remove it and the next cycle recreates it).
+  `not_a_directory`, `not_owned` or `unavailable`. On macOS, a folder with
+  an extended access control list, or whose list cannot be checked, is
+  `unavailable`. The daemon preserves the folder's contents. Empty or remove
+  a populated folder to resume empty-folder reads. The next read recreates a
+  missing folder.
+- `managed_mcp_blocked` (this cycle): reads skipped because a readable,
+  valid `managed-mcp.json` makes Claude Code reject `--strict-mcp-config`.
+  Empty-folder reads always require strict mode. The one read that samples
+  MCP servers in a trusted workspace can still run.
+  [Claude Code managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
 - `trust_files_read`, `trust_files_missing`, `trust_files_skipped` (this
   cycle): Claude Code `.claude.json` files (the default one and one per
   registered Claude account folder) read for folder trust, absent, or skipped:
   unreadable, not a regular file, over 64 MiB, not valid JSON, or a file
-  (or the folder holding it) that is not yours alone to write. A skipped file
-  grants no trust that cycle.
+  (or the folder holding it) that is not yours alone to write. On macOS, an
+  extended access control list or an error checking it also skips the file.
+  A skipped file grants no trust that cycle.
 - `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
   selections, counted before each read starts (a read refused before Claude
   Code starts still counts): workspaces routed to a read inside the folder

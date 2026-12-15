@@ -513,10 +513,12 @@ fn context_run_waits_inside_the_quiet_window() {
     };
     let support = fake.root.join("support");
     fake.default_login_expires_in(time::Duration::hours(1));
-    run_claude_context(&workspace, None, &env, false, &support).expect("admitted an hour out");
+    run_claude_context(&workspace, None, &env, ContextMcp::default(), &support)
+        .expect("admitted an hour out");
     assert_eq!(fake.spawns().len(), 1);
     fake.default_login_expires_in(time::Duration::minutes(10));
-    let error = run_claude_context(&workspace, None, &env, false, &support).expect_err("refused");
+    let error = run_claude_context(&workspace, None, &env, ContextMcp::default(), &support)
+        .expect_err("refused");
     assert!(error.downcast_ref::<ClaudeContextRefused>().is_some());
     assert_eq!(fake.spawns().len(), 1, "the refused run never started");
     // The started run is logged as a possible Anthropic contact (at
@@ -537,14 +539,14 @@ fn context_run_waits_inside_the_quiet_window() {
 }
 
 /// A fake `claude` that records its working folder, the CLAUDE.md variable and
-/// every argument, writes into its working folder, and prints `output`.
+/// every argument and prints `output`.
 #[cfg(unix)]
 fn fixed_folder_fake(fake: &crate::claude_spawn_gate::test_support::FakeClaudeEnv, output: &str) {
     fs::write(fake.root.join("output"), output).unwrap();
     test_scratch::write_executable(
         &fake.root.join("bin/claude"),
         format!(
-            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo fixture; exit 0; fi\n{{\nprintf 'cwd=%s\\n' \"$(pwd -P)\"\nprintf 'claude_md=%s\\n' \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\"\nfor arg in \"$@\"; do printf 'arg=%s\\n' \"$arg\"; done\n}} >> '{log}'\n: > written-by-run\n/bin/mkdir -p .claude && : > .claude/settings.local.json\n/bin/cat '{output}'\n",
+            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo fixture; exit 0; fi\n{{\nprintf 'cwd=%s\\n' \"$(pwd -P)\"\nprintf 'claude_md=%s\\n' \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\"\nfor arg in \"$@\"; do printf 'arg=%s\\n' \"$arg\"; done\n}} >> '{log}'\n/bin/cat '{output}'\n",
             log = fake.root.join("probe-log").display(),
             output = fake.root.join("output").display(),
         )
@@ -582,8 +584,8 @@ fn fake_spawn_env() -> SpawnEnv {
 /// The `/context` read runs in one fixed, empty, owner-only folder inside the
 /// support folder, names the workspace with `--add-dir`, turns hooks off,
 /// asks for the workspace's CLAUDE.md files, saves no session, never starts
-/// MCP servers (even when asked for the cycle's MCP sample), and leaves the
-/// folder empty again after every run.
+/// MCP servers (even when asked for the cycle's MCP sample), and reuses an
+/// empty working folder.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -603,10 +605,21 @@ fn context_read_starts_in_the_fixed_empty_folder_with_the_workspace_added() {
     let fixed = support.join(crate::claude_spawn_gate::FIXED_EMPTY_DIR_NAME);
     for sampled in [true, false] {
         assert_eq!(
-            run_claude_context(&workspace, None, &fake_spawn_env(), sampled, &support).unwrap(),
+            run_claude_context(
+                &workspace,
+                None,
+                &fake_spawn_env(),
+                ContextMcp {
+                    sample: sampled,
+                    managed: false
+                },
+                &support
+            )
+            .unwrap()
+            .stdout,
             "{}"
         );
-        // Whatever the run wrote is gone; the folder itself stays for reuse.
+        // The fixture leaves the folder empty for reuse.
         let metadata = fs::symlink_metadata(&fixed).unwrap();
         assert!(metadata.is_dir());
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
@@ -672,8 +685,14 @@ fn context_read_refuses_an_unsafe_fixed_folder_without_starting() {
     let elsewhere = fake.root.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     let refusal = |expected: &str| {
-        let error = run_claude_context(&workspace, None, &fake_spawn_env(), false, &support)
-            .expect_err("refused");
+        let error = run_claude_context(
+            &workspace,
+            None,
+            &fake_spawn_env(),
+            ContextMcp::default(),
+            &support,
+        )
+        .expect_err("refused");
         let refused = error
             .downcast_ref::<ClaudeContextFolderRefused>()
             .expect("folder refusal");
@@ -707,18 +726,38 @@ fn context_read_refuses_an_unsafe_fixed_folder_without_starting() {
     // Held by another run (or its child still settling): retried like a
     // quiet-window refusal, not a folder refusal.
     let held = crate::claude_spawn_gate::fixed_empty_working_dir(&support).unwrap();
-    let error = run_claude_context(&workspace, None, &fake_spawn_env(), false, &support)
-        .expect_err("held elsewhere");
+    let error = run_claude_context(
+        &workspace,
+        None,
+        &fake_spawn_env(),
+        ContextMcp::default(),
+        &support,
+    )
+    .expect_err("held elsewhere");
     assert!(error.downcast_ref::<ClaudeContextRefused>().is_some());
     assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
     drop(held);
 
     // A relative workspace would name a folder inside the empty folder.
-    assert!(run_claude_context(Path::new("."), None, &fake_spawn_env(), false, &support).is_err());
+    assert!(run_claude_context(
+        Path::new("."),
+        None,
+        &fake_spawn_env(),
+        ContextMcp::default(),
+        &support
+    )
+    .is_err());
     assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
 
     // Once the folder is usable again the next run starts.
-    run_claude_context(&workspace, None, &fake_spawn_env(), false, &support).unwrap();
+    run_claude_context(
+        &workspace,
+        None,
+        &fake_spawn_env(),
+        ContextMcp::default(),
+        &support,
+    )
+    .unwrap();
     assert_eq!(fixed_folder_runs(&fake).len(), 1);
     assert!(fs::read_to_string(elsewhere.join("written-by-run")).is_err());
     let _ = fs::remove_dir_all(workspace);
@@ -1096,7 +1135,10 @@ fn context_capture_runs_and_marks_by_trust() {
             &fake_spawn_env(),
             false,
             None,
-            sampled,
+            ContextMcp {
+                sample: sampled,
+                managed: false,
+            },
             &home,
             &support,
             None,
@@ -1199,51 +1241,163 @@ fn trusted_read_starts_in_the_folder_whose_trust_was_checked() {
     use std::os::unix::fs::PermissionsExt;
     let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-trust-bind");
     fake.default_login_expires_in(time::Duration::hours(1));
-    fixed_folder_fake(&fake, "{}");
+    fixed_folder_fake(
+        &fake,
+        &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### Memory Files\n| Project | CLAUDE.md | 2 |", "is_error": false})
+            .to_string(),
+    );
     let home = fake.root.join("home");
     fs::create_dir_all(&home).unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     let support = fake.root.join("support");
-    let trusted = temp_dir("context-trust-bind-trusted")
+    let trusted = init_git_repo("context-trust-bind-trusted")
         .canonicalize()
         .unwrap();
-    let other = temp_dir("context-trust-bind-other").canonicalize().unwrap();
+    let other = init_git_repo("context-trust-bind-other")
+        .canonicalize()
+        .unwrap();
+    fs::write(trusted.join("CLAUDE.md"), "original\n").unwrap();
+    fs::write(other.join("CLAUDE.md"), "other\nother\n").unwrap();
     write_claude_json(&home, &[(&trusted, true)]);
-    // The workspace path is a link to the trusted folder when it is checked.
     let workspace = fake.root.join("workspace-link");
     std::os::unix::fs::symlink(&trusted, &workspace).unwrap();
     let trust = ClaudeFolderTrust::load(&home, &[]);
     let folder = trust.trusted_folder(&workspace).expect("trusted");
-    // Then it is pointed at a folder that was never trusted.
     fs::remove_file(&workspace).unwrap();
     std::os::unix::fs::symlink(&other, &workspace).unwrap();
     assert_eq!(trust.route(&workspace), ContextRoute::EmptyFolder);
-    run_claude_context(
-        &workspace,
-        Some(&folder),
-        &fake_spawn_env(),
-        false,
-        &support,
-    )
-    .unwrap();
+
+    let capture = |folder: Option<&TrustedFolder>| {
+        build_request_for_workspace(
+            &workspace,
+            folder,
+            "machine-a",
+            &fake_spawn_env(),
+            true,
+            Some(InventoryPaths::Withhold),
+            ContextMcp::default(),
+            &home,
+            &support,
+            None,
+        )
+        .unwrap()
+    };
+    let request = capture(Some(&folder));
     let runs = fixed_folder_runs(&fake);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0][0], format!("cwd={}", trusted.display()));
-    assert!(trusted.join("written-by-run").exists());
-    assert!(!other.join("written-by-run").exists());
-    let _ = fs::remove_dir_all(trusted);
-    let _ = fs::remove_dir_all(other);
+    assert_eq!(
+        request.workspace_hash,
+        sha256_hex(&[workspace.to_string_lossy().as_ref()])
+    );
+    assert_eq!(
+        request.repository_hash,
+        resolve_repository_identity(&trusted, true).repository_hash
+    );
+    assert_eq!(request.memory_files[0].file_counts.file_lines, Some(1));
+    assert!(request.instruction_inventory.unwrap().started_at_root);
+
+    fs::rename(&trusted, trusted.with_extension("moved")).unwrap();
+    fs::create_dir(&trusted).unwrap();
+    let request = capture(Some(&folder));
+    assert!(request.repository_hash.is_none());
+    assert!(request.instruction_inventory.is_none());
+    assert!(request.memory_files[0].file_counts.file_lines.is_none());
+    fs::remove_dir(&trusted).unwrap();
+    fs::remove_dir_all(trusted.with_extension("moved")).unwrap();
+    fs::remove_dir_all(other).unwrap();
 }
 
-/// Cleanup works only inside the directory the run took, through its open
-/// handle: links the run left are removed, never followed, and a folder put
-/// in its place keeps everything in it. The child starts in the folder taken.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
-fn fixed_folder_cleanup_stays_inside_the_directory_it_took() {
-    use crate::claude_spawn_gate::{fixed_empty_working_dir, FIXED_EMPTY_DIR_NAME};
-    let root = temp_dir("context-fixed-cleanup").canonicalize().unwrap();
+fn empty_folder_inventory_does_not_report_a_repository_root_start() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-root-start");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(
+        &fake,
+        &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)", "is_error": false})
+            .to_string(),
+    );
+    let home = fake.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let support = fake.root.join("support");
+    let workspace = init_git_repo("context-root-start-workspace")
+        .canonicalize()
+        .unwrap();
+    write_claude_json(&home, &[(&workspace, true)]);
+    let trust = ClaudeFolderTrust::load(&home, &[]);
+    let trusted = trust.trusted_folder(&workspace).unwrap();
+    for (folder, expected) in [(Some(&trusted), true), (None, false)] {
+        let request = build_request_for_workspace(
+            &workspace,
+            folder,
+            "machine-a",
+            &fake_spawn_env(),
+            false,
+            Some(InventoryPaths::Withhold),
+            ContextMcp::default(),
+            &home,
+            &support,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            request.instruction_inventory.unwrap().started_at_root,
+            expected
+        );
+    }
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn managed_mcp_policy_blocks_every_strict_capture_before_spawn() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-managed-mcp");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(&fake, "{}");
+    let home = fake.root.join("home");
+    let workspace = fake.root.join("workspace");
+    let support = fake.root.join("support");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    write_claude_json(&home, &[(&workspace, true)]);
+    let trust = ClaudeFolderTrust::load(&home, &[]);
+    let trusted = trust.trusted_folder(&workspace).unwrap();
+    let run = |folder, sample| {
+        run_claude_context(
+            &workspace,
+            folder,
+            &fake_spawn_env(),
+            ContextMcp {
+                sample,
+                managed: true,
+            },
+            &support,
+        )
+    };
+    for (folder, sample) in [(None, false), (None, true), (Some(&trusted), false)] {
+        assert!(run(folder, sample)
+            .unwrap_err()
+            .downcast_ref::<ContextManagedMcpBlocked>()
+            .is_some());
+    }
+    assert!(fixed_folder_runs(&fake).is_empty());
+    assert!(!crate::claude_spawn_gate::fixed_empty_dir_path(&support).exists());
+    assert_eq!(run(Some(&trusted), true).unwrap().stdout, "{}");
+    assert_eq!(fixed_folder_runs(&fake).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn fixed_folder_preserves_unexpected_contents_and_refuses_reuse() {
+    use crate::claude_spawn_gate::{
+        fixed_empty_working_dir, FixedEmptyDirRefusal, FIXED_EMPTY_DIR_NAME,
+    };
+    let root = temp_dir("context-fixed-contents").canonicalize().unwrap();
     let support = root.join("support");
     fs::create_dir(&support).unwrap();
     let fixed = support.join(FIXED_EMPTY_DIR_NAME);
@@ -1252,20 +1406,29 @@ fn fixed_folder_cleanup_stays_inside_the_directory_it_took() {
     fs::write(outside.join("sentinel"), "keep").unwrap();
 
     let held = fixed_empty_working_dir(&support).unwrap();
-    fs::create_dir_all(fixed.join("a/b")).unwrap();
-    fs::write(fixed.join("a/b/file"), "run").unwrap();
-    fs::write(fixed.join("file"), "run").unwrap();
+    let child = fixed.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::rename(&child, root.join("original-child")).unwrap();
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("sentinel"), "preserve the restored file").unwrap();
     std::os::unix::fs::symlink(&outside, fixed.join("dir-link")).unwrap();
-    std::os::unix::fs::symlink(outside.join("sentinel"), fixed.join("a/file-link")).unwrap();
     drop(held);
-    assert!(fs::read_dir(&fixed).unwrap().next().is_none());
+    assert_eq!(
+        fs::read_to_string(child.join("sentinel")).unwrap(),
+        "preserve the restored file"
+    );
+    assert_eq!(fs::read_link(fixed.join("dir-link")).unwrap(), outside);
     assert_eq!(
         fs::read_to_string(outside.join("sentinel")).unwrap(),
         "keep"
     );
+    assert!(matches!(
+        fixed_empty_working_dir(&support),
+        Err(FixedEmptyDirRefusal::NotEmpty)
+    ));
 
+    fs::remove_dir_all(&fixed).unwrap();
     let held = fixed_empty_working_dir(&support).unwrap();
-    fs::write(fixed.join("run-output"), "run").unwrap();
     let moved = root.join("moved");
     fs::rename(&fixed, &moved).unwrap();
     fs::create_dir(&fixed).unwrap();
@@ -1280,8 +1443,69 @@ fn fixed_folder_cleanup_stays_inside_the_directory_it_took() {
     );
     drop(held);
     assert_eq!(fs::read_to_string(fixed.join("sentinel")).unwrap(), "keep");
-    assert_eq!(fs::read_to_string(moved.join("run-output")).unwrap(), "run");
-    let _ = fs::remove_dir_all(root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn one_opaque_entry_prevents_reusing_the_fixed_folder() {
+    use crate::claude_spawn_gate::{
+        fixed_empty_dir_path, fixed_empty_working_dir, FixedEmptyDirRefusal,
+    };
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("context-fixed-opaque-entry");
+    let fixed = fixed_empty_dir_path(&root);
+    fs::create_dir(&fixed).unwrap();
+    fs::set_permissions(&fixed, fs::Permissions::from_mode(0o755)).unwrap();
+    let entry = fixed.join(std::ffi::OsStr::from_bytes(b"opaque-\xff"));
+    fs::write(&entry, "keep").unwrap();
+    assert!(matches!(
+        fixed_empty_working_dir(&root),
+        Err(FixedEmptyDirRefusal::NotEmpty)
+    ));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "keep");
+    assert_eq!(
+        fs::metadata(&fixed).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn extended_acls_refuse_trust_files_and_the_fixed_folder() {
+    use crate::claude_spawn_gate::{
+        fixed_empty_dir_path, fixed_empty_working_dir, FixedEmptyDirRefusal,
+    };
+    let root = temp_dir("context-fixed-acl").canonicalize().unwrap();
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    write_claude_json(&home, &[(&workspace, true)]);
+    assert_eq!(trust_route(&home, &workspace).0, ContextRoute::Workspace);
+    drop(fixed_empty_working_dir(&root).unwrap());
+
+    for path in [home.join(".claude.json"), fixed_empty_dir_path(&root)] {
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow readattr"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    assert_eq!(
+        trust_route(&home, &workspace),
+        (ContextRoute::EmptyFolder, (0, 0, 1))
+    );
+    assert!(matches!(
+        fixed_empty_working_dir(&root),
+        Err(FixedEmptyDirRefusal::Unavailable)
+    ));
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A pass in which every read failed still retries in 30 minutes when some

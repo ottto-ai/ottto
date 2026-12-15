@@ -352,26 +352,54 @@ impl FixedEmptyDirRefusal {
 static FIXED_EMPTY_DIR_IN_USE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The fixed folder, checked empty and owner-only for one run, and held open:
-/// the run's Claude Code process starts in this directory, whatever its path
-/// names by then, and cleanup works only inside it. One run holds it at a
-/// time; drop removes anything the run left inside, so it stays empty.
+/// The fixed folder, checked empty and owner-only for one run. The guard
+/// stays with the child until it settles. Contents that appear during a run
+/// are preserved, and prevent the next acquisition.
 pub(crate) struct FixedEmptyDir {
+    #[cfg(not(unix))]
     path: std::path::PathBuf,
     #[cfg(unix)]
     dir: std::fs::File,
 }
 
 #[cfg(unix)]
-type DirId = (u64, u64);
-
-#[cfg(unix)]
-fn dir_id(metadata: &std::fs::Metadata) -> DirId {
+pub(crate) fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino())
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+/// macOS extended ACLs can grant rights beyond the Unix mode bits.
+#[cfg(target_os = "macos")]
+pub(crate) fn no_extended_acl(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+    // SAFETY: the descriptor stays open through the call. On Darwin this
+    // function queries the extended ACL, returning ENOENT when absent.
+    let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+    if acl.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+    }
+    // SAFETY: the non-null ACL is allocated by acl_get_fd and owned here.
+    unsafe { acl_free(acl) };
+    false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn no_extended_acl(_file: &std::fs::File) -> bool {
+    // Linux POSIX ACLs are constrained by the group class mode bits.
+    true
 }
 
 impl FixedEmptyDir {
+    /// A retained identity for resolving relative paths from the capture.
+    #[cfg(unix)]
+    pub(crate) fn clone_directory(&self) -> std::io::Result<std::fs::File> {
+        self.dir.try_clone()
+    }
+
     /// Starts `command`'s process in this directory.
     pub(crate) fn start_in(&self, command: &mut std::process::Command) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -388,22 +416,6 @@ impl FixedEmptyDir {
 
 impl Drop for FixedEmptyDir {
     fn drop(&mut self) {
-        // The folder was empty when this run took it, so whatever is inside
-        // now was written during the run. It is emptied only while its path
-        // still names this same directory, and only through the open handle:
-        // a link or another folder put in its place, or anything swapped in
-        // below it, is never followed or emptied.
-        #[cfg(unix)]
-        if let Ok(opened) = self.dir.metadata() {
-            let same = std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
-                !metadata.file_type().is_symlink()
-                    && metadata.is_dir()
-                    && dir_id(&metadata) == dir_id(&opened)
-            });
-            if same {
-                remove_contents_at(&self.dir, dir_id(&opened).0, 0);
-            }
-        }
         FIXED_EMPTY_DIR_IN_USE.store(false, std::sync::atomic::Ordering::Release);
     }
 }
@@ -461,10 +473,9 @@ fn clear_errno() {
     }
 }
 
-/// Every entry name inside the open directory `dir`, read through that
-/// handle; `None` when the listing fails part-way.
+/// Check through the held directory and stop at the first real entry.
 #[cfg(unix)]
-fn entry_names(dir: &std::fs::File) -> Option<Vec<std::ffi::CString>> {
+fn directory_is_empty(dir: &std::fs::File) -> Option<bool> {
     use std::os::fd::IntoRawFd;
     // `fdopendir` owns and closes its descriptor: give it a close-on-exec copy.
     let copy = dir.try_clone().ok()?.into_raw_fd();
@@ -478,8 +489,7 @@ fn entry_names(dir: &std::fs::File) -> Option<Vec<std::ffi::CString>> {
     // SAFETY: `stream` is a valid directory stream until `closedir` below;
     // the copy shares the handle's offset, so start from the top.
     unsafe { libc::rewinddir(stream) };
-    let mut names = Vec::new();
-    let complete = loop {
+    let empty = loop {
         clear_errno();
         // SAFETY: as above.
         let entry = unsafe { libc::readdir(stream) };
@@ -487,58 +497,18 @@ fn entry_names(dir: &std::fs::File) -> Option<Vec<std::ffi::CString>> {
             break matches!(
                 std::io::Error::last_os_error().raw_os_error(),
                 Some(0) | None
-            );
+            )
+            .then_some(true);
         }
         // SAFETY: `readdir` returned a valid entry with a NUL-terminated name.
         let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
         if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            names.push(name.to_owned());
+            break Some(false);
         }
     };
     // SAFETY: closes the stream and its descriptor exactly once.
     unsafe { libc::closedir(stream) };
-    complete.then_some(names)
-}
-
-/// Removes everything inside the open directory `dir`, never following a
-/// link: each entry is removed relative to its parent's handle, and a folder
-/// is entered only through a no-follow handle on the same device. Best
-/// effort: anything left makes the next run refuse the folder as not empty.
-#[cfg(unix)]
-fn remove_contents_at(dir: &std::fs::File, device: u64, depth: usize) {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::MetadataExt;
-    const MAX_DEPTH: usize = 64;
-    for name in entry_names(dir).unwrap_or_default() {
-        // SAFETY: a no-follow, non-blocking open relative to an open handle.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY
-                    | libc::O_DIRECTORY
-                    | libc::O_NOFOLLOW
-                    | libc::O_NONBLOCK
-                    | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            // Not a folder (a file or a link): remove the name itself. A
-            // folder swapped in meanwhile is refused by `unlinkat`.
-            // SAFETY: relative to an open handle; the name is NUL-terminated.
-            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
-            continue;
-        }
-        // SAFETY: `openat` returned a new descriptor that nothing else owns.
-        let child = unsafe { std::fs::File::from_raw_fd(fd) };
-        if depth < MAX_DEPTH && child.metadata().is_ok_and(|child| child.dev() == device) {
-            remove_contents_at(&child, device, depth + 1);
-            drop(child);
-            // Fails, leaving it, if a link or file replaced the folder.
-            // SAFETY: as above.
-            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
-        }
-    }
+    empty
 }
 
 /// Takes `<support_dir>/claude-empty-cwd` for one run, creating it (owner-only)
@@ -566,7 +536,7 @@ pub(crate) fn fixed_empty_working_dir(
 }
 
 /// On error nothing is held: the caller releases the in-use flag, and no
-/// [`FixedEmptyDir`] exists to empty anything on drop.
+/// [`FixedEmptyDir`] exists.
 fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefusal> {
     match create_owner_only_dir(path) {
         Ok(()) => {}
@@ -584,22 +554,24 @@ fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefu
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // Every later check, the repair, the child's working folder and the
-        // cleanup go through this one handle on the folder looked at.
+        // Check, repair and launch through the same directory handle.
         let dir = open_dir(path, true).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
         let opened = dir
             .metadata()
             .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
-        if dir_id(&opened) != dir_id(&metadata) {
+        if !same_file(&opened, &metadata) {
             return Err(FixedEmptyDirRefusal::Unavailable);
         }
         // SAFETY: geteuid has no preconditions and cannot fail.
         if opened.uid() != unsafe { libc::geteuid() } {
             return Err(FixedEmptyDirRefusal::NotOwned);
         }
-        let empty = |dir: &std::fs::File| match entry_names(dir) {
-            Some(names) if names.is_empty() => Ok(()),
-            Some(_) => Err(FixedEmptyDirRefusal::NotEmpty),
+        if !no_extended_acl(&dir) {
+            return Err(FixedEmptyDirRefusal::Unavailable);
+        }
+        let empty = |dir: &std::fs::File| match directory_is_empty(dir) {
+            Some(true) => Ok(()),
+            Some(false) => Err(FixedEmptyDirRefusal::NotEmpty),
             None => Err(FixedEmptyDirRefusal::Unavailable),
         };
         empty(&dir)?;
@@ -609,10 +581,7 @@ fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefu
             // Another writer may have added something before the repair.
             empty(&dir)?;
         }
-        Ok(FixedEmptyDir {
-            path: path.to_path_buf(),
-            dir,
-        })
+        Ok(FixedEmptyDir { dir })
     }
     #[cfg(not(unix))]
     {

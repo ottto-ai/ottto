@@ -19,7 +19,7 @@
 
 mod folder_trust;
 mod memory_inventory;
-use folder_trust::{ClaudeFolderTrust, TrustedFolder};
+use folder_trust::{ClaudeFolderTrust, TrustedFolder, WorkspaceFolder};
 pub(crate) use memory_inventory::{
     end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
@@ -618,10 +618,12 @@ fn harvest_recent_workspaces(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut refused = 0usize;
+    let mut managed_mcp_blocked = 0usize;
     // Why the fixed working folder stopped this cycle, if it did.
     let mut probe_folder = "ok";
     // Whether this cycle's one run with MCP servers was already given out.
     let mut mcp_sampled = false;
+    let managed_mcp = crate::mcp_inventory::claude_has_managed_mcp_config();
     for workspace in workspaces {
         if Instant::now() >= deadline {
             break;
@@ -651,7 +653,10 @@ fn harvest_recent_workspaces(
             &env,
             rules.policy.workspace(),
             inventory_paths,
-            include_mcp_servers,
+            ContextMcp {
+                sample: include_mcp_servers,
+                managed: managed_mcp,
+            },
             home,
             support_dir,
             salt.as_ref(),
@@ -689,6 +694,10 @@ fn harvest_recent_workspaces(
             Err(error) if error.downcast_ref::<ClaudeContextRefused>().is_some() => {
                 refused += 1;
             }
+            Err(error) if error.downcast_ref::<ContextManagedMcpBlocked>().is_some() => {
+                failed += 1;
+                managed_mcp_blocked += 1;
+            }
             Err(error) if error.downcast_ref::<ClaudeContextFolderRefused>().is_some() => {
                 if let Some(folder) = error.downcast_ref::<ClaudeContextFolderRefused>() {
                     probe_folder = folder.0.code();
@@ -707,11 +716,12 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
         failed,
+        managed_mcp_blocked,
         path_scopes,
         probe_folder,
         trust.files_read,
@@ -748,6 +758,24 @@ fn should_include_mcp_servers(route: ContextRoute, already_sampled: bool) -> boo
     route == ContextRoute::Workspace && !already_sampled
 }
 
+#[derive(Clone, Copy, Default)]
+struct ContextMcp {
+    sample: bool,
+    managed: bool,
+}
+
+#[derive(Debug)]
+struct ContextManagedMcpBlocked;
+
+impl std::fmt::Display for ContextManagedMcpBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("Claude Code /context requires strict MCP, which managed MCP policy blocks")
+    }
+}
+
+impl std::error::Error for ContextManagedMcpBlocked {}
+
 /// `trusted` is the workspace's folder when the user trusted it in Claude
 /// Code; without it the read runs from the fixed empty folder.
 #[expect(clippy::too_many_arguments, reason = "10 args; no options struct yet")]
@@ -758,14 +786,19 @@ fn build_request_for_workspace(
     env: &SpawnEnv,
     workspace_labels_enabled: bool,
     inventory_paths: Option<InventoryPaths>,
-    include_mcp_servers: bool,
+    mcp: ContextMcp,
     home: &Path,
     support_dir: &Path,
     salt: Option<&[u8; 32]>,
 ) -> Result<ContextFootprintIngestRequest> {
     let route = ContextRoute::of(trusted);
-    let stdout = run_claude_context(workspace, trusted, env, include_mcp_servers, support_dir)?;
-    let value: Value = serde_json::from_str(&stdout)
+    let added_workspace = if trusted.is_none() {
+        WorkspaceFolder::open(workspace)
+    } else {
+        None
+    };
+    let capture = run_claude_context(workspace, trusted, env, mcp, support_dir)?;
+    let value: Value = serde_json::from_str(&capture.stdout)
         .map_err(|_| anyhow!("Claude Code /context JSON was invalid"))?;
     if value
         .get("is_error")
@@ -785,17 +818,48 @@ fn build_request_for_workspace(
     }
     let workspace_text = workspace.to_string_lossy();
     let workspace_hash = sha256_hex(&[workspace_text.as_ref()]);
-    let repository_identity = resolve_repository_identity(workspace, workspace_labels_enabled);
-    // `/context` prints a relative memory-file path against its own working
-    // folder: the workspace, or the fixed folder for an empty-folder read.
-    let claude_cwd = match route {
-        ContextRoute::Workspace => workspace.to_path_buf(),
-        ContextRoute::EmptyFolder => crate::claude_spawn_gate::fixed_empty_dir_path(support_dir),
+    // Keep the capture's original workspace key. Filesystem metadata uses
+    // the opened directory's verified name, never a re-resolved trusted alias.
+    let metadata_workspace = || match trusted {
+        Some(folder) => folder.workspace().path_if_current(),
+        None => added_workspace
+            .as_ref()
+            .filter(|folder| folder.still_names(workspace))
+            .and_then(WorkspaceFolder::path_if_current),
     };
-    let observed = measure_memory_files(&mut parsed, &claude_cwd, home, salt);
-    let instruction_inventory = inventory_paths.and_then(|paths| {
-        build_instruction_inventory(workspace, &observed, default_login_claude_mode(home), paths)
-    });
+    let capture_cwd = || {
+        trusted
+            .map(TrustedFolder::workspace)
+            .or(capture.probe_folder.as_ref())
+            .and_then(WorkspaceFolder::path_if_current)
+    };
+    let mut repository_identity = unresolved_repository_identity("unknown");
+    let mut instruction_inventory = None;
+    if let Some(path) = metadata_workspace() {
+        repository_identity = resolve_repository_identity(path, workspace_labels_enabled);
+        if let Some(cwd) = capture_cwd() {
+            let observed = measure_memory_files(&mut parsed, cwd, home, salt);
+            instruction_inventory = inventory_paths.and_then(|paths| {
+                build_instruction_inventory(
+                    path,
+                    &observed,
+                    default_login_claude_mode(home),
+                    paths,
+                    route == ContextRoute::Workspace,
+                )
+            });
+        }
+    }
+    let workspace_still_matches = metadata_workspace().is_some();
+    if !workspace_still_matches {
+        repository_identity = unresolved_repository_identity("unknown");
+    }
+    if !workspace_still_matches || capture_cwd().is_none() {
+        instruction_inventory = None;
+        for item in &mut parsed.memory_files {
+            item.file_counts = FileCounts::default();
+        }
+    }
     let config_hash = request_content_hash(&parsed)?;
     Ok(ContextFootprintIngestRequest {
         agent_source: "claude-code".to_string(),
@@ -832,15 +896,21 @@ fn build_request_for_workspace(
     })
 }
 
+#[derive(Debug)]
+struct ContextCapture {
+    stdout: String,
+    probe_folder: Option<WorkspaceFolder>,
+}
+
 /// Inside `trusted` when given, else from the fixed empty folder, where
-/// `include_mcp_servers` is ignored: that read always runs in strict MCP mode.
+/// every read runs in strict MCP mode.
 fn run_claude_context(
     workspace: &Path,
     trusted: Option<&TrustedFolder>,
     env: &SpawnEnv,
-    include_mcp_servers: bool,
+    mcp: ContextMcp,
     support_dir: &Path,
-) -> Result<String> {
+) -> Result<ContextCapture> {
     // Claude Code resolves `--add-dir` against its own working folder, which
     // is not the workspace: only an absolute workspace names the same folder.
     if trusted.is_none() && !workspace.is_absolute() {
@@ -853,6 +923,10 @@ fn run_claude_context(
     let login = ottto_core::ClaudeConfigDirSlot::Default;
     crate::claude_spawn_gate::check_short_claude_run(&login)
         .map_err(|refusal| anyhow::Error::new(ClaudeContextRefused(refusal)))?;
+    let include_mcp_servers = trusted.is_some() && mcp.sample;
+    if mcp.managed && !include_mcp_servers {
+        return Err(ContextManagedMcpBlocked.into());
+    }
     if let Some(folder) = trusted {
         let mut command = env.claude_command()?;
         crate::claude_spawn_gate::pin_claude_login(&mut command, &login);
@@ -862,9 +936,13 @@ fn run_claude_context(
         folder
             .start_in(&mut command)
             .map_err(|_| anyhow!("Claude Code /context working folder was unavailable"))?;
-        return run_context_command(command, &login, command_timeout, Box::new(()));
+        let stdout = run_context_command(command, &login, command_timeout, Box::new(()))?;
+        return Ok(ContextCapture {
+            stdout,
+            probe_folder: None,
+        });
     }
-    // Held until the run's child settles; dropping it empties the folder again.
+    // Held until the run's child settles.
     let probe_dir = match crate::claude_spawn_gate::fixed_empty_working_dir(support_dir) {
         Ok(probe_dir) => probe_dir,
         // An earlier run's child is still being settled: retry like a refusal.
@@ -884,7 +962,19 @@ fn run_claude_context(
     probe_dir
         .start_in(&mut command)
         .map_err(|_| anyhow!("Claude Code /context working folder was unavailable"))?;
-    run_context_command(command, &login, command_timeout, Box::new(probe_dir))
+    let path = crate::claude_spawn_gate::fixed_empty_dir_path(support_dir);
+    #[cfg(unix)]
+    let probe_folder = probe_dir
+        .clone_directory()
+        .ok()
+        .and_then(|dir| WorkspaceFolder::from_open_dir(&path, dir));
+    #[cfg(not(unix))]
+    let probe_folder = WorkspaceFolder::open(&path);
+    let stdout = run_context_command(command, &login, command_timeout, Box::new(probe_dir))?;
+    Ok(ContextCapture {
+        stdout,
+        probe_folder,
+    })
 }
 
 /// Run one configured `/context` command; `hold` is dropped once its child
@@ -990,8 +1080,8 @@ fn capture_claude_context(
                 )),
             }
         })?;
-    // A child left running past the deadline keeps its working folder until
-    // it settles; the folder is emptied only then.
+    // A child left running past the deadline keeps the folder reservation
+    // until it settles.
     child.hold_until_settled(hold);
     // Accepted output remains complete and uncapped. Drain concurrently with
     // execution; only the cleanup owner's discard scratch has a fixed size.
@@ -1244,12 +1334,12 @@ pub(crate) fn git_stdout_capped(
     max_bytes: usize,
 ) -> Result<Vec<u8>, GitOutputError> {
     let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.arg("-C").arg(dir).args(args);
+    read_git_command(command, max_bytes)
+}
+
+fn read_git_command(mut command: Command, max_bytes: usize) -> Result<Vec<u8>, GitOutputError> {
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| GitOutputError::Failed)?;
     let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
     fn stop(

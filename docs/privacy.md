@@ -487,15 +487,20 @@ Ottto. An exporter your organization enforces through managed settings
 outranks those settings and stays on, so its own collector can still receive
 the read's telemetry. `--strict-mcp-config` keeps MCP servers from starting in
 every read but one per pass: the read of the most recently used workspace you
-trusted (below); when no workspace in the pass is trusted, no read starts MCP
-servers. Print mode skips Claude Code's folder-trust prompt, so the daemon
+trusted (below). On a machine with a readable, valid `managed-mcp.json`,
+[Claude Code rejects strict MCP at startup](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
+Ottto skips those reads. The one trusted MCP sample can still run, so a pass
+with no trusted workspaces collects no context data on that machine.
+Print mode skips Claude Code's folder-trust prompt, so the daemon
 follows the answer you gave in Claude Code itself: once per pass it reads
 `projects` from `~/.claude.json` and from the `.claude.json` of each Claude
 account folder registered with Ottto (trust is your answer about a folder,
 whichever account you gave it under). A file that cannot be read or parsed is
 skipped and grants nothing that pass, and a file is used only when it and the
 folder holding it are yours and writable by no one else (when `~/.claude.json`
-is a link, the folder of the file it points to as well). A workspace you
+is a link, the folder of the file it points to as well). On macOS the daemon
+skips a trust file when an extended access control list is present or cannot
+be checked on the file or a required containing folder. A workspace you
 trusted there is read inside the workspace with its own settings and hooks, as
 in your own Claude Code sessions there: hook output is part of what a session
 there starts with. Trusted means the folder itself or a folder above it, up to
@@ -503,8 +508,11 @@ the root of the git repository it sits in and never your home folder (as in
 Claude Code, a repository inside a trusted folder, such as a clone or a
 submodule, needs its own answer), or, for a git worktree whose folders are
 yours alone, that its main checkout's own git records list and that links back
-to it, that main checkout. The read starts in the folder whose trust was
-checked, even if the workspace path is pointed elsewhere meanwhile. One
+to it, that main checkout. On macOS the worktree's folders and `.git` file
+must also pass the access control list check. The daemon checks repository
+boundaries from the opened workspace and its verified ancestors. The read
+starts in the folder whose trust was checked, even if the workspace path is
+pointed elsewhere meanwhile. One
 difference from your own sessions: in the pass's one MCP read, Claude Code
 starts the servers in the workspace's `.mcp.json` without the per-server
 approval an interactive session asks for. Any other workspace, or every
@@ -523,13 +531,16 @@ plugin marketplace that Claude Code then fetches. Skills, commands, subagents
 and, with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, CLAUDE.md files also
 load from the workspace. Hooks your organization manages (managed settings, or
 plugins it force-enables) can still run, as in any Claude Code session.
-Anything a read writes in the empty folder is removed afterwards, working only
-inside the folder the read used and never following a link; if the folder is a
-link, not a folder, not yours or not empty, the empty-folder reads of that pass
-are skipped, nothing in it is changed and each pass's diagnostics line says why
-(`probe_folder`). Uploads mark how they were read (`counter_source`
+The daemon leaves any contents that appear in the empty folder in place. If
+the folder is a link, is unavailable, belongs to another user or contains
+any entry, the empty-folder reads of that pass are skipped. On macOS an
+extended access control list or an error checking it also makes the folder
+unavailable. Each pass's diagnostics line records the reason (`probe_folder`).
+Uploads mark how they were read (`counter_source`
 `claude_code_context_v1` inside the workspace, `claude_code_context_add_dir_v1`
-from the empty folder) and include the model, token totals per context category
+from the empty folder). The instruction inventory records a repository-root
+start only when Claude actually started inside that root. Uploads include the
+model, token totals per context category
 and, while Readable labels is on, the memory files, skills, custom agents and
 MCP tools it lists with their token counts, when the result changes (an
 unchanged result at most weekly); setting

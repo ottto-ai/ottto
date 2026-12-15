@@ -1050,7 +1050,9 @@ folder taken from transcripts only when the user trusted it in Claude Code. Once
 (`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
 64 MiB; a file counts only when it and its folder are the user's and not group- or
 world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
-resolves into must pass too), and a file that fails to parse grants nothing that cycle. A
+resolves into must pass too). On macOS the daemon requires that the opened file and
+the required containing folders have no extended ACL. A file that fails to parse grants
+nothing that cycle. A
 workspace whose resolved path, or a folder above it up to the root of the git repository it sits
 in (never the home folder or above; a nested clone or submodule needs its own key, as in Claude
 Code), has `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose
@@ -1059,18 +1061,25 @@ main checkout has it, is read inside it, hooks on (`counter_source`
 `.git` file names a record directly in the main checkout's `.git/worktrees/`, that record's
 `gitdir` names the worktree's `.git` by its exact resolved path, and the main checkout's
 `git worktree list --porcelain -z` holds a complete, non-prunable record for exactly that
-worktree root. The workspace is opened before its path is checked and the child starts there by
-`fchdir` (`claude_spawn_gate::start_in_dir`), so it runs in the directory whose trust was
-verified. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Any other
+worktree root. On macOS the worktree folders and `.git` file also require a readable absence
+of extended ACLs. The trust walk checks `.git` and worktree ownership from the open workspace
+and verified ancestor handles. The child starts in the checked workspace by `fchdir`
+(`claude_spawn_gate::start_in_dir`). Capture metadata uses the verified workspace and launch
+folder while their directory identities still match. The upload keeps the original workspace
+hash. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Claude Code
+rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon skips strict reads
+in that case and counts them in `managed_mcp_blocked`. Any other
 workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
 (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
-a directory, not this user's or not empty; held open, so the child starts in the folder checked
-and cleanup, once each run's Claude process settles, removes entries relative to that handle
-without following links), passes the (absolute) workspace with `--add-dir`, always runs with
+a directory, not this user's, not empty, or on macOS when it has an extended ACL or the ACL
+check fails). The child starts in the checked folder and keeps the reservation until it settles.
+Contents that appear remain in place and block future reads while present. This route passes
+the absolute workspace with `--add-dir`, always runs with
 `--strict-mcp-config` (the added workspace's `enabledPlugins` could otherwise start an installed
 plugin's MCP server), turns hooks off with `--settings`, and sets
 `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count
-(`counter_source` `claude_code_context_add_dir_v1`). Both reads ask for the OpenTelemetry
+(`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
+`started_at_root: false`. Both reads ask for the OpenTelemetry
 exporters off with `--settings` (managed settings can still enforce one), pass
 `--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
 dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and

@@ -1214,6 +1214,12 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 mod managed_policy;
 pub(crate) mod tool_catalog;
 
+pub(crate) fn claude_has_managed_mcp_config() -> bool {
+    managed_policy::claude_managed_dir()
+        .as_deref()
+        .is_some_and(managed_policy::has_managed_mcp_config)
+}
+
 fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
     discover_servers_in(
         home,

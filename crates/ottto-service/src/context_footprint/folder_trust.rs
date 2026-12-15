@@ -3,15 +3,23 @@
 //! other one. Every check fails closed: anything it cannot settle counts as
 //! never trusted.
 
-use super::{git_stdout_capped, GIT_STDOUT_MAX_BYTES};
+#[cfg(unix)]
+use super::{read_git_command, GIT_STDOUT_MAX_BYTES};
+#[cfg(unix)]
+use crate::claude_spawn_gate::{no_extended_acl, open_dir, same_file, start_in_dir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Larger than any `.claude.json` seen in practice; a bigger file is skipped.
 const TRUST_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A `.git` file or a worktree's `gitdir` record holds one path.
+#[cfg(unix)]
 const GIT_LINK_MAX_BYTES: u64 = 64 * 1024;
 
 /// The folders the user trusted in Claude Code, read once per cycle. Trust is
@@ -30,7 +38,7 @@ pub(super) struct ClaudeFolderTrust {
     /// neither it nor a folder above it counts.
     home: PathBuf,
     /// Files read, absent, and skipped (unreadable, not a regular file, too
-    /// large, not valid JSON, or a slot file not under this user's control).
+    /// large, not valid JSON, or a file or folder not under this user's control).
     pub(super) files_read: usize,
     pub(super) files_missing: usize,
     pub(super) files_skipped: usize,
@@ -82,69 +90,204 @@ impl ClaudeFolderTrust {
         if self.trusted.is_empty() {
             return None;
         }
+        let folder = WorkspaceFolder::open(workspace)?;
         #[cfg(unix)]
-        let dir = crate::claude_spawn_gate::open_dir(workspace, false).ok()?;
-        // Claude Code keys a folder by its resolved path, as its working
-        // folder reports it; a path that does not resolve is not trusted.
-        let folder = fs::canonicalize(workspace).ok()?;
-        // That path must name the directory opened above.
-        #[cfg(unix)]
-        if !same_file(&dir.metadata().ok()?, &fs::metadata(&folder).ok()?) {
-            return None;
+        if self.classify(&folder).is_some() {
+            return Some(TrustedFolder(folder));
         }
-        self.folder_trusted(&folder).then_some(TrustedFolder {
-            #[cfg(unix)]
-            dir,
-            #[cfg(not(unix))]
-            path: folder,
-        })
+        #[cfg(not(unix))]
+        let _ = folder;
+        None
     }
 
-    fn folder_trusted(&self, folder: &Path) -> bool {
-        // Trust reaches down from a folder above only to the root of the
-        // repository `folder` sits in: each repository gets its own answer.
-        for candidate in folder.ancestors() {
+    #[cfg(unix)]
+    fn classify(&self, workspace: &WorkspaceFolder) -> Option<()> {
+        let mut dir = workspace.dir.try_clone().ok()?;
+        let mut controls_tree = true;
+        for candidate in workspace.path.ancestors() {
+            if !matches_dir(candidate, &dir) {
+                return None;
+            }
             if self.counts(candidate) {
-                return true;
+                return workspace.path_if_current().map(|_| ());
             }
-            match fs::symlink_metadata(candidate.join(".git")) {
-                Ok(_) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                // Where its repository starts cannot be told.
-                Err(_) => return false,
+            controls_tree = controls_tree && user_controlled(&dir);
+            if has_git_entry(&dir).ok()? {
+                if !controls_tree {
+                    return None;
+                }
+                self.trusted_worktree(candidate, &dir)?;
+                return workspace.path_if_current().map(|_| ());
             }
+            let parent = open_at(&dir, c"..", libc::O_DIRECTORY).ok()?;
+            let name = std::ffi::CString::new(candidate.file_name()?.as_bytes()).ok()?;
+            let child = open_at(&parent, &name, libc::O_DIRECTORY).ok()?;
+            if !same_file(&dir.metadata().ok()?, &child.metadata().ok()?) {
+                return None;
+            }
+            dir = parent;
         }
-        linked_worktree(folder).is_some_and(|link| {
-            self.counts(&link.main)
-                && user_controls_tree(folder, &link.root)
-                && listed_worktree(&link.main, &link.root)
-        })
+        None
     }
 
+    #[cfg(unix)]
     fn counts(&self, folder: &Path) -> bool {
         self.trusted.contains(folder) && !self.home.starts_with(folder)
+    }
+
+    /// Confirm both directions of the registration and ask Git about the
+    /// main checkout through its opened directory.
+    #[cfg(unix)]
+    fn trusted_worktree(&self, root: &Path, root_dir: &fs::File) -> Option<()> {
+        let dot_git = open_at(root_dir, c".git", 0).ok()?;
+        if !user_controlled(&dot_git) {
+            return None;
+        }
+        let link = read_git_link(&dot_git)?;
+        let named = Path::new(link.strip_prefix("gitdir: ")?);
+        let worktrees = named.parent()?;
+        let common = worktrees.parent()?;
+        let main = common.parent()?;
+        if !named.is_absolute()
+            || worktrees.file_name()? != "worktrees"
+            || common.file_name()? != ".git"
+            || !self.counts(main)
+            || fs::canonicalize(main).ok()?.as_path() != main
+        {
+            return None;
+        }
+
+        let main_dir = open_dir(main, true).ok()?;
+        let common_dir = open_at(&main_dir, c".git", libc::O_DIRECTORY).ok()?;
+        let records = open_at(&common_dir, c"worktrees", libc::O_DIRECTORY).ok()?;
+        let name = std::ffi::CString::new(named.file_name()?.as_bytes()).ok()?;
+        let admin = open_at(&records, &name, libc::O_DIRECTORY).ok()?;
+        if !matches_dir(main, &main_dir) || !matches_dir(named, &admin) {
+            return None;
+        }
+        let backlink = open_at(&admin, c"gitdir", 0).ok()?;
+        if Path::new(&read_git_link(&backlink)?) != root.join(".git") {
+            return None;
+        }
+        let mut command = std::process::Command::new("git");
+        start_in_dir(&mut command, &common_dir).ok()?;
+        command.args(["--git-dir=.", "worktree", "list", "--porcelain", "-z"]);
+        let listing = read_git_command(command, GIT_STDOUT_MAX_BYTES).ok()?;
+        (live_worktree_listed(&listing, root.to_str()?)
+            && matches_dir(main, &main_dir)
+            && matches_dir(common, &common_dir)
+            && matches_dir(named, &admin)
+            && matches_dir(root, root_dir))
+        .then_some(())
+    }
+}
+
+#[cfg(unix)]
+fn open_at(dir: &fs::File, name: &std::ffi::CStr, flags: libc::c_int) -> std::io::Result<fs::File> {
+    // SAFETY: the parent descriptor and NUL-terminated name are live.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | flags,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn has_git_entry(dir: &fs::File) -> std::io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the directory descriptor is live and stat is valid output storage.
+    let result = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c".git".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Ok(false);
+    }
+    Err(error)
+}
+
+#[cfg(unix)]
+fn matches_dir(path: &Path, dir: &fs::File) -> bool {
+    let Ok(opened) = dir.metadata() else {
+        return false;
+    };
+    fs::symlink_metadata(path).is_ok_and(|named| named.is_dir() && same_file(&named, &opened))
+}
+
+/// The resolved name and, on Unix, the opened directory backing it.
+#[derive(Debug)]
+pub(super) struct WorkspaceFolder {
+    path: PathBuf,
+    #[cfg(unix)]
+    dir: fs::File,
+}
+
+impl WorkspaceFolder {
+    pub(super) fn open(workspace: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        return Self::from_open_dir(workspace, open_dir(workspace, false).ok()?);
+        #[cfg(not(unix))]
+        Some(Self {
+            path: fs::canonicalize(workspace).ok()?,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn from_open_dir(path: &Path, dir: fs::File) -> Option<Self> {
+        let folder = Self {
+            path: fs::canonicalize(path).ok()?,
+            dir,
+        };
+        folder.path_if_current()?;
+        Some(folder)
+    }
+
+    /// The spelling passed with --add-dir must still name the original
+    /// workspace before any of its on-disk metadata is attached.
+    pub(super) fn still_names(&self, path: &Path) -> bool {
+        fs::canonicalize(path).is_ok_and(|resolved| resolved == self.path)
+            && self.path_if_current().is_some()
+    }
+
+    pub(super) fn path_if_current(&self) -> Option<&Path> {
+        #[cfg(unix)]
+        if !matches_dir(&self.path, &self.dir) || fs::canonicalize(&self.path).ok()? != self.path {
+            return None;
+        }
+        Some(&self.path)
     }
 }
 
 /// A workspace the user trusted, held open from before its path was checked.
-pub(super) struct TrustedFolder {
-    #[cfg(unix)]
-    dir: fs::File,
-    #[cfg(not(unix))]
-    path: PathBuf,
-}
+pub(super) struct TrustedFolder(WorkspaceFolder);
 
 impl TrustedFolder {
-    /// Starts `command`'s process in this directory, whatever the
-    /// workspace's path names by then.
+    pub(super) fn workspace(&self) -> &WorkspaceFolder {
+        &self.0
+    }
+
+    /// Starts the child in the directory whose trust was verified.
     pub(super) fn start_in(&self, command: &mut std::process::Command) -> std::io::Result<()> {
         #[cfg(unix)]
-        {
-            crate::claude_spawn_gate::start_in_dir(command, &self.dir)
-        }
+        return start_in_dir(command, &self.0.dir);
         #[cfg(not(unix))]
         {
-            command.current_dir(&self.path);
+            command.current_dir(&self.0.path);
             Ok(())
         }
     }
@@ -156,16 +299,16 @@ impl TrustedFolder {
 /// and then both the folder of the link and the folder of the file it
 /// resolves to must pass.
 fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
-    let (metadata, bytes) = match read_bounded(file, TRUST_FILE_MAX_BYTES, slot_dir.is_some()) {
+    let (opened, bytes) = match read_bounded(file, TRUST_FILE_MAX_BYTES, slot_dir.is_some()) {
         Bounded::Missing => return TrustFile::Missing,
         Bounded::Refused => return TrustFile::Skipped,
         Bounded::Bytes(metadata, bytes) => (metadata, bytes),
     };
     let folders_ok = match slot_dir {
         Some(dir) => user_controlled_dir(dir),
-        None => default_file_folders_ok(file, &metadata),
+        None => default_file_folders_ok(file, &opened),
     };
-    if !folders_ok || !user_controlled(&metadata) {
+    if !folders_ok || !user_controlled(&opened) {
         return TrustFile::Skipped;
     }
     let Some(config) = crate::mcp_inventory::parse_json(&bytes) else {
@@ -187,7 +330,7 @@ fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
 enum Bounded {
     Missing,
     Refused,
-    Bytes(fs::Metadata, Vec<u8>),
+    Bytes(fs::File, Vec<u8>),
 }
 
 /// A regular file's bytes, read through the one handle that was checked:
@@ -212,140 +355,72 @@ fn read_bounded(path: &Path, max: u64, no_follow: bool) -> Bounded {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Bounded::Missing,
         Err(_) => return Bounded::Refused,
     };
-    let Ok(metadata) = file.metadata() else {
-        return Bounded::Refused;
-    };
+    match read_regular(&file, max) {
+        Some(bytes) => Bounded::Bytes(file, bytes),
+        None => Bounded::Refused,
+    }
+}
+
+fn read_regular(file: &fs::File, max: u64) -> Option<Vec<u8>> {
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > max {
-        return Bounded::Refused;
+        return None;
     }
     let mut bytes = Vec::new();
-    if file.take(max + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > max {
-        return Bounded::Refused;
-    }
-    Bounded::Bytes(metadata, bytes)
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
+#[cfg(unix)]
 fn user_controlled_dir(dir: &Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|dir| dir.is_dir() && user_controlled(&dir))
+    open_dir(dir, true).is_ok_and(|dir| user_controlled(&dir))
 }
 
-/// The default `.claude.json` was opened following links: the folder it is
-/// named in and the folder of the file it resolves to must both be this
-/// user's alone, and the resolved file must be the one that was read.
-fn default_file_folders_ok(file: &Path, opened: &fs::Metadata) -> bool {
+#[cfg(not(unix))]
+fn user_controlled_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// A linked default config requires both containing folders to be controlled,
+/// and its resolved path must still name the file whose bytes were read.
+fn default_file_folders_ok(file: &Path, opened: &fs::File) -> bool {
     let (Some(named_in), Ok(resolved)) = (file.parent(), fs::canonicalize(file)) else {
         return false;
     };
     let (Ok(named_in), Some(resolved_in)) = (fs::canonicalize(named_in), resolved.parent()) else {
         return false;
     };
-    fs::metadata(&resolved).is_ok_and(|resolved| same_file(opened, &resolved))
-        && user_controlled_dir(&named_in)
-        && user_controlled_dir(resolved_in)
-}
-
-/// Whether this user alone controls `folder` and every folder above it up to
-/// `root`: a worktree registration left behind at a path someone else has
-/// since taken over must not lend its main checkout's trust.
-fn user_controls_tree(folder: &Path, root: &Path) -> bool {
-    for dir in folder.ancestors() {
-        if !user_controlled_dir(dir) {
-            return false;
-        }
-        if dir == root {
-            return true;
-        }
+    #[cfg(unix)]
+    if !opened.metadata().is_ok_and(|opened| {
+        fs::symlink_metadata(&resolved).is_ok_and(|named| same_file(&opened, &named))
+    }) {
+        return false;
     }
-    false
+    #[cfg(not(unix))]
+    let _ = opened;
+    user_controlled_dir(&named_in) && user_controlled_dir(resolved_in)
 }
 
 #[cfg(unix)]
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+fn user_controlled(file: &fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
-    (left.dev(), left.ino()) == (right.dev(), right.ino())
+    file.metadata().is_ok_and(|metadata| {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
+    }) && no_extended_acl(file)
 }
 
 #[cfg(not(unix))]
-fn same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+fn user_controlled(_file: &fs::File) -> bool {
     true
-}
-
-#[cfg(unix)]
-fn user_controlled(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
-}
-
-#[cfg(not(unix))]
-fn user_controlled(_metadata: &fs::Metadata) -> bool {
-    true
-}
-
-struct WorktreeLink {
-    /// The worktree's own folder (resolved), holding its `.git` file.
-    root: PathBuf,
-    /// The main checkout whose `.git/worktrees/` holds the worktree's record.
-    main: PathBuf,
-}
-
-/// The linked git worktree holding `folder` (resolved), only when the link
-/// holds both ways: the nearest `.git` above the folder is a regular file
-/// naming an administrative folder directly inside a main checkout's
-/// `.git/worktrees/`, and that folder's `gitdir` record names this `.git` file
-/// by its exact resolved path. Records written with relative paths, links and
-/// anything else are not followed.
-fn linked_worktree(folder: &Path) -> Option<WorktreeLink> {
-    let root = folder
-        .ancestors()
-        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())?;
-    let dot_git = root.join(".git");
-    let link_file = fs::symlink_metadata(&dot_git).ok()?;
-    if !link_file.is_file() || !user_controlled(&link_file) {
-        return None;
-    }
-    let named = read_git_link(&dot_git)?;
-    let named = Path::new(named.strip_prefix("gitdir: ")?);
-    if !named.is_absolute() {
-        return None;
-    }
-    let admin = fs::canonicalize(named).ok()?;
-    let worktrees = admin.parent()?;
-    let common = worktrees.parent()?;
-    if worktrees.file_name()? != "worktrees" || common.file_name()? != ".git" {
-        return None;
-    }
-    if Path::new(&read_git_link(&admin.join("gitdir"))?) != dot_git {
-        return None;
-    }
-    Some(WorktreeLink {
-        root: root.to_path_buf(),
-        main: common.parent()?.to_path_buf(),
-    })
 }
 
 /// The first line of a small git link file (`.git` or `gitdir`).
-fn read_git_link(path: &Path) -> Option<String> {
-    let Bounded::Bytes(_, bytes) = read_bounded(path, GIT_LINK_MAX_BYTES, true) else {
-        return None;
-    };
-    let text = String::from_utf8(bytes).ok()?;
+#[cfg(unix)]
+fn read_git_link(file: &fs::File) -> Option<String> {
+    let text = String::from_utf8(read_regular(file, GIT_LINK_MAX_BYTES)?).ok()?;
     let line = text.lines().next()?.trim_end();
     (!line.is_empty()).then(|| line.to_string())
-}
-
-/// Whether `main`'s own `git worktree list` holds a live (not prunable)
-/// record for exactly `root`.
-fn listed_worktree(main: &Path, root: &Path) -> bool {
-    let Some(root) = root.to_str() else {
-        return false;
-    };
-    git_stdout_capped(
-        main,
-        &["worktree", "list", "--porcelain", "-z"],
-        GIT_STDOUT_MAX_BYTES,
-    )
-    .is_ok_and(|listing| live_worktree_listed(&listing, root))
 }
 
 /// Parses NUL-delimited porcelain output: each record's fields end in NUL and
@@ -369,4 +444,34 @@ pub(super) fn live_worktree_listed(listing: &[u8], root: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_boundary_belongs_to_the_open_directory() {
+        let root = crate::test_scratch::private_dir("context-held-repo-boundary")
+            .canonicalize()
+            .unwrap();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        let trust = ClaudeFolderTrust {
+            trusted: BTreeSet::from([root.clone()]),
+            home: root.with_extension("home"),
+            files_read: 0,
+            files_missing: 0,
+            files_skipped: 0,
+        };
+        let held = WorkspaceFolder::open(&workspace).unwrap();
+        assert!(trust.classify(&held).is_none());
+
+        fs::rename(&workspace, root.join("moved")).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        assert!(has_git_entry(&held.dir).unwrap());
+        assert!(trust.classify(&held).is_none());
+        assert!(trust.trusted_folder(&workspace).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
