@@ -447,7 +447,18 @@ A list describes tools a Claude Code session on this Mac deferred when it starte
 when the list was first seen and carries no session identifier. The daemon reads
 the lists from Claude Code's own transcripts at send time, only for sessions
 that started after these settings were seen on since the
-daemon last started. It reads each session's start once, up to the first
+daemon last started. Right before sending, the daemon checks the server's
+settings once more. The openings of new transcripts have already been read by
+then: that last check stops only the sending. The lists it stops are dropped
+when it finds any of these settings off, when it answers from before an Off the
+daemon has seen meanwhile (that Off already dropped them), when a local switch
+is found off, or when it names a newer catalog epoch. They stay pending in
+memory, for a later successful check, when the check fails or names an older
+catalog epoch than one already seen; a daemon restart drops them. When that check finds Readable labels or
+MCP inventory harvesting off, or answers from before an Off the daemon has
+seen meanwhile, the Claude Code MCP inventory upload in the same run stops as
+well, before any of its MCP servers is started. The Codex MCP inventory upload in that run
+may already have happened. It reads each session's start once, up to the first
 assistant record it can recognise as that session's own (a session whose start
 it cannot read cleanly sends nothing) plus at most one read buffer, and once
 more only if the Ottto server resets its list store. A list goes once per server answer: a list whose answer
