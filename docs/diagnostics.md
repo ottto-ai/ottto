@@ -1361,9 +1361,9 @@ counts, with no paths or values:
 - `probe_folder` (this cycle, when at least one workspace was found): `ok`, or
   why the fixed working folder `<support>/claude-empty-cwd` stopped the
   cycle's empty-folder `/context` reads: `not_empty`, `symlink`,
-  `not_a_directory`, `not_owned` or `unavailable`. On macOS, a folder with
-  an extended access control list, or whose list cannot be checked, is
-  `unavailable`. The daemon preserves the folder's contents. Empty or remove
+  `not_a_directory`, `not_owned` or `unavailable`. On macOS, a folder is
+  `unavailable` when its extended access control list grants access or
+  cannot be checked. The daemon preserves the folder's contents. Empty or remove
   a populated folder to resume empty-folder reads. The next read recreates a
   missing folder.
 - `managed_mcp_blocked` (this cycle): reads skipped because a readable,
@@ -1375,8 +1375,9 @@ counts, with no paths or values:
   cycle): Claude Code `.claude.json` files (the default one and one per
   registered Claude account folder) read for folder trust, absent, or skipped:
   unreadable, not a regular file, over 64 MiB, not valid JSON, or a file
-  (or the folder holding it) that is not yours alone to write. On macOS, an
-  extended access control list or an error checking it also skips the file.
+  (or the folder holding it) that is not yours alone to write. On macOS,
+  access grants in an extended access control list or an error checking the
+  list also skip the file. Deny-only lists are accepted.
   A skipped file grants no trust that cycle.
 - `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
   selections, counted before each read starts (a read refused before Claude

@@ -6,7 +6,7 @@
 #[cfg(unix)]
 use super::{read_git_command, GIT_STDOUT_MAX_BYTES};
 #[cfg(unix)]
-use crate::claude_spawn_gate::{no_extended_acl, open_dir, same_file, start_in_dir};
+use crate::claude_spawn_gate::{acl_grants_no_access, open_dir, same_file, start_in_dir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -407,7 +407,7 @@ fn user_controlled(file: &fs::File) -> bool {
     file.metadata().is_ok_and(|metadata| {
         // SAFETY: geteuid has no preconditions and cannot fail.
         metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
-    }) && no_extended_acl(file)
+    }) && acl_grants_no_access(file)
 }
 
 #[cfg(not(unix))]

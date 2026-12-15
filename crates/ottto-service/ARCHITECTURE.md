@@ -1050,9 +1050,9 @@ folder taken from transcripts only when the user trusted it in Claude Code. Once
 (`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
 64 MiB; a file counts only when it and its folder are the user's and not group- or
 world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
-resolves into must pass too). On macOS the daemon requires that the opened file and
-the required containing folders have no extended ACL. A file that fails to parse grants
-nothing that cycle. A
+resolves into must pass too). On macOS the daemon refuses access grants in extended
+ACLs on the opened file and required containing folders. It accepts deny-only ACLs.
+A file that fails to parse grants nothing that cycle. A
 workspace whose resolved path, or a folder above it up to the root of the git repository it sits
 in (never the home folder or above; a nested clone or submodule needs its own key, as in Claude
 Code), has `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose
@@ -1061,8 +1061,8 @@ main checkout has it, is read inside it, hooks on (`counter_source`
 `.git` file names a record directly in the main checkout's `.git/worktrees/`, that record's
 `gitdir` names the worktree's `.git` by its exact resolved path, and the main checkout's
 `git worktree list --porcelain -z` holds a complete, non-prunable record for exactly that
-worktree root. On macOS the worktree folders and `.git` file also require a readable absence
-of extended ACLs. The trust walk checks `.git` and worktree ownership from the open workspace
+worktree root. On macOS the worktree folders and `.git` file must also pass the ACL check.
+The trust walk checks `.git` and worktree ownership from the open workspace
 and verified ancestor handles. The child starts in the checked workspace by `fchdir`
 (`claude_spawn_gate::start_in_dir`). Capture metadata uses the verified workspace and launch
 folder while their directory identities still match. The upload keeps the original workspace
@@ -1071,8 +1071,8 @@ rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon ski
 in that case and counts them in `managed_mcp_blocked`. Any other
 workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
 (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
-a directory, not this user's, not empty, or on macOS when it has an extended ACL or the ACL
-check fails). The child starts in the checked folder and keeps the reservation until it settles.
+a directory, not this user's, not empty, or on macOS when its extended ACL grants access
+or cannot be checked). The child starts in the checked folder and keeps the reservation until it settles.
 Contents that appear remain in place and block future reads while present. This route passes
 the absolute workspace with `--add-dir`, always runs with
 `--strict-mcp-config` (the added workspace's `enabledPlugins` could otherwise start an installed

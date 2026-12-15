@@ -1476,7 +1476,7 @@ fn one_opaque_entry_prevents_reusing_the_fixed_folder() {
 #[cfg(target_os = "macos")]
 #[test]
 #[serial_test::serial]
-fn extended_acls_refuse_trust_files_and_the_fixed_folder() {
+fn acl_grants_refuse_trust_files_and_the_fixed_folder() {
     use crate::claude_spawn_gate::{
         fixed_empty_dir_path, fixed_empty_working_dir, FixedEmptyDirRefusal,
     };
@@ -1489,14 +1489,26 @@ fn extended_acls_refuse_trust_files_and_the_fixed_folder() {
     assert_eq!(trust_route(&home, &workspace).0, ContextRoute::Workspace);
     drop(fixed_empty_working_dir(&root).unwrap());
 
-    for path in [home.join(".claude.json"), fixed_empty_dir_path(&root)] {
+    let fixed = fixed_empty_dir_path(&root);
+    let chmod = |path: &Path, args: &[&str]| {
         let status = Command::new("/bin/chmod")
-            .args(["+a", "everyone allow readattr"])
+            .args(args)
             .arg(path)
             .status()
             .unwrap();
         assert!(status.success());
+    };
+    for path in [&home, &fixed] {
+        chmod(path, &["+a", "everyone deny delete"]);
     }
+    assert_eq!(trust_route(&home, &workspace).0, ContextRoute::Workspace);
+    drop(fixed_empty_working_dir(&root).unwrap());
+
+    chmod(
+        &home.join(".claude.json"),
+        &["+a", "everyone allow readattr"],
+    );
+    chmod(&fixed, &["+a#", "1", "everyone allow readattr"]);
     assert_eq!(
         trust_route(&home, &workspace),
         (ContextRoute::EmptyFolder, (0, 0, 1))
@@ -1505,6 +1517,9 @@ fn extended_acls_refuse_trust_files_and_the_fixed_folder() {
         fixed_empty_working_dir(&root),
         Err(FixedEmptyDirRefusal::Unavailable)
     ));
+    for path in [&home, &fixed] {
+        chmod(path, &["-N"]);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

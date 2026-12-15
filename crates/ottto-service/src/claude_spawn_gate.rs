@@ -368,13 +368,23 @@ pub(crate) fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> 
     (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
-/// macOS extended ACLs can grant rights beyond the Unix mode bits.
+/// Refuse macOS access grants beyond the Unix mode bits. Deny entries
+/// cannot grant access, and a home folder can carry a deny-delete entry.
 #[cfg(target_os = "macos")]
-pub(crate) fn no_extended_acl(file: &std::fs::File) -> bool {
+pub(crate) fn acl_grants_no_access(file: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
     unsafe extern "C" {
         fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
         fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            index: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_uint) -> libc::c_int;
     }
     // SAFETY: the descriptor stays open through the call. On Darwin this
     // function queries the extended ACL, returning ENOENT when absent.
@@ -382,13 +392,29 @@ pub(crate) fn no_extended_acl(file: &std::fs::File) -> bool {
     if acl.is_null() {
         return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
     }
+    let mut index = ACL_FIRST_ENTRY;
+    let denies_only = loop {
+        let mut entry = std::ptr::null_mut();
+        // SAFETY: the ACL came from acl_get_fd, is still live, and entry is
+        // writable storage for an ACL entry borrowed from it.
+        if unsafe { acl_get_entry(acl, index, &mut entry) } != 0 {
+            // Darwin signals the end of a valid ACL's entries with EINVAL.
+            break std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        }
+        let mut tag = 0;
+        // SAFETY: the successful call above returned an entry in the live ACL.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            break false;
+        }
+        index = ACL_NEXT_ENTRY;
+    };
     // SAFETY: the non-null ACL is allocated by acl_get_fd and owned here.
     unsafe { acl_free(acl) };
-    false
+    denies_only
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn no_extended_acl(_file: &std::fs::File) -> bool {
+pub(crate) fn acl_grants_no_access(_file: &std::fs::File) -> bool {
     // Linux POSIX ACLs are constrained by the group class mode bits.
     true
 }
@@ -566,7 +592,7 @@ fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefu
         if opened.uid() != unsafe { libc::geteuid() } {
             return Err(FixedEmptyDirRefusal::NotOwned);
         }
-        if !no_extended_acl(&dir) {
+        if !acl_grants_no_access(&dir) {
             return Err(FixedEmptyDirRefusal::Unavailable);
         }
         let empty = |dir: &std::fs::File| match directory_is_empty(dir) {

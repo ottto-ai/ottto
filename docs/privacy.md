@@ -499,8 +499,9 @@ whichever account you gave it under). A file that cannot be read or parsed is
 skipped and grants nothing that pass, and a file is used only when it and the
 folder holding it are yours and writable by no one else (when `~/.claude.json`
 is a link, the folder of the file it points to as well). On macOS the daemon
-skips a trust file when an extended access control list is present or cannot
-be checked on the file or a required containing folder. A workspace you
+skips a trust file when an extended access control list grants access or
+cannot be checked on the file or a required containing folder. Deny-only
+lists are accepted. A workspace you
 trusted there is read inside the workspace with its own settings and hooks, as
 in your own Claude Code sessions there: hook output is part of what a session
 there starts with. Trusted means the folder itself or a folder above it, up to
@@ -533,9 +534,9 @@ load from the workspace. Hooks your organization manages (managed settings, or
 plugins it force-enables) can still run, as in any Claude Code session.
 The daemon leaves any contents that appear in the empty folder in place. If
 the folder is a link, is unavailable, belongs to another user or contains
-any entry, the empty-folder reads of that pass are skipped. On macOS an
-extended access control list or an error checking it also makes the folder
-unavailable. Each pass's diagnostics line records the reason (`probe_folder`).
+any entry, the empty-folder reads of that pass are skipped. On macOS a grant
+in the folder's extended access control list or an error checking the list
+also makes the folder unavailable. Each pass's diagnostics line records the reason (`probe_folder`).
 Uploads mark how they were read (`counter_source`
 `claude_code_context_v1` inside the workspace, `claude_code_context_add_dir_v1`
 from the empty folder). The instruction inventory records a repository-root
