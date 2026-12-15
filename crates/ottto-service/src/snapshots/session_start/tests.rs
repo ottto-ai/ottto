@@ -338,10 +338,12 @@ fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
 }
 
 /// [regress] An image or document in request 1's prompt keeps the split:
-/// the prompt counts its text only and the blocks are counted apart. A
-/// prompt without them sends no count.
+/// the prompt counts its text only and the blocks are counted apart, also
+/// across a checkpoint (the opening-settings fact). A prompt without them
+/// sends no count.
 #[test]
 fn request_one_media_blocks_keep_the_split() {
+    use crate::durable_tail_codec::{Dec, Durable, Enc};
     let start = |media: Option<&str>| {
         let mut state = SessionStartState::default();
         let mut content = vec![json!({"type":"text", "text":"look"})];
@@ -354,7 +356,18 @@ fn request_one_media_blocks_keep_the_split() {
         ] {
             state.observe_claude_line(&line, 0, None);
         }
-        state
+        let body = Enc::count_write(1 << 20, |e| state.put(e)).unwrap();
+        let fact = Enc::count_write(1 << 20, |e| state.put_opening_fact(e)).unwrap();
+        let mut restored = SessionStartState::take(&mut Dec::new(&body)).unwrap();
+        let mut d = Dec::new(&fact);
+        restored
+            .take_opening_fact(&mut d, state.has_mcp_schemas())
+            .unwrap();
+        if state.has_start_media_blocks() {
+            restored.take_start_media_blocks(&mut d).unwrap();
+        }
+        d.finish().unwrap();
+        restored
             .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
             .expect("measured")
     };

@@ -93,8 +93,7 @@ enum Part {
     Other,
 }
 const PARTS: usize = 11;
-/// The slot after the parts: image and document items whose size is unknown.
-/// Per blob, then request 1's total in the state (`start_prompt_media_blocks`).
+/// Blob-only count of image and document items whose size is unknown.
 const BLOB_OPAQUE: usize = PARTS;
 
 impl Part {
@@ -554,8 +553,7 @@ pub(in crate::snapshots) struct SessionStartState {
     response_tool_calls: [u64; 2],
     /// Client-recorded truncations by the request they arrive in (2, 3).
     truncated_outputs: [u64; 2],
-    /// Request 1's parts, then its image and document count (`BLOB_OPAQUE`).
-    parts: [u64; PARTS + 1],
+    parts: [u64; PARTS],
     parts_closed: bool,
     parts_unmeasurable: bool,
     codex_tools_logged: bool,
@@ -565,6 +563,10 @@ pub(in crate::snapshots) struct SessionStartState {
     /// staged with `claude_shape`, kept only once request 1 is measured.
     /// Stored in the opening-settings fact, never in the head.
     mcp_schemas: Option<u64>,
+    /// Image and document blocks in request 1's blobs, kept only once
+    /// request 1 is measured (`start_prompt_media_blocks`). Stored in the
+    /// opening-settings fact when above 0, never in the head.
+    start_media_blocks: u64,
     claude_blobs: BTreeMap<ClaudeRequestKey, ClaudeBlob>,
     memory_units: Option<u64>,
     instruction_load_cut: Option<bool>,
@@ -644,7 +646,7 @@ crate::durable_tail_codec::durable_struct!(OpeningFileState {
     N client_loaded: [bool; 2],
     N truncated: [bool; 2],
 });
-crate::heap_layout_bound::fields!(SessionStartState; client_version, user_turns, inherited_prefix, frozen, requests, codex_requests, response_tool_calls, truncated_outputs, parts, parts_closed, parts_unmeasurable, codex_tools_logged, config_digest, claude_shape, mcp_schemas, claude_blobs, memory_units, instruction_load_cut, instructions, instructions_capped, codex_prelude, mcp_roster, codex_sealed_start, codex_tokens, calls, last_codex_call, files, files_untracked, held_bytes, shell_moved, collapsed_requests);
+crate::heap_layout_bound::fields!(SessionStartState; client_version, user_turns, inherited_prefix, frozen, requests, codex_requests, response_tool_calls, truncated_outputs, parts, parts_closed, parts_unmeasurable, codex_tools_logged, config_digest, claude_shape, mcp_schemas, start_media_blocks, claude_blobs, memory_units, instruction_load_cut, instructions, instructions_capped, codex_prelude, mcp_roster, codex_sealed_start, codex_tokens, calls, last_codex_call, files, files_untracked, held_bytes, shell_moved, collapsed_requests);
 crate::durable_tail_codec::durable_struct!(SessionStartState {
     U client_version: Option<String>,
     N user_turns: u8,
@@ -654,7 +656,7 @@ crate::durable_tail_codec::durable_struct!(SessionStartState {
     N codex_requests: u8,
     N response_tool_calls: [u64; 2],
     N truncated_outputs: [u64; 2],
-    G parts: [u64; PARTS + 1],
+    G parts: [u64; PARTS],
     N parts_closed: bool,
     N parts_unmeasurable: bool,
     N codex_tools_logged: bool,
@@ -662,6 +664,8 @@ crate::durable_tail_codec::durable_struct!(SessionStartState {
     D claude_shape: Option<(ClaudeRequestKey, u64, u64)>,
     // Stored in the opening-settings fact (v2), so no head byte changes.
     I mcp_schemas: Option<u64>,
+    // Stored in the opening-settings fact (v3) when above 0.
+    I start_media_blocks: u64,
     D claude_blobs: BTreeMap<ClaudeRequestKey, ClaudeBlob>,
     N memory_units: Option<u64>,
     N instruction_load_cut: Option<bool>,
@@ -754,6 +758,13 @@ impl SessionStartState {
         self.mcp_schemas.is_some()
     }
 
+    /// Whether the opening-settings fact also appends request 1's image and
+    /// document count (its v3: v2 followed by the count). Only a measured
+    /// request 1 keeps a count, and it always has the MCP schema count.
+    pub(in crate::snapshots) fn has_start_media_blocks(&self) -> bool {
+        self.start_media_blocks > 0
+    }
+
     /// The opening-settings session fact: that content, beside the
     /// record body that keeps its keys (blob and call ids, in key order),
     /// then the MCP schema count when there is one.
@@ -781,6 +792,9 @@ impl SessionStartState {
         }
         if let Some(chars) = self.mcp_schemas {
             chars.put(e)?;
+        }
+        if self.has_start_media_blocks() {
+            self.start_media_blocks.put(e)?;
         }
         Ok(())
     }
@@ -962,6 +976,21 @@ impl SessionStartState {
         } else {
             None
         };
+        Ok(())
+    }
+
+    /// The image and document count a v3 opening-settings fact appends
+    /// after the MCP schema count. A stored 0 is corrupt: it is never written.
+    pub(in crate::snapshots) fn take_start_media_blocks(
+        &mut self,
+        d: &mut crate::durable_tail_codec::Dec<'_>,
+    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
+        use crate::durable_tail_codec::{Corrupt, Durable};
+        let blocks = u64::take(d)?;
+        if blocks == 0 || self.mcp_schemas.is_none() {
+            return Err(Corrupt);
+        }
+        self.start_media_blocks = blocks;
         Ok(())
     }
 
@@ -1276,6 +1305,7 @@ impl SessionStartState {
         }
         self.parts[Part::System as usize] += system;
         self.parts[Part::Tools as usize] += tools;
+        let mut media_blocks = 0;
         for hash in tail {
             match hash
                 .as_str()
@@ -1283,9 +1313,10 @@ impl SessionStartState {
             {
                 // An image or document adds no chars, only its count.
                 Some(blob) if !blob.unmeasurable => {
-                    for (total, part) in self.parts.iter_mut().zip(&blob.parts) {
+                    for (total, part) in self.parts.iter_mut().zip(&blob.parts[..PARTS]) {
                         *total += part;
                     }
+                    media_blocks += blob.parts[BLOB_OPAQUE];
                     if let Some(digest) = blob.config_digest {
                         fold_digest(&mut self.config_digest, &digest.to_bytes());
                     }
@@ -1297,6 +1328,9 @@ impl SessionStartState {
             }
         }
         self.mcp_schemas = mcp_schemas.filter(|_| !self.parts_unmeasurable);
+        if self.mcp_schemas.is_some() {
+            self.start_media_blocks = media_blocks;
+        }
         shape_proven
     }
 
@@ -1973,13 +2007,10 @@ impl SessionStartState {
     ) -> Option<SnapshotSessionStart> {
         let mcp_full_tokens_bindable = matches!(self.mcp_roster_fact(), McpRosterFact::V3(_));
         let matching_incomplete = self.file_matching_incomplete();
-        let (parts, media_blocks) = if method == CODEX_PARTS_METHOD {
-            (self.codex_parts(), 0)
-        } else if self.parts_closed && !self.parts_unmeasurable {
-            let parts: [u64; PARTS] = std::array::from_fn(|part| self.parts[part]);
-            (Some(parts), self.parts[BLOB_OPAQUE])
+        let parts = if method == CODEX_PARTS_METHOD {
+            self.codex_parts()
         } else {
-            (None, 0)
+            (self.parts_closed && !self.parts_unmeasurable).then_some(self.parts)
         };
         let mut start = SnapshotSessionStart {
             client_version: self.client_version,
@@ -2133,7 +2164,9 @@ impl SessionStartState {
             start.start_chars_hooks_env = Some(hooks_env);
             start.start_chars_prompt = Some(prompt);
             start.start_chars_other = Some(other);
-            start.start_prompt_media_blocks = (media_blocks > 0).then_some(media_blocks);
+            if method != CODEX_PARTS_METHOD && self.has_start_media_blocks() {
+                start.start_prompt_media_blocks = Some(self.start_media_blocks);
+            }
         }
         if let (Some(salt), Some(digest)) = (device_salt, self.config_digest) {
             let mut material = b"config:".to_vec();

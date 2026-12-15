@@ -31,9 +31,14 @@ fn round_trip(state: &SessionStartState) -> SessionStartState {
     assert!(!restored.has_mcp_roster());
     if state.has_opening_fact() {
         let settings = Enc::count_write(usize::MAX, |e| state.put_opening_fact(e)).unwrap();
+        let mut decoder = Dec::new(&settings);
         restored
-            .take_opening_fact(&mut Dec::new(&settings), state.has_mcp_schemas())
+            .take_opening_fact(&mut decoder, state.has_mcp_schemas())
             .unwrap();
+        if state.has_start_media_blocks() {
+            restored.take_start_media_blocks(&mut decoder).unwrap();
+        }
+        decoder.finish().unwrap();
     }
     if state.has_codex_prelude() {
         let bytes = Enc::count_write(usize::MAX, |e| state.put_codex_prelude_fact(e)).unwrap();
