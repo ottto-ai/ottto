@@ -70,6 +70,24 @@ fn codex_otel_preview_shows_allowlisted_safe_settings() {
 }
 
 #[test]
+fn codex_otel_preview_redacts_endpoints_inside_arrays_of_tables() {
+    let endpoint = "https://collector.example:4318/v1";
+    let padded = format!(
+        "[[otel.exporter]] # {}\n[otel.exporter.\"otlp-http\"]",
+        "x".repeat(240)
+    );
+    for headers in [
+        "[[otel.exporter.\"otlp-http\"]]",
+        "[[otel.exporter]]\n[otel.exporter.\"otlp-http\"]",
+        "[[otel.\"export\\u0065r\"]]\n[profile]\n[otel.exporter.\"otlp-http\"]",
+        padded.as_str(),
+    ] {
+        let body = format!("{headers}\nendpoint = \"{endpoint}\"\n");
+        assert_eq!(codex_preview(&body).last().unwrap(), "endpoint = …redacted…");
+    }
+}
+
+#[test]
 fn codex_otel_preview_redacts_values_of_unlisted_keys() {
     let inline_key = short_secret("inl");
     let tenant = short_secret("ten");
@@ -163,22 +181,17 @@ fn codex_otel_preview_masks_multiline_values_whole() {
 }
 
 #[test]
-fn codex_otel_preview_endpoint_drops_userinfo_query_and_fragment() {
+fn codex_otel_preview_endpoint_masks_userinfo_and_drops_query_and_fragment() {
     let password = short_secret("pw");
     let signature = short_secret("sig");
     let long_label = "l".repeat(40);
     let endpoints = [
-        (
-            format!("https://alice:{password}@c.example/v1"),
-            Some("https://c.example/…".to_string()),
-        ),
-        // The authority ends at the first `/`, `?` or `#`: what is left of
-        // it is not a host, so the whole value is hidden.
+        (format!("https://alice:{password}@c.example/v1"), None),
         (format!("https://alice:a/{password}@c.example/v1"), None),
         (format!("https://alice:a?{password}@c.example"), None),
         (format!("https://alice:a#{password}@c.example:4318"), None),
         (format!("https://alice:{password}"), None),
-        // An `@` after the authority is never userinfo.
+        // Query text is discarded when the authority is unambiguous.
         (
             format!("https://c.example/v1?token=team@{signature}"),
             Some("https://c.example/…".to_string()),
@@ -249,6 +262,23 @@ fn codex_otel_preview_endpoint_drops_userinfo_query_and_fragment() {
     assert_eq!(escaped[1], "endpoint = …redacted…");
     assert_hidden(&literal, &[&password]);
     assert_hidden(&escaped, &[&password]);
+}
+
+#[test]
+fn previews_mask_endpoints_with_ambiguous_userinfo() {
+    for delimiter in ['/', '?', '#'] {
+        let endpoint = format!("https://ops.example:41728{delimiter}rest@collector.example/v1");
+        let codex = codex_preview(&format!(
+            "[otel.exporter.\"otlp-http\"]\nendpoint = \"{endpoint}\"\n"
+        ));
+        assert_eq!(codex[1], "endpoint = …redacted…", "{delimiter}");
+        let claude = claude_preview(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &endpoint)]);
+        assert_eq!(
+            claude,
+            vec!["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = …redacted…"],
+            "{delimiter}"
+        );
+    }
 }
 
 #[test]
@@ -398,7 +428,7 @@ fn claude_preview_redacts_user_values_outside_the_allowlist() {
         vec![
             "CLAUDE_CODE_ENABLE_TELEMETRY = \"1\"",
             "OTEL_EXPORTER_OTLP_PROTOCOL = …redacted…",
-            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = \"https://c.example:4318/…\"",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = …redacted…",
             "OTEL_EXPORTER_OTLP_HEADERS = …redacted…",
             "OTEL_RESOURCE_ATTRIBUTES = …redacted…",
         ]
@@ -439,7 +469,7 @@ fn codex_fence_shows_only_ottto_lines_in_full() {
             "[otel.exporter.\"otlp-http\".headers]",
             "\"…redacted…\" = …redacted…",
             "[otel.trace_exporter.\"otlp-http\"]",
-            "endpoint = \"https://c.example/…\"",
+            "endpoint = …redacted…",
             "# ottto:end",
         ]
     );
@@ -546,6 +576,72 @@ fn codex_fence_markers_inside_a_multiline_string_are_not_a_fence() {
     ));
     assert_hidden(&lines, &[&secret]);
     assert_eq!(lines, vec!["[otel]", "log_user_prompt = true"]);
+}
+
+#[test]
+fn codex_fence_needs_a_real_closing_marker() {
+    let body = concat!(
+        "# ottto:start\n",
+        "note = \"\"\"\n",
+        "# ottto:end\n",
+        "\"\"\"\n",
+        "[otel]\n",
+        "log_user_prompt = true\n",
+    );
+    assert_eq!(codex_preview(body), vec!["[otel]", "log_user_prompt = true"]);
+}
+
+#[test]
+fn codex_fence_ignores_quoted_markers_when_a_real_pair_exists() {
+    let body = concat!(
+        "# ottto:start\n",
+        "note = '''\n",
+        "# ottto:start\n",
+        "# ottto:end\n",
+        "'''\n",
+        "otel.log_user_prompt = false\n",
+        "# ottto:end\n",
+        "[otel]\n",
+        "log_user_prompt = true\n",
+    );
+    assert_eq!(
+        codex_preview(body),
+        vec![
+            "# ottto:start",
+            "\"…redacted…\" = …redacted…",
+            "…redacted…",
+            "…redacted…",
+            "…redacted…",
+            "otel.log_user_prompt = false",
+            "# ottto:end",
+        ]
+    );
+}
+
+#[test]
+fn preview_generated_endpoint_exemptions_require_canonical_tcp_ports() {
+    for port in ["99999", "04319", "0"] {
+        let endpoint = format!("http://127.0.0.1:{port}/v1/logs");
+        let claude = claude_preview(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &endpoint)]);
+        assert_eq!(
+            claude,
+            vec![format!(
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = \"http://127.0.0.1:{port}/…\""
+            )]
+        );
+        let codex = codex_preview(&format!(
+            "# ottto:start\notel.exporter.\"otlp-http\" = {{ endpoint = \"{endpoint}\", protocol = \"binary\", headers = {{ \"X-Ottto-Local-Relay\" = \"codex\" }} }}\n# ottto:end\n"
+        ));
+        assert_eq!(
+            codex,
+            vec![
+                "# ottto:start",
+                "otel.exporter.\"otlp-http\" = …redacted…",
+                "# ottto:end",
+            ],
+            "{port}"
+        );
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! managed config for local control.
 
+use crate::agent_configs::fence::{FENCE_END, FENCE_START};
 use crate::control::approved_managed_claude_relay_endpoint;
 use crate::control::codex_toml;
 use crate::control::current_rfc3339;
@@ -54,6 +55,8 @@ use crate::control::UninstallExecutionResult;
 use crate::control::MAX_CONFIG_BACKUPS_PER_SOURCE;
 use crate::control::OTTTO_CONFIG_BACKUP_RETENTION_ENV;
 use crate::control::UNIX_EPOCH;
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 pub(super) fn apply_telemetry_config(
     daemon: &LocalDaemon,
@@ -1689,8 +1692,6 @@ pub(super) fn claude_managed_config_preview(body: Option<&str>) -> Option<serde_
 const OTTTO_CLAUDE_RESOURCE_ATTRIBUTES_PREFIX: &str =
     "service.name=claude-code,ottto.source=claude_code,ottto.machine_id=";
 
-use crate::agent_configs::fence::{FENCE_END, FENCE_START};
-
 const PREVIEW_REDACTED: &str = "…redacted…";
 
 const PREVIEW_TRUNCATED: &str = "…truncated…";
@@ -1743,11 +1744,15 @@ fn is_ottto_claude_endpoint(key: &str, value: &str) -> bool {
     value
         .strip_prefix("http://127.0.0.1:")
         .and_then(|rest| rest.strip_suffix(signal))
-        .is_some_and(is_port_number)
+        .is_some_and(is_generated_relay_port)
 }
 
 fn is_port_number(port: &str) -> bool {
     !port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_generated_relay_port(port: &str) -> bool {
+    !port.starts_with('0') && is_port_number(port) && port.parse::<u16>().is_ok()
 }
 
 fn cap_preview_line(line: String) -> String {
@@ -1779,13 +1784,8 @@ fn is_known_claude_setting_value(setting: &str, value: &str) -> bool {
     }
 }
 
-/// `scheme://host[:port]` of an endpoint, followed by `/…` when a path,
-/// query or fragment was present (never shown). Only `http`, `https`,
-/// `grpc` and `grpcs`, and only values made of plain URL characters (no
-/// backslash, whitespace, control or non-ASCII characters). The authority
-/// ends at the first `/`, `?` or `#`, so an `@` after it is never read as
-/// userinfo; userinfo inside it is dropped. `None` (redact the whole value)
-/// for anything else.
+/// `scheme://host[:port]` of an endpoint with an unambiguous authority.
+/// A bare `/` is kept. Other paths, queries and fragments render as `/…`.
 fn preview_endpoint(value: &str) -> Option<String> {
     if !value.bytes().all(is_plain_url_byte) {
         return None;
@@ -1794,11 +1794,19 @@ fn preview_endpoint(value: &str) -> Option<String> {
     if !matches!(scheme, "http" | "https" | "grpc" | "grpcs") {
         return None;
     }
+    let before_query_or_fragment = rest.split(['?', '#']).next()?;
     let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host_port = preview_authority(host_port)?;
+    // A delimiter in a password can make a dotted username and the start
+    // of the password look like a host and port.
+    if before_query_or_fragment.contains('@')
+        || (tail.contains('@')
+            && authority
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| is_port_number(port)))
+    {
+        return None;
+    }
+    let host_port = preview_authority(authority)?;
     let tail = match tail {
         "" => "",
         "/" => "/",
@@ -1901,7 +1909,7 @@ pub(super) fn codex_managed_config_preview(body: Option<&str>) -> Option<serde_j
     {
         return Some(preview);
     }
-    let lines = codex_preview_lines(body, false);
+    let lines = codex_preview_lines(body, None);
     if lines.is_empty() {
         return None;
     }
@@ -1944,31 +1952,32 @@ fn codex_otel_setting(path: &[&str]) -> Option<CodexOtelSetting> {
 /// `[otel]`/`[otel.*]` tables and root `otel.*` keys; fenced, every line
 /// between the markers. Table headers are kept, comments dropped, known
 /// `otel` key names shown and other names masked, and values redacted
-/// unless the exact key path is a safe setting with a supported value.
+/// unless the exact scalar key path is a safe setting with a supported value.
 /// Inside the fence, Ottto's exact generated lines keep their existing
 /// rendering. Continuation lines of multi-line strings, arrays and inline
 /// tables are redacted whole. Key-value lines outside the shown region are
 /// only lexed; table headers there (up to 240 bytes) are parsed to track the
 /// current table. Shown lines stop at the preview's own line and byte budget,
 /// checked before a line is parsed.
-fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
+fn codex_preview_lines(body: &str, fence: Option<(usize, usize)>) -> Vec<String> {
     let budget = MANAGED_CONFIG_PREVIEW_MAX_LINES * MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH;
     let mut lines: Vec<String> = Vec::new();
     let mut carry = TomlCarry::default();
     // Some(path) once a table header was seen; None at the root table.
     let mut table: Option<Vec<TomlKeySegment<'_>>> = None;
+    let mut array_paths = HashSet::new();
+    let mut in_array = false;
+    let mut array_ancestry_unknown = false;
     let mut emitting_continuation = false;
     let mut region_bytes = 0usize;
-    let mut in_fence = false;
-    for line in body.lines() {
+    for (index, line) in body.lines().enumerate() {
         let continuation = carry != TomlCarry::default();
         let trimmed = line.trim();
         let in_otel = table.as_deref().is_some_and(is_otel_path);
-        let region = if fenced {
-            in_fence
-        } else {
-            in_otel || (table.is_none() && is_root_otel_candidate(line))
-        };
+        let region = fence.map_or_else(
+            || in_otel || (table.is_none() && is_root_otel_candidate(line)),
+            |(start, end)| start < index && index <= end,
+        );
         let counted = if continuation {
             emitting_continuation
         } else {
@@ -1980,6 +1989,14 @@ fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
                 lines.push(PREVIEW_TRUNCATED.to_string());
                 break;
             }
+        }
+        if let Some((start, end)) = fence
+            && (index == start || index == end)
+        {
+            if !push_preview_line(&mut lines, trimmed.to_string()) || index == end {
+                break;
+            }
+            continue;
         }
         if continuation {
             carry = scan_toml_value(line, carry);
@@ -1995,16 +2012,6 @@ fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
             }
             continue;
         }
-        if fenced && (trimmed == FENCE_START || trimmed == FENCE_END) {
-            let start = trimmed == FENCE_START;
-            if start != in_fence {
-                in_fence = start;
-                if !push_preview_line(&mut lines, trimmed.to_string()) || !start {
-                    break;
-                }
-            }
-            continue;
-        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -2014,15 +2021,23 @@ fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
                 .flatten();
             match header {
                 Some((path, array)) => {
-                    let show = if fenced {
-                        in_fence
-                    } else {
-                        is_otel_path(&path)
-                    };
+                    let show = fence.map_or_else(|| is_otel_path(&path), |_| region);
                     let text = show.then(|| {
                         let (open, close) = if array { ("[[", "]]") } else { ("[", "]") };
                         format!("{open}{}{close}", render_toml_key_path(&path))
                     });
+                    // Table headers are absolute. A later table can belong
+                    // to an earlier array even after intervening siblings.
+                    if let Some(names) = toml_table_names(&path) {
+                        in_array = array
+                            || (1..=names.len()).any(|len| array_paths.contains(&names[..len]));
+                        if array {
+                            array_paths.insert(names);
+                        }
+                    } else {
+                        in_array = true;
+                        array_ancestry_unknown |= array;
+                    }
                     table = Some(path);
                     if let Some(text) = text
                         && !push_preview_line(&mut lines, text)
@@ -2035,8 +2050,13 @@ fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
                     break;
                 }
                 // Unreadable header outside the shown region: the lines that
-                // follow are not attributed to otel.
-                None => table = Some(Vec::new()),
+                // follow are not attributed to otel. An unreadable array
+                // header could also be an ancestor of a later table.
+                None => {
+                    array_ancestry_unknown |= trimmed.starts_with("[[");
+                    table = Some(Vec::new());
+                    in_array = true;
+                }
             }
             continue;
         }
@@ -2062,19 +2082,19 @@ fn codex_preview_lines(body: &str, fenced: bool) -> Vec<String> {
             break;
         }
         carry = next;
-        if !fenced && table.is_none() && !is_otel_path(&key_path) {
+        if fence.is_none() && table.is_none() && !is_otel_path(&key_path) {
             emitting_continuation = false;
             continue;
         }
         emitting_continuation = true;
-        let complete = carry == TomlCarry::default();
-        let text = if fenced && complete && is_ottto_generated_codex_line(line) {
+        let scalar = carry == TomlCarry::default() && !in_array && !array_ancestry_unknown;
+        let text = if fence.is_some() && scalar && is_ottto_generated_codex_line(line) {
             // Ottto's own line, verified against the generated text.
             redact_managed_config_line(line)
         } else {
             let full_path: Vec<&TomlKeySegment<'_>> =
                 table.iter().flatten().chain(&key_path).collect();
-            let shown = if complete && !full_path.iter().any(|segment| segment.escaped) {
+            let shown = if scalar && !full_path.iter().any(|segment| segment.escaped) {
                 let names: Vec<&str> = full_path.iter().map(|segment| segment.text).collect();
                 codex_otel_setting(&names).and_then(|setting| {
                     codex_preview_value(setting, value_text[..value_end].trim())
@@ -2133,7 +2153,7 @@ fn is_ottto_generated_codex_line(line: &str) -> bool {
         .split_once("\"http://127.0.0.1:")
         .and_then(|(_, rest)| rest.split_once('/'))
         .map(|(port, _)| port)
-        .filter(|port| is_port_number(port))
+        .filter(|port| is_generated_relay_port(port))
         .unwrap_or("1");
     ottto_codex_relay_lines(&format!("http://127.0.0.1:{port}"))
         .iter()
@@ -2232,6 +2252,20 @@ struct TomlKeySegment<'a> {
     raw: &'a str,
     text: &'a str,
     escaped: bool,
+}
+
+/// Compare table paths by TOML key identity, including escaped aliases.
+fn toml_table_names<'a>(path: &[TomlKeySegment<'a>]) -> Option<Vec<Cow<'a, str>>> {
+    path.iter()
+        .map(|segment| {
+            if segment.escaped {
+                let key = segment.raw.parse::<toml_edit::Key>().ok()?;
+                Some(Cow::Owned(key.get().to_owned()))
+            } else {
+                Some(Cow::Borrowed(segment.text))
+            }
+        })
+        .collect()
 }
 
 /// Parse a TOML key path (`a."b".'c'`) up to the unquoted `terminator`.
@@ -2408,38 +2442,38 @@ pub(super) fn managed_config_preview(
     body: Option<&str>,
 ) -> Option<serde_json::Value> {
     let body = body?;
-    if !has_complete_fence(body) {
-        return None;
-    }
+    let fence = complete_preview_fence(body)?;
     Some(json!({
         "path": path_label,
         "exists": true,
         "captured_at": current_rfc3339(),
-        "lines": codex_preview_lines(body, true),
+        "lines": codex_preview_lines(body, Some(fence)),
     }))
 }
 
-/// Exactly one complete `# ottto:start` / `# ottto:end` pair, the same rule
-/// as `extract_fence_lines`, without copying the fenced lines.
-fn has_complete_fence(body: &str) -> bool {
-    let mut inside = false;
-    let mut found = false;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed == FENCE_START {
-            if found || inside {
-                return false;
+/// Line indices of exactly one complete fence outside TOML continuations.
+/// Rendering uses these same indices as its boundaries.
+fn complete_preview_fence(body: &str) -> Option<(usize, usize)> {
+    let mut start = None;
+    let mut end = None;
+    let mut carry = TomlCarry::default();
+    for (index, line) in body.lines().enumerate() {
+        match (carry == TomlCarry::default(), line.trim()) {
+            (true, FENCE_START) if start.is_none() => start = Some(index),
+            (true, FENCE_END) if end.is_none() => {
+                start?;
+                end = Some(index);
             }
-            inside = true;
-        } else if trimmed == FENCE_END {
-            if !inside {
-                return false;
+            (true, FENCE_START | FENCE_END) => return None,
+            _ => {
+                carry = scan_toml_value(line, carry);
+                if carry.broken {
+                    carry = TomlCarry::default();
+                }
             }
-            inside = false;
-            found = true;
         }
     }
-    found && !inside
+    Some((start?, end?))
 }
 
 pub(super) fn read_optional_to_string(path: &PathBuf) -> Option<String> {
