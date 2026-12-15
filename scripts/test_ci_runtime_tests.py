@@ -162,6 +162,83 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.coverage.CoverageError, 'libtest reported'):
             runner.coverage.test_ids(rows[0:1] + rows[2:], 'runtime', listing=False)
 
+    def test_receipt_counts_inherited_fixture_successes_once(self):
+        for binary, fixture, child_count in (
+            ('ottto_core', 'claude_config_slots::tests::multiprocess_settings_child', 9),
+            ('ottto_service', 'agent_status::tests::claude_collection_attempt_lock_child', 2),
+        ):
+            with self.subTest(binary=binary):
+                marker = f'     Running unittests src/lib.rs (target/debug/deps/{binary}-1234abcd)'
+                success = f'test {fixture} ... ok'
+                child_summary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out'
+                parent_summary = 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+                rows = [
+                    marker, 'running 3 tests', success, 'running 1 test', 'running 1 test',
+                    success, child_summary, 'test tests::unrelated ... ok',
+                    *([success, child_summary] * (child_count - 1)),
+                    'test tests::multiprocess_parent ... ok', parent_summary,
+                ]
+                executed, ignored = runner.coverage.test_ids(rows, 'runtime', listing=False)
+                prefix = f'runtime/{binary} src/lib.rs\t'
+                self.assertEqual(executed, {prefix + name for name in
+                                            (fixture, 'tests::unrelated', 'tests::multiprocess_parent')})
+                self.assertEqual(ignored, set())
+
+                with self.assertRaisesRegex(runner.coverage.CoverageError, 'libtest reported'):
+                    runner.coverage.test_ids(
+                        [row for row in rows if 'tests::unrelated' not in row], 'runtime', listing=False
+                    )
+                for duplicate in (f'test {fixture} ... FAILED', f'test {fixture} ... ignored',
+                                  'test tests::unrelated ... ok'):
+                    with self.subTest(duplicate=duplicate), self.assertRaisesRegex(
+                        runner.coverage.CoverageError, 'duplicate executed ID'
+                    ):
+                        runner.coverage.test_ids([*rows[:-1], duplicate, parent_summary], 'runtime', listing=False)
+
+                with self.assertRaisesRegex(runner.coverage.CoverageError, 'duplicate executed ID'):
+                    runner.coverage.test_ids(
+                        [*rows, marker, 'running 1 test', success, child_summary], 'runtime', listing=False
+                    )
+
+    def test_binary_log_supplies_top_level_ids_when_diagnostics_split_console_results(self):
+        directory = self.root / 'main'
+        executable = 'target/debug/deps/ottto_core-1234abcd'
+        binary = Path(executable).name
+        runner.coverage.binary_log_config(directory, {binary: ['--lib']})
+        path = directory / f'{binary}.log'
+        with mock.patch.object(runner.coverage.os, 'execv') as execute:
+            runner.coverage.exec_test_binary(directory, executable, ['--exact', 'case'])
+            execute.assert_called_once_with(executable, [executable, '--exact', 'case', '--logfile', str(path)])
+            with self.assertRaises(FileExistsError):
+                runner.coverage.exec_test_binary(directory, executable, ['--exact', 'case'])
+
+        fixture = 'claude_config_slots::tests::multiprocess_settings_child'
+        path.write_text(f'ok {fixture}\nok case\nignored: helper ignored_case\n')
+        rows = [
+            f'     Running unittests src/lib.rs ({executable})',
+            'running 3 tests',
+            'running 1 test',
+            f'test {fixture} ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out',
+            f'test {fixture} ... ok',
+            'test case ... ottto-service: local_resources diagnostic',
+            'ok',
+            'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out',
+            '   Doc-tests ottto_core',
+            'test src/lib.rs - example (line 7) ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+        ]
+        executed, ignored = runner.coverage.test_ids(rows, 'runtime', listing=False, binary_logs=directory)
+        self.assertEqual(executed, {
+            f'runtime/ottto_core src/lib.rs\t{fixture}',
+            'runtime/ottto_core src/lib.rs\tcase',
+            'runtime/doc ottto_core\tsrc/lib.rs - example (line 7)',
+        })
+        self.assertEqual(ignored, {'runtime/ottto_core src/lib.rs\tignored_case'})
+        path.write_text(f'ok {fixture}\nok {fixture}\nignored: helper ignored_case\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'duplicate executed ID'):
+            runner.coverage.test_ids(rows, 'runtime', listing=False, binary_logs=directory)
+
     def test_receipts_detect_lost_native_coverage_and_bind_comparison_to_sha(self):
         mac, ubuntu, full = (self.root / lane for lane in ('mac', 'ubuntu', 'full'))
         native = 'runtime/service src/lib.rs\tnative'
@@ -561,6 +638,24 @@ class RetryTests(unittest.TestCase):
         self.assertTrue(runner.never_retry('snapshots::sampled_scan::codex_cursor::tests::x', set(), real))
         self.assertTrue(runner.never_retry('snapshot_sync::stale_owed::tests::x', set(), real))
 
+    def test_retry_uses_final_target_summaries_when_diagnostics_split_the_test_line(self):
+        marker = '     Running unittests src/lib.rs (target/debug/deps/ottto_service-89abcdef)'
+        passed = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5559 filtered out'
+        no_match = 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5560 filtered out'
+        output = [
+            '     Running unittests src/lib.rs (target/debug/deps/ottto_core-0123abcd)',
+            no_match,
+            marker,
+            'test otlp_relay::tests::supervisor_rebinds_a_drained_listener_on_the_same_port ... relay stopped',
+            'local OTLP relay listening again',
+            'ok',
+            passed,
+        ]
+        self.assertTrue(runner.exact_retry_passed(output))
+        self.assertFalse(runner.exact_retry_passed([*output, marker, passed]))
+        self.assertFalse(runner.exact_retry_passed([*output, no_match]))
+        self.assertFalse(runner.exact_retry_passed(output[:-1]))
+
     def test_retry_passes_kills_on_timeout_and_reports(self):
         lock = threading.Lock()
 
@@ -573,7 +668,12 @@ class RetryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, \
                 contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
-            passed = runner.retry_alone(fake_cargo(tmp, 'print("test a::b ... ok")'), 'a::b', ['--lib'], 30, lock)
+            successful_output = (
+                '     Running unittests src/lib.rs (target/debug/deps/ottto_service-89abcdef)\n'
+                'test a::b ... ok\n'
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out'
+            )
+            passed = runner.retry_alone(fake_cargo(tmp, f'print({successful_output!r})'), 'a::b', ['--lib'], 30, lock)
             failed = runner.retry_alone(fake_cargo(tmp, 'print("test a::b ... FAILED"); raise SystemExit(101)'),
                                         'a::b', ['--lib'], 30, lock)
             started = time.monotonic()

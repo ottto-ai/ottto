@@ -19,9 +19,16 @@ import rust_source_tree as rust
 RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+) \(([^\r\n]+)\)$")
 DOC_TESTS = re.compile(r"^\s*Doc-tests (\S+)$")
 RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:,.*)?$")
+LOG_RESULT = re.compile(r"^(ok|failed|ignored)(?:[ :].*)? (\S+)$")
 MANIFEST = Path(__file__).with_name("ci_macos_runtime_tests.txt")
 EXCLUSIONS = Path(__file__).with_name("ci_macos_runtime_exclusions.txt")
 CONNECTORS = ["--manifest-path", "crates/Cargo.toml", "--workspace"]
+# These test functions also run as subprocess fixtures with inherited stdout.
+# Only repeated successes within one invocation of their owning target count once.
+SUBPROCESS_FIXTURES = {
+    "runtime/ottto_core src/lib.rs\tclaude_config_slots::tests::multiprocess_settings_child",
+    "runtime/ottto_service src/lib.rs\tagent_status::tests::claude_collection_attempt_lock_child",
+}
 
 
 class CoverageError(ValueError):
@@ -39,19 +46,65 @@ def test_target(line: str) -> str | None:
     return None
 
 
-def test_ids(lines, workspace: str, *, listing: bool) -> tuple[set[str], set[str]]:
-    """Read one Cargo stream. IDs include workspace, target and the libtest name."""
+def binary_log_config(directory: Path, binaries: dict[str, list[str]]) -> list[str]:
+    """Have Cargo's runner give each workspace test binary its own libtest log."""
+    directory.mkdir()
+    (directory / "binaries.json").write_text(json.dumps(sorted(binaries)), encoding="utf-8")
+    runner = [sys.executable, str(Path(__file__).resolve()), "log-test-binary", str(directory)]
+    return ["--config", "target.'cfg(all())'.runner=" + json.dumps(runner, ensure_ascii=False)]
+
+
+def exec_test_binary(directory: Path, executable: str, args: list[str]) -> None:
+    binary = Path(executable).name
+    if binary in json.loads((directory / "binaries.json").read_text(encoding="utf-8")):
+        path = directory / f"{binary}.log"
+        # libtest truncates --logfile on startup. Reserve it so a second
+        # invocation cannot overwrite the first execution's evidence.
+        with path.open("x"):
+            pass
+        args = [*args, "--logfile", str(path)]
+    # Rustdoc may invoke a runner for an executable outside the workspace list.
+    os.execv(executable, [executable, *args])
+
+
+def test_ids(lines, workspace: str, *, listing: bool, binary_logs: Path | None = None) -> tuple[set[str], set[str]]:
+    """Read target-scoped IDs from libtest logs, or from Cargo's console stream."""
     executed, ignored = set(), set()
     target = None
+    binary = None
     counts: Counter[str] = Counter()
+    successful = set()
+    consumed_logs = set()
     summary = None
     failure_output = False
+
+    def record(name, status, *, console=False):
+        test_id = f"{workspace}/{target}\t{name}"
+        if console and status == "ok" and test_id in SUBPROCESS_FIXTURES and test_id in successful:
+            return
+        if test_id in executed or test_id in ignored:
+            raise CoverageError(f"duplicate executed ID: {test_id}")
+        (ignored if status == "ignored" else executed).add(test_id)
+        if console and status == "ok" and test_id in SUBPROCESS_FIXTURES:
+            successful.add(test_id)
+        counts[status] += 1
 
     def finish_target():
         if not target or listing:
             return
         if summary is None:
             raise CoverageError(f"{target}: no libtest summary")
+        if binary_logs is not None and binary is not None:
+            path = binary_logs / f"{binary}.log"
+            if path in consumed_logs:
+                raise CoverageError(f"duplicate test binary: {target}")
+            consumed_logs.add(path)
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = LOG_RESULT.fullmatch(line)
+                if not match:
+                    raise CoverageError(f"{target}: unrecognized libtest result: {line[:120]}")
+                status, name = match.groups()
+                record(name, "FAILED" if status == "failed" else status)
         seen = (counts["ok"], counts["FAILED"], counts["ignored"], 0)
         if seen != summary:
             raise CoverageError(f"{target}: test IDs counted {seen}, libtest reported {summary}")
@@ -61,7 +114,10 @@ def test_ids(lines, workspace: str, *, listing: bool) -> tuple[set[str], set[str
         if marker := test_target(line):
             finish_target()
             target = marker
+            running = RUNNING.match(line)
+            binary = Path(running[2]).name if running else None
             counts.clear()
+            successful.clear()
             summary = None
             failure_output = False
         elif target and listing and line.endswith(": test"):
@@ -71,19 +127,16 @@ def test_ids(lines, workspace: str, *, listing: bool) -> tuple[set[str], set[str
             executed.add(test_id)
         elif target and not listing:
             if match := libtest_log.SUMMARY.match(line):
-                # A failed parent test can print a child summary. The target's
-                # own summary comes last, after its captured output.
+                # Child processes can print summaries while this harness is
+                # still running. Only the last summary belongs to this target.
                 summary = tuple(map(int, match.groups()[:4]))
             elif line == "failures:":
                 failure_output = True
-            elif summary is None and not failure_output and (match := RESULT.fullmatch(line)):
-                name, status = match.groups()
-                test_id = f"{workspace}/{target}\t{name}"
-                if test_id in executed or test_id in ignored:
-                    raise CoverageError(f"duplicate executed ID: {test_id}")
-                (ignored if status == "ignored" else executed).add(test_id)
-                counts[status] += 1
+            elif (binary_logs is None or binary is None) and not failure_output and (match := RESULT.fullmatch(line)):
+                record(*match.groups(), console=True)
     finish_target()
+    if binary_logs is not None and consumed_logs != set(binary_logs.glob("*.log")):
+        raise CoverageError(f"{workspace}: libtest logs without matching Cargo targets")
     return executed, ignored
 
 
@@ -317,6 +370,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check-macos-selection")
+    runner = commands.add_parser("log-test-binary")
+    runner.add_argument("directory", type=Path)
+    runner.add_argument("executable")
+    runner.add_argument("test_args", nargs=argparse.REMAINDER)
     children = commands.add_parser("children")
     children.add_argument("mode", choices=("full", "split", "compare"))
     children.add_argument("macos")
@@ -336,6 +393,8 @@ def main() -> int:
     try:
         if args.command == "verify":
             verify(args.mac, args.ubuntu, args.sha, args.full_mac)
+        elif args.command == "log-test-binary":
+            exec_test_binary(args.directory, args.executable, args.test_args)
         elif args.command == "check-macos-selection":
             guard_macos_selection(Path.cwd())
         elif args.command == "children":

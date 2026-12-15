@@ -49,6 +49,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -384,8 +385,25 @@ def test_binaries(build_output: str) -> dict[str, list[str]]:
     return found
 
 
+def exact_retry_passed(lines: list[str]) -> bool:
+    """The exact filter ran one test, even if diagnostics split its result line."""
+    summaries = []
+    for raw in lines:
+        line = libtest_log.clean(raw)
+        if RUNNING.match(line):
+            summaries.append(None)
+        elif summaries and (match := libtest_log.SUMMARY.match(line)):
+            # An inherited child summary can appear before the target summary.
+            summaries[-1] = tuple(map(int, match.groups()[:4]))
+    one_passed = (1, 0, 0, 0)
+    no_match = (0, 0, 0, 0)
+    return summaries.count(one_passed) == 1 and all(
+        summary in (one_passed, no_match) for summary in summaries
+    )
+
+
 def retry_alone(cargo: str, name: str, scope: list[str], timeout: float, out_lock: threading.Lock) -> bool:
-    """Run one test alone in a fresh process; True if it printed `... ok`."""
+    """Run the named test alone in a fresh process and verify its one-test pass."""
     last_output = [time.monotonic()]
     process, thread, lines = start(
         f"retry {name}",
@@ -403,7 +421,7 @@ def retry_alone(cargo: str, name: str, scope: list[str], timeout: float, out_loc
             pass
         status = process.wait()
     thread.join(timeout=30)
-    return status == 0 and libtest_log.results(lines).get(name) == "ok"
+    return status == 0 and exact_retry_passed(lines)
 
 
 def record_flaky(flaky: list[tuple[str, int]], path: str | None, shard: tuple[int, int]) -> None:
@@ -599,6 +617,13 @@ def main() -> int:
     if args.receipt and args.shard != (1, 1):
         parser.error("coverage receipts require an unsharded runtime run")
 
+    if not args.receipt:
+        return run_runtime_tests(args)
+    with tempfile.TemporaryDirectory(prefix="ottto-ci-libtest-") as directory:
+        return run_runtime_tests(args, Path(directory))
+
+
+def run_runtime_tests(args: argparse.Namespace, log_directory: Path | None = None) -> int:
     cargo = os.environ.get("CARGO", "cargo")
     mac_catalog: set[str] | None = None
     selected_ids: set[str] = set()
@@ -661,14 +686,18 @@ def main() -> int:
 
     out_lock = threading.Lock()
     last_output = [time.monotonic()]
-    # Captured test output keeps child probes and concurrent diagnostic
-    # output out of libtest result lines used for ID receipts.
+    # A libtest log contains only top-level results. The console still carries
+    # diagnostics and per-target totals, including for Cargo's doctest runs.
     capture_flags = [] if args.receipt else ["--nocapture"]
+    serial_logs = log_directory / "serial" if log_directory else None
+    main_logs = log_directory / "main" if log_directory else None
+    serial_config = coverage.binary_log_config(serial_logs, binaries) if serial_logs else []
+    main_config = coverage.binary_log_config(main_logs, binaries) if main_logs else []
     serial_run = start(
         "serial group",
         # One target, so --no-fail-fast only adds cargo's closing failed-target
         # total, which --retry-failed checks.
-        [cargo, "test", *SERVICE_LIB, "--locked", *(["--no-fail-fast"] if args.no_fail_fast else []),
+        [cargo, "test", *serial_config, *SERVICE_LIB, "--locked", *(["--no-fail-fast"] if args.no_fail_fast else []),
          "--", "--exact", *capture_flags, f"--test-threads={args.serial_threads}", *serial],
         out_lock,
         last_output,
@@ -678,7 +707,7 @@ def main() -> int:
         scope = ["--workspace", "--tests"]
     main_run = start(
         "main group",
-        [cargo, "test", *scope, "--locked", *(["--no-fail-fast"] if args.no_fail_fast else []), "--",
+        [cargo, "test", *main_config, *scope, "--locked", *(["--no-fail-fast"] if args.no_fail_fast else []), "--",
          *capture_flags, f"--test-threads={args.threads}", "--exact", *main_filters],
         out_lock,
         last_output,
@@ -711,8 +740,12 @@ def main() -> int:
     problems += require_passed(args.require_pass, main_run[2] + serial_run[2])
     if args.receipt and not problems:
         try:
-            main_ids, main_ignored = coverage.test_ids(main_run[2], "runtime", listing=False)
-            serial_ids, serial_ignored = coverage.test_ids(serial_run[2], "runtime", listing=False)
+            main_ids, main_ignored = coverage.test_ids(
+                main_run[2], "runtime", listing=False, binary_logs=main_logs
+            )
+            serial_ids, serial_ignored = coverage.test_ids(
+                serial_run[2], "runtime", listing=False, binary_logs=serial_logs
+            )
             main_seen = main_ids | main_ignored
             serial_seen = serial_ids | serial_ignored
             if main_seen & serial_seen:
