@@ -887,11 +887,15 @@ fn accept_loop_rebinds_only_after_failures_with_no_success_between() {
 fn supervisor_rebinds_a_drained_listener_on_the_same_port() {
     use std::sync::mpsc;
 
+    // Other tests can spawn children while the duplicate is open. Isolate the
+    // fixture so only its two accept threads own the listener during the drain.
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind relay");
     let addr = listener.local_addr().expect("relay addr");
-    // SAFETY: dup of a descriptor we own; the copy is closed below.
-    let duplicate = unsafe { libc::dup(listener.as_raw_fd()) };
-    assert!(duplicate >= 0, "dup listener");
+    let duplicate = listener.try_clone().expect("dup listener").into_raw_fd();
 
     let (state_tx, state_rx) = mpsc::channel();
     thread::spawn(move || {
