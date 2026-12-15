@@ -3248,6 +3248,8 @@ fn uncopied_numeric_case(name: &str, a: &[(&str, u64)], b: &[(&str, u64)], input
 
 /// One uncopied row: `(id, own input, advisor input)`.
 type AdvisorRow<'a> = (&'a str, u64, Option<u64>);
+/// Twin rows a and b, then emitted input, dropped copies, disclosed overcounts.
+type AdvisorTwinCase<'a> = (&'a [AdvisorRow<'a>], &'a [AdvisorRow<'a>], u64, u64, u64);
 
 /// Uncopied rows of one request with an advisor part.
 fn uncopied_advisor_rows(rows: &[AdvisorRow<'_>]) -> String {
@@ -3275,8 +3277,7 @@ fn uncopied_advisor_rows(rows: &[AdvisorRow<'_>]) -> String {
 /// orders.
 #[test]
 fn e2_pipeline_uncopied_t_advisor_parts() {
-    // (a, b, emitted input, dropped copies, disclosed overcounts)
-    let cases: [(&[AdvisorRow<'_>], &[AdvisorRow<'_>], u64, u64, u64); 2] = [
+    let cases: [AdvisorTwinCase<'_>; 2] = [
         (&[("R", 10, None)], &[("R", 10, Some(3))], 13, 1, 0),
         (&[("R", 10, Some(3))], &[("R", 12, None)], 25, 0, 1),
     ];
