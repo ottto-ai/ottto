@@ -616,6 +616,7 @@ pub struct SourceScanResult {
     /// RAM-only observations of this bounded page; never serialized or uploaded.
     discovery_growth: discovery_growth::Page,
     pub(crate) local_codex_diagnostics: Option<CodexScanDiagnostics>,
+    pub(crate) scheduler_counts: crate::external_scheduler_attribution::SchedulerScanCounts,
     /// Local-only V2 counting receipts of this scan, moved out of its census.
     /// `None` when no configured counting parse finished (never a zero block).
     /// No production reader; scan tests assert the receipts.

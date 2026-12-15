@@ -99,6 +99,7 @@ pub(super) fn fold_local_evidence(
         daemon,
         scan_agent_status_collection,
         upload_policy,
+        activity_hint,
         ..
     } = *env;
     let scan_agent_status = reconciliation_agent_status(scan_agent_status_collection);
@@ -228,7 +229,12 @@ pub(super) fn fold_local_evidence(
             .map_err(|_| anyhow!("tracking state unavailable"))?;
     }
 
-    crate::snapshots::apply_upload_policy(source, &mut scan_result.snapshots, upload_policy);
+    crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+        source,
+        &mut scan_result.snapshots,
+        upload_policy,
+        activity_hint.session_attribution_scheduler_labels,
+    );
 
     // Account-switch backfill cutoff (server-issued at claim completion): a
     // machine claimed by a different same-org user must not re-attribute the

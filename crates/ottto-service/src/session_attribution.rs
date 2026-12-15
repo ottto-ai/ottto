@@ -116,7 +116,7 @@ impl SessionFieldEvidence {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct SessionAttributionFact {
     pub field: String,
     pub value: String,
@@ -125,6 +125,19 @@ pub struct SessionAttributionFact {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_label_source: Option<String>,
     pub evidence: SessionFieldEvidence,
+}
+
+impl std::fmt::Debug for SessionAttributionFact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label_bytes = self.display_label.as_ref().map(String::len);
+        f.debug_struct("SessionAttributionFact")
+            .field("field", &self.field)
+            .field("value", &self.value)
+            .field("display_label_bytes", &label_bytes)
+            .field("display_label_source", &self.display_label_source)
+            .field("evidence", &self.evidence)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -223,6 +236,13 @@ impl SessionAttributionContext {
 
     pub(crate) fn launch_events(&self) -> &crate::launch_events::LaunchEventInventory {
         &self.launch_events
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scheduler_scan_counts(
+        &self,
+    ) -> crate::external_scheduler_attribution::SchedulerScanCounts {
+        self.external_schedulers.scan_counts()
     }
 
     /// Direct lineage facts for a worker session an instrumented launcher
@@ -446,10 +466,14 @@ impl SessionAttributionContext {
                 matched.evidence_strength,
                 &evidence_context,
             );
-            push_fact(
+            push_labeled_fact(
                 &mut facts,
                 "schedule_definition_id",
                 &matched.schedule_definition_id,
+                matched.launchd_label.and_then(|label| {
+                    token_display_label(label, MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES)
+                }),
+                Some("scheduler_label"),
                 matched.evidence_kind,
                 matched.evidence_strength,
                 &evidence_context,
@@ -795,16 +819,19 @@ fn prompt_prefix_display_label(raw: &str) -> Option<String> {
 }
 
 fn skill_name_display_label(raw: &str) -> Option<String> {
-    let label = raw.trim().trim_start_matches('/');
+    token_display_label(raw.trim().trim_start_matches('/'), 64).map(str::to_owned)
+}
+
+fn token_display_label(label: &str, max_bytes: usize) -> Option<&str> {
     if label.is_empty()
-        || label.len() > 64
+        || label.len() > max_bytes
         || !label
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
         return None;
     }
-    Some(label.to_string())
+    Some(label)
 }
 
 fn contains_private_prompt_scaffolding(value: &str) -> bool {
@@ -1528,19 +1555,6 @@ pub(crate) fn enforce_fact_limits(facts: &mut Vec<SessionAttributionFact>) {
     );
 }
 
-pub(crate) fn strip_display_labels(facts: &mut [SessionAttributionFact]) -> bool {
-    let mut changed = false;
-    for fact in facts {
-        if fact.display_label.take().is_some() {
-            changed = true;
-        }
-        if fact.display_label_source.take().is_some() {
-            changed = true;
-        }
-    }
-    changed
-}
-
 pub(crate) fn validate_fact_limits(facts: &[SessionAttributionFact]) -> Result<(), String> {
     if facts.len() > MAX_SESSION_ATTRIBUTION_FACTS {
         return Err(format!(
@@ -1584,6 +1598,7 @@ pub(crate) fn validate_fact_limits(facts: &[SessionAttributionFact]) -> Result<(
                     ("agent_kind", "agent_label")
                         | ("template_group_id", "prompt_prefix")
                         | ("skill_id", "skill_name")
+                        | ("schedule_definition_id", "scheduler_label")
                 );
                 if !allowed {
                     return Err("attribution display label source is invalid for field".to_string());
@@ -2228,6 +2243,49 @@ mod tests {
         assert!(label.len() <= MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES);
     }
 
+    /// [behaviour] Unsupported scheduler labels leave the opaque fact intact.
+    #[test]
+    fn scheduler_display_labels_are_bounded_ascii_tokens() {
+        let context = EvidenceContext {
+            source_session_id: "synthetic-session",
+            observed_at: "2026-12-10T12:00:00Z",
+            source_version: "test_scheduler:v1",
+        };
+        for (label, accepted) in [
+            ("a".repeat(96), true),
+            ("a".repeat(97), false),
+            ("org.example:synthetic_job".into(), true),
+            ("org.example.é".into(), false),
+            ("org.example.claude".into(), false),
+            ("org.example/work".into(), false),
+            ("org.example job".into(), false),
+            (String::new(), false),
+        ] {
+            let token = token_display_label(&label, MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES);
+            let mut facts = Vec::new();
+            push_labeled_fact(
+                &mut facts,
+                "schedule_definition_id",
+                "opaque-id",
+                token,
+                Some("scheduler_label"),
+                "scheduler_inventory",
+                "corroborated",
+                &context,
+            );
+            assert_eq!(facts[0].value, "opaque-id");
+            assert_eq!(
+                facts[0].display_label.as_deref(),
+                accepted.then_some(label.as_str())
+            );
+            assert_eq!(
+                facts[0].display_label_source.as_deref(),
+                accepted.then_some("scheduler_label")
+            );
+            validate_fact_limits(&facts).unwrap();
+        }
+    }
+
     /// Mirror of the backend's display-label path check: a plain,
     /// case-insensitive substring match over the whole label.
     fn backend_rejects_label(label: &str) -> bool {
@@ -2360,6 +2418,39 @@ status = "ACTIVE"
             surviving_skills < skills_before,
             "expected skill evidence to be dropped"
         );
+
+        let protected = [
+            budget_fact("provider_surface"),
+            budget_fact("execution_mode"),
+            budget_fact("parent_session_ref"),
+        ];
+        for wide in [false, true] {
+            for label in [None, Some("org.example.synthetic")] {
+                let mut facts = protected.to_vec();
+                facts.resize_with(MAX_SESSION_ATTRIBUTION_FACTS - 1, || {
+                    if wide {
+                        wide_budget_fact("skill_id")
+                    } else {
+                        budget_fact("skill_id")
+                    }
+                });
+                let mut scheduler = budget_fact("schedule_definition_id");
+                scheduler.display_label = label.map(str::to_owned);
+                scheduler.display_label_source = label.map(|_| "scheduler_label".to_owned());
+                facts.push(scheduler);
+                facts.push(budget_fact("job_template_id"));
+                enforce_fact_limits(&mut facts);
+                assert_eq!(facts[..protected.len()], protected);
+                assert_eq!(facts.len() == MAX_SESSION_ATTRIBUTION_FACTS, !wide);
+                assert_eq!(
+                    facts
+                        .iter()
+                        .any(|fact| fact.field == "schedule_definition_id"),
+                    !wide
+                );
+                validate_fact_limits(&facts).unwrap();
+            }
+        }
     }
 
     /// The near-limit attribution case of the two-language fixture corpus.
