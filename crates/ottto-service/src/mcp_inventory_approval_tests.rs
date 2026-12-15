@@ -23,7 +23,7 @@ fn approval_home(name: &str, project_entry: Value) -> (PathBuf, PathBuf, PathBuf
 }
 
 fn project_server(home: &Path) -> ConfiguredServer {
-    discover_claude_code(home)
+    discover_claude_code(home, &ProjectReads::default())
         .into_iter()
         .find(|server| server.name == "project-srv")
         .expect("the project server is still reported")
@@ -280,7 +280,7 @@ fn user_and_local_scope_servers_load_without_project_approval() {
         json!({"mcpServers": {"settings-srv": {"command": "/user/settings"}}}),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
     let by_name = |name: &str| {
         servers
             .iter()
@@ -335,7 +335,7 @@ fn a_local_scope_server_wins_over_an_approved_project_server_of_the_same_name() 
         ("collision-local-first", "a-local", "b-project"),
     ] {
         let (home, local_marker, project_marker) = collision_home(name, local_dir, project_dir);
-        let server = discover_claude_code(&home)
+        let server = discover_claude_code(&home, &ProjectReads::default())
             .into_iter()
             .find(|server| server.name == "same")
             .expect("same");
@@ -397,7 +397,7 @@ fn a_missing_project_directory_declares_no_project_servers() {
             "mcpServers": {"local-srv": {"command": "/user/local"}},
         }}}),
     );
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
     assert_eq!(
         servers
             .iter()
@@ -429,7 +429,7 @@ fn the_first_approved_project_server_keeps_a_shared_name() {
     }
     write_json(&home.join(".claude.json"), json!({"projects": projects}));
 
-    let server = discover_claude_code(&home)
+    let server = discover_claude_code(&home, &ProjectReads::default())
         .into_iter()
         .find(|server| server.name == "dup")
         .expect("dup");

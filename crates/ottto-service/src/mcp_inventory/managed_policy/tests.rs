@@ -1,4 +1,4 @@
-use super::super::{claude_loading_env, discover_servers_in, SnapshotSource};
+use super::super::{claude_loading_env, discover_servers_in, ProjectReads, SnapshotSource};
 use crate::test_scratch::ScratchDir;
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -84,7 +84,12 @@ fn project_config_files_are_read_bounded() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let (thread_home, thread_normal) = (home.to_path_buf(), normal.clone());
     std::thread::spawn(move || {
-        let servers = discover_servers_in(&thread_home, SnapshotSource::ClaudeCode, None);
+        let servers = discover_servers_in(
+            &thread_home,
+            SnapshotSource::ClaudeCode,
+            None,
+            &ProjectReads::default(),
+        );
         let env = claude_loading_env(&thread_home, Some(&thread_normal)).unwrap();
         let _ = sender.send((servers, env.enable_tool_search));
     });
@@ -145,7 +150,7 @@ fn project_settings_cap_is_exactly_one_mebibyte() {
 fn refused_project_config_names_its_reason() {
     use super::super::project_config::read;
     use crate::snapshots::{
-        read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileRefusal,
+        read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileOwner, SettingsFileRefusal,
     };
 
     let dir = ScratchDir::new("ottto-mcp-config-refused");
@@ -161,7 +166,8 @@ fn refused_project_config_names_its_reason() {
     fs::write(dir.join(".claude"), "").expect("write .claude file");
     let missing = dir.join("missing.json");
 
-    let refusal = |path: &Path| read_bounded_settings_file(path).err();
+    let refusal =
+        |path: &Path| read_bounded_settings_file(path, SettingsFileOwner::Workspace).err();
     assert_eq!(
         refusal(&oversized),
         Some(Some(SettingsFileRefusal::Oversized))

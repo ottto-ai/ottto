@@ -93,7 +93,11 @@ pub fn claude_cli_account_identifier_hash_at(config_path: &Path) -> String {
 pub fn claude_cli_account_identifier_hash_bounded_at(
     config_path: &Path,
 ) -> Result<String, bounded_file::Refusal> {
-    let body = bounded_file::read(config_path, MAX_SELECTED_CLAUDE_CONFIG_BYTES)?;
+    let body = bounded_file::read(
+        config_path,
+        MAX_SELECTED_CLAUDE_CONFIG_BYTES,
+        bounded_file::Owner::Workspace,
+    )?;
     Ok(serde_json::from_slice::<Value>(&body)
         .ok()
         .map(|config| claude_cli_account_identifier_hash_from_config(&config))

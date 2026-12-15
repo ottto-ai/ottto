@@ -1,6 +1,8 @@
 //! Claude Code runtime defaults read from the settings file chain.
 
-pub(crate) use ottto_core::bounded_file::Refusal as SettingsFileRefusal;
+pub(crate) use ottto_core::bounded_file::{
+    Owner as SettingsFileOwner, Refusal as SettingsFileRefusal,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -360,9 +362,10 @@ pub(crate) enum ClaudeSettingsDocument {
     Parsed(Value),
 }
 
-/// Parse one bounded settings file (see [`read_bounded_settings_file`]).
+/// Parse one of the user's own bounded settings files (see
+/// [`read_bounded_settings_file`]).
 pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocument {
-    match read_bounded_settings_file(path) {
+    match read_bounded_settings_file(path, SettingsFileOwner::User) {
         Ok(bytes) => parse_claude_settings_bytes(&bytes),
         Err(None) => ClaudeSettingsDocument::Missing,
         Err(Some(_)) => ClaudeSettingsDocument::Failed,
@@ -377,12 +380,14 @@ pub(crate) fn parse_claude_settings_bytes(bytes: &[u8]) -> ClaudeSettingsDocumen
     }
 }
 
-/// The bytes of a settings-sized regular file, read into one buffer.
-/// `Err(None)` when absent; otherwise `Err` carries why it was refused.
+/// The bytes of a settings-sized regular file, read into one buffer on the
+/// workers of the path's `owner`. `Err(None)` when absent; otherwise `Err`
+/// carries why it was refused.
 pub(crate) fn read_bounded_settings_file(
     path: &Path,
+    owner: SettingsFileOwner,
 ) -> Result<Vec<u8>, Option<SettingsFileRefusal>> {
-    ottto_core::bounded_file::read(path, MAX_CLAUDE_SETTINGS_FILE_BYTES).map_err(|refusal| {
+    ottto_core::bounded_file::read(path, MAX_CLAUDE_SETTINGS_FILE_BYTES, owner).map_err(|refusal| {
         match refusal {
             SettingsFileRefusal::Missing => None,
             refusal => Some(refusal),

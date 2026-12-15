@@ -28,7 +28,7 @@
 //! client, never its inventory row name. This step only ever sets `disabled`;
 //! it never enables a server. Nothing here is logged.
 
-use super::project_config;
+use super::project_config::ProjectReads;
 use super::{
     claude_project_settings, get_disabled_servers, load_json, ConfiguredServer, ServerSource,
     Transport,
@@ -81,10 +81,11 @@ pub(super) fn apply_claude_policy(
     servers: &mut [ConfiguredServer],
     user_settings: &[Value],
     managed_dir: Option<&Path>,
+    reads: &ProjectReads,
 ) {
     let policy = ClaudeMcpPolicy::read(user_settings, managed_dir);
     for server in servers.iter_mut() {
-        if policy.blocks(server) {
+        if policy.blocks(server, reads) {
             server.disabled = true;
         }
     }
@@ -279,7 +280,7 @@ impl ClaudeMcpPolicy {
         policy
     }
 
-    fn blocks(&self, server: &ConfiguredServer) -> bool {
+    fn blocks(&self, server: &ConfiguredServer, reads: &ProjectReads) -> bool {
         let plugin = matches!(server.source, ServerSource::Plugin { .. });
         if self.block_all || (self.plugin_only && !plugin) {
             return true;
@@ -312,7 +313,7 @@ impl ClaudeMcpPolicy {
             // a regular file, oversized or an I/O error) may hold a veto: the
             // server is not started. An empty or malformed one is skipped, as
             // Claude Code skips it; a `.claude` that is a file holds none.
-            let settings = match project_config::read(&path) {
+            let settings = match reads.settings(&path) {
                 ClaudeSettingsDocument::Parsed(settings) => settings,
                 ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
                 ClaudeSettingsDocument::Failed => return true,

@@ -3,12 +3,11 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-// Leave room for the four parallel MCP account lookups and other config reads.
-const WORKERS: usize = 8;
+const WORKERS_PER_OWNER: usize = 2;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 type ReadResult = Result<Vec<u8>, Refusal>;
 type Job = Box<dyn FnOnce() + Send>;
@@ -24,21 +23,78 @@ pub enum Refusal {
     TimedOut,
 }
 
-/// Follow symlinks and read a regular file of at most `limit` bytes. An open
-/// racing a path change runs off the caller's thread. A timed-out read retains
-/// its worker slot until the underlying operation returns.
-pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>, Refusal> {
-    static POOL: OnceLock<ReadPool> = OnceLock::new();
+/// Who chose the path. Each owner has its own workers, so reads stalled on
+/// paths a workspace supplies cannot take the capacity the user's own
+/// settings (home and managed) are read with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Workspace,
+    User,
+}
+
+/// Follow symlinks and read a regular file of at most `limit` bytes. The read
+/// runs on `owner`'s workers within one two-second deadline, which includes
+/// any wait for a free worker. A timed-out read retains its worker slot until
+/// the underlying operation returns.
+pub fn read(path: &Path, limit: usize, owner: Owner) -> Result<Vec<u8>, Refusal> {
     let deadline = Instant::now() + READ_TIMEOUT;
-    let pool = POOL.get_or_init(|| ReadPool::new(WORKERS));
     let path = path.to_path_buf();
-    pool.run(deadline, move || read_file(&path, limit))
+    pool(owner).run(deadline, move || read_file(&path, limit))
+}
+
+fn pool(owner: Owner) -> &'static ReadPool {
+    static WORKSPACE: OnceLock<ReadPool> = OnceLock::new();
+    static USER: OnceLock<ReadPool> = OnceLock::new();
+    match owner {
+        Owner::Workspace => &WORKSPACE,
+        Owner::User => &USER,
+    }
+    .get_or_init(|| ReadPool::new(WORKERS_PER_OWNER))
 }
 
 struct ReadPool {
     jobs: mpsc::SyncSender<Job>,
-    in_flight: Arc<AtomicUsize>,
+    slots: Arc<Slots>,
     workers: usize,
+}
+
+/// Worker slots in use, and how many of those hold a read whose caller
+/// already gave up on it.
+#[derive(Default)]
+struct Slots {
+    state: Mutex<SlotState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    in_flight: usize,
+    stalled: usize,
+}
+
+impl Slots {
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One job's slot. Its flags change only under the slots lock.
+struct ReadSlot {
+    slots: Arc<Slots>,
+    done: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        let mut state = self.slots.lock();
+        state.in_flight -= 1;
+        if self.abandoned.load(Ordering::Relaxed) {
+            state.stalled -= 1;
+        }
+        self.done.store(true, Ordering::Relaxed);
+        self.slots.changed.notify_all();
+    }
 }
 
 impl ReadPool {
@@ -60,23 +116,42 @@ impl ReadPool {
             .count();
         Self {
             jobs,
-            in_flight: Arc::new(AtomicUsize::new(0)),
+            slots: Arc::default(),
             workers,
         }
     }
 
+    /// Wait until `deadline` for a free worker, unless every worker holds a
+    /// stalled read, then run `read` and wait for it until `deadline`.
     fn run(
         &self,
         deadline: Instant,
         read: impl FnOnce() -> ReadResult + Send + 'static,
     ) -> ReadResult {
-        self.in_flight
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < self.workers).then_some(used + 1)
-            })
-            .map_err(|_| Refusal::Busy)?;
-        let slot = ReadSlot(Arc::clone(&self.in_flight));
+        let mut state = self.slots.lock();
+        while state.in_flight >= self.workers {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if state.stalled >= state.in_flight || left.is_zero() {
+                return Err(Refusal::Busy);
+            }
+            state = self
+                .slots
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        state.in_flight += 1;
+        drop(state);
+        let done = Arc::new(AtomicBool::new(false));
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let slot = ReadSlot {
+            slots: Arc::clone(&self.slots),
+            done: Arc::clone(&done),
+            abandoned: Arc::clone(&abandoned),
+        };
         let (reply, result) = mpsc::sync_channel(1);
+        // A job that cannot be queued is dropped with its slot.
         self.jobs
             .try_send(Box::new(move || {
                 let value = if Instant::now() < deadline {
@@ -88,24 +163,23 @@ impl ReadPool {
                 let _ = reply.send(value);
             }))
             .map_err(|_| Refusal::Io)?;
-        let value = result
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => Refusal::TimedOut,
-                mpsc::RecvTimeoutError::Disconnected => Refusal::Io,
-            })?;
+        let value = result.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        if value.is_err() || Instant::now() >= deadline {
+            let mut state = self.slots.lock();
+            if !done.load(Ordering::Relaxed) {
+                abandoned.store(true, Ordering::Relaxed);
+                state.stalled += 1;
+                self.slots.changed.notify_all();
+            }
+        }
+        let value = value.map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => Refusal::TimedOut,
+            mpsc::RecvTimeoutError::Disconnected => Refusal::Io,
+        })?;
         if Instant::now() >= deadline {
             return Err(Refusal::TimedOut);
         }
         value
-    }
-}
-
-struct ReadSlot(Arc<AtomicUsize>);
-
-impl Drop for ReadSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

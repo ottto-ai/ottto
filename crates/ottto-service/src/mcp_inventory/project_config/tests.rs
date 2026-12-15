@@ -1,7 +1,8 @@
 use super::super::{
     build_inventory, claude_login_of_server, discover_claude_code, LoadingDecision, LoadingPolicy,
-    SnapshotSource,
+    ProjectReads, SnapshotSource,
 };
+use crate::snapshots::SettingsFileRefusal;
 use crate::test_scratch::{write_executable, ScratchDir};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -65,7 +66,7 @@ fn refused_cross_project_disable_list_never_starts_a_user_or_plugin_probe() {
         )
     };
     let refused = build();
-    assert!(refused.metrics.disable_list_unknown);
+    assert!(refused.metrics.config_unknown);
     assert_eq!(refused.inventory.servers.len(), 2);
     assert!(refused.inventory.servers.iter().all(|row| !row.reachable));
     let user_marker = home.join("user-server.ran");
@@ -74,9 +75,123 @@ fn refused_cross_project_disable_list_never_starts_a_user_or_plugin_probe() {
     assert!(!plugin_marker.exists());
 
     fs::remove_file(&settings).unwrap();
-    assert!(!build().metrics.disable_list_unknown);
+    assert!(!build().metrics.config_unknown);
     assert!(user_marker.exists());
     assert!(plugin_marker.exists());
+}
+
+/// The approval pass reads a project's settings with the same rules as the
+/// later passes: a refused read, even one that would succeed next time, is
+/// never read as "no settings", so an opt-out it may hold still applies.
+#[test]
+fn a_refused_settings_read_never_approves_a_project_server() {
+    let home = ScratchDir::new("ottto-mcp-approval-refused");
+    let project = home.join("project");
+    write_json(
+        &home.join(".claude/settings.json"),
+        json!({"enableAllProjectMcpServers": true}),
+    );
+    write_json(
+        &home.join(".claude.json"),
+        json!({"projects": {project.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}),
+    );
+    write_json(
+        &project.join(".mcp.json"),
+        json!({"mcpServers": {"tools": {"command": "unused"}}}),
+    );
+    let settings = project.join(".claude/settings.json");
+    write_json(&settings, json!({}));
+    let disabled = |reads: &ProjectReads| {
+        let servers = discover_claude_code(&home, reads);
+        assert_eq!(servers.len(), 1);
+        servers[0].disabled
+    };
+    let reads = ProjectReads::default();
+    assert!(!disabled(&reads));
+    assert!(!reads.unknown());
+
+    write_json(&settings, json!({"enableAllProjectMcpServers": false}));
+    assert!(disabled(&ProjectReads::default()));
+    for refusal in [SettingsFileRefusal::TimedOut, SettingsFileRefusal::Busy] {
+        // The opt-out is readable on disk; this harvest's one read was refused.
+        let reads = ProjectReads::default().refusing(&settings, refusal);
+        assert!(disabled(&reads), "{refusal:?}");
+        assert!(reads.unknown(), "{refusal:?}");
+    }
+}
+
+/// An MCP file whose read timed out, found no free worker or failed may
+/// declare servers: the config is unknown, not empty. A file that is not
+/// regular or is over the cap declares nothing.
+#[test]
+fn a_declaration_read_that_may_succeed_later_is_unknown_not_absent() {
+    let home = ScratchDir::new("ottto-mcp-declaration-refused");
+    let project = home.join("project");
+    let plugin = home.join("plugin");
+    write_json(
+        &home.join(".claude.json"),
+        json!({"projects": {project.to_str().unwrap(): {
+            "hasTrustDialogAccepted": true,
+            "enabledMcpjsonServers": ["tools"]
+        }}}),
+    );
+    install_plugin(&home, &plugin);
+    let server = json!({"mcpServers": {"tools": {"command": "unused"}}});
+    let declarations = [project.join(".mcp.json"), plugin.join(".mcp.json")];
+    for file in &declarations {
+        write_json(file, server.clone());
+    }
+    assert_eq!(
+        discover_claude_code(&home, &ProjectReads::default()).len(),
+        2
+    );
+    for file in &declarations {
+        for (refusal, unknown) in [
+            (SettingsFileRefusal::TimedOut, true),
+            (SettingsFileRefusal::Busy, true),
+            (SettingsFileRefusal::Io, true),
+            (SettingsFileRefusal::Oversized, false),
+            (SettingsFileRefusal::NotRegular, false),
+        ] {
+            let reads = ProjectReads::default().refusing(file, refusal);
+            assert_eq!(discover_claude_code(&home, &reads).len(), 1, "{refusal:?}");
+            assert_eq!(reads.unknown(), unknown, "{file:?} {refusal:?}");
+        }
+    }
+}
+
+/// With nothing discovered, unknown project config still defers the upload.
+#[test]
+fn unknown_project_config_defers_an_empty_inventory() {
+    let home = ScratchDir::new("ottto-mcp-empty-unknown");
+    let project = home.join("project");
+    write_json(
+        &home.join(".claude.json"),
+        json!({"projects": {project.to_str().unwrap(): {}}}),
+    );
+    let settings = project.join(".claude/settings.json");
+    write_json(&settings, json!({}));
+    let build = || {
+        build_inventory(
+            &home,
+            SnapshotSource::ClaudeCode,
+            None,
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+    };
+    let known = build();
+    assert!(known.inventory.servers.is_empty());
+    assert!(!known.metrics.config_unknown);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&settings)
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    let refused = build();
+    assert!(refused.inventory.servers.is_empty());
+    assert!(refused.metrics.config_unknown);
 }
 
 #[test]
@@ -89,7 +204,7 @@ fn refused_plugin_project_settings_leave_the_loading_mode_unknown() {
         json!({"mcpServers": {"lint": {"command": "unused"}}}),
     );
     let policy = LoadingPolicy::read(&home, SnapshotSource::ClaudeCode, None);
-    let configured = discover_claude_code(&home);
+    let configured = discover_claude_code(&home, &ProjectReads::default());
     let server = &configured[0];
     assert_eq!(server.name, "plugin_tools_lint");
     let fallback = LoadingDecision::configured("always_on", "tool_search_disabled");
@@ -118,10 +233,13 @@ fn installed_plugin_config_accepts_a_regular_symlink_and_refuses_an_oversized_ta
     let text = r#"{"mcpServers":{"lint":{"command":"unused"}}}"#;
     fs::write(&target, text).unwrap();
     symlink(&target, root.join(".mcp.json")).unwrap();
-    assert_eq!(discover_claude_code(&home)[0].name, "plugin_tools_lint");
+    assert_eq!(
+        discover_claude_code(&home, &ProjectReads::default())[0].name,
+        "plugin_tools_lint"
+    );
 
     fs::write(&target, format!("{text}{}", " ".repeat(1024 * 1024))).unwrap();
-    assert!(discover_claude_code(&home).is_empty());
+    assert!(discover_claude_code(&home, &ProjectReads::default()).is_empty());
 }
 
 #[test]

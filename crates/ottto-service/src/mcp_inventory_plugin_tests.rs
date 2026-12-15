@@ -28,7 +28,7 @@ fn claude_plugin_servers_need_install_and_enablement() {
         json!({"enabledPlugins": {"ask@m": true, "off@m": false, "cached@m": true}}),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
 
     assert_eq!(
         servers.len(),
@@ -91,10 +91,11 @@ enabled = true
     )
     .expect("write config.toml");
 
-    let servers: BTreeMap<String, ConfiguredServer> = discover_codex(&home)
-        .into_iter()
-        .map(|server| (server.name.clone(), server))
-        .collect();
+    let servers: BTreeMap<String, ConfiguredServer> =
+        discover_codex(&home, &ProjectReads::default())
+            .into_iter()
+            .map(|server| (server.name.clone(), server))
+            .collect();
 
     assert_eq!(
         servers.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -181,7 +182,7 @@ fn unsafe_plugin_name_is_left_out_of_the_server_row() {
         json!({"enabledPlugins": {"a\\b@m": true}}),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
 
     assert_eq!(servers.len(), 1);
     assert!(matches!(&servers[0].source, ServerSource::Plugin { plugin, .. } if plugin == "a\\b"));
@@ -280,7 +281,6 @@ fn plugin_field_matches_the_backend_fixture() {
                 env: BTreeMap::new(),
             },
             disabled: false,
-            disable_list_unknown: false,
             always_load: false,
             config_dir: None,
             source,
@@ -498,7 +498,7 @@ fn claude_json_project_disable_blocks_the_launch() {
         }),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
 
     for name in ["off", "legacy", "single", "plugin_ask_srv"] {
         let server = servers.iter().find(|server| server.name == name);
@@ -537,7 +537,6 @@ fn disabled_servers_are_not_launched() {
             env: BTreeMap::new(),
         },
         disabled: true,
-        disable_list_unknown: false,
         always_load: false,
         config_dir: None,
         source: ServerSource::UserSettings,

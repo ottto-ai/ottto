@@ -442,12 +442,26 @@ credentials are in.
 MCP project settings and plugin declarations have a 1 MiB raw input limit.
 An MCP server's selected Claude account file has a separate 16 MiB limit.
 These reads check the resolved target before opening and the descriptor before
-reading. They share a fixed worker pool with a two-second deadline per read.
-A stalled read keeps its slot, and a timeout or full pool refuses the read.
-The harvest logs refusals by reason without paths or config contents. A
-refused project settings file leaves cross-project vetoes unknown, so the
-Claude harvest defers probes and preserves its last published inventory.
-A refused loading override yields an unknown mode.
+reading. Paths a workspace supplies and the user's own settings (home and
+managed) each have two workers, so stalled workspace reads cannot block the
+user's defaults. Each read has one two-second deadline, which includes any
+wait for a worker. A stalled read keeps its slot; a timeout, or a pool whose
+workers all hold stalled reads, refuses the read. The harvest logs refusals
+by reason without paths or config contents.
+
+One harvest reads each project config path once, and the approval,
+cross-project veto and managed policy passes share that outcome. A refused
+project settings file, or an MCP file whose read timed out, found no worker
+or failed, leaves the harvest's config unknown, even when no server was
+found: the harvest starts no server and preserves its last published
+inventory. A refused settings file also never approves that project's
+`.mcp.json` servers. A refused loading override yields an unknown mode.
+
+Every git process the daemon runs is built by `context_footprint::git_command`.
+Command-line config and environment keep a workspace's own config from making
+git run a command, contact a remote or prompt: no lazy promisor fetch, an
+unguessable protocol allowlist that admits no transport, no bundle download,
+no credential helper or askpass, and no hooks or fsmonitor.
 
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
