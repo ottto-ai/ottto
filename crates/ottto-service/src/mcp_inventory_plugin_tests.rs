@@ -113,6 +113,21 @@ enabled = true
     assert_eq!(lint["plugin"], json!("tools"));
     let shared = serde_json::to_value(unreachable_server(&servers["shared"])).unwrap();
     assert!(shared.get("plugin").is_none());
+
+    // Only the explicit server remains for a missing, escaped or looping path.
+    let unknown = || {
+        let reads = ProjectReads::default();
+        assert_eq!(discover_codex(&home, &reads).len(), 1);
+        reads.unknown()
+    };
+    let file = declared.join(".mcp.json");
+    fs::remove_file(&file).unwrap();
+    assert!(!unknown());
+    std::os::unix::fs::symlink(undeclared.join(".mcp.json"), &file).unwrap();
+    assert!(!unknown());
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(".mcp.json", &file).unwrap();
+    assert!(unknown(), "resolution failed before the bounded read");
     let _ = fs::remove_dir_all(&home);
 }
 

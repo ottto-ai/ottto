@@ -100,24 +100,27 @@ fn a_refused_settings_read_never_approves_a_project_server() {
         json!({"mcpServers": {"tools": {"command": "unused"}}}),
     );
     let settings = project.join(".claude/settings.json");
-    write_json(&settings, json!({}));
     let disabled = |reads: &ProjectReads| {
         let servers = discover_claude_code(&home, reads);
         assert_eq!(servers.len(), 1);
         servers[0].disabled
     };
+    let check_refusals = || {
+        for refusal in [SettingsFileRefusal::TimedOut, SettingsFileRefusal::Busy] {
+            let reads = ProjectReads::default().refusing(&settings, refusal);
+            assert!(disabled(&reads), "{refusal:?}");
+            assert!(reads.unknown(), "{refusal:?}");
+        }
+    };
+    write_json(&settings, json!({}));
     let reads = ProjectReads::default();
     assert!(!disabled(&reads));
     assert!(!reads.unknown());
+    check_refusals();
 
     write_json(&settings, json!({"enableAllProjectMcpServers": false}));
     assert!(disabled(&ProjectReads::default()));
-    for refusal in [SettingsFileRefusal::TimedOut, SettingsFileRefusal::Busy] {
-        // The opt-out is readable on disk; this harvest's one read was refused.
-        let reads = ProjectReads::default().refusing(&settings, refusal);
-        assert!(disabled(&reads), "{refusal:?}");
-        assert!(reads.unknown(), "{refusal:?}");
-    }
+    check_refusals();
 }
 
 /// An MCP file whose read timed out, found no free worker or failed may
@@ -163,35 +166,44 @@ fn a_declaration_read_that_may_succeed_later_is_unknown_not_absent() {
 /// With nothing discovered, unknown project config still defers the upload.
 #[test]
 fn unknown_project_config_defers_an_empty_inventory() {
-    let home = ScratchDir::new("ottto-mcp-empty-unknown");
+    use super::super::tests::{
+        cc_device, inventory_post_count, mock_backend, mock_cc_home, run_harvest, HintMode,
+    };
+    use super::super::{cache_path, SnapshotApiClient};
+    use std::sync::{Arc, Mutex};
+
+    let (home, support) = mock_cc_home("empty-unknown");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    // One token, three hints and two inventory posts.
+    let (base, server) = mock_backend(captured.clone(), 6, HintMode::Enabled);
+    let client = SnapshotApiClient::new(base.clone());
+    let device = cc_device("device_test");
+    let harvest = || run_harvest(&client, &device, &base, &home, &support).unwrap();
+    let cache = cache_path(&support, SnapshotSource::ClaudeCode);
+    let requests = || captured.lock().unwrap();
+    harvest();
+    let saved = fs::read(&cache).unwrap();
+    assert!(requests().last().unwrap().contains("echo-srv"));
+
     let project = home.join("project");
     write_json(
         &home.join(".claude.json"),
         json!({"projects": {project.to_str().unwrap(): {}}}),
     );
     let settings = project.join(".claude/settings.json");
-    write_json(&settings, json!({}));
-    let build = || {
-        build_inventory(
-            &home,
-            SnapshotSource::ClaudeCode,
-            None,
-            Instant::now() + Duration::from_secs(10),
-            None,
-        )
-    };
-    let known = build();
-    assert!(known.inventory.servers.is_empty());
-    assert!(!known.metrics.config_unknown);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&settings)
-        .unwrap()
-        .set_len(1024 * 1024 + 1)
-        .unwrap();
-    let refused = build();
-    assert!(refused.inventory.servers.is_empty());
-    assert!(refused.metrics.config_unknown);
+    fs::create_dir_all(&settings).unwrap();
+    harvest();
+    assert_eq!(inventory_post_count(&requests()), 1);
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+
+    fs::remove_dir(settings).unwrap();
+    harvest();
+    assert_eq!(inventory_post_count(&requests()), 2);
+    assert!(requests().last().unwrap().contains("\"servers\":[]"));
+    assert_ne!(fs::read(cache).unwrap(), saved);
+    assert_eq!(requests().len(), 6);
+    server.join().unwrap();
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
@@ -208,19 +220,21 @@ fn refused_plugin_project_settings_leave_the_loading_mode_unknown() {
     let server = &configured[0];
     assert_eq!(server.name, "plugin_tools_lint");
     let fallback = LoadingDecision::configured("always_on", "tool_search_disabled");
-    assert_eq!(policy.decide(server), fallback);
+    assert_eq!(policy.decide(server, &ProjectReads::default()), fallback);
     let settings = root.join(".claude/settings.local.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(&settings, "{ malformed }").unwrap();
-    assert_eq!(policy.decide(server), fallback);
+    assert_eq!(policy.decide(server, &ProjectReads::default()), fallback);
     fs::File::create(&settings)
         .unwrap()
         .set_len(1024 * 1024 + 1)
         .unwrap();
+    let reads = ProjectReads::default();
     assert_eq!(
-        policy.decide(server),
+        policy.decide(server, &reads),
         LoadingDecision::client_default("unknown", "")
     );
+    assert!(!reads.unknown());
 }
 
 #[test]

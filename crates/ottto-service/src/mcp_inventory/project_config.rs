@@ -24,10 +24,9 @@ static REFUSED: [AtomicUsize; REASONS.len()] = [const { AtomicUsize::new(0) }; R
 type Outcome = Result<Rc<[u8]>, SettingsFileRefusal>;
 
 /// One harvest's reads of project-supplied MCP config. Each path is read once
-/// and every pass (approval, cross-project veto, managed policy) gets that
-/// same outcome. A refused settings file, or a declaration file whose read
-/// may succeed next time, leaves the harvest's config unknown: the harvest
-/// starts no server and keeps its last published inventory.
+/// and every pass gets the same outcome. A refused policy settings file or
+/// a transient declaration failure leaves the harvest's config unknown.
+/// The harvest starts no server and keeps its last published inventory.
 #[derive(Default)]
 pub(super) struct ProjectReads {
     files: RefCell<BTreeMap<PathBuf, Outcome>>,
@@ -35,10 +34,15 @@ pub(super) struct ProjectReads {
 }
 
 impl ProjectReads {
+    /// A loading-only override can make the mode unknown without vetoing probes.
+    pub(super) fn loading_settings(&self, path: &Path) -> ClaudeSettingsDocument {
+        document(self.outcome(path))
+    }
+
     /// A project settings file. Any refusal reads as `Failed`, which may
     /// hide a veto or an opt-out, so it also makes the config unknown.
     pub(super) fn settings(&self, path: &Path) -> ClaudeSettingsDocument {
-        let document = document(self.outcome(path));
+        let document = self.loading_settings(path);
         if matches!(document, ClaudeSettingsDocument::Failed) {
             self.unknown.set(true);
         }
@@ -56,6 +60,21 @@ impl ProjectReads {
             }
         }
         Some(parsed)
+    }
+
+    /// Resolve a Codex declaration or its root for the containment check.
+    /// Only a missing path or a non-directory ancestor proves absence.
+    pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match path.canonicalize() {
+            Ok(path) => Some(path),
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => None,
+            Err(_) => {
+                count(SettingsFileRefusal::Io);
+                self.unknown.set(true);
+                None
+            }
+        }
     }
 
     /// The bytes of an MCP declaration file; `None` when it declares
@@ -116,13 +135,6 @@ pub(super) fn claude_account_hash(slot: &ottto_core::ClaudeConfigDirSlot) -> Opt
             }
         }
     })
-}
-
-/// Read a project settings file outside a harvest's discovery, with the
-/// rules [`ProjectReads::settings`] applies. A refusal reads as `Failed`; a
-/// path under a parent that is not a folder (a `.claude` file) as `Missing`.
-pub(super) fn read(path: &Path) -> ClaudeSettingsDocument {
-    document(bytes(path))
 }
 
 /// Known disables apply across projects. A refused settings file may hold

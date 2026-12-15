@@ -402,7 +402,7 @@ impl LoadingPolicy {
         }
     }
 
-    fn decide(&self, server: &ConfiguredServer) -> LoadingDecision {
+    fn decide(&self, server: &ConfiguredServer, reads: &ProjectReads) -> LoadingDecision {
         match self {
             LoadingPolicy::Claude { home, version, env } => {
                 // A server declared in a project loads under that project's
@@ -413,7 +413,7 @@ impl LoadingPolicy {
                     .config_dir
                     .as_deref()
                     .filter(|dir| *dir != home.as_path())
-                    .map(|dir| claude_loading_env(home, Some(dir)));
+                    .map(|dir| claude_loading_env(home, Some((dir, reads))));
                 let Some(effective) = project_env.as_ref().map_or(Some(env), Option::as_ref) else {
                     return LoadingDecision::client_default("unknown", "");
                 };
@@ -539,27 +539,25 @@ fn claude_project_settings(project_dir: &Path) -> Vec<PathBuf> {
 
 /// Read the deferral settings from the `env` blocks of the user's, then the
 /// project's, Claude Code settings; a later file overrides an earlier one.
-fn claude_loading_env(home: &Path, project: Option<&Path>) -> Option<ClaudeLoadingEnv> {
+fn claude_loading_env(
+    home: &Path,
+    project: Option<(&Path, &ProjectReads)>,
+) -> Option<ClaudeLoadingEnv> {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     let user = claude_user_settings(home)
         .into_iter()
-        .map(|path| (path, false));
-    let project = project
-        .into_iter()
-        .flat_map(claude_project_settings)
-        .map(|path| (path, true));
-    for (path, project_file) in user.chain(project) {
-        let value = if project_file {
-            match project_config::read(&path) {
-                ClaudeSettingsDocument::Parsed(document) => document,
-                ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
-                ClaudeSettingsDocument::Failed => return None,
-            }
-        } else {
-            let Some(document) = load_json(&path) else {
-                continue;
-            };
-            document
+        .filter_map(|path| load_json(&path))
+        .map(ClaudeSettingsDocument::Parsed);
+    let project = project.into_iter().flat_map(|(dir, reads)| {
+        claude_project_settings(dir)
+            .into_iter()
+            .map(move |path| reads.loading_settings(&path))
+    });
+    for document in user.chain(project) {
+        let value = match document {
+            ClaudeSettingsDocument::Parsed(value) => value,
+            ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
+            ClaudeSettingsDocument::Failed => return None,
         };
         let Some(env) = value.get("env").and_then(Value::as_object) else {
             continue;
@@ -628,12 +626,13 @@ fn apply_loading_policy(
     servers: &mut [McpServerInput],
     configured: &[ConfiguredServer],
     policy: &LoadingPolicy,
+    reads: &ProjectReads,
 ) {
     for server in servers {
         let Some(config) = configured.iter().find(|c| c.name == server.server) else {
             continue;
         };
-        let decision = policy.decide(config);
+        let decision = policy.decide(config, reads);
         server.loading_mode = decision.mode.to_string();
         server.loading_mode_basis = decision.basis.to_string();
         server.loading_mode_inferred = decision.inferred;
@@ -866,19 +865,16 @@ fn plugin_servers(
 /// The MCP file a cached Codex plugin declares, with that plugin version's root:
 /// the newest cached version's `.codex-plugin/plugin.json` names the file in
 /// `mcpServers`. A file outside the version's root is not a declaration.
-fn codex_plugin_declaration(plugin_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let root = std::fs::read_dir(plugin_dir)
+fn codex_plugin_declaration(dir: &Path, reads: &ProjectReads) -> Option<(PathBuf, PathBuf)> {
+    let root = std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|dir| dir.join(".codex-plugin").join("plugin.json").is_file())
         .max_by_key(|dir| dir.metadata().and_then(|meta| meta.modified()).ok())?;
     let manifest = load_json(&root.join(".codex-plugin").join("plugin.json"))?;
-    let file = root
-        .join(manifest.get("mcpServers")?.as_str()?)
-        .canonicalize()
-        .ok()?;
-    let root = root.canonicalize().ok()?;
+    let file = reads.resolve(&root.join(manifest.get("mcpServers")?.as_str()?))?;
+    let root = reads.resolve(&root)?;
     file.starts_with(&root).then_some((file, root))
 }
 
@@ -1093,7 +1089,7 @@ fn discover_codex(home: &Path, reads: &ProjectReads) -> Vec<ConfiguredServer> {
             continue;
         };
         let cached = codex_dir.join("plugins").join("cache").join(marketplace);
-        let Some((file, root)) = codex_plugin_declaration(&cached.join(name)) else {
+        let Some((file, root)) = codex_plugin_declaration(&cached.join(name), reads) else {
             continue;
         };
         for server in plugin_servers(&file, &root, "", normalize_codex_server, reads) {
@@ -1904,7 +1900,7 @@ fn build_inventory(
             0,
         ),
     };
-    apply_loading_policy(&mut servers, &configured, &policy);
+    apply_loading_policy(&mut servers, &configured, &policy, &reads);
     let reachable = servers.iter().filter(|s| s.reachable).count();
     let metrics = HarvestMetrics {
         source,
@@ -3327,15 +3323,15 @@ url = "https://unset.test/mcp"
         )
         .unwrap();
         // The project's settings.local.json wins over its settings.json.
-        fs::write(
-            project.join(".claude").join("settings.local.json"),
-            json!({ "env": { "ENABLE_TOOL_SEARCH": "false" } }).to_string(),
-        )
-        .unwrap();
+        let local_settings = project.join(".claude/settings.local.json");
+        fs::write(&local_settings, r#"{"env":{"ENABLE_TOOL_SEARCH":"false"}}"#).unwrap();
+        let reads = ProjectReads::default();
+        let configured = discover_claude_code(&home, &reads);
+        // Both rows must use the override discovery saw, even after its removal.
+        fs::remove_file(&local_settings).unwrap();
         let policy = LoadingPolicy::read(&home, SnapshotSource::ClaudeCode, None);
-        let configured = discover_claude_code(&home, &ProjectReads::default());
         let mut servers: Vec<McpServerInput> = configured.iter().map(unreachable_server).collect();
-        apply_loading_policy(&mut servers, &configured, &policy);
+        apply_loading_policy(&mut servers, &configured, &policy, &reads);
         let by_name = |name: &str| servers.iter().find(|s| s.server == name).unwrap();
         for name in ["local", "shared"] {
             assert_eq!(by_name(name).loading_mode, "always_on", "{name}");
@@ -3349,14 +3345,14 @@ url = "https://unset.test/mcp"
         // A project auto threshold other than the user's (the one the
         // inventory carries) stays unresolved.
         fs::write(
-            project.join(".claude").join("settings.local.json"),
+            &local_settings,
             json!({ "env": { "ENABLE_TOOL_SEARCH": "auto:5" } }).to_string(),
         )
         .unwrap();
         let policy = LoadingPolicy::read(&home, SnapshotSource::ClaudeCode, None);
         assert_eq!(policy.tool_search_auto_pct(), None);
         let mut servers: Vec<McpServerInput> = configured.iter().map(unreachable_server).collect();
-        apply_loading_policy(&mut servers, &configured, &policy);
+        apply_loading_policy(&mut servers, &configured, &policy, &ProjectReads::default());
         let local = servers.iter().find(|s| s.server == "local").unwrap();
         assert_eq!(local.loading_mode, "unknown");
         assert_eq!(local.loading_mode_basis, "tool_search_auto_project");
@@ -3394,9 +3390,10 @@ url = "https://unset.test/mcp"
         assert_eq!(policy.client_version().as_deref(), Some("2.1.299"));
         assert_eq!(policy.tool_search_auto_pct(), Some(20));
 
-        let configured = discover_claude_code(&home, &ProjectReads::default());
+        let reads = ProjectReads::default();
+        let configured = discover_claude_code(&home, &reads);
         let mut servers: Vec<McpServerInput> = configured.iter().map(unreachable_server).collect();
-        apply_loading_policy(&mut servers, &configured, &policy);
+        apply_loading_policy(&mut servers, &configured, &policy, &reads);
         let by_name = |name: &str| servers.iter().find(|s| s.server == name).unwrap();
         assert_eq!(by_name("pinned").loading_mode, "always_on");
         assert_eq!(by_name("pinned").loading_mode_basis, "always_load");

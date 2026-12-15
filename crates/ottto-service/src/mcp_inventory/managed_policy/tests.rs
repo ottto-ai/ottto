@@ -84,13 +84,9 @@ fn project_config_files_are_read_bounded() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let (thread_home, thread_normal) = (home.to_path_buf(), normal.clone());
     std::thread::spawn(move || {
-        let servers = discover_servers_in(
-            &thread_home,
-            SnapshotSource::ClaudeCode,
-            None,
-            &ProjectReads::default(),
-        );
-        let env = claude_loading_env(&thread_home, Some(&thread_normal)).unwrap();
+        let reads = ProjectReads::default();
+        let servers = discover_servers_in(&thread_home, SnapshotSource::ClaudeCode, None, &reads);
+        let env = claude_loading_env(&thread_home, Some((&thread_normal, &reads))).unwrap();
         let _ = sender.send((servers, env.enable_tool_search));
     });
     let (servers, enable_tool_search) = receiver
@@ -148,7 +144,6 @@ fn project_settings_cap_is_exactly_one_mebibyte() {
 /// missing path or one under a `.claude` file reads as `Missing`.
 #[test]
 fn refused_project_config_names_its_reason() {
-    use super::super::project_config::read;
     use crate::snapshots::{
         read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileOwner, SettingsFileRefusal,
     };
@@ -179,6 +174,7 @@ fn refused_project_config_names_its_reason() {
         Some(Some(SettingsFileRefusal::ParentNotFolder))
     );
     assert_eq!(refusal(&missing), Some(None));
+    let read = |path: &Path| ProjectReads::default().settings(path);
     for path in [&oversized, &pipe] {
         assert!(matches!(read(path), ClaudeSettingsDocument::Failed));
     }

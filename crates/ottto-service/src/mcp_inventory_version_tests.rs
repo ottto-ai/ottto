@@ -72,7 +72,8 @@ fn codex_wire_loading_pins_and_version_independent_hash() {
     ] {
         let policy = LoadingPolicy::read(&home, SnapshotSource::Codex, version);
         let mut servers = vec![unreachable_server(&config)];
-        apply_loading_policy(&mut servers, std::slice::from_ref(&config), &policy);
+        let reads = ProjectReads::default();
+        apply_loading_policy(&mut servers, std::slice::from_ref(&config), &policy, &reads);
         let mut inventory = sample_inventory("synthetic", "description");
         inventory.client_version = policy.client_version();
         inventory.servers = servers;
