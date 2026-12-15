@@ -292,12 +292,13 @@ fn commit_acked(disk: &Disk, route: &Route, page: &mut Page) -> ScanIndex {
     disk.commit(&page.cache, SnapshotSource::ClaudeCode, &mut page.index)
 }
 
-/// A cold Full of the session tagged under `route`'s ledger: its
+/// A cold Full of the session from an empty index (the settled index has
+/// nothing to re-read), tagged under `route`'s ledger: its
 /// `accepted_share_changed` count and ROOT's shares and refusal count.
-fn cold_pass(c: &Corpus, route: &Route, prior: &ScanIndex) -> (u64, Shares, u64) {
+fn cold_pass(c: &Corpus, route: &Route) -> (u64, Shares, u64) {
     let mut page = c.raw(
         &E2ScanFixture::capturing_identity(),
-        prior.clone(),
+        ScanIndex::default(),
         100,
         true,
         &[],
@@ -453,7 +454,11 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        assert_eq!(sent, [fingerprint.clone()], "the offer was sent once");
+        assert_eq!(
+            sent,
+            std::slice::from_ref(&fingerprint),
+            "the offer was sent once"
+        );
         assert!(
             progress.context_resend.not_stored.contains(&fingerprint),
             "the reply marks the offer not stored"
@@ -494,7 +499,7 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         );
         let quiet_owner = E2ScanFixture::capturing_identity();
         disk.begin(&quiet_owner, SnapshotSource::ClaudeCode);
-        let mut quiet = c.raw(&quiet_owner, next.clone(), 100, true, &[]);
+        let mut quiet = c.raw(&quiet_owner, next, 100, true, &[]);
         assert_eq!(
             quiet.modes.0 + quiet.modes.1,
             0,
@@ -508,13 +513,13 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         // The frozen authorities are B's own: the same evidence again keeps
         // every share tagged with no refusal.
         assert_eq!(
-            cold_pass(&c, &route, &next),
+            cold_pass(&c, &route),
             (0, expected.clone(), 0),
             "B's settled shares accept B's own evidence"
         );
         // A same-key B->A attempt is refused, money equal.
         publish(&c, &move_page_rows(A, cost));
-        let (changed, refused, refusals) = cold_pass(&c, &route, &next);
+        let (changed, refused, refusals) = cold_pass(&c, &route);
         assert!(changed >= 1, "B->A: accepted_share_changed");
         assert!(refusals > 0, "B->A: refused");
         assert_eq!(
