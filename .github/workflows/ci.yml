@@ -112,6 +112,10 @@ jobs:
           echo "::warning::Partial Rust pre-check only; a full merge-queue run is still required"
           printf '### Partial Rust pre-check\n\nFilter: %s\n\nOnly matching non-ignored tests run. Layout and peak-memory receipts are omitted. This is not merge evidence; the full merge-queue run is still required.\n' "$OTTTO_CI_TEST_FILTER" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check macOS test selection
+        if: env.OTTTO_CI_SELECTION == 'macos'
+        run: python3 scripts/ci_rust_coverage.py check-macos-selection
+
       # Cache: save-if stays refs/heads/main: only the schedule and manual
       # main dispatches save. merge_group runs restore main's cache, which can
       # be up to 24 h old. If queue builds slow down, add a second cron; do NOT

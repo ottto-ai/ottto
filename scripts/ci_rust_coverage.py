@@ -11,13 +11,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
 import libtest_log
+import rust_source_tree as rust
 
 RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+) \(([^\r\n]+)\)$")
 DOC_TESTS = re.compile(r"^\s*Doc-tests (\S+)$")
 RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:,.*)?$")
 MANIFEST = Path(__file__).with_name("ci_macos_runtime_tests.txt")
+EXCLUSIONS = Path(__file__).with_name("ci_macos_runtime_exclusions.txt")
 CONNECTORS = ["--manifest-path", "crates/Cargo.toml", "--workspace"]
 
 
@@ -101,27 +104,143 @@ def inventory(cargo: str, scope: list[str], workspace: str) -> tuple[set[str], s
     return discovered - ignored, ignored
 
 
-def mac_selection(discovered: set[str], manifest: Path = MANIFEST) -> set[str]:
-    """Resolve exact names and explicit module prefixes against Cargo's catalog."""
+def read_selectors(manifest: Path) -> list[str]:
     selectors = [
         rule for line in manifest.read_text(encoding="utf-8").splitlines()
         if (rule := line.partition("#")[0].strip())
     ]
     if not selectors or len(selectors) != len(set(selectors)):
         raise CoverageError("empty or duplicate macOS test selection")
+    return selectors
+
+
+def matches_selector(name: str, rule: str) -> bool:
+    return name.startswith(rule[:-1]) if rule.endswith("::*") else name == rule
+
+
+def mac_selection(discovered: set[str], manifest: Path = MANIFEST) -> set[str]:
+    """Resolve exact names and explicit module prefixes against Cargo's catalog."""
+    selectors = read_selectors(manifest)
     selected = set()
     for selector in selectors:
         # Only runtime binary names can be passed to Cargo's --tests filter.
-        prefix = selector.endswith("::*")
         matches = {
             test_id for test_id in discovered if not test_id.startswith("runtime/doc ")
-            and (test_id.split("\t", 1)[1].startswith(selector[:-1]) if prefix
-                 else test_id.split("\t", 1)[1] == selector)
+            and matches_selector(test_id.split("\t", 1)[1], selector)
         }
         if not matches:
             raise CoverageError(f"macOS selector matches no tests: {selector}")
         selected |= matches
     return selected
+
+
+def rust_functions(items: list[rust.Item], module: tuple[str, ...] = ()):
+    for item in items:
+        if item.kind == "fn":
+            yield module, item
+        elif item.kind == "mod" and item.members is not None:
+            yield from rust_functions(item.members, (*module, item.name))
+
+
+def fn_body(lexed: rust.Lexed, item: rust.Item) -> list[int]:
+    """Code tokens strictly inside the function body, without its outer cfg."""
+    last = item.last_token
+    while lexed.tokens[last].kind in ("ws", "comment"):
+        last -= 1
+    if not lexed.is_punct(last, "}"):
+        return []
+    return [
+        index for index in range(lexed.opener[last] + 1, last)
+        if lexed.tokens[index].kind not in ("ws", "comment", "doc", "idoc")
+    ]
+
+
+def has_platform_branch(lexed: rust.Lexed, body: list[int]) -> bool:
+    for position, index in enumerate(body[:-1]):
+        if not (lexed.is_ident(index, "cfg") or lexed.is_ident(index, "cfg_attr")):
+            continue
+        opening = body[position + 1]
+        if lexed.is_punct(opening, "!"):
+            opening = lexed.next_code(opening + 1)
+        elif position == 0 or not lexed.is_punct(body[position - 1], "["):
+            continue
+        if lexed.is_punct(opening, "(") and any(
+            lexed.is_ident(token, "target_os") for token in range(opening + 1, lexed.match[opening])
+        ):
+            return True
+    return False
+
+
+def platform_tests(lexed: rust.Lexed):
+    """Test bodies with a target_os predicate or a bare call to a same-file helper with one."""
+    functions = list(rust_functions(lexed.items))
+    tests = [(module, item) for module, item in functions if any(map(rust.is_test_attr, item.attrs))]
+    if not tests:
+        return
+    helpers = {
+        item.name for _, item in functions
+        if not any(map(rust.is_test_attr, item.attrs)) and has_platform_branch(lexed, fn_body(lexed, item))
+    }
+    for module, test in tests:
+        body = fn_body(lexed, test)
+        if has_platform_branch(lexed, body):
+            yield (*module, test.name), lexed.line(test.lead), "body"
+            continue
+        called = {
+            lexed.tok(token) for pos, token in enumerate(body[:-1])
+            if lexed.is_ident(token) and lexed.tok(token) in helpers
+            and lexed.is_punct(body[pos + 1], "(")
+            and (pos == 0 or lexed.tok(body[pos - 1]) not in (".", ":"))
+        }
+        if called:
+            yield (*module, test.name), lexed.line(test.lead), f"helper {', '.join(sorted(called))}"
+
+
+def read_exclusions(path: Path) -> set[str]:
+    exclusions = set()
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        entry, separator, reason = line.partition("#")
+        key = entry.strip()
+        if key:
+            if not separator or not reason.strip() or key in exclusions:
+                raise CoverageError(f"{path.name}:{line_no}: exclusion needs a unique test and a reason")
+            exclusions.add(key)
+    return exclusions
+
+
+def guard_macos_selection(root: Path, manifest: Path = MANIFEST, exclusions: Path = EXCLUSIONS) -> None:
+    """Require coverage before Cargo builds, using source module paths and the runtime selectors."""
+    selectors = read_selectors(manifest)
+    excluded = read_exclusions(exclusions)
+    source = rust.DirSource(root)
+    runtime_crates = set(tomllib.loads(source.read("Cargo.toml"))["workspace"]["members"])
+    trees = {}
+    checked = set()
+    problems = []
+    for path in source.files():
+        if not (path.startswith("crates/") and path.endswith(".rs") and "target_os" in source.read(path)):
+            continue
+        tests = list(platform_tests(source.lexed(path)))
+        if not tests:
+            continue
+        crate = rust.crate_dir(path, source)
+        if crate and crate not in trees:
+            trees[crate] = rust.crate_tree(source, crate)
+        contexts = trees[crate].contexts.get(path, []) if crate else []
+        if not contexts:
+            problems.append(f"{path}: cannot resolve platform-sensitive tests to a Cargo target")
+        for module, line, cause in tests:
+            for context in contexts:
+                name = "::".join((*context.module[1:], *module))
+                key = f"{path}:{name}"
+                checked.add(key)
+                selected = crate in runtime_crates and any(matches_selector(name, rule) for rule in selectors)
+                if not selected and key not in excluded:
+                    problems.append(f"{path}:{line}: {name} ({cause}) needs Mac execution or a reviewed exclusion")
+    problems.extend(f"stale macOS exclusion: {key}" for key in sorted(excluded - checked))
+    if problems:
+        raise CoverageError("\n".join(dict.fromkeys(problems)))
+    print(f"Mac platform selection checked {len(checked)} tests ({len(excluded)} reviewed exclusions)")
 
 
 def compare_sets(label: str, expected: set[str], actual: set[str]) -> None:
@@ -197,6 +316,7 @@ def require_children(mode: str, macos: str, ubuntu: str, baseline: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check-macos-selection")
     children = commands.add_parser("children")
     children.add_argument("mode", choices=("full", "split", "compare"))
     children.add_argument("macos")
@@ -216,6 +336,8 @@ def main() -> int:
     try:
         if args.command == "verify":
             verify(args.mac, args.ubuntu, args.sha, args.full_mac)
+        elif args.command == "check-macos-selection":
+            guard_macos_selection(Path.cwd())
         elif args.command == "children":
             require_children(args.mode, args.macos, args.ubuntu, args.baseline)
         elif args.list_only:
@@ -225,7 +347,7 @@ def main() -> int:
             with args.log.open(encoding="utf-8", errors="replace") as stream:
                 executed, _ = test_ids(stream, "connectors", listing=False)
             write_receipt(args.receipt, executed)
-    except (CoverageError, OSError, KeyError, TypeError) as error:
+    except (CoverageError, OSError, KeyError, TypeError, rust.SourceError, tomllib.TOMLDecodeError) as error:
         print(f"ci_rust_coverage: {error}", file=sys.stderr)
         return 1
     return 0

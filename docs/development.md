@@ -139,7 +139,12 @@ both format checks. The macOS job runs Clippy for both workspaces, macOS
 surface checks, the layout receipt, and the runtime tests selected in
 [`scripts/ci_macos_runtime_tests.txt`](../scripts/ci_macos_runtime_tests.txt).
 Keep native watcher, APFS, and xattr assertions in that selection even when
-the tests also run on Ubuntu. The daily cache refresh and ordinary full
+the tests also run on Ubuntu. Before either workspace builds on the selected
+Mac job, the source guard checks test bodies and direct unqualified calls to
+same-file functions for OS-dependent cfgs. Add the test to the selection or
+record a test-specific reason in
+[`scripts/ci_macos_runtime_exclusions.txt`](../scripts/ci_macos_runtime_exclusions.txt)
+when it has no Mac-specific assertion to cover. The daily cache refresh and ordinary full
 dispatch still run the full Mac suite.
 
 The queue compares both jobs' executed IDs with the unfiltered runnable Mac

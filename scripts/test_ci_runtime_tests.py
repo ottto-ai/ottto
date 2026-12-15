@@ -204,6 +204,99 @@ class CoverageTests(unittest.TestCase):
             require('compare', 'success', 'success', 'skipped')
 
 
+class MacSelectionGuardTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/runtime"]\n')
+        crate = self.root / "crates/runtime"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "runtime"\n')
+        (crate / "src/lib.rs").write_text('mod checks;\n')
+        self.source = crate / "src/checks.rs"
+        self.manifest = self.root / "macos.txt"
+        self.manifest.write_text('checks::selected::*\n')
+        self.exclusions = self.root / "excluded.txt"
+        self.exclusions.write_text('# Reviewed exclusions\n')
+
+    def guard(self, source):
+        self.source.write_text(source)
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.coverage.guard_macos_selection(self.root, self.manifest, self.exclusions)
+
+    def test_selected_platform_tests_pass(self):
+        self.guard("""
+mod selected {
+    #[test]
+    fn native() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(cfg!(target_os = "macos") || cfg!(target_os = "linux"));
+    }
+}
+""")
+
+    def test_an_unselected_test_with_an_os_specific_assertion_fails(self):
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::native \(body\)"):
+            self.guard("""
+#[test]
+fn native() {
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let answer = cfg!(target_os = "macos");
+}
+""")
+
+    def test_unselected_caller_of_platform_helper_fails(self):
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::native \(helper answer\)"):
+            self.guard("""
+fn answer() -> bool { cfg!(target_os = "macos") }
+#[test]
+fn native() { assert_eq!(answer(), false); }
+""")
+
+    def test_a_reasoned_exact_exclusion_passes(self):
+        self.exclusions.write_text(
+            'crates/runtime/src/checks.rs:checks::linux_watch # Only Linux adds an inotify assertion.\n'
+        )
+        self.guard("""
+#[test]
+fn linux_watch() {
+    #[cfg(target_os = "linux")]
+    assert!(true);
+}
+""")
+        self.exclusions.write_text('crates/runtime/src/checks.rs:checks::linux_watch\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, "needs a unique test and a reason"):
+            self.guard("")
+
+    def test_portable_body_ignores_comments_strings_and_outer_cfg(self):
+        self.guard("""
+#[cfg(target_os = "macos")]
+#[test]
+fn portable_body() {
+    // #[cfg(target_os = "macos")] panic!();
+    let text = r#"cfg!(target_os = "macos")"#;
+    assert!(!text.is_empty());
+}
+""")
+
+    def test_connector_cfg_requires_review_even_if_name_matches_runtime_selector(self):
+        crate = self.root / "crates/connector"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "connector"\n')
+        (self.root / "crates/Cargo.toml").write_text('[workspace]\nmembers = ["connector"]\n')
+        (crate / "src/lib.rs").write_text("""
+mod checks {
+    mod selected {
+        #[test]
+        fn connector_only() { assert!(cfg!(target_os = "macos")); }
+    }
+}
+""")
+        with self.assertRaisesRegex(runner.coverage.CoverageError, "checks::selected::connector_only"):
+            self.guard("")
+
+
 class SummaryTests(unittest.TestCase):
     STREAM = [
         '\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs (target/debug/deps/ottto_core-0123abcd)\n',
