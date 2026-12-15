@@ -293,7 +293,12 @@ pub(crate) mod money_mark {
 /// (`observed_at >= T`), so a cold read equals a stored one. Anything else
 /// goes through the operator command.
 /// 2: org lines govern requests from `ACCOUNT_RULE_FROM`.
-pub(crate) const RULE_EPOCH: u8 = 2;
+/// 3: advisor iterations split from the request's own usage, only for a
+/// request first admitted at this epoch or later (`ADVISOR_SPLIT_EPOCH`):
+/// one admitted earlier keeps them in its own usage, as it counted them.
+pub(crate) const RULE_EPOCH: u8 = 3;
+/// The first epoch whose requests split advisor iterations (parse time).
+pub(crate) const ADVISOR_SPLIT_EPOCH: u8 = 3;
 
 /// Money-rule versions and the marks each one re-reads. Version 1 is the
 /// switch-on, whose revision 3 already re-reads every file. A later money

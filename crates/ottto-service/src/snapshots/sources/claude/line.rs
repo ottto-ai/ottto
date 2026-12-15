@@ -721,6 +721,10 @@ pub(in crate::snapshots) fn apply_claude_code_line(
         // A record without the field stays effort-unknown, which is the honest
         // answer: the local OTLP sidecar no longer carries effort at all.
         let reasoning_effort = claude_transcript_effort(value);
+        let unnamed_advisor = claude_code_usage_iterations(root).iter().any(|iteration| {
+            iteration.get("type").and_then(Value::as_str) == Some("advisor_message")
+                && claude_code_advisor_model(iteration).is_none()
+        });
         let (usage, advisor) = claude_code_split_advisor(value, usage, root);
         accumulator.observe_claude_response(
             value,
@@ -731,6 +735,7 @@ pub(in crate::snapshots) fn apply_claude_code_line(
             reasoning_effort,
             Some(effective_input_context),
             advisor,
+            unnamed_advisor,
         );
     }
     accumulator.session_start.observe_claude_line(

@@ -19,7 +19,7 @@ impl SnapshotAccumulator {
     /// admits exactly one terminal observation after the full file is read.
     /// Each advisor model's usage is retained beside it as its own observation
     /// (`claude_advisor_key`), with the response's sequence.
-    #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+    #[expect(clippy::too_many_arguments, reason = "10 args; no options struct yet")]
     pub(in crate::snapshots) fn observe_claude_response(
         &mut self,
         value: &Value,
@@ -30,6 +30,7 @@ impl SnapshotAccumulator {
         reasoning_effort: Option<String>,
         computed_effective_input_context: Option<u64>,
         advisor: Vec<ClaudeAdvisorUsage>,
+        unnamed_advisor: bool,
     ) {
         let tool_uses = claude_response_tool_uses(value);
         let cache_slot = claude_cache_request_slot(
@@ -42,7 +43,15 @@ impl SnapshotAccumulator {
             string_at(value, &["requestId"]).or_else(|| string_at(value, &["request_id"]));
         let key = claude_response_key(value, self.claude_response_sequence);
         self.claude_response_record_count = self.claude_response_record_count.saturating_add(1);
-        let (usage, advisor) = self.claude_response_basis(&key, usage, advisor);
+        let Some((usage, advisor)) =
+            self.claude_response_basis(&key, usage, advisor, unnamed_advisor)
+        else {
+            // An advisor entry naming no model on a split response: its
+            // tokens may repeat the response's advisor part. Never counted
+            // twice; the response keeps its earlier records.
+            self.note_dropped_usage();
+            return;
+        };
         let advisor_selector = (!advisor.is_empty()).then(|| claude_advisor_selector(&selector));
         let advisor_inputs =
             (!advisor.is_empty()).then(|| (key.clone(), request_id.clone(), timestamp.clone()));
@@ -101,31 +110,38 @@ impl SnapshotAccumulator {
         }
     }
 
-    /// The record's usage and advisor parts on the basis its response's
-    /// retained records already use: a response whose records count advisor
-    /// tokens in its own usage keeps them there.
+    /// The record's usage and advisor parts on the basis its response
+    /// already uses, so one response never mixes the two. A response first
+    /// admitted before `ADVISOR_SPLIT_EPOCH` (saved by an older build) keeps
+    /// advisor tokens in its own usage; so does one whose retained records
+    /// already hold them there (an unsplit first record). None for a record
+    /// whose advisor entry names no model on a response holding an advisor
+    /// part: its tokens could repeat that part.
     fn claude_response_basis(
         &self,
         key: &str,
         usage: UsageTotals,
         advisor: Vec<ClaudeAdvisorUsage>,
-    ) -> (UsageTotals, Vec<ClaudeAdvisorUsage>) {
+        unnamed_advisor: bool,
+    ) -> Option<(UsageTotals, Vec<ClaudeAdvisorUsage>)> {
         if advisor.is_empty() {
-            return (usage, advisor);
+            let repeats = unnamed_advisor && self.claude_responses.has_advisor_part(key);
+            return (!repeats).then_some((usage, advisor));
         }
+        let Some(existing) = self.claude_responses.get(key) else {
+            return Some((usage, advisor));
+        };
         let mut whole = usage.clone();
         for part in &advisor {
             let added = whole.add(&part.usage);
             debug_assert!(added);
         }
-        if self
-            .claude_responses
-            .get(key)
-            .is_some_and(|existing| existing.holds_whole_basis(&usage, &whole))
+        if existing.rule_epoch < claude_request_money::e2::ADVISOR_SPLIT_EPOCH
+            || existing.holds_whole_basis(&usage, &whole)
         {
-            return (whole, Vec::new());
+            return Some((whole, Vec::new()));
         }
-        (usage, advisor)
+        Some((usage, advisor))
     }
 
     /// Retain one advisor model's usage of the response under `key`: an

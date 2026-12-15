@@ -3246,17 +3246,18 @@ fn uncopied_numeric_case(name: &str, a: &[(&str, u64)], b: &[(&str, u64)], input
     }
 }
 
-/// One uncopied row: `(id, own input, advisor input)`.
-type AdvisorRow<'a> = (&'a str, u64, Option<u64>);
+/// One uncopied row: `(id, own input, advisor input, executor model)`.
+type AdvisorRow<'a> = (&'a str, u64, Option<u64>, &'a str);
 /// Twin rows a and b, then emitted input, dropped copies, disclosed overcounts.
 type AdvisorTwinCase<'a> = (&'a [AdvisorRow<'a>], &'a [AdvisorRow<'a>], u64, u64, u64);
 
 /// Uncopied rows of one request with an advisor part.
 fn uncopied_advisor_rows(rows: &[AdvisorRow<'_>]) -> String {
     rows.iter()
-        .map(|(id, own, advisor)| {
+        .map(|(id, own, advisor, model)| {
             let mut row: serde_json::Value =
                 serde_json::from_str(&line(ROOT, id, AT, *own)).unwrap();
+            row["message"]["model"] = json!(model);
             let mut iterations =
                 vec![json!({"type":"message","input_tokens":own,"output_tokens":0})];
             if let Some(advisor) = advisor {
@@ -3273,13 +3274,16 @@ fn uncopied_advisor_rows(rows: &[AdvisorRow<'_>]) -> String {
 /// [money] Same-session twins of one request compare model by model: a copy
 /// is dropped only for one that holds its own usage and each advisor part. A
 /// larger executor without the advisor part never erases the advisor row;
-/// both copies stay counted and the overcount is disclosed. Both discovery
-/// orders.
+/// both copies stay counted and the overcount is disclosed; so do copies
+/// whose executors price under different models. Both discovery orders.
 #[test]
 fn e2_pipeline_uncopied_t_advisor_parts() {
-    let cases: [AdvisorTwinCase<'_>; 2] = [
-        (&[("R", 10, None)], &[("R", 10, Some(3))], 13, 1, 0),
-        (&[("R", 10, Some(3))], &[("R", 12, None)], 25, 0, 1),
+    const H: &str = "claude-haiku-4-5";
+    const S: &str = "claude-sonnet-4-5";
+    let cases: [AdvisorTwinCase<'_>; 3] = [
+        (&[("R", 10, None, H)], &[("R", 10, Some(3), H)], 13, 1, 0),
+        (&[("R", 10, Some(3), H)], &[("R", 12, None, H)], 25, 0, 1),
+        (&[("R", 10, Some(3), H)], &[("R", 10, Some(3), S)], 26, 0, 1),
     ];
     for (n, (a, b, input, drops, overcount)) in cases.into_iter().enumerate() {
         for a_first in [true, false] {

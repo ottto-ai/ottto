@@ -1155,6 +1155,7 @@ mod tests {
                     None,
                     None,
                     Vec::new(),
+                    false,
                 );
             }
             a.finalize_claude_responses();

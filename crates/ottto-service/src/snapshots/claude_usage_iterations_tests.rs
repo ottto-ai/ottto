@@ -482,3 +482,86 @@ fn claude_advisor_basis_is_kept_per_response() {
     assert_eq!(rows("claude-opus-5-5"), [0, 60]);
     assert_eq!([item.request_count, item.input_tokens], [3, 325]);
 }
+
+/// Parse two records of one response into one emitted item; `before` runs
+/// between them (a saved book's state).
+fn parse_response(
+    first: &Value,
+    second: &Value,
+    before: impl FnOnce(&mut SnapshotAccumulator),
+) -> SnapshotItem {
+    let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    apply_claude_code_line(first, &mut accumulator);
+    before(&mut accumulator);
+    apply_claude_code_line(second, &mut accumulator);
+    accumulator.finalize_claude_responses();
+    let path = std::path::Path::new("/synthetic/session.jsonl");
+    let mut items = accumulator.into_items(path, "2026-12-15T10:00:00Z", "fp".into(), None);
+    assert_eq!(items.len(), 1);
+    items.remove(0)
+}
+
+fn model_input(item: &SnapshotItem) -> Vec<(String, u64)> {
+    let mut rows = BTreeMap::<String, u64>::new();
+    for row in &item.model_usage {
+        *rows.entry(row.model.clone()).or_default() += row.input_tokens;
+    }
+    rows.into_iter().collect()
+}
+
+/// [money] [regress] A response first admitted before the advisor split's
+/// rule epoch (a book saved by an older build) keeps its advisor tokens in
+/// its own usage on every later record; a response first admitted at the
+/// split epoch splits. An advisor entry naming no model after the split is
+/// never counted on top of the advisor part.
+#[test]
+fn claude_advisor_split_follows_the_response_epoch() {
+    let opus = Some("claude-opus-5-5");
+    let first = advisor_record(0, true, flat(100, 1, 0), json!([]), "2026-12-15T09:00:00Z");
+    let grown = advisor_record(
+        0,
+        true,
+        flat(160, 2, 0),
+        json!([
+            call("message", None, 160, 2, 0),
+            call("advisor_message", opus, 50, 0, 0)
+        ]),
+        "2026-12-15T09:00:01Z",
+    );
+    let sonnet = |input: u64| ("claude-sonnet-5-5".to_string(), input);
+    let opus_row = |input: u64| ("claude-opus-5-5".to_string(), input);
+    let older = parse_response(&first, &grown, |accumulator| {
+        let key = accumulator.claude_responses.slot_keys()[0].to_owned();
+        accumulator
+            .claude_responses
+            .get_mut(&key)
+            .expect("first record retained")
+            .rule_epoch = crate::snapshots::claude_request_money::e2::ADVISOR_SPLIT_EPOCH - 1;
+    });
+    assert_eq!(model_input(&older), [sonnet(210)]);
+    let current = parse_response(&first, &grown, |_| {});
+    assert_eq!(model_input(&current), [opus_row(50), sonnet(160)]);
+
+    let split = advisor_record(
+        1,
+        true,
+        flat(100, 1, 0),
+        json!([
+            call("message", None, 100, 1, 0),
+            call("advisor_message", opus, 50, 0, 0)
+        ]),
+        "2026-12-15T09:00:00Z",
+    );
+    let unnamed = advisor_record(
+        1,
+        true,
+        flat(120, 2, 0),
+        json!([
+            call("message", None, 120, 2, 0),
+            call("advisor_message", None, 50, 0, 0)
+        ]),
+        "2026-12-15T09:00:01Z",
+    );
+    let kept = parse_response(&split, &unnamed, |_| {});
+    assert_eq!(model_input(&kept), [opus_row(50), sonnet(100)]);
+}

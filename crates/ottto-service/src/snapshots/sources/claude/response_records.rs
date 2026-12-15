@@ -56,6 +56,14 @@ impl ClaudeResponseBook {
         keys
     }
 
+    /// Whether the response under `response_key` holds an advisor part.
+    /// Scans the index: called only for a rare record shape.
+    pub(in crate::snapshots) fn has_advisor_part(&self, response_key: &str) -> bool {
+        self.index
+            .iter()
+            .any(|(key, _)| claude_advisor_key_response(key) == Some(response_key))
+    }
+
     pub(in crate::snapshots) fn get(&self, key: &str) -> Option<&ClaudeResponseObservation> {
         let slot = *self.index.get(key)?;
         self.responses.get(slot as usize)
@@ -748,6 +756,7 @@ impl ClaudeTranscriptUsageOccurrence {
     /// replace it without losing a model's row.
     pub(in crate::snapshots) fn covers(&self, other: &Self) -> bool {
         self.usage.is_monotonic_after(&other.usage)
+            && self.same_executor_pricing(other)
             && other.advisor.iter().all(|part| {
                 self.advisor.iter().any(|mine| {
                     mine.model == part.model
@@ -757,9 +766,20 @@ impl ClaudeTranscriptUsageOccurrence {
             })
     }
 
+    /// With an advisor part on either copy, both executors must price alike
+    /// (model, selector, effort) before one copy can stand for the other.
+    /// Copies without advisor parts compare as before.
+    fn same_executor_pricing(&self, other: &Self) -> bool {
+        (self.advisor.is_empty() && other.advisor.is_empty())
+            || (self.model == other.model
+                && self.reasoning_effort == other.reasoning_effort
+                && *self.selector == *other.selector)
+    }
+
     /// Whether two copies of a request carry the same usage, model by model.
     pub(in crate::snapshots) fn same_usage(&self, other: &Self) -> bool {
         self.usage == other.usage
+            && self.same_executor_pricing(other)
             && self.advisor.len() == other.advisor.len()
             && other.advisor.iter().all(|part| self.advisor.contains(part))
     }
