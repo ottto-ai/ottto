@@ -1465,11 +1465,9 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
     fs::remove_dir_all(repo).unwrap();
 }
 
-/// A partial clone whose promisor remote names a command transport, which
-/// its own config allows: plain git runs that command to fetch a missing
-/// object; the daemon's probe neither fetches nor runs it, on Git versions
-/// with or without the lazy-fetch switch. The command and its marker are
-/// relative to the worktree, so no temp path reaches a shell.
+/// Use cat-file to request a missing object on the installed Git. Check the
+/// transport marker both with normal probe settings and with lazy fetching
+/// enabled to exercise the protocol restriction independently.
 #[test]
 fn git_probes_never_fetch_through_a_repository_configured_transport() {
     let repo = temp_dir("git-lazy-fetch");
@@ -1503,7 +1501,17 @@ fn git_probes_never_fetch_through_a_repository_configured_transport() {
 
     let probe = git_stdout_capped(&repo, &["cat-file", "-p", &missing], 1024);
     assert!(matches!(probe, Err(GitOutputError::Exit(_))), "{probe:?}");
-    assert!(!marker.exists(), "the probe never fetches");
+    assert!(!marker.exists(), "the probe did not run the transport");
+    let names = std::env::vars_os().map(|(name, _)| name);
+    let output = git_command(&repo, &["cat-file", "-p", &missing], names)
+        .unwrap()
+        .env("GIT_NO_LAZY_FETCH", "0")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("transport 'ext' not allowed"), "{stderr}");
+    assert!(!marker.exists());
     fs::remove_dir_all(repo).unwrap();
 }
 

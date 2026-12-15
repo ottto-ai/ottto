@@ -985,18 +985,16 @@ pub(crate) enum GitOutputError {
     TimedOut,
 }
 
-/// Every git process the daemon runs is built here, so a workspace's own
-/// config cannot make it run a command, contact a remote or prompt. Lazy
-/// promisor fetching is off (`GIT_NO_LAZY_FETCH`, Git 2.45+). For older Git,
-/// whose index reads may still start a lazy `git fetch` child, the child
-/// inherits all of this: an unguessable, nonempty protocol allowlist
-/// (`GIT_ALLOW_PROTOCOL` overrides any `protocol.<name>.allow` in repository
-/// config, which `protocol.allow=never` alone does not) admits no transport,
-/// so no remote helper, ssh command or upload-pack runs; an empty
-/// `fetch.bundleURI` downloads nothing; credential helpers and askpass are
-/// cleared and terminal prompts are off. Hooks and fsmonitor are off; an
-/// empty `core.fsmonitor` disables it on every Git version, where Git 2.35
-/// and older run `false` as a hook command.
+/// Build the daemon's rev-parse and cached ls-files probes. Review any new
+/// command separately. For example, status and diff can invoke workspace
+/// filters that these settings do not disable.
+///
+/// Git 2.45+ honors `GIT_NO_LAZY_FETCH`. Older Git may start a fetch child
+/// that inherits `GIT_ALLOW_PROTOCOL`. This random allowlist overrides even
+/// repository-specific `protocol.<name>.allow` settings. Clear the bundle URI,
+/// credential helpers and askpass, and disable prompts, hooks and fsmonitor.
+/// Use an empty `core.fsmonitor` because Git 2.35 and older treat `false`
+/// as a hook command.
 fn git_command(
     dir: &Path,
     args: &[&str],

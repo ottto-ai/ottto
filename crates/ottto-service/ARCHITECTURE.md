@@ -449,19 +449,22 @@ wait for a worker. A stalled read keeps its slot; a timeout, or a pool whose
 workers all hold stalled reads, refuses the read. The harvest logs refusals
 by reason without paths or config contents.
 
-One harvest reads each project config path once, and the approval,
-cross-project veto and managed policy passes share that outcome. A refused
+One harvest reads each project config path once. Approval, cross-project
+vetoes, managed policy and loading mode share that outcome. A refused
 project settings file, or an MCP file whose read timed out, found no worker
 or failed, leaves the harvest's config unknown, even when no server was
 found: the harvest starts no server and preserves its last published
 inventory. A refused settings file also never approves that project's
-`.mcp.json` servers. A refused loading override yields an unknown mode.
+`.mcp.json` servers. A refused loading-only override yields an unknown mode.
+I/O errors resolving a Codex plugin's declared MCP file defer publication.
+Missing files and files outside the plugin root declare nothing.
 
-Every git process the daemon runs is built by `context_footprint::git_command`.
-Command-line config and environment keep a workspace's own config from making
-git run a command, contact a remote or prompt: no lazy promisor fetch, an
-unguessable protocol allowlist that admits no transport, no bundle download,
-no credential helper or askpass, and no hooks or fsmonitor.
+The daemon builds its `rev-parse` and cached `ls-files` probes with
+`context_footprint::git_command`. It disables hooks, fsmonitor, credential
+helpers, prompts and lazy fetching where supported. A random protocol
+allowlist restricts transports even when Git starts a lazy fetch child.
+Review new commands separately. For example, `status` and `diff` can run
+repository-defined filters that the helper leaves in place.
 
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
