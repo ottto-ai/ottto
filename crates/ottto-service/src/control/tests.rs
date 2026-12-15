@@ -17322,6 +17322,7 @@ fn test_machine() -> MachineIdentity {
 }
 
 mod claude_settings;
+mod managed_config_preview;
 mod scan_state;
 use scan_state::setup_scan_state;
 mod admission_matrix;

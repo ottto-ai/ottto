@@ -36,7 +36,7 @@ NOT_ACQUIRED="was not acquired by Runner"
 usage() {
   cat <<'USAGE'
 Usage: pr_merge_when_mac_green.sh [--repo <owner/name>] [--interval <seconds>]
-                                  [--timeout <seconds>] <pr-number>
+                                  [--timeout <seconds>] <pr-number> [<pr-number>...]
 
 Refuses at once unless the base branch has a merge queue. Marks the PR ready
 for review if it is a draft, then waits until each pull-request check
@@ -59,6 +59,8 @@ the guard enqueues the same head again, at most twice per guard run, and only
 for a queue run created after this guard run first enqueued the PR.
 The queue's configured merge method applies; no administrator bypass is used.
 Rerunning the guard for a PR that is already queued resumes the wait.
+With several distinct PR numbers, each guard runs concurrently and enqueues its
+PR as soon as it is ready, so ready PRs can share a merge group.
 
 Not ready (keeps waiting): a required check run missing, still queued or in
 progress, skipped or neutral; mergeability UNKNOWN. A workflow_dispatch or push
@@ -87,6 +89,11 @@ Exit codes:
   5  the PR head changed while waiting; rerun for the new head
   6  timed out waiting for required checks or the merge queue
   7  a gh command failed (view, rules, ready, or enqueue)
+
+Batch mode prefixes each guard's output with its PR number and prints one
+summary line per PR. The batch exits 0 if all merged. Otherwise it returns the
+highest-priority failure in order 2, 7, 3, 4, 5, 6, then the first unexpected
+nonzero status in input order. INT and TERM stop the guards (130 and 143).
 USAGE
 }
 
@@ -108,7 +115,61 @@ is_uint() {
   esac
 }
 
-pr=""
+stop_batch() {
+  local status="$1" pid
+  trap '' INT TERM
+  # Each worker has its own process group, including its poll and output commands.
+  for pid in $(jobs -pr); do
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  wait
+  exit "$status"
+}
+
+run_batch() {
+  local prs=("$@") pids=() statuses=()
+  local pr i status result priority batch_priority=0 batch_status=0
+
+  set -m
+  trap 'stop_batch 130' INT
+  trap 'stop_batch 143' TERM
+  for pr in "${prs[@]}"; do
+    (
+      set +m
+      "$BASH" "${BASH_SOURCE[0]}" --interval "$interval" --timeout "$timeout" "$pr" 2>&1 \
+        | awk -v prefix="#$pr: " '{ print prefix $0; fflush() }'
+    ) &
+    pids+=("$!")
+  done
+
+  for i in "${!pids[@]}"; do
+    status=0
+    wait "${pids[i]}" || status=$?
+    statuses[i]="$status"
+  done
+
+  for i in "${!prs[@]}"; do
+    status="${statuses[i]}"
+    case "$status" in
+      0) result=merged; priority=0 ;;
+      "$EXIT_USAGE") result=usage; priority=7 ;;
+      "$EXIT_GH") result=gh-error; priority=6 ;;
+      "$EXIT_REFUSED") result=refused; priority=5 ;;
+      "$EXIT_RED") result=red; priority=4 ;;
+      "$EXIT_HEAD_MOVED") result=head-moved; priority=3 ;;
+      "$EXIT_TIMEOUT") result=timeout; priority=2 ;;
+      *) result=failed; priority=1 ;;
+    esac
+    printf '#%s %s exit=%s\n' "${prs[i]}" "$result" "$status"
+    if [ "$priority" -gt "$batch_priority" ]; then
+      batch_priority="$priority"
+      batch_status="$status"
+    fi
+  done
+  exit "$batch_status"
+}
+
+prs=()
 interval="$DEFAULT_INTERVAL"
 timeout="$DEFAULT_TIMEOUT"
 
@@ -138,20 +199,41 @@ while [ "$#" -gt 0 ]; do
       die "$EXIT_USAGE" "unknown option: $1"
       ;;
     *)
-      [ -z "$pr" ] || die "$EXIT_USAGE" "only one PR number is accepted"
-      pr="$1"
+      prs+=("$1")
       shift
       ;;
   esac
 done
 
-[ -n "$pr" ] || { usage >&2; die "$EXIT_USAGE" "missing PR number"; }
-is_uint "$pr" || die "$EXIT_USAGE" "PR must be a number: $pr"
-pr=$((10#$pr))
+[ -n "${prs[0]:-}" ] || { usage >&2; die "$EXIT_USAGE" "missing PR number"; }
+if [ "${#prs[@]}" -eq 1 ]; then
+  pr="${prs[0]}"
+  is_uint "$pr" || die "$EXIT_USAGE" "PR must be a number: $pr"
+  pr=$((10#$pr))
+else
+  seen=" "
+  for i in "${!prs[@]}"; do
+    pr="${prs[i]}"
+    is_uint "$pr" || die "$EXIT_USAGE" "PR must be a number: $pr"
+    # Strip leading zeroes so alternate spellings cannot launch two guards.
+    number="${pr#"${pr%%[!0]*}"}"
+    number="${number:-0}"
+    [ "$number" = "$((10#$number))" ] || die "$EXIT_USAGE" "PR number is out of range: $pr"
+    case "$seen" in
+      *" $number "*) die "$EXIT_USAGE" "duplicate PR number: $pr" ;;
+    esac
+    seen="$seen$number "
+    prs[i]="$number"
+  done
+fi
 is_uint "$interval" || die "$EXIT_USAGE" "--interval must be whole seconds: $interval"
 is_uint "$timeout" || die "$EXIT_USAGE" "--timeout must be whole seconds: $timeout"
 [ "$interval" -ge "$MIN_INTERVAL" ] \
   || die "$EXIT_USAGE" "--interval must be at least $MIN_INTERVAL seconds"
+
+if [ "${#prs[@]}" -gt 1 ]; then
+  run_batch "${prs[@]}"
+fi
 
 for tool in gh jq; do
   command -v "$tool" >/dev/null 2>&1 || die "$EXIT_USAGE" "required command not found: $tool"
