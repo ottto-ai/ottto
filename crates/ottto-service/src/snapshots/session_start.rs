@@ -933,7 +933,7 @@ impl SessionStartState {
     }
 
     /// Restores the opening-settings fact into a decoded body: its blob and
-    /// call keys must be the ones the fact was written beside. Only a v2
+    /// call keys must be the ones the fact was written beside. A v2 or v3
     /// fact holds the MCP schema count; a v1 fact leaves it unknown.
     pub(in crate::snapshots) fn take_opening_fact(
         &mut self,
@@ -1336,6 +1336,12 @@ impl SessionStartState {
             }
         }
         self.mcp_schemas = mcp_schemas.filter(|_| !self.parts_unmeasurable);
+        // The count is stored beside the MCP schema count. Without it (a
+        // checkpoint from a build before that count) the count cannot be
+        // kept, so request 1 with media stays unmeasured, as before.
+        if media_blocks > 0 && self.mcp_schemas.is_none() {
+            self.parts_unmeasurable = true;
+        }
         if self.mcp_schemas.is_some() {
             self.start_media_blocks = media_blocks;
         }

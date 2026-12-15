@@ -465,6 +465,39 @@ fn mcp_schemas_survive_a_checkpoint_across_request_one() {
         .expect("measured");
     assert_eq!(start.start_chars_tools, Some(212));
     assert_eq!(start.start_chars_mcp_schemas, None);
+
+    // A user image in request 1. One pass keeps the split and its count. A
+    // v1 checkpoint (an older build) after the shape cannot keep the count,
+    // so the resumed request 1 sends no split rather than one without it.
+    let mut image_lines = lines.clone();
+    image_lines[3]["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "image"}));
+    let finish = |state: SessionStartState| {
+        state
+            .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
+            .unwrap_or_default()
+    };
+    let mut one_pass = SessionStartState::default();
+    observe(&mut one_pass, &image_lines[..6]);
+    let start = finish(one_pass);
+    assert_eq!(start.start_parts_method, Some(CLAUDE_PARTS_METHOD));
+    assert_eq!(start.start_prompt_media_blocks, Some(1));
+    let mut early = SessionStartState::default();
+    observe(&mut early, &image_lines[..3]);
+    early.mcp_schemas = None;
+    let early_body = Enc::count_write(1 << 20, |e| early.put(e)).unwrap();
+    let early_fact = Enc::count_write(1 << 20, |e| early.put_opening_fact(e)).unwrap();
+    let mut resumed = SessionStartState::take(&mut Dec::new(&early_body)).unwrap();
+    let mut d = Dec::new(&early_fact);
+    resumed.take_opening_fact(&mut d, false).unwrap();
+    d.finish().unwrap();
+    observe(&mut resumed, &image_lines[3..6]);
+    let start = finish(resumed);
+    assert_eq!(start.start_parts_method, None);
+    assert_eq!(start.start_chars_prompt, None);
+    assert_eq!(start.start_prompt_media_blocks, None);
 }
 
 #[test]
