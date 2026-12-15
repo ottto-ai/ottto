@@ -100,6 +100,11 @@ they are sent verbatim as the MCP server reported them, so they can contain
 whatever text the server put there, including paths. Ottto does not add paths to
 them.
 
+Setup scans can upload a redacted preview of Codex and Claude Code telemetry
+settings. An eligible endpoint can include its scheme, host and port, including
+private IP addresses and short internal hostnames. Codex preview values require
+the TOML parser to confirm the assignment's scope.
+
 Raw provider account and organization ids are identifiers, not credentials.
 Agent status uploads carry them on the account block and on plan observations,
 next to their domain-separated hashes, so the backend can recompute those
