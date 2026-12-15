@@ -31,7 +31,7 @@ impl PassSeen {
 }
 
 /// An earlier pass left consent and one pending list (its recheck failed)
-/// with Readable labels remembered On; then one inventory pass runs whose
+/// with Readable labels remembered On and a saved harvest grant; then one inventory pass runs whose
 /// first answer is open and whose recheck answers `recheck`. The mock
 /// server must take exactly `requests` requests. `None` where the platform
 /// reports no file birth.
@@ -59,6 +59,9 @@ fn late_pass(
     let mut open = hint(1, true, true);
     open.mcp_tool_catalog_consent_since = Some(CATALOG_CONSENT_SINCE.to_owned());
     assert!(remembered_policy(&support_dir, &identity, Some(&open)).names());
+    // A saved harvest grant, so a stop that saves the opt-out shows.
+    let marker = org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode);
+    assert!(harvest_allowed(&marker, &identity, Some(true)));
     let seen = Seen {
         support_dir: &support_dir,
         source: SnapshotSource::ClaudeCode,
@@ -176,7 +179,7 @@ fn both_switches_off_at_the_recheck_remember_labels_off() {
         !pass.names,
         "labels Off is remembered before the opt-out stops the pass"
     );
-    assert!(!pass.harvest);
+    assert!(!pass.harvest, "the opt-out replaces the saved grant");
 }
 
 /// [regress] An Off seen elsewhere while the recheck is in flight: the
