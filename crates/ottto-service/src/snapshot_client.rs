@@ -798,6 +798,9 @@ pub struct ActivityHintResponse {
     /// body; missing/null/unknown sends no memory inventory.
     #[serde(default)]
     pub agent_memory_inventory_contract: Option<String>,
+    /// Only an explicit `true` adds each folder's auto-compact settings.
+    #[serde(skip)]
+    pub agent_memory_inventory_auto_compact: bool,
     /// Exact `scheduled_task_inventory.v1` once the receiver takes the
     /// Claude desktop scheduled task list. Set only by `decode_activity_hint`,
     /// tolerantly: missing, malformed or unknown sends no list. Never
@@ -877,6 +880,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .map_err(|error| anyhow!("parse activity hint response failed: {error}"))?;
     hint.max_snapshot_item_bytes = value.get("max_snapshot_item_bytes").and_then(Value::as_u64);
     let text = |key| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let flag = |key| value.get(key).and_then(Value::as_bool);
     hint.claude_otel_only_sessions_contract = text("claude_otel_only_sessions_contract");
     hint.claude_otel_only_pairing_floor = text("claude_otel_only_pairing_floor");
     hint.claude_otel_only_pairing_ceiling = text("claude_otel_only_pairing_ceiling");
@@ -887,15 +891,12 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     {
         hint.claude_otel_only_sessions_contract = None;
     }
-    hint.workspace_labels_explicit = value
-        .get("workspace_labels_enabled")
-        .and_then(Value::as_bool);
-    hint.codex_cloud_tasks_enabled = value
-        .get("codex_cloud_tasks_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    hint.workspace_labels_explicit = flag("workspace_labels_enabled");
+    hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
+    hint.agent_memory_inventory_auto_compact =
+        flag("agent_memory_inventory_auto_compact").unwrap_or(false);
     Ok(hint)
 }
 
@@ -5585,7 +5586,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {
