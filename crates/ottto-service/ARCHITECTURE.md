@@ -451,9 +451,11 @@ System text in session metadata.
 
 Only a live activity hint enabling attribution and advertising host dispatch
 allows a read of T3 Code's production store. The guarded SQLite reader verifies
-the main file and WAL stamps. The newest 5,000 inserted threads select the
-bindings. Older attempts for those bindings can veto incomplete evidence.
-The process shares one map across sources. A paused Codex job keeps its owner
+the main file and WAL stamps. One query scans attempts across all threads.
+An orphan attempt can invalidate a binding. A read that exceeds the one-second
+deadline counts as a missing map and publishes no partial evidence.
+The shared map stores one sorted entry per provider and native session pair.
+It retains no T3 record ids. A paused Codex job keeps its owner
 and filename candidates from the page. Selection and Tail storage are
 independent of the map. A busy store or a late turn can leave a quiet session
 without sender evidence until the next transcript read.

@@ -296,6 +296,7 @@ fn stamps_guard_idle_and_wal_and_schema_changes() {
     ));
     assert_eq!(idle, bytes());
     let stamp = SourceStamp::capture_sqlite(&path).unwrap();
+    assert_eq!(read(&path, &stamp, Instant::now()).unwrap_err(), "deadline");
     let reader = CodexSqliteRead::open_stamped(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -316,13 +317,23 @@ fn stamps_guard_idle_and_wal_and_schema_changes() {
     drop(reader);
     let wal = bytes();
     let updated = load(home.as_ref(), &mut facts).unwrap();
-    assert!(updated.sessions[SnapshotSource::Codex.slot()]["tool"].incomplete);
+    assert!(
+        updated
+            .get(SnapshotSource::Codex, "tool")
+            .unwrap()
+            .incomplete
+    );
     assert_eq!(wal, bytes());
     db.execute_batch("DROP TABLE orchestration_v2_projection_runs")
         .unwrap();
     copy_database(&writer, &path, true);
     assert_eq!(
-        read(&path, &SourceStamp::capture_sqlite(&path).unwrap()).unwrap_err(),
+        read(
+            &path,
+            &SourceStamp::capture_sqlite(&path).unwrap(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err(),
         "unsupported"
     );
     assert!(load(home.as_ref(), &mut facts).is_none());
@@ -424,32 +435,87 @@ fn sender_classes_are_authenticated_only_in_attribution() {
     );
 }
 
-/// [behaviour] Lookup uses only the newest 5,000 threads and indexed turn probes.
+/// [regress] Unbound threads cannot evict an old binding or grow retained storage.
 #[test]
-fn history_does_not_fill_the_map_or_scan_turns_per_attempt() {
+fn old_bindings_survive_unrelated_threads() {
     let db = Connection::open_in_memory().unwrap();
     schema(&db);
     run(&db, "old", "codex", 1, 1, agent());
+    run(&db, "orphan", "codex", 1, 1, agent());
+    db.execute_batch("DELETE FROM orchestration_v2_projection_runs WHERE thread_id='orphan'")
+        .unwrap();
+    let before = query(&db).unwrap();
     db.execute_batch(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4999)
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
         INSERT INTO orchestration_v2_projection_threads SELECT i,NULL,'{}' FROM n",
     )
     .unwrap();
-    run(&db, "new", "codex", 1, 1, agent());
     let map = query(&db).unwrap();
-    assert_eq!(map.threads, 5000);
+    assert_eq!(map.threads, 5002);
     assert_eq!(map.len(), 1);
-    assert!(map.sessions[SnapshotSource::Codex.slot()].contains_key("new"));
+    let dispatch = root(SnapshotSource::Codex, "old")
+        .t3_dispatch(Path::new("old"), Some(&map))
+        .unwrap();
+    assert_eq!(dispatch.opening, Some(Sender::Agent));
+    if crate::heap_layout_bound::layout_supported() {
+        let charge = |map: &T3Dispatch| crate::heap_layout_bound::bound(map, 4096).unwrap();
+        assert_eq!(charge(&before), charge(&map));
+    }
+}
+
+/// [behaviour] One attempt scan and indexed joins cover every native session.
+#[test]
+fn large_store_keeps_all_bindings_and_probes_turns_by_index() {
+    let db = Connection::open_in_memory().unwrap();
+    schema(&db);
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+        INSERT INTO orchestration_v2_projection_threads SELECT printf('%036d',i),NULL,'{}' FROM n;
+        INSERT INTO orchestration_v2_projection_provider_threads
+            SELECT thread_id,'codex',json_object('firstRunOrdinal',1) FROM orchestration_v2_projection_threads;
+        INSERT INTO orchestration_v2_projection_runs
+            SELECT thread_id,thread_id,1,json_object('userMessageId',thread_id) FROM orchestration_v2_projection_threads;
+        INSERT INTO orchestration_v2_projection_messages
+            SELECT thread_id,json_object('createdBy','agent') FROM orchestration_v2_projection_threads;
+        INSERT INTO orchestration_v2_projection_run_attempts
+            SELECT thread_id,thread_id,thread_id,json_object('nativeThreadId',thread_id,'startedAt',1)
+            FROM orchestration_v2_projection_threads;
+        INSERT INTO orchestration_v2_projection_provider_turns SELECT thread_id FROM orchestration_v2_projection_threads;",
+    )
+    .unwrap();
+    let map = query(&db).unwrap();
+    assert_eq!(map.threads, 20_000);
+    assert_eq!(map.len(), 20_000);
+    for i in 1..=20_000 {
+        let session = map.get(SnapshotSource::Codex, &format!("{i:036}")).unwrap();
+        assert!(session.executed && !session.incomplete);
+        assert_eq!(session.dispatch.opening, Some(Sender::Agent));
+    }
+    if crate::heap_layout_bound::layout_supported() {
+        let bytes = crate::heap_layout_bound::bound(&map, usize::MAX).unwrap();
+        assert_eq!(bytes - std::mem::size_of_val(&map), 20_000 * (24 + 36));
+    }
     let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {SQL}")).unwrap();
     let details = plan
         .query_map([], |r| r.get::<_, String>(3))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert!(
-        details.iter().any(|line| line.contains("SEARCH t USING")),
+    assert_eq!(
+        details
+            .iter()
+            .filter(|line| line.starts_with("SCAN a"))
+            .count(),
+        1,
         "{details:?}"
     );
+    for probe in ["p", "r", "h", "m", "t", "x"] {
+        let search = format!("SEARCH {probe} USING");
+        assert!(
+            details.iter().any(|line| line.contains(&search)),
+            "{details:?}"
+        );
+    }
 }
 
 /// [behaviour] Both physical members of a joined owner receive the same classification.
@@ -504,13 +570,14 @@ fn the_paused_share_only_keeps_codex_candidates() {
     let mut all = T3Dispatch::default();
     let owner = String::from("owner");
     for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
-        let sessions = &mut all.sessions[source.slot()];
-        sessions.insert(owner.clone(), Session::default());
-        sessions.extend((0..2500).map(|i| (i.to_string(), Session::default())));
+        let mut rows = Bindings::new();
+        rows.insert(owner.clone(), (true, Session::default()));
+        rows.extend((0..2500).map(|i| (i.to_string(), (true, Session::default()))));
+        all.sessions[source.slot()] = T3Dispatch::freeze(rows);
     }
     let share = all.for_codex(std::iter::once(&owner));
     assert_eq!(share.len(), 1);
-    assert!(share.sessions[SnapshotSource::Codex.slot()].contains_key(&owner));
+    assert!(share.get(SnapshotSource::Codex, &owner).is_some());
     if crate::heap_layout_bound::layout_supported() {
         assert!(crate::heap_layout_bound::bound(&share, 4096).is_some());
     }

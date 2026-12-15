@@ -1,6 +1,7 @@
 //! T3 Code's sender evidence. Only closed sender classes leave this reader.
 //! The map is attached after file selection and never participates in a Tail.
 use crate::agent_configs::t3_userdata_dir;
+use crate::owned_heap::OwnedVec;
 use crate::snapshot_client::ActivityHintResponse;
 use crate::snapshots::codex_sqlite_read::CodexSqliteRead;
 use crate::snapshots::{
@@ -69,13 +70,17 @@ struct Session {
     incomplete: bool,
 }
 
+// The flag records whether any run still has a thread. Orphans can veto
+// other runs for this key, but alone have no binding to retain.
+type Bindings = BTreeMap<String, (bool, Session)>;
+
 #[derive(Default)]
 pub(in crate::snapshots) struct T3Dispatch {
-    sessions: PerSource<BTreeMap<String, Session>>,
+    sessions: PerSource<OwnedVec<(Box<str>, Session)>>,
     threads: usize,
 }
 crate::heap_layout_bound::no_heap!(true; HostDispatch { opening, followups }, Session {dispatch, executed, incomplete});
-crate::heap_layout_bound::fields!(T3Dispatch; sessions, threads);
+crate::heap_layout_bound::fields!(T3Dispatch; sessions; inline threads);
 
 impl fmt::Debug for T3Dispatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -87,6 +92,24 @@ impl fmt::Debug for T3Dispatch {
 }
 
 impl T3Dispatch {
+    // Fold by native key while reading. Freeze once in key order so the shared
+    // heap charge uses the vector summary, even with thousands of bindings.
+    fn freeze(mut rows: Bindings) -> OwnedVec<(Box<str>, Session)> {
+        rows.retain(|_, (bound, _)| *bound);
+        rows.into_iter()
+            .map(|(id, (_, session))| (id.into_boxed_str(), session))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn get(&self, source: SnapshotSource, id: &str) -> Option<&Session> {
+        let rows = &self.sessions[source.slot()];
+        let index = rows
+            .binary_search_by(|(key, _)| key.as_ref().cmp(id))
+            .ok()?;
+        Some(&rows[index].1)
+    }
+
     // A continuation owns and accounts for its frozen page evidence. Retain
     // the paused owner and filename candidates without pinning the full map.
     pub(in crate::snapshots) fn for_codex<'a>(
@@ -94,15 +117,19 @@ impl T3Dispatch {
         ids: impl Iterator<Item = &'a String>,
     ) -> Arc<Self> {
         let mut share = Self::default();
-        let slot = SnapshotSource::Codex.slot();
-        share.sessions[slot] = ids
-            .filter_map(|id| self.sessions[slot].get(id).map(|s| (id.clone(), s.clone())))
+        let source = SnapshotSource::Codex;
+        let rows = ids
+            .filter_map(|id| {
+                self.get(source, id)
+                    .map(|s| (id.clone(), (true, s.clone())))
+            })
             .collect();
+        share.sessions[source.slot()] = Self::freeze(rows);
         Arc::new(share)
     }
 
     fn len(&self) -> usize {
-        self.sessions.iter().map(BTreeMap::len).sum()
+        self.sessions.iter().map(|rows| rows.len()).sum()
     }
 }
 
@@ -169,7 +196,7 @@ impl SnapshotAccumulator {
         if !root {
             return None;
         }
-        let session = map.sessions[self.source.slot()].get(id);
+        let session = map.get(self.source, id);
         let result = session.filter(|s| s.executed && !s.incomplete).map(|s| {
             let mut dispatch = s.dispatch;
             if !self.owned_fresh_start() {
@@ -209,7 +236,7 @@ pub(in crate::snapshots) fn load(home: &Path, facts: &mut Facts) -> Option<Arc<T
             || {
                 let result = match before.as_ref() {
                     Some(SourceStamp::Absent) => Err("absent"),
-                    Some(stamp) => read(&path, stamp),
+                    Some(stamp) => read(&path, stamp, Instant::now() + Duration::from_secs(1)),
                     None => Err("busy"),
                 };
                 let (state, threads, sessions) = match &result {
@@ -223,8 +250,7 @@ pub(in crate::snapshots) fn load(home: &Path, facts: &mut Facts) -> Option<Arc<T
         .ok()
 }
 
-fn read(path: &Path, stamp: &SourceStamp) -> Result<T3Dispatch, &'static str> {
-    let deadline = Instant::now() + Duration::from_secs(1);
+fn read(path: &Path, stamp: &SourceStamp, deadline: Instant) -> Result<T3Dispatch, &'static str> {
     let db = CodexSqliteRead::open_stamped(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -232,7 +258,14 @@ fn read(path: &Path, stamp: &SourceStamp) -> Result<T3Dispatch, &'static str> {
         Some(stamp),
     )
     .map_err(failure)?;
-    let (map, after) = db.read_until(&deadline, query).map_err(failure)?;
+    let result = db.read_until(&deadline, query);
+    // The progress callback runs periodically. Cover the final steps and
+    // freezing the map too. Never publish a prefix or cache a late result.
+    if Instant::now() >= deadline {
+        crate::local_resource_diagnostics::pass_outcomes(|counts| counts.t3_deadline += 1);
+        return Err("deadline");
+    }
+    let (map, after) = result.map_err(failure)?;
     after.map(|_| map).ok_or("busy")
 }
 
@@ -286,13 +319,11 @@ fn classify(f: Flags) -> Option<Sender> {
     }
 }
 
-// Newest inserted threads, using the table order without reading any timestamps.
+// Scan attempts once across all threads, including old provider bindings.
 // An attempt outliving its run must invalidate the binding even after a purge.
 // Check restarts across the entire run, including still-pending attempts.
 const SQL: &str = r#"
-WITH recent AS MATERIALIZED (
-  SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY rowid DESC LIMIT 5000
-), bindings AS NOT MATERIALIZED (
+WITH bindings AS (
   SELECT json_extract(a.payload_json,'$.nativeThreadId') native_id,
          p.driver = 'codex' codex, a.run_id, a.attempt_id,
          json_extract(a.payload_json,'$.startedAt') IS NOT NULL started,
@@ -301,10 +332,6 @@ WITH recent AS MATERIALIZED (
   JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=a.provider_thread_id
   WHERE (p.driver='codex' OR p.driver GLOB 'claudeAgent*')
     AND json_type(a.payload_json,'$.nativeThreadId')='text'
-), scope AS MATERIALIZED (
-  SELECT DISTINCT b.native_id,b.codex
-  FROM orchestration_v2_projection_runs r JOIN bindings b ON b.run_id=r.run_id
-  WHERE r.thread_id IN (SELECT thread_id FROM recent)
 ), attempts AS (
   SELECT b.native_id, b.codex, b.run_id,
          b.started AND EXISTS (
@@ -313,7 +340,6 @@ WITH recent AS MATERIALIZED (
          r.ordinal = b.first_ordinal opening
   FROM bindings b
   LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
-  WHERE (b.native_id,b.codex) IN (SELECT native_id,codex FROM scope)
 ), bound AS (
   SELECT native_id,codex,run_id,max(executed) executed,
          CASE WHEN max(executed AND opening) THEN 1
@@ -337,7 +363,8 @@ SELECT b.native_id, b.codex, b.executed, b.opening,
          OR json_extract(m.payload_json,'$.createdBy')='system',
        json_extract(m.payload_json,'$.createdBy')='user'
          AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile'),
-       (SELECT count(*) FROM recent), json_type(m.payload_json,'$.notification')='object'
+       (SELECT count(*) FROM orchestration_v2_projection_threads),
+       json_type(m.payload_json,'$.notification')='object', h.thread_id IS NOT NULL
 FROM bound b
 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
 LEFT JOIN orchestration_v2_projection_threads h ON h.thread_id=r.thread_id
@@ -350,7 +377,8 @@ fn query(c: &Connection) -> Result<T3Dispatch> {
         .prepare(SQL)
         .context(crate::codex_scan_diagnostics::LoaderStage::Prepare)?;
     let mut rows = stmt.query([])?;
-    let mut map = T3Dispatch::default();
+    let mut bindings: PerSource<Bindings> = Default::default();
+    let mut threads = 0;
     while let Some(row) = rows.next()? {
         let flag = |i: usize| row.get::<_, Option<bool>>(i).map(Option::unwrap_or_default);
         let source = if flag(1)? {
@@ -358,8 +386,9 @@ fn query(c: &Connection) -> Result<T3Dispatch> {
         } else {
             SnapshotSource::ClaudeCode
         };
-        map.threads = row.get(12)?;
-        let session = map.sessions[source.slot()].entry(row.get(0)?).or_default();
+        threads = row.get(12)?;
+        let (bound, session) = bindings[source.slot()].entry(row.get(0)?).or_default();
+        *bound |= flag(14)?;
         session.incomplete |= flag(4)?;
         if !flag(2)? || session.incomplete {
             continue;
@@ -385,5 +414,8 @@ fn query(c: &Connection) -> Result<T3Dispatch> {
             None => {}
         }
     }
-    Ok(map)
+    Ok(T3Dispatch {
+        sessions: bindings.map(T3Dispatch::freeze),
+        threads,
+    })
 }

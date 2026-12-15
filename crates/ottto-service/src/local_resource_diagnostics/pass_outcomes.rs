@@ -8,6 +8,8 @@ pub(crate) struct PassOutcomes {
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) t3_no_map: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_deadline: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) t3_omitted: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) t3_incomplete: u64,
