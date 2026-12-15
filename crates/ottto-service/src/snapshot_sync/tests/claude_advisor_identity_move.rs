@@ -199,6 +199,14 @@ fn ledger(progress: &mut SnapshotUploadProgress) -> Value {
     serde_json::to_value(progress.accepted_identity_buckets.get(ROOT)).unwrap()
 }
 
+/// `items` exactly ACKed into `route`'s ledger, which is saved.
+fn ack_into(route: &Route, items: &[SnapshotItem]) {
+    let mut progress = route.load();
+    let (result, _, _) = upload(items, &mut progress, ack);
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    progress.save_fixture(&route.progress_path()).unwrap();
+}
+
 /// The page's bodies exactly ACKed under the route's progress, their ACKs in
 /// its index, committed on `disk`; the progress is saved and reloaded as the
 /// next cycle does. Returns the next process's index.
@@ -227,7 +235,10 @@ fn commit_acked(disk: &Disk, route: &Route, page: &mut Page) -> ScanIndex {
 /// money oracle. Admissible move: every share of the request sits in B, none
 /// in A, with no refusal; a `not_stored` reply keeps the ledger across a
 /// reload; the exact ACK and a reload settle B (a quiet owner re-offers
-/// nothing and a same-key B->A attempt is then refused). Tagged first: the
+/// nothing and a same-key B->A attempt is then refused). The two replies are
+/// alternative answers to the same offer, each on its own copy of page 0's
+/// ledger: a `not_stored` body is held from re-offer as it was sent.
+/// Tagged first: the
 /// same-key A->B attempt reports `accepted_share_changed` and sends the
 /// share untagged with equal money.
 fn advisor_move(cost: Option<u64>, tagged_first: bool) {
@@ -249,6 +260,8 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         }
         publish(&c, &rows);
         let route = Route::new();
+        // The `not_stored` branch's own ledger, seeded with the same ACK.
+        let unstored = Route::new();
         let disk = Disk::new(&c);
         let warm = E2ScanFixture::capturing_identity();
         disk.begin(&warm, SnapshotSource::ClaudeCode);
@@ -261,6 +274,7 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         };
         let item = body(&first, ROOT).expect("ROOT publishes");
         assert_eq!(shares(item), page_zero, "page 0 placement and money");
+        ack_into(&unstored, &first.scan.snapshots);
         let prior = commit_acked(&disk, &route, &mut first);
 
         append(&path, &line(ROOT, "r2", &at("09:00:10"), 12));
@@ -317,9 +331,14 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         // The restarted owner's offer answered `not_stored`: the ledger
         // stays as page 0 left it, also after a reload.
         let [_, _, mut offered] = pages;
-        let mut progress = route.load();
+        let mut progress = unstored.load();
         let before = ledger(&mut progress);
         assert!(!before.is_null(), "page 0 froze r0's A share");
+        assert_eq!(
+            ledger(&mut route.load()),
+            before,
+            "both branches start equal"
+        );
         let fingerprints = progress.accepted_fingerprints.clone();
         let _result = upload(&offered.scan.snapshots, &mut progress, |batch| {
             ack_with_disposition(batch, "not_stored")
@@ -329,11 +348,18 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
             "no body stored"
         );
         assert_eq!(ledger(&mut progress), before, "not_stored keeps the ledger");
-        progress.save_fixture(&route.progress_path()).unwrap();
-        assert_eq!(ledger(&mut route.load()), before, "and across a reload");
+        progress.save_fixture(&unstored.progress_path()).unwrap();
+        assert_eq!(ledger(&mut unstored.load()), before, "and across a reload");
         // The same offer exactly ACKed, then reloaded: B's shares settle.
+        // The ledger then freezes r0's A, the request's B (one share per
+        // row: the executor's, and costless also the advisor model's) and
+        // r2's B, in three hours.
         let next = commit_acked(&disk, &route, &mut offered);
-        assert_ne!(ledger(&mut route.load()), before, "the exact ACK records B");
+        let after = ledger(&mut route.load());
+        assert_ne!(after, before, "the exact ACK records B");
+        assert_eq!(after["starts"].as_array().map(Vec::len), Some(3));
+        let frozen = if priced { 3 } else { 4 };
+        assert_eq!(after["shares"].as_array().map(Vec::len), Some(frozen));
         let quiet_owner = E2ScanFixture::capturing_identity();
         disk.begin(&quiet_owner, SnapshotSource::ClaudeCode);
         let mut quiet = c.raw(&quiet_owner, next.clone(), 100, true, &[]);
