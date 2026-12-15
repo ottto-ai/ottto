@@ -2166,7 +2166,7 @@ impl SessionStartState {
             start.start_chars_hooks_env = Some(hooks_env);
             start.start_chars_prompt = Some(prompt);
             start.start_chars_other = Some(other);
-            if method != CODEX_PARTS_METHOD && self.has_start_media_blocks() {
+            if method != CODEX_PARTS_METHOD && self.start_media_blocks > 0 {
                 start.start_prompt_media_blocks = Some(self.start_media_blocks);
             }
         }
