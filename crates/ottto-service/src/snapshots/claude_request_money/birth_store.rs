@@ -1154,6 +1154,7 @@ mod tests {
                     Some("2026-10-25T12:00:00Z".into()),
                     None,
                     None,
+                    Vec::new(),
                 );
             }
             a.finalize_claude_responses();
