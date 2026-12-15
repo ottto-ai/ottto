@@ -90,6 +90,10 @@ impl TailSource for Claude {
                 acc.claude_desktop_scheduled_task,
             ),
             (
+                "claude_desktop_scheduled_task_id",
+                acc.claude_desktop_scheduled_task_id.is_some(),
+            ),
+            (
                 "account_identifier_hash",
                 acc.account_identifier_hash.is_some(),
             ),

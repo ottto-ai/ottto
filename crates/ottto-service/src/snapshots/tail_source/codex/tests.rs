@@ -871,7 +871,7 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
         (
             "later layout, sealed proven",
             opaque(
-                2,
+                3,
                 1,
                 1,
                 Some((7, 3, Some(2), None)),
@@ -914,7 +914,7 @@ fn a_sealed_codex_start_survives_a_rollback_unchanged() {
     assert_eq!(back.session_start.codex_tokens_for_test(), open);
     assert_eq!(saved(&back), staged(2, &len_prefixed(&bytes)).pages[&page]);
     // A later layout's provisional extension is dropped: v1 again.
-    let back = loaded(&staged(2, &len_prefixed(&opaque(2, 0, 0, None, b"more"))));
+    let back = loaded(&staged(2, &len_prefixed(&opaque(3, 0, 0, None, b"more"))));
     assert_eq!(saved(&back), v1, "later provisional: written back as v1");
     assert_eq!(sent(&back), Some(sent_today));
     let mut trailing = extension("unproven").1;

@@ -1238,7 +1238,11 @@ pub(super) fn prepare_sync_source_inner(
     // A walk already running keeps the request: the first pass after it lists.
     crate::snapshot_watcher::defer_listing(source, watcher_hints.list_all);
     scan.rehome_withheld_baseline(&mut committed_index)?;
-    let scan = scan.attach_prepare_observer(&daemon.footprint_cwds, &daemon.codex_preludes, &roots);
+    let scan = if activity_hint.context_footprint_harvest_enabled {
+        scan.attach_prepare_observer(&daemon.footprint_cwds, &daemon.codex_preludes, &roots)
+    } else {
+        scan
+    };
     Ok(Some(SourcePreparation {
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),

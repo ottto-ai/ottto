@@ -1,0 +1,27 @@
+{
+  "schema_version": "session_attribution_scheduler_label.v1",
+  "labelled": {
+    "field": "schedule_definition_id",
+    "value": "hmac-sha256:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "display_label": "org.example.synthetic-job",
+    "display_label_source": "scheduler_label",
+    "evidence": {
+      "kind": "scheduler_inventory",
+      "strength": "direct",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "source_version": "test_scheduler:v1",
+      "evidence_ref": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+    }
+  },
+  "bare": {
+    "field": "schedule_definition_id",
+    "value": "hmac-sha256:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "evidence": {
+      "kind": "scheduler_inventory",
+      "strength": "direct",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "source_version": "test_scheduler:v1",
+      "evidence_ref": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+    }
+  }
+}

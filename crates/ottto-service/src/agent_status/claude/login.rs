@@ -12,9 +12,10 @@ use crate::agent_status::claude_oauth_usage_account_state_dir;
 use crate::agent_status::first_json_string;
 use crate::agent_status::fs;
 use crate::agent_status::home_dir;
+use crate::agent_status::keychain_tool_path;
 use crate::agent_status::nested_json_string;
 use crate::agent_status::normalize_plan_type;
-use crate::agent_status::run_command_capture;
+use crate::agent_status::run_keychain_tool_capture;
 use crate::agent_status::AgentAccountStatus;
 use crate::agent_status::AgentLoginState;
 use crate::agent_status::AgentStatusConfidence;
@@ -106,7 +107,7 @@ pub(in crate::agent_status) const fn claude_credentials_in_keychain() -> bool {
 
 /// With `keychain`, the keychain item first, then the credentials-file
 /// fallback. Only `security` exit 44 (item not found) falls through to the
-/// file; every other keychain outcome (no `security` tool on the search path,
+/// file; every other keychain outcome (no `security` tool,
 /// locked keychain, timeout, spawn failure, unparseable JSON) is
 /// `Unreadable`: the login cannot be confirmed either way, never "signed
 /// out". Without `keychain`, the credentials file alone. Both read the file
@@ -142,12 +143,10 @@ pub(crate) fn read_claude_live_login_for_slot(slot: &ClaudeConfigDirSlot) -> Cla
 /// macOS the keychain item's `mdat` attribute (read without `-w`, so no secret
 /// is printed), otherwise the credentials file's mtime. Never the contents.
 pub(crate) fn claude_credential_modified_marker(slot: &ClaudeConfigDirSlot) -> Option<String> {
-    if claude_credentials_in_keychain() && crate::command_env::executable_path("security").is_some()
-    {
+    if claude_credentials_in_keychain() && keychain_tool_path().is_some() {
         if let Some(account) = effective_user_account_name() {
             let service = slot.service_name();
-            let output = run_command_capture(
-                "security",
+            let output = run_keychain_tool_capture(
                 &["find-generic-password", "-a", &account, "-s", &service],
                 COMMAND_TIMEOUT,
             );
@@ -228,7 +227,7 @@ pub(in crate::agent_status) fn read_claude_oauth_credential_from_keychain_with_t
     slot: &ClaudeConfigDirSlot,
     timeout: Duration,
 ) -> ClaudeKeychainRead {
-    if crate::command_env::executable_path("security").is_none() {
+    if keychain_tool_path().is_none() {
         // Without the keychain tool the stored login cannot be confirmed
         // either way: fail closed, never "no login".
         return ClaudeKeychainRead::Failed;
@@ -240,7 +239,7 @@ pub(in crate::agent_status) fn read_claude_oauth_credential_from_keychain_with_t
         return ClaudeKeychainRead::Failed;
     };
     let argument_refs: Vec<_> = arguments.iter().map(String::as_str).collect();
-    let output = run_command_capture("security", &argument_refs, timeout);
+    let output = run_keychain_tool_capture(&argument_refs, timeout);
     if output.success {
         return ClaudeKeychainRead::Found(output.stdout);
     }

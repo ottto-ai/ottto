@@ -1,0 +1,80 @@
+{
+  "schema": "scheduled_task_inventory.v1",
+  "scanned_at": "2026-12-11T10:35:00Z",
+  "collector_version": "0.1.290",
+  "machine_id": "machine-fixture",
+  "names_withheld": false,
+  "coverage": {
+    "desktop_folders": 6,
+    "lists": 2,
+    "tasks_without_id": 1
+  },
+  "tasks": [
+    {
+      "scheduler_kind": "claude_scheduled",
+      "account_identifier_hash": "5d41402abc4b2a76b9719d911017c592ae1b4b8e3f1d2c7a6b5e4f3a2b1c0d9e",
+      "organization_identifier_hash": "7c222fb2927d828af22f592134e8932480637c0d8f1e2d3c4b5a69788796a5b4",
+      "schedule_definition_id": "hmac-sha256:v1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE",
+      "task_id": "example-ping",
+      "display_name": "Example: ping",
+      "description": "Say pong every fifteen minutes",
+      "schedule": {
+        "kind": "cron",
+        "expression": "*/15 * * * *"
+      },
+      "enabled": true,
+      "model": "claude-haiku-5-5",
+      "permission_mode": "bypassPermissions",
+      "created_by_agent": true,
+      "workspace_hash": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+      "workspace_label": "example-repo",
+      "created_at": "2026-12-10T08:00:00Z",
+      "last_run_at": "2026-12-11T10:30:02Z",
+      "last_scheduled_for": "2026-12-11T10:30:00Z"
+    },
+    {
+      "scheduler_kind": "claude_scheduled",
+      "account_identifier_hash": "5d41402abc4b2a76b9719d911017c592ae1b4b8e3f1d2c7a6b5e4f3a2b1c0d9e",
+      "organization_identifier_hash": "7c222fb2927d828af22f592134e8932480637c0d8f1e2d3c4b5a69788796a5b4",
+      "schedule_definition_id": "hmac-sha256:v1:ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210-_ZyXwV",
+      "task_id": "example-once",
+      "display_name": "Example: one-off report",
+      "description": null,
+      "schedule": {
+        "kind": "once",
+        "fire_at": "2026-12-11T10:26:00Z"
+      },
+      "enabled": false,
+      "model": null,
+      "permission_mode": "default",
+      "created_by_agent": false,
+      "workspace_hash": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9",
+      "workspace_label": "other-repo",
+      "created_at": "2026-12-11T09:00:00Z",
+      "last_run_at": null,
+      "last_scheduled_for": null
+    },
+    {
+      "scheduler_kind": "claude_scheduled",
+      "account_identifier_hash": null,
+      "organization_identifier_hash": null,
+      "schedule_definition_id": null,
+      "task_id": null,
+      "display_name": "Example: id not valid",
+      "description": null,
+      "schedule": {
+        "kind": "cron",
+        "expression": "0 9 * * 1-5"
+      },
+      "enabled": true,
+      "model": null,
+      "permission_mode": null,
+      "created_by_agent": null,
+      "workspace_hash": null,
+      "workspace_label": null,
+      "created_at": "2026-12-09T07:00:00Z",
+      "last_run_at": null,
+      "last_scheduled_for": null
+    }
+  ]
+}
