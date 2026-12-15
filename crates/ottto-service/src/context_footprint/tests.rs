@@ -1256,7 +1256,8 @@ fn trusted_read_starts_in_the_folder_whose_trust_was_checked() {
     let other = init_git_repo("context-trust-bind-other")
         .canonicalize()
         .unwrap();
-    fs::write(trusted.join("CLAUDE.md"), "original\n").unwrap();
+    let original = "original\n";
+    fs::write(trusted.join("CLAUDE.md"), original).unwrap();
     fs::write(other.join("CLAUDE.md"), "other\nother\n").unwrap();
     write_claude_json(&home, &[(&trusted, true)]);
     let workspace = fake.root.join("workspace-link");
@@ -1274,7 +1275,7 @@ fn trusted_read_starts_in_the_folder_whose_trust_was_checked() {
             "machine-a",
             &fake_spawn_env(),
             true,
-            Some(InventoryPaths::Withhold),
+            Some(InventoryPaths::Collect),
             ContextMcp::default(),
             &home,
             &support,
@@ -1295,7 +1296,13 @@ fn trusted_read_starts_in_the_folder_whose_trust_was_checked() {
         resolve_repository_identity(&trusted, true).repository_hash
     );
     assert_eq!(request.memory_files[0].file_counts.file_lines, Some(1));
-    assert!(request.instruction_inventory.unwrap().started_at_root);
+    let inventory = request.instruction_inventory.unwrap();
+    assert!(inventory.started_at_root);
+    assert_eq!(inventory.files.entries.len(), 1);
+    let entry = &inventory.files.entries[0];
+    assert_eq!(entry.relative_path, "CLAUDE.md");
+    assert_eq!(entry.file_bytes, original.len() as u64);
+    assert!(entry.observed_at_start);
 
     fs::rename(&trusted, trusted.with_extension("moved")).unwrap();
     fs::create_dir(&trusted).unwrap();
