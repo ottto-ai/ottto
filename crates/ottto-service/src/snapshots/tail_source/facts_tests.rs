@@ -192,8 +192,9 @@ fn assert_unknown_fact_version_holds(edit: impl FnOnce(&Path)) {
 }
 
 /// [format] The request-1 MCP schema count rides in the opening-settings fact
-/// as its v2, and a restart restores it. Without it the fact stays v1, byte
-/// for byte, so every other session's stored state is unchanged.
+/// as its v2, and request 1's image and document count then as its v3; a
+/// restart restores both. Without them the fact stays v1, byte for byte, so
+/// every other session's stored state is unchanged.
 #[test]
 fn opening_settings_v2_carries_the_mcp_schema_count() {
     let mut route = route();
@@ -204,22 +205,39 @@ fn opening_settings_v2_carries_the_mcp_schema_count() {
         acc.session_start.opening_fact_for_test("RULES", "a.md");
         acc.session_start.set_mcp_schemas_for_test(Some(0));
     });
+    let (media, media_native) = route.complete("media.jsonl", &lines(3), None, |acc| {
+        acc.session_start.opening_fact_for_test("RULES", "a.md");
+        acc.session_start.set_mcp_schemas_for_test(Some(0));
+        acc.session_start.set_start_media_blocks_for_test(2);
+    });
     let page = (Collection::SessionFacts, 3);
     let v1 = &plain.staged_for_test().unwrap().pages[&page];
     let v2 = &tail.staged_for_test().unwrap().pages[&page];
+    let v3 = &media.staged_for_test().unwrap().pages[&page];
     assert_eq!(v1[..2], [3, 1], "kind 3, version 1");
     assert_eq!(v2[..2], [3, 2], "kind 3, version 2");
+    assert_eq!(v3[..2], [3, 3], "kind 3, version 3");
     assert_eq!(v2[2..v1.len()], v1[2..], "v2 appends the count to v1");
-    let key = tail.key_for_test().to_owned();
-    assert!(tail.publish(&native));
-    route.save(false);
-    let (Load::Reused(taken, _), records) = loaded(&route, &route.dir.join("mcp.jsonl"), &key)
-    else {
-        panic!("the committed head is reused");
-    };
-    assert_eq!(counted(&records), ("hit".into(), vec![]));
-    let (acc, _, _) = taken.state.finish_view();
-    assert_eq!(acc.session_start.mcp_schemas_for_test(), Some(0));
+    assert_eq!(v3[2..v2.len()], v2[2..], "v3 appends the media count to v2");
+    for (staged, native, name, blocks) in [
+        (tail, native, "mcp.jsonl", 0),
+        (media, media_native, "media.jsonl", 2),
+    ] {
+        let key = staged.key_for_test().to_owned();
+        assert!(staged.publish(&native), "{name}");
+        route.save(false);
+        let (Load::Reused(taken, _), records) = loaded(&route, &route.dir.join(name), &key) else {
+            panic!("{name}: the committed head is reused");
+        };
+        assert_eq!(counted(&records), ("hit".into(), vec![]), "{name}");
+        let (acc, _, _) = taken.state.finish_view();
+        assert_eq!(acc.session_start.mcp_schemas_for_test(), Some(0), "{name}");
+        assert_eq!(
+            acc.session_start.start_media_blocks_for_test(),
+            blocks,
+            "{name}"
+        );
+    }
 }
 
 /// [behaviour] Opening-settings counts are checked against the head's call

@@ -705,8 +705,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   write v2. OpeningSettings has its own v2: the v1 payload followed by the request-1 MCP schema
   count, written only when that count is present (a measured zero included); without it the
   fact stays v1. Its v3 is v2 followed by request 1's image and document count, written only
-  when that count is above 0 (so only for a measured request 1). Other fact kinds stay v1. An older reader holds a file with any v2 fact it
-  cannot read. The per-file hold keeps the checkpoint and changes no money. Even if the file
+  when that count is above 0 (so only for a measured request 1). Other fact kinds stay v1. An
+  older reader holds a file with any fact version it cannot read. The per-file hold keeps the checkpoint and changes no money. Even if the file
   changed or was pulled as a forced family member (twin or native), it never reads Full. Such
   a member is unknown for copy ownership, so copies that depend on it are withheld for that
   pass. Builds released before this protection could read such a

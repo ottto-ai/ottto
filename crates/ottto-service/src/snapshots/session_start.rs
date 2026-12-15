@@ -980,14 +980,19 @@ impl SessionStartState {
     }
 
     /// The image and document count a v3 opening-settings fact appends
-    /// after the MCP schema count. A stored 0 is corrupt: it is never written.
+    /// after the MCP schema count. Only a measured request 1 writes it, and
+    /// never as 0: anything else is corrupt.
     pub(in crate::snapshots) fn take_start_media_blocks(
         &mut self,
         d: &mut crate::durable_tail_codec::Dec<'_>,
     ) -> Result<(), crate::durable_tail_codec::Corrupt> {
         use crate::durable_tail_codec::{Corrupt, Durable};
         let blocks = u64::take(d)?;
-        if blocks == 0 || self.mcp_schemas.is_none() {
+        if blocks == 0
+            || self.mcp_schemas.is_none()
+            || !self.parts_closed
+            || self.parts_unmeasurable
+        {
             return Err(Corrupt);
         }
         self.start_media_blocks = blocks;
@@ -1256,7 +1261,8 @@ impl SessionStartState {
                     blob.parts[Part::McpNames as usize] += json_units_digest(tool, Some(digest));
                 }
                 (Some("image" | "document"), _) if role == "user" => blob.parts[BLOB_OPAQUE] += 1,
-                // Media outside a user message stays unmeasurable.
+                // Media outside a user message stays unmeasurable, which
+                // also withholds the request's full tool rows.
                 (Some("image" | "document"), _) => blob.unmeasurable = true,
                 _ => blob.parts[Part::Other as usize] += json_units(item),
             }

@@ -2816,6 +2816,16 @@ impl SessionStartState {
         self.mcp_schemas = chars;
     }
 
+    /// A measured request 1 with `blocks` image and document blocks.
+    pub(in crate::snapshots) fn set_start_media_blocks_for_test(&mut self, blocks: u64) {
+        self.parts_closed = true;
+        self.start_media_blocks = blocks;
+    }
+
+    pub(in crate::snapshots) fn start_media_blocks_for_test(&self) -> u64 {
+        self.start_media_blocks
+    }
+
     pub(in crate::snapshots) fn mcp_schemas_for_test(&self) -> Option<u64> {
         self.mcp_schemas
     }

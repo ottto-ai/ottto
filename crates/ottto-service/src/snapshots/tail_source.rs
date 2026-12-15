@@ -848,9 +848,10 @@ fn read_shared_page(
 /// as future state. Workspace accepts path-only v1 and v2 with a Git or non-Git
 /// binding independently of the other v1 facts, and opening settings accepts
 /// v1, v2, which appends the request-1 MCP schema count, and v3, which then
-/// appends request 1's image and document count (written only above 0). The Codex prelude
-/// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
-/// later build writes for a start it counted: this build keeps a sealed
+/// appends request 1's image and document count (written only above 0, for a
+/// measured request 1). The Codex prelude accepts v1 and v2, which is v1
+/// followed by one length-prefixed extension a later build writes for a
+/// start it counted: this build keeps a sealed
 /// start's extension and writes it back unchanged as v2, and writes v1
 /// otherwise. The MCP servers roster accepts v1, v2 with deferred tokens,
 /// v3 with full-tool tokens bound to a sealed Codex opening, and v4 with
