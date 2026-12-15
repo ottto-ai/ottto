@@ -14,14 +14,19 @@ const ADVISOR: &str = "claude-opus-4-8";
 /// (login, org) characters: A is the session's first account, B the move's.
 const A: (char, char) = ('a', 'b');
 const B: (char, char) = ('9', '8');
+/// Emitted `request_usage_origin` values.
+const MATCHED: Option<&str> = Some("telemetry_matched");
+const UNPRICED: Option<&str> = Some("telemetry_unpriced");
+const REPORTED: Option<&str> = Some("telemetry_reported");
 
 fn at(time: &str) -> String {
     format!("2026-08-02T{time}Z")
 }
 
-/// ROOT's advisor-bearing response at 08:00:10, in its own hour: the top level and the
-/// `message` iteration state the executor's own call (10 input, 10 output);
-/// the `advisor_message` iteration adds 3 input on `ADVISOR`.
+/// ROOT's advisor-bearing response at 08:00:10, in its own hour: the top
+/// level and the `message` iteration state the executor's own call (10
+/// input, 10 output); the `advisor_message` iteration adds 3 input on
+/// `ADVISOR`.
 fn advised_line() -> String {
     let mut value: Value =
         serde_json::from_str(line(ROOT, "adv", &at("08:00:10"), 10).trim()).unwrap();
@@ -64,6 +69,19 @@ fn adv(who: (char, char), cost: Option<u64>) -> crate::claude_local_otel::Claude
 fn r2() -> crate::claude_local_otel::ClaudeLocalOtelEvidence {
     told("r2", 12, B, "09:00:10", Some(120))
 }
+/// A side call under B: telemetry and a trace owner, no transcript line.
+fn side() -> crate::claude_local_otel::ClaudeLocalOtelEvidence {
+    told("side", 5, B, "09:00:20", Some(50))
+}
+
+/// The move page's telemetry: the request's own row under `who`, r2 and the
+/// side call under B; the `gap` line has none.
+fn move_page_rows(
+    who: (char, char),
+    cost: Option<u64>,
+) -> [crate::claude_local_otel::ClaudeLocalOtelEvidence; 4] {
+    [r0(), adv(who, cost), r2(), side()]
+}
 
 fn publish(c: &Corpus, rows: &[crate::claude_local_otel::ClaudeLocalOtelEvidence]) {
     let traces = rows
@@ -90,12 +108,14 @@ fn untagged() -> Placement {
     (String::new(), None, None, None)
 }
 
+/// (bucket start, model, usage origin, placement) of one share.
+type ShareKey = (String, String, Option<String>, Placement);
 /// (input, output, requests, cost) of one share.
 type Share = (u64, u64, u64, Option<String>);
-type Shares = BTreeMap<(String, String, Placement), Share>;
+type Shares = BTreeMap<ShareKey, Share>;
 
-/// Every share of `item` by (bucket start, model, placement), split by
-/// identity part.
+/// Every share of `item` by bucket, model, emitted usage origin and
+/// placement, split by identity part.
 fn shares(item: &SnapshotItem) -> Shares {
     let mut placed = BTreeMap::new();
     for bucket in &item.usage_buckets {
@@ -123,6 +143,7 @@ fn shares(item: &SnapshotItem) -> Shares {
                     vec![(&row.account_identifier_hash, row.evidence_ref, share)]
                 }
             };
+            let origin = row.selector_context.get("request_usage_origin").cloned();
             for (login, at, share) in parts {
                 let placement = at.map_or_else(untagged, |at| {
                     let evidence = &item.request_evidence[usize::from(at)];
@@ -133,10 +154,15 @@ fn shares(item: &SnapshotItem) -> Shares {
                         evidence.account_source,
                     )
                 });
-                let key = (bucket.bucket_start.clone(), row.model.clone(), placement);
+                let key = (
+                    bucket.bucket_start.clone(),
+                    row.model.clone(),
+                    origin.clone(),
+                    placement,
+                );
                 assert!(
                     placed.insert(key, share).is_none(),
-                    "one share per bucket, model and placement"
+                    "one share per bucket, model, origin and placement"
                 );
             }
         }
@@ -144,33 +170,53 @@ fn shares(item: &SnapshotItem) -> Shares {
     placed
 }
 
-/// ROOT's shares: r0 (07:00 hour, A, 11 tokens, 110 micros), the
-/// advisor-bearing request (08:00 hour) under `adv`, and with `with_r2` r2
-/// (09:00 hour, B, 12 tokens, 120 micros). Priced, the request's reported
-/// cost covers its advisor part: its executor share holds 13 input, 1
-/// request and 7 micros. Costless, the executor keeps 10 input and its
-/// request and the advisor model holds 3 input and no request, with no cost.
-fn expected_shares(priced: bool, adv: Placement, with_r2: bool) -> Shares {
-    let hour =
-        |start: &str, model: &str, placement: Placement| (at(start), model.to_owned(), placement);
+fn key(start: &str, model: &str, origin: Option<&str>, placement: Placement) -> ShareKey {
+    (
+        at(start),
+        model.to_owned(),
+        origin.map(str::to_owned),
+        placement,
+    )
+}
+
+/// ROOT's shares. r0: 07:00 hour, A, 11 tokens, 110 micros. The
+/// advisor-bearing request in the 08:00 hour under `adv`: priced (`origin`
+/// matched), the reported cost covers its advisor part and its executor
+/// share holds 13 input, 1 request and 7 micros; costless, the executor
+/// keeps 10 input and its request (`origin` unpriced, or none without
+/// telemetry) and the advisor model holds 3 input and no request, with no
+/// origin and no cost. With `move_page`, the 09:00 hour: r2 under B (12
+/// tokens, 120 micros), the side call under B (5 tokens, 50 micros,
+/// reported) and the evidence gap carrying r2's B (7 tokens, no cost).
+fn expected_shares(priced: bool, origin: Option<&str>, adv: Placement, move_page: bool) -> Shares {
     let mut expected = BTreeMap::from([(
-        hour("07:00:00", EXECUTOR, own(A)),
+        key("07:00:00", EXECUTOR, MATCHED, own(A)),
         (11, 11, 1, Some("0.00011".to_owned())),
     )]);
-    if with_r2 {
-        expected.insert(
-            hour("09:00:00", EXECUTOR, own(B)),
-            (12, 12, 1, Some("0.00012".to_owned())),
-        );
+    if move_page {
+        expected.extend([
+            (
+                key("09:00:00", EXECUTOR, MATCHED, own(B)),
+                (12, 12, 1, Some("0.00012".to_owned())),
+            ),
+            (
+                key("09:00:00", EXECUTOR, REPORTED, own(B)),
+                (5, 5, 1, Some("0.00005".to_owned())),
+            ),
+            (key("09:00:00", EXECUTOR, None, carried(B)), (7, 7, 1, None)),
+        ]);
     }
     if priced {
         expected.insert(
-            hour("08:00:00", EXECUTOR, adv),
+            key("08:00:00", EXECUTOR, origin, adv),
             (13, 10, 1, Some("0.000007".to_owned())),
         );
     } else {
-        expected.insert(hour("08:00:00", EXECUTOR, adv.clone()), (10, 10, 1, None));
-        expected.insert(hour("08:00:00", ADVISOR, adv), (3, 0, 0, None));
+        expected.insert(
+            key("08:00:00", EXECUTOR, origin, adv.clone()),
+            (10, 10, 1, None),
+        );
+        expected.insert(key("08:00:00", ADVISOR, None, adv), (3, 0, 0, None));
     }
     expected
 }
@@ -199,6 +245,27 @@ fn ledger(progress: &mut SnapshotUploadProgress) -> Value {
     serde_json::to_value(progress.accepted_identity_buckets.get(ROOT)).unwrap()
 }
 
+/// The ledger's frozen shares by bucket start (unix seconds): the number of
+/// frozen rows and their tagged authorities. Untagged entries are skipped.
+fn frozen(ledger: &Value) -> BTreeMap<u64, (usize, BTreeSet<String>)> {
+    let mut rows = BTreeMap::<u64, (BTreeSet<String>, BTreeSet<String>)>::new();
+    for share in ledger["shares"].as_array().into_iter().flatten() {
+        let Some(authority) = share["authority"].as_str() else {
+            continue;
+        };
+        let entry = rows.entry(share["bucket"].as_u64().unwrap()).or_default();
+        entry.0.insert(share["row"].as_str().unwrap().to_owned());
+        entry.1.insert(authority.to_owned());
+    }
+    rows.into_iter()
+        .map(|(bucket, (rows, authorities))| (bucket, (rows.len(), authorities)))
+        .collect()
+}
+
+fn hour_start(time: &str) -> u64 {
+    u64::try_from(nanos(&at(time)) / 1_000_000_000).unwrap()
+}
+
 /// `items` exactly ACKed into `route`'s ledger, which is saved.
 fn ack_into(route: &Route, items: &[SnapshotItem]) {
     let mut progress = route.load();
@@ -225,24 +292,44 @@ fn commit_acked(disk: &Disk, route: &Route, page: &mut Page) -> ScanIndex {
     disk.commit(&page.cache, SnapshotSource::ClaudeCode, &mut page.index)
 }
 
+/// A cold Full of the session tagged under `route`'s ledger: its
+/// `accepted_share_changed` count and ROOT's shares and refusal count.
+fn cold_pass(c: &Corpus, route: &Route, prior: &ScanIndex) -> (u64, Shares, u64) {
+    let mut page = c.raw(
+        &E2ScanFixture::capturing_identity(),
+        prior.clone(),
+        100,
+        true,
+        &[],
+    );
+    assert_eq!(page.modes, (1, 0, 0), "cold Full");
+    let changed = tag(c, &mut page, route);
+    let item = body(&page, ROOT).expect("ROOT publishes");
+    (changed, shares(item), item.request_identity_refusals)
+}
+
 /// [money] Row 1. Page 0 reads r0 under A and the advisor-bearing request in
-/// the next hour (a row r0 does not freeze), either with no telemetry yet (`tagged_first` false: it
-/// carries A, placement that freezes nothing) or with A's own telemetry
-/// (true: A freezes the request's rows); the page is ACKed into the ledger
-/// and committed. Page 1: the request's telemetry names B and r2 under B is
-/// appended. The warm Tail, a cold Full and a restarted Tail emit the same
-/// account, organization, hour, model and origin per share and pass the
-/// money oracle. Admissible move: every share of the request sits in B, none
-/// in A, with no refusal; a `not_stored` reply keeps the ledger across a
-/// reload; the exact ACK and a reload settle B (a quiet owner re-offers
-/// nothing and a same-key B->A attempt is then refused). The two replies are
-/// alternative answers to the same offer, each on its own copy of page 0's
-/// ledger: a `not_stored` body is held from re-offer as it was sent.
-/// Tagged first: the
-/// same-key A->B attempt reports `accepted_share_changed` and sends the
+/// the next hour (a row r0 does not freeze), either with no telemetry yet
+/// (`tagged_first` false: it carries A, placement that freezes nothing) or
+/// with A's own telemetry (true: A freezes the request's rows); the page is
+/// ACKed into the ledger and committed. The move page: the request's
+/// telemetry names B, and r2 under B, a side call under B and an evidence
+/// gap after r2 are appended. The warm Tail, a cold Full and a restarted
+/// Tail emit the same account, organization, hour, model, usage origin and
+/// placement origin per share and pass the money oracle. Admissible move:
+/// every share of the request sits in B, none in A, with no refusal; a
+/// `not_stored` reply to the offer is applied (sent, held) and keeps the
+/// ledger across a reload; the exact ACK and a reload freeze A's row at
+/// 07:00 and B's rows at 08:00 and 09:00, and nothing else; then a quiet
+/// owner re-offers nothing, the same B evidence passes with no refusal and
+/// a same-key B->A attempt is refused. The two replies are alternative
+/// answers to the same offer, each on its own copy of page 0's ledger: a
+/// `not_stored` body is held from re-offer as it was sent. Tagged first:
+/// the same-key A->B attempt reports `accepted_share_changed` and sends the
 /// share untagged with equal money.
 fn advisor_move(cost: Option<u64>, tagged_first: bool) {
     let priced = cost.is_some();
+    let told_origin = if priced { MATCHED } else { UNPRICED };
     let name = format!("claude_advisor_identity_move_{tagged_first}_{priced}");
     if !supported(&name) {
         return;
@@ -268,18 +355,21 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
         assert_eq!(tag(&c, &mut first, &route), 0);
         let page_zero = if tagged_first {
-            expected_shares(priced, own(A), false)
+            expected_shares(priced, told_origin, own(A), false)
         } else {
-            expected_shares(false, carried(A), false)
+            expected_shares(false, None, carried(A), false)
         };
         let item = body(&first, ROOT).expect("ROOT publishes");
         assert_eq!(shares(item), page_zero, "page 0 placement and money");
         ack_into(&unstored, &first.scan.snapshots);
         let prior = commit_acked(&disk, &route, &mut first);
 
-        append(&path, &line(ROOT, "r2", &at("09:00:10"), 12));
+        append(
+            &path,
+            &(line(ROOT, "r2", &at("09:00:10"), 12) + &line(ROOT, "gap", &at("09:00:30"), 7)),
+        );
         input_clock(&path);
-        publish(&c, &[r0(), adv(B, cost), r2()]);
+        publish(&c, &move_page_rows(B, cost));
         let restarted = E2ScanFixture::capturing_identity();
         disk.begin(&restarted, SnapshotSource::ClaudeCode);
         let mut pages = [
@@ -294,15 +384,11 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
             c.raw(&restarted, prior.clone(), 100, true, &[]),
         ];
         assert_eq!(pages[0].modes, (0, 1, 0), "warm owner Tail");
-        assert_eq!(
-            pages[1].modes.1 + pages[1].modes.2,
-            0,
-            "cold arm reads Full"
-        );
+        assert_eq!(pages[1].modes, (1, 0, 0), "cold Full");
         assert_eq!(pages[2].modes, (0, 1, 0), "restarted owner Tail");
         let changed = pages.each_mut().map(|page| tag(&c, page, &route));
         let moved = if tagged_first { untagged() } else { own(B) };
-        let expected = expected_shares(priced, moved, true);
+        let expected = expected_shares(priced, told_origin, moved, true);
         let routes = pages
             .each_ref()
             .map(|page| routed(page, page.upload_policy));
@@ -328,21 +414,57 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
             return;
         }
 
-        // The restarted owner's offer answered `not_stored`: the ledger
-        // stays as page 0 left it, also after a reload.
+        // The restarted owner's offer answered `not_stored`: the reply is
+        // applied to that exact body, and the ledger stays as page 0 left
+        // it, also after a reload.
         let [_, _, mut offered] = pages;
+        let item = body(&offered, ROOT).expect("ROOT publishes");
+        let fingerprint = item.snapshot_fingerprint.clone();
+        let witness = snapshot_upload_body_witness(item);
         let mut progress = unstored.load();
         let before = ledger(&mut progress);
-        assert!(!before.is_null(), "page 0 froze r0's A share");
+        let page_zero_frozen = frozen(&before);
+        assert_eq!(
+            page_zero_frozen.keys().copied().collect::<Vec<_>>(),
+            [hour_start("07:00:00")],
+            "page 0 froze only r0's row"
+        );
+        let a_authority = page_zero_frozen[&hour_start("07:00:00")].1.clone();
+        assert_eq!(a_authority.len(), 1, "r0's row is A's alone");
         assert_eq!(
             ledger(&mut route.load()),
             before,
             "both branches start equal"
         );
         let fingerprints = progress.accepted_fingerprints.clone();
-        let _result = upload(&offered.scan.snapshots, &mut progress, |batch| {
+        let (result, sent, _) = upload(&offered.scan.snapshots, &mut progress, |batch| {
             ack_with_disposition(batch, "not_stored")
         });
+        assert!(result.is_ok(), "the not_stored reply is accepted");
+        let sent = sent
+            .iter()
+            .flat_map(|wire| {
+                let wire: Value = serde_json::from_slice(wire).unwrap();
+                wire["snapshots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|body| body["snapshot_fingerprint"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent, [fingerprint.clone()], "the offer was sent once");
+        assert!(
+            progress.context_resend.not_stored.contains(&fingerprint),
+            "the reply marks the offer not stored"
+        );
+        assert_eq!(
+            progress.quarantined_fingerprints[&fingerprint]
+                .upload_body_witness
+                .as_deref(),
+            Some(witness.as_str()),
+            "the offered body is held"
+        );
         assert_eq!(
             progress.accepted_fingerprints, fingerprints,
             "no body stored"
@@ -350,16 +472,26 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         assert_eq!(ledger(&mut progress), before, "not_stored keeps the ledger");
         progress.save_fixture(&unstored.progress_path()).unwrap();
         assert_eq!(ledger(&mut unstored.load()), before, "and across a reload");
-        // The same offer exactly ACKed, then reloaded: B's shares settle.
-        // The ledger then freezes r0's A, the request's B (one share per
-        // row: the executor's, and costless also the advisor model's) and
-        // r2's B, in three hours.
+
+        // The same offer exactly ACKed, then reloaded: the ledger freezes
+        // A's row at 07:00, the request's B rows at 08:00 (the executor's,
+        // and costless also the advisor model's) and r2's and the side
+        // call's B rows at 09:00. The carried gap freezes nothing.
         let next = commit_acked(&disk, &route, &mut offered);
-        let after = ledger(&mut route.load());
-        assert_ne!(after, before, "the exact ACK records B");
-        assert_eq!(after["starts"].as_array().map(Vec::len), Some(3));
-        let frozen = if priced { 3 } else { 4 };
-        assert_eq!(after["shares"].as_array().map(Vec::len), Some(frozen));
+        let after = frozen(&ledger(&mut route.load()));
+        let b_authority = after[&hour_start("09:00:00")].1.clone();
+        assert_eq!(b_authority.len(), 1, "one authority at 09:00");
+        assert_ne!(b_authority, a_authority, "B is not A");
+        let request_rows = if priced { 1 } else { 2 };
+        assert_eq!(
+            after,
+            BTreeMap::from([
+                (hour_start("07:00:00"), (1, a_authority)),
+                (hour_start("08:00:00"), (request_rows, b_authority.clone())),
+                (hour_start("09:00:00"), (2, b_authority)),
+            ]),
+            "the exact ACK freezes A at 07:00 and B at 08:00 and 09:00"
+        );
         let quiet_owner = E2ScanFixture::capturing_identity();
         disk.begin(&quiet_owner, SnapshotSource::ClaudeCode);
         let mut quiet = c.raw(&quiet_owner, next.clone(), 100, true, &[]);
@@ -373,16 +505,21 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
             quiet.scan.snapshots.is_empty(),
             "settled: nothing re-offered"
         );
-        // B is now frozen: a same-key B->A attempt is refused, money equal.
-        publish(&c, &[r0(), adv(A, cost), r2()]);
-        let mut back = c.raw(&E2ScanFixture::capturing_identity(), next, 100, true, &[]);
-        assert!(
-            tag(&c, &mut back, &route) >= 1,
-            "B->A: accepted_share_changed"
-        );
+        // The frozen authorities are B's own: the same evidence again keeps
+        // every share tagged with no refusal.
         assert_eq!(
-            shares(body(&back, ROOT).expect("ROOT publishes")),
-            expected_shares(priced, untagged(), true),
+            cold_pass(&c, &route, &next),
+            (0, expected.clone(), 0),
+            "B's settled shares accept B's own evidence"
+        );
+        // A same-key B->A attempt is refused, money equal.
+        publish(&c, &move_page_rows(A, cost));
+        let (changed, refused, refusals) = cold_pass(&c, &route, &next);
+        assert!(changed >= 1, "B->A: accepted_share_changed");
+        assert!(refusals > 0, "B->A: refused");
+        assert_eq!(
+            refused,
+            expected_shares(priced, told_origin, untagged(), true),
             "B->A: the share is sent untagged with equal money"
         );
     });
