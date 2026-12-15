@@ -1208,7 +1208,7 @@ mod tests {
 
     #[test]
     fn cloud_connect_reads_usage_numbers_unless_billing_only() {
-        // Ron 2026-12-14: a Mac connect reads CloudWatch usage numbers, like the browser.
+        // A Mac connect reads CloudWatch usage numbers, like the browser.
         assert!(connect_args(&[]).reads_metrics());
         // Older resume commands and agent instructions still pass --metrics.
         assert!(connect_args(&["--metrics"]).reads_metrics());

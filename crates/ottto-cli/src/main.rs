@@ -175,8 +175,8 @@ struct CloudConnectArgs {
         help = "Read Bedrock cost only, without CloudWatch usage numbers"
     )]
     billing_only: bool,
-    /// Usage numbers are the default now (Ron, 2026-12-14); kept so older resume commands
-    /// and agent instructions still parse.
+    /// Usage numbers are the default now; kept so older resume commands and agent
+    /// instructions still parse.
     #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
     #[arg(long, help = "Replace the AWS account already connected")]
