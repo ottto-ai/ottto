@@ -3246,102 +3246,6 @@ fn uncopied_numeric_case(name: &str, a: &[(&str, u64)], b: &[(&str, u64)], input
     }
 }
 
-/// One uncopied row: `(id, own input, advisor input, executor model)`.
-type AdvisorRow<'a> = (&'a str, u64, Option<u64>, &'a str);
-/// Twin rows a and b, then emitted input, dropped copies, disclosed overcounts.
-type AdvisorTwinCase<'a> = (&'a [AdvisorRow<'a>], &'a [AdvisorRow<'a>], u64, u64, u64);
-
-/// Uncopied rows of one request with an advisor part.
-fn uncopied_advisor_rows(rows: &[AdvisorRow<'_>]) -> String {
-    rows.iter()
-        .map(|(id, own, advisor, model)| {
-            let mut row: serde_json::Value =
-                serde_json::from_str(&line(ROOT, id, AT, *own)).unwrap();
-            row["message"]["model"] = json!(model);
-            let mut iterations =
-                vec![json!({"type":"message","input_tokens":own,"output_tokens":0})];
-            if let Some(advisor) = advisor {
-                iterations.push(json!({"type":"advisor_message","model":"claude-opus-4-8",
-                    "input_tokens":advisor,"output_tokens":0}));
-            }
-            row["message"]["usage"] =
-                json!({"input_tokens":own,"output_tokens":0,"iterations":iterations});
-            row.to_string() + "\n"
-        })
-        .collect()
-}
-
-/// [money] Same-session twins of one request compare model by model: a copy
-/// is dropped only for one that holds its own usage and each advisor part. A
-/// larger executor without the advisor part never erases the advisor row;
-/// both copies stay counted and the overcount is disclosed; so do copies
-/// whose executors price under different models. Both discovery orders.
-#[test]
-fn e2_pipeline_uncopied_t_advisor_parts() {
-    const H: &str = "claude-haiku-4-5";
-    const S: &str = "claude-sonnet-4-5";
-    let cases: [AdvisorTwinCase<'_>; 4] = [
-        (&[("R", 10, Some(3), H)], &[("R", 10, Some(3), H)], 13, 1, 0),
-        (&[("R", 10, None, H)], &[("R", 10, Some(3), H)], 13, 1, 0),
-        (&[("R", 10, Some(3), H)], &[("R", 12, None, H)], 25, 0, 1),
-        (&[("R", 10, Some(3), H)], &[("R", 10, Some(3), S)], 26, 0, 1),
-    ];
-    for (n, (a, b, input, drops, overcount)) in cases.into_iter().enumerate() {
-        for a_first in [true, false] {
-            with_e2(|| {
-                let (c, _) = uncopied_pair(
-                    &format!("advisor-{n}"),
-                    a_first,
-                    &uncopied_advisor_rows(a),
-                    &uncopied_advisor_rows(b),
-                );
-                e2::take_diag();
-                let page = ready(
-                    &c,
-                    &E2ScanFixture::default(),
-                    ScanIndex::default(),
-                    100,
-                    false,
-                );
-                literal(&page);
-                let result = body(&page, ROOT).unwrap();
-                assert_eq!(result.input_tokens, input, "case {n} a_first {a_first}");
-                assert_eq!(result.removed_request_count.unwrap_or(0), drops);
-                assert_eq!(
-                    copy_diag(&["copy_prefix_twin_page_removed", "twin_overcount_kept"]),
-                    [drops, overcount],
-                    "case {n} a_first {a_first}"
-                );
-                if n == 0 {
-                    // The dropped copy is removed whole; each model's row once.
-                    assert_eq!(
-                        result
-                            .removed_usage
-                            .as_ref()
-                            .map(|usage| usage.input_tokens),
-                        Some(13),
-                        "a_first {a_first}"
-                    );
-                    let mut rows = std::collections::BTreeMap::<&str, (u64, u64)>::new();
-                    for row in &result.model_usage {
-                        let entry = rows.entry(row.model.as_str()).or_default();
-                        entry.0 += row.input_tokens;
-                        entry.1 += row.request_count;
-                    }
-                    assert_eq!(
-                        rows,
-                        std::collections::BTreeMap::from([
-                            (H, (10, 1)),
-                            ("claude-opus-4-8", (3, 0))
-                        ]),
-                        "a_first {a_first}"
-                    );
-                }
-            });
-        }
-    }
-}
-
 #[test]
 fn e2_pipeline_uncopied_t_zero() {
     // Guard: a zero occurrence cannot keep R or remove any of B's usage.
@@ -4854,6 +4758,7 @@ mod state_v2_money_tests {
     include!("state_v2_money_tests.rs");
 }
 
+mod e2_pipeline_advisor_twin_tests;
 mod evidence_chunk_tests;
 
 #[cfg(unix)]
@@ -6731,21 +6636,10 @@ fn e2_tier_pulls_a_chain_of_two_holders() {
     with_e2(|| {
         let mut c = Corpus::new("e2-tier-holder-chain");
         let first = line(ROOT, "r1", "2026-06-20T07:00:10Z", 10);
-        write_aged(
-            &mut c,
-            &format!("{ROOT}.jsonl"),
-            &first,
-            "2026-06-20T07:00:00Z",
-            40,
-        );
-        let second = line(COPY, "r1", "2026-06-20T07:00:10Z", 10) + &line(COPY, "r2", OLD_AT, 20);
-        write_aged(
-            &mut c,
-            &format!("{COPY}.jsonl"),
-            &second,
-            "2026-07-02T07:00:00Z",
-            20,
-        );
+        write_aged(&mut c, &format!("{ROOT}.jsonl"), &first, "2026-06-20T07:00:00Z", 40);
+        let second = line(COPY, "r1", "2026-06-20T07:00:10Z", 10)
+            + &line(COPY, "r2", OLD_AT, 20);
+        write_aged(&mut c, &format!("{COPY}.jsonl"), &second, "2026-07-02T07:00:00Z", 20);
         c.write_at(
             &format!("{THIRD}.jsonl"),
             &(line(THIRD, "r1", "2026-06-20T07:00:10Z", 10)
@@ -6961,21 +6855,10 @@ fn e2_tier_chain_with_its_middle_holder_in_another_folder() {
     with_e2(|| {
         let mut c = Corpus::new("e2-tier-chain-middle-elsewhere");
         let first = line(ROOT, "r1", "2026-06-20T07:00:10Z", 10);
-        write_aged(
-            &mut c,
-            &format!("{ROOT}.jsonl"),
-            &first,
-            "2026-06-20T07:00:00Z",
-            40,
-        );
-        let second = line(COPY, "r1", "2026-06-20T07:00:10Z", 10) + &line(COPY, "r2", OLD_AT, 20);
-        write_aged(
-            &mut c,
-            &format!("mid/{COPY}.jsonl"),
-            &second,
-            "2026-07-02T07:00:00Z",
-            20,
-        );
+        write_aged(&mut c, &format!("{ROOT}.jsonl"), &first, "2026-06-20T07:00:00Z", 40);
+        let second = line(COPY, "r1", "2026-06-20T07:00:10Z", 10)
+            + &line(COPY, "r2", OLD_AT, 20);
+        write_aged(&mut c, &format!("mid/{COPY}.jsonl"), &second, "2026-07-02T07:00:00Z", 20);
         c.write_at(
             &format!("{THIRD}.jsonl"),
             &(line(THIRD, "r1", "2026-06-20T07:00:10Z", 10)
@@ -7129,7 +7012,10 @@ fn assert_settled_after_restart(name: &str, c: &Corpus, saved: ScanIndex) {
         "{name}: a settled pass after a restart opens no file: {:?}",
         scanner.paths()
     );
-    assert!(page.scan.snapshots.is_empty(), "{name}: and sends nothing");
+    assert!(
+        page.scan.snapshots.is_empty(),
+        "{name}: and sends nothing"
+    );
 }
 
 /// The one answer under a `from` cutoff: the holder (its session ended
@@ -7303,19 +7189,13 @@ fn e2_tier_fresh_destination_after_account_switch_matches_untiered() {
                 }
             }
             assert!(
-                tiered
-                    .claims
-                    .iter()
-                    .any(|(_, finished, _)| finished.is_some()),
+                tiered.claims.iter().any(|(_, finished, _)| finished.is_some()),
                 "{policy}: B finished a tier itself: {:?} {:?}",
                 tiered.claims,
                 tiered.pages
             );
             let after = state();
-            assert_eq!(
-                after.first_read_tiers[a], a_tier,
-                "{policy}: A's tier state is A's"
-            );
+            assert_eq!(after.first_read_tiers[a], a_tier, "{policy}: A's tier state is A's");
             assert!(after.first_read_tiers.contains_key(b));
         });
     }
@@ -7335,10 +7215,7 @@ fn e2_tier_switch_holder_and_copy_on_one_page_count_the_prefix_nowhere() {
         let [(placement, run, tiers), ..] = placements();
         let untiered = tiered_read(&c, &[], run);
         let tiered = tiered_read(&c, &tiers, run);
-        for (name, read) in [
-            ("same-page-untiered", &untiered),
-            ("same-page-tiered", &tiered),
-        ] {
+        for (name, read) in [("same-page-untiered", &untiered), ("same-page-tiered", &tiered)] {
             assert_placed(name, placement, read);
             assert_copied_prefix_counts_nowhere(name, &c, read, 1);
         }
@@ -7362,10 +7239,7 @@ fn e2_tier_switch_holder_emptied_before_its_copy_counts_the_prefix_nowhere() {
         let [_, (placement, run, tiers), _] = placements();
         let untiered = tiered_read(&c, &[], run);
         let tiered = tiered_read(&c, &tiers, run);
-        for (name, read) in [
-            ("holder-first-untiered", &untiered),
-            ("holder-first-tiered", &tiered),
-        ] {
+        for (name, read) in [("holder-first-untiered", &untiered), ("holder-first-tiered", &tiered)] {
             assert_placed(name, placement, read);
             assert_copied_prefix_counts_nowhere(name, &c, read, 1);
         }
@@ -7390,10 +7264,7 @@ fn e2_tier_switch_holder_read_after_its_copy_counts_the_prefix_nowhere() {
         let [_, _, (placement, run, tiers)] = placements();
         let untiered = tiered_read(&c, &[], run);
         let tiered = tiered_read(&c, &tiers, run);
-        for (name, read) in [
-            ("copy-first-untiered", &untiered),
-            ("copy-first-tiered", &tiered),
-        ] {
+        for (name, read) in [("copy-first-untiered", &untiered), ("copy-first-tiered", &tiered)] {
             assert_placed(name, placement, read);
             let (at, first) = read
                 .stored
@@ -7456,10 +7327,7 @@ fn e2_tier_switch_touched_holder_leaves_the_copy_counting() {
 /// The holder never reaches the server, and every stored body of the copy
 /// counts the copied request with its own and discloses it.
 fn assert_copy_counts_and_discloses(name: &str, read: &TieredRead) {
-    assert!(
-        latest_of(read, COPY).is_some(),
-        "{name}: the copy is stored"
-    );
+    assert!(latest_of(read, COPY).is_some(), "{name}: the copy is stored");
     for stored in &read.stored {
         assert!(
             !stored.contains_key(ROOT),
@@ -7629,11 +7497,7 @@ fn e2_tier_switch_holder_kept_by_its_api_event_counts_once() {
             );
             let copy = latest_of(read, COPY).unwrap();
             assert_eq!(
-                (
-                    holder.request_count,
-                    copy.request_count,
-                    copy.removed_request_count
-                ),
+                (holder.request_count, copy.request_count, copy.removed_request_count),
                 (1, 1, Some(1)),
                 "{name}: the copied request counts once, on the holder"
             );
@@ -7668,11 +7532,7 @@ fn e2_tier_switch_emptied_holder_is_never_accepted_and_a_cleared_cutoff_counts_o
             .unwrap_or_else(|| panic!("the holder uploads: {:?}", replay.pages));
         let copy = latest_of(&replay, COPY).unwrap();
         assert_eq!(
-            (
-                holder.request_count,
-                copy.request_count,
-                copy.removed_request_count
-            ),
+            (holder.request_count, copy.request_count, copy.removed_request_count),
             (1, 1, Some(1)),
             "the copied request counts once, on the holder"
         );
@@ -7742,11 +7602,7 @@ fn e2_tier_switch_deleted_holder_leaves_the_copy_counting() {
             )
         };
         for (name, body) in &reads[1..] {
-            assert_eq!(
-                fields(body),
-                fields(&reads[0].1),
-                "{name}: same as same-page"
-            );
+            assert_eq!(fields(body), fields(&reads[0].1), "{name}: same as same-page");
         }
     });
 }
@@ -7760,13 +7616,7 @@ fn e2_tier_path_twins_are_read_together() {
     with_e2(|| {
         let mut c = Corpus::new("e2-tier-path-twins");
         let r1 = line_by(ROOT, "r1", OLD_AT, 10, UNLISTED_WRITER);
-        write_aged(
-            &mut c,
-            &format!("a/{ROOT}.jsonl"),
-            &r1,
-            "2026-07-02T07:00:00Z",
-            20,
-        );
+        write_aged(&mut c, &format!("a/{ROOT}.jsonl"), &r1, "2026-07-02T07:00:00Z", 20);
         c.write_at(
             &format!("z/{ROOT}.jsonl"),
             &(r1 + &line_by(ROOT, "r2", AT, 20, UNLISTED_WRITER)),
