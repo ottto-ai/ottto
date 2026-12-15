@@ -517,6 +517,7 @@ mod cache_lifecycle_tests {
         cache.withheld_memo.heap_bound(&mut parts).unwrap();
         cache.sidecars.heap_bound(&mut parts).unwrap();
         cache.desktop_titles.heap_bound(&mut parts).unwrap();
+        cache.t3.heap_bound(&mut parts).unwrap();
         assert_eq!(
             whole.bytes,
             OFF_MAIN_SHARED_BYTES
@@ -526,6 +527,10 @@ mod cache_lifecycle_tests {
         );
         {
             let _held = cache.cursor.lock().unwrap();
+            assert!(bound(&cache, usize::MAX).is_none());
+        }
+        {
+            let _held = cache.t3.lock().unwrap();
             assert!(bound(&cache, usize::MAX).is_none());
         }
         assert!(bound(&cache, usize::MAX).is_some());

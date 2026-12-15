@@ -217,7 +217,7 @@ fn sidecar_transition(dispatch: bool) {
         println!("CODEX_SIDECAR_REUSE_ORACLE {label} ok");
     }
     let (working, scan) = committed.unwrap();
-    let (index, posts) = working.checkpoint_with_captured_posts(&scan, &prior, "accept");
+    let (mut index, posts) = working.checkpoint_with_captured_posts(&scan, &prior, "accept");
     let accepted = route(&index, &scan, posts);
     if let Some(path) = &store {
         rusqlite::Connection::open(path).unwrap().execute_batch(
@@ -229,10 +229,12 @@ fn sidecar_transition(dispatch: bool) {
                 ((working, quiet, lines), bytes)
             });
         assert!(delivered.0.lock().unwrap().is_empty());
+        let previous = quiet_index.clone();
         let (checkpoint, posts) =
-            quiet_index.checkpoint_with_captured_posts(&quiet_scan, &index, "accept");
+            quiet_index.checkpoint_with_captured_posts(&quiet_scan, &previous, "accept");
+        index = checkpoint;
         assert!(posts.is_empty());
-        let mut quiet = route(&checkpoint, &quiet_scan, posts);
+        let mut quiet = route(&index, &quiet_scan, posts);
         quiet.accepted = accepted.accepted.clone();
         quiet.mode = Mode::Restart;
         quiet.io = io;
