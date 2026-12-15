@@ -1050,7 +1050,7 @@ mod tests {
     #[test]
     fn claude_requires_a_unique_live_registration_before_launchctl() {
         let start = witness();
-        let mut host = job_tree();
+        let host = job_tree();
         host.set(701, record(600, OWNER_STARTED));
         let wrong_session = ClaudeFixture::new("other-session", &[(700, &start)]);
         let transcript = wrong_session
