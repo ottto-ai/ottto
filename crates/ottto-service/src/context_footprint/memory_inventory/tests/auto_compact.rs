@@ -1,0 +1,233 @@
+//! Each config folder's auto-compact settings in the inventory body.
+
+use super::*;
+use crate::snapshots::{
+    claude_settings_chain, load_claude_settings_defaults, ClaudeConfigDefaultsOutcome,
+    ClaudeSettingsScope,
+};
+
+const ENV_SOURCE: &str = "claude_code.settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+
+/// Creates `dir` with `files` (name, text) in it.
+fn folder(dir: &Path, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    for (name, text) in files {
+        fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+/// The body for `specs` with the settings read, and one proven owner pair on
+/// the first two folders.
+fn inventory(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
+    let managed = tree.base.join("managed.json");
+    let scan = scan::scan(specs, &tree.home, &LIMITS, &managed, names_on, true);
+    let salt = store_salt(&LOCAL_SALT);
+    let keys: Vec<String> = scan
+        .stores
+        .iter()
+        .map(|store| salted_store_id(&salt, &store.canonical_dir))
+        .collect();
+    let bindings = vec![None; keys.len()];
+    let mut pairs = vec![None; specs.len()];
+    pairs[0] = Some(owner("fixture-account"));
+    pairs[1] = pairs[0].clone();
+    build_body(
+        specs,
+        scan,
+        &keys,
+        &bindings,
+        &pairs,
+        names_on,
+        "machine-a",
+        "2026-12-07T10:00:00Z",
+    )
+    .unwrap()
+}
+
+/// [behaviour] Each read folder sends the settings its own chain applies,
+/// by the status upload's rule: the default folder's 400k window, a slot's
+/// 300k env window and an unset slot's nulls, each with the managed switch,
+/// also when two folders share one login. A folder with a malformed or
+/// dangling settings file, or one that is skipped, sends none, and a
+/// malformed managed file leaves every folder unmeasured. A model key the
+/// status upload drops and other env entries are never sent, names on or off.
+#[test]
+fn each_folder_sends_its_own_auto_compact_settings() {
+    use std::os::unix::fs::symlink;
+    let tree = Tree::new("auto-compact");
+    let slots = tree.home.join("slots");
+    folder(
+        &tree.default_root(),
+        &[(
+            "settings.json",
+            r#"{"autoCompactWindow": 400000, "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 500000}, "sk-synthetic-model": {"autoCompactWindow": 450000}}}"#,
+        )],
+    );
+    folder(
+        &slots.join("env"),
+        &[(
+            "settings.json",
+            r#"{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000", "SYNTHETIC_TOKEN": "sentinel-env-value"}}"#,
+        )],
+    );
+    folder(&slots.join("unset"), &[("settings.json", "{}")]);
+    folder(&slots.join("malformed"), &[("settings.local.json", "{")]);
+    folder(&slots.join("dangling"), &[]);
+    symlink(
+        tree.base.join("gone.json"),
+        slots.join("dangling").join("settings.local.json"),
+    )
+    .unwrap();
+    folder(
+        &slots.join("skipped"),
+        &[
+            ("settings.json", r#"{"autoCompactWindow": 400000}"#),
+            ("projects", "not a folder"),
+        ],
+    );
+    let managed = tree.base.join("managed.json");
+    fs::write(&managed, r#"{"autoCompactEnabled": false}"#).unwrap();
+    let mut specs = vec![spec("default", RootKind::Default, &tree.default_root())];
+    for (index, name) in ["env", "unset", "malformed", "dangling", "skipped"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("claude_slot_{index:032x}");
+        specs.push(spec(&id, RootKind::OtttoSlot, &slots.join(name)));
+    }
+    let row = |window: Option<u64>, by_model: &[(&str, u64)], source: Option<&str>| {
+        Some(AutoCompactRow {
+            window_tokens: window,
+            window_tokens_by_model: by_model
+                .iter()
+                .map(|(model, tokens)| (model.to_string(), *tokens))
+                .collect(),
+            enabled: Some(false),
+            source: source.map(str::to_string),
+        })
+    };
+    let expected = vec![
+        row(
+            Some(400_000),
+            &[("claude-opus-5-5", 500_000)],
+            Some("claude_code.settings.autoCompactWindow"),
+        ),
+        row(Some(300_000), &[], Some(ENV_SOURCE)),
+        row(None, &[], None),
+        None,
+        None,
+        None,
+    ];
+    for names_on in [true, false] {
+        let body = inventory(&tree, &specs, names_on);
+        let rows: Vec<Option<AutoCompactRow>> = body
+            .config_roots
+            .iter()
+            .map(|row| row.auto_compact.clone())
+            .collect();
+        assert_eq!(rows, expected, "names_on={names_on}");
+        assert_eq!(body.coverage.skipped.len(), 1);
+        assert_eq!(body.coverage.skipped[0].root_id, specs[5].root_id);
+        assert!(body.config_roots[0].account_identifier_hash.is_some());
+        assert_eq!(
+            body.config_roots[0].account_identifier_hash,
+            body.config_roots[1].account_identifier_hash
+        );
+        let wire = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            wire["config_roots"][1]["auto_compact"],
+            json!({"window_tokens": 300000, "enabled": false, "source": ENV_SOURCE})
+        );
+        assert_eq!(
+            wire["config_roots"][2]["auto_compact"],
+            json!({"window_tokens": null, "enabled": false, "source": null})
+        );
+        for row in &wire["config_roots"].as_array().unwrap()[3..] {
+            assert_eq!(row.get("auto_compact"), None);
+        }
+        let printed = format!("{wire} {body:?}");
+        for text in ["sentinel", "sk-synthetic", "SYNTHETIC_TOKEN"] {
+            assert!(!printed.contains(text), "{text}");
+        }
+    }
+
+    // The status upload's reader gives the same settings for the same files.
+    for (spec, expected) in specs.iter().zip(&expected).take(3) {
+        let chain = claude_settings_chain(&spec.dir, &managed);
+        let scopes: Vec<ClaudeSettingsScope<'_>> = chain
+            .iter()
+            .map(|(label, path)| ClaudeSettingsScope {
+                label: *label,
+                path: path.as_path(),
+            })
+            .collect();
+        let ClaudeConfigDefaultsOutcome::Configured(status) =
+            load_claude_settings_defaults(&scopes)
+        else {
+            panic!("{} is readable", spec.root_id);
+        };
+        let status = AutoCompactRow {
+            window_tokens: status.auto_compact_tokens,
+            window_tokens_by_model: status
+                .auto_compact_tokens_by_model
+                .clone()
+                .into_iter()
+                .filter(|(model, _)| ottto_protocol::is_safe_backend_text(model))
+                .collect(),
+            enabled: status.auto_compact_enabled,
+            source: status.selector_sources.get("auto_compact_tokens").cloned(),
+        };
+        assert_eq!(Some(status), *expected, "{}", spec.root_id);
+    }
+
+    fs::write(&managed, "{").unwrap();
+    let body = inventory(&tree, &specs, true);
+    assert!(body
+        .config_roots
+        .iter()
+        .all(|row| row.auto_compact.is_none()));
+}
+
+/// [behaviour] The settings ride only while the hint sends exactly `true`;
+/// any other value leaves them out, and the rest of the hint still holds.
+#[test]
+fn only_an_explicit_hint_sends_auto_compact_settings() {
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    for (index, (flag, sent)) in [
+        (None, false),
+        (Some(json!(false)), false),
+        (Some(json!(null)), false),
+        (Some(json!("true")), false),
+        (Some(json!(true)), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tree = Tree::new(&format!("auto-compact-gate-{index}"));
+        populated(&tree);
+        fs::write(
+            tree.default_root().join("settings.json"),
+            r#"{"autoCompactWindow": 400000}"#,
+        )
+        .unwrap();
+        let extra = flag.clone().map_or_else(
+            || json!({}),
+            |flag| json!({"agent_memory_inventory_auto_compact": flag}),
+        );
+        let hint = hint_extra(true, true, extra);
+        assert_eq!(hint.agent_memory_inventory_auto_compact, sent, "{flag:?}");
+        let specs = [spec("default", RootKind::Default, &tree.default_root())];
+        let (outcome, request) = pass_once(&tree, &hint, &specs, BTreeMap::new(), t0, true);
+        assert_eq!(outcome.status, "uploaded", "{flag:?}");
+        let request = request.unwrap();
+        assert_eq!(
+            request["config_roots"][0].get("auto_compact").cloned(),
+            sent.then(|| json!({
+                "window_tokens": 400000,
+                "enabled": null,
+                "source": "claude_code.settings.autoCompactWindow",
+            })),
+            "{flag:?}"
+        );
+    }
+}

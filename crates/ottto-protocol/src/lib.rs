@@ -1271,8 +1271,10 @@ pub struct AgentRuntimeDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,
     /// Configured auto-compact window in tokens (Claude Code
-    /// `autoCompactWindow`, Codex `model_auto_compact_token_limit`). Absent:
-    /// not configured, so the app's own default applies.
+    /// `autoCompactWindow`, or its settings `env` entry
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which overrides every window; Codex
+    /// `model_auto_compact_token_limit`). Absent: not configured, so the
+    /// app's own default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_tokens: Option<u64>,
     /// Auto-compact window in effect for each model with a per-model setting
@@ -1281,7 +1283,8 @@ pub struct AgentRuntimeDefaults {
     /// window; `selector_sources` names the files. Wins over
     /// `auto_compact_tokens` for that model. A model whose window resolves to
     /// `auto` (the app's own window) is not listed, so for it
-    /// `auto_compact_tokens` is not authoritative.
+    /// `auto_compact_tokens` is not authoritative. Empty when the Claude Code
+    /// `env` window overrides them all.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_compact_tokens_by_model: BTreeMap<String, u64>,
     /// Configured auto-compact switch (Claude Code `autoCompactEnabled`).
@@ -4712,7 +4715,11 @@ fn safe_status_display_text(value: Option<String>, max_chars: usize) -> Option<S
     })
 }
 
-fn is_safe_backend_text(value: &str) -> bool {
+/// Whether `value` may leave the machine as a short label, such as a model
+/// id: no email address, home or agent config path, URL or credential
+/// prefix. The status upload drops what fails it, and so must any other
+/// upload of the same values.
+pub fn is_safe_backend_text(value: &str) -> bool {
     !value.contains('@') && is_safe_backend_text_without_email_guard(value)
 }
 

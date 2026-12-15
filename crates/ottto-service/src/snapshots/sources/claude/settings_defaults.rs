@@ -4,15 +4,25 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Defensive size ceiling for a Claude Code settings file. Real settings files
 /// are a few KiB; anything larger is not a config file we should be parsing.
 const MAX_CLAUDE_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Smallest auto-compact window Claude Code accepts; a smaller or non-integer
-/// value is ignored by Claude Code as if unset, and so here.
+/// Smallest auto-compact window Claude Code accepts. A smaller or non-integer
+/// `autoCompactWindow` is ignored by Claude Code as if unset, and so here; a
+/// smaller `CLAUDE_AUTO_COMPACT_ENV_KEY` value is raised to it.
 const MIN_CLAUDE_AUTO_COMPACT_WINDOW: u64 = 100_000;
+
+/// Largest `CLAUDE_AUTO_COMPACT_ENV_KEY` window reported, the receivers'
+/// bound. A larger value is not reported as applied: it counts as unusable,
+/// never as this bound.
+const MAX_CLAUDE_AUTO_COMPACT_ENV_WINDOW: u64 = 10_000_000;
+
+/// The one `env` entry read from a settings file. Claude Code applies it
+/// over `autoCompactWindow` and every per-model window.
+const CLAUDE_AUTO_COMPACT_ENV_KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 /// Most models reported in a per-model map such as `reasoning_effort_by_model`.
 /// Real files hold a handful; the cap only bounds a pathological one.
@@ -67,7 +77,9 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// `auto_compact_tokens` is the top-level `autoCompactWindow` and
 /// `auto_compact_tokens_by_model` the per-model window `/autocompact` saves
 /// under `modelSettings.<model>.autoCompactWindow`, resolved like effort (see
-/// `value_for_key`). `auto_compact_enabled` is `autoCompactEnabled`, which
+/// `value_for_key`). A usable `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides
+/// both, as in Claude Code: it is then `auto_compact_tokens` and the map is
+/// empty. `auto_compact_enabled` is `autoCompactEnabled`, which
 /// Claude Code's `/config` toggle saves. All three are absent when no file sets
 /// them: Claude Code's own default window applies and auto-compact is on. A
 /// window of `"auto"` (Claude Code's own window, saved when the user accepts
@@ -113,7 +125,8 @@ pub(crate) enum ClaudeConfigDefaultsOutcome {
 }
 
 /// One Claude Code settings file in precedence order.
-#[derive(Debug, Clone, Copy)]
+/// No `Debug`: it holds a local path.
+#[derive(Clone, Copy)]
 pub(crate) struct ClaudeSettingsScope<'a> {
     /// `selector_sources` prefix identifying the file, e.g. `claude_code.settings`.
     pub label: &'a str,
@@ -123,8 +136,9 @@ pub(crate) struct ClaudeSettingsScope<'a> {
 /// Raw per-key capture with the scope label that supplied it. Kept separate from
 /// `ClaudeConfigDefaults` so a higher-precedence file that sets only one half of
 /// a derived pair (for example `sandbox.autoAllowBashIfSandboxed` without
-/// `sandbox.enabled`) still wins for the key it actually sets.
-#[derive(Debug, Clone, Default)]
+/// `sandbox.enabled`) still wins for the key it actually sets. No `Debug`: it
+/// holds model text that is never reported.
+#[derive(Clone, Default)]
 struct ClaudeSettingsRaw {
     model: Option<(String, String)>,
     /// `modelSettings` key for the highest-precedence `model`, even one too
@@ -145,6 +159,9 @@ struct ClaudeSettingsRaw {
     sandbox_auto_allow_bash: Option<(bool, String)>,
     /// One entry per readable file, lowest precedence first.
     auto_compact_scopes: Vec<ClaudeModelScope<ClaudeAutoCompactWindow>>,
+    /// The highest file whose `env` holds `CLAUDE_AUTO_COMPACT_ENV_KEY`: its
+    /// window (`None` when the value is not usable) and the file's label.
+    auto_compact_env: Option<(Option<u64>, String)>,
     auto_compact_enabled: Option<(bool, String)>,
     idle_compaction_enabled: Option<(bool, String)>,
     precompute_compaction_enabled: Option<(bool, String)>,
@@ -187,24 +204,42 @@ struct ClaudeModelScope<T> {
 /// `modelSettings.<model>.effortLevel`, `permissions.defaultMode`, `fastMode`/`fastModePerSessionOptIn`,
 /// `sandbox.enabled`/`sandbox.autoAllowBashIfSandboxed`, `autoCompactWindow`,
 /// `modelSettings.<model>.autoCompactWindow`, `autoCompactEnabled`,
-/// `idleCompaction`, and `precomputeCompactionEnabled`. `env`,
-/// `permissions.allow`/`ask`/`deny`, `apiKeyHelper`, `statusLine`,
+/// `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` (parsed to an integer, its text never
+/// kept), `idleCompaction`, and `precomputeCompactionEnabled`. Every other
+/// `env` entry, `permissions.allow`/`ask`/`deny`, `apiKeyHelper`, `statusLine`,
 /// `sandbox.credentials`, and `sandbox.filesystem` are never read, so no path,
-/// environment value, token, or permission rule can ride along. Environment
-/// variables are never consulted either, so `CLAUDE_CODE_EFFORT_LEVEL` cannot
-/// leak in through this path, nor `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or
-/// `DISABLE_AUTO_COMPACT`.
+/// environment value, token, or permission rule can ride along. The process
+/// environment is never consulted either, so `CLAUDE_CODE_EFFORT_LEVEL` cannot
+/// leak in through this path, nor `DISABLE_AUTO_COMPACT`.
 pub(crate) fn load_claude_settings_defaults(
     scopes: &[ClaudeSettingsScope<'_>],
 ) -> ClaudeConfigDefaultsOutcome {
+    let documents: Vec<Option<Value>> = scopes
+        .iter()
+        .map(|scope| load_claude_settings_document(scope.path))
+        .collect();
+    let documents: Vec<(&str, Option<&Value>)> = scopes
+        .iter()
+        .zip(&documents)
+        .map(|(scope, document)| (scope.label, document.as_ref()))
+        .collect();
+    claude_settings_defaults_from_documents(&documents)
+}
+
+/// `load_claude_settings_defaults` for settings files the caller has already
+/// read: `(label, document)` per file in the same order, `None` for a file
+/// that is missing or could not be read.
+pub(crate) fn claude_settings_defaults_from_documents(
+    documents: &[(&str, Option<&Value>)],
+) -> ClaudeConfigDefaultsOutcome {
     let mut raw = ClaudeSettingsRaw::default();
     let mut any_readable = false;
-    for (index, scope) in scopes.iter().enumerate() {
-        let Some(document) = load_claude_settings_document(scope.path) else {
+    for (index, (label, document)) in documents.iter().enumerate() {
+        let Some(document) = document else {
             continue;
         };
         any_readable = true;
-        apply_claude_settings_scope(&mut raw, scope.label, index == 0, &document);
+        apply_claude_settings_scope(&mut raw, label, index == 0, document);
     }
     if !any_readable {
         return ClaudeConfigDefaultsOutcome::Unreadable;
@@ -280,17 +315,30 @@ pub(crate) fn load_claude_settings_defaults(
         insert(&mut defaults, "sandbox_mode", mode.to_string(), &source);
         defaults.sandbox_mode = Some(mode.to_string());
     }
-    // The highest file's top-level window, which Claude Code applies to every
-    // model without a per-model window. A top-level `"auto"` answers too, so
-    // nothing is reported and a lower file's number does not win.
-    if let Some((tokens, label)) = raw
-        .auto_compact_scopes
-        .iter()
-        .rev()
-        .find_map(|scope| scope.top_level.map(|window| (window, scope.label.as_str())))
-        .and_then(|(window, label)| window.tokens().map(|tokens| (tokens, label)))
-    {
-        let source = format!("{label}.autoCompactWindow");
+    // A usable env value is the window for every model, as in Claude Code, so
+    // no per-model window is reported. Otherwise the highest file's top-level
+    // window, which Claude Code applies to every model without a per-model
+    // window. A top-level `"auto"` answers too, so nothing is reported and a
+    // lower file's number does not win.
+    let env_window = match &raw.auto_compact_env {
+        Some((Some(tokens), label)) => Some((
+            *tokens,
+            format!("{label}.env.{CLAUDE_AUTO_COMPACT_ENV_KEY}"),
+        )),
+        _ => None,
+    };
+    let env_wins = env_window.is_some();
+    if let Some((tokens, source)) = env_window.or_else(|| {
+        raw.auto_compact_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.top_level.map(|window| (window, scope.label.as_str())))
+            .and_then(|(window, label)| {
+                window
+                    .tokens()
+                    .map(|tokens| (tokens, format!("{label}.autoCompactWindow")))
+            })
+    }) {
         insert(
             &mut defaults,
             "auto_compact_tokens",
@@ -299,11 +347,14 @@ pub(crate) fn load_claude_settings_defaults(
         );
         defaults.auto_compact_tokens = Some(tokens);
     }
-    if let Some((by_model, source)) =
+    let by_model = if env_wins {
+        None
+    } else {
         claude_value_by_model(&raw.auto_compact_scopes, "autoCompactWindow", |window| {
             window.tokens()
         })
-    {
+    };
+    if let Some((by_model, source)) = by_model {
         defaults
             .selector_sources
             .insert("auto_compact_tokens_by_model".to_string(), source);
@@ -340,6 +391,23 @@ pub(crate) fn load_claude_settings_defaults(
     ClaudeConfigDefaultsOutcome::Configured(Box::new(defaults))
 }
 
+/// One config folder's settings chain, lowest precedence first: the folder's
+/// `settings.json` and `settings.local.json`, then `managed`, each with its
+/// `selector_sources` label.
+pub(crate) fn claude_settings_chain(
+    config_dir: &Path,
+    managed: &Path,
+) -> [(&'static str, PathBuf); 3] {
+    [
+        ("claude_code.settings", config_dir.join("settings.json")),
+        (
+            "claude_code.settings_local",
+            config_dir.join("settings.local.json"),
+        ),
+        ("claude_code.managed_settings", managed.to_path_buf()),
+    ]
+}
+
 /// Read one Claude Code settings file into JSON; `None` for any failure.
 fn load_claude_settings_document(path: &Path) -> Option<Value> {
     match read_claude_settings_document(path) {
@@ -349,8 +417,8 @@ fn load_claude_settings_document(path: &Path) -> Option<Value> {
 }
 
 /// One Claude Code settings file: absent, present but not usable (unreadable,
-/// not a regular file, oversized or malformed), or parsed.
-#[derive(Debug)]
+/// not a regular file, oversized or malformed), or parsed. No `Debug`: the
+/// parsed document holds every setting, `env` included.
 pub(crate) enum ClaudeSettingsDocument {
     Missing,
     Failed,
@@ -483,8 +551,16 @@ fn claude_model_settings_values<T>(
 }
 
 /// Auto-compact and compaction keys from one settings file. Like Claude Code,
-/// an invalid window counts as unset, and so does a non-boolean switch.
+/// an invalid window counts as unset, and so does a non-boolean switch. Claude
+/// Code merges `env` per entry, so the highest file holding
+/// `CLAUDE_AUTO_COMPACT_ENV_KEY` decides it, even with a value it ignores.
 fn apply_claude_auto_compact_scope(raw: &mut ClaudeSettingsRaw, label: &str, document: &Value) {
+    if let Some(value) = document
+        .get("env")
+        .and_then(|env| env.get(CLAUDE_AUTO_COMPACT_ENV_KEY))
+    {
+        raw.auto_compact_env = Some((claude_env_auto_compact_window(value), label.to_string()));
+    }
     raw.auto_compact_scopes.push(ClaudeModelScope {
         label: label.to_string(),
         top_level: document
@@ -521,6 +597,31 @@ fn claude_auto_compact_window(value: &Value) -> Option<ClaudeAutoCompactWindow> 
         .as_u64()
         .filter(|tokens| *tokens >= MIN_CLAUDE_AUTO_COMPACT_WINDOW)
         .map(ClaudeAutoCompactWindow::Tokens)
+}
+
+/// The window `CLAUDE_AUTO_COMPACT_ENV_KEY` sets: a string of digits with an
+/// optional `k` (thousands) or `M` (millions) suffix, raised to
+/// `MIN_CLAUDE_AUTO_COMPACT_WINDOW`. Zero, other text and a window above
+/// `MAX_CLAUDE_AUTO_COMPACT_ENV_WINDOW` are not usable. So is a JSON number:
+/// Claude Code documents `env` values as strings, and whether it applies a
+/// number here is unverified (`claude_visible_env`, which picks an auth
+/// method, reads numbers as text for its own keys).
+fn claude_env_auto_compact_window(value: &Value) -> Option<u64> {
+    let text = value.as_str()?.trim();
+    let (digits, scale) = if let Some(digits) = text.strip_suffix('k') {
+        (digits, 1_000)
+    } else if let Some(digits) = text.strip_suffix('M') {
+        (digits, 1_000_000)
+    } else {
+        (text, 1)
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let tokens = digits.parse::<u64>().ok()?.checked_mul(scale)?;
+    (1..=MAX_CLAUDE_AUTO_COMPACT_ENV_WINDOW)
+        .contains(&tokens)
+        .then_some(tokens.max(MIN_CLAUDE_AUTO_COMPACT_WINDOW))
 }
 
 /// The value Claude Code applies to the model with canonical `modelSettings`
@@ -711,3 +812,6 @@ fn display_safe_config_scalar(value: &str) -> Option<String> {
     }
     Some(trimmed.to_string())
 }
+
+#[cfg(test)]
+mod tests;

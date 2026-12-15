@@ -375,7 +375,14 @@ fn pass_steps(
     }
 
     let started = Instant::now();
-    let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings, names_on);
+    let scan = scan::scan(
+        &specs,
+        pass.home,
+        &LIMITS,
+        managed_settings,
+        names_on,
+        pass.hint.agent_memory_inventory_auto_compact,
+    );
     let scan_ms = started.elapsed().as_millis();
     // Each admitted folder's own config file; none for a skipped folder.
     let home = pass
@@ -865,6 +872,7 @@ fn build_body(
                 .filter(|_| root.skipped.is_none())
                 .map(|(_, organization)| organization.clone()),
             auto_memory: root.auto_memory,
+            auto_compact: root.auto_compact.clone(),
         })
         .collect();
     let skipped: Vec<Skipped> = specs

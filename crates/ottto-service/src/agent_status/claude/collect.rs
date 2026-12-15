@@ -110,20 +110,15 @@ pub(in crate::agent_status) const CLAUDE_MANAGED_SETTINGS_PATH: &str =
 /// machine default. `~/.claude/settings.local.json` is included because the
 /// local MCP inventory already treats it as an override of `~/.claude/settings.json`.
 pub(in crate::agent_status) fn claude_settings_paths() -> Vec<(String, PathBuf)> {
-    vec![
-        (
-            "claude_code.settings".to_string(),
-            home_path(".claude/settings.json"),
-        ),
-        (
-            "claude_code.settings_local".to_string(),
-            home_path(".claude/settings.local.json"),
-        ),
-        (
-            "claude_code.managed_settings".to_string(),
-            PathBuf::from(CLAUDE_MANAGED_SETTINGS_PATH),
-        ),
-    ]
+    claude_settings_paths_in(&home_path(".claude"))
+}
+
+/// The settings chain of the config folder `config_dir`.
+fn claude_settings_paths_in(config_dir: &Path) -> Vec<(String, PathBuf)> {
+    crate::snapshots::claude_settings_chain(config_dir, Path::new(CLAUDE_MANAGED_SETTINGS_PATH))
+        .into_iter()
+        .map(|(label, path)| (label.to_string(), path))
+        .collect()
 }
 
 /// Claude Code runtime defaults plus the honest marker for what we found.
@@ -514,20 +509,7 @@ pub(in crate::agent_status) fn claude_settings_paths_for_slot(
 ) -> Vec<(String, PathBuf)> {
     match slot.config_dir() {
         None => claude_settings_paths(),
-        Some(config_dir) => vec![
-            (
-                "claude_code.settings".to_string(),
-                PathBuf::from(config_dir).join("settings.json"),
-            ),
-            (
-                "claude_code.settings_local".to_string(),
-                PathBuf::from(config_dir).join("settings.local.json"),
-            ),
-            (
-                "claude_code.managed_settings".to_string(),
-                PathBuf::from(CLAUDE_MANAGED_SETTINGS_PATH),
-            ),
-        ],
+        Some(config_dir) => claude_settings_paths_in(Path::new(config_dir)),
     }
 }
 

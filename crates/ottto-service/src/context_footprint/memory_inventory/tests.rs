@@ -9,6 +9,7 @@ use crate::test_scratch;
 use serde_json::{json, Value};
 use std::fs;
 
+mod auto_compact;
 mod scheduled_tasks;
 
 const NAMES_ON_FIXTURE: &str = include_str!(
@@ -96,6 +97,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                     enabled: Some(true),
                     source: Some(AutoMemorySource::Default),
                 },
+                auto_compact: None,
             },
             RootRow {
                 root_id: SLOT_A.to_string(),
@@ -105,6 +107,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                 account_identifier_hash: None,
                 organization_identifier_hash: None,
                 auto_memory: AutoMemory::default(),
+                auto_compact: None,
             },
             RootRow {
                 root_id: SLOT_B.to_string(),
@@ -119,6 +122,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                     enabled: Some(false),
                     source: Some(AutoMemorySource::UserSettings),
                 },
+                auto_compact: None,
             },
         ],
         stores: vec![StoreRow {
@@ -233,6 +237,7 @@ fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
         &LIMITS,
         &tree.base.join("managed.json"),
         names_on,
+        false,
     );
     let salt = store_salt(&LOCAL_SALT);
     let keys: Vec<String> = scan
@@ -577,15 +582,23 @@ fn note_rows_respect_the_row_cap_and_the_body_budget() {
 }
 
 fn hint(names: bool, contract: bool) -> ActivityHintResponse {
-    decode_activity_hint(json!({
+    hint_extra(names, contract, json!({}))
+}
+
+/// [`hint`] with the `extra` hint keys set.
+fn hint_extra(names: bool, contract: bool, extra: Value) -> ActivityHintResponse {
+    let mut hint = json!({
         "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
         "recommended_scan_after": "2026-12-07T00:05:00Z",
         "session_titles_enabled": names, "workspace_labels_enabled": names,
         "agent_memory_inventory_contract": contract.then_some(SCHEMA),
-    }))
-    .unwrap()
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        hint[key] = value.clone();
+    }
+    decode_activity_hint(hint).unwrap()
 }
 
 /// One `run` with `specs` and `cwds`. With `accept`, a stub receiver answers
@@ -1021,7 +1034,7 @@ fn a_note_added_after_the_count_changes_nothing() {
     let before = serde_json::to_string(&body_of(&tree, &specs, true)).unwrap();
 
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
     // Past the file system's timestamp granularity.
     std::thread::sleep(Duration::from_millis(50));
     note(&memory, "aaa_added.md", "name: added");
@@ -1318,7 +1331,7 @@ fn the_owner_pair_needs_the_verified_owner_in_the_folders_own_config() {
         spec(SLOT_B, RootKind::CustomEnv, &tree.home.join("gone")),
     ];
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
     let home = tree.home.canonicalize().unwrap();
     let configs: Vec<Option<PathBuf>> = specs
         .iter()
@@ -2028,14 +2041,14 @@ fn store_and_listing_bounds_skip_the_crossing_root() {
         head_bytes: 64,
     };
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true, false);
     assert_eq!(scanned.stores.len(), 3);
     assert_eq!(scanned.roots[1].skipped, Some(SkipReason::TooManyStores));
     let tiny = Limits {
         entries_per_folder: 2,
         ..small
     };
-    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true, false);
     assert_eq!(scanned.roots[0].skipped, Some(SkipReason::TooManyEntries));
     assert_eq!(scanned.roots[1].skipped, None);
     assert_eq!(scanned.stores.len(), 1);
@@ -2192,7 +2205,7 @@ fn a_folder_swapped_after_admission_is_not_listed() {
     let memory = populated(&tree);
     let specs = [spec("default", RootKind::Default, &tree.default_root())];
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
     let admitted = scanned.stores[0].dir_id;
     let real = memory.canonicalize().unwrap();
     assert!(scan::same_dir(&real, admitted));

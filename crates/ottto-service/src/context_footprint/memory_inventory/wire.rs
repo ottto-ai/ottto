@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
 /// One serialized budget per upload.
@@ -69,6 +70,27 @@ pub(super) struct RootRow {
     pub(super) account_identifier_hash: Option<String>,
     pub(super) organization_identifier_hash: Option<String>,
     pub(super) auto_memory: AutoMemory,
+    /// Absent when the receiver does not ask for it, for a skipped folder,
+    /// and when a settings file in the folder's chain cannot be read. Like
+    /// any change to the body, a change here is posted on eligible passes
+    /// until accepted; unchanged content is refreshed weekly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auto_compact: Option<AutoCompactRow>,
+}
+
+/// The auto-compact settings Claude Code applies for one config folder, as
+/// the status upload reports them for the default folder. Nulls are sent: a
+/// null window means nothing pins one, so Claude Code's default applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct AutoCompactRow {
+    pub(super) window_tokens: Option<u64>,
+    /// Empty when no model has its own window, or when the env value
+    /// overrides them all.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) window_tokens_by_model: BTreeMap<String, u64>,
+    pub(super) enabled: Option<bool>,
+    /// The key that set `window_tokens`; null when it is null.
+    pub(super) source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
