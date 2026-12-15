@@ -678,7 +678,8 @@ pub(crate) fn fence_for_uninstall(support_dir: &Path) {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Outcome {
     pub(crate) status: &'static str,
-    inventory_disabled: bool,
+    /// The send-time answer predates an Off seen meanwhile.
+    newer_off: bool,
     pub(crate) files: u64,
     pub(crate) bytes: u64,
     pub(crate) no_birth: u64,
@@ -837,17 +838,17 @@ impl<'a> Inventory<'a> {
 
     /// The catalog first, before every inventory-only return: it observes
     /// this hint (an Off revokes it) and, with a permit, reads new openings
-    /// and sends their lists. Claude Code only. A fresh inventory opt-out
-    /// during the send-time recheck also stops the containing inventory pass.
+    /// and sends their lists. Claude Code only. Says what the send-time
+    /// recheck means for the containing inventory pass.
     pub(crate) fn observe(
         &self,
         client: &SnapshotApiClient,
         relay_token: &str,
         home: &Path,
         hint: &ActivityHintResponse,
-    ) -> bool {
+    ) -> Recheck {
         if self.source != SnapshotSource::ClaudeCode {
-            return true;
+            return Recheck::Unchanged;
         }
         let seen = Seen {
             support_dir: self.support_dir,
@@ -856,12 +857,27 @@ impl<'a> Inventory<'a> {
             identity: self.identity,
             authority: self.authority,
         };
-        let outcome = run_tick(client, relay_token, &seen, home, hint, self.issued_at);
+        let (outcome, rechecked) = run_tick(client, relay_token, &seen, home, hint, self.issued_at);
         if outcome.status != "no_permit" {
             eprintln!("mcp_tool_catalog_metrics {outcome}");
         }
-        !outcome.inventory_disabled
+        if outcome.newer_off {
+            return Recheck::Stale;
+        }
+        rechecked.map_or(Recheck::Unchanged, |hint| Recheck::Newer(Box::new(hint)))
     }
+}
+
+/// What the catalog's send-time recheck means for the inventory pass that
+/// ran it. A recheck happens only under a permit, which the pass's own
+/// answer granted, so it can only narrow what that answer allowed.
+pub(crate) enum Recheck {
+    /// No recheck answer arrived: the pass's own answer stands.
+    Unchanged,
+    /// A newer answer: the pass decides on it.
+    Newer(Box<ActivityHintResponse>),
+    /// The answer predates an Off seen meanwhile: the pass stops.
+    Stale,
 }
 
 /// POST one `mcp_tool_catalog.v1` body (Claude relay token). `Ok(None)` is
@@ -885,7 +901,8 @@ fn post_catalog(
     relay_token_upload_response(sent, "mcp tool catalog").map(Some)
 }
 
-/// The production edges for one inventory tick.
+/// The production edges for one inventory tick, with the send-time
+/// recheck's hint when one arrived.
 pub(crate) fn run_tick(
     client: &SnapshotApiClient,
     relay_token: &str,
@@ -893,14 +910,18 @@ pub(crate) fn run_tick(
     home: &Path,
     hint: &ActivityHintResponse,
     issued_at: SystemTime,
-) -> Outcome {
+) -> (Outcome, Option<ActivityHintResponse>) {
     let roots = || crate::snapshot_roots::registered_scan_roots(seen.source, home);
+    let rechecked = std::cell::RefCell::new(None);
     let fetch_hint = || {
         let issued_at = SystemTime::now();
         crate::snapshot_sync::small_source_upload(seen.source, || {
             client.get_activity_hint(relay_token)
         })
-        .map(|hint| (hint, issued_at))
+        .map(|hint| {
+            *rechecked.borrow_mut() = Some(hint.clone());
+            (hint, issued_at)
+        })
     };
     let post = |body: &[u8]| {
         crate::snapshot_sync::small_source_upload(seen.source, || {
@@ -912,7 +933,8 @@ pub(crate) fn run_tick(
         fetch_hint: &fetch_hint,
         post: &post,
     };
-    tick(seen, &io, hint, issued_at, SystemTime::now())
+    let outcome = tick(seen, &io, hint, issued_at, SystemTime::now());
+    (outcome, rechecked.take())
 }
 
 /// One inventory tick: observe the job's hint, list the new openings, claim
@@ -1226,9 +1248,11 @@ fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mu
         outcome.post_failed += 1;
         return;
     };
-    outcome.inventory_disabled = !super::inventory_harvest_enabled(&hint);
     let admitted = observe(seen, &hint, issued_at, issued_at, Mode::Confirm);
     if admitted.is_none_or(|admitted| admitted.generation != permit.generation) {
+        outcome.newer_off = with_owner(&permit.key, |owner| {
+            owner.off_at.is_some_and(|off| issued_at < off)
+        });
         outcome.status = "stopped";
         return;
     }
