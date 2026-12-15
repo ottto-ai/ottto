@@ -339,9 +339,9 @@ impl SyncCounts {
         );
         let d = self.scheduler_counts;
         line.push_str(&format!(
-            " sched_live_checks={} sched_print={} sched_running={} sched_walk_procs={} \
+            " sched_live_checks={} sched_print={} sched_print_ms={} sched_running={} sched_walk_procs={} \
              sched_walk_paths_peak={} sched_walk_incomplete={} sched_live_ambiguous={} sched_live_ms={} sched_matched={}",
-            d.checks, d.print, d.running, d.walk_procs, d.walk_paths_peak, d.walk_incomplete,
+            d.checks, d.print, d.print_micros / 1_000, d.running, d.walk_procs, d.walk_paths_peak, d.walk_incomplete,
             d.ambiguous, d.live_micros / 1_000, d.matched,
         ));
         if source == "codex" {
