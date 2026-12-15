@@ -880,3 +880,5 @@ fn the_context_composition_worker_never_touches_the_catalog() {
         "crate::mcp_inventory::tool_catalog::off_in_this_process();"
     );
 }
+
+mod inventory_pass;
