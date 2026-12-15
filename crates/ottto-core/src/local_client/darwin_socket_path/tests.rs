@@ -335,8 +335,15 @@ fn a_socket_replaced_during_connect_receives_eof_without_request_bytes() {
     fixture.private_dir();
     let listener = UnixListener::bind(&fixture.socket).unwrap();
     fs::set_permissions(&fixture.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut accepted = None;
     let error = connect_checked(&fixture.root, &fixture.socket, || {
         let stream = UnixStream::connect(&fixture.socket).unwrap();
+        // Darwin rejects setsockopt once connect_checked drops the client stream.
+        let (server_stream, _) = listener.accept().unwrap();
+        server_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        accepted = Some(server_stream);
         fs::rename(&fixture.socket, fixture.dir.join("old")).unwrap();
         let _replacement = UnixListener::bind(&fixture.socket).unwrap();
         fs::set_permissions(&fixture.socket, fs::Permissions::from_mode(0o600)).unwrap();
@@ -344,9 +351,6 @@ fn a_socket_replaced_during_connect_receives_eof_without_request_bytes() {
     })
     .unwrap_err();
     assert!(error.to_string().contains("changed while connecting"));
-    let (mut accepted, _) = listener.accept().unwrap();
-    accepted
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let mut accepted = accepted.unwrap();
     assert_eq!(accepted.read(&mut [0; 1]).unwrap(), 0);
 }
