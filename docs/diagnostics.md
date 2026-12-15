@@ -2191,8 +2191,11 @@ affects money.
 `usage_iteration_model_differs` in `process_retained_cache_lifecycle_totals`
 counts each Claude usage line with a `usage.iterations[]` entry whose `model`
 differs from the line's model (a refusal fallback's declined first attempt, which
-is billed at the line's model); rereads count again. It is a cumulative
-saturating process total with no path or session id, and it never affects money.
+is billed at the line's model); rereads count again. An advisor iteration
+(`"type": "advisor_message"`) is not counted: the advisor tool's sub-inference is
+priced under its own model, on a row with no request of its own. It is a
+cumulative saturating process total with no path or session id, and it never
+affects money.
 
 ## Claude usage keys the parser does not read
 

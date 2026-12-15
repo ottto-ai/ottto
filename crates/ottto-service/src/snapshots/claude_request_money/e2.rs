@@ -826,6 +826,35 @@ impl ClaudeEntityBody {
             .map(|grain| grain.contributions)
             .sum::<u64>()
     }
+    /// `take_estimated` for every slot, all or none: a failed take restores
+    /// each touched grain as it was.
+    fn take_estimated_all(&mut self, slots: &[(EstimatedSlot, ClaudeMoneyTokens, u64)]) -> bool {
+        if let [(slot, tokens, requests)] = slots {
+            return self.take_estimated(slot, tokens, *requests);
+        }
+        let saved = slots
+            .iter()
+            .map(|(slot, ..)| (slot.clone(), self.grains.get(slot).copied()))
+            .collect::<Vec<_>>();
+        if slots
+            .iter()
+            .all(|(slot, tokens, requests)| self.take_estimated(slot, tokens, *requests))
+        {
+            return true;
+        }
+        for (slot, grain) in saved.into_iter().rev() {
+            match grain {
+                Some(grain) => {
+                    self.grains.insert(slot, grain);
+                }
+                None => {
+                    self.grains.remove(&slot);
+                }
+            }
+        }
+        false
+    }
+
     /// Take one estimated request back from `slot` (its usage moves to a
     /// reported grain next). False when the slot cannot give it back.
     fn take_estimated(
@@ -1299,8 +1328,99 @@ impl FileFold {
         }
         if copied == Some(true) {
             self.copied += 1;
-            self.entity.removed.add(&tokens);
             self.entity.removed_requests += requests;
+            if has_request_id {
+                match self.skipped.last_mut() {
+                    Some((_, end)) if *end == sequence => *end += 1,
+                    _ => self.skipped.push((sequence, sequence + 1)),
+                }
+            }
+        } else if copied.is_none() && self.money_birth.birth_nanos().is_some() {
+            self.disclose("untimed_record", 1); // counted, birth unproven
+        }
+        self.put_observed(
+            sequence,
+            has_request_id,
+            copied,
+            Observed {
+                key,
+                tokens,
+                requests,
+                at,
+                account,
+            },
+        );
+    }
+
+    /// One advisor model's usage of the response `observe` just folded at
+    /// `sequence`: placed under the advisor model and owned exactly like its
+    /// response (counted, copied, id-less or staged), with no request and no
+    /// per-response bookkeeping of its own. `placed` is the native placement.
+    pub(in crate::snapshots) fn observe_part(
+        &mut self,
+        sequence: u64,
+        has_request_id: bool,
+        usage: &UsageTotals,
+        at: Option<i128>,
+        placed: Option<&PlacedClaudeUsage>,
+    ) {
+        let started = Instant::now();
+        match placed.map(|placed| (placed, placed.placement.as_ref())) {
+            None => {}
+            Some((_, None)) => {
+                self.entity
+                    .fail_certificate(CertificateFailure::UnplaceableUsage);
+                self.disclose("unplaceable", 1);
+            }
+            Some((placed, Some(placement))) => {
+                let key = Grain::Live(live_key(
+                    &placed.model,
+                    placement.bucket.clone(),
+                    placement.reduced_context.clone(),
+                    &placement.row_key,
+                    None,
+                ));
+                let copied = self.money_birth.copied_with_slack(at, SLACK);
+                let account = self
+                    .accounts
+                    .as_ref()
+                    .and_then(|accounts| accounts.account(sequence));
+                self.put_observed(
+                    sequence,
+                    has_request_id,
+                    copied,
+                    Observed {
+                        key,
+                        tokens: ClaudeMoneyTokens::from_usage(usage),
+                        requests: usage.request_count,
+                        at,
+                        account,
+                    },
+                );
+            }
+        }
+        self.spend(started);
+    }
+
+    /// Put folded usage where copy ownership places it: a copied response in
+    /// the copy grain (id-less: the id-less aggregate of its marker), else
+    /// the entity, staged under a held marker until the page decides.
+    fn put_observed(
+        &mut self,
+        sequence: u64,
+        has_request_id: bool,
+        copied: Option<bool>,
+        observed: Observed,
+    ) {
+        let Observed {
+            key,
+            tokens,
+            requests,
+            at,
+            account,
+        } = observed;
+        if copied == Some(true) {
+            self.entity.removed.add(&tokens);
             if !has_request_id {
                 let marker = self
                     .accounts
@@ -1317,10 +1437,6 @@ impl FileFold {
                 key.put(into, &tokens, requests, at, account);
                 return;
             }
-            match self.skipped.last_mut() {
-                Some((_, end)) if *end == sequence => *end += 1,
-                _ => self.skipped.push((sequence, sequence + 1)),
-            }
             key.put(
                 self.copy.get_or_insert_with(Box::default),
                 &tokens,
@@ -1329,9 +1445,6 @@ impl FileFold {
                 account,
             );
             return;
-        }
-        if copied.is_none() && self.money_birth.birth_nanos().is_some() {
-            self.disclose("untimed_record", 1); // counted, birth unproven
         }
         // Keep the original placement while copy ownership is undecided.
         // Only requests inheriting a held marker need a temporary aggregate.
@@ -1495,23 +1608,65 @@ impl FileFold {
         )
     }
 
+    /// The estimated slot, tokens and requests (0) of each advisor part of
+    /// `occurrence` under `account`; None when a part cannot be placed.
+    fn advisor_slots(
+        &self,
+        occurrence: &ClaudeTranscriptUsageOccurrence,
+        account: &AccountPartition,
+    ) -> Option<Vec<(EstimatedSlot, ClaudeMoneyTokens, u64)>> {
+        occurrence
+            .advisor
+            .iter()
+            .map(|part| {
+                let key = grain_key(
+                    &part.model,
+                    &self.base_selector,
+                    part.selector.clone(),
+                    None,
+                    occurrence.timestamp.as_deref(),
+                    self.bucket_fallback.as_deref(),
+                )?;
+                Some((
+                    (key, None, account.clone()),
+                    ClaudeMoneyTokens::from_usage(&part.usage),
+                    part.usage.request_count,
+                ))
+            })
+            .collect()
+    }
+
+    /// The request's estimated slots under `account`: its own, then each
+    /// advisor part's. None when one cannot be placed.
+    fn request_slots(
+        &self,
+        occurrence: &ClaudeTranscriptUsageOccurrence,
+        account: &AccountPartition,
+    ) -> Option<Vec<(EstimatedSlot, ClaudeMoneyTokens, u64)>> {
+        let own = (
+            (self.occurrence_key(occurrence)?, None, account.clone()),
+            ClaudeMoneyTokens::from_usage(&occurrence.usage),
+            occurrence.usage.request_count,
+        );
+        let mut slots = vec![own];
+        slots.extend(self.advisor_slots(occurrence, account)?);
+        Some(slots)
+    }
+
     /// The family root counts this request: move it from its estimated grain
     /// to the removal and skip it, so attach finds the root alone. A grain
     /// that cannot give it back leaves it counted (false).
     fn drop_family_duplicate(&mut self, occurrence: &ClaudeTranscriptUsageOccurrence) -> bool {
-        let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage);
+        let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage_with_advisor());
         let requests = occurrence.usage.request_count;
         let account = self
             .accounts
             .as_ref()
             .and_then(|accounts| accounts.account(occurrence.sequence));
-        let Some(key) = self.occurrence_key(occurrence) else {
+        let Some(slots) = self.request_slots(occurrence, &account) else {
             return false;
         };
-        if !self
-            .entity
-            .take_estimated(&(key, None, account), &tokens, requests)
-        {
+        if !self.entity.take_estimated_all(&slots) {
             return false;
         }
         self.entity.removed.add(&tokens);
@@ -1523,10 +1678,14 @@ impl FileFold {
     /// One held copy whose proof failed counts after all: from the removal
     /// back to its estimated grain, disclosed.
     fn restore_one(&mut self, occurrence: &ClaudeTranscriptUsageOccurrence) {
-        let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage);
+        let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage_with_advisor());
         let requests = occurrence.usage.request_count;
-        let (Some(key), Some(removed), Some(removed_requests)) = (
-            self.occurrence_key(occurrence),
+        let account = self
+            .accounts
+            .as_ref()
+            .and_then(|accounts| accounts.account(occurrence.sequence));
+        let (Some(slots), Some(removed), Some(removed_requests)) = (
+            self.request_slots(occurrence, &account),
             self.entity.removed.checked_sub(&tokens),
             self.entity.removed_requests.checked_sub(requests),
         ) else {
@@ -1537,13 +1696,11 @@ impl FileFold {
         };
         self.entity.removed = removed;
         self.entity.removed_requests = removed_requests;
-        let account = self
-            .accounts
-            .as_ref()
-            .and_then(|accounts| accounts.account(occurrence.sequence));
         let at = occurrence.timestamp.as_deref().and_then(rfc3339_unix_nanos);
-        self.entity
-            .add(key, &tokens, requests, None, None, at, account);
+        for ((key, _, account), tokens, requests) in slots {
+            self.entity
+                .add(key, &tokens, requests, None, None, at, account);
+        }
         self.unskip(occurrence.sequence);
         self.copied = self.copied.saturating_sub(1);
         self.disclose("copy_uncovered", 1);
@@ -1681,6 +1838,22 @@ impl Grain {
             Grain::Live(key) => into.add(key, tokens, requests, None, None, at, account),
         }
     }
+}
+
+/// A grain slot: its key, origin and account partition.
+type EstimatedSlot = (
+    ClaudeLiveKey,
+    Option<ClaudeRequestUsageOrigin>,
+    AccountPartition,
+);
+
+/// Usage `observe` folded, before copy ownership places it.
+struct Observed {
+    key: Grain,
+    tokens: ClaudeMoneyTokens,
+    requests: u64,
+    at: Option<i128>,
+    account: AccountPartition,
 }
 
 /// A native placement as the `e2` grain key: its bucket and reduced context

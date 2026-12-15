@@ -2,21 +2,24 @@
 
 use super::{SelectorCapture, SnapshotAccumulator};
 use crate::snapshots::{
-    cache_observations, claude_cache_request_slot, claude_request_identity, claude_request_money,
-    claude_response_key, claude_response_tool_uses, provider_context_bucket, rfc3339_unix_nanos,
-    rfc3339_unix_seconds, string_at, ClaudeResolveFailure, ClaudeResponseObservation,
-    ClaudeTranscriptUsageOccurrence, CountedRequests, OwnedRequest, UsageTotals,
+    cache_observations, claude_advisor_key, claude_advisor_selector, claude_cache_request_slot,
+    claude_request_identity, claude_request_money, claude_response_key, claude_response_tool_uses,
+    provider_context_bucket, rfc3339_unix_nanos, rfc3339_unix_seconds, string_at,
+    ClaudeAdvisorPart, ClaudeAdvisorUsage, ClaudeResolveFailure, ClaudeResponseObservation,
+    ClaudeTranscriptUsageOccurrence, CountedRequests, OwnedRequest, RequestSlot, UsageTotals,
     CLAUDE_RECORDS_PER_FILE_ALARM,
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 impl SnapshotAccumulator {
     /// Retain one Claude usage-bearing record for response-level resolution.
     /// No session-exclusive metric is mutated here; `finalize_claude_responses`
     /// admits exactly one terminal observation after the full file is read.
-    #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
+    /// Each advisor model's usage is retained beside it as its own observation
+    /// (`claude_advisor_key`), with the response's sequence.
+    #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
     pub(in crate::snapshots) fn observe_claude_response(
         &mut self,
         value: &Value,
@@ -26,6 +29,7 @@ impl SnapshotAccumulator {
         timestamp: Option<String>,
         reasoning_effort: Option<String>,
         computed_effective_input_context: Option<u64>,
+        advisor: Vec<ClaudeAdvisorUsage>,
     ) {
         let tool_uses = claude_response_tool_uses(value);
         let cache_slot = claude_cache_request_slot(
@@ -38,8 +42,12 @@ impl SnapshotAccumulator {
             string_at(value, &["requestId"]).or_else(|| string_at(value, &["request_id"]));
         let key = claude_response_key(value, self.claude_response_sequence);
         self.claude_response_record_count = self.claude_response_record_count.saturating_add(1);
+        let advisor_selector = (!advisor.is_empty()).then(|| claude_advisor_selector(&selector));
+        let advisor_inputs =
+            (!advisor.is_empty()).then(|| (key.clone(), request_id.clone(), timestamp.clone()));
         let selector = self.claude_responses.selectors.intern(selector);
-        if let Some(mut existing) = self.claude_responses.get_mut(&key) {
+        let sequence = if let Some(mut existing) = self.claude_responses.get_mut(&key) {
+            let sequence = existing.sequence;
             existing.push(
                 usage,
                 model,
@@ -51,25 +59,102 @@ impl SnapshotAccumulator {
                 tool_uses,
                 cache_slot,
             );
+            sequence
+        } else {
+            let sequence = self.claude_response_sequence;
+            self.claude_response_sequence = self.claude_response_sequence.saturating_add(1);
+            let response = ClaudeResponseObservation::new(
+                sequence,
+                usage,
+                model,
+                selector,
+                reasoning_effort,
+                request_id,
+                timestamp,
+                self.claude_last_user_ts.clone(),
+                computed_effective_input_context,
+                tool_uses,
+                cache_slot,
+            );
+            let inserted = self.claude_responses.insert(key, response);
+            if !inserted {
+                self.note_dropped_usage();
+                return;
+            }
+            sequence
+        };
+        let (Some(selector), Some((key, request_id, timestamp))) =
+            (advisor_selector, advisor_inputs)
+        else {
+            return;
+        };
+        for part in advisor {
+            self.observe_claude_advisor_part(
+                &key,
+                sequence,
+                part,
+                &selector,
+                request_id.clone(),
+                timestamp.clone(),
+            );
+        }
+    }
+
+    /// Retain one advisor model's usage of the response under `key`: an
+    /// ordinary observation (ordinary records and codec) whose book key names
+    /// the advisor model and the response, with the response's sequence. The
+    /// response sequence does not advance: the advisor ran inside the request.
+    fn observe_claude_advisor_part(
+        &mut self,
+        key: &str,
+        sequence: u64,
+        part: ClaudeAdvisorUsage,
+        selector: &SelectorCapture,
+        request_id: Option<String>,
+        timestamp: Option<String>,
+    ) {
+        let ClaudeAdvisorUsage {
+            model,
+            usage,
+            effective_input_context,
+        } = part;
+        let advisor_key = claude_advisor_key(&model, key);
+        let cache_slot = RequestSlot {
+            request_ref: request_id.clone().unwrap_or_default(),
+            occurred_at: timestamp.clone().unwrap_or_default(),
+            model: Some(model.clone()),
+            effort: None,
+            ..RequestSlot::default()
+        };
+        let selector = self.claude_responses.selectors.intern(selector.clone());
+        if let Some(mut existing) = self.claude_responses.get_mut(&advisor_key) {
+            existing.push(
+                usage,
+                Some(model),
+                selector,
+                None,
+                request_id,
+                timestamp,
+                Some(effective_input_context),
+                BTreeMap::new(),
+                cache_slot,
+            );
             return;
         }
-        let sequence = self.claude_response_sequence;
-        self.claude_response_sequence = self.claude_response_sequence.saturating_add(1);
         let response = ClaudeResponseObservation::new(
             sequence,
             usage,
-            model,
+            Some(model),
             selector,
-            reasoning_effort,
+            None,
             request_id,
             timestamp,
-            self.claude_last_user_ts.clone(),
-            computed_effective_input_context,
-            tool_uses,
+            None,
+            Some(effective_input_context),
+            BTreeMap::new(),
             cache_slot,
         );
-        let inserted = self.claude_responses.insert(key, response);
-        if !inserted {
+        if !self.claude_responses.insert(advisor_key, response) {
             self.note_dropped_usage();
         }
     }
@@ -86,7 +171,8 @@ impl SnapshotAccumulator {
         &mut self,
         money_context: Option<claude_request_money::e2::ReadContext<'_>>,
     ) {
-        let (mut responses, selectors) = std::mem::take(&mut self.claude_responses).into_parts();
+        let (mut responses, advisor_parts, selectors) =
+            std::mem::take(&mut self.claude_responses).into_parts();
         responses.sort_by_key(|response| response.sequence);
         // Gate off, the fold keys by hour only: it never reads the selector.
         let base_selector = self.current_selector.clone();
@@ -115,14 +201,43 @@ impl SnapshotAccumulator {
         let first_sequence = responses.first().map(|response| response.sequence);
         // Resolve the sorted book first: org lines govern from the first
         // response whose provider time is from `ACCOUNT_RULE_FROM`.
+        // Advisor parts resolve like their responses and join them by
+        // sequence. A part that cannot resolve fails its response closed; a
+        // part whose response is gone is dropped usage.
+        let mut advisor = BTreeMap::<u64, Result<Vec<_>, ClaudeResolveFailure>>::new();
+        for part in advisor_parts {
+            let sequence = part.sequence;
+            let resolved = part.resolve_classified(&selectors);
+            let entry = advisor.entry(sequence).or_insert_with(|| Ok(Vec::new()));
+            match resolved {
+                Ok(part) => {
+                    if let Ok(parts) = entry {
+                        parts.push(part);
+                    }
+                }
+                Err(failure) => {
+                    if entry.is_ok() {
+                        *entry = Err(failure);
+                    }
+                }
+            }
+        }
         let responses = responses
             .into_iter()
-            .map(|response| response.resolve_classified(&selectors))
-            .collect::<Vec<_>>();
+            .map(|response| -> Result<_, ClaudeResolveFailure> {
+                let parts = advisor.remove(&response.sequence);
+                let response = response.resolve_classified(&selectors)?;
+                Ok((response, parts.transpose()?.unwrap_or_default()))
+            })
+            .collect::<Vec<Result<_, ClaudeResolveFailure>>>();
+        for _orphan in advisor.into_values() {
+            self.note_dropped_usage();
+        }
         if let Some(money) = money.as_mut() {
             let trust_from = responses
                 .iter()
                 .flatten()
+                .map(|(response, _)| response)
                 .find(|response| {
                     claude_request_identity::from_account_rule(
                         response
@@ -149,7 +264,7 @@ impl SnapshotAccumulator {
         // The whole retained book, in order: never a count from a Tail offset.
         self.counted_requests = Some(CountedRequests::default());
         for response in responses {
-            let mut response = match response {
+            let (mut response, advisor_parts) = match response {
                 Ok(response) => response,
                 // With the `e2` gate on, a resolver conflict is counted
                 // and disclosed on the body (resolver_conflict_count) and the
@@ -206,22 +321,29 @@ impl SnapshotAccumulator {
                 at,
                 effective_input_context,
             );
-            if !response.selector.context.contains_key("context_bucket") {
-                // Stamped only against the model's catalog line: Haiku 5.5's
-                // 100K price line or the 200K analysis line of flat 1M-window
-                // models. Models without a catalog line carry no bucket.
-                if let Some(context_bucket) = response
-                    .model
-                    .as_deref()
-                    .and_then(|model| provider_context_bucket(model, effective_input_context))
-                {
-                    response.selector.insert(
-                        "context_bucket",
-                        context_bucket.to_string(),
-                        "derived_from_effective_input_volume",
-                    );
-                }
-            }
+            stamp_context_bucket(
+                &mut response.selector,
+                response.model.as_deref(),
+                effective_input_context,
+            );
+            // Each advisor part keeps its own context bucket, from the
+            // advisor's own largest prompt.
+            let advisor = advisor_parts
+                .into_iter()
+                .filter_map(|part| {
+                    let model = part.model?;
+                    let mut selector = part.selector;
+                    let prompt = part
+                        .computed_effective_input_context
+                        .unwrap_or_else(|| part.usage.effective_input_context());
+                    stamp_context_bucket(&mut selector, Some(&model), prompt);
+                    Some(ClaudeAdvisorPart {
+                        model,
+                        usage: part.usage,
+                        selector,
+                    })
+                })
+                .collect::<Vec<_>>();
             let has_request_id = response.request_id.is_some();
             if let Some(request_id) = response.request_id.take() {
                 let selector = match shared_selectors.get(&response.selector) {
@@ -244,6 +366,7 @@ impl SnapshotAccumulator {
                         timestamp: response.terminal_timestamp.clone(),
                         event_clock_complete: response.event_clock_complete,
                         effective_input_context,
+                        advisor: advisor.clone(),
                     },
                 );
                 if self.claude_usage_request_ids.contains(&request_id) || prior_occurrence.is_some()
@@ -345,6 +468,30 @@ impl SnapshotAccumulator {
                     self.add_placed_usage(placed, response.usage, response.reasoning_effort)
                 });
             }
+            // Each advisor part is its own native row under its model, owned
+            // like its response; it adds tokens, never a request.
+            for part in advisor {
+                let placed = self.place_model_usage(
+                    part.model,
+                    false,
+                    &part.usage,
+                    part.selector,
+                    response.terminal_timestamp.as_deref(),
+                    None,
+                );
+                if let Some(money) = money.as_mut() {
+                    money.observe_part(
+                        response.sequence,
+                        has_request_id,
+                        &part.usage,
+                        at,
+                        placed.as_ref(),
+                    );
+                }
+                if let Some(placed) = placed {
+                    self.add_placed_usage(placed, part.usage, None);
+                }
+            }
         }
         if let Some(mut money) = money {
             claude_request_money::e2::timed("e2.finish_native", || {
@@ -352,5 +499,21 @@ impl SnapshotAccumulator {
             });
             self.claude_money = Some(Box::new(money));
         }
+    }
+}
+
+/// Stamp a response's context bucket only against its model's catalog line:
+/// Haiku 5.5's 100K price line or the 200K analysis line of flat 1M-window
+/// models. Models without a catalog line carry no bucket.
+fn stamp_context_bucket(selector: &mut SelectorCapture, model: Option<&str>, prompt: u64) {
+    if selector.context.contains_key("context_bucket") {
+        return;
+    }
+    if let Some(context_bucket) = model.and_then(|model| provider_context_bucket(model, prompt)) {
+        selector.insert(
+            "context_bucket",
+            context_bucket.to_string(),
+            "derived_from_effective_input_volume",
+        );
     }
 }

@@ -488,6 +488,15 @@ fn claude_case(name: &str) {
             // being suppressed as an unchanged body before real upload.
             c.evidence(&[api("r1", 10, 100)], &[]);
         }
+        if let Some(priced) = advisor_case(name) {
+            // r2's row carries a cost only when `priced`; r3 has no row.
+            let r2 = if priced {
+                api("r2", 20, 300)
+            } else {
+                unpriced_api("r2", 20)
+            };
+            c.evidence(&[api("r1", 10, 100), r2], &[]);
+        }
         let mut disk = Disk::new(&c);
         let (scanner, prior) = warm_claude(&c, &disk);
         let mode = match name {
@@ -663,8 +672,92 @@ fn claude_case(name: &str) {
         if name == MCP_START {
             assert_mcp_start_measured(&body.items);
         }
+        if let Some(priced) = advisor_case(name) {
+            assert_advisor_rows(&body.items, priced);
+        }
         receipt(name, &[body]);
     });
+}
+
+/// `claude_advisor_iterations` / `claude_advisor_unpriced`: r1 and r2 are
+/// read Full; the Tail then reads r3, whose response carries an advisor
+/// iteration, and a repeat of r2 that adds its advisor iteration late. r2's
+/// telemetry row is priced in the first fixture only.
+const ADVISOR_PRICED: &str = "claude_advisor_iterations";
+const ADVISOR_UNPRICED: &str = "claude_advisor_unpriced";
+const ADVISOR_MODEL: &str = "claude-opus-4-8";
+
+fn advisor_case(name: &str) -> Option<bool> {
+    match name {
+        ADVISOR_PRICED => Some(true),
+        ADVISOR_UNPRICED => Some(false),
+        _ => None,
+    }
+}
+
+/// A response line as Claude Code writes it with the advisor tool: the top
+/// level and the one `message` iteration state the executor's own call; the
+/// `advisor_message` iteration states the advisor model's sub-inference,
+/// which the top level never includes (Anthropic's documented shape).
+fn advisor_line(request: &str, tokens: u64, advisor: [u64; 2]) -> String {
+    let mut value: Value = serde_json::from_str(line(ROOT, request, AT, tokens).trim()).unwrap();
+    let executor = json!({"input_tokens":tokens,"output_tokens":tokens,
+        "cache_read_input_tokens":3,"cache_creation_input_tokens":7,
+        "cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":2},
+        "type":"message"});
+    let [input, output] = advisor;
+    let advised = json!({"type":"advisor_message","model":ADVISOR_MODEL,
+        "input_tokens":input,"output_tokens":output,
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0});
+    value["message"]["usage"]["iterations"] = json!([executor, advised]);
+    value.to_string() + "\n"
+}
+
+fn unpriced_api(request: &str, tokens: u64) -> crate::claude_local_otel::ClaudeLocalOtelEvidence {
+    let mut row = api(request, tokens, 0);
+    row.cost_usd_micros = None;
+    row.fingerprint = String::new();
+    row.fingerprint = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&row).unwrap())
+    );
+    row
+}
+
+/// [money] Each advisor part is priced under the advisor model with no
+/// request of its own, except inside a request whose app-reported cost
+/// already covers it; every token counts exactly once.
+fn assert_advisor_rows(items: &[SnapshotItem], priced: bool) {
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    let sum = |advisor: bool| {
+        item.model_usage
+            .iter()
+            .filter(|row| (row.model == ADVISOR_MODEL) == advisor)
+            .fold([0u64; 3], |[requests, input, output], row| {
+                [
+                    requests + row.request_count,
+                    input + row.input_tokens,
+                    output + row.output_tokens,
+                ]
+            })
+    };
+    // r3's advisor part always; r2's only when its row has no cost.
+    let advisor = if priced {
+        [0, 823, 1_612]
+    } else {
+        [0, 923, 1_812]
+    };
+    assert_eq!(sum(true), advisor);
+    let executor = sum(false);
+    assert_eq!(executor[0], 3);
+    // Requests r1..r3 (10, 20, 30 each way) plus both advisor parts.
+    assert_eq!(
+        [item.request_count, item.input_tokens, item.output_tokens],
+        [3, 983, 1_872]
+    );
+    assert_eq!(executor[1] + advisor[1], item.input_tokens);
+    assert_eq!(executor[2] + advisor[2], item.output_tokens);
 }
 
 /// `claude_mcp_session_start`: request 1 sends one MCP tool in full and
@@ -784,6 +877,11 @@ pub(super) fn claude_corpus(name: &str) -> (Corpus, PathBuf) {
         let opening: String = mcp_request_one().into_iter().map(mcp_record).collect();
         let contents = opening + &line(ROOT, "r1", AT, 10) + &mcp_after_response_one();
         c.root(ROOT, &contents)
+    } else if advisor_case(name).is_some() {
+        c.root(
+            ROOT,
+            &(line(ROOT, "r1", AT, 10) + &line(ROOT, "r2", AT, 20)),
+        )
     } else {
         c.root(ROOT, &line(ROOT, "r1", AT, 10))
     };
@@ -812,6 +910,10 @@ pub(super) fn claude_change(c: &Corpus, path: &Path, name: &str) -> (usize, usiz
         "resolver_conflict" => append(
             path,
             &line(ROOT, "r1", AT, 10).replace("claude-haiku-4-5", "claude-sonnet-4-5"),
+        ),
+        ADVISOR_PRICED | ADVISOR_UNPRICED => append(
+            path,
+            &(advisor_line("r3", 30, [823, 1_612]) + &advisor_line("r2", 20, [100, 200])),
         ),
         "side_owner" => {
             c.evidence(
@@ -850,7 +952,9 @@ claude_tests!(
     side_without_owner,
     side_owner_directory_unlisted,
     failed_then_healthy_telemetry,
-    claude_mcp_session_start
+    claude_mcp_session_start,
+    claude_advisor_iterations,
+    claude_advisor_unpriced
 );
 
 /// A production resumed-mode page: receipts use the base, stamps the exact

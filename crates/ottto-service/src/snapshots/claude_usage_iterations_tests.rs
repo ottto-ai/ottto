@@ -3,6 +3,9 @@
 //! Real transcripts carry part of a response's usage only in its iterations,
 //! and the top level never exceeds their sum. Each billed kind counts the
 //! larger of the two, never both. Fixtures are synthetic usage blocks only.
+//!
+//! An `advisor_message` iteration is the advisor tool's sub-inference on
+//! another model: priced under that model, never inside the top level.
 use crate::snapshots::*;
 use serde_json::json;
 
@@ -118,6 +121,14 @@ fn claude_iteration_on_another_model_is_counted() {
     assert_eq!(count(&response(SESSION_PARTIAL, 0, &served, &calls, at)), 1);
     let same = [on("claude-opus-4-8", served.clone())];
     assert_eq!(count(&response(SESSION_PARTIAL, 0, &served, &same, at)), 0);
+    // An advisor call is priced under its own model: not a fallback.
+    let mut advised = on("claude-sonnet-4-5", billed(4, 30, 0, 0, 0));
+    advised["type"] = json!("advisor_message");
+    let advisor = [on("claude-opus-4-8", served.clone()), advised];
+    assert_eq!(
+        count(&response(SESSION_PARTIAL, 0, &served, &advisor, at)),
+        0
+    );
     for (class, top, iterations, _) in classes() {
         let line = response(SESSION_PARTIAL, 0, &top, &iterations, at);
         assert_eq!(count(&line), 0, "{class}");
@@ -248,4 +259,130 @@ fn claude_iterations_fold_matches_a_complete_top_level() {
     // Top-level totals [7, 150, 71_600, 2_200, 1_784] plus the
     // iterations-only remainder [8, 442, 975_411, 4_000, 300].
     assert_eq!(emitted(SESSION_PARTIAL), [15, 592, 1_047_011, 6_200, 2_084]);
+}
+
+const SESSION_ADVISOR: &str = "1d164000-0000-4000-8000-00000000000c";
+
+/// One assistant record in Claude Code's transcript envelope (2.1.347),
+/// with a Sonnet executor and Anthropic's documented advisor usage shape.
+fn advisor_record(n: usize, request: bool, top: Value, iterations: Value, at: &str) -> Value {
+    let mut usage = top;
+    usage["service_tier"] = json!("standard");
+    usage["iterations"] = iterations;
+    let mut record = json!({"parentUuid": format!("p{n}"), "isSidechain": false,
+        "userType": "external", "cwd": "/synthetic", "sessionId": SESSION_ADVISOR,
+        "version": "2.1.347", "gitBranch": "main", "type": "assistant",
+        "uuid": format!("a{n}"), "timestamp": at,
+        "message": {"id": format!("msg_adv{n}"), "type": "message", "role": "assistant",
+            "model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn", "stop_sequence": null, "usage": usage}});
+    if request {
+        record["requestId"] = json!(format!("req_adv{n}"));
+    }
+    record
+}
+
+fn call(kind: &str, model: Option<&str>, input: u64, output: u64, read: u64) -> Value {
+    let mut call = json!({"type": kind, "input_tokens": input, "output_tokens": output,
+        "cache_read_input_tokens": read, "cache_creation_input_tokens": 0});
+    if let Some(model) = model {
+        call["model"] = json!(model);
+    }
+    call
+}
+
+fn flat(input: u64, output: u64, read: u64) -> Value {
+    json!({"input_tokens": input, "output_tokens": output, "cache_read_input_tokens": read,
+        "cache_creation_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}})
+}
+
+/// [money] [regress] An advisor iteration's tokens are priced under the
+/// advisor model, on a row with no request of its own; the executor keeps its
+/// own tokens and the request. A record the fold cannot own alone (no request
+/// id) and an advisor entry naming no model stay on the executor's row. Every
+/// token counts once. No real advisor transcript was available; the record
+/// uses Anthropic's documented `usage.iterations[]` example.
+#[test]
+fn claude_advisor_iterations_are_priced_under_the_advisor_model() {
+    let dir = crate::test_scratch::ScratchDir::canonical("claude-advisor-iterations");
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let opus = Some("claude-opus-5-5");
+    let records = [
+        // Executor 412 + 1,348 in, 89 + 442 out, 412 read; advisor 823 / 1,612.
+        advisor_record(
+            0,
+            true,
+            flat(1_760, 531, 412),
+            json!([
+                call("message", None, 412, 89, 0),
+                call("advisor_message", opus, 823, 1_612, 0),
+                call("message", None, 1_348, 442, 412)
+            ]),
+            &now,
+        ),
+        advisor_record(
+            1,
+            false,
+            flat(5, 6, 0),
+            json!([
+                call("message", None, 5, 6, 0),
+                call("advisor_message", opus, 7, 8, 0)
+            ]),
+            &now,
+        ),
+        advisor_record(
+            2,
+            true,
+            flat(9, 10, 0),
+            json!([
+                call("message", None, 9, 10, 0),
+                call("advisor_message", None, 11, 12, 0)
+            ]),
+            &now,
+        ),
+    ];
+    let line = claude_code_delta_usage(&records[0]).unwrap();
+    assert_eq!(counted(&line), [1_760, 531, 412, 0, 0]);
+
+    let root = dir.join("projects");
+    fs::create_dir_all(&root).unwrap();
+    let contents = records
+        .iter()
+        .map(|record| record.to_string() + "\n")
+        .collect::<String>();
+    fs::write(root.join(format!("{SESSION_ADVISOR}.jsonl")), contents).unwrap();
+    let (_, result) =
+        crate::snapshots::source_erasure_tests::cold_full(&root, &now, ScanIndex::default());
+    let item = result
+        .snapshots
+        .iter()
+        .find(|item| item.source_session_id == SESSION_ADVISOR)
+        .expect("advisor session");
+    let rows = |model: &str| {
+        item.model_usage
+            .iter()
+            .filter(|row| row.model == model)
+            .fold([0u64; 4], |[requests, input, output, read], row| {
+                [
+                    requests + row.request_count,
+                    input + row.input_tokens,
+                    output + row.output_tokens,
+                    read + row.cache_read_tokens,
+                ]
+            })
+    };
+    assert_eq!(rows("claude-opus-5-5"), [0, 823, 1_612, 0]);
+    // 1,760 / 531 / 412, the id-less record whole (12 / 14) and the
+    // model-less advisor entry on its executor (9 + 11 / 10 + 12).
+    assert_eq!(rows("claude-sonnet-5-5"), [3, 1_792, 567, 412]);
+    assert_eq!(
+        [
+            item.request_count,
+            item.input_tokens,
+            item.output_tokens,
+            item.cache_read_tokens
+        ],
+        [3, 2_615, 2_179, 412]
+    );
 }

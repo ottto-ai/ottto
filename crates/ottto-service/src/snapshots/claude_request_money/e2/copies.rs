@@ -1227,39 +1227,41 @@ fn decide_subagent_twins(items: &mut [SnapshotItem], at: usize) {
                 .iter()
                 .filter_map(|other| {
                     let peer = &items[*other];
+                    let candidate = peer.claude_usage_occurrences.get(id)?;
+                    // Twins compare whole requests, advisor parts included.
                     Some((
                         *other,
                         peer.claude_money.as_deref()?,
-                        peer.claude_usage_occurrences.get(id)?,
+                        candidate,
+                        candidate.usage_with_advisor(),
                     ))
                 })
                 .collect::<Vec<_>>();
+            let whole = occurrence.usage_with_advisor();
             let account = |fold: &FileFold, sequence| {
                 fold.accounts
                     .as_ref()
                     .and_then(|accounts| accounts.account(sequence))
             };
-            let conflict = peers.iter().any(|(_, a, x)| {
-                peers.iter().any(|(_, b, y)| {
+            let conflict = peers.iter().any(|(_, a, x, xu)| {
+                peers.iter().any(|(_, b, y, yu)| {
                     account(a, x.sequence) != account(b, y.sequence)
-                        || (!x.usage.is_monotonic_after(&y.usage)
-                            && !y.usage.is_monotonic_after(&x.usage))
+                        || (!xu.is_monotonic_after(yu) && !yu.is_monotonic_after(xu))
                 })
             });
             // Disclose once per request id, on its first page fold. A
             // disagreement anywhere in the group prevents every drop of it.
-            if conflict && peers.first().is_some_and(|(other, _, _)| *other == at) {
+            if conflict && peers.first().is_some_and(|(other, ..)| *other == at) {
                 overcount += 1;
             }
             !conflict
-                && peers.iter().any(|(other, keeper, candidate)| {
+                && peers.iter().any(|(other, keeper, candidate, usage)| {
                     *other != at
                         && !keeper.is_skipped(candidate.sequence)
                         && !candidate.usage.is_zero()
                         && !keeper.is_ambiguous(id)
-                        && candidate.usage.is_monotonic_after(&occurrence.usage)
-                        && (candidate.usage != occurrence.usage
-                            || keeper.copy_order() < fold.copy_order())
+                        && usage.is_monotonic_after(&whole)
+                        && (*usage != whole || keeper.copy_order() < fold.copy_order())
                 })
         } else {
             false

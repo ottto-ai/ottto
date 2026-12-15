@@ -898,8 +898,14 @@ fn prepare_claude_reported_usage<
             {
                 return None;
             }
+            // A reported cost is the whole request's, advisor included. With
+            // no cost, the transcript rows (each advisor part under its own
+            // model) stay.
+            if row.cost_usd_micros.is_none() && !occurrence.advisor.is_empty() {
+                return None;
+            }
             (
-                occurrence.usage.clone(),
+                occurrence.usage_with_advisor(),
                 occurrence
                     .model
                     .clone()

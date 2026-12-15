@@ -910,7 +910,23 @@ impl SnapshotAccumulator {
             .or_else(|| self.latest_model.clone())
             .unwrap_or_else(|| IMPLICIT_USAGE_MODEL.to_string());
         self.latest_model = Some(model.clone());
+        self.place_model_usage(model, fell_back, usage, selector, timestamp, effort)
+    }
 
+    /// `place_usage` for a known model, leaving the session's latest model
+    /// alone (a Claude advisor part names its own model).
+    fn place_model_usage(
+        &self,
+        model: String,
+        fell_back: bool,
+        usage: &UsageTotals,
+        selector: SelectorCapture,
+        timestamp: Option<&str>,
+        effort: Option<&str>,
+    ) -> Option<PlacedClaudeUsage> {
+        if usage.is_zero() {
+            return None;
+        }
         let fallback = timestamp
             .is_none()
             .then(|| self.fallback_bucket_timestamp(None))
