@@ -206,10 +206,7 @@ fn advised() -> Vec<Value> {
 
 /// The later home's removed input, and the session's advisor-model input.
 fn advisor_money(items: &[SnapshotItem], index: &ScanIndex) -> (u64, u64) {
-    let removed = items
-        .last()
-        .and_then(|item| item.removed_usage.as_ref())
-        .map_or(0, |usage| usage.input_tokens);
+    let removed = fold(items.last().unwrap()).entity.removed.input;
     let advisor = publish(items.to_vec(), None, TelemetryRead::Loaded, index)
         .iter()
         .filter(|item| item.source_session_id == member())
