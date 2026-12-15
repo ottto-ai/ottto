@@ -93,7 +93,8 @@ enum Part {
     Other,
 }
 const PARTS: usize = 11;
-/// Blob-only count of image and document items whose size is unknown.
+/// The slot after the parts: image and document items whose size is unknown.
+/// Per blob, then request 1's total in the state (`start_prompt_media_blocks`).
 const BLOB_OPAQUE: usize = PARTS;
 
 impl Part {
@@ -553,7 +554,8 @@ pub(in crate::snapshots) struct SessionStartState {
     response_tool_calls: [u64; 2],
     /// Client-recorded truncations by the request they arrive in (2, 3).
     truncated_outputs: [u64; 2],
-    parts: [u64; PARTS],
+    /// Request 1's parts, then its image and document count (`BLOB_OPAQUE`).
+    parts: [u64; PARTS + 1],
     parts_closed: bool,
     parts_unmeasurable: bool,
     codex_tools_logged: bool,
@@ -652,7 +654,7 @@ crate::durable_tail_codec::durable_struct!(SessionStartState {
     N codex_requests: u8,
     N response_tool_calls: [u64; 2],
     N truncated_outputs: [u64; 2],
-    G parts: [u64; PARTS],
+    G parts: [u64; PARTS + 1],
     N parts_closed: bool,
     N parts_unmeasurable: bool,
     N codex_tools_logged: bool,
@@ -1231,8 +1233,8 @@ impl SessionStartState {
         self.claude_blobs.insert(key, blob);
     }
 
-    /// A fresh request binds the staged tools even if a user blob's size
-    /// is unknown. Check the whole tail before committing any roster row.
+    /// A fresh request binds the staged tools when its shape and every tail
+    /// blob are present. Check the whole tail before committing any roster row.
     fn request_one_shape_proven(&self, value: &Value, tail: Option<&[Value]>) -> bool {
         if self.parts_unmeasurable || value.get("base").is_some() {
             return false;
@@ -1279,8 +1281,9 @@ impl SessionStartState {
                 .as_str()
                 .and_then(|hash| blobs.get(&ClaudeRequestKey::blob(hash)))
             {
-                Some(blob) if !blob.unmeasurable && blob.parts[BLOB_OPAQUE] == 0 => {
-                    for (total, part) in self.parts.iter_mut().zip(&blob.parts[..PARTS]) {
+                // An image or document adds no chars, only its count.
+                Some(blob) if !blob.unmeasurable => {
+                    for (total, part) in self.parts.iter_mut().zip(&blob.parts) {
                         *total += part;
                     }
                     if let Some(digest) = blob.config_digest {
@@ -1970,10 +1973,13 @@ impl SessionStartState {
     ) -> Option<SnapshotSessionStart> {
         let mcp_full_tokens_bindable = matches!(self.mcp_roster_fact(), McpRosterFact::V3(_));
         let matching_incomplete = self.file_matching_incomplete();
-        let parts = if method == CODEX_PARTS_METHOD {
-            self.codex_parts()
+        let (parts, media_blocks) = if method == CODEX_PARTS_METHOD {
+            (self.codex_parts(), 0)
+        } else if self.parts_closed && !self.parts_unmeasurable {
+            let parts: [u64; PARTS] = std::array::from_fn(|part| self.parts[part]);
+            (Some(parts), self.parts[BLOB_OPAQUE])
         } else {
-            (self.parts_closed && !self.parts_unmeasurable).then_some(self.parts)
+            (None, 0)
         };
         let mut start = SnapshotSessionStart {
             client_version: self.client_version,
@@ -2127,6 +2133,7 @@ impl SessionStartState {
             start.start_chars_hooks_env = Some(hooks_env);
             start.start_chars_prompt = Some(prompt);
             start.start_chars_other = Some(other);
+            start.start_prompt_media_blocks = (media_blocks > 0).then_some(media_blocks);
         }
         if let (Some(salt), Some(digest)) = (device_salt, self.config_digest) {
             let mut material = b"config:".to_vec();
@@ -2650,6 +2657,11 @@ pub struct SnapshotSessionStart {
     pub start_chars_prompt: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_chars_other: Option<u64>,
+    /// Image and document blocks in request 1's user messages. Their size is
+    /// unknown, so `start_chars_prompt` counts only the text. Sent only beside
+    /// `start_parts_method` and only when above 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_prompt_media_blocks: Option<u64>,
     /// Exact token counts of request 1's parts (Codex): the method and all
     /// seven counts, or none. Never beside `start_tokens_unavailable`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2700,7 +2712,7 @@ pub struct SnapshotSessionStart {
 
 crate::heap_layout_bound::fields!(SnapshotOpeningFile; request, tool, repo_path, path_hash, ext, chars, reads, instruction_segments, client_loaded, truncated);
 crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_hash, ext);
-crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
+crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_prompt_media_blocks, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
     /// Picks each entry's identity under the current consent: a plain path
@@ -2797,6 +2809,8 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
         files_over_guard: _,
         policy_applied: _,
         opening_files_unknown: _,
+        // Only ever beside `start_parts_method`.
+        start_prompt_media_blocks: _,
         // A group implies `start_parts_method`; a reason alone never makes
         // a start measured.
         start_tokens_method: _,

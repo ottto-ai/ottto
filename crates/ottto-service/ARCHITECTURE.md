@@ -372,11 +372,12 @@ pair like any roster. Two cases still read as empty because the roster fact
 keeps no bit for them: a Codex tool section first seen after the opening, and a
 Claude MCP tool sent only as a deferred entry of the request shape with no
 deferred-tools text, tool addition or attachment. Claude Code's full tool
-rows can also come from a matching request-1 shape when every tail blob is
-present, none is an assistant message, and the request has no base. Images
-and documents still leave the request's size breakdown unknown. In that
-case, instruction sizes come only from attachments, and only servers with
-observed full definitions carry full counts and sizes. A Codex row also carries
+rows come from a matching request-1 shape when every tail blob is present,
+none is an assistant message, and the request has no base. An image or
+document block in a user blob does not stop that measurement: its blob's
+text is measured as usual, `start_chars_prompt` counts only text, and
+`start_prompt_media_blocks` counts request 1's image and document blocks
+(sent beside `start_parts_method`, only when above 0). A Codex row also carries
 `deferred_tokens`: the tokens of the start's one count of its request-1
 deferred block that lie wholly inside the row's namespace line (the line
 `deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token

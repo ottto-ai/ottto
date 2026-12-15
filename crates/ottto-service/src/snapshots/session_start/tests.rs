@@ -326,14 +326,51 @@ fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
     let owned = rows("owned.jsonl", opening);
     assert_eq!(
         owned,
-        json!([{"server":"docs","full_count":1,"full_chars":100}])
+        json!([{"server":"docs","full_count":1,"full_chars":100,"instructions_chars":0}])
     );
     assert_eq!(
         rows("fresh-replacement.jsonl", fresh_replacement),
-        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool)}])
+        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool),
+            "instructions_chars":0}])
     );
     assert_eq!(rows("compacted.jsonl", compacted), owned);
     assert_eq!(rows("copied.jsonl", inherited), Value::Null);
+}
+
+/// [regress] An image or document in request 1's prompt keeps the split:
+/// the prompt counts its text only and the blocks are counted apart. A
+/// prompt without them sends no count.
+#[test]
+fn request_one_media_blocks_keep_the_split() {
+    let start = |media: Option<&str>| {
+        let mut state = SessionStartState::default();
+        let mut content = vec![json!({"type":"text", "text":"look"})];
+        content.extend(media.map(|kind| json!({"type":kind})));
+        for line in [
+            json!({"type":"api-request-shape", "shapeHash":"s", "shape":{"tools":[]}}),
+            json!({"type":"api-request-blob", "hash":"user",
+                "message":{"role":"user", "content":content}}),
+            json!({"type":"api-request", "shapeHash":"s", "tail":["user"]}),
+        ] {
+            state.observe_claude_line(&line, 0, None);
+        }
+        state
+            .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
+            .expect("measured")
+    };
+    for kind in ["image", "document"] {
+        let start = start(Some(kind));
+        assert_eq!(
+            start.start_parts_method,
+            Some(CLAUDE_PARTS_METHOD),
+            "{kind}"
+        );
+        assert_eq!(start.start_chars_prompt, Some(4), "{kind}");
+        assert_eq!(start.start_prompt_media_blocks, Some(1), "{kind}");
+    }
+    let plain = serde_json::to_value(start(None)).unwrap();
+    assert_eq!(plain["start_chars_prompt"], 4);
+    assert!(plain.get("start_prompt_media_blocks").is_none());
 }
 
 /// Unknown, never 0, when request 1 is not fully recorded: no shape record,
