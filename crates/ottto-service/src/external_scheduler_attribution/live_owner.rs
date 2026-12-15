@@ -8,8 +8,8 @@
 //! owner shows up in the open files of a running candidate job's process tree.
 //!
 //! A scan asks `launchctl` about each candidate label at most once and lists
-//! each running job tree's open files at most once. While no candidate job
-//! runs, nothing beyond `launchctl` happens. Process records are read fresh for
+//! each running job tree's open files at most once. Claude checks for a unique
+//! live registration before asking about candidate jobs. Process records are read fresh for
 //! every decision, and a job counts only while its pid still runs with the
 //! start read right after `launchctl`, so a pid reused during the scan cannot
 //! stand in for the job or one of its processes. A proven owner is remembered
@@ -20,6 +20,7 @@ use crate::snapshots::SnapshotSource;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use time::OffsetDateTime;
 
 const MAX_ANCESTOR_DEPTH: usize = 8;
@@ -123,8 +124,15 @@ impl RunningJob {
 
 /// The job `launchctl` reports for `label`, anchored to its start time read
 /// right after. Runs a subprocess, so callers keep it outside any lock.
-pub(super) fn running_job(host: &impl ProcessHost, label: &str) -> Option<RunningJob> {
-    let pid = host.launchd_job_pid(label)?;
+pub(super) fn running_job(
+    host: &impl ProcessHost,
+    label: &str,
+    print_micros: &mut u128,
+) -> Option<RunningJob> {
+    let started = Instant::now();
+    let pid = host.launchd_job_pid(label);
+    *print_micros += started.elapsed().as_micros();
+    let pid = pid?;
     let record = host.process(pid)?;
     (record.parent == LAUNCHD_PID).then_some(RunningJob {
         pid,
@@ -174,51 +182,37 @@ impl LiveScan {
         host: &impl ProcessHost,
         query: &OwnerQuery<'_>,
         candidate_labels: &[&str],
+        claude_owner: Option<(u32, ProcessRecord)>,
     ) -> BTreeSet<String> {
         // A job that exited since `launchctl` answered, even if its pid now
         // runs something else, is no longer a candidate.
-        let jobs = self
-            .running_jobs(host, candidate_labels)
-            .into_iter()
-            .filter(|(_, job)| job.still_runs(host))
+        let jobs = candidate_labels
+            .iter()
+            .filter_map(|&label| {
+                let job = self.jobs.get(label).copied().flatten()?;
+                job.still_runs(host).then(|| (label.to_string(), job))
+            })
             .collect::<Vec<_>>();
         if jobs.is_empty() {
             return BTreeSet::new();
         }
         match query.source {
-            SnapshotSource::ClaudeCode => self.claude_owner_labels(host, query, &jobs),
+            SnapshotSource::ClaudeCode => claude_owner
+                .map_or_else(BTreeSet::new, |(owner, record)| {
+                    Self::claude_owner_labels(host, owner, record, &jobs)
+                }),
             SnapshotSource::Codex | SnapshotSource::Pi => {
                 self.open_file_owner_labels(host, query, &jobs)
             }
         }
     }
 
-    fn running_jobs(
-        &mut self,
-        host: &impl ProcessHost,
-        labels: &[&str],
-    ) -> Vec<(String, RunningJob)> {
-        labels
-            .iter()
-            .filter_map(|label| {
-                let job = *self
-                    .jobs
-                    .entry((*label).to_string())
-                    .or_insert_with(|| running_job(host, label));
-                job.map(|job| ((*label).to_string(), job))
-            })
-            .collect()
-    }
-
-    fn claude_owner_labels(
+    pub(super) fn claude_owner(
         &mut self,
         host: &impl ProcessHost,
         query: &OwnerQuery<'_>,
-        jobs: &[(String, RunningJob)],
-    ) -> BTreeSet<String> {
-        let Some(registry) = claude_registry_dir(query.transcript_path) else {
-            return BTreeSet::new();
-        };
+    ) -> Option<(u32, ProcessRecord)> {
+        let registry = claude_registry_dir(query.transcript_path)?;
         let transcript_stem = query
             .transcript_path
             .file_stem()
@@ -244,11 +238,17 @@ impl LiveScan {
             .collect::<BTreeMap<_, _>>();
         // Two live processes claiming one session cannot both own it.
         if owners.len() != 1 {
-            return BTreeSet::new();
+            return None;
         }
-        let Some((owner, record)) = owners.into_iter().next() else {
-            return BTreeSet::new();
-        };
+        owners.into_iter().next()
+    }
+
+    fn claude_owner_labels(
+        host: &impl ProcessHost,
+        owner: u32,
+        record: ProcessRecord,
+        jobs: &[(String, RunningJob)],
+    ) -> BTreeSet<String> {
         let ancestors = ancestors(host, owner, record);
         // A chain read while the owner was reparented or replaced proves
         // nothing.
@@ -923,6 +923,24 @@ mod tests {
         }
     }
 
+    fn open_file_labels(
+        scan: &mut LiveScan,
+        host: &FakeHost,
+        query: &OwnerQuery<'_>,
+    ) -> BTreeSet<String> {
+        let mut print_micros = 0;
+        let jobs = scan
+            .unknown_labels(&[JOB])
+            .into_iter()
+            .map(|label| {
+                let job = running_job(host, &label, &mut print_micros);
+                (label, job)
+            })
+            .collect();
+        scan.record_jobs(jobs);
+        scan.owner_labels(host, query, &[JOB], None)
+    }
+
     /// A Claude config dir holding a just-written transcript and the
     /// session's registration file, as Claude Code lays them out.
     struct ClaudeFixture {
@@ -1030,9 +1048,107 @@ mod tests {
     }
 
     #[test]
+    fn claude_requires_a_unique_live_registration_before_launchctl() {
+        let start = witness();
+        let mut host = job_tree();
+        host.set(701, record(600, OWNER_STARTED));
+        let wrong_session = ClaudeFixture::new("other-session", &[(700, &start)]);
+        let transcript = wrong_session
+            .transcript
+            .with_file_name("claude-session.jsonl");
+        fs::rename(&wrong_session.transcript, &transcript).expect("rename transcript");
+        let absent = ClaudeFixture::new("claude-session", &[]);
+        let stale = ClaudeFixture::new("claude-session", &[(999, &start)]);
+        let wrong_start = ClaudeFixture::new(
+            "claude-session",
+            &[(700, &process_start_witness(JOB_STARTED).unwrap())],
+        );
+        let ambiguous = ClaudeFixture::new("claude-session", &[(700, &start), (701, &start)]);
+        let mut inventory = scan_inventory(SnapshotSource::ClaudeCode, &[JOB, OTHER_JOB]);
+        let calendar = &mut inventory.definitions[0];
+        let prompt = "Inspect the synthetic scheduler fixture.";
+        calendar.prompt_signature = Some(prompt.into());
+        calendar.schedule.calendar.push(Default::default());
+        let proven = Mutex::new(ProvenOwners::default());
+        for (case, path) in [
+            ("absent", &absent.transcript),
+            ("stale", &stale.transcript),
+            ("wrong session", &transcript),
+            ("wrong start", &wrong_start.transcript),
+            ("ambiguous", &ambiguous.transcript),
+        ] {
+            let mut session = session(SnapshotSource::ClaudeCode, "claude-session", path);
+            session.normalized_template = Some(prompt);
+            let labels = inventory.live_owner_labels(&session, &host, &proven, SystemTime::now());
+            assert!(labels.is_empty(), "{case}");
+            assert!(!host.calls().contains(&"launchctl"), "{case}");
+            assert_eq!(
+                inventory
+                    .correlate_with_live_labels(session, &labels)
+                    .expect("calendar fallback")
+                    .evidence_kind,
+                "scheduler_inventory"
+            );
+        }
+        let counts = inventory.live_scan().counts;
+        assert_eq!(counts.checks, 5);
+        assert_eq!(counts.print, 0);
+        assert_eq!(counts.print_micros, 0);
+    }
+
+    #[test]
+    fn direct_claude_owner_and_wrapper_share_scan_lookups() {
+        let start = process_start_witness(JOB_STARTED).expect("witness");
+        let fixture = ClaudeFixture::new("direct-session", &[(500, &start)]);
+        let wrapper = ClaudeFixture::new("wrapped-session", &[(700, &witness())]);
+        let transcript = fixture.transcript.with_file_name("wrapped-session.jsonl");
+        fs::copy(&wrapper.transcript, &transcript).expect("wrapped transcript");
+        fs::copy(
+            wrapper.root.join("sessions/700.json"),
+            fixture.root.join("sessions/700.json"),
+        )
+        .expect("wrapped registration");
+        let host = job_tree();
+        let inventory = scan_inventory(SnapshotSource::ClaudeCode, &[JOB, OTHER_JOB]);
+        let proven = Mutex::new(ProvenOwners::default());
+        for (id, path) in [
+            ("direct-session", &fixture.transcript),
+            ("wrapped-session", &transcript),
+        ] {
+            let session = session(SnapshotSource::ClaudeCode, id, path);
+            assert_eq!(
+                inventory.live_owner_labels(&session, &host, &proven, SystemTime::now()),
+                BTreeSet::from([JOB.into()])
+            );
+        }
+        let calls = host.calls();
+        assert_eq!(calls.first(), Some(&"claude_sessions"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|&&call| call == "claude_sessions")
+                .count(),
+            1
+        );
+        assert_eq!(calls.iter().filter(|&&call| call == "launchctl").count(), 2);
+    }
+
+    #[test]
     fn claude_chain_through_a_reused_or_changed_process_proves_nothing() {
         let fixture = ClaudeFixture::new("claude-session", &[(700, &witness())]);
-        let query = query(SnapshotSource::ClaudeCode, &fixture.transcript);
+        let session = session(
+            SnapshotSource::ClaudeCode,
+            "claude-session",
+            &fixture.transcript,
+        );
+        let check = |host: &FakeHost| {
+            scan_inventory(SnapshotSource::ClaudeCode, &[JOB]).live_owner_labels(
+                &session,
+                host,
+                &Mutex::new(ProvenOwners::default()),
+                SystemTime::now(),
+            )
+        };
         // The shell's pid now runs a process that started after the owner.
         let reused_ancestor = job_tree();
         reused_ancestor.set(600, record(500, OWNER_STARTED + 5));
@@ -1046,15 +1162,10 @@ mod tests {
         changed_parent.set(700, record(650, OWNER_STARTED));
         changed_parent.set(650, record(1, JOB_STARTED));
         for host in [reused_ancestor, reparented, changed_parent] {
-            assert!(LiveScan::default()
-                .owner_labels(&host, &query, &[JOB])
-                .is_empty());
+            assert!(check(&host).is_empty());
         }
         // Control: the unchanged tree proves the job.
-        assert_eq!(
-            LiveScan::default().owner_labels(&job_tree(), &query, &[JOB]),
-            BTreeSet::from([JOB.to_string()])
-        );
+        assert_eq!(check(&job_tree()), BTreeSet::from([JOB.to_string()]));
     }
 
     #[test]
@@ -1089,28 +1200,30 @@ mod tests {
         let second = scratch.join("rollout-second.jsonl");
         fs::write(&first, "{}\n").expect("first");
         fs::write(&second, "{}\n").expect("second");
-        let mut host = job_tree();
-        host.open_files.insert(
-            700,
-            vec![
-                fs::canonicalize(&first).expect("first path"),
-                fs::canonicalize(&second).expect("second path"),
-            ],
-        );
-        let inventory = scan_inventory(SnapshotSource::Codex, &[JOB]);
-        let proven = Mutex::new(ProvenOwners::default());
-        for (id, path) in [("first", &first), ("second", &second)] {
-            let session = session(SnapshotSource::Codex, id, path);
-            assert_eq!(
-                inventory.live_owner_labels(&session, &host, &proven, SystemTime::now()),
-                BTreeSet::from([JOB.to_string()])
+        for source in [SnapshotSource::Codex, SnapshotSource::Pi] {
+            let mut host = job_tree();
+            host.open_files.insert(
+                700,
+                vec![
+                    fs::canonicalize(&first).expect("first path"),
+                    fs::canonicalize(&second).expect("second path"),
+                ],
             );
+            let inventory = scan_inventory(source, &[JOB]);
+            let proven = Mutex::new(ProvenOwners::default());
+            for (id, path) in [("first", &first), ("second", &second)] {
+                let session = session(source, id, path);
+                assert_eq!(
+                    inventory.live_owner_labels(&session, &host, &proven, SystemTime::now()),
+                    BTreeSet::from([JOB.to_string()])
+                );
+            }
+            let calls = host.calls();
+            let count = |name| calls.iter().filter(|call| **call == name).count();
+            assert_eq!(count("launchctl"), 1);
+            assert_eq!(count("open_files"), 3);
+            assert_eq!(count("claude_sessions"), 0);
         }
-        let calls = host.calls();
-        let count = |name| calls.iter().filter(|call| **call == name).count();
-        assert_eq!(count("launchctl"), 1);
-        assert_eq!(count("open_files"), 3);
-        assert_eq!(count("claude_sessions"), 0);
         let _ = fs::remove_dir_all(scratch);
     }
 
@@ -1125,12 +1238,10 @@ mod tests {
         let mut cut_short = codex_job_tree(&rollout);
         cut_short.cut_short_children.insert(500);
         for host in [failed, cut_short] {
-            assert!(LiveScan::default()
-                .owner_labels(&host, &query, &[JOB])
-                .is_empty());
+            assert!(open_file_labels(&mut LiveScan::default(), &host, &query).is_empty());
         }
         assert_eq!(
-            LiveScan::default().owner_labels(&codex_job_tree(&rollout), &query, &[JOB]),
+            open_file_labels(&mut LiveScan::default(), &codex_job_tree(&rollout), &query),
             BTreeSet::from([JOB.to_string()])
         );
     }
@@ -1147,13 +1258,13 @@ mod tests {
             .insert(700, vec![first.clone(), second.clone()]);
         let mut scan = LiveScan::default();
         assert_eq!(
-            scan.owner_labels(&host, &query(SnapshotSource::Codex, &first), &[JOB]),
+            open_file_labels(&mut scan, &host, &query(SnapshotSource::Codex, &first)),
             BTreeSet::from([JOB.to_string()])
         );
         host.set(500, reused);
-        assert!(scan
-            .owner_labels(&host, &query(SnapshotSource::Codex, &second), &[JOB])
-            .is_empty());
+        assert!(
+            open_file_labels(&mut scan, &host, &query(SnapshotSource::Codex, &second)).is_empty()
+        );
         // Before the listing: the pid is reused after the job is confirmed
         // but before its tree is read, and the reused process holds the
         // rollout.
@@ -1164,9 +1275,12 @@ mod tests {
             ..FakeHost::default()
         };
         host.replaced.insert(500, (2, Some(reused)));
-        assert!(LiveScan::default()
-            .owner_labels(&host, &query(SnapshotSource::Codex, &first), &[JOB])
-            .is_empty());
+        assert!(open_file_labels(
+            &mut LiveScan::default(),
+            &host,
+            &query(SnapshotSource::Codex, &first)
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1235,9 +1349,10 @@ mod tests {
         let mut host = codex_job_tree(rollout);
         host.reader_pids.insert(700);
         for source in [SnapshotSource::Codex, SnapshotSource::Pi] {
-            assert!(LiveScan::default()
-                .owner_labels(&host, &query(source, rollout), &[JOB])
-                .is_empty());
+            assert!(
+                open_file_labels(&mut LiveScan::default(), &host, &query(source, rollout))
+                    .is_empty()
+            );
         }
     }
 

@@ -336,16 +336,18 @@ scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
 On macOS, external-scheduler attribution may also inventory bounded user
-launchd definitions and the user's crontab at startup and once per day. Raw
+launchd definitions and the user's crontab. The daemon checks for added or removed
+LaunchAgent plists on inventory use, and checks for in-place edits and crontab
+changes at the daily refresh. Raw
 plist, crontab, wrapper-script, command, and path content stays local. Only
 for a recently written session that already matches a plausible scheduler
 definition, a bounded `launchctl print` lookup runs at most once per candidate
-job per scan. Only while such a job is running, the daemon reads process
-parents and start times from the kernel, Claude Code's own running-session
-registration files (`sessions/<pid>.json`: pid, session id, process start), and,
-for Codex and Pi, the paths open for writing by the user's own processes in that job's tree,
-once per scan. A registration counts only while its pid still runs with the
-recorded start, and a job only while its pid still runs with the job's start. A
+job per scan. For Claude Code, the daemon first checks its running-session
+registration files (`sessions/<pid>.json`: pid, session id, process start)
+for a unique claim whose pid still runs with the recorded start. For a running
+candidate job, the daemon checks process parents and start times. For Codex and Pi
+it checks the paths open for writing by the user's own processes in that job's tree
+once per scan. A job counts only while its pid still runs with the job's start. A
 single proven job is remembered in memory for that session, bounded, so attribution
 survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
