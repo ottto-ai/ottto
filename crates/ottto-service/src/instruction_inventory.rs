@@ -255,6 +255,10 @@ fn collect_files(
                 }
             }
         }
+        // The index read is bounded by the same deadline.
+        None if Instant::now() >= deadline => {
+            reasons.insert(PartialReason::TimeBudget);
+        }
         None => {
             reasons.insert(PartialReason::GitFailed);
         }
