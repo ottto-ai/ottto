@@ -3312,6 +3312,31 @@ fn e2_pipeline_uncopied_t_advisor_parts() {
                     [drops, overcount],
                     "case {n} a_first {a_first}"
                 );
+                if n == 0 {
+                    // The dropped copy is removed whole; each model's row once.
+                    assert_eq!(
+                        result
+                            .removed_usage
+                            .as_ref()
+                            .map(|usage| usage.input_tokens),
+                        Some(13),
+                        "a_first {a_first}"
+                    );
+                    let mut rows = std::collections::BTreeMap::<&str, (u64, u64)>::new();
+                    for row in &result.model_usage {
+                        let entry = rows.entry(row.model.as_str()).or_default();
+                        entry.0 += row.input_tokens;
+                        entry.1 += row.request_count;
+                    }
+                    assert_eq!(
+                        rows,
+                        std::collections::BTreeMap::from([
+                            (H, (10, 1)),
+                            ("claude-opus-4-8", (3, 0))
+                        ]),
+                        "a_first {a_first}"
+                    );
+                }
             });
         }
     }
