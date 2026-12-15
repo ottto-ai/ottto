@@ -91,6 +91,36 @@ fn codex_otel_preview_redacts_endpoints_inside_arrays_of_tables() {
 }
 
 #[test]
+fn codex_otel_preview_scopes_arrays_with_long_comments() {
+    let comment = "é".repeat(120);
+    let body = format!(
+        concat!(
+            "[[examples]] # {comment}\n",
+            "[otel]\n",
+            "log_user_prompt = true\n",
+            "[[otel.exporter]] # {comment}\n",
+            "[otel.exporter.\"otlp-http\"]\n",
+            "endpoint = \"https://collector.example:4318/v1\"\n",
+            "[otel.trace_exporter.\"otlp-http\"]\n",
+            "endpoint = \"https://collector.example:4318/v1\"\n",
+        ),
+        comment = comment,
+    );
+    assert_eq!(
+        codex_preview(&body),
+        vec![
+            "[otel]",
+            "log_user_prompt = true",
+            "[[otel.exporter]]",
+            "[otel.exporter.\"otlp-http\"]",
+            "endpoint = …redacted…",
+            "[otel.trace_exporter.\"otlp-http\"]",
+            "endpoint = \"https://collector.example:4318/…\"",
+        ]
+    );
+}
+
+#[test]
 fn codex_otel_preview_redacts_values_of_unlisted_keys() {
     let inline_key = short_secret("inl");
     let tenant = short_secret("ten");
@@ -194,11 +224,7 @@ fn codex_otel_preview_endpoint_masks_userinfo_and_drops_query_and_fragment() {
         (format!("https://alice:a?{password}@c.example"), None),
         (format!("https://alice:a#{password}@c.example:4318"), None),
         (format!("https://alice:{password}"), None),
-        // Query text is discarded when the authority is unambiguous.
-        (
-            format!("https://c.example/v1?token=team@{signature}"),
-            Some("https://c.example/…".to_string()),
-        ),
+        (format!("https://c.example/v1?token=team@{signature}"), None),
         (
             format!("https://c.example/v1/logs?sig={signature}"),
             Some("https://c.example/…".to_string()),
@@ -269,17 +295,25 @@ fn codex_otel_preview_endpoint_masks_userinfo_and_drops_query_and_fragment() {
 
 #[test]
 fn previews_mask_endpoints_with_ambiguous_userinfo() {
-    for delimiter in ['/', '?', '#'] {
-        let endpoint = format!("https://ops.example:41728{delimiter}rest@collector.example/v1");
+    for userinfo in [
+        "ops.example:41728/rest",
+        "ops.example:41728?rest",
+        "ops.example:41728#rest",
+        "ops.example/rest",
+        "ops.example?rest",
+        "ops.team#1:secret",
+        "ops.example#rest",
+    ] {
+        let endpoint = format!("https://{userinfo}@collector.example/v1");
         let codex = codex_preview(&format!(
             "[otel.exporter.\"otlp-http\"]\nendpoint = \"{endpoint}\"\n"
         ));
-        assert_eq!(codex[1], "endpoint = …redacted…", "{delimiter}");
+        assert_eq!(codex[1], "endpoint = …redacted…", "{userinfo}");
         let claude = claude_preview(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &endpoint)]);
         assert_eq!(
             claude,
             vec!["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = …redacted…"],
-            "{delimiter}"
+            "{userinfo}"
         );
     }
 }
@@ -629,12 +663,12 @@ fn preview_generated_endpoint_exemptions_require_canonical_tcp_ports() {
     for port in ["99999", "04319", "0"] {
         let endpoint = format!("http://127.0.0.1:{port}/v1/logs");
         let claude = claude_preview(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &endpoint)]);
-        assert_eq!(
-            claude,
-            vec![format!(
-                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = \"http://127.0.0.1:{port}/…\""
-            )]
-        );
+        let expected = if port == "99999" {
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = …redacted…".to_string()
+        } else {
+            format!("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = \"http://127.0.0.1:{port}/…\"")
+        };
+        assert_eq!(claude, vec![expected], "{port}");
         let codex = codex_preview(&format!(
             "# ottto:start\notel.exporter.\"otlp-http\" = {{ endpoint = \"{endpoint}\", protocol = \"binary\", headers = {{ \"X-Ottto-Local-Relay\" = \"codex\" }} }}\n# ottto:end\n"
         ));

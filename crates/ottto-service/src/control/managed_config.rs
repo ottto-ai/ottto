@@ -1748,11 +1748,14 @@ fn is_ottto_claude_endpoint(key: &str, value: &str) -> bool {
 }
 
 fn is_port_number(port: &str) -> bool {
-    !port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit())
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 fn is_generated_relay_port(port: &str) -> bool {
-    !port.starts_with('0') && is_port_number(port) && port.parse::<u16>().is_ok()
+    !port.starts_with('0') && is_port_number(port)
 }
 
 fn cap_preview_line(line: String) -> String {
@@ -1791,21 +1794,11 @@ fn preview_endpoint(value: &str) -> Option<String> {
         return None;
     }
     let (scheme, rest) = value.split_once("://")?;
-    if !matches!(scheme, "http" | "https" | "grpc" | "grpcs") {
+    // A delimiter in userinfo can make a credential look like an authority.
+    if !matches!(scheme, "http" | "https" | "grpc" | "grpcs") || rest.contains('@') {
         return None;
     }
-    let before_query_or_fragment = rest.split(['?', '#']).next()?;
     let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    // A delimiter in a password can make a dotted username and the start
-    // of the password look like a host and port.
-    if before_query_or_fragment.contains('@')
-        || (tail.contains('@')
-            && authority
-                .rsplit_once(':')
-                .is_some_and(|(_, port)| is_port_number(port)))
-    {
-        return None;
-    }
     let host_port = preview_authority(authority)?;
     let tail = match tail {
         "" => "",
@@ -1847,7 +1840,7 @@ fn is_plain_url_byte(byte: u8) -> bool {
 
 /// `host[:port]` where host is `localhost`, an IPv4 address, a bracketed
 /// IPv6 address or a dotted name of `[a-z0-9-]` labels (labels of 32 bytes
-/// or more masked), and the port is numeric.
+/// or more masked), and the port is a decimal u16.
 fn preview_authority(authority: &str) -> Option<String> {
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let (address, after) = bracketed.split_once(']')?;
@@ -1956,8 +1949,8 @@ fn codex_otel_setting(path: &[&str]) -> Option<CodexOtelSetting> {
 /// Inside the fence, Ottto's exact generated lines keep their existing
 /// rendering. Continuation lines of multi-line strings, arrays and inline
 /// tables are redacted whole. Key-value lines outside the shown region are
-/// only lexed; table headers there (up to 240 bytes) are parsed to track the
-/// current table. Shown lines stop at the preview's own line and byte budget,
+/// only lexed; up to 240 bytes of table header syntax are parsed to track
+/// the current table. Shown lines stop at the preview's own line and byte budget,
 /// checked before a line is parsed.
 fn codex_preview_lines(body: &str, fence: Option<(usize, usize)>) -> Vec<String> {
     let budget = MANAGED_CONFIG_PREVIEW_MAX_LINES * MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH;
@@ -2016,10 +2009,7 @@ fn codex_preview_lines(body: &str, fence: Option<(usize, usize)>) -> Vec<String>
             continue;
         }
         if trimmed.starts_with('[') {
-            let header = (trimmed.len() <= MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH)
-                .then(|| parse_toml_table_header(trimmed))
-                .flatten();
-            match header {
+            match parse_toml_table_header(trimmed) {
                 Some((path, array)) => {
                     let show = fence.map_or_else(|| is_otel_path(&path), |_| region);
                     let text = show.then(|| {
@@ -2328,14 +2318,17 @@ fn parse_toml_key(text: &str, terminator: u8) -> Option<(Vec<TomlKeySegment<'_>>
 }
 
 /// `[path]` or `[[path]]` header: the path and whether it is an array of
-/// tables. `None` when the line is not a well-formed header.
+/// tables. The bracketed path has a byte limit. A trailing comment does not
+/// affect the path or its ancestry.
 fn parse_toml_table_header(trimmed: &str) -> Option<(Vec<TomlKeySegment<'_>>, bool)> {
-    let array = trimmed.starts_with("[[");
+    let limit = trimmed.floor_char_boundary(MANAGED_CONFIG_PREVIEW_MAX_LINE_LENGTH);
+    let header = &trimmed[..limit];
+    let array = header.starts_with("[[");
     let open = if array { 2 } else { 1 };
-    let (path, close) = parse_toml_key(&trimmed[open..], b']')?;
+    let (path, close) = parse_toml_key(&header[open..], b']')?;
     let mut end = open + close + 1;
     if array {
-        if trimmed.as_bytes().get(end) != Some(&b']') {
+        if header.as_bytes().get(end) != Some(&b']') {
             return None;
         }
         end += 1;
