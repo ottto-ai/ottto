@@ -1,7 +1,7 @@
 //! Exact token counts of a Codex session start (`start_tokens_*`): the
 //! per-start token state, its stored bytes (the layout-1 token state inside
 //! the Codex prelude fact's version-2 extension), the request-1 pairing proof
-//! and the reason precedence.
+//! and the reason precedence. Layout 2 adds an open-only tool-list digest.
 //!
 //! Every fresh Codex start this build reads from its first owned header gets
 //! a state. It stays `Open` until request 1 is decided, then seals once and
@@ -13,6 +13,7 @@
 //!
 //! Heap-free: every field is inline, so the state adds no charged heap.
 
+use super::{FirstRequestParts, SealedCodexStart, SessionStartState, CODEX_START_EXTENSION_LAYOUT};
 use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, HDigest, Refuse};
 use crate::start_token_meter::{fnv1a_extend, FNV1A_BASIS};
 
@@ -181,6 +182,8 @@ pub(in crate::snapshots) struct Provisional {
     /// units and text bytes, in order: two readings of the same opening
     /// agree on it, and a rewritten block of equal length does not.
     pub(in crate::snapshots) blocks: u64,
+    /// Raw additional_tools row digest from a counted opening (layout 2 only).
+    pub(super) tools_digest: Option<[u8; 32]>,
     pub(in crate::snapshots) metadata: Option<SystemText>,
     pub(in crate::snapshots) logged: Option<SystemText>,
     /// Logged System copies seen; `u8::MAX` once two copies differ.
@@ -474,6 +477,7 @@ impl CodexStartTokens {
                     route,
                     parts,
                     blocks,
+                    tools_digest: None,
                     metadata,
                     logged,
                     logged_copies,
@@ -507,6 +511,103 @@ impl CodexStartTokens {
         };
         d.finish()?;
         Ok(tokens)
+    }
+}
+
+const CODEX_OPEN_TOOLS_EXTENSION_LAYOUT: u64 = 2;
+
+impl SessionStartState {
+    /// The token-state extension after the prelude fact's version 1 fields.
+    pub(in crate::snapshots) fn put_sealed_codex_start(
+        &self,
+        e: &mut crate::durable_tail_codec::Enc<'_>,
+    ) -> Result<(), crate::durable_tail_codec::Refuse> {
+        if let Some(sealed) = &self.codex_sealed_start {
+            return e.len_prefixed(&sealed.extension);
+        }
+        if !self.codex_tokens.stored() {
+            return Ok(());
+        }
+        let extension = Enc::count_write(usize::MAX, |e| {
+            let tools = self.durable_codex_tools_digest();
+            let layout = if tools.is_some() {
+                CODEX_OPEN_TOOLS_EXTENSION_LAYOUT
+            } else {
+                CODEX_START_EXTENSION_LAYOUT
+            };
+            e.varint(layout)?;
+            self.codex_tokens.put_header(e)?;
+            let state = Enc::count_write(usize::MAX, |e| self.codex_tokens.put_state(e))?;
+            e.len_prefixed(&state)?;
+            if let Some(digest) = tools {
+                e.raw(&digest)?;
+            }
+            Ok(())
+        })?;
+        e.len_prefixed(&extension)
+    }
+
+    /// Restores a version 2 prelude fact's extension. A sealed start is kept
+    /// with its bytes, whatever this build later reads in the prelude; a
+    /// provisional one from an unknown layout is dropped. Layout 2 adds a
+    /// digest to the layout 1 state only while request 1 is open.
+    pub(in crate::snapshots) fn take_codex_prelude_extension(
+        &mut self,
+        extension: &[u8],
+    ) -> Result<(), crate::durable_tail_codec::Corrupt> {
+        let mut d = Dec::new(extension);
+        let layout = d.varint()?;
+        let (seal, request1) = (d.raw(1)?[0], d.raw(1)?[0]);
+        if layout == 0 || !matches!((seal, request1), (0, 0) | (1, 1) | (1, 2)) {
+            return Err(Corrupt);
+        }
+        let first_request = if bool::take(&mut d)? {
+            Some(FirstRequestParts {
+                uncached_input: Durable::take(&mut d)?,
+                cache_read: Durable::take(&mut d)?,
+                cache_write_5m: Durable::take(&mut d)?,
+                cache_write_1h: Durable::take(&mut d)?,
+            })
+        } else {
+            None
+        };
+        if first_request.is_some() != (request1 == 1) {
+            return Err(Corrupt);
+        }
+        if matches!(
+            layout,
+            CODEX_START_EXTENSION_LAYOUT | CODEX_OPEN_TOOLS_EXTENSION_LAYOUT
+        ) {
+            let state = d.len_prefixed()?;
+            if first_request.is_some_and(|first| {
+                first.cache_write_5m.is_some() || first.cache_write_1h.is_some()
+            }) {
+                return Err(Corrupt);
+            }
+            let breakdown = first_request.map(|first| Breakdown {
+                uncached_input: first.uncached_input,
+                cache_read: first.cache_read,
+            });
+            let mut tokens = CodexStartTokens::take_state(seal, breakdown, state)?;
+            if layout == CODEX_OPEN_TOOLS_EXTENSION_LAYOUT {
+                let CodexStartTokens::Open(open) = &mut tokens else {
+                    return Err(Corrupt);
+                };
+                open.tools_digest = Some(d.raw(32)?.try_into().map_err(|_| Corrupt)?);
+            }
+            d.finish()?;
+            self.codex_tokens = tokens;
+            self.codex_sealed_start = None;
+            return Ok(());
+        }
+        // A later layout: a sealed start is kept with its bytes and its
+        // breakdown; a provisional one is dropped (the start stays as its
+        // version 1 fields leave it).
+        self.codex_sealed_start = (seal == 1).then(|| SealedCodexStart {
+            extension: extension.to_vec(),
+            first_request,
+        });
+        Ok(())
     }
 }
 

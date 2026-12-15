@@ -41,7 +41,7 @@ pub(super) const LIMITS: Limits = Limits {
     stores: 200,
     head_bytes: 4 * 1024,
 };
-const NAME_CHARS: usize = 128;
+pub(super) const NAME_CHARS: usize = 128;
 const DESCRIPTION_CHARS: usize = 200;
 const FILE_NAME_BYTES: usize = 255;
 const PATH_CHARS: usize = 512;
@@ -669,7 +669,7 @@ pub(super) fn open_regular(path: &Path, follow: bool) -> std::io::Result<Option<
 }
 
 /// The head's length, and whether it holds the whole file.
-fn read_head(path: &Path, buffer: &mut [u8]) -> Option<(usize, bool)> {
+pub(super) fn read_head(path: &Path, buffer: &mut [u8]) -> Option<(usize, bool)> {
     let mut file = open_regular(path, false).ok().flatten()?;
     let mut filled = 0;
     while filled < buffer.len() {
@@ -696,6 +696,7 @@ pub(super) struct Frontmatter {
 /// top-level `key: value` or `key:`, or an indented line after a top-level
 /// key; anything else drops the whole block. Sent: top-level single-line
 /// `name` and `description`, and `type` at top level or under `metadata:`.
+/// An unquoted `description` may contain `: ` or end in a colon.
 pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
     let text = String::from_utf8_lossy(head);
     let mut lines: Vec<&str> = text.split('\n').collect();
@@ -757,14 +758,16 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
     let mut frontmatter = Frontmatter::default();
     for (key, value) in fields {
         match key {
-            "name" => frontmatter.name = scalar(value).and_then(|v| checked(&v, NAME_CHARS)),
+            "name" => frontmatter.name = scalar(value, false).and_then(|v| checked(&v, NAME_CHARS)),
             "description" => {
                 frontmatter.description =
-                    scalar(value).and_then(|v| checked(&v, DESCRIPTION_CHARS));
+                    scalar(value, true).and_then(|v| checked(&v, DESCRIPTION_CHARS));
             }
-            "type" => frontmatter.note_type = scalar(value).and_then(|v| NoteType::parse(&v)),
+            "type" => {
+                frontmatter.note_type = scalar(value, false).and_then(|v| NoteType::parse(&v))
+            }
             "metadata.type" if frontmatter.note_type.is_none() => {
-                frontmatter.note_type = scalar(value).and_then(|v| NoteType::parse(&v));
+                frontmatter.note_type = scalar(value, false).and_then(|v| NoteType::parse(&v));
             }
             _ => {}
         }
@@ -774,10 +777,10 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
 
 /// A complete single-line YAML scalar without its quotes or trailing
 /// comment. None for an empty or comment-only value, a block scalar, a flow
-/// collection, an anchor, alias or tag, a plain value holding `: `, an
-/// unterminated quote, text after a closing quote other than a comment, or
-/// a double-quoted escape other than `\"` and `\\`.
-fn scalar(raw: &str) -> Option<String> {
+/// collection, an anchor, alias or tag, an unterminated quote, text after a
+/// closing quote other than a comment, or a double-quoted escape other than
+/// `\"` and `\\`. Plain values reject `: ` and trailing colons unless allowed.
+fn scalar(raw: &str, allow_plain_colons: bool) -> Option<String> {
     let value = raw.trim();
     let first = value.chars().next()?;
     if matches!(
@@ -824,7 +827,7 @@ fn scalar(raw: &str) -> Option<String> {
         Some(comment) => value[..comment].trim_end(),
         None => value,
     };
-    if value.contains(": ") || value.ends_with(':') {
+    if !allow_plain_colons && (value.contains(": ") || value.ends_with(':')) {
         return None;
     }
     (!value.is_empty()).then(|| value.to_string())
@@ -832,12 +835,12 @@ fn scalar(raw: &str) -> Option<String> {
 
 /// The value cut to `max_chars`, or None when it holds a control or bidi
 /// character, a path, a URL, an email address or a credential, or fails
-/// `safe_text`. Checked before the cut.
+/// `safe_text`. The sensitive-text check runs before and after the cut.
 pub(super) fn checked(value: &str, max_chars: usize) -> Option<String> {
     if !plain_text(value) || sensitive_text(value) {
         return None;
     }
-    safe_text(value, max_chars)
+    safe_text(value, max_chars).filter(|cut| !sensitive_text(cut))
 }
 
 /// A plain base name (no separator, not hidden) that passes the free-text

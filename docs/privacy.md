@@ -286,7 +286,7 @@ one display label: either a sanitized prompt prefix of at most 96 bytes or an
 allowlisted skill name of at most 64 bytes. New daemons default this capability
 off with older backends. Turning off the existing setting strips these labels
 and session titles before upload while preserving opaque grouping identifiers.
-The daemon does not upload a full prompt, response, scheduled-task definition,
+The daemon does not upload a full prompt, response, scheduled-task prompt,
 definition path, transcript path, or HMAC key. Path-like prompt fragments are
 replaced with `[path]`. Provider schedule inventory is bounded, cached for six
 hours, and reprocesses only files whose size or modification time changed.
@@ -299,11 +299,17 @@ with `sideSession: true`). That session gets the starting session's transcript
 id as its parent. A task an agent suggested and the person clicked has no
 `sideSession`, and it gets no parent or agent launch fact. The second is
 whether the app ran the session as one of its own scheduled tasks
-(`scheduledTaskId`). Only the fact that it was a scheduled task is uploaded,
-never the task id. A Codex thread that Codex marks `agent_created_thread`
-is stated as an agent launch, with no parent unless the delegation wrapper
-below supplies one. This applies to such threads read after the update; an
-ended thread uploaded before it keeps what it uploaded.
+(`scheduledTaskId`). With attribution on, the daemon uploads that the run was
+a scheduled task of the Claude desktop app, with or without a tenant key. Only
+with a valid tenant key, and when the app's records for the run agree on one
+valid task id, it also uploads a tenant-keyed HMAC of that id, so runs of one
+task can be grouped. The run's upload never carries the task id itself. The
+task list below sends it only while Readable labels is explicitly on. The
+update does not re-send past runs; a run the daemon reads again for another
+reason, such as new activity, can gain these facts then. A Codex thread that
+Codex marks `agent_created_thread` is stated as an agent launch, with no parent
+unless the delegation wrapper below supplies one. This applies to such threads
+read after the update; an ended thread uploaded before it keeps what it uploaded.
 
 Job grouping also uses a tenant-keyed HMAC of the masked first qualifying human
 task, separately from its display title. Only the opaque identifier is uploaded;
@@ -330,21 +336,27 @@ scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
 On macOS, external-scheduler attribution may also inventory bounded user
-launchd definitions and the user's crontab at startup and once per day. Raw
+launchd definitions and the user's crontab. The daemon checks for added or removed
+LaunchAgent plists on inventory use, and checks for in-place edits and crontab
+changes at the daily refresh. Raw
 plist, crontab, wrapper-script, command, and path content stays local. Only
 for a recently written session that already matches a plausible scheduler
 definition, a bounded `launchctl print` lookup runs at most once per candidate
-job per scan. Only while such a job is running, the daemon reads process
-parents and start times from the kernel, Claude Code's own running-session
-registration files (`sessions/<pid>.json`: pid, session id, process start), and,
-for Codex, the open file paths of the user's own processes in that job's tree,
-once per scan. A registration counts only while its pid still runs with the
-recorded start, and a job only while its pid still runs with the job's start. A
+job per scan. For Claude Code, the daemon first checks its running-session
+registration files (`sessions/<pid>.json`: pid, session id, process start)
+for a unique claim whose pid still runs with the recorded start. For a running
+candidate job, the daemon checks process parents and start times. For Codex and Pi
+it checks the paths open for writing by the user's own processes in that job's tree
+once per scan. A job counts only while its pid still runs with the job's start. A
 single proven job is remembered in memory for that session, bounded, so attribution
 survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
 repository. Interval jobs require a live job-PID relationship. Missing access,
-timeouts, and ambiguity produce no external-scheduler fact.
+timeouts, and ambiguity prevent live attribution. A calendar job can still
+qualify through static correlation.
+For an attributed launchd run, the daemon uploads a keyed job identifier.
+With readable labels and attribution labels enabled and server support,
+it also uploads the job's label when it fits the 96-byte ASCII token limit.
 
 Session attribution can also read launch events written by an instrumented
 launcher into `~/.ottto/launch-events/pending/`. This is the only way Ottto can
@@ -371,6 +383,16 @@ does not change a file's identity; the relationship is uploaded only while the
 setting is on. It adds no watcher, process inspection, or
 permission prompt.
 
+The workspace's **Usage check from your Mac** switch controls context reading,
+including Claude Code context and auto memory, Codex session-start footprints,
+and context composition (including its linked-worktree metadata). These
+harvesters wait for a successful server settings check when they have no saved
+decision for the current destination. If a later check fails, footprint and
+composition can use the last saved setting. Auto memory and scheduled-task
+lists require a fresh response that asks for them. Hourly linked-worktree
+mapping uses the saved setting, which composition refreshes during each scan,
+about every eight hours.
+
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
 in Ottto-managed Codex account folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what
@@ -386,8 +408,8 @@ and skill text never leave the Mac. The context-footprint opt-outs (including
 `<support>/context_footprint/disabled`) apply, and
 `OTTTO_CODEX_SESSION_START_HARVEST_DISABLED=1` turns off this collector alone.
 
-MCP inventory: while Readable labels and the **MCP inventory harvesting**
-setting are on (both are on by default), the daemon starts each enabled stdio
+MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
+and Readable labels are on, the daemon starts each enabled stdio
 MCP server configured for Claude Code and Codex (including servers from
 enabled plugins) at startup and then every six hours, asks it for its tool list, and uploads
 the result with the machine id, the agent's version and its tool-search
@@ -408,40 +430,43 @@ many tokens those tool definitions add to every session. Anthropic's commercial
 terms do not allow it to train models on data sent to its API. Setting
 `OTTTO_MCP_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/mcp_inventory/disabled` turns this off on
-the Mac; turning either setting off also stops it. Each time the Ottto server
+the Mac. The inventory waits for a successful server settings check when it has
+no saved decision for the current destination and uses its last known settings
+when a later check fails. Each time the Ottto server
 accepts an inventory upload, it sends the name, description and input schema of
 each Codex tool in it to OpenAI's input-token count API, only to count how many
 tokens those tool definitions add to every session. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
-MCP tool names at session start: while Readable labels and MCP inventory
-harvesting are on and the Ottto server accepts them, when the daemon starts and
-then every six hours it uploads each new list of MCP tool names that a Claude
-Code session on this Mac deferred when it started (the server name and its tool
-names, no descriptions or schemas), never tied to a session, with the time the
-list was first seen. It reads them from Claude Code's own transcripts at send
-time, only for sessions that started after both settings were seen on since the
+MCP tool names at session start: while Usage check from your Mac, Readable labels
+and MCP inventory harvesting are on and the Ottto server accepts them, the
+daemon uploads each new list of MCP tool names at startup and every six hours.
+A list describes tools a Claude Code session on this Mac deferred when it started
+(server and tool names, with no descriptions or schemas). The upload includes
+when the list was first seen and carries no session identifier. The daemon reads
+the lists from Claude Code's own transcripts at send time, only for sessions
+that started after these settings were seen on since the
 daemon last started. It reads each session's start once, up to the first
 assistant record it can recognise as that session's own (a session whose start
 it cannot read cleanly sends nothing) plus at most one read buffer, and once
 more only if the Ottto server resets its list store. A list goes once per server answer: a list whose answer
 was lost may be sent again, and the server keeps one copy. Locally it keeps only
-fingerprints of the lists the server accepted or refused. Turning either setting
+fingerprints of the lists the server accepted or refused. Turning any of these settings
 off deletes the accepted ones and keeps the refused ones, so a refused list is
 not offered again over the same connection while the server's list store is
 unchanged; forgetting this Mac, or connecting it to another account or server,
 clears them. Pausing Claude on this Mac stops it at once, after any upload
-already under way. Turning either setting off stops it at the daemon's next
+already under way. Turning any of these settings off stops it at the daemon's next
 check of the server's settings (usually within about five minutes; a long scan
 or a backoff after errors can delay it); a setting turned off and on again
 between two checks is not noticed.
 
-Claude Code context read: while Claude is on for this Mac and unless the server
-has turned it off, about every six hours (30 minutes after a pass skipped near a
-sign-in expiry, or while an earlier read's Claude Code process still holds the
-empty folder below) the daemon runs `claude -p /context` on Claude Code's
-default sign-in for each of up to 12 workspaces used in the last 14 days.
+Claude Code context read runs while Claude is on for this Mac and **Usage check
+from your Mac** is on. About every six hours (30 minutes after a pass skipped
+near a sign-in expiry, or while an earlier read's Claude Code process still
+holds the empty folder below), the daemon runs `claude -p /context` on Claude
+Code's default sign-in for each of up to 12 workspaces used in the last 14 days.
 `/context` is a local command that sends no prompt (Claude Code may still
 contact Anthropic while starting). Every read passes `--no-session-persistence`
 (no session is saved), settings that turn Claude Code's OpenTelemetry exporters
@@ -484,14 +509,17 @@ unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
-Claude Code auto memory folders: while Claude is on for this Mac, the server
-asks for it and the context read above is not turned off, at most every six
-hours the daemon lists the auto memory folders (`projects/*/memory`) in
-`~/.claude` and in every Claude account folder registered with Ottto. It reads
-file sizes and times, the line counts of `MEMORY.md` and, while Readable labels
-is explicitly on, the first 4 KiB of each note for its frontmatter `name`, `description`
-and `type`. It never starts `claude` and never reads sign-in tokens. From each
-scanned config folder's own `.claude.json` (`~/.claude.json` for `~/.claude`,
+Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
+from your Mac** is on, the server asks for it and the context read's local
+opt-outs above are not set, the daemon
+lists the auto memory folders (`projects/*/memory`) in `~/.claude` and in every
+Claude account folder registered with Ottto. The pass runs at most every six
+hours (sooner after the destination changes or Readable labels is turned off).
+It reads file sizes and times, the line counts of `MEMORY.md` and, while
+Readable labels is explicitly on, the first 4 KiB of each note for its
+frontmatter `name`, `description` and `type`. It never starts `claude` and
+never reads sign-in tokens. From each scanned config folder's own `.claude.json`
+(`~/.claude.json` for `~/.claude`,
 never through a link) it reads only the account and organization ids, and
 sends them as a pair of one-way hashes (never the email address) only when they
 match the account Ottto last verified as signed in to that folder; otherwise,
@@ -508,7 +536,8 @@ day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
 off it sends counts, hashes and the salted folder id only. Note text,
 project folder names and memory folder paths never leave the Mac, and a value
 that looks like a path (including a `projects/<folder>` reference), a link, an
-email address (in any script) or a credential is not sent. A memory folder
+email address (in any script) or a credential is not sent. The daemon checks
+truncated labels again for these patterns before upload. A memory folder
 reached through a link is read only inside its config folder or your home
 folder, every folder and file read must be on a local disk, a folder replaced
 while it is read is skipped, and linked note files are not read. It uploads
@@ -522,7 +551,51 @@ snapshot and memory inventory uploads stay off until it is deleted, even
 when turned on again); removing a Claude account
 from Ottto drops that account folder's entries at once and stops a scan in
 progress from uploading it; logging out stops a scan in progress; uninstall
-deletes it. The context read's opt-outs above turn this off too.
+deletes it. A stop during an upload keeps the Mac from updating its upload
+receipt once the daemon sees the stop; a request already under way may still
+reach the server. The organization's local upload setting also decides whether
+the server accepts it. Turning off the organization's MCP inventory harvesting
+setting does not stop it: auto memory inventory can still be collected and
+accepted.
+
+Claude desktop scheduled task lists: in the same pass, with both **Usage check
+from your Mac** and **MCP inventory harvesting** on, when the server asks for
+them, the daemon reads every
+`claude-code-sessions/<account>/<organization>/scheduled-tasks.json` in the
+Claude desktop app's data folders and uploads one list per Mac. Turning off the
+organization's MCP inventory harvesting setting stops this once the Mac sees it.
+Each task's
+schedule (a cron expression of digits and `* / , -`, a named form such as
+`@daily`, or a one-time fire time), whether it is on, model, permission mode,
+whether an agent created it, creation, last run and last scheduled times, its
+folder as the workspace hash sessions use, the list folder's account and
+organization hashes and, while session attribution is on with a valid tenant
+key and the task has a valid id, the tenant-keyed HMAC id above are sent. The
+task id, name (up to 128 characters), description (up to 200, from the front
+matter of the task's own `~/.claude/scheduled-tasks/<id>/SKILL.md` when the
+list names that file) and folder name go only while Readable labels is
+explicitly on, and the server hides them again when that setting is off. A task
+id, name, description or folder name that looks like a path, a link, an email
+address or a credential is not sent, nor is a folder name over 200 characters.
+The task's prompt, file paths, folder paths and session ids stay on the Mac.
+Rows that would be sent byte for byte the same are sent once, even from
+different folders. The pass runs at most every six hours (sooner after the
+destination changes or Readable labels is turned off) and only after the
+daemon, since it started, has seen a recently changed Claude Code transcript
+that names a working folder (the session can be older than the daemon). It
+uploads a list that changed. An unchanged list becomes eligible to resend on
+the next pass after a week has elapsed since the server last accepted it for
+that destination. If the app's data folders cannot all be listed or any list
+cannot be read whole, nothing is sent and the server keeps the previous list;
+that includes a list file that is a link, a cloud placeholder or on a network
+volume. Linked account and organization folders are skipped, and links in
+parent folders, also on the `SKILL.md` path, can be
+followed. The lists follow the desktop app's folders, not the Claude accounts
+added to Ottto, so removing an account from Ottto does not stop them. A stop
+during an upload keeps the Mac from updating its upload receipt once the
+daemon sees the stop; a request already under way may still reach the server.
+`memory_inventory.json` also keeps the last accepted list's digest,
+destination hash and time.
 
 Codex daily usage totals: this reader is off until you turn on **Compare with
 OpenAI's reported usage** in Ottto's web Settings > Data & privacy and this Mac

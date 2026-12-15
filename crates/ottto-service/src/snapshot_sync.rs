@@ -214,7 +214,7 @@ use self::retry::cadence_phase_offset;
 use self::retry::clear_cadence_state_for_test;
 use self::retry::clear_shed_streak;
 #[cfg(test)]
-use self::retry::clear_source_upload_deadlines_for_test;
+pub(crate) use self::retry::clear_source_upload_deadlines_for_test;
 pub(crate) use self::retry::collection_health;
 use self::retry::defer_source_uploads;
 pub(crate) use self::retry::full_jitter_backoff;
@@ -235,6 +235,8 @@ use self::retry::source_shed_streaks;
 use self::retry::source_upload_backoff_remaining;
 #[cfg(test)]
 use self::retry::source_upload_deadlines;
+#[cfg(test)]
+pub(crate) use self::retry::source_upload_deferred_for_test;
 pub(crate) use self::retry::start_collection_health;
 use self::retry::with_source_cadence;
 use self::retry::with_source_cadence_state;

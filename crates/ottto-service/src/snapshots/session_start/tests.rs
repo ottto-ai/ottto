@@ -281,6 +281,61 @@ fn mcp_schemas_count_only_mcp_tools_sent_in_full() {
     );
 }
 
+/// [regress] A copied opening supplies no roster. Compaction and a later
+/// shape in an owned session leave the original image opening's row intact.
+#[test]
+fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
+    let mut opening = claude_mcp_fixture_lines();
+    opening[3]["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"image"}));
+    let inherited: Vec<Value> = opening
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, mut line)| {
+            if i < 7 {
+                line["forkedFrom"] =
+                    json!({"sessionId":"original", "messageUuid":format!("original-{i}")});
+            }
+            line
+        })
+        .collect();
+    let replacement_tool = json!({"name":"mcp__later__run"});
+    let mut replacement = opening[2..6].to_vec();
+    replacement[0]["shapeHash"] = json!("s2");
+    replacement[0]["shape"]["tools"] = json!([replacement_tool.clone()]);
+    replacement[3]["shapeHash"] = json!("s2");
+
+    let mut fresh_replacement = opening.clone();
+    fresh_replacement.splice(2..6, replacement.clone());
+    let mut compacted = opening.clone();
+    let boundary = json!({"type":"system","subtype":"compact_boundary",
+        "compactMetadata":{"preTokens":160,"postTokens":80}});
+    compacted.splice(7..7, std::iter::once(boundary).chain(replacement));
+    let dir = crate::test_scratch::ScratchDir::new("claude-image-opening");
+    let rows = |name: &str, lines| {
+        let path = dir.join(name);
+        write_lines(&path, serde_json::from_str(CLAUDE_COMMON).unwrap(), lines);
+        let items = parse_claude(&path, None);
+        let mut start = items[0].session_start.as_deref().unwrap().clone();
+        start.apply_mcp_upload_policy(true);
+        serde_json::to_value(start).unwrap()["start_mcp_servers"].clone()
+    };
+    let owned = rows("owned.jsonl", opening);
+    assert_eq!(
+        owned,
+        json!([{"server":"docs","full_count":1,"full_chars":100}])
+    );
+    assert_eq!(
+        rows("fresh-replacement.jsonl", fresh_replacement),
+        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool)}])
+    );
+    assert_eq!(rows("compacted.jsonl", compacted), owned);
+    assert_eq!(rows("copied.jsonl", inherited), Value::Null);
+}
+
 /// Unknown, never 0, when request 1 is not fully recorded: no shape record,
 /// or no request record.
 #[test]
@@ -2118,7 +2173,7 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
             // The first hub namespace takes 31 + 5; the later docs and hub take 31 each.
             // The builtin section is 22 + 5. The System is in the developer message.
             let input =
-                text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 31 + 5 + 27 + 31 + delta;
+                text_tokens + (2 + u64::from(duplicate_system)) * 4 + 3 * 31 + 5 + 27 + 32 + delta;
             rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
             rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
             rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
@@ -2167,7 +2222,7 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
     }
     assert_eq!(prior.len(), 3);
     for (case, rows) in [
-        ("mismatch", make_start("mismatch", 1, true, false, false)),
+        ("mismatch", make_start("mismatch", 4, true, false, false)),
         ("unknown", make_start("unknown", 0, true, true, false)),
         (
             "duplicate System",
@@ -2193,18 +2248,28 @@ fn codex_full_row_tokens_require_the_exact_first_request() {
 }
 
 /// [regress] An unvalidated description is considered for a sole MCP
-/// namespace. Its independently rendered count still has to match exactly,
-/// and uncertainty in a builtin prevents the proof entirely.
+/// namespace. Its independently rendered count still has to reconcile with
+/// the meter within 3 tokens, and the wire carries the same `full_tokens`
+/// inside that band. Uncertainty in a builtin prevents the proof entirely.
 #[test]
 fn single_mcp_namespace_can_reconcile_a_multiline_description() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-single-mcp");
     for (name, delta, builtin_unknown, split, expected) in [
         ("exact", 0, false, false, Some(39)),
-        ("off-by-one", 1, false, false, None),
+        ("unbound-opening", 0, false, false, None),
+        ("off-by-four", 4, false, false, None),
+        ("banded-over", 3, false, false, Some(39)),
+        ("banded-under", -3, false, false, Some(39)),
         ("unknown-builtin", 0, true, false, None),
         ("split", 0, false, true, None),
     ] {
-        let mut rows = counted_codex_rows(CODEX_SESSION, "codex_exec");
+        let long_id = "x".repeat(1025);
+        let session = if name == "unbound-opening" {
+            long_id.as_str()
+        } else {
+            CODEX_SESSION
+        };
+        let mut rows = counted_codex_rows(session, "codex_exec");
         let opening_tokens: u64 = [
             "You are a coding agent.",
             "<permissions>p</permissions>",
@@ -2217,7 +2282,7 @@ fn single_mcp_namespace_can_reconcile_a_multiline_description() {
             json!({"type":"namespace","name":name,"description":"Tools.",
                 "tools":[{"type":"function","name":"run","description":description}]})
         };
-        let mut builtin = namespace("local", "Run.");
+        let mut builtin = namespace("local", "Run.\nSecond line.");
         if builtin_unknown {
             builtin["tools"][0]["parameters"] = json!({"oneOf":[{"type":"string"}]});
         }
@@ -2225,8 +2290,11 @@ fn single_mcp_namespace_can_reconcile_a_multiline_description() {
         if split {
             tools.push(namespace("mcp__docs", "Run."));
         }
-        let input = opening_tokens + 8 + 31 + 27 + 39 + u64::from(split) * 31 + delta;
-        rows[7] = codex_native_usage(CODEX_SESSION, input, 0);
+        // The multiline builtin section is 25 tokens, plus its 5-token frame.
+        let input = (opening_tokens + 8 + 32 + 30 + 39 + u64::from(split) * 31)
+            .checked_add_signed(delta)
+            .unwrap();
+        rows[7] = codex_native_usage(session, input, 0);
         rows[9] = codex_token_count((input, 0, 50), (input, 0, 50));
         rows[9]["payload"]["info"]["model"] = json!("gpt-5.6-sol");
         rows.insert(

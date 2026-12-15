@@ -9,6 +9,8 @@ use crate::test_scratch;
 use serde_json::{json, Value};
 use std::fs;
 
+mod scheduled_tasks;
+
 const NAMES_ON_FIXTURE: &str = include_str!(
     "../../../../../fixtures/context-footprint/agent-memory-inventory-v1-names-on.json"
 );
@@ -337,6 +339,46 @@ fn names_on_lists_safe_frontmatter_and_never_paths_or_text() {
     ] {
         assert!(!text.contains(forbidden), "{forbidden}");
     }
+}
+
+fn frontmatter_value_with_credential_at_cut(max_chars: usize) -> String {
+    let word = "a1b2c3d4-e5f6g7h8-i9j0k1l2";
+    let padding = "a".repeat(max_chars - word.len() - 1);
+    format!("{padding} {word}-word")
+}
+
+#[test]
+fn truncated_frontmatter_name_is_checked_for_credentials() {
+    let tree = Tree::new("name-cut");
+    let root = tree.default_root();
+    let memory = tree.store(&root, "-home-me-repo");
+    let name = frontmatter_value_with_credential_at_cut(128);
+    note(
+        &memory,
+        "a.md",
+        &format!("name: {name}\ndescription: Safe note"),
+    );
+    let body = body_of(&tree, &[spec("default", RootKind::Default, &root)], true);
+    let row = &body.stores[0].notes[0];
+    assert_eq!(row.name, None);
+    assert_eq!(row.description.as_deref(), Some("Safe note"));
+}
+
+#[test]
+fn truncated_frontmatter_description_is_checked_for_credentials() {
+    let tree = Tree::new("description-cut");
+    let root = tree.default_root();
+    let memory = tree.store(&root, "-home-me-repo");
+    let description = frontmatter_value_with_credential_at_cut(200);
+    note(
+        &memory,
+        "a.md",
+        &format!("name: Safe note\ndescription: {description}"),
+    );
+    let body = body_of(&tree, &[spec("default", RootKind::Default, &root)], true);
+    let row = &body.stores[0].notes[0];
+    assert_eq!(row.name.as_deref(), Some("Safe note"));
+    assert_eq!(row.description, None);
 }
 
 /// [privacy] Names off: counts, hashes and a device-salted store id only.
@@ -692,6 +734,19 @@ fn stub_receiver(
     std::net::SocketAddr,
     std::thread::JoinHandle<Option<String>>,
 ) {
+    stub_status("200 OK", body, before_answer)
+}
+
+/// [`stub_receiver`] answering with HTTP `status` (`"429 Too Many Requests"`).
+fn stub_status(
+    status: &'static str,
+    body: &'static str,
+    before_answer: Box<dyn FnOnce() + Send>,
+) -> (
+    SnapshotApiClient,
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Option<String>>,
+) {
     use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -725,7 +780,7 @@ fn stub_receiver(
         before_answer();
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .ok()?;

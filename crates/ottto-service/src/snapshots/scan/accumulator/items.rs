@@ -270,6 +270,8 @@ impl SnapshotAccumulator {
         if self.claude_desktop_scheduled_task {
             let mut scheduled_facts =
                 crate::session_attribution::claude_desktop_scheduled_task_facts(
+                    attribution_context,
+                    self.claude_desktop_scheduled_task_id.as_deref(),
                     &source_session_id,
                     collected_at,
                 );
