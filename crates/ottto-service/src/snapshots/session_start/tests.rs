@@ -2819,6 +2819,7 @@ impl SessionStartState {
     /// A measured request 1 with `blocks` image and document blocks.
     pub(in crate::snapshots) fn set_start_media_blocks_for_test(&mut self, blocks: u64) {
         self.parts_closed = true;
+        self.parts_unmeasurable = false;
         self.start_media_blocks = blocks;
     }
 
