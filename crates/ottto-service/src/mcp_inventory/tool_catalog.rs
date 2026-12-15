@@ -864,7 +864,7 @@ impl<'a> Inventory<'a> {
         if outcome.newer_off {
             return Recheck::Stale;
         }
-        rechecked.map_or(Recheck::Unchanged, Recheck::Newer)
+        rechecked.map_or(Recheck::Unchanged, |hint| Recheck::Newer(Box::new(hint)))
     }
 }
 
@@ -875,7 +875,7 @@ pub(crate) enum Recheck {
     /// No recheck answer arrived: the pass's own answer stands.
     Unchanged,
     /// A newer answer: the pass decides on it.
-    Newer(ActivityHintResponse),
+    Newer(Box<ActivityHintResponse>),
     /// The answer predates an Off seen meanwhile: the pass stops.
     Stale,
 }

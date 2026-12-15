@@ -2387,7 +2387,7 @@ fn harvest_source(
         .map(|hint| catalog.observe(client, &relay_token, home, hint));
     let hint = match recheck {
         Some(tool_catalog::Recheck::Stale) => return Ok(()),
-        Some(tool_catalog::Recheck::Newer(newer)) => Some(newer),
+        Some(tool_catalog::Recheck::Newer(newer)) => Some(*newer),
         _ => first,
     };
     // Remembered before any stop, so a later pass whose hint fails reads the
