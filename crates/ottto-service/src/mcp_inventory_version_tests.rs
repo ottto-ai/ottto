@@ -61,6 +61,7 @@ fn codex_wire_loading_pins_and_version_independent_hash() {
             url: "http://invalid.test".into(),
         },
         disabled: false,
+        disable_list_unknown: false,
         always_load: false,
         config_dir: None,
         source: ServerSource::UserSettings,

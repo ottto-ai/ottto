@@ -85,7 +85,7 @@ fn project_config_files_are_read_bounded() {
     let (thread_home, thread_normal) = (home.to_path_buf(), normal.clone());
     std::thread::spawn(move || {
         let servers = discover_servers_in(&thread_home, SnapshotSource::ClaudeCode, None);
-        let env = claude_loading_env(&thread_home, Some(&thread_normal));
+        let env = claude_loading_env(&thread_home, Some(&thread_normal)).unwrap();
         let _ = sender.send((servers, env.enable_tool_search));
     });
     let (servers, enable_tool_search) = receiver

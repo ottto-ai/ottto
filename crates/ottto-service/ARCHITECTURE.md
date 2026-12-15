@@ -439,6 +439,16 @@ permit check and the POST hold one dispatch lock that every local stop waits
 on; logout, forget and account change hold permits off until the new
 credentials are in.
 
+MCP project settings and plugin declarations have a 1 MiB raw input limit.
+An MCP server's selected Claude account file has a separate 16 MiB limit.
+These reads check the resolved target before opening and the descriptor before
+reading. They share a fixed worker pool with a two-second deadline per read.
+A stalled read keeps its slot, and a timeout or full pool refuses the read.
+The harvest logs refusals by reason without paths or config contents. A
+refused project settings file leaves cross-project vetoes unknown, so the
+Claude harvest defers probes and preserves its last published inventory.
+A refused loading override yields an unknown mode.
+
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an

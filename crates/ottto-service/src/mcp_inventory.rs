@@ -25,7 +25,7 @@ use crate::snapshot_client::{
     load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
 };
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
-use crate::snapshots::SnapshotSource;
+use crate::snapshots::{ClaudeSettingsDocument, SnapshotSource};
 use crate::upload_policy::{harvest_allowed, remembered_policy};
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
@@ -123,6 +123,8 @@ struct ConfiguredServer {
     name: String,
     transport: Transport,
     disabled: bool,
+    /// A refused project settings file may veto this server by name.
+    disable_list_unknown: bool,
     /// Claude Code `alwaysLoad: true` on the server block: its tool schemas
     /// are sent up front even while tool search defers everything else.
     always_load: bool,
@@ -326,7 +328,7 @@ const CLAUDE_TOOL_SEARCH_AUTO_DEFAULT_PCT: u8 = 10;
 struct LoadingDecision {
     mode: &'static str,
     basis: &'static str,
-    /// True for a client default, false for a setting read from config.
+    /// False for a decision established by a setting read from config.
     inferred: bool,
 }
 
@@ -377,7 +379,7 @@ impl LoadingPolicy {
             SnapshotSource::ClaudeCode => LoadingPolicy::Claude {
                 home: home.to_path_buf(),
                 version: claude_client_version(home),
-                env: claude_loading_env(home, None),
+                env: claude_loading_env(home, None).unwrap_or_default(),
             },
             SnapshotSource::Codex => LoadingPolicy::Codex {
                 version: codex_version.map(str::to_string),
@@ -409,11 +411,23 @@ impl LoadingPolicy {
                 // settings, which override the user's. A user-scope server
                 // keeps the user settings: the inventory cannot tell which
                 // project a session runs in.
-                let project_env = server
+                let project = server
                     .config_dir
                     .as_deref()
-                    .filter(|dir| *dir != home.as_path())
-                    .map(|dir| claude_loading_env(home, Some(dir)));
+                    .filter(|dir| *dir != home.as_path());
+                let project_env = match project {
+                    Some(dir) => match claude_loading_env(home, Some(dir)) {
+                        Some(env) => Some(env),
+                        None => {
+                            return LoadingDecision {
+                                mode: "unknown",
+                                basis: "",
+                                inferred: true,
+                            };
+                        }
+                    },
+                    None => None,
+                };
                 let effective = project_env.as_ref().unwrap_or(env);
                 let decision =
                     claude_loading_decision(effective, server.always_load, version.as_deref());
@@ -537,16 +551,28 @@ fn claude_project_settings(project_dir: &Path) -> Vec<PathBuf> {
 
 /// Read the deferral settings from the `env` blocks of the user's, then the
 /// project's, Claude Code settings; a later file overrides an earlier one.
-fn claude_loading_env(home: &Path, project: Option<&Path>) -> ClaudeLoadingEnv {
+fn claude_loading_env(home: &Path, project: Option<&Path>) -> Option<ClaudeLoadingEnv> {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     let user = claude_user_settings(home)
         .into_iter()
-        .map(|path| load_json(&path));
-    let project = project.into_iter().flat_map(claude_project_settings);
-    for value in user
-        .chain(project.map(|path| load_project_json(&path)))
-        .flatten()
-    {
+        .map(|path| (path, false));
+    let project = project
+        .into_iter()
+        .flat_map(claude_project_settings)
+        .map(|path| (path, true));
+    for (path, project_file) in user.chain(project) {
+        let value = if project_file {
+            match project_config::read(&path) {
+                ClaudeSettingsDocument::Parsed(document) => document,
+                ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
+                ClaudeSettingsDocument::Failed => return None,
+            }
+        } else {
+            let Some(document) = load_json(&path) else {
+                continue;
+            };
+            document
+        };
         let Some(env) = value.get("env").and_then(Value::as_object) else {
             continue;
         };
@@ -566,7 +592,7 @@ fn claude_loading_env(home: &Path, project: Option<&Path>) -> ClaudeLoadingEnv {
             }
         }
     }
-    ClaudeLoadingEnv {
+    Some(ClaudeLoadingEnv {
         enable_tool_search: merged.get("ENABLE_TOOL_SEARCH").cloned(),
         third_party_base_url: merged
             .get("ANTHROPIC_BASE_URL")
@@ -574,7 +600,7 @@ fn claude_loading_env(home: &Path, project: Option<&Path>) -> ClaudeLoadingEnv {
         experimental_betas_disabled: merged
             .get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
             .is_some_and(|value| is_truthy(value)),
-    }
+    })
 }
 
 /// An empty base URL or an `anthropic.com` host is Anthropic's own API.
@@ -682,6 +708,7 @@ fn normalize_claude_server(
         name: name.to_string(),
         transport,
         disabled: false,
+        disable_list_unknown: false,
         always_load: cfg.get("alwaysLoad").and_then(Value::as_bool) == Some(true),
         source: ServerSource::UserSettings,
     })
@@ -716,6 +743,7 @@ fn normalize_codex_server(
         name: name.to_string(),
         transport,
         disabled: cfg.get("enabled").and_then(Value::as_bool) == Some(false),
+        disable_list_unknown: false,
         always_load: false,
         source: ServerSource::UserSettings,
     })
@@ -1018,14 +1046,21 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
             }
         }
     }
+    let mut disable_list_unknown = false;
     if let Some(root) = claude_json.as_ref() {
         if let Some(projects) = root.get("projects").and_then(Value::as_object) {
             for (project_dir, project_cfg) in projects {
                 // No cwd here: a server off in any project is treated as off.
                 disabled_names.extend(get_disabled_servers(project_cfg));
                 for settings in claude_project_settings(Path::new(project_dir)) {
-                    if let Some(value) = load_project_json(&settings) {
-                        disabled_names.extend(get_disabled_servers(&value));
+                    match project_config::read(&settings) {
+                        ClaudeSettingsDocument::Parsed(value) => {
+                            disabled_names.extend(get_disabled_servers(&value));
+                        }
+                        ClaudeSettingsDocument::Failed => {
+                            disable_list_unknown = true;
+                        }
+                        ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => {}
                     }
                 }
             }
@@ -1047,7 +1082,13 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
         }
     }
 
-    servers.into_values().collect()
+    servers
+        .into_values()
+        .map(|mut server| {
+            server.disable_list_unknown = disable_list_unknown;
+            server
+        })
+        .collect()
 }
 
 /// Discover Codex MCP servers from `~/.codex/config.toml` `[mcp_servers.*]`,
@@ -1465,7 +1506,7 @@ fn harvest_stdio_bounded(
             Provider::Anthropic,
             CallKind::ClaudeMcpInventoryProbe,
             crate::provider_calls::trigger_or(Trigger::Schedule),
-            crate::provider_calls::claude_slot_account_hash(login).as_deref(),
+            project_config::claude_account_hash(login).as_deref(),
             match (&result, timed_out) {
                 (_, true) => CallResult::Timeout,
                 (Ok(_), false) => CallResult::Ok,
@@ -1695,9 +1736,8 @@ fn parse_tools(response: &Value) -> Vec<McpToolInput> {
 /// returned unreachable with `deferred = true`, and the cycle keeps the last
 /// good inventory (see `harvest_source`).
 fn harvest_server(server: &ConfiguredServer, env: &SpawnEnv) -> (McpServerInput, bool) {
-    // The agent never loads a disabled server, so it is reported without
-    // launching it.
-    if server.disabled {
+    // A disabled server or one whose veto is unknown is never started.
+    if server.disabled || server.disable_list_unknown {
         return (unreachable_server(server), false);
     }
     let tools = match &server.transport {
@@ -1880,6 +1920,7 @@ fn build_inventory(
 ) -> BuildResult {
     let started = Instant::now();
     let configured = discover_servers(home, source);
+    let disable_list_unknown = configured.iter().any(|server| server.disable_list_unknown);
     let capabilities = discover_capabilities(home, source);
     let policy = LoadingPolicy::read(home, source, codex_version);
     let spawn_env = SpawnEnv::resolve();
@@ -1893,6 +1934,7 @@ fn build_inventory(
         configured: configured.len(),
         reachable,
         unreachable: servers.len() - reachable,
+        disable_list_unknown,
         dropped: configured.len() - servers.len(),
         throttled,
         claude_deferred,
@@ -1932,6 +1974,7 @@ struct HarvestMetrics {
     configured: usize,
     reachable: usize,
     unreachable: usize,
+    disable_list_unknown: bool,
     dropped: usize,
     throttled: bool,
     /// Claude Code servers not started because their login was inside its
@@ -2433,10 +2476,9 @@ fn harvest_source(
     );
     metrics.log(observed, rejected);
 
-    // A throttled cycle harvested only part of the configured surface; uploading
-    // it would drop the un-probed servers from /optimize. Skip the POST and leave
-    // the cache untouched so the next cycle retries the full harvest.
-    if metrics.throttled {
+    // A throttled cycle or an unknown cross-project veto leaves the inventory
+    // incomplete. Keep the existing upload and cache so the next cycle retries.
+    if metrics.throttled || metrics.disable_list_unknown {
         return Ok(());
     }
 
@@ -2574,6 +2616,7 @@ mod tests {
             .map(|name| ConfiguredServer {
                 name: name.to_string(),
                 disabled: false,
+                disable_list_unknown: false,
                 always_load: false,
                 config_dir: None,
                 source: ServerSource::UserSettings,
@@ -2672,6 +2715,7 @@ mod tests {
         let server = ConfiguredServer {
             name: "synthetic".to_string(),
             disabled: false,
+            disable_list_unknown: false,
             always_load: false,
             config_dir: None,
             source: ServerSource::UserSettings,
@@ -2956,6 +3000,7 @@ url = "https://unset.test/mcp"
                 url: "https://remote.test/mcp".to_string(),
             },
             disabled: false,
+            disable_list_unknown: false,
             always_load: false,
         };
         let (harvested, _) = harvest_server(&http, &test_spawn_env());
@@ -2981,6 +3026,7 @@ url = "https://unset.test/mcp"
                 env: std::collections::BTreeMap::new(),
             },
             disabled: false,
+            disable_list_unknown: false,
             always_load: false,
         };
         let (harvested, _) = harvest_server(&server, &test_spawn_env());
@@ -4048,6 +4094,7 @@ done
                 env: BTreeMap::new(),
             },
             disabled: false,
+            disable_list_unknown: false,
             always_load: false,
             config_dir: None,
             source: ServerSource::UserSettings,

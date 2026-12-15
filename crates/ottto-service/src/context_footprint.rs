@@ -43,7 +43,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -985,32 +985,41 @@ pub(crate) enum GitOutputError {
     TimedOut,
 }
 
-/// `git -C <dir> <args>` that only reads local state: the folder's own
-/// `core.fsmonitor` is off (an empty value, which older git also reads as
-/// off), and no transport runs, so a missing object is never fetched. An
-/// empty `GIT_ALLOW_PROTOCOL` overrides any `protocol.*` config, including on
-/// git versions that ignore `GIT_NO_LAZY_FETCH`. Config the daemon's own
-/// environment injects (`GIT_CONFIG*`) is not passed on, so every probe reads
-/// the same config. Reading the index must never run a command that folder's
-/// config names.
-fn git_command(dir: &Path, args: &[&str]) -> Command {
+/// Workspace probes disable fsmonitor and lazy fetching. An unpredictable,
+/// nonempty protocol allowlist also overrides the repository's transport
+/// configuration. The index probe checks for partial-clone settings before
+/// running on Git versions without the lazy-fetch override.
+fn git_command(
+    dir: &Path,
+    args: &[&str],
+    env_names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Command, GitOutputError> {
+    static PROTOCOL: OnceLock<Option<String>> = OnceLock::new();
+    let protocol = PROTOCOL
+        .get_or_init(|| {
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).ok()?;
+            Some(crate::hex::encode(&nonce))
+        })
+        .as_deref()
+        .ok_or(GitOutputError::Failed)?;
     let mut command = Command::new("git");
     command
         .args(["-c", "core.fsmonitor=", "-c", "protocol.allow=never", "-C"])
         .arg(dir)
         .args(args)
-        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_ALLOW_PROTOCOL", protocol)
         .env("GIT_NO_LAZY_FETCH", "1");
     for name in GIT_CONFIG_ENV {
         command.env_remove(name);
     }
-    for (name, _) in std::env::vars_os() {
+    for name in env_names {
         let text = name.to_string_lossy();
         if text.starts_with("GIT_CONFIG_KEY_") || text.starts_with("GIT_CONFIG_VALUE_") {
             command.env_remove(&name);
         }
     }
-    command
+    Ok(command)
 }
 
 /// Environment variables through which git takes config from its caller.
@@ -1032,7 +1041,7 @@ pub(crate) fn git_stdout_capped(
     args: &[&str],
     max_bytes: usize,
 ) -> Result<Vec<u8>, GitOutputError> {
-    let mut command = git_command(dir, args);
+    let mut command = git_command(dir, args, std::env::vars_os().map(|(name, _)| name))?;
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| GitOutputError::Failed)?;
     let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;

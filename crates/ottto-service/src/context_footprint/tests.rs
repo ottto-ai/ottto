@@ -1380,7 +1380,13 @@ fn capped_git_output_drains_large_output_and_refuses_over_cap() {
 
 #[test]
 fn git_probes_turn_off_the_folders_fsmonitor() {
-    let command = git_command(Path::new("/repo"), &["ls-files", "-z"]);
+    let injected = ["GIT_CONFIG_KEY_7", "GIT_CONFIG_VALUE_7"];
+    let command = git_command(
+        Path::new("/repo"),
+        &["ls-files", "-z"],
+        injected.map(std::ffi::OsString::from),
+    )
+    .unwrap();
     let argv: Vec<&std::ffi::OsStr> = command.get_args().collect();
     assert_eq!(
         argv,
@@ -1401,15 +1407,13 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
         .iter()
         .filter_map(|(name, value)| Some((*name, (*value)?)))
         .collect();
-    assert_eq!(
-        set,
-        BTreeMap::from([
-            (os("GIT_ALLOW_PROTOCOL"), os("")),
-            (os("GIT_NO_LAZY_FETCH"), os("1")),
-        ])
-    );
+    assert_eq!(set.len(), 2);
+    assert_eq!(set[os("GIT_NO_LAZY_FETCH")], os("1"));
+    let protocol = set[os("GIT_ALLOW_PROTOCOL")].to_str().unwrap();
+    assert_eq!(protocol.len(), 32);
+    assert!(protocol.bytes().all(|byte| byte.is_ascii_hexdigit()));
     // Config the daemon's environment would inject is never passed on.
-    for name in GIT_CONFIG_ENV {
+    for name in GIT_CONFIG_ENV.into_iter().chain(injected) {
         assert_eq!(envs.get(os(name)), Some(&None), "{name}");
     }
 

@@ -1,9 +1,8 @@
 //! Bounded reads of the MCP config a project folder supplies: its `.mcp.json`,
 //! its `.claude/settings*.json`, and a plugin's `.mcp.json` (a local plugin
 //! can live in a project folder). Only a regular file up to the settings cap
-//! is read. A file refused because it is oversized, not a regular file or
-//! unreadable is counted, and each harvest cycle logs one line per reason
-//! with the count: never a path or any content.
+//! is read. A workspace-selected Claude account file has its own byte cap.
+//! Each harvest cycle logs the refused reads by reason without path or content.
 
 use crate::snapshots::{
     parse_claude_settings_bytes, read_bounded_settings_file, ClaudeSettingsDocument,
@@ -14,8 +13,25 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Refusals since the last log line, per reason.
-static REFUSED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-const REASONS: [&str; 3] = ["oversized", "not_regular", "io"];
+const REASONS: [&str; 5] = ["oversized", "not_regular", "io", "busy", "timeout"];
+static REFUSED: [AtomicUsize; REASONS.len()] = [const { AtomicUsize::new(0) }; REASONS.len()];
+
+/// Name the Claude MCP probe's account without waiting indefinitely for a
+/// file in the config directory its server selected.
+pub(super) fn claude_account_hash(slot: &ottto_core::ClaudeConfigDirSlot) -> Option<String> {
+    if slot.config_dir().is_none() {
+        return crate::provider_calls::claude_slot_account_hash(slot);
+    }
+    crate::provider_calls::claude_slot_account_hash_with(slot, |path| {
+        match ottto_core::claude_account::claude_cli_account_identifier_hash_bounded_at(path) {
+            Ok(hash) => hash,
+            Err(refusal) => {
+                count(refusal);
+                String::new()
+            }
+        }
+    })
+}
 
 /// Parse a project config file. A refused file is counted; absent, refused
 /// and malformed files all read as `None`.
@@ -60,7 +76,10 @@ fn count(refusal: SettingsFileRefusal) {
     let index = match refusal {
         SettingsFileRefusal::Oversized => 0,
         SettingsFileRefusal::NotRegular => 1,
-        SettingsFileRefusal::Io | SettingsFileRefusal::ParentNotFolder => 2,
+        SettingsFileRefusal::Io => 2,
+        SettingsFileRefusal::Busy => 3,
+        SettingsFileRefusal::TimedOut => 4,
+        SettingsFileRefusal::Missing | SettingsFileRefusal::ParentNotFolder => return,
     };
     REFUSED[index].fetch_add(1, Ordering::Relaxed);
 }
@@ -74,3 +93,6 @@ pub(super) fn log_refused() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

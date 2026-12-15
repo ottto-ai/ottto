@@ -319,10 +319,8 @@ fn capped_entries(
 
 /// Tracked nested AGENTS.md paths in bytewise order, from the index only (no
 /// untracked walk). `None` when git failed, timed out or over-produced, or the
-/// repository is a partial clone (`extensions.partialClone` set, or a remote
-/// whose `promisor` is true): reading its index can fetch a missing object,
-/// and some git versions can run a repository-configured helper to do it.
-/// Reading config runs nothing.
+/// repository has a partial-clone or promisor hint. Index expansion can fetch
+/// a missing object using a repository-configured helper on some Git versions.
 fn nested_agents_paths(
     toplevel: &Path,
     reasons: &mut BTreeSet<PartialReason>,
@@ -333,7 +331,7 @@ fn nested_agents_paths(
             "config",
             "-z",
             "--get-regexp",
-            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+            r"^(extensions\.partialclone|remote\..*\.(partialclonefilter|promisor))$",
         ],
         LS_FILES_MAX_BYTES,
     );
@@ -425,7 +423,8 @@ fn sendable_relative_path(relative: &str) -> bool {
 
 /// Whether `git config -z --get-regexp` entries (`key\nvalue\0`, or a bare
 /// `key\0` for a value-less true) name a partial clone: any
-/// `extensions.partialclone`, or a `remote.*.promisor` git reads as true.
+/// partial-clone extension or filter, or a promisor flag other than an
+/// explicit false. Ambiguous or unfamiliar values prevent an index read.
 fn partial_clone(entries: &[u8]) -> bool {
     entries
         .split(|byte| *byte == 0)
@@ -433,12 +432,11 @@ fn partial_clone(entries: &[u8]) -> bool {
         .any(|entry| {
             let text = String::from_utf8_lossy(entry);
             let (key, value) = text.split_once('\n').unwrap_or((text.as_ref(), "true"));
-            if key == "extensions.partialclone" {
-                return true;
-            }
-            let value = value.trim().to_ascii_lowercase();
-            matches!(value.as_str(), "true" | "yes" | "on")
-                || value.parse::<i64>().is_ok_and(|number| number != 0)
+            let promisor = key.starts_with("remote.") && key.ends_with(".promisor");
+            !promisor
+                || !["false", "no", "off", "", "0"]
+                    .iter()
+                    .any(|off| value.eq_ignore_ascii_case(off))
         })
 }
 
@@ -698,8 +696,15 @@ mod tests {
         let none = BTreeSet::new();
         for (name, key, value) in [
             ("partial-clone", "extensions.partialClone", "origin"),
+            (
+                "partial-filter",
+                "remote.origin.partialCloneFilter",
+                "blob:none",
+            ),
             ("promisor-remote", "remote.origin.promisor", "true"),
             ("promisor-yes", "remote.origin.promisor", "Yes"),
+            ("promisor-hex", "remote.origin.promisor", "0x1"),
+            ("promisor-unit", "remote.origin.promisor", "1k"),
         ] {
             let repo = fixture_repo(name, 10);
             git(&repo, &["config", key, value]);

@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::bounded_file;
+
 pub const CLAUDE_CLI_CONFIG_FILE_NAME: &str = ".claude.json";
+const MAX_SELECTED_CLAUDE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Stable, display-safe identifier for a billing identity: a salt-free SHA-256
 /// over a normalized `provider:kind:value` triple. Salt-free on purpose -- the
@@ -83,6 +86,18 @@ pub fn claude_cli_account_identifier_hash_at(config_path: &Path) -> String {
         return String::new();
     };
     claude_cli_account_identifier_hash_from_config(&value)
+}
+
+/// The same identity lookup for a config path selected by a workspace.
+/// Claude's account state can be larger than a project settings file.
+pub fn claude_cli_account_identifier_hash_bounded_at(
+    config_path: &Path,
+) -> Result<String, bounded_file::Refusal> {
+    let body = bounded_file::read(config_path, MAX_SELECTED_CLAUDE_CONFIG_BYTES)?;
+    Ok(serde_json::from_slice::<Value>(&body)
+        .ok()
+        .map(|config| claude_cli_account_identifier_hash_from_config(&config))
+        .unwrap_or_default())
 }
 
 pub fn claude_cli_account_identifier_hash_from_config(config: &Value) -> String {
