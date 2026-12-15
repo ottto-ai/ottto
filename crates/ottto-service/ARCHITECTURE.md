@@ -1185,8 +1185,10 @@ On macOS the default Unix socket uses the legacy support-directory address
 when it fits. For oversized defaults, the CLI and daemon use a short name
 derived from the effective support directory under Darwin's per-user
 `net.ottto` directory. The support directory is resolved through the
-filesystem first, so aliases of one directory select one address. The exact
-legacy address given by `--socket` or `OTTTO_SERVICE_SOCKET` means the
+filesystem first, so aliases of one directory select one address. `serve`
+and `serve-xpc` resolve the address only after the state lock has created the
+support directory. The legacy address given by `--socket` or
+`OTTTO_SERVICE_SOCKET`, spelled through any path to the same home, means the
 default in both processes; any other explicit path is literal. LaunchAgent
 jobs register that legacy address, never the short one, so the binary that
 binds resolves it, and an older release run by the same job never creates
@@ -1205,7 +1207,8 @@ startup handling. Unsafe permissions, ACLs, links and paths that change
 during connect produce a non-retryable socket-path refusal (exit 18). A
 generated job carries no socket variable, and an explicit shell socket
 override stays local to the invocation. A Terminal session launcher exports
-the service's support override, if any, for `launch-check`.
+the service's support override, if any, for `launch-check`, and the launch
+plan unsets it so the agent does not inherit it.
 
 ## Cloud connect signer channel
 

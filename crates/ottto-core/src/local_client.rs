@@ -236,15 +236,15 @@ impl LocalSocketPath {
     }
 
     /// Launchd jobs, and users following older instructions, name the legacy
-    /// default explicitly. That exact address means the default, so an
-    /// oversized one selects the same validated short address everywhere.
+    /// default explicitly. That address means the default, so an oversized
+    /// one selects the same validated short address everywhere.
     fn resolve_in(
         home: Option<&Path>,
         support_dir: Option<&Path>,
         explicit: Option<PathBuf>,
     ) -> Self {
         match (explicit, home) {
-            (Some(path), Some(home)) if path == legacy_socket_path(home) => {
+            (Some(path), Some(home)) if names_legacy_default(&path, home) => {
                 Self::for_home(home, support_dir)
             }
             (Some(path), _) => path.into(),
@@ -323,6 +323,40 @@ impl LocalSocketPath {
 fn legacy_socket_path(home: &Path) -> PathBuf {
     home.join("Library/Application Support/Ottto")
         .join(OTTTO_SERVICE_SOCKET_NAME)
+}
+
+/// Whether `path` is the legacy default under `home`, spelled through any
+/// path to the same home directory. A launchd job keeps the HOME spelling of
+/// its registration, which can differ from the HOME it later runs with.
+fn names_legacy_default(path: &Path, home: &Path) -> bool {
+    if path == legacy_socket_path(home) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let suffix = legacy_socket_path(Path::new(""));
+        if !path.ends_with(&suffix) {
+            return false;
+        }
+        let Some(spelled_home) = path
+            .ancestors()
+            .nth(suffix.components().count())
+            .filter(|spelled| spelled.is_absolute())
+        else {
+            return false;
+        };
+        let identity = |path: &Path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+        };
+        identity(spelled_home).is_some_and(|spelled| identity(home) == Some(spelled))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 #[cfg(unix)]
@@ -848,6 +882,45 @@ mod tests {
             Some(value) => unsafe { std::env::set_var(OTTTO_SOCKET_ENV, value) },
             None => unsafe { std::env::remove_var(OTTTO_SOCKET_ENV) },
         }
+    }
+
+    /// A job registered while HOME named the home through another path still
+    /// names the default when launchd starts it with the account's spelling.
+    /// The home is oversized, so on macOS the default is the short address.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_registered_under_another_home_spelling_resolves_the_default() {
+        let root = std::env::temp_dir().join(format!(
+            "ottto-home-spelling-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let home = root.join("h".repeat(120));
+        let other = root.join("other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+
+        // The job's `--socket` is the legacy default under the HOME that
+        // registered it.
+        let registered = legacy_socket_path(&alias);
+        let launched = LocalSocketPath::resolve_in(Some(&home), None, Some(registered));
+        let default = LocalSocketPath::for_home(&home, None);
+        assert_eq!(launched.as_ref(), default.as_ref());
+        #[cfg(target_os = "macos")]
+        assert!(launched.requires_reserved_directory());
+        let reverse =
+            LocalSocketPath::resolve_in(Some(&alias), None, Some(legacy_socket_path(&home)));
+        assert_eq!(
+            reverse.as_ref(),
+            LocalSocketPath::for_home(&alias, None).as_ref()
+        );
+
+        // The same layout under a different directory is a custom path.
+        let custom = legacy_socket_path(&other);
+        let custom_socket = LocalSocketPath::resolve_in(Some(&home), None, Some(custom.clone()));
+        assert_eq!(custom_socket.as_ref(), custom.as_path());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

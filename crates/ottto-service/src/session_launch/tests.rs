@@ -68,6 +68,7 @@ fn fixture_entry(root: &Path) -> Entry {
         attempt: None,
         launcher: root.join("old.command"),
         generation: (0, None),
+        scope_handed_off: false,
     }
 }
 
@@ -757,7 +758,16 @@ fn prepare_consume_rechecks_settings_binding_folder_and_retry() {
         .to_owned();
     let result = registry.consume(&id, &secret);
     assert_eq!(result.state, Some(State::Starting));
-    let env = result.plan.unwrap().env_set.unwrap();
+    let plan = result.plan.unwrap();
+    // The fixture service runs with a support override. The launcher hands
+    // it to `launch-check` only; the agent starts without it.
+    assert!(plan
+        .env_unset
+        .unwrap()
+        .iter()
+        .any(|key| key == SUPPORT_DIR_ENV));
+    let env = plan.env_set.unwrap();
+    assert!(!env.contains_key(SUPPORT_DIR_ENV));
     assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
     assert!(env["PATH"].split(':').any(|part| Path::new(part) == bin));
     assert_eq!(

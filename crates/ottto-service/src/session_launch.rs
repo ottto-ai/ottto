@@ -77,6 +77,9 @@ struct Entry {
     attempt: Option<SecretString>,
     launcher: PathBuf,
     generation: (u64, Option<crate::account_nicknames::Generation>),
+    /// The launcher exported this service's support override for
+    /// `launch-check`; the agent it starts does not inherit it.
+    scope_handed_off: bool,
 }
 
 #[derive(Default)]
@@ -335,6 +338,7 @@ impl Registry {
                 attempt: None,
                 launcher,
                 generation,
+                scope_handed_off: scope.is_some(),
             },
         );
         Ok(response)
@@ -531,8 +535,11 @@ fn check_entry(entry: &Entry, secret: &str) -> Result<SessionLaunchExecPlanV1, B
     if parse_version(entry.cli_version.as_bytes(), entry.binding.provider).is_none() {
         return Err(block(Reason::CliVersionUnsupported));
     }
-    let (env_unset, mut env_set) = environment(&entry.binding);
+    let (mut env_unset, mut env_set) = environment(&entry.binding);
     env_set.insert("PATH".into(), entry.path_env.clone());
+    if entry.scope_handed_off {
+        env_unset.push(SUPPORT_DIR_ENV.into());
+    }
     Ok(SessionLaunchExecPlanV1 {
         program: Some(entry.program.to_string_lossy().into_owned()),
         argv: Some(Vec::new()),
@@ -844,11 +851,13 @@ fn launcher_directory(support: &Path, create: bool) -> Result<File, Block> {
     Ok(directory)
 }
 
+const SUPPORT_DIR_ENV: &str = "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR";
+
 /// A support-directory override for this service. Terminal starts the
 /// launcher without the service's environment, so `launch-check` needs it to
 /// read the same control token and select the same socket address.
 fn support_scope(support: &Path) -> Option<PathBuf> {
-    std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+    std::env::var_os(SUPPORT_DIR_ENV)
         .filter(|value| !value.is_empty())
         .and_then(|_| std::path::absolute(support).ok())
 }
@@ -869,7 +878,7 @@ fn write_launcher(
     // The scope is a nonsecret path, quoted like the executable.
     let scope = match scope {
         Some(scope) => format!(
-            "export OTTTO_LOCAL_PLATFORM_SUPPORT_DIR={}\n",
+            "export {SUPPORT_DIR_ENV}={}\n",
             scope
                 .to_str()
                 .and_then(quote_launch_executable)

@@ -300,7 +300,6 @@ fn main() -> Result<()> {
         Command::Serve { socket, once } => {
             #[cfg(unix)]
             {
-                let socket = ottto_core::local_client::LocalSocketPath::resolve(Some(socket));
                 // One Ottto per Mac and the app wins: a Homebrew copy steps
                 // aside before it touches any Ottto state.
                 if !once {
@@ -323,6 +322,9 @@ fn main() -> Result<()> {
                     }
                 }
                 let _local_state = hold_local_state_or_exit();
+                // The lock creates the support directory, so the socket's
+                // support scope resolves to the directory clients see.
+                let socket = ottto_core::local_client::LocalSocketPath::resolve(Some(socket));
                 // Before the relays start, so the first check-in already
                 // reports the transport.
                 ottto_service::control_plane_health::mark_serving(
@@ -1168,6 +1170,27 @@ mod tests {
         assert!(decision < lock, "{serve_arm}");
         let xpc_end = serve_xpc + source[serve_xpc..].find("Command::Service {").unwrap();
         assert!(!source[serve_xpc..xpc_end].contains("homebrew_step_aside"));
+    }
+
+    /// [regress] Both entry points resolve the socket address only after the
+    /// state lock has created the support directory. A missing support path
+    /// such as `<root>/new/../state` would otherwise hash its literal spelling
+    /// while every later client hashes the created `<root>/state`.
+    #[test]
+    fn socket_address_resolves_after_the_state_lock_creates_the_support_dir() {
+        let source = include_str!("main.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let serve = source.find("Command::Serve { socket, once } =>").unwrap();
+        let serve_xpc = source.find("Command::ServeXpc {").unwrap();
+        let xpc_end = serve_xpc + source[serve_xpc..].find("Command::Service {").unwrap();
+        for arm in [&source[serve..serve_xpc], &source[serve_xpc..xpc_end]] {
+            let lock = arm
+                .find("hold_local_state_or_exit()")
+                .expect("takes the lock");
+            let resolve = arm.find("LocalSocketPath::resolve(").expect("resolves");
+            assert!(lock < resolve, "{arm}");
+            assert_eq!(arm.matches("LocalSocketPath::resolve(").count(), 1);
+        }
     }
 
     /// `status` is a diagnostic: it reads the token and machine binding the

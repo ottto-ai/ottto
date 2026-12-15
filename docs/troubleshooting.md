@@ -21,11 +21,49 @@ machine branch: `open_browser_claim`, `answer_setup_question`, `retry_setup`,
 | `13` | Connected to another account | Ask the user before reset or logout. |
 | `14` | Backend unreachable | Check network and retry. |
 | `16` | Backend unavailable | Wait and retry; do not clear local credentials. |
-| `18` | Unsafe local service socket path (macOS) | Not retryable; the CLI sent nothing. `"$(getconf DARWIN_USER_DIR)net.ottto"` must be a directory you own with mode `0700`, holding sockets with mode `0600`, and no ACL entry may grant another account access (`ls -led`). Remove that directory, then restart the service through its install owner. |
+| `18` | Unsafe local service socket path (macOS) | Not retryable; the CLI sent nothing. See [Unsafe Local Service Socket Path](#unsafe-local-service-socket-path). |
 | `30` | Repair locked | Wait for the active local operation to finish. |
 | `50` | Permission denied | Check macOS permissions and app trust. |
 | `60` | Browser/user action needed | Open or share the claim URL/code. |
 | `61` | Setup timed out | Rerun setup or use headless setup with claim URL/code. |
+
+## Unsafe Local Service Socket Path
+
+Exit code `18` (`unsafe_socket_path`) occurs only on macOS and is never
+retryable: the CLI refused the socket path before it sent anything. It applies
+when the default socket address under `~/Library/Application Support/Ottto` is
+too long for a Unix socket, so Ottto uses a short address in Darwin's per-user
+directory instead.
+
+First check that Darwin's per-user directory can be found:
+
+```bash
+dir="$(getconf DARWIN_USER_DIR)"
+case "$dir" in
+  /*) ls -led "$dir" "${dir%/}/net.ottto" "${dir%/}/net.ottto"/* ;;
+  *) echo "Darwin user directory unavailable" ;;
+esac
+```
+
+If it reports the directory unavailable, Ottto refuses rather than fall back to
+the long address. Removing or reinstalling Ottto files does not help: macOS
+must provide the per-user directory, which it normally creates at login, before
+Ottto can use the short address. The same refusal applies when Darwin's
+directory path is too long for the short address to fit.
+
+Otherwise read the listing:
+
+- The Darwin directory must be owned by you and must not be group- or
+  world-writable. It must have no ACL entry that allows another account or a
+  group such as `everyone`, including inherit-only entries. Remove such an
+  entry with `chmod -a# <number> "$dir"`, using the number `ls -led` shows. Do
+  not remove the Darwin directory itself.
+- `net.ottto` must be a directory, not a link, owned by you with mode `0700`.
+  Each socket in it must be owned by you with mode `0600`. Neither may carry an
+  ACL entry for another account. If only these are wrong, stop the service
+  through its install owner, remove `net.ottto` with
+  `rm -r "${dir%/}/net.ottto"`, and start the service again; it recreates the
+  directory with the right modes.
 
 ## Setup Stuck Waiting
 
