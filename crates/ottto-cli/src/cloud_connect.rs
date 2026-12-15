@@ -543,16 +543,8 @@ fn connect(
     ) {
         result.predecessor_cleanup = Some(cleanup);
     }
-    match attempt["state"].as_str() {
-        Some("connected" | "saved") => return Ok(()),
-        Some("web_open") => {
-            return Err(Failure::new(
-                "continue_on_web",
-                "Continue the open setup in the Ottto web app.",
-                "use_web",
-            ))
-        }
-        _ => {}
+    if let Some(outcome) = ensure_settled(&attempt, result) {
+        return outcome;
     }
     let id = string(&attempt, "attempt_id")
         .filter(|id| cloud_uuid(id))
@@ -917,6 +909,30 @@ fn ended_cleanup(
 }
 
 /// The connections page the service built from the web origin paired with its Ottto API.
+/// An ensure reply that ends the run before any AWS work.
+fn ensure_settled(attempt: &Value, result: &mut ResultState) -> Option<Result<(), Failure>> {
+    match attempt["state"].as_str() {
+        // Without --reconnect the server reports the saved connection and opens nothing. That
+        // connection may be another AWS account than this sign-in, so name no account.
+        Some("connected") => {
+            result.account_id = None;
+            Some(Err(normalize_error(Failure::new(
+                string(attempt, "code").unwrap_or("reconnect_required"),
+                string(attempt, "message")
+                    .unwrap_or("Bedrock is already connected. Add --reconnect to replace it."),
+                "fix_flags",
+            ))))
+        }
+        Some("saved") => Some(Ok(())),
+        Some("web_open") => Some(Err(Failure::new(
+            "continue_on_web",
+            "Continue the open setup in the Ottto web app.",
+            "use_web",
+        ))),
+        _ => None,
+    }
+}
+
 fn web_url(value: &Value) -> Option<String> {
     string(value, "connect_url")
         .filter(|url| url.starts_with("https://"))
@@ -998,7 +1014,7 @@ fn resume_after(
 /// Whether the outcome closed the attempt this request read, so a rerun must ask for a new one.
 fn ends_attempt(error: &Failure, state: Option<&str>) -> bool {
     error.next_action == "restart"
-        || matches!(state, Some("expired" | "cancelled" | "saved"))
+        || matches!(state, Some("expired" | "cancelled" | "saved" | "connected"))
         || matches!(
             error.code.as_str(),
             "expired" | "cancelled" | "approval_declined"
@@ -1097,9 +1113,15 @@ fn resume(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    if args.billing_only {
-        argv.push("--billing-only".into());
-    }
+    // Always named, so the rerun sends the same request whatever a later default is.
+    argv.push(
+        if args.reads_metrics() {
+            "--metrics"
+        } else {
+            "--billing-only"
+        }
+        .into(),
+    );
     if args.reconnect {
         argv.push("--reconnect".into());
     }
@@ -1204,6 +1226,55 @@ mod tests {
             panic!("connect command");
         };
         args
+    }
+
+    const ATTEMPT: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn an_older_cost_only_resume_stays_cost_only() {
+        // Before usage numbers were the default, a cost-only connect's resume command named
+        // neither flag. Rerun now, it must send the same request, not one with usage numbers.
+        let attempt = format!("--attempt={ATTEMPT}");
+        let old = connect_args(&["--request-id=abc", &attempt]);
+        assert!(!old.reads_metrics());
+        // A changed request ID asks for a restart, which must not widen the grant either.
+        let reused = normalize_error(Failure::new("request_id_reused", "Changed.", "none"));
+        let argv = resume(&old, OutputMode::Json, &reused, None, None);
+        assert!(argv.iter().any(|arg| arg == "--billing-only"), "{argv:?}");
+        assert!(argv.iter().any(|arg| arg == "--restart"), "{argv:?}");
+        // A resume command made now always names the choice, so it reads the same later.
+        let argv = resume(
+            &connect_args(&[]),
+            OutputMode::Json,
+            &timed_out(),
+            Some("abc"),
+            None,
+        );
+        assert!(argv.iter().any(|arg| arg == "--metrics"), "{argv:?}");
+        assert!(connect_args(&["--metrics", "--request-id=abc"]).reads_metrics());
+    }
+
+    #[test]
+    fn an_existing_connection_never_reports_the_signed_in_account() {
+        // Without --reconnect the server answers that Bedrock is already connected. That
+        // connection may be another AWS account than this sign-in.
+        // As `connect` records them before reading the reply.
+        let mut result = ResultState {
+            account_id: Some("111111111111".into()),
+            state: Some("connected".into()),
+            ..Default::default()
+        };
+        let reply = json!({
+            "source": "bedrock", "state": "connected", "next_action": "reconnect_required",
+            "code": "reconnect_required", "message": "Bedrock is already connected.",
+        });
+        let outcome = ensure_settled(&reply, &mut result).expect("settled");
+        let error = outcome.expect_err("already connected is not a new connection");
+        assert_eq!(error.code, "reconnect_required");
+        assert_eq!(result.account_id, None);
+        let payload = result.payload(OutputMode::Json, Some(&error), None, None, None);
+        assert_eq!(payload["account_id"], Value::Null);
+        assert_eq!(payload["status"], "connected");
     }
 
     #[test]

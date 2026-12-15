@@ -175,8 +175,8 @@ struct CloudConnectArgs {
         help = "Read Bedrock cost only, without CloudWatch usage numbers"
     )]
     billing_only: bool,
-    /// Usage numbers are the default now; kept so older resume commands and agent
-    /// instructions still parse.
+    /// Usage numbers are the default; resume commands name this flag so a rerun sends
+    /// the same request.
     #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
     #[arg(long, help = "Replace the AWS account already connected")]
@@ -202,7 +202,12 @@ struct CloudConnectArgs {
 impl CloudConnectArgs {
     /// CloudWatch usage numbers, like the browser connect, unless `--billing-only`.
     fn reads_metrics(&self) -> bool {
-        self.metrics || !self.billing_only
+        if self.metrics || self.billing_only {
+            return self.metrics;
+        }
+        // A resume command names one of the two flags. One that names neither came from a
+        // CLI before usage numbers were the default, and meant cost only.
+        self.request_id.is_none()
     }
 }
 
