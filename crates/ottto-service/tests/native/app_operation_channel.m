@@ -31,7 +31,8 @@ static void check_peer_queue(void) {
 // ordinary XPC messages with real reply contexts on its serial peer queue.
 @interface FixtureChannel : OtttoControlChannel {
 @public
-    bool allowHello, allowOperation, peerDisconnected;
+    bool allowHello, allowOperation, peerDisconnected, serverMayClose;
+    dispatch_semaphore_t returned;
 }
 @end
 @implementation FixtureChannel
@@ -39,14 +40,19 @@ static void check_peer_queue(void) {
     return xpc_dictionary_get_value(event, "control_hello") ? allowHello : allowOperation;
 }
 - (void)finish {
-    assert(peerDisconnected);
+    assert(peerDisconnected || serverMayClose);
     [super finish];
+}
+- (void)workerReturned {
+    [super workerReturned];
+    dispatch_semaphore_signal(returned);
 }
 @end
 
 struct DispatchProbe {
     dispatch_semaphore_t entered, proceed;
     _Atomic unsigned calls;
+    bool setup;
 };
 
 static void wait_for(dispatch_semaphore_t signal) {
@@ -57,6 +63,10 @@ static char *process_fixture(const char *data, size_t size, void *channel, void 
     struct DispatchProbe *probe = context;
     assert(size == 2 && !memcmp(data, "{}", 2));
     atomic_fetch_add(&probe->calls, 1);
+    if (probe->setup) {
+        assert(ottto_app_work_queue_setup(channel));
+        assert(ottto_app_work_begin(channel, true));
+    }
     dispatch_semaphore_signal(probe->entered);
     wait_for(probe->proceed);
     return strdup("{}");
@@ -81,17 +91,24 @@ static xpc_object_t request_frame(bool extraKey) {
     return frame;
 }
 
-static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraKey) {
+// Serves one peer; disconnected is signalled once the channel's peer connection ends.
+static FixtureChannel *open_channel(struct DispatchProbe *probe, bool helloAllowed, bool operationAllowed,
+                                    bool timed, dispatch_semaphore_t disconnected, xpc_connection_t *out) {
     FixtureChannel *channel = [FixtureChannel reserveChannel];
     assert(channel);
     channel->allowHello = helloAllowed;
     channel->allowOperation = operationAllowed;
+    channel->returned = dispatch_semaphore_create(0);
     channel->queue = dispatch_queue_create("fixture.dispatch", DISPATCH_QUEUE_SERIAL);
     channel->deadline = monotonic_ns() + admission_ns;
-    struct DispatchProbe probe = {dispatch_semaphore_create(0), dispatch_semaphore_create(0), 0};
     channel->process = process_fixture;
-    channel->daemon = &probe;
-    dispatch_semaphore_t disconnected = dispatch_semaphore_create(0);
+    channel->daemon = probe;
+    if (timed) {
+        channel->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, channel->queue);
+        dispatch_source_set_event_handler(channel->timer, ^{ [channel arm]; });
+        dispatch_source_set_timer(channel->timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_resume(channel->timer);
+    }
     channel->listener = xpc_connection_create(NULL, channel->queue);
     xpc_connection_set_event_handler(channel->listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -111,6 +128,15 @@ static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraK
     xpc_dictionary_set_uint64(hello, "control_hello", version);
     xpc_object_t ack = exchange(sender, hello);
     assert((xpc_dictionary_get_uint64(ack, "control_hello") == version) == helloAllowed);
+    *out = sender;
+    return channel;
+}
+
+static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraKey) {
+    struct DispatchProbe probe = {dispatch_semaphore_create(0), dispatch_semaphore_create(0), 0, false};
+    dispatch_semaphore_t disconnected = dispatch_semaphore_create(0);
+    xpc_connection_t sender;
+    open_channel(&probe, helloAllowed, operationAllowed, false, disconnected, &sender);
     xpc_object_t frame = request_frame(extraKey);
     if (helloAllowed && operationAllowed && !extraKey) {
         dispatch_semaphore_t finished = dispatch_semaphore_create(0);
@@ -135,6 +161,57 @@ static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraK
     assert(atomic_load(&channels) == 0);
 }
 
+// A setup channel closed by its deadline (after the reply, or while the worker
+// runs) or by its peer (while the worker runs) answers at most once and returns
+// both slots once the worker is done.
+static void check_close(bool peerCloses, bool duringWork) {
+    struct DispatchProbe probe = {dispatch_semaphore_create(0), dispatch_semaphore_create(0), 0, true};
+    dispatch_semaphore_t disconnected = dispatch_semaphore_create(0), answered = dispatch_semaphore_create(0);
+    xpc_connection_t sender;
+    FixtureChannel *channel = open_channel(&probe, true, true, true, disconnected, &sender);
+    channel->serverMayClose = !peerCloses;
+    __block unsigned answers = 0;
+    __block bool answerOk = false;
+    xpc_connection_send_message_with_reply(sender, request_frame(false), NULL, ^(xpc_object_t reply) {
+        answers++;
+        answerOk = xpc_get_type(reply) == XPC_TYPE_DICTIONARY;
+        dispatch_semaphore_signal(answered);
+    });
+    wait_for(probe.entered);
+    assert(atomic_load(&setups) == 1 && atomic_load(&channels) == 1);
+    if (!duringWork) {
+        dispatch_semaphore_signal(probe.proceed);
+        wait_for(answered);
+        assert(answerOk);
+        wait_for(channel->returned);
+        // The reply frees the setup slot and caps the time left before close.
+        dispatch_sync(channel->queue, ^{
+            assert(channel->deadline <= monotonic_ns() + reply_grace_ns);
+            assert(atomic_load(&setups) == 0 && atomic_load(&channels) == 1);
+        });
+    }
+    if (peerCloses) {
+        xpc_connection_cancel(sender);
+    } else {
+        dispatch_async(channel->queue, ^{
+            @synchronized (channel) { channel->deadline = monotonic_ns() + 1000000; }
+            [channel arm];
+        });
+    }
+    wait_for(disconnected);
+    if (duringWork) {
+        wait_for(answered);
+        assert(!answerOk);
+        assert(atomic_load(&setups) == 1 && atomic_load(&channels) == 1);
+        dispatch_semaphore_signal(probe.proceed);
+        wait_for(channel->returned);
+    }
+    dispatch_sync(channel->queue, ^{});
+    assert(answers == 1 && atomic_load(&probe.calls) == 1);
+    assert(atomic_load(&setups) == 0 && atomic_load(&channels) == 0);
+    if (!peerCloses) xpc_connection_cancel(sender);
+}
+
 int main(void) {
     @autoreleasepool {
         check_peer_queue();
@@ -144,6 +221,9 @@ int main(void) {
         check_dispatch(false, false, false);
         check_dispatch(true, false, false);
         check_dispatch(true, true, true);
+        check_close(false, false);
+        check_close(false, true);
+        check_close(true, true);
         NSMutableArray<OtttoControlChannel *> *leases = [NSMutableArray new];
         for (NSUInteger i = 0; i < 8; i++) {
             OtttoControlChannel *item = [OtttoControlChannel reserveChannel];
