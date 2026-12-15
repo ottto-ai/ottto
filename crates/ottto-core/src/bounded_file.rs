@@ -71,7 +71,7 @@ impl ReadPool {
         read: impl FnOnce() -> ReadResult + Send + 'static,
     ) -> ReadResult {
         self.in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 (used < self.workers).then_some(used + 1)
             })
             .map_err(|_| Refusal::Busy)?;
