@@ -226,6 +226,10 @@ impl TailSource for Codex {
                 acc.claude_desktop_scheduled_task,
             ),
             (
+                "claude_desktop_scheduled_task_id",
+                acc.claude_desktop_scheduled_task_id.is_some(),
+            ),
+            (
                 "seen_claude_capability_tool_uses",
                 !acc.seen_claude_capability_tool_uses.is_empty(),
             ),

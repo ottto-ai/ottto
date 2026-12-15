@@ -32,7 +32,7 @@ use crate::snapshots::line_delivery::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use crate::transcript_acquisition::FileObject;
-use crate::upload_policy::{filter_footprint, FootprintRules, NamesWithheld};
+use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules, NamesWithheld};
 use anyhow::{anyhow, Result};
 use ottto_core::{compiled_release_version, default_support_dir, LocalDeviceBinding};
 use serde::{Deserialize, Serialize};
@@ -422,11 +422,13 @@ fn harvest_source(
                 &hint,
                 issued_at,
             );
-            if !hint.context_footprint_harvest_enabled {
-                write_marker(&marker, &identity);
+            if !harvest_allowed(
+                &marker,
+                &identity,
+                Some(hint.context_footprint_harvest_enabled),
+            ) {
                 return Ok(ContextHarvestOutcome::default());
             }
-            let _ = fs::remove_file(&marker);
             let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
             let harvested = harvest_recent_workspaces(
                 client,
@@ -458,7 +460,7 @@ fn harvest_source(
             eprintln!("memory_inventory_metrics {memory}");
             return harvested;
         }
-        Err(_) if read_marker(&marker).as_deref() == Some(identity.as_str()) => {
+        Err(_) if !harvest_allowed(&marker, &identity, None) => {
             return Ok(ContextHarvestOutcome::default())
         }
         Err(_) => {}
@@ -1920,19 +1922,6 @@ fn is_truthy(value: &str) -> bool {
 
 fn org_disabled_marker_path(support_dir: &Path) -> PathBuf {
     support_dir.join("context_footprint").join("org_disabled")
-}
-
-fn read_marker(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
-fn write_marker(path: &Path, identity: &str) {
-    if let Some(dir) = path.parent() {
-        if fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = fs::write(path, identity.as_bytes());
 }
 
 pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {

@@ -4,7 +4,6 @@ use super::LOCAL_DISABLE_ENV;
 use crate::snapshots::SnapshotSource;
 use anyhow::Result;
 use ottto_core::LocalDeviceBinding;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn spawn_context_composition_sync() -> Result<()> {
@@ -52,17 +51,4 @@ pub(super) fn org_disabled_marker_path(support_dir: &Path, source: SnapshotSourc
     support_dir
         .join("context_composition")
         .join(format!("org_disabled-{}", agent_source_label(source)))
-}
-
-pub(super) fn read_marker(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
-pub(super) fn write_marker(path: &Path, identity: &str) {
-    if let Some(dir) = path.parent() {
-        if fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = fs::write(path, identity.as_bytes());
 }

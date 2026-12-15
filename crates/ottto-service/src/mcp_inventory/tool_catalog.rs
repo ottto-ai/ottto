@@ -347,7 +347,7 @@ fn hint_open(hint: &ActivityHintResponse) -> bool {
             .and_then(rfc3339_nanos)
             .is_some()
         && SnapshotUploadPolicy::from_hint(hint).names()
-        && hint.mcp_inventory_harvest_enabled
+        && super::inventory_harvest_enabled(hint)
         && hint.local_usage_reconciliation_enabled
 }
 
@@ -678,6 +678,7 @@ pub(crate) fn fence_for_uninstall(support_dir: &Path) {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Outcome {
     pub(crate) status: &'static str,
+    inventory_disabled: bool,
     pub(crate) files: u64,
     pub(crate) bytes: u64,
     pub(crate) no_birth: u64,
@@ -836,16 +837,17 @@ impl<'a> Inventory<'a> {
 
     /// The catalog first, before every inventory-only return: it observes
     /// this hint (an Off revokes it) and, with a permit, reads new openings
-    /// and sends their lists. Claude Code only.
+    /// and sends their lists. Claude Code only. A fresh inventory opt-out
+    /// during the send-time recheck also stops the containing inventory pass.
     pub(crate) fn observe(
         &self,
         client: &SnapshotApiClient,
         relay_token: &str,
         home: &Path,
         hint: &ActivityHintResponse,
-    ) {
+    ) -> bool {
         if self.source != SnapshotSource::ClaudeCode {
-            return;
+            return true;
         }
         let seen = Seen {
             support_dir: self.support_dir,
@@ -858,6 +860,7 @@ impl<'a> Inventory<'a> {
         if outcome.status != "no_permit" {
             eprintln!("mcp_tool_catalog_metrics {outcome}");
         }
+        !outcome.inventory_disabled
     }
 }
 
@@ -1223,6 +1226,7 @@ fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mu
         outcome.post_failed += 1;
         return;
     };
+    outcome.inventory_disabled = !super::inventory_harvest_enabled(&hint);
     let admitted = observe(seen, &hint, issued_at, issued_at, Mode::Confirm);
     if admitted.is_none_or(|admitted| admitted.generation != permit.generation) {
         outcome.status = "stopped";

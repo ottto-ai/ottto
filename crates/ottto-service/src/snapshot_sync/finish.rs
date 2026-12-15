@@ -1172,6 +1172,10 @@ pub(super) fn finish_sync_source(
         scan: _,
         state_v2_pass: _,
     } = preparation;
+    #[cfg(target_os = "macos")]
+    if let Some(context) = attribution_context.as_ref() {
+        scan_result.scheduler_counts = context.scheduler_scan_counts();
+    }
     let cache_full_replacement = cache_full_replacement_negotiated(source, &activity_hint);
     let scan_agent_status_collection =
         scan_agent_status_collection.context("a continuation preparation reached its finish")?;

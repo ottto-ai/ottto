@@ -285,6 +285,7 @@ fn claude_layout() -> String {
         .replace("I codex_tokens: CodexStartTokens;", "")
         // A live Desktop marker, set per scan and never stored.
         .replace("I claude_desktop_scheduled_task: bool;", "")
+        .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
 }
 
 /// The Codex head envelope, trailer, collection geometry, page elements and
@@ -302,6 +303,7 @@ fn codex_layout() -> String {
     // fact: none stores bytes in any head.
     s.text()
         .replace("I claude_desktop_scheduled_task: bool;", "")
+        .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
@@ -380,6 +382,7 @@ fn pi_layout() -> String {
     // Live markers and fact-only fields store no bytes in any head.
     s.text()
         .replace("I claude_desktop_scheduled_task: bool;", "")
+        .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")

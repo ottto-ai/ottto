@@ -1,7 +1,9 @@
 //! Claude Code auto memory inventory (`agent_memory_inventory.v1`): the Claude
 //! arm of the context-footprint thread. At most every 6 hours it scans the
 //! memory folders of every registered Claude config folder and posts the
-//! filtered body when it differs from the last accepted one (or weekly).
+//! filtered body when it differs from the last accepted one (or weekly). The
+//! same pass posts the Claude desktop scheduled task lists
+//! ([`scheduled_tasks`]); each post runs alone when only its contract is on.
 //!
 //! It adds no thread, timer, uploader or state store: the thread, its cadence,
 //! the kill switches, the org opt-out, the Claude relay token and the names
@@ -13,11 +15,13 @@
 //! lifecycle generation ([`LIFECYCLE`]).
 
 mod scan;
+mod scheduled_tasks;
 #[cfg(test)]
 mod tests;
 mod wire;
 
 use self::scan::{RootSpec, Scan, LIMITS};
+use self::scheduled_tasks::TasksOutcome;
 use self::wire::{
     Coverage, IndexRow, Inventory, RepositoryRow, RootKind, RootRow, Skipped, StoreRow,
     BODY_BUDGET_BYTES, SCHEMA,
@@ -169,6 +173,7 @@ pub(super) struct Outcome {
     scan_ms: u128,
     bind_ms: u128,
     git_lookups: usize,
+    tasks: TasksOutcome,
 }
 
 impl Outcome {
@@ -184,7 +189,7 @@ impl std::fmt::Display for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "status={} roots={} stores={} notes={} body_bytes={} scan_ms={} bind_ms={} git_lookups={}",
+            "status={} roots={} stores={} notes={} body_bytes={} scan_ms={} bind_ms={} git_lookups={} tasks_status={} tasks={} tasks_body_bytes={}",
             self.status,
             self.roots,
             self.stores,
@@ -192,7 +197,10 @@ impl std::fmt::Display for Outcome {
             self.body_bytes,
             self.scan_ms,
             self.bind_ms,
-            self.git_lookups
+            self.git_lookups,
+            self.tasks.status,
+            self.tasks.tasks,
+            self.tasks.body_bytes
         )
     }
 }
@@ -221,7 +229,39 @@ fn run(
     now: SystemTime,
     managed_settings: &Path,
 ) -> Outcome {
-    if pass.hint.agent_memory_inventory_contract.as_deref() != Some(SCHEMA) {
+    let mut tasks = None;
+    let mut outcome = pass_steps(
+        pass,
+        roots,
+        cwds,
+        verified,
+        now,
+        managed_settings,
+        &mut tasks,
+    );
+    // A pass that ended before the task part ran ends that part too.
+    outcome.tasks = tasks.unwrap_or_else(|| TasksOutcome::status(outcome.status));
+    outcome
+}
+
+/// The shared steps (contract gate, ceiling, record), the task part, then
+/// the memory part; `tasks` is set once the task part ran.
+fn pass_steps(
+    pass: &Pass<'_>,
+    roots: impl FnOnce() -> Result<Vec<RootSpec>>,
+    cwds: impl FnOnce() -> BTreeMap<String, SystemTime>,
+    verified: &dyn Fn() -> BTreeMap<String, OwnerPair>,
+    now: SystemTime,
+    managed_settings: &Path,
+    tasks: &mut Option<TasksOutcome>,
+) -> Outcome {
+    let memory_on = pass.hint.agent_memory_inventory_contract.as_deref() == Some(SCHEMA);
+    // The org's harvest opt-out, as the hint sends it, also ends the task
+    // part (the memory part keeps its own gate).
+    let tasks_on = pass.hint.scheduled_task_inventory_contract.as_deref()
+        == Some(scheduled_tasks::SCHEMA)
+        && pass.hint.mcp_inventory_harvest_enabled;
+    if !memory_on && !tasks_on {
         return Outcome::status("contract_off");
     }
     let generation = lifecycle(pass.support_dir).0;
@@ -252,8 +292,13 @@ fn run(
     // harvest into a scan and upload. Checked and saved in the source
     // erasure turn, so removing the Claude source never leaves a record and
     // a pass stopped by uninstall never recreates the folder. The salt
-    // (created once, never sent) is read in the same turn for that reason.
-    let mut salt = [0u8; 32];
+    // (created once, never sent; memory only) is read in a turn for that
+    // reason: this one, or after the task part when both contracts are on.
+    let load_salt = || {
+        crate::context_file_counts::load_or_create_salt(pass.support_dir)
+            .map(|local| store_salt(&local))
+    };
+    let mut salt = None;
     let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
         if let Some(status) = stopped() {
             return Some(status);
@@ -269,17 +314,45 @@ fn run(
         if !record.save(&record_path) {
             return Some("record_unwritable");
         }
-        match crate::context_file_counts::load_or_create_salt(pass.support_dir) {
-            Some(local) => {
-                salt = store_salt(&local);
-                None
-            }
-            None => Some("salt_unavailable"),
+        if memory_on && !tasks_on {
+            salt = load_salt();
         }
+        None
     });
     if let Some(status) = refused {
         return Outcome::status(status);
     }
+    *tasks = Some(if tasks_on {
+        scheduled_tasks::run(
+            pass,
+            &mut record,
+            &record_path,
+            &destination,
+            names_on,
+            &stopped,
+            now,
+        )
+    } else {
+        TasksOutcome::status("contract_off")
+    });
+    if !memory_on {
+        return Outcome::status("contract_off");
+    }
+    if tasks_on {
+        let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
+            if let Some(status) = stopped() {
+                return Some(status);
+            }
+            salt = load_salt();
+            None
+        });
+        if let Some(status) = refused {
+            return Outcome::status(status);
+        }
+    }
+    let Some(salt) = salt else {
+        return Outcome::status("salt_unavailable");
+    };
     let Ok(specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
@@ -936,6 +1009,13 @@ struct Record {
     posted_at: Option<String>,
     #[serde(default)]
     bindings: BTreeMap<String, LedgerBinding>,
+    /// The last accepted scheduled task list.
+    #[serde(default)]
+    tasks_destination: String,
+    #[serde(default)]
+    tasks_body_sha256: String,
+    #[serde(default)]
+    tasks_posted_at: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -972,6 +1052,8 @@ impl Record {
             let valid = digest(&record.checked_destination)
                 && digest(&record.destination)
                 && digest(&record.body_sha256)
+                && digest(&record.tasks_destination)
+                && digest(&record.tasks_body_sha256)
                 && record.bindings.len() <= LIMITS.stores
                 && record.bindings.iter().all(|(key, binding)| {
                     key.len() == 16

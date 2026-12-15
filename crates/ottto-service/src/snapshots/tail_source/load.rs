@@ -561,6 +561,7 @@ fn stored<S: TailSource>(
         .map(|(c, m)| (*c, m.meta))
         .collect();
     S::validate_loaded(&acc, &table).map_err(Miss::Reconstruct)?;
+    acc.session_start.validate_restored_mcp_full_tokens();
     super::job_template::restore_job(&head, fresh, &mut acc);
     S::install_live(&mut acc, fresh, live).map_err(|error| match error {
         LiveLoadError::Unavailable => Miss::LiveUnavailable,

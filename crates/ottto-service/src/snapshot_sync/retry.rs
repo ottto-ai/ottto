@@ -424,8 +424,14 @@ pub(super) fn source_upload_backoff_remaining(source: SnapshotSource) -> Option<
     Some(deadline - now)
 }
 
+/// Whether `source` is deferred by a shed now (tests outside this module).
 #[cfg(test)]
-pub(super) fn clear_source_upload_deadlines_for_test() {
+pub(crate) fn source_upload_deferred_for_test(source: SnapshotSource) -> bool {
+    source_upload_backoff_remaining(source).is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_source_upload_deadlines_for_test() {
     if let Ok(mut deadlines) = source_upload_deadlines().lock() {
         deadlines.clear();
     }

@@ -1734,8 +1734,12 @@ pub(super) fn prepare_continuation_source(
     .with_continuation_deadline(deadline)
     .with_sampled_acquisition(std::sync::Arc::clone(cache), sampled_scope)
     .with_launch_events(home)
-    .with_line_observer("codex_prelude", inputs.codex_preludes.observer(&roots))
     .with_codex_versions(inputs.codex_versions.clone());
+    let scan = if inputs.activity_hint.context_footprint_harvest_enabled {
+        scan.with_line_observer("codex_prelude", inputs.codex_preludes.observer(&roots))
+    } else {
+        scan
+    };
     Ok(Ok(SourcePreparation {
         source,
         walk_idle_pass: None,
