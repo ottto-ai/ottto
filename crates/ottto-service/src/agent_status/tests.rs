@@ -1662,6 +1662,7 @@ exit 1
                             "refresh_token",
                             "identity_path",
                             "credential_path",
+                            "host_apps",
                         ]
                         .contains(&key.as_str()),
                         "private field leaked: {key}"
@@ -1729,6 +1730,7 @@ exit 1
         serde_json::json!({"diagnostics": [{"code": "claude_slot_worker_reconciliation_refused"}]}),
         serde_json::json!({"diagnostics": [{"message": collection_code}]}),
         serde_json::json!({"code": collection_code}),
+        serde_json::json!({"accounts": [{"host_apps": []}]}),
     ] {
         assert!(std::panic::catch_unwind(|| assert_public_fields(&forbidden, "")).is_err());
     }
@@ -11417,6 +11419,7 @@ fn single_caller_accounts_status(
         auth_code_entry_supported: None,
         retained_provisional_login_count: None,
         consent_covers_limit_reads: None,
+        host_apps: Vec::new(),
     }
 }
 
@@ -13160,6 +13163,7 @@ fn claude_anchor_projection_supports_five_accounts_and_default_switching() {
         auth_code_entry_supported: None,
         retained_provisional_login_count: None,
         consent_covers_limit_reads: None,
+        host_apps: Vec::new(),
     };
 
     for switched_to in [0, 1, 4, 2, 0] {

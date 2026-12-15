@@ -1343,6 +1343,7 @@ fn duplicate_requires_the_same_account_and_organization() {
         auth_code_entry_supported: Some(true),
         retained_provisional_login_count: None,
         consent_covers_limit_reads: None,
+        host_apps: Vec::new(),
     };
     let mut existing = ClaudeConfigDirSlot::registered("/tmp/existing".to_string())
         .expect("descriptor")

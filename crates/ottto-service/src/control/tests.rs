@@ -17408,3 +17408,49 @@ fn doctor_names_a_second_install_variant() {
 }
 
 mod app_action_cancellation;
+
+/// [behaviour] Claude account replies carry T3 Code's settings only while the
+/// Claude source is approved on this device and not paused.
+#[test]
+#[serial]
+fn claude_account_replies_carry_t3_settings_only_while_claude_is_on() {
+    let root = control_test_root("t3-settings-gate");
+    let _support_guard = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &root);
+    let _home_guard = EnvVarGuard::set_path("HOME", &root);
+    let settings = root.join(".t3/userdata/settings.json");
+    fs::create_dir_all(settings.parent().expect("settings folder")).unwrap();
+    crate::test_scratch::write_private_file(&settings, "{}");
+    let test_daemon = daemon();
+    let host_apps = || {
+        let response = handle_request(
+            &test_daemon,
+            LocalControlRequest {
+                request_id: "req_t3_settings".to_string(),
+                protocol_version: ottto_protocol::CLAUDE_ACCOUNTS_CONTROL_PROTOCOL_VERSION,
+                token: Some("token".to_string()),
+                client_kind: Some(LocalClientKind::CompanionApp),
+                client_install_owner: None,
+                command: LocalControlCommand::ClaudeAccountsStatus,
+            },
+        );
+        assert!(response.ok, "{response:?}");
+        response.payload.expect("payload").get("host_apps").cloned()
+    };
+
+    assert_eq!(host_apps(), None, "no approved Claude source");
+    FileDeviceStore::default()
+        .save(&LocalDeviceBinding {
+            device_id: "device".to_string(),
+            machine_id: Some("machine_test".to_string()),
+            sources: vec!["claude_code".to_string()],
+        })
+        .unwrap();
+    let shown = host_apps().expect("an approved source shows T3 Code");
+    assert_eq!(shown[0]["app"], "t3_code");
+    assert_eq!(shown[0]["providers"][0]["label"], "Claude");
+    let marker = root.join("snapshots/claude_code.source-disabled");
+    fs::create_dir_all(marker.parent().expect("snapshots folder")).unwrap();
+    fs::write(&marker, "pending").unwrap();
+    assert_eq!(host_apps(), None, "a paused source reads nothing");
+    let _ = fs::remove_dir_all(root);
+}
