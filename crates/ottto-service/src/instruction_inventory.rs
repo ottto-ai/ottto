@@ -217,7 +217,7 @@ fn collect_files(
     for name in ROOT_FILES {
         stat_into(toplevel, name.to_string(), &mut found, &mut reasons);
     }
-    match nested_agents_paths(toplevel, &mut reasons) {
+    match nested_agents_paths(toplevel, deadline, &mut reasons) {
         Some(nested) => {
             let mut chain_checked = BTreeSet::new();
             'nested: for agents in nested {
@@ -318,33 +318,20 @@ fn capped_entries(
 }
 
 /// Tracked nested AGENTS.md paths in bytewise order, from the index only (no
-/// untracked walk). `None` when git failed, timed out or over-produced, or the
-/// repository has a partial-clone or promisor hint. Index expansion can fetch
-/// a missing object using a repository-configured helper on some Git versions.
+/// untracked walk). `None` when git failed, over-produced or did not finish
+/// by the collector's `deadline`. The git process cannot fetch, run a
+/// command or prompt, whatever the repository's config (see
+/// `context_footprint::git_command`).
 fn nested_agents_paths(
     toplevel: &Path,
+    deadline: Instant,
     reasons: &mut BTreeSet<PartialReason>,
 ) -> Option<BTreeSet<String>> {
-    let promisor = crate::context_footprint::git_stdout_capped(
-        toplevel,
-        &[
-            "config",
-            "-z",
-            "--get-regexp",
-            r"^(extensions\.partialclone|remote\..*\.(partialclonefilter|promisor))$",
-        ],
-        LS_FILES_MAX_BYTES,
-    );
-    // Exit 1: no such setting. Any other failure: no index read.
-    match promisor {
-        Err(crate::context_footprint::GitOutputError::Exit(1)) => {}
-        Ok(entries) if !partial_clone(&entries) => {}
-        _ => return None,
-    }
-    let output = crate::context_footprint::git_stdout_capped(
+    let output = crate::context_footprint::git_stdout_capped_until(
         toplevel,
         &["ls-files", "-z", "--", "AGENTS.md", ":(glob)**/AGENTS.md"],
         LS_FILES_MAX_BYTES,
+        deadline,
     )
     .ok()?;
     let mut paths = BTreeSet::new();
@@ -419,25 +406,6 @@ fn sendable_relative_path(relative: &str) -> bool {
         return false;
     }
     crate::context_footprint::safe_text(relative, MAX_RELATIVE_PATH_CHARS).is_some()
-}
-
-/// Whether `git config -z --get-regexp` entries (`key\nvalue\0`, or a bare
-/// `key\0` for a value-less true) name a partial clone: any
-/// partial-clone extension or filter, or a promisor flag other than an
-/// explicit false. Ambiguous or unfamiliar values prevent an index read.
-fn partial_clone(entries: &[u8]) -> bool {
-    entries
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .any(|entry| {
-            let text = String::from_utf8_lossy(entry);
-            let (key, value) = text.split_once('\n').unwrap_or((text.as_ref(), "true"));
-            let promisor = key.starts_with("remote.") && key.ends_with(".promisor");
-            !promisor
-                || !["false", "no", "off", "", "0"]
-                    .iter()
-                    .any(|off| value.eq_ignore_ascii_case(off))
-        })
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -685,53 +653,6 @@ mod tests {
         for dir in [plain, repo] {
             fs::remove_dir_all(dir).unwrap();
         }
-    }
-
-    /// A partial clone's index is never read (it could fetch a missing
-    /// object): root files are kept and the list is partial, as for a git
-    /// failure.
-    #[test]
-    fn partial_clone_skips_the_index_read() {
-        let mode = ClaudeInstructionMode::OrAgentsMd;
-        let none = BTreeSet::new();
-        for (name, key, value) in [
-            ("partial-clone", "extensions.partialClone", "origin"),
-            (
-                "partial-filter",
-                "remote.origin.partialCloneFilter",
-                "blob:none",
-            ),
-            ("promisor-remote", "remote.origin.promisor", "true"),
-            ("promisor-yes", "remote.origin.promisor", "Yes"),
-            ("promisor-hex", "remote.origin.promisor", "0x1"),
-            ("promisor-unit", "remote.origin.promisor", "1k"),
-        ] {
-            let repo = fixture_repo(name, 10);
-            git(&repo, &["config", key, value]);
-            let block =
-                build_instruction_inventory(&repo, &none, mode, InventoryPaths::Collect).unwrap();
-            assert_eq!(block.files.partial_reasons, vec![PartialReason::GitFailed]);
-            assert!(!block.files.complete);
-            let paths: Vec<&str> = block
-                .files
-                .entries
-                .iter()
-                .map(|entry| entry.relative_path.as_str())
-                .collect();
-            assert!(paths.contains(&"AGENTS.md"), "{paths:?}");
-            assert!(!paths.contains(&"backend/AGENTS.md"), "{paths:?}");
-        }
-        // A promisor flag git reads as false is not a partial clone.
-        let repo = fixture_repo("promisor-false", 10);
-        git(&repo, &["config", "remote.origin.promisor", "false"]);
-        let block =
-            build_instruction_inventory(&repo, &none, mode, InventoryPaths::Collect).unwrap();
-        assert!(block.files.complete, "{:?}", block.files.partial_reasons);
-        assert!(block
-            .files
-            .entries
-            .iter()
-            .any(|entry| entry.relative_path == "backend/AGENTS.md"));
     }
 
     #[test]

@@ -985,10 +985,18 @@ pub(crate) enum GitOutputError {
     TimedOut,
 }
 
-/// Workspace probes disable fsmonitor and lazy fetching. An unpredictable,
-/// nonempty protocol allowlist also overrides the repository's transport
-/// configuration. The index probe checks for partial-clone settings before
-/// running on Git versions without the lazy-fetch override.
+/// Every git process the daemon runs is built here, so a workspace's own
+/// config cannot make it run a command, contact a remote or prompt. Lazy
+/// promisor fetching is off (`GIT_NO_LAZY_FETCH`, Git 2.45+). For older Git,
+/// whose index reads may still start a lazy `git fetch` child, the child
+/// inherits all of this: an unguessable, nonempty protocol allowlist
+/// (`GIT_ALLOW_PROTOCOL` overrides any `protocol.<name>.allow` in repository
+/// config, which `protocol.allow=never` alone does not) admits no transport,
+/// so no remote helper, ssh command or upload-pack runs; an empty
+/// `fetch.bundleURI` downloads nothing; credential helpers and askpass are
+/// cleared and terminal prompts are off. Hooks and fsmonitor are off; an
+/// empty `core.fsmonitor` disables it on every Git version, where Git 2.35
+/// and older run `false` as a hook command.
 fn git_command(
     dir: &Path,
     args: &[&str],
@@ -1004,12 +1012,17 @@ fn git_command(
         .as_deref()
         .ok_or(GitOutputError::Failed)?;
     let mut command = Command::new("git");
+    for config in GIT_SAFE_CONFIG {
+        command.args(["-c", config]);
+    }
     command
-        .args(["-c", "core.fsmonitor=", "-c", "protocol.allow=never", "-C"])
+        .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_ALLOW_PROTOCOL", protocol)
-        .env("GIT_NO_LAZY_FETCH", "1");
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "");
     for name in GIT_CONFIG_ENV {
         command.env_remove(name);
     }
@@ -1021,6 +1034,16 @@ fn git_command(
     }
     Ok(command)
 }
+
+/// Command-line config for every daemon git process. It outranks repository
+/// config and reaches git's own child processes.
+const GIT_SAFE_CONFIG: [&str; 5] = [
+    "core.fsmonitor=",
+    "core.hooksPath=/dev/null",
+    "protocol.allow=never",
+    "credential.helper=",
+    "fetch.bundleURI=",
+];
 
 /// Environment variables through which git takes config from its caller.
 const GIT_CONFIG_ENV: [&str; 6] = [
@@ -1041,10 +1064,23 @@ pub(crate) fn git_stdout_capped(
     args: &[&str],
     max_bytes: usize,
 ) -> Result<Vec<u8>, GitOutputError> {
+    git_stdout_capped_until(dir, args, max_bytes, Instant::now() + GIT_COMMAND_TIMEOUT)
+}
+
+/// [`git_stdout_capped`] within a caller's `deadline`; nothing is started
+/// once it has passed.
+pub(crate) fn git_stdout_capped_until(
+    dir: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, GitOutputError> {
+    if Instant::now() >= deadline {
+        return Err(GitOutputError::TimedOut);
+    }
     let mut command = git_command(dir, args, std::env::vars_os().map(|(name, _)| name))?;
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| GitOutputError::Failed)?;
-    let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
     fn stop(
         mut child: std::process::Child,
         error: GitOutputError,

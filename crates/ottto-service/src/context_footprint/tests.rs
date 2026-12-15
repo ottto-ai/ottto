@@ -1394,7 +1394,13 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
             "-c",
             "core.fsmonitor=",
             "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
             "protocol.allow=never",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "fetch.bundleURI=",
             "-C",
             "/repo",
             "ls-files",
@@ -1407,8 +1413,10 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
         .iter()
         .filter_map(|(name, value)| Some((*name, (*value)?)))
         .collect();
-    assert_eq!(set.len(), 2);
+    assert_eq!(set.len(), 4);
     assert_eq!(set[os("GIT_NO_LAZY_FETCH")], os("1"));
+    assert_eq!(set[os("GIT_TERMINAL_PROMPT")], os("0"));
+    assert_eq!(set[os("GIT_ASKPASS")], os(""));
     let protocol = set[os("GIT_ALLOW_PROTOCOL")].to_str().unwrap();
     assert_eq!(protocol.len(), 32);
     assert!(protocol.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -1455,6 +1463,122 @@ fn git_probes_turn_off_the_folders_fsmonitor() {
     );
     assert!(!marker.exists(), "the probe never runs the fsmonitor");
     fs::remove_dir_all(repo).unwrap();
+}
+
+/// A partial clone whose promisor remote names a command transport, which
+/// its own config allows: plain git runs that command to fetch a missing
+/// object; the daemon's probe neither fetches nor runs it, on Git versions
+/// with or without the lazy-fetch switch. The command and its marker are
+/// relative to the worktree, so no temp path reaches a shell.
+#[test]
+fn git_probes_never_fetch_through_a_repository_configured_transport() {
+    let repo = temp_dir("git-lazy-fetch");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "ext::sh -c touch% lazy-fetch.ran"),
+        ("protocol.ext.allow", "always"),
+    ] {
+        assert!(git(&["config", key, value]).status.success(), "{key}");
+    }
+    let missing = "1".repeat(40);
+    let marker = repo.join("lazy-fetch.ran");
+    assert!(!git(&["cat-file", "-p", &missing]).status.success());
+    assert!(marker.exists(), "plain git fetches through the transport");
+    fs::remove_file(&marker).unwrap();
+
+    let probe = git_stdout_capped(&repo, &["cat-file", "-p", &missing], 1024);
+    assert!(matches!(probe, Err(GitOutputError::Exit(_))), "{probe:?}");
+    assert!(!marker.exists(), "the probe never fetches");
+    fs::remove_dir_all(repo).unwrap();
+}
+
+/// A git call is bounded by its caller's deadline: none starts after it, and
+/// a running one is stopped at it rather than at the default timeout.
+#[test]
+fn git_output_stops_at_the_callers_deadline() {
+    let repo = init_git_repo("git-deadline");
+    let started = Instant::now();
+    assert_eq!(
+        git_stdout_capped_until(&repo, &["rev-parse", "HEAD"], 1024, started),
+        Err(GitOutputError::TimedOut)
+    );
+    let alias = "alias.slow=!exec sleep 5";
+    let deadline = Instant::now() + Duration::from_millis(300);
+    assert_eq!(
+        git_stdout_capped_until(&repo, &["-c", alias, "slow"], 1024, deadline),
+        Err(GitOutputError::TimedOut)
+    );
+    assert!(started.elapsed() < GIT_COMMAND_TIMEOUT);
+    fs::remove_dir_all(repo).unwrap();
+}
+
+/// Every git process the daemon starts goes through `git_command`: no other
+/// production source spawns git.
+#[test]
+fn every_daemon_git_process_is_built_by_git_command() {
+    fn production_sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    production_sources(&path, out);
+                }
+            } else if name.ends_with(".rs")
+                && name != "tests.rs"
+                && !name.ends_with("_tests.rs")
+                && !name.starts_with("tests_")
+                && !name.starts_with("test_")
+            {
+                let text = fs::read_to_string(&path).unwrap();
+                // An inline test module ends the production part of a file.
+                let end = text.find("\nmod tests {").unwrap_or(text.len());
+                out.push((path, text[..end].to_string()));
+            }
+        }
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    production_sources(&manifest.join("src"), &mut files);
+    production_sources(&manifest.join("../ottto-core/src"), &mut files);
+    assert!(files.len() > 100, "{}", files.len());
+    // Built here so this file does not match its own search.
+    let spawns = [
+        format!("Command::new({:?})", "git"),
+        format!("\"{}", "git-"),
+        format!("{}\"", "/bin/git"),
+    ];
+    let found: Vec<String> = files
+        .iter()
+        .flat_map(|(path, text)| {
+            spawns
+                .iter()
+                .filter(|needle| text.contains(needle.as_str()))
+                .map(move |needle| format!("{}: {needle}", path.display()))
+        })
+        .collect();
+    let builder = manifest.join("src/context_footprint.rs");
+    assert_eq!(found, [format!("{}: {}", builder.display(), spawns[0])]);
+    let text = &files.iter().find(|(path, _)| *path == builder).unwrap().1;
+    assert_eq!(text.matches(&spawns[0]).count(), 1);
+    let body = &text[text.find("fn git_command(").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(body.contains(&spawns[0]), "{body}");
 }
 
 fn context_markdown_with_mcp_tools(count: usize) -> String {
