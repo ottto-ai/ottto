@@ -162,6 +162,32 @@ fn remembered_policy_path(support_dir: &Path, destination: &str) -> PathBuf {
         .join(format!("{}.json", sha256_hex(&[destination])))
 }
 
+/// The existing marker is scoped to the destination. Legacy markers mean Off.
+pub(crate) fn saved_harvest_setting(path: &Path, identity: &str) -> Option<bool> {
+    let marker = fs::read_to_string(path).ok()?;
+    let marker = marker.trim();
+    let (saved, enabled) = marker
+        .strip_prefix("on\n")
+        .map_or((marker, false), |saved| (saved, true));
+    (saved == identity).then_some(enabled)
+}
+
+pub(crate) fn harvest_allowed(path: &Path, identity: &str, hint: Option<bool>) -> bool {
+    let Some(enabled) = hint else {
+        return saved_harvest_setting(path, identity) == Some(true);
+    };
+    let marker = if enabled {
+        format!("on\n{identity}")
+    } else {
+        identity.to_owned()
+    };
+    if ottto_core::write_owner_only_cache_file_atomic(path, marker.as_bytes()).is_err() && !enabled
+    {
+        let _ = fs::remove_file(path);
+    }
+    enabled
+}
+
 /// Whether this pass's server accepts withheld totals. A failed hint says no.
 fn names_withheld_accepted(hint: Option<&ActivityHintResponse>) -> bool {
     hint.and_then(|hint| hint.names_withheld_contract.as_deref()) == Some(NAMES_WITHHELD_CONTRACT)

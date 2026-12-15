@@ -2092,6 +2092,15 @@ fn require_cloud_session_success(
 #[error("config upload refused: source_disabled")]
 pub(crate) struct UploadRefused;
 
+fn config_upload_receipt(body: Value) -> Result<Value> {
+    if body.get("accepted").and_then(Value::as_bool) == Some(false)
+        && body.get("reason").and_then(Value::as_str) == Some("source_disabled")
+    {
+        return Err(UploadRefused.into());
+    }
+    Ok(body)
+}
+
 #[expect(clippy::result_large_err, reason = "preserve ureq's send result")]
 pub(crate) fn relay_sent(
     token: &str,
@@ -2115,12 +2124,7 @@ pub(crate) fn relay_token_upload_response(
             let body: Value = response
                 .into_json()
                 .map_err(|error| anyhow!("parse {label} response failed: {error}"))?;
-            if body.get("accepted").and_then(Value::as_bool) == Some(false)
-                && body.get("reason").and_then(Value::as_str) == Some("source_disabled")
-            {
-                return Err(UploadRefused.into());
-            }
-            Ok(body)
+            config_upload_receipt(body)
         }
         Err(ureq::Error::Status(code @ (401 | 403), _response)) => {
             Err(anyhow::Error::new(RelayTokenAuthorizationRejected {
@@ -3108,7 +3112,8 @@ impl SnapshotApiClient {
                 .send_json(body),
         ) {
             Ok(response) => bounded_response_json(response, 64 * 1024)
-                .map_err(|error| anyhow!("parse composition run health response failed: {error}")),
+                .map_err(|error| anyhow!("parse composition run health response failed: {error}"))
+                .and_then(config_upload_receipt),
             Err(ureq::Error::Status(code, _response)) => Err(anyhow!(
                 "backend refused composition run health: HTTP {code}"
             )),

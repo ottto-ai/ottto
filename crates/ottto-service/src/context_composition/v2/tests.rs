@@ -2365,7 +2365,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
         ],
     );
     let root = base.join("transcripts");
-    let state = base.join("state");
+    let state = harvest::state_dir(&base);
     let now = base_now();
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
@@ -2404,12 +2404,22 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     );
     let mut cache = harvest::WorktreeCache::default();
     let today = day_of(now.date());
-    assert_eq!(harvest::map_worktrees(&state, today, &mut cache), 1);
+    let source = crate::snapshots::SnapshotSource::ClaudeCode;
+    let destination = "device|machine|api";
+    let marker = crate::context_composition::harvest::org_disabled_marker_path(&base, source);
+    let map = |cache: &mut _| harvest::map_worktrees(&base, destination, &[source], today, cache);
+    let io = super::checkpoint::IO_BYTES.with(|io| io.get());
+    assert_eq!(map(&mut cache), 0);
+    crate::upload_policy::harvest_allowed(&marker, destination, Some(false));
+    assert_eq!(map(&mut cache), 0);
+    assert_eq!(super::checkpoint::IO_BYTES.with(|io| io.get()), io);
+    crate::upload_policy::harvest_allowed(&marker, destination, Some(true));
+    assert_eq!(map(&mut cache), 1);
     // The subprocess round trip preserves witnesses and known folders.
     cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
     // A second wake with nothing new reads no pins and adds nothing.
     let io = super::checkpoint::IO_BYTES.with(|io| io.get());
-    assert_eq!(harvest::map_worktrees(&state, today, &mut cache), 0);
+    assert_eq!(map(&mut cache), 0);
     assert_eq!(super::checkpoint::IO_BYTES.with(|io| io.get()), io);
     git_in(
         &main,

@@ -29,15 +29,14 @@
 //! Bad state is quarantined and counted. On a later run its files restart
 //! at their current ends; no prior generation or transcript history is replayed.
 //!
-//! Every wake (even when no run is due) records the linked worktrees of each
-//! repository scope, read from the shared git folder without starting git,
+//! Every wake (even when no run is due) uses the saved harvest setting before
+//! reading the linked worktrees of each repository scope from its shared git folder,
 //! so a session whose worktree is removed before the next run still counts
 //! in its repository.
 
 use super::super::discovery::transcript_copy_key;
 use super::super::harvest::{
     agent_source_label, destination_identity, local_harvest_disabled, org_disabled_marker_path,
-    read_marker, write_marker,
 };
 use super::aggregate::{day_of, Aggregate, Day, StoredContribution, Window};
 use super::checkpoint::{
@@ -66,7 +65,7 @@ use crate::composition_kinds::GitRootCache;
 use crate::local_resource_diagnostics::StageWindow;
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::FootprintRules;
+use crate::upload_policy::{harvest_allowed, saved_harvest_setting, FootprintRules};
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -129,7 +128,7 @@ fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     };
     // After the worker exited, so its scopes have committed (or it died).
     let health = post_run_health(WorkerCounts { timeouts, failures });
-    eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={}", health.sent, health.failed);
+    eprintln!("context_composition_v2_metrics source=parent worker_timeouts={timeouts} worker_failures={failures} worker_lock_busy={locked} health_sent={} health_failed={} health_refused={}", health.sent, health.failed, health.refused);
     *worktrees = result?;
     Ok(())
 }
@@ -150,8 +149,8 @@ fn post_run_health(worker: WorkerCounts) -> PostCounts {
                 crate::snapshot_sync::safe_error(&error)
             );
             return PostCounts {
-                sent: 0,
                 failed: record.entries.len() as u64,
+                ..PostCounts::default()
             };
         }
     };
@@ -523,10 +522,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let Some(mut record) = begin_run(&dir, now)? else {
-        map_worktrees(&dir, today, worktrees);
-        return Ok(());
-    };
+    let record = begin_run(&dir, now)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -538,10 +534,14 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let api_base_url = crate::snapshot_sync::snapshot_api_base_url()?;
     let enabled = crate::snapshot_sync::enabled_snapshot_sources(&device);
     let destination = destination_identity(&device, &machine_id, &api_base_url);
+    let Some(mut record) = record else {
+        map_worktrees(support_dir, &destination, &enabled, today, worktrees);
+        return Ok(());
+    };
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
     let mut health = begin_run_health(support_dir, &dir, &destination, &enabled, now);
-    map_worktrees(&dir, today, worktrees);
+    map_worktrees(support_dir, &destination, &enabled, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
     if current_device != device {
         return Err(anyhow!("relay device binding changed during setup"));
@@ -593,27 +593,19 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .issue_relay_token(&device, &device_secret, snapshot_source)
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
-        let mut fetched = None;
-        if let Some(token) = relay_token.as_deref() {
-            match crate::snapshot_sync::small_source_upload(snapshot_source, || {
+        let fetched = relay_token.as_deref().and_then(|token| {
+            crate::snapshot_sync::small_source_upload(snapshot_source, || {
                 client.get_activity_hint(token)
-            }) {
-                Ok(hint) if !hint.context_footprint_harvest_enabled => {
-                    write_marker(&marker, &destination);
-                    health.remove(agent_source_label(snapshot_source));
-                    continue;
-                }
-                Ok(hint) => {
-                    let _ = fs::remove_file(&marker);
-                    fetched = Some(hint);
-                }
-                Err(_) if read_marker(&marker).as_deref() == Some(destination.as_str()) => {
-                    health.remove(agent_source_label(snapshot_source));
-                    continue;
-                }
-                Err(_) => {}
-            }
-        } else if read_marker(&marker).as_deref() == Some(destination.as_str()) {
+            })
+            .ok()
+        });
+        if !harvest_allowed(
+            &marker,
+            &destination,
+            fetched
+                .as_ref()
+                .map(|hint| hint.context_footprint_harvest_enabled),
+        ) {
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
@@ -666,8 +658,8 @@ pub(super) fn begin_run_health(
     let mut entries = Vec::new();
     for (source, _) in source_order(run_slot(now.unix_timestamp())) {
         if enabled.contains(&source)
-            && read_marker(&org_disabled_marker_path(support_dir, source)).as_deref()
-                != Some(destination)
+            && saved_harvest_setting(&org_disabled_marker_path(support_dir, source), destination)
+                != Some(false)
         {
             entries.push(HealthEntry::started(agent_source_label(source), now));
         }
@@ -847,10 +839,26 @@ fn index_witness(path: &Path) -> Option<(u64, Stamp)> {
 
 /// Record every linked worktree of each live repository scope in the pins'
 /// folder map. Returns the folders added.
-pub(super) fn map_worktrees(state_dir: &Path, today: Day, cache: &mut WorktreeCache) -> u64 {
+pub(super) fn map_worktrees(
+    support_dir: &Path,
+    destination: &str,
+    enabled: &[SnapshotSource],
+    today: Day,
+    cache: &mut WorktreeCache,
+) -> u64 {
+    let dir = state_dir(support_dir);
     let mut added = 0;
-    for source in [Source::Claude, Source::Codex] {
-        let path = index_path(state_dir, source);
+    for (snapshot_source, source) in source_order(0) {
+        if !enabled.contains(&snapshot_source)
+            || !harvest_allowed(
+                &org_disabled_marker_path(support_dir, snapshot_source),
+                destination,
+                None,
+            )
+        {
+            continue;
+        }
+        let path = index_path(&dir, source);
         let Some(witness) = index_witness(&path) else {
             cache.seen.remove(&source);
             continue;

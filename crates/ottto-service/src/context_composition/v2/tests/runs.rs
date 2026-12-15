@@ -179,7 +179,14 @@ fn health_posts_once_per_agent_per_run() {
         WorkerCounts::default(),
         &mut poster,
     );
-    assert_eq!(counts, PostCounts { sent: 1, failed: 1 });
+    assert_eq!(
+        counts,
+        PostCounts {
+            sent: 1,
+            failed: 1,
+            refused: 0
+        }
+    );
     assert_eq!(poster.calls.len(), 2, "one request per agent");
     // The refused post is not sent again, nor the accepted one.
     assert!(health::take_pending(&dir, day).is_none());
@@ -226,7 +233,13 @@ fn health_posts_once_per_agent_per_run() {
         WorkerCounts::default(),
         &mut poster,
     );
-    assert_eq!(counts, PostCounts { sent: 1, failed: 0 });
+    assert_eq!(
+        counts,
+        PostCounts {
+            sent: 1,
+            ..PostCounts::default()
+        }
+    );
     assert_eq!(poster.calls.len(), 1);
     assert_eq!(poster.calls[0].1["files_checked"], 7);
     assert!(health::take_pending(&dir, day).is_none());
@@ -252,7 +265,7 @@ fn backlog_counts_days_it_grew() {
 
 /// A local server answering every request with `status`; returns how many
 /// requests it saw.
-fn refusing_server(status: u16) -> (String, std::thread::JoinHandle<usize>) {
+fn refusing_server(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<usize>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -293,7 +306,6 @@ fn refusing_server(status: u16) -> (String, std::thread::JoinHandle<usize>) {
                         }
                     }
                     seen += 1;
-                    let body = "{\"detail\":\"refused\"}";
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -312,15 +324,62 @@ fn refusing_server(status: u16) -> (String, std::thread::JoinHandle<usize>) {
 #[test]
 fn run_health_client_sends_one_request_for_a_refusal() {
     let day = day_of(Date::from_calendar_date(2026, Month::October, 22).unwrap());
-    let entry = HealthEntry::finished("codex", &sample_stats(), 0, base_now());
-    let body = health::body(&entry, day, "machine-test", WorkerCounts::default()).unwrap();
-    for status in [404, 422, 500, 503] {
-        let (address, server) = refusing_server(status);
-        let client = crate::snapshot_client::SnapshotApiClient::new(address);
-        let error = client
-            .post_context_composition_run_health("synthetic-relay", &body)
-            .unwrap_err();
-        assert!(error.to_string().contains(&status.to_string()), "{error}");
+    struct HttpPoster(crate::snapshot_client::SnapshotApiClient);
+    impl HealthPoster for HttpPoster {
+        fn post(&mut self, _: &str, body: &Value) -> anyhow::Result<()> {
+            self.0
+                .post_context_composition_run_health("synthetic-relay", body)
+                .map(|_| ())
+        }
+    }
+
+    let record = health::HealthRecord {
+        run_day: day,
+        destination: "device|machine|api".to_owned(),
+        entries: vec![HealthEntry::finished(
+            "codex",
+            &sample_stats(),
+            0,
+            base_now(),
+        )],
+        ..Default::default()
+    };
+    // (sent, failed, refused)
+    for (status, body, expected) in [
+        (404, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (422, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (500, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (503, r#"{"detail":"refused"}"#, (0, 1, 0)),
+        (
+            200,
+            r#"{"accepted":false,"reason":"source_disabled","stored":false,"health_problem":false}"#,
+            (0, 0, 1),
+        ),
+        (
+            200,
+            r#"{"accepted":false,"reason":"other","stored":false,"health_problem":false}"#,
+            (1, 0, 0),
+        ),
+        (
+            200,
+            r#"{"accepted":true,"stored":false,"health_problem":false}"#,
+            (1, 0, 0),
+        ),
+    ] {
+        let (address, server) = refusing_server(status, body);
+        let mut poster = HttpPoster(crate::snapshot_client::SnapshotApiClient::new(address));
+        let counts = health::send(
+            &record,
+            &record.destination,
+            "machine-test",
+            WorkerCounts::default(),
+            &mut poster,
+        );
+        assert_eq!(
+            (counts.sent, counts.failed, counts.refused),
+            expected,
+            "{status} {body}"
+        );
         assert_eq!(server.join().unwrap(), 1, "HTTP {status}: no retry");
     }
 }
@@ -346,7 +405,13 @@ fn health_for_another_destination_is_dropped_unsent() {
         &mut poster,
     );
     assert!(poster.calls.is_empty());
-    assert_eq!(counts, PostCounts { sent: 0, failed: 1 });
+    assert_eq!(
+        counts,
+        PostCounts {
+            failed: 1,
+            ..PostCounts::default()
+        }
+    );
     assert!(health::take_pending(&dir, day).is_none());
     fs::remove_dir_all(dir).unwrap();
 }
@@ -508,7 +573,7 @@ fn health_parent_reports_workers_stopped_before_run_source_and_keeps_opt_out() {
             &dir,
             SnapshotSource::Codex,
         );
-        crate::context_composition::harvest::write_marker(&marker, "device|machine|api");
+        crate::upload_policy::harvest_allowed(&marker, "device|machine|api", Some(false));
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
@@ -811,7 +876,10 @@ fn pending_old_health_keeps_positive_audit_differences_and_posts_once() {
             WorkerCounts::default(),
             &mut poster
         ),
-        PostCounts { sent: 1, failed: 0 }
+        PostCounts {
+            sent: 1,
+            ..PostCounts::default()
+        }
     );
     assert_eq!(poster.calls.len(), 1);
     assert_eq!(poster.calls[0].1["audit_differences"], 7);
