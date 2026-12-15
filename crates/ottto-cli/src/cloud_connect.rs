@@ -440,6 +440,17 @@ fn daemon_failure(error: CliError) -> Failure {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
         }
         CliErrorCode::DaemonUnavailable => return daemon_unavailable_because(&error),
+        CliErrorCode::UnsafeSocketPath => {
+            let mut failure = Failure::new(
+                "unsafe_socket_path",
+                "Ottto refused the local service socket path.",
+                "none",
+            );
+            if let Some(RedactedValue::String(cause)) = error.details.get("cause") {
+                failure.reason = Some(cause.as_str().into());
+            }
+            return failure;
+        }
         CliErrorCode::LocalAuthFailed => "local_auth_failed",
         CliErrorCode::LocalClientNotTrusted => "local_client_not_trusted",
         CliErrorCode::PermissionDenied => "permission_denied",
@@ -1547,9 +1558,25 @@ mod tests {
         assert_eq!(error.message.as_ref(), "Failed.");
     }
 
+    #[test]
+    fn cloud_connect_keeps_unsafe_socket_refusal_non_retryable_and_path_free() {
+        let error = ottto_core::LocalRequestError::UnsafeSocketPath(
+            anyhow::anyhow!("unsafe socket directory").context("/fixture/private/path"),
+        );
+        let failure = daemon_failure(crate::unsafe_socket_path_error(&error, true));
+        assert_eq!(failure.code, "unsafe_socket_path");
+        assert_eq!(exit_code(&failure), 18);
+        assert!(!failure.retryable);
+        assert!(!failure.message.contains("/fixture/private/path"));
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some("socket_path: unsafe socket directory")
+        );
+    }
+
     fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
         Invocation {
-            socket,
+            socket: socket.into(),
             request: LocalControlRequest {
                 request_id: "req_cloud_budget".into(),
                 protocol_version: 0,

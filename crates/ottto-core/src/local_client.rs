@@ -1,6 +1,4 @@
 #[cfg(target_os = "macos")]
-mod daemon_peer;
-#[cfg(target_os = "macos")]
 pub mod darwin_socket_path;
 
 use crate::{OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV};
@@ -8,7 +6,7 @@ use anyhow::{Context, Result};
 use ottto_protocol::{LocalControlRequest, LocalControlResponse};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Read/write bound for ordinary control-socket commands. These reply quickly,
@@ -32,6 +30,8 @@ pub enum LocalRequestError {
     /// connections (not running, wrong socket path). Autostarting it is the
     /// right recovery.
     Connect(anyhow::Error),
+    /// The reserved socket path failed its filesystem checks.
+    UnsafeSocketPath(anyhow::Error),
     /// The connection succeeded but the request/response round-trip failed
     /// (write, read timeout, or parse), at the step named. A read timeout here
     /// means the daemon is alive but busy; kickstarting it would needlessly
@@ -67,10 +67,11 @@ impl LocalRequestError {
         matches!(self, LocalRequestError::Connect(_))
     }
 
-    /// The step that failed: `connect`, `write`, `read` or `parse`.
+    /// The step that failed: `connect`, `socket_path`, `write`, `read` or `parse`.
     pub fn stage(&self) -> &'static str {
         match self {
             LocalRequestError::Connect(_) => "connect",
+            LocalRequestError::UnsafeSocketPath(_) => "socket_path",
             LocalRequestError::Transport(stage, _) => stage.as_str(),
         }
     }
@@ -80,7 +81,9 @@ impl LocalRequestError {
     /// `read: timed out (deadline passed)` or `parse: connection closed before a full response`.
     pub fn cause(&self) -> String {
         let error = match self {
-            LocalRequestError::Connect(error) | LocalRequestError::Transport(_, error) => error,
+            LocalRequestError::Connect(error)
+            | LocalRequestError::UnsafeSocketPath(error)
+            | LocalRequestError::Transport(_, error) => error,
         };
         format!("{}: {}", self.stage(), describe_failure(error))
     }
@@ -88,7 +91,9 @@ impl LocalRequestError {
     /// Unwrap to the underlying error for callers that only need the message.
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
-            LocalRequestError::Connect(error) | LocalRequestError::Transport(_, error) => error,
+            LocalRequestError::Connect(error)
+            | LocalRequestError::UnsafeSocketPath(error)
+            | LocalRequestError::Transport(_, error) => error,
         }
     }
 }
@@ -96,7 +101,9 @@ impl LocalRequestError {
 impl std::fmt::Display for LocalRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LocalRequestError::Connect(error) | LocalRequestError::Transport(_, error) => {
+            LocalRequestError::Connect(error)
+            | LocalRequestError::UnsafeSocketPath(error)
+            | LocalRequestError::Transport(_, error) => {
                 write!(f, "{error:#}")
             }
         }
@@ -189,36 +196,157 @@ fn errno_name(code: i32) -> String {
 impl std::error::Error for LocalRequestError {}
 
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(path) = std::env::var(OTTTO_SOCKET_ENV) {
-        return PathBuf::from(path);
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        return socket_path_for_home(std::path::Path::new(&home));
-    }
-    std::env::temp_dir().join(OTTTO_SERVICE_SOCKET_NAME)
+    LocalSocketPath::resolve(None).path
 }
 
-/// Normal computed socket path, shared by launchd registration and clients.
-pub fn socket_path_for_home(home: &std::path::Path) -> PathBuf {
-    socket_path_for_scope(
-        home,
-        std::env::var_os("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
-            .as_deref()
-            .map(std::path::Path::new),
-    )
-}
-
-pub fn socket_path_for_scope(home: &std::path::Path, state: Option<&std::path::Path>) -> PathBuf {
-    #[cfg(not(target_os = "macos"))]
-    let _ = state;
-    let legacy = home
-        .join("Library/Application Support/Ottto")
-        .join(OTTTO_SERVICE_SOCKET_NAME);
+/// A resolved socket address with the Darwin directory selected for a short default.
+#[derive(Debug, Clone)]
+pub struct LocalSocketPath {
+    path: PathBuf,
     #[cfg(target_os = "macos")]
-    return darwin_socket_path::select(legacy, state);
-    #[cfg(not(target_os = "macos"))]
-    legacy
+    reserved_root: Option<PathBuf>,
+}
+
+impl From<PathBuf> for LocalSocketPath {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            reserved_root: darwin_socket_path::reserved_root(&path),
+            path,
+        }
+    }
+}
+
+impl AsRef<Path> for LocalSocketPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl LocalSocketPath {
+    pub fn resolve(explicit: Option<PathBuf>) -> Self {
+        if let Some(path) =
+            explicit.or_else(|| std::env::var(OTTTO_SOCKET_ENV).ok().map(PathBuf::from))
+        {
+            return path.into();
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return Self::for_home(
+                Path::new(&home),
+                std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+                    .ok()
+                    .as_deref()
+                    .map(Path::new),
+            );
+        }
+        Self::from(std::env::temp_dir().join(OTTTO_SERVICE_SOCKET_NAME))
+    }
+
+    /// Existing launchd jobs pass the old default explicitly. Interpret that
+    /// exact legacy address as a default when it exceeds Darwin's limit.
+    pub fn for_daemon(explicit: Option<PathBuf>) -> Self {
+        #[cfg(target_os = "macos")]
+        if let (Some(path), Ok(home)) = (&explicit, std::env::var("HOME")) {
+            let support = std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR").ok();
+            return Self::daemon_path(
+                Path::new(&home),
+                support.as_deref().map(Path::new),
+                path.clone(),
+            );
+        }
+        Self::resolve(explicit)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn daemon_path(home: &Path, support_dir: Option<&Path>, path: PathBuf) -> Self {
+        if path == legacy_socket_path(home) {
+            return Self::for_home(home, support_dir);
+        }
+        path.into()
+    }
+
+    /// Normal computed socket shared by launchd registration and clients.
+    pub fn for_home(home: &Path, support_dir: Option<&Path>) -> Self {
+        let legacy = legacy_socket_path(home);
+        #[cfg(target_os = "macos")]
+        if let Some((path, root)) = darwin_socket_path::select(&legacy, support_dir) {
+            return Self {
+                path,
+                reserved_root: Some(root),
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = support_dir;
+        Self {
+            path: legacy,
+            #[cfg(target_os = "macos")]
+            reserved_root: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reserved_root(&self) -> Option<&Path> {
+        self.reserved_root.as_deref()
+    }
+
+    pub fn request_with_timeout(
+        &self,
+        request: &LocalControlRequest,
+        timeout: Duration,
+    ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+        #[cfg(unix)]
+        let response = request_with_timeout(self, request, timeout);
+        #[cfg(not(unix))]
+        let response = request_unix_socket_with_timeout(&self.path, request, timeout);
+        response
+    }
+
+    pub fn request_until(
+        &self,
+        request: &LocalControlRequest,
+        deadline: Instant,
+    ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+        #[cfg(unix)]
+        let response = request_until_retrying(self, request, deadline, REFUSED_CONNECT_RETRY);
+        #[cfg(not(unix))]
+        let response = request_unix_socket_until(&self.path, request, deadline);
+        response
+    }
+
+    pub fn probe_until(
+        &self,
+        request: &LocalControlRequest,
+        deadline: Instant,
+    ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+        #[cfg(unix)]
+        let response = request_until_retrying(self, request, deadline, Duration::ZERO);
+        #[cfg(not(unix))]
+        let response = request_unix_socket_until(&self.path, request, deadline);
+        response
+    }
+}
+
+fn legacy_socket_path(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Ottto")
+        .join(OTTTO_SERVICE_SOCKET_NAME)
+}
+
+#[cfg(unix)]
+fn connect_checked(
+    socket: &LocalSocketPath,
+    connect: impl FnOnce(&Path) -> Result<std::os::unix::net::UnixStream>,
+) -> std::result::Result<std::os::unix::net::UnixStream, LocalRequestError> {
+    let path = socket.as_ref();
+    let connect = || {
+        connect(path)
+            .with_context(|| format!("connect socket {}", path.display()))
+            .map_err(LocalRequestError::Connect)
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(root) = socket.reserved_root() {
+        return darwin_socket_path::connect_checked(root, path, connect);
+    }
+    connect()
 }
 
 #[cfg(unix)]
@@ -241,18 +369,19 @@ pub fn request_unix_socket_with_timeout(
     request: &LocalControlRequest,
     timeout: Duration,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
+    LocalSocketPath::from(path.to_path_buf()).request_with_timeout(request, timeout)
+}
+
+#[cfg(unix)]
+fn request_with_timeout(
+    socket: &LocalSocketPath,
+    request: &LocalControlRequest,
+    timeout: Duration,
+) -> std::result::Result<LocalControlResponse, LocalRequestError> {
     use std::os::unix::net::UnixStream;
 
-    // A failure to connect means the daemon is not accepting connections; an
-    // autostart is the right recovery for it.
-    let mut stream = UnixStream::connect(path)
-        .with_context(|| format!("connect socket {}", path.display()))
-        .map_err(LocalRequestError::Connect)?;
-    #[cfg(target_os = "macos")]
-    darwin_socket_path::check(path, false)
-        .and_then(|()| daemon_peer::verify(&stream))
-        .context("verify daemon identity before writing request")
-        .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
+    let path = socket.as_ref();
+    let mut stream = connect_checked(socket, |path| UnixStream::connect(path).map_err(Into::into))?;
 
     // Once connected, every remaining step (timeout setup, write, read, parse)
     // is a transport failure: the daemon is alive, so a read timeout means it is
@@ -305,7 +434,7 @@ pub fn request_unix_socket_until(
     request: &LocalControlRequest,
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
-    request_unix_socket_until_retrying(path, request, deadline, REFUSED_CONNECT_RETRY)
+    LocalSocketPath::from(path.to_path_buf()).request_until(request, deadline)
 }
 
 /// [`request_unix_socket_until`] with no retry of a refused connect, for callers that already
@@ -316,28 +445,21 @@ pub fn request_unix_socket_until_once(
     request: &LocalControlRequest,
     deadline: Instant,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
-    request_unix_socket_until_retrying(path, request, deadline, Duration::ZERO)
+    LocalSocketPath::from(path.to_path_buf()).probe_until(request, deadline)
 }
 
 #[cfg(unix)]
-fn request_unix_socket_until_retrying(
-    path: &std::path::Path,
+fn request_until_retrying(
+    socket: &LocalSocketPath,
     request: &LocalControlRequest,
     deadline: Instant,
     refused_retry: Duration,
 ) -> std::result::Result<LocalControlResponse, LocalRequestError> {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
 
-    let mut stream: UnixStream = connect_until_accepting(path, deadline, refused_retry)
-        .with_context(|| format!("connect socket {}", path.display()))
-        .map_err(LocalRequestError::Connect)?;
-    #[cfg(target_os = "macos")]
-    darwin_socket_path::check(path, false)
-        .and_then(|()| daemon_peer::verify(&stream))
-        .context("verify daemon identity before writing request")
-        .map_err(|error| LocalRequestError::Transport(LocalRequestStage::Write, error))?;
+    let path = socket.as_ref();
+    let mut stream = connect_until_accepting(socket, deadline, refused_retry)?;
     let retryable = |kind: ErrorKind| {
         matches!(
             kind,
@@ -423,23 +545,23 @@ const REFUSED_CONNECT_RETRY: Duration = Duration::from_secs(3);
 /// the window has closed.
 #[cfg(unix)]
 fn connect_until_accepting(
-    path: &std::path::Path,
+    socket: &LocalSocketPath,
     deadline: Instant,
     refused_retry: Duration,
-) -> Result<std::os::unix::net::UnixStream> {
+) -> std::result::Result<std::os::unix::net::UnixStream, LocalRequestError> {
     use std::os::unix::fs::FileTypeExt;
 
+    let path = socket.as_ref();
     let give_up = deadline.min(Instant::now() + refused_retry);
     loop {
-        let error = match connect_until(path, deadline) {
+        let error = match connect_checked(socket, |path| connect_until(path, deadline)) {
             Ok(stream) => return Ok(stream),
             Err(error) => error,
         };
         let left = give_up.saturating_duration_since(Instant::now());
-        let refused = error
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<io::Error>())
-            .any(|cause| cause.raw_os_error() == Some(libc::ECONNREFUSED));
+        let refused = matches!(&error, LocalRequestError::Connect(cause)
+            if cause.chain().filter_map(|error| error.downcast_ref::<io::Error>())
+                .any(|error| error.raw_os_error() == Some(libc::ECONNREFUSED)));
         if left.is_zero()
             || !refused
             || !std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
@@ -709,7 +831,7 @@ mod tests {
     use super::*;
     use ottto_protocol::{LocalClientKind, LocalControlCommand, LOCAL_CONTROL_PROTOCOL_VERSION};
 
-    fn status_request() -> LocalControlRequest {
+    pub(super) fn status_request() -> LocalControlRequest {
         LocalControlRequest {
             request_id: "req_local_client_status".to_string(),
             protocol_version: LOCAL_CONTROL_PROTOCOL_VERSION,

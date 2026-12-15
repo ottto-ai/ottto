@@ -48,8 +48,8 @@ enum Command {
         json: bool,
     },
     Serve {
-        #[arg(long, required = !cfg!(target_os = "macos"))]
-        socket: Option<PathBuf>,
+        #[arg(long)]
+        socket: PathBuf,
         #[arg(long)]
         once: bool,
     },
@@ -300,7 +300,7 @@ fn main() -> Result<()> {
         Command::Serve { socket, once } => {
             #[cfg(unix)]
             {
-                let socket = socket.unwrap_or_else(ottto_core::default_socket_path);
+                let socket = ottto_core::local_client::LocalSocketPath::for_daemon(Some(socket));
                 // One Ottto per Mac and the app wins: a Homebrew copy steps
                 // aside before it touches any Ottto state.
                 if !once {
@@ -342,11 +342,11 @@ fn main() -> Result<()> {
                 if !once {
                     start_builtin_relays(&daemon);
                 }
-                if once {
-                    ottto_service::unix_socket::serve_unix_socket_once(&socket, daemon)?;
-                } else {
-                    ottto_service::unix_socket::serve_unix_socket(&socket, daemon)?;
-                }
+                ottto_service::unix_socket::serve_resolved_socket(
+                    &socket,
+                    daemon,
+                    once.then_some(1),
+                )?;
             }
             #[cfg(not(unix))]
             {
@@ -383,28 +383,29 @@ fn main() -> Result<()> {
             start_builtin_relays(&daemon);
             #[cfg(all(target_os = "macos", unix))]
             {
-                let socket = socket.unwrap_or_else(ottto_core::default_socket_path);
+                let socket = ottto_core::local_client::LocalSocketPath::for_daemon(socket);
                 let socket_daemon = daemon.clone();
                 let socket_for_thread = socket.clone();
                 std::thread::spawn(move || loop {
-                    match ottto_service::unix_socket::serve_unix_socket(
+                    match ottto_service::unix_socket::serve_resolved_socket(
                         &socket_for_thread,
                         socket_daemon.clone(),
+                        None,
                     ) {
                         Ok(()) => eprintln!(
                             "debug socket listener {} exited; restarting",
-                            socket_for_thread.display()
+                            socket_for_thread.as_ref().display()
                         ),
                         Err(error) => eprintln!(
                             "debug socket listener {} stopped: {error}; restarting",
-                            socket_for_thread.display()
+                            socket_for_thread.as_ref().display()
                         ),
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 });
                 eprintln!(
                     "serving XPC Mach service {mach_service} with debug socket {}",
-                    socket.display()
+                    socket.as_ref().display()
                 );
             }
 

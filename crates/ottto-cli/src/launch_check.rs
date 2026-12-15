@@ -1,10 +1,10 @@
 //! Terminal-only one-time handoff. This path never constructs a normal CLI
 //! invocation, creates a control token, initializes state or starts a daemon.
+use ottto_core::{local_client::LocalSocketPath, LocalRequestError};
 use ottto_protocol::{
     CliErrorCode, LocalClientKind, LocalControlCommand, LocalControlRequest, LocalControlResponse,
     SecretString, SessionLaunchConsumeResultV1, SessionLaunchStateV1,
 };
-use std::path::PathBuf;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -30,7 +30,7 @@ fn request(command: LocalControlCommand, token: &str) -> LocalControlRequest {
     }
 }
 
-pub(crate) fn run(args: &Args, socket: PathBuf, token: Option<&str>) -> i32 {
+pub(crate) fn run(args: &Args, socket: LocalSocketPath, token: Option<&str>) -> i32 {
     let token = match token
         .map(str::to_owned)
         .map(Ok)
@@ -47,15 +47,15 @@ pub(crate) fn run(args: &Args, socket: PathBuf, token: Option<&str>) -> i32 {
         launch_id: args.launch_id.clone(),
         secret: args.secret.clone(),
     };
-    let response = match ottto_core::request_unix_socket_with_timeout(
-        &socket,
+    let response = match socket.request_with_timeout(
         &request(command, &token),
         std::time::Duration::from_secs(10),
     ) {
         Ok(response) => response,
-        Err(_) => {
-            eprintln!("Ottto daemon is unavailable for session launch.");
-            return CliErrorCode::DaemonUnavailable.exit_code();
+        Err(error) => {
+            let (code, message) = socket_failure(&error);
+            eprintln!("{message}");
+            return code.exit_code();
         }
     };
     execute(
@@ -68,12 +68,22 @@ pub(crate) fn run(args: &Args, socket: PathBuf, token: Option<&str>) -> i32 {
                 attempt_id: attempt,
                 reason,
             };
-            let _ = ottto_core::request_unix_socket_with_timeout(
-                &socket,
-                &request(command, &token),
-                std::time::Duration::from_secs(3),
-            );
+            let _ = socket
+                .request_with_timeout(&request(command, &token), std::time::Duration::from_secs(3));
         },
+    )
+}
+
+fn socket_failure(error: &LocalRequestError) -> (CliErrorCode, &'static str) {
+    if matches!(error, LocalRequestError::UnsafeSocketPath(_)) {
+        return (
+            CliErrorCode::UnsafeSocketPath,
+            "Ottto refused the local service socket path for session launch.",
+        );
+    }
+    (
+        CliErrorCode::DaemonUnavailable,
+        "Ottto daemon is unavailable for session launch.",
     )
 }
 
@@ -166,7 +176,11 @@ mod tests {
             std::env::temp_dir().join(format!("missing-launch-socket-{}", std::process::id()));
         assert!(!missing.exists());
         assert_eq!(
-            run(&args, missing.join("socket"), Some("synthetic-control")),
+            run(
+                &args,
+                missing.join("socket").into(),
+                Some("synthetic-control")
+            ),
             10
         );
         assert!(!missing.exists());
@@ -182,6 +196,14 @@ mod tests {
         assert_eq!(request.client_kind, Some(LocalClientKind::Cli));
         assert!(!format!("{request:?}").contains("synthetic-secret"));
     }
+    #[test]
+    fn unsafe_path_has_a_distinct_session_launch_refusal() {
+        let error = LocalRequestError::UnsafeSocketPath(anyhow::anyhow!("unsafe directory"));
+        let (code, message) = socket_failure(&error);
+        assert_eq!(code, CliErrorCode::UnsafeSocketPath);
+        assert!(message.contains("refused the local service socket path"));
+    }
+
     #[test]
     fn unknown_state_never_executes_and_failure_reports_exact_attempt() {
         let response = |payload| LocalControlResponse {

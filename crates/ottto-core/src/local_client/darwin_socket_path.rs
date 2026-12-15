@@ -1,12 +1,21 @@
-//! Darwin's sockaddr_un has 104 bytes including the terminating NUL.
-//! Only oversized implicit defaults use the user directory supplied by Darwin.
+//! Select and validate the per-user fallback for an oversized Darwin socket address.
+
+mod listener;
+
+use super::LocalRequestError;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
-use std::fs;
+use std::fs::{self, Metadata};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+
+pub use listener::bind_reserved;
+
+const RESERVED: &str = "net.ottto";
 
 fn user_directory() -> Option<PathBuf> {
     let mut bytes = [0u8; libc::PATH_MAX as usize];
@@ -31,132 +40,162 @@ fn fits(final_path: &Path) -> bool {
     let Some(parent) = final_path.parent() else {
         return false;
     };
-    // The listener first binds a sibling in a private .s<8 hex digits>/s.
+    // Legacy listeners bind a sibling in a private .s<8 hex digits>/s.
     final_path.as_os_str().as_bytes().len() <= 103
         && parent.join(".s00000000/s").as_os_str().as_bytes().len() <= 103
 }
 
-pub(super) fn select(legacy: PathBuf, state: Option<&Path>) -> PathBuf {
-    if fits(&legacy) {
-        return legacy;
+/// Use the same absolute spelling for a support override in the CLI and in
+/// launchd. Keep parent components so traversal across symlinks stays literal.
+pub fn normalize_support_dir(path: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(path)?.components().collect())
+}
+
+pub(super) fn select(legacy: &Path, state: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    if fits(legacy) {
+        return None;
     }
-    let Some(root) = user_directory() else {
-        return legacy;
-    };
+    let root = user_directory()?;
     let scope = state
         .filter(|s| !s.as_os_str().is_empty())
-        .unwrap_or_else(|| legacy.parent().expect("home socket has parent"));
+        .or_else(|| legacy.parent())?;
+    let scope = normalize_support_dir(scope).ok()?;
     let digest = Sha256::digest(scope.as_os_str().as_bytes());
     let name = format!(
         "s-{:016x}",
         u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix"))
     );
-    let short = root.join("net.ottto").join(name);
-    if fits(&short) {
-        short
-    } else {
-        legacy
-    }
+    let short = root.join(RESERVED).join(name);
+    fits(&short).then_some((short, root))
 }
 
-pub fn reserved_parent(path: &Path) -> bool {
-    path.parent().is_some_and(|dir| {
-        dir.ends_with("net.ottto")
-            && user_directory().is_some_and(|root| dir == root.join("net.ottto"))
-    })
-}
-
-/// Check reserved directory ownership before connecting or creating a listener.
-/// Clients never create directories. Missing sockets use normal launch readiness.
-pub fn check(path: &Path, server: bool) -> Result<()> {
-    let Some(dir) = path.parent().filter(|d| d.ends_with("net.ottto")) else {
-        return Ok(());
-    };
-    let Some(root) = user_directory() else {
-        return Ok(());
-    };
-    if dir != root.join("net.ottto") {
-        return Ok(());
-    }
-    check_reserved(&root, dir, path, server)
-}
-
-fn check_reserved(root: &Path, dir: &Path, path: &Path, server: bool) -> Result<()> {
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let root_stat = fs::symlink_metadata(root)?;
-    ensure!(
-        root_stat.is_dir() && root_stat.uid() == uid && root_stat.mode() & 0o022 == 0,
-        "unsafe Darwin user directory for local service"
-    );
-    if server {
-        match fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.into()),
+/// Explicit aliases of the Darwin parent get the same checks as computed paths.
+pub(super) fn reserved_root(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let root = user_directory()?;
+    if parent.ends_with(RESERVED) {
+        let spelled_root = parent.parent()?;
+        let same = spelled_root == root
+            || darwin_var_alias(spelled_root, &root)
+            || fs::metadata(spelled_root)
+                .ok()
+                .zip(fs::metadata(&root).ok())
+                .is_some_and(|(spelled, root)| identity(&spelled) == identity(&root));
+        if same {
+            return Some(root);
         }
     }
-    let dir_stat = fs::symlink_metadata(dir).context("check local service socket directory")?;
-    ensure!(
-        dir_stat.is_dir() && dir_stat.uid() == uid && dir_stat.mode() & 0o777 == 0o700,
-        "unsafe local service socket directory"
-    );
-    match fs::symlink_metadata(path) {
-        Ok(m) => ensure!(
-            m.file_type().is_socket() && m.uid() == uid && m.mode() & 0o077 == 0,
-            "unsafe local service socket entry"
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+    let canonical_root = fs::canonicalize(&root).ok()?;
+    (fs::canonicalize(parent).ok()? == canonical_root.join(RESERVED)).then_some(root)
+}
+
+fn darwin_var_alias(first: &Path, second: &Path) -> bool {
+    fn alias(private: &Path, public: &Path) -> bool {
+        private.starts_with("/private/var")
+            && public.starts_with("/var")
+            && private.strip_prefix("/private").ok() == public.strip_prefix("/").ok()
     }
+    alias(first, second) || alias(second, first)
+}
+
+fn uid() -> u32 {
+    // SAFETY: geteuid takes no arguments.
+    unsafe { libc::geteuid() }
+}
+
+type Identity = (u64, u64);
+
+fn identity(metadata: &Metadata) -> Identity {
+    (metadata.dev(), metadata.ino())
+}
+
+fn check_root(metadata: &Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_dir() && metadata.uid() == uid() && metadata.mode() & 0o022 == 0,
+        "unsafe Darwin user directory for local service"
+    );
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+fn check_directory(metadata: &Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_dir() && metadata.uid() == uid() && metadata.mode() & 0o7777 == 0o700,
+        "unsafe local service socket directory"
+    );
+    Ok(())
+}
 
-    #[test]
-    fn byte_boundary_and_namespace_match_companion() {
-        let p = |length: usize| {
-            PathBuf::from("/")
-                .join("a".repeat(length - 20))
-                .join("ottto-service.sock")
-        };
-        assert_eq!(p(103).as_os_str().len(), 103);
-        assert_eq!(select(p(103), None), p(103));
-        let state = Path::new("/Users/example/Library/Application Support/Ottto");
-        let selected = select(p(104), Some(state));
-        assert!(fits(&selected));
-        assert!(selected.ends_with("net.ottto/s-ba431c96cd2afe88"));
-        assert_ne!(select(p(104), Some(Path::new("/another/state"))), selected);
-        let unicode = PathBuf::from("/")
-            .join("é".repeat(43))
-            .join("ottto-service.sock");
-        assert!(unicode.as_os_str().len() > 103);
-        assert_eq!(select(unicode, Some(state)), selected);
-    }
-
-    #[test]
-    fn private_directory_rejects_links_and_broad_modes_before_touching_entries() {
-        let root = std::env::temp_dir().join(format!(
-            "ottto-short-socket-{:016x}",
-            getrandom::u64().unwrap()
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let dir = root.as_path().join("net.ottto");
-        let entry = dir.join("s-fixture");
-        symlink(root.as_path(), &dir).unwrap();
-        assert!(check_reserved(root.as_path(), &dir, &entry, true).is_err());
-        fs::remove_file(&dir).unwrap();
-        check_reserved(root.as_path(), &dir, &entry, true).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(check_reserved(root.as_path(), &dir, &entry, true).is_err());
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        symlink(root.as_path(), &entry).unwrap();
-        assert!(check_reserved(root.as_path(), &dir, &entry, true).is_err());
-        assert!(fs::symlink_metadata(entry).unwrap().is_symlink());
-        fs::remove_dir_all(root).unwrap();
+fn metadata_if_present(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
+
+fn check_spelling(root: &Metadata, path: &Path) -> Result<()> {
+    let spelled = path
+        .parent()
+        .and_then(Path::parent)
+        .context("local service socket path has no Darwin user directory")?;
+    ensure!(
+        identity(root) == identity(&fs::metadata(spelled)?),
+        "local service socket path left its Darwin user directory"
+    );
+    Ok(())
+}
+
+// A missing directory or entry is ordinary startup. Dangling symlinks and
+// entries that cannot be inspected are path refusals, even before connect.
+fn snapshot(root: &Path, path: &Path) -> Result<Option<(Identity, Identity, Identity)>> {
+    let root = fs::symlink_metadata(root).context("inspect Darwin user directory")?;
+    check_root(&root)?;
+    check_spelling(&root, path)?;
+    let dir = path
+        .parent()
+        .context("local service socket has no parent")?;
+    let Some(directory) =
+        metadata_if_present(dir).context("inspect local service socket directory")?
+    else {
+        return Ok(None);
+    };
+    check_directory(&directory)?;
+    let Some(entry) = metadata_if_present(path).context("inspect local service socket entry")?
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        entry.file_type().is_socket() && entry.uid() == uid() && entry.mode() & 0o7777 == 0o600,
+        "unsafe local service socket entry"
+    );
+    Ok(Some((
+        identity(&root),
+        identity(&directory),
+        identity(&entry),
+    )))
+}
+
+pub(super) fn connect_checked(
+    root: &Path,
+    path: &Path,
+    connect: impl FnOnce() -> std::result::Result<UnixStream, LocalRequestError>,
+) -> std::result::Result<UnixStream, LocalRequestError> {
+    let checked = || snapshot(root, path).map_err(LocalRequestError::UnsafeSocketPath);
+    let Some(before) = checked()? else {
+        return Err(LocalRequestError::Connect(
+            anyhow::Error::new(io::Error::from_raw_os_error(libc::ENOENT))
+                .context(format!("connect socket {}", path.display())),
+        ));
+    };
+    let stream = connect();
+    let after = checked()?;
+    if stream.is_ok() && after != Some(before) {
+        return Err(LocalRequestError::UnsafeSocketPath(anyhow::anyhow!(
+            "local service socket path changed while connecting"
+        )));
+    }
+    stream
+}
+
+#[cfg(test)]
+mod tests;

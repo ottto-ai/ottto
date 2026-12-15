@@ -1181,6 +1181,16 @@ Public updates and backend-token commands use their own handler paths. Identity
 commands keep their handler-side authorization and invalidate pending launch
 handoffs before mutation.
 
+On macOS the default Unix socket uses the legacy support-directory address
+when it fits. For oversized defaults, the CLI and daemon use a short name
+derived from the effective support directory under Darwin's per-user
+`net.ottto` directory. The listener publishes a mode-0600 socket through a
+held, mode-0700 directory. Clients check that directory and its entry before
+connecting and require the same filesystem identities before writing.
+Missing entries use ordinary startup handling. Unsafe permissions, links
+and paths that change during connect produce a non-retryable socket-path
+refusal. An explicit shell socket override stays local to the invocation.
+
 ## Cloud connect signer channel
 
 `control/cloud_connect` is the service side of connecting a cloud account from this Mac. The
