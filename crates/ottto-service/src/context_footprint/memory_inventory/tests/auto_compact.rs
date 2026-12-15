@@ -157,7 +157,7 @@ fn each_folder_sends_its_own_auto_compact_settings() {
         let scopes: Vec<ClaudeSettingsScope<'_>> = chain
             .iter()
             .map(|(label, path)| ClaudeSettingsScope {
-                label: *label,
+                label,
                 path: path.as_path(),
             })
             .collect();
