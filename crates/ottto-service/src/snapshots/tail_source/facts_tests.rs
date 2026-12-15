@@ -219,17 +219,19 @@ fn opening_settings_v2_carries_the_mcp_schema_count() {
     assert_eq!(v3[..2], [3, 3], "kind 3, version 3");
     assert_eq!(v2[2..v1.len()], v1[2..], "v2 appends the count to v1");
     assert_eq!(v3[2..v2.len()], v2[2..], "v3 appends the media count to v2");
-    for (staged, native, name, blocks) in [
-        (tail, native, "mcp.jsonl", 0),
-        (media, media_native, "media.jsonl", 2),
-    ] {
-        let key = staged.key_for_test().to_owned();
-        assert!(staged.publish(&native), "{name}");
-        route.save(false);
-        let (Load::Reused(taken, _), records) = loaded(&route, &route.dir.join(name), &key) else {
+    let keys = [
+        (tail.key_for_test().to_owned(), "mcp.jsonl", 0),
+        (media.key_for_test().to_owned(), "media.jsonl", 2),
+    ];
+    assert!(tail.publish(&native));
+    assert!(media.publish(&media_native));
+    route.save(false);
+    for (key, name, blocks) in keys {
+        let (load, records) = loaded(&route, &route.dir.join(name), &key);
+        assert_eq!(counted(&records), ("hit".into(), vec![]), "{name}");
+        let Load::Reused(taken, _) = load else {
             panic!("{name}: the committed head is reused");
         };
-        assert_eq!(counted(&records), ("hit".into(), vec![]), "{name}");
         let (acc, _, _) = taken.state.finish_view();
         assert_eq!(acc.session_start.mcp_schemas_for_test(), Some(0), "{name}");
         assert_eq!(
