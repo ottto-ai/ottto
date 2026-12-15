@@ -76,16 +76,76 @@ fn codex_otel_preview_redacts_endpoints_inside_arrays_of_tables() {
         "[[otel.exporter]] # {}\n[otel.exporter.\"otlp-http\"]",
         "x".repeat(240)
     );
+    let long_path = format!(
+        "[[otel.{}exporter]]\n[otel.exporter.\"otlp-http\"]",
+        " ".repeat(240)
+    );
     for headers in [
         "[[otel.exporter.\"otlp-http\"]]",
         "[[otel.exporter]]\n[otel.exporter.\"otlp-http\"]",
         "[[otel.\"export\\u0065r\"]]\n[profile]\n[otel.exporter.\"otlp-http\"]",
         padded.as_str(),
+        long_path.as_str(),
     ] {
         let body = format!("{headers}\nendpoint = \"{endpoint}\"\n");
         assert_eq!(
             codex_preview(&body).last().unwrap(),
             "endpoint = …redacted…"
+        );
+    }
+}
+
+#[test]
+fn codex_otel_preview_honors_bom_prefixed_table_scope() {
+    let array = concat!(
+        "\u{feff} \t[[otel.exporter]]\r\n",
+        "\t[otel.exporter.\"otlp-http\"]\r\n",
+        " \tendpoint = \"https://collector.example:4318/v1\"\r\n",
+    );
+    assert_eq!(
+        codex_preview(array),
+        vec![
+            "[[otel.exporter]]",
+            "[otel.exporter.\"otlp-http\"]",
+            "endpoint = …redacted…",
+        ]
+    );
+
+    let ordinary = concat!(
+        "\u{feff}[profiles.work]\n",
+        "otel . \"exporter_otlp_endpoint\" = \"https://collector.example:4318/v1\"\n",
+        "[otel]\n",
+        "log_user_prompt = true\n",
+        "exporter . 'otlp-http' . protocol = 'binary'\n",
+    );
+    assert_eq!(
+        codex_preview(ordinary),
+        vec![
+            "[otel]",
+            "log_user_prompt = true",
+            "exporter.'otlp-http'.protocol = 'binary'"
+        ]
+    );
+}
+
+#[test]
+fn codex_otel_preview_masks_assignments_the_parser_rejects() {
+    let endpoint = "https://collector.example:4318/v1";
+    for declaration in [
+        // An explicit header cannot reopen a table created by a dotted key.
+        "otel.exporter.\"otlp-http\".protocol = \"binary\"",
+        // A quoted key with a dot is distinct, but its unescaped and escaped
+        // spellings denote the same key.
+        "\"a.b\" = 1\n\"a\\u002eb\" = 2",
+        // A header cannot extend a closed inline table.
+        "otel.exporter = { otlp-http = { protocol = \"binary\" } }",
+    ] {
+        let body =
+            format!("{declaration}\n[otel.exporter.\"otlp-http\"]\nendpoint = \"{endpoint}\"\n");
+        assert_eq!(
+            codex_preview(&body).last().map(String::as_str),
+            Some("endpoint = …redacted…"),
+            "{declaration}"
         );
     }
 }
@@ -177,9 +237,9 @@ fn codex_otel_preview_masks_multiline_values_whole() {
     let lines = codex_preview(&format!(
         concat!(
             "[otel.exporter.\"otlp-grpc\"]\n",
-            "headers = {{\n",
-            "  \"x-honeycomb-team\" = \"{secret}\",\n",
-            "}}\n",
+            "headers = [\n",
+            "  {{ \"x-honeycomb-team\" = \"{secret}\" }},\n",
+            "]\n",
             "note = '\"\"\"' # \"\"\"\n",
             "description = \"\"\"\n",
             "protocol = \"{secret}\"\n",
@@ -483,7 +543,7 @@ fn codex_fence_shows_only_ottto_lines_in_full() {
             "otel.environment = \"prod\"\n",
             "otel.exporter.\"otlp-http\" = {{ endpoint = \"https://api.vendor.example/v1/logs\", headers = {{ \"x-vendor-team\" = \"{secret}\" }} }}\n",
             "otel.metrics_exporter.\"otlp-http\" = {{ endpoint = \"http://127.0.0.1:4319/v1/metrics\", protocol = \"binary\", headers = {{ \"X-Ottto-Local-Relay\" = \"{secret}\" }} }}\n",
-            "[otel.exporter.\"otlp-http\".headers]\n",
+            "[otel.exporter.\"otlp-grpc\".headers]\n",
             "\"x-team\" = \"{secret}\"\n",
             "# old key {secret}\n",
             "[otel.trace_exporter.\"otlp-http\"]\n",
@@ -503,7 +563,7 @@ fn codex_fence_shows_only_ottto_lines_in_full() {
             "otel.environment = \"prod\"",
             "otel.exporter.\"otlp-http\" = …redacted…",
             "otel.metrics_exporter.\"otlp-http\" = …redacted…",
-            "[otel.exporter.\"otlp-http\".headers]",
+            "[otel.exporter.\"otlp-grpc\".headers]",
             "\"…redacted…\" = …redacted…",
             "[otel.trace_exporter.\"otlp-http\"]",
             "endpoint = …redacted…",
@@ -634,14 +694,14 @@ fn codex_fence_needs_a_real_closing_marker() {
 #[test]
 fn codex_fence_ignores_quoted_markers_when_a_real_pair_exists() {
     let body = concat!(
-        "# ottto:start\n",
+        "\u{feff}# ottto:start\n",
         "note = '''\n",
         "# ottto:start\n",
         "# ottto:end\n",
         "'''\n",
         "otel.log_user_prompt = false\n",
         "# ottto:end\n",
-        "[otel]\n",
+        "[profile]\n",
         "log_user_prompt = true\n",
     );
     assert_eq!(
