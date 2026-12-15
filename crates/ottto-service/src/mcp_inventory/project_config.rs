@@ -4,6 +4,7 @@
 //! is read. A workspace-selected Claude account file has its own byte cap.
 //! Each harvest cycle logs the refused reads by reason without path or content.
 
+use super::{claude_project_settings, get_disabled_servers};
 use crate::snapshots::{
     parse_claude_settings_bytes, read_bounded_settings_file, ClaudeSettingsDocument,
     SettingsFileRefusal,
@@ -51,6 +52,27 @@ pub(super) fn read(path: &Path) -> ClaudeSettingsDocument {
         Err(true) => ClaudeSettingsDocument::Failed,
         Err(false) => ClaudeSettingsDocument::Missing,
     }
+}
+
+/// A known disable applies across projects. A refused settings file may
+/// contain another veto, so discovery defers probes when any file is refused.
+pub(super) fn cross_project_disables(claude_json: Option<&Value>) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut unknown = false;
+    let projects = claude_json
+        .and_then(|root| root.get("projects"))
+        .and_then(Value::as_object);
+    for (dir, config) in projects.into_iter().flatten() {
+        names.extend(get_disabled_servers(config));
+        for settings in claude_project_settings(Path::new(dir)) {
+            match read(&settings) {
+                ClaudeSettingsDocument::Parsed(value) => names.extend(get_disabled_servers(&value)),
+                ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => {}
+                ClaudeSettingsDocument::Failed => unknown = true,
+            }
+        }
+    }
+    (names, unknown)
 }
 
 /// The text of a plugin's MCP file; empty when absent, refused or not UTF-8,

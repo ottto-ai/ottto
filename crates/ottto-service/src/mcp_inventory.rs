@@ -411,24 +411,14 @@ impl LoadingPolicy {
                 // settings, which override the user's. A user-scope server
                 // keeps the user settings: the inventory cannot tell which
                 // project a session runs in.
-                let project = server
+                let project_env = server
                     .config_dir
                     .as_deref()
-                    .filter(|dir| *dir != home.as_path());
-                let project_env = match project {
-                    Some(dir) => match claude_loading_env(home, Some(dir)) {
-                        Some(env) => Some(env),
-                        None => {
-                            return LoadingDecision {
-                                mode: "unknown",
-                                basis: "",
-                                inferred: true,
-                            };
-                        }
-                    },
-                    None => None,
+                    .filter(|dir| *dir != home.as_path())
+                    .map(|dir| claude_loading_env(home, Some(dir)));
+                let Some(effective) = project_env.as_ref().map_or(Some(env), Option::as_ref) else {
+                    return LoadingDecision::client_default("unknown", "");
                 };
-                let effective = project_env.as_ref().unwrap_or(env);
                 let decision =
                     claude_loading_decision(effective, server.always_load, version.as_deref());
                 // The inventory carries one auto threshold (the user's). A
@@ -1046,31 +1036,13 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
             }
         }
     }
-    let mut disable_list_unknown = false;
-    if let Some(root) = claude_json.as_ref() {
-        if let Some(projects) = root.get("projects").and_then(Value::as_object) {
-            for (project_dir, project_cfg) in projects {
-                // No cwd here: a server off in any project is treated as off.
-                disabled_names.extend(get_disabled_servers(project_cfg));
-                for settings in claude_project_settings(Path::new(project_dir)) {
-                    match project_config::read(&settings) {
-                        ClaudeSettingsDocument::Parsed(value) => {
-                            disabled_names.extend(get_disabled_servers(&value));
-                        }
-                        ClaudeSettingsDocument::Failed => {
-                            disable_list_unknown = true;
-                        }
-                        ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => {}
-                    }
-                }
-            }
-        }
-    }
+    let (project_disabled, disable_list_unknown) =
+        project_config::cross_project_disables(claude_json.as_ref());
 
     // Carry the disabled state rather than dropping the server: a server the
     // user can re-enable is information worth reporting. The backend excludes
     // disabled servers from server_count / tool_count / grand_total_tokens.
-    for name in disabled_names {
+    for name in disabled_names.into_iter().chain(project_disabled) {
         // `/mcp` names a plugin server `plugin:<plugin>:<server>`; its row here is
         // `plugin_<plugin>_<server>`.
         let name = match name.strip_prefix("plugin:") {
