@@ -179,6 +179,17 @@ fn opening_and_followups_require_independent_proof() {
     for ordinal in 1..=2 {
         run(&db, "tool", "codex", ordinal, 1, agent());
     }
+    run(
+        &db,
+        "manual",
+        claude,
+        8,
+        1,
+        json!({"createdBy":"user","creationSource":"web","notification":{"source":{"kind":"system"}}}),
+    );
+    run(&db, "attempt", claude, 2, 1, schedule.clone());
+    db.execute_batch(r#"INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pending','claudeAgent','{"firstRunOrdinal":2}');
+        INSERT INTO orchestration_v2_projection_run_attempts VALUES ('pending','attempt-2','pending','{"nativeThreadId":"attempt"}')"#).unwrap();
     run(&db, "fresh", claude, 5, 5, schedule.clone());
     run(&db, "adopted", claude, 2, 1, schedule.clone());
     run(&db, "refused", claude, 1, 1, schedule.clone());
@@ -204,6 +215,10 @@ fn opening_and_followups_require_independent_proof() {
     let map = query(&db).unwrap();
     let get = |source, id: &str| json!(root(source, id).t3_dispatch(Path::new(id), Some(&map)));
     use SnapshotSource::{ClaudeCode, Codex};
+    assert_eq!(
+        get(ClaudeCode, "attempt"),
+        json!({"app":"t3_code","version":1,"followup_senders":[]})
+    );
     let mixed = get(ClaudeCode, "mixed");
     assert_eq!(
         mixed,

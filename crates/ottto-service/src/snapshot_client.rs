@@ -798,10 +798,8 @@ pub struct ActivityHintResponse {
     /// body; missing/null/unknown sends no memory inventory.
     #[serde(default)]
     pub agent_memory_inventory_contract: Option<String>,
-    /// Exact `scheduled_task_inventory.v1` once the receiver takes the
-    /// Claude desktop scheduled task list. Set only by `decode_activity_hint`,
-    /// tolerantly: missing, malformed or unknown sends no list. Never
-    /// serialized, so a stored hint's bytes do not change.
+    /// Only exact `scheduled_task_inventory.v1` enables the Claude desktop
+    /// task list. Decoded tolerantly and omitted from stored hints.
     #[serde(skip)]
     pub scheduled_task_inventory_contract: Option<String>,
     #[serde(default)]
@@ -890,18 +888,11 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     {
         hint.claude_otel_only_sessions_contract = None;
     }
-    hint.workspace_labels_explicit = value
-        .get("workspace_labels_enabled")
-        .and_then(Value::as_bool);
-    hint.codex_cloud_tasks_enabled = value
-        .get("codex_cloud_tasks_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool);
+    hint.workspace_labels_explicit = flag("workspace_labels_enabled");
+    hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
-    hint.host_dispatch_supported = value
-        .get("host_dispatch_supported")
-        .and_then(Value::as_bool)
-        == Some(true);
+    hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
     Ok(hint)
 }

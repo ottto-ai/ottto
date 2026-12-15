@@ -1,8 +1,8 @@
 //! T3 Code's sender evidence. Only closed sender classes leave this reader.
 //! The map is attached after file selection and never participates in a Tail.
-use super::codex::sqlite_read::CodexSqliteRead;
 use crate::agent_configs::t3_userdata_dir;
 use crate::snapshot_client::ActivityHintResponse;
+use crate::snapshots::codex_sqlite_read::CodexSqliteRead;
 use crate::snapshots::{
     claude_subagent_identity, sampled_scan::SharedCache, OwnedSourceScan, PerSource,
     SnapshotAccumulator, SnapshotSource,
@@ -102,14 +102,14 @@ impl OwnedSourceScan {
         hint: &ActivityHintResponse,
     ) -> Self {
         if !self.walk_idle && hint.session_attribution_enabled && hint.host_dispatch_supported {
-            match self.source {
-                SnapshotSource::ClaudeCode => {
-                    self.claude_title_metadata.t3_dispatch = cache.t3_dispatch(home)
-                }
-                SnapshotSource::Codex => {
-                    self.codex_title_metadata.t3_dispatch = cache.t3_dispatch(home)
-                }
-                SnapshotSource::Pi => {}
+            let target = match self.source {
+                SnapshotSource::ClaudeCode => &mut self.claude_title_metadata.t3_dispatch,
+                SnapshotSource::Codex => &mut self.codex_title_metadata.t3_dispatch,
+                SnapshotSource::Pi => return self,
+            };
+            *target = cache.t3_dispatch(home);
+            if target.is_none() {
+                crate::local_resource_diagnostics::pass_outcomes(|counts| counts.t3_no_map += 1);
             }
         }
         self
@@ -132,6 +132,7 @@ impl SnapshotAccumulator {
         path: &Path,
         map: Option<&T3Dispatch>,
     ) -> Option<HostDispatch> {
+        let map = map?;
         let id = self.source_session_id.as_deref()?;
         let root = match self.source {
             SnapshotSource::ClaudeCode => {
@@ -154,7 +155,7 @@ impl SnapshotAccumulator {
         if !root {
             return None;
         }
-        let session = map.and_then(|m| m.sessions[self.source.slot()].get(id));
+        let session = map.sessions[self.source.slot()].get(id);
         let result = session.filter(|s| s.executed && !s.incomplete).map(|s| {
             let mut dispatch = s.dispatch;
             if !self.owned_fresh_start() {
@@ -163,7 +164,6 @@ impl SnapshotAccumulator {
             dispatch
         });
         crate::local_resource_diagnostics::pass_outcomes(|counts| {
-            counts.t3_no_map += u64::from(map.is_none());
             counts.t3_omitted += u64::from(result.is_none());
             counts.t3_incomplete += u64::from(session.is_some_and(|s| s.incomplete));
             if let Some(sender) = result.and_then(|d| d.opening) {
@@ -248,6 +248,7 @@ struct Flags {
     linked: bool,
     server: bool,
     automatic: bool,
+    notification: bool,
     person: bool,
 }
 
@@ -258,7 +259,9 @@ fn classify(f: Flags) -> Option<Sender> {
         Some(Sender::Schedule)
     } else if f.agent && f.linked {
         Some(Sender::Agent)
-    } else if f.automatic || (f.agent && f.server) {
+    // Resume attaches a synthetic notification to a user web/mobile message.
+    // A notification alone cannot turn that explicit user action into a wake.
+    } else if f.automatic || (f.notification && !f.person) || (f.agent && f.server) {
         Some(Sender::App)
     } else if f.agent {
         Some(Sender::Agent)
@@ -275,20 +278,27 @@ fn classify(f: Flags) -> Option<Sender> {
 const SQL: &str = r#"
 WITH recent AS MATERIALIZED (
   SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY rowid DESC LIMIT 5000
-), bound AS (
+), attempts AS (
   SELECT json_extract(a.payload_json,'$.nativeThreadId') native_id,
          p.driver = 'codex' codex, a.run_id,
-         max(json_extract(a.payload_json,'$.startedAt') IS NOT NULL AND EXISTS (
+         json_extract(a.payload_json,'$.startedAt') IS NOT NULL AND EXISTS (
            SELECT 1 FROM orchestration_v2_projection_provider_turns t WHERE t.run_attempt_id=a.attempt_id
-         )) executed,
-         max(json_extract(p.payload_json,'$.firstRunOrdinal')) first_ordinal
+         ) executed,
+         r.ordinal = json_extract(p.payload_json,'$.firstRunOrdinal') opening,
+         r.thread_id IN (SELECT thread_id FROM recent) in_scope
   FROM orchestration_v2_projection_run_attempts a
   JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=a.provider_thread_id
+  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
   WHERE (p.driver='codex' OR p.driver GLOB 'claudeAgent*')
     AND json_type(a.payload_json,'$.nativeThreadId')='text'
-  GROUP BY 1,2,3
+), bound AS (
+  SELECT native_id,codex,run_id,max(executed) executed,
+         CASE WHEN max(executed AND opening) THEN 1
+              WHEN max(opening IS NOT 0) THEN NULL ELSE 0 END opening,
+         max(in_scope) in_scope
+  FROM attempts GROUP BY 1,2,3
 )
-SELECT b.native_id, b.codex, b.executed, r.ordinal = b.first_ordinal,
+SELECT b.native_id, b.codex, b.executed, b.opening,
        h.thread_id IS NULL OR h.deleted_at IS NOT NULL OR m.message_id IS NULL,
        EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts x
                WHERE x.run_id=b.run_id AND json_extract(x.payload_json,'$.reason')='steering_restart'),
@@ -297,7 +307,6 @@ SELECT b.native_id, b.codex, b.executed, r.ordinal = b.first_ordinal,
        json_extract(m.payload_json,'$.senderThreadId') IS NOT NULL OR json_type(m.payload_json,'$.linkedSender')='object',
        json_extract(m.payload_json,'$.creationSource')='server',
        json_extract(m.payload_json,'$.idleCompaction') IS NOT NULL
-         OR json_type(m.payload_json,'$.notification')='object'
          OR json_type(m.payload_json,'$.delegatedCompletion')='object'
          OR json_extract(r.payload_json,'$.restartContinuationOfRunId') IS NOT NULL
          OR json_extract(r.payload_json,'$.usageLimitContinuationOfRunId') IS NOT NULL
@@ -306,12 +315,12 @@ SELECT b.native_id, b.codex, b.executed, r.ordinal = b.first_ordinal,
          OR json_extract(m.payload_json,'$.createdBy')='system',
        json_extract(m.payload_json,'$.createdBy')='user'
          AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile'),
-       (SELECT count(*) FROM recent)
+       (SELECT count(*) FROM recent), json_type(m.payload_json,'$.notification')='object'
 FROM bound b
 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
 LEFT JOIN orchestration_v2_projection_threads h ON h.thread_id=r.thread_id
 LEFT JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId')
-WHERE h.thread_id IS NULL OR h.thread_id IN (SELECT thread_id FROM recent)
+WHERE (b.native_id,b.codex) IN (SELECT native_id,codex FROM bound WHERE in_scope)
 "#;
 
 fn query(c: &Connection) -> Result<T3Dispatch> {
@@ -342,6 +351,7 @@ fn query(c: &Connection) -> Result<T3Dispatch> {
             linked: flag(8)?,
             server: flag(9)?,
             automatic: flag(10)?,
+            notification: flag(13)?,
             person: flag(11)?,
         });
         match row.get::<_, Option<bool>>(3)? {

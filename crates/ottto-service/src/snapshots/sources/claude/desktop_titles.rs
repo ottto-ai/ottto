@@ -47,7 +47,7 @@ pub(in crate::snapshots) struct DesktopSessionFileFacts {
 /// file stats): rewriting one store file can select only its matching session.
 #[derive(Debug, Clone, Default)]
 pub(in crate::snapshots) struct ClaudeTitleMetadata {
-    pub(in crate::snapshots) t3_dispatch: Option<Arc<sources::t3_dispatch::T3Dispatch>>,
+    pub(in crate::snapshots) t3_dispatch: Option<Arc<scan::host_dispatch::T3Dispatch>>,
     pub(in crate::snapshots) titles: BTreeMap<String, ClaudeTitleCandidate>,
     account_identifier_hashes: BTreeMap<String, BTreeSet<String>>,
     pub(in crate::snapshots) original_identity_evidence:

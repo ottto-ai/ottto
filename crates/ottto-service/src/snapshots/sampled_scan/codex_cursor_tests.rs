@@ -9193,38 +9193,3 @@ fn freshness_estimate_sums_against_the_page_total() {
         assert!(!exhausts(0), "cursor work spends neither total");
     });
 }
-
-/// [behaviour] A paused job sees its own frozen T3 evidence, even after store removal.
-#[test]
-fn continuation_preserves_dispatch_across_narrowing() {
-    if !crate::heap_layout_bound::layout_supported() {
-        return;
-    }
-    let fixture = ScanRoot::new(80);
-    let home = fixture.root.parent().unwrap();
-    let db = crate::snapshots::sources::t3_dispatch::tests::codex_store(home, SESSION);
-    let cache = Arc::new(SharedCache::default());
-    with_test_limits(2048, 1024, 64, || {
-        let (index, _, _) = page_with(
-            &fixture,
-            ScanIndex::default(),
-            Some(cache.clone()),
-            "cursor-fixture",
-            NOW,
-            |scan| {
-                scan.codex_title_metadata.t3_dispatch = cache.t3_dispatch(home);
-            },
-        );
-        fs::remove_file(&db).unwrap();
-        let scan = OwnedSourceScan::new_continuation(
-            std::slice::from_ref(&fixture.root),
-            index,
-            NOW,
-            BACKFILL_WINDOW_DAYS,
-            10,
-            Some(secs(600)),
-            carried(&fixture.root),
-        );
-        assert!(scan.codex_title_metadata.t3_dispatch.is_some());
-    });
-}

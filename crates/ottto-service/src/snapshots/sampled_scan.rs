@@ -22,7 +22,7 @@ pub(crate) struct SharedCache {
     /// Reusable Codex home facts for the active cycle scope only. Cycles are
     /// serialized; returning facts replace every idle scope's entry.
     sidecars: Mutex<BTreeMap<String, crate::snapshots::sources::codex::sidecar::SidecarFacts>>,
-    t3: Mutex<super::sources::t3_dispatch::Facts>,
+    t3: Mutex<super::scan::host_dispatch::Facts>,
     desktop_titles: Mutex<super::sources::claude::desktop_titles::DesktopTitleFacts>,
     pub(crate) withheld_memo: withheld_account::Memo,
     /// The resumable Codex job slot and held-singleton memo. Charged once,
@@ -103,10 +103,10 @@ impl SharedCache {
     pub(in crate::snapshots) fn t3_dispatch(
         &self,
         home: &Path,
-    ) -> Option<Arc<super::sources::t3_dispatch::T3Dispatch>> {
+    ) -> Option<Arc<super::scan::host_dispatch::T3Dispatch>> {
         let borrow = || self.t3.lock().unwrap_or_else(|e| e.into_inner());
         let mut facts = std::mem::take(&mut *borrow());
-        let result = super::sources::t3_dispatch::load(home, &mut facts);
+        let result = super::scan::host_dispatch::load(home, &mut facts);
         *borrow() = facts;
         result
     }

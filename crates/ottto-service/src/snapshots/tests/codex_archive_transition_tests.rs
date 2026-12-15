@@ -3411,3 +3411,41 @@ mod removed_root_transition {
     use super::*;
     include!("../discovery/removed_root_transition.rs");
 }
+
+/// [behaviour] A paused job sees its own frozen T3 evidence after store removal.
+#[test]
+fn continuation_preserves_dispatch_across_narrowing() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let c = Corpus::new();
+    let home = c.scratch.as_ref();
+    let db = crate::snapshots::scan::host_dispatch::tests::codex_store(home, MAIN);
+    let mut body = header(MAIN, None);
+    for ordinal in 1..=80 {
+        body += &turn(ordinal);
+    }
+    fs::write(c.path(MAIN), body).unwrap();
+    let cache = Arc::new(sampled_scan::SharedCache::default());
+    sampled_scan::codex_cursor::with_test_limits(2048, 1024, 64, || {
+        let map = cache.t3_dispatch(home).unwrap();
+        let (index, mut result, ..) =
+            page_observed(&c, ScanIndex::default(), cache.clone(), |scan| {
+                scan.codex_title_metadata.t3_dispatch = Some(map.clone());
+            });
+        fs::remove_file(&db).unwrap();
+        let scan = OwnedSourceScan::new_continuation(
+            &c.roots(),
+            index,
+            NOW,
+            BACKFILL_WINDOW_DAYS,
+            10,
+            None,
+            result.take_continuation_evidence(),
+        );
+        assert!(Arc::ptr_eq(
+            &map,
+            scan.codex_title_metadata.t3_dispatch.as_ref().unwrap()
+        ));
+    });
+}

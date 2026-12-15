@@ -10,7 +10,6 @@ use crate::snapshots::{ClaudeTitleMetadata, CodexTitleMetadata, OwnedSourceScan,
 pub(super) mod claude;
 pub(super) mod codex;
 pub(super) mod pi;
-pub(super) mod t3_dispatch;
 
 /// The one source registration: `$s` names the source's marker type inside
 /// `$arm`. The marker carries its line rules on every target and, on Unix,

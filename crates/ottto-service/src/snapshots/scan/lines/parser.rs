@@ -971,7 +971,7 @@ impl FinishInputs<'_> {
 #[derive(Default)]
 pub(in crate::snapshots) struct FinishFacts {
     pub(in crate::snapshots) host_dispatch:
-        Option<crate::snapshots::sources::t3_dispatch::HostDispatch>,
+        Option<crate::snapshots::scan::host_dispatch::HostDispatch>,
     /// 1 when the file's usage ownership is not settled (held, retryable).
     pub(in crate::snapshots) ownership_incomplete: usize,
     /// The whole stream is inherited prefix: provably empty, and its

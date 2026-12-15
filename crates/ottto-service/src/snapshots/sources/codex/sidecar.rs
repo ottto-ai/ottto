@@ -10,7 +10,7 @@ pub(in crate::snapshots) use facts::SidecarFacts;
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::snapshots) struct CodexTitleMetadata {
-    pub(in crate::snapshots) t3_dispatch: Option<Arc<sources::t3_dispatch::T3Dispatch>>,
+    pub(in crate::snapshots) t3_dispatch: Option<Arc<scan::host_dispatch::T3Dispatch>>,
     pub(in crate::snapshots) local_diagnostics: CodexScanDiagnostics,
     pub(in crate::snapshots) titles: BTreeMap<String, CodexTitleCandidate>,
     /// Merged maximum for state-only fallback; never use for file binding.

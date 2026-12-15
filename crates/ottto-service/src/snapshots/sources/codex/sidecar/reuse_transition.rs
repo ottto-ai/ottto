@@ -54,7 +54,7 @@ fn sidecar_transition(dispatch: bool) {
             opening.to_string() + "\n" + &turn(1) + &turn(2),
         )
         .unwrap();
-        crate::snapshots::sources::t3_dispatch::tests::codex_store(home, OTHER)
+        crate::snapshots::scan::host_dispatch::tests::codex_store(home, OTHER)
     });
     // An older build priced MAIN's opening turn priority from Codex logs. The
     // cold Full below is that build's output; every later route runs after the

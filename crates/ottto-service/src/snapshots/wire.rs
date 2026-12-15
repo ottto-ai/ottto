@@ -788,7 +788,7 @@ pub struct SnapshotItem {
     pub originator: Option<String>,
     /// Host-reported sender classes, independent of attribution fact history.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) host_dispatch: Option<super::sources::t3_dispatch::HostDispatch>,
+    pub(crate) host_dispatch: Option<super::scan::host_dispatch::HostDispatch>,
     /// Compact evidence-first facts derived locally without transcript content.
     /// Empty fact sets stay off the wire; populated sets use the backend's v1
     /// field-evidence contract. Opaque template/skill facts may carry optional
