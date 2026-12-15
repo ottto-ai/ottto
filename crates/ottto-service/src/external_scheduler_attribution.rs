@@ -1,7 +1,7 @@
 //! Lightweight, privacy-safe external scheduler correlation.
 //!
-//! Inventory is local-only and cached for a day. Definitions are reduced to
-//! opaque ids, schedule constraints, provider hints, short prompt signatures,
+//! Inventory is local-only and cached, with LaunchAgent membership checked on use.
+//! Definitions are reduced to opaque ids, schedule constraints, provider hints, short prompt signatures,
 //! and privacy-safe repository hashes. Raw plist/crontab/script text and paths
 //! never enter a session fact.
 
@@ -108,9 +108,33 @@ struct CachedInventory {
     home: PathBuf,
     key_fingerprint: String,
     definitions: Vec<ExternalSchedulerDefinition>,
+    launchd_stamp: LaunchdStamp,
     launchd_files: BTreeMap<PathBuf, CachedDefinitionFile>,
     crontab_digest: Option<String>,
     crontab_definitions: Vec<ExternalSchedulerDefinition>,
+}
+
+#[derive(PartialEq, Eq)]
+struct LaunchdStamp {
+    modified: [Option<SystemTime>; 2],
+    paths: Box<[PathBuf]>,
+}
+
+impl LaunchdStamp {
+    fn read(dirs: [&Path; 2]) -> Self {
+        let modified = dirs.map(|dir| fs::metadata(dir).and_then(|data| data.modified()).ok());
+        let mut paths = Vec::new();
+        for dir in dirs {
+            collect_plists(dir, &mut paths);
+        }
+        paths.sort();
+        paths.dedup();
+        paths.truncate(MAX_LAUNCHD_FILES);
+        Self {
+            modified,
+            paths: paths.into_boxed_slice(),
+        }
+    }
 }
 
 pub(crate) struct ExternalSchedulerMatch<'a> {
@@ -136,46 +160,75 @@ pub(crate) struct ExternalSchedulerSession<'a> {
 impl ExternalSchedulerInventory {
     pub(crate) fn cached(home: &Path, key: &[u8]) -> Self {
         static CACHE: OnceLock<Mutex<Option<CachedInventory>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        Self::cached_with(
+            home,
+            key,
+            CACHE.get_or_init(|| Mutex::new(None)),
+            [
+                &home.join("Library/LaunchAgents"),
+                Path::new("/Library/LaunchAgents"),
+            ],
+            Instant::now(),
+            refresh_crontab_inventory,
+        )
+    }
+
+    fn cached_with(
+        home: &Path,
+        key: &[u8],
+        cache: &Mutex<Option<CachedInventory>>,
+        launchd_dirs: [&Path; 2],
+        now: Instant,
+        refresh_crontab: impl FnOnce(
+            &[u8],
+            Option<String>,
+            Vec<ExternalSchedulerDefinition>,
+        ) -> (Option<String>, Vec<ExternalSchedulerDefinition>),
+    ) -> Self {
         let key_fingerprint = sha256_hex(key);
-        let (previous_files, previous_crontab_digest, previous_crontab_definitions) =
-            if let Ok(guard) = cache.lock() {
-                if let Some(cached) = guard.as_ref() {
-                    if cached.home == home
-                        && cached.key_fingerprint == key_fingerprint
-                        && cached.loaded_at.elapsed() < INVENTORY_TTL
-                    {
-                        return Self::from_definitions(cached.definitions.clone());
-                    }
-                    if cached.home == home && cached.key_fingerprint == key_fingerprint {
-                        (
-                            cached.launchd_files.clone(),
-                            cached.crontab_digest.clone(),
-                            cached.crontab_definitions.clone(),
-                        )
-                    } else {
-                        (BTreeMap::new(), None, Vec::new())
-                    }
-                } else {
-                    (BTreeMap::new(), None, Vec::new())
+        let launchd_stamp = LaunchdStamp::read(launchd_dirs);
+        let (previous_files, crontab_digest, crontab_definitions, fresh_since) = {
+            let guard = cache.lock().ok();
+            let previous = guard
+                .as_deref()
+                .and_then(Option::as_ref)
+                .filter(|cached| cached.home == home && cached.key_fingerprint == key_fingerprint);
+            let fresh_since = previous
+                .map(|cached| cached.loaded_at)
+                .filter(|loaded_at| now.duration_since(*loaded_at) < INVENTORY_TTL);
+            if let Some(cached) = previous {
+                if fresh_since.is_some() && cached.launchd_stamp == launchd_stamp {
+                    return Self::from_definitions(cached.definitions.clone());
                 }
+                (
+                    cached.launchd_files.clone(),
+                    cached.crontab_digest.clone(),
+                    cached.crontab_definitions.clone(),
+                    fresh_since,
+                )
             } else {
-                (BTreeMap::new(), None, Vec::new())
-            };
+                (BTreeMap::new(), None, Vec::new(), None)
+            }
+        };
 
         let (mut definitions, launchd_files) =
-            refresh_launchd_inventory(home, key, &previous_files);
-        let (crontab_digest, crontab_definitions) =
-            refresh_crontab_inventory(key, previous_crontab_digest, previous_crontab_definitions);
+            refresh_launchd_inventory(&launchd_stamp.paths, key, &previous_files);
+        // A warm plist refresh keeps both the crontab and the daily deadline.
+        let (crontab_digest, crontab_definitions) = if fresh_since.is_some() {
+            (crontab_digest, crontab_definitions)
+        } else {
+            refresh_crontab(key, crontab_digest, crontab_definitions)
+        };
         definitions.extend(crontab_definitions.clone());
         definitions.sort_by(|left, right| left.opaque_id.cmp(&right.opaque_id));
         definitions.dedup_by(|left, right| left.opaque_id == right.opaque_id);
         if let Ok(mut guard) = cache.lock() {
             *guard = Some(CachedInventory {
-                loaded_at: Instant::now(),
+                loaded_at: fresh_since.unwrap_or(now),
                 home: home.to_path_buf(),
                 key_fingerprint,
                 definitions: definitions.clone(),
+                launchd_stamp,
                 launchd_files,
                 crontab_digest,
                 crontab_definitions,
@@ -349,6 +402,7 @@ impl ExternalSchedulerInventory {
 pub(crate) struct SchedulerScanCounts {
     pub(crate) checks: usize,
     pub(crate) print: usize,
+    pub(crate) print_micros: u128,
     pub(crate) running: usize,
     pub(crate) walk_procs: usize,
     pub(crate) walk_paths_peak: usize,
@@ -358,28 +412,21 @@ pub(crate) struct SchedulerScanCounts {
     pub(crate) matched: usize,
 }
 
-crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, print, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
+crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, print, print_micros, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
 
 fn refresh_launchd_inventory(
-    home: &Path,
+    paths: &[PathBuf],
     key: &[u8],
     previous: &BTreeMap<PathBuf, CachedDefinitionFile>,
 ) -> (
     Vec<ExternalSchedulerDefinition>,
     BTreeMap<PathBuf, CachedDefinitionFile>,
 ) {
-    let mut paths = Vec::new();
-    collect_plists(&home.join("Library/LaunchAgents"), &mut paths);
-    collect_plists(Path::new("/Library/LaunchAgents"), &mut paths);
-    paths.sort();
-    paths.dedup();
-    paths.truncate(MAX_LAUNCHD_FILES);
-
     let mut definitions = Vec::new();
     let mut files = BTreeMap::new();
     let mut wrapper_budget = MAX_WRAPPER_FILES_PER_REFRESH;
     for path in paths {
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
             continue;
         };
         if metadata.file_type().is_symlink()
@@ -395,18 +442,18 @@ fn refresh_launchd_inventory(
             .map(|value| value.as_nanos())
             .unwrap_or_default();
         let definition = previous
-            .get(&path)
+            .get(path)
             .filter(|cached| {
                 cached.size_bytes == metadata.len()
                     && cached.modified_unix_nanos == modified_unix_nanos
             })
             .map(|cached| cached.definition.clone())
-            .unwrap_or_else(|| parse_launchd_definition(&path, key, &mut wrapper_budget));
+            .unwrap_or_else(|| parse_launchd_definition(path, key, &mut wrapper_budget));
         if let Some(definition) = definition.as_ref() {
             definitions.push(definition.clone());
         }
         files.insert(
-            path,
+            path.clone(),
             CachedDefinitionFile {
                 size_bytes: metadata.len(),
                 modified_unix_nanos,
@@ -853,19 +900,33 @@ impl ExternalSchedulerInventory {
         // `launchctl` runs outside the lock, so a slow command never stalls
         // another thread on this scan; what runs under it is kernel reads and
         // small registry files. Serial scans still ask once per label.
-        let unknown = self.live_scan().unknown_labels(&candidate_labels);
+        let (claude_owner, unknown) = {
+            let mut live = self.live_scan();
+            live.counts.checks += 1;
+            let claude_owner = if query.source == SnapshotSource::ClaudeCode {
+                let Some(owner) = live.claude_owner(host, &query) else {
+                    live.counts.live_micros += started.elapsed().as_micros();
+                    return BTreeSet::new();
+                };
+                Some(owner)
+            } else {
+                None
+            };
+            (claude_owner, live.unknown_labels(&candidate_labels))
+        };
+        let mut print_micros = 0;
         let looked_up = unknown
             .into_iter()
             .map(|label| {
-                let job = live_owner::running_job(host, &label);
+                let job = live_owner::running_job(host, &label, &mut print_micros);
                 (label, job)
             })
             .collect::<Vec<_>>();
         let labels = {
             let mut live = self.live_scan();
             live.record_jobs(looked_up);
-            let labels = live.owner_labels(host, &query, &candidate_labels);
-            live.counts.checks += 1;
+            let labels = live.owner_labels(host, &query, &candidate_labels, claude_owner);
+            live.counts.print_micros += print_micros;
             live.counts.ambiguous += usize::from(labels.len() > 1);
             live.counts.live_micros += started.elapsed().as_micros();
             labels
@@ -976,6 +1037,111 @@ mod tests {
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!("ottto-{name}-{unique}"))
+    }
+
+    #[test]
+    fn launchd_membership_refreshes_without_moving_the_inventory_deadline() {
+        let home = crate::test_scratch::private_dir("ottto-scheduler-cache");
+        let user = home.join("Library/LaunchAgents");
+        let system = home.join("system/LaunchAgents");
+        fs::create_dir_all(&user).expect("user LaunchAgents");
+        let first = user.join("first.plist");
+        let second = system.join("second.plist");
+        let write_plist = |path: &Path, label: &str| {
+            let mut root = Dictionary::new();
+            root.insert("Label".into(), Value::String(label.into()));
+            Value::Dictionary(root).to_file_xml(path).expect("plist");
+        };
+        let cache = Mutex::new(None);
+        let now = Instant::now();
+        let cron_reads = std::cell::Cell::new(0);
+        let read = |home: &Path, key: &[u8], now: Instant| {
+            ExternalSchedulerInventory::cached_with(
+                home,
+                key,
+                &cache,
+                [&home.join("Library/LaunchAgents"), &system],
+                now,
+                |_, digest, definitions| {
+                    cron_reads.set(cron_reads.get() + 1);
+                    (digest, definitions)
+                },
+            )
+        };
+        let labels = |inventory: ExternalSchedulerInventory| {
+            inventory
+                .definitions
+                .into_iter()
+                .filter_map(|d| d.launchd_label)
+                .collect::<BTreeSet<_>>()
+        };
+        let key = [7_u8; 32];
+        write_plist(&first, "com.example.first");
+        assert_eq!(
+            labels(read(&home, &key, now)),
+            BTreeSet::from(["com.example.first".into()])
+        );
+
+        // An in-place edit keeps the directory stamp and waits for expiry.
+        write_plist(&first, "com.example.first-edited");
+        assert_eq!(
+            labels(read(&home, &key, now)),
+            BTreeSet::from(["com.example.first".into()])
+        );
+        // The system directory itself may appear after the inventory was loaded.
+        fs::create_dir_all(&system).expect("system LaunchAgents");
+        write_plist(&second, "com.example.second");
+        let warm = now + INVENTORY_TTL / 2;
+        assert_eq!(
+            labels(read(&home, &key, warm)),
+            BTreeSet::from([
+                "com.example.first-edited".into(),
+                "com.example.second".into(),
+            ])
+        );
+        // A removal must be visible even when the directory mtime is unchanged.
+        let dir = File::open(&user).expect("directory");
+        let modified = dir.metadata().expect("metadata").modified().expect("mtime");
+        fs::remove_file(&first).expect("remove plist");
+        dir.set_times(fs::FileTimes::new().set_modified(modified))
+            .expect("restore mtime");
+        assert_eq!(
+            labels(read(&home, &key, warm)),
+            BTreeSet::from(["com.example.second".into()])
+        );
+        assert_eq!(cron_reads.get(), 1);
+
+        write_plist(&second, "com.example.second-edited");
+        assert_eq!(
+            labels(read(&home, &key, warm)),
+            BTreeSet::from(["com.example.second".into()])
+        );
+        let expired = now + INVENTORY_TTL;
+        let aged = read(&home, &key, expired);
+        assert_eq!(
+            aged.definitions[0].launchd_label.as_deref(),
+            Some("com.example.second-edited")
+        );
+        assert_eq!(cron_reads.get(), 2);
+
+        let rotated = read(&home, &[8_u8; 32], expired);
+        assert_ne!(
+            aged.definitions[0].opaque_id,
+            rotated.definitions[0].opaque_id
+        );
+        let other_home = home.join("other");
+        let other_user = other_home.join("Library/LaunchAgents");
+        fs::create_dir_all(&other_user).expect("other LaunchAgents");
+        write_plist(&other_user.join("other.plist"), "com.example.other");
+        assert_eq!(
+            labels(read(&other_home, &[8_u8; 32], expired)),
+            BTreeSet::from([
+                "com.example.second-edited".into(),
+                "com.example.other".into()
+            ])
+        );
+        assert_eq!(cron_reads.get(), 4);
+        fs::remove_dir_all(home).expect("cleanup");
     }
 
     #[test]
