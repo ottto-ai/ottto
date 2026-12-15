@@ -448,9 +448,12 @@ that started after these settings were seen on since the
 daemon last started. Right before sending, the daemon checks the server's
 settings once more. The openings of new transcripts have already been read by
 then: that last check stops only the sending, and the lists it stops are
-dropped, not kept. When that check finds Readable labels or MCP inventory
-harvesting off, the MCP inventory upload in the same run stops as well, before
-any MCP server is started. It reads each session's start once, up to the first
+dropped, not kept. When the check itself fails, the lists stay pending in memory
+and are sent after a later successful check (a daemon restart drops them). When that check finds Readable labels or
+MCP inventory harvesting off, or answers from before an Off the daemon has
+seen meanwhile, the Claude Code MCP inventory upload in the same run stops as
+well, before any of its MCP servers is started. The Codex MCP inventory upload in that run
+may already have happened. It reads each session's start once, up to the first
 assistant record it can recognise as that session's own (a session whose start
 it cannot read cleanly sends nothing) plus at most one read buffer, and once
 more only if the Ottto server resets its list store. A list goes once per server answer: a list whose answer
