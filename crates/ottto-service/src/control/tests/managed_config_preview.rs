@@ -83,7 +83,10 @@ fn codex_otel_preview_redacts_endpoints_inside_arrays_of_tables() {
         padded.as_str(),
     ] {
         let body = format!("{headers}\nendpoint = \"{endpoint}\"\n");
-        assert_eq!(codex_preview(&body).last().unwrap(), "endpoint = …redacted…");
+        assert_eq!(
+            codex_preview(&body).last().unwrap(),
+            "endpoint = …redacted…"
+        );
     }
 }
 
@@ -588,7 +591,10 @@ fn codex_fence_needs_a_real_closing_marker() {
         "[otel]\n",
         "log_user_prompt = true\n",
     );
-    assert_eq!(codex_preview(body), vec!["[otel]", "log_user_prompt = true"]);
+    assert_eq!(
+        codex_preview(body),
+        vec!["[otel]", "log_user_prompt = true"]
+    );
 }
 
 #[test]
