@@ -223,8 +223,9 @@ fn expected_shares(priced: bool, origin: Option<&str>, adv: Placement, move_page
 
 /// The sync loop's tagging step: the page's sessions' accepted shares are
 /// point-loaded from the route's progress, then enrichment reads them.
-/// Returns the `accepted_share_changed` count of this page.
-fn tag(c: &Corpus, page: &mut Page, route: &Route) -> u64 {
+/// Returns this page's `accepted_share_changed` count and its count of
+/// frozen accepted rows no current row key matches (`accepted_row_vanished`).
+fn tag(c: &Corpus, page: &mut Page, route: &Route) -> [u64; 2] {
     let mut progress = route.load();
     let sessions = page.scan.snapshots.iter();
     progress
@@ -234,9 +235,8 @@ fn tag(c: &Corpus, page: &mut Page, route: &Route) -> u64 {
     page.enrich_with(c, Some(&mut progress.accepted_identity_buckets));
     let counts = serde_json::to_value(take_identity_counts()).unwrap();
     page.finish();
-    counts["identity_cap"]["accepted_share_changed"]
-        .as_u64()
-        .unwrap_or_default()
+    ["accepted_share_changed", "accepted_row_vanished"]
+        .map(|name| counts["identity_cap"][name].as_u64().unwrap_or_default())
 }
 
 /// ROOT's accepted shares as `progress` holds them, point-loaded.
@@ -294,8 +294,9 @@ fn commit_acked(disk: &Disk, route: &Route, page: &mut Page) -> ScanIndex {
 
 /// A cold Full of the session from an empty index (the settled index has
 /// nothing to re-read), tagged under `route`'s ledger: its
-/// `accepted_share_changed` count and ROOT's shares and refusal count.
-fn cold_pass(c: &Corpus, route: &Route) -> (u64, Shares, u64) {
+/// `accepted_share_changed` and `accepted_row_vanished` counts, and ROOT's
+/// shares and refusal count.
+fn cold_pass(c: &Corpus, route: &Route) -> ([u64; 2], Shares, u64) {
     let mut page = c.raw(
         &E2ScanFixture::capturing_identity(),
         ScanIndex::default(),
@@ -307,6 +308,16 @@ fn cold_pass(c: &Corpus, route: &Route) -> (u64, Shares, u64) {
     let changed = tag(c, &mut page, route);
     let item = body(&page, ROOT).expect("ROOT publishes");
     (changed, shares(item), item.request_identity_refusals)
+}
+
+/// `shares` with the share at `from` placed untagged instead.
+fn refused_at(mut shares: Shares, from: ShareKey) -> Shares {
+    let share = shares.remove(&from).expect("the share to refuse");
+    let (start, model, origin, _) = from;
+    assert!(shares
+        .insert((start, model, origin, untagged()), share)
+        .is_none());
+    shares
 }
 
 /// [money] Row 1. Page 0 reads r0 under A and the advisor-bearing request in
@@ -354,7 +365,7 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         let warm = E2ScanFixture::capturing_identity();
         disk.begin(&warm, SnapshotSource::ClaudeCode);
         let mut first = c.raw(&warm, ScanIndex::default(), 100, true, &[]);
-        assert_eq!(tag(&c, &mut first, &route), 0);
+        assert_eq!(tag(&c, &mut first, &route), [0, 0]);
         let page_zero = if tagged_first {
             expected_shares(priced, told_origin, own(A), false)
         } else {
@@ -393,11 +404,12 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         let routes = pages
             .each_ref()
             .map(|page| routed(page, page.upload_policy));
-        for ((arm, page), changed) in ["warm Tail", "cold Full", "restarted Tail"]
+        for ((arm, page), [changed, vanished]) in ["warm Tail", "cold Full", "restarted Tail"]
             .into_iter()
             .zip(&pages)
             .zip(changed)
         {
+            assert_eq!(vanished, 0, "{arm}: every frozen row is still present");
             let item = body(page, ROOT).expect("ROOT publishes");
             assert!(parts_conserve(item), "{arm}: parts conserve");
             assert_eq!(shares(item), expected, "{arm}: placement and money");
@@ -510,22 +522,42 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
             quiet.scan.snapshots.is_empty(),
             "settled: nothing re-offered"
         );
-        // The frozen authorities are B's own: the same evidence again keeps
-        // every share tagged with no refusal.
+        // The reloaded ledger's keys and authorities, through its own lookup:
+        // the same evidence again matches every frozen row key (none
+        // vanished) with the same authority (no refusal), so the frozen rows
+        // counted above are A's r0 row at 07:00, the request's B rows at
+        // 08:00 and r2's and the side call's B rows at 09:00.
         assert_eq!(
             cold_pass(&c, &route),
-            (0, expected.clone(), 0),
+            ([0, 0], expected.clone(), 0),
             "B's settled shares accept B's own evidence"
         );
-        // A same-key B->A attempt is refused, money equal.
-        publish(&c, &move_page_rows(A, cost));
-        let (changed, refused, refusals) = cold_pass(&c, &route);
-        assert!(changed >= 1, "B->A: accepted_share_changed");
-        assert!(refusals > 0, "B->A: refused");
+        // Each frozen row refuses a same-key change: r0 A->B at 07:00, the
+        // request B->A at 08:00 (each of its rows) and the side call B->A at
+        // 09:00. Money is equal; r2 and the gap keep B.
+        publish(
+            &c,
+            &[
+                told("r0", 11, B, "07:00:10", Some(110)),
+                adv(A, cost),
+                r2(),
+                told("side", 5, A, "09:00:20", Some(50)),
+            ],
+        );
+        let ([changed, vanished], refused, refusals) = cold_pass(&c, &route);
+        assert!(changed >= 3, "accepted_share_changed in all three hours");
+        assert_eq!(vanished, 0, "every frozen row is still present");
+        assert!(refusals > 0, "refused");
+        let expected = refused_at(
+            refused_at(
+                expected_shares(priced, told_origin, untagged(), true),
+                key("07:00:00", EXECUTOR, MATCHED, own(A)),
+            ),
+            key("09:00:00", EXECUTOR, REPORTED, own(B)),
+        );
         assert_eq!(
-            refused,
-            expected_shares(priced, told_origin, untagged(), true),
-            "B->A: the share is sent untagged with equal money"
+            refused, expected,
+            "each changed share is sent untagged with equal money"
         );
     });
 }
