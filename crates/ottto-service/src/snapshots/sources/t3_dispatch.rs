@@ -1,0 +1,358 @@
+//! T3 Code's sender evidence. Only closed sender classes leave this reader.
+//! The map is attached after file selection and never participates in a Tail.
+use super::codex::sqlite_read::CodexSqliteRead;
+use crate::agent_configs::t3_userdata_dir;
+use crate::snapshot_client::ActivityHintResponse;
+use crate::snapshots::{
+    claude_subagent_identity, sampled_scan::SharedCache, OwnedSourceScan, PerSource,
+    SnapshotAccumulator, SnapshotSource,
+};
+use crate::transcript_acquisition::{SourceStamp, StampedFacts};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+pub(in crate::snapshots) mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Sender {
+    Agent,
+    App,
+    Schedule,
+    Person,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostDispatch {
+    opening: Option<Sender>,
+    followups: [bool; 3],
+}
+
+impl fmt::Debug for HostDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostDispatch")
+            .field("opening", &self.opening)
+            .field("followups", &self.followups.iter().filter(|v| **v).count())
+            .finish()
+    }
+}
+
+impl Serialize for HostDispatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("app", "t3_code")?;
+        map.serialize_entry("version", &1)?;
+        if let Some(opening) = self.opening {
+            map.serialize_entry("opening_sender", &opening)?;
+        }
+        let senders = [Sender::Agent, Sender::App, Sender::Schedule]
+            .into_iter()
+            .filter(|sender| self.followups[*sender as usize])
+            .collect::<Vec<_>>();
+        map.serialize_entry("followup_senders", &senders)?;
+        map.end()
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    dispatch: HostDispatch,
+    executed: bool,
+    incomplete: bool,
+}
+
+#[derive(Default)]
+pub(in crate::snapshots) struct T3Dispatch {
+    sessions: PerSource<BTreeMap<String, Session>>,
+    threads: usize,
+}
+crate::heap_layout_bound::no_heap!(true; HostDispatch { opening, followups }, Session {dispatch, executed, incomplete});
+crate::heap_layout_bound::fields!(T3Dispatch; sessions, threads);
+
+impl fmt::Debug for T3Dispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("T3Dispatch")
+            .field("threads", &self.threads)
+            .field("bound_sessions", &self.len())
+            .finish()
+    }
+}
+
+impl T3Dispatch {
+    fn len(&self) -> usize {
+        self.sessions.iter().map(BTreeMap::len).sum()
+    }
+}
+
+pub(in crate::snapshots) type Facts = StampedFacts<PathBuf, Arc<T3Dispatch>>;
+
+impl OwnedSourceScan {
+    pub(crate) fn with_host_dispatch(
+        mut self,
+        home: &Path,
+        cache: &SharedCache,
+        hint: &ActivityHintResponse,
+    ) -> Self {
+        if !self.walk_idle && hint.session_attribution_enabled && hint.host_dispatch_supported {
+            match self.source {
+                SnapshotSource::ClaudeCode => {
+                    self.claude_title_metadata.t3_dispatch = cache.t3_dispatch(home)
+                }
+                SnapshotSource::Codex => {
+                    self.codex_title_metadata.t3_dispatch = cache.t3_dispatch(home)
+                }
+                SnapshotSource::Pi => {}
+            }
+        }
+        self
+    }
+}
+
+impl SnapshotAccumulator {
+    fn owned_fresh_start(&self) -> bool {
+        match self.source {
+            SnapshotSource::ClaudeCode => {
+                !self.session_start.inherited_prefix() && self.claude_fork_parent.is_none()
+            }
+            SnapshotSource::Codex => !self.codex_is_fork,
+            SnapshotSource::Pi => false,
+        }
+    }
+
+    pub(in crate::snapshots) fn t3_dispatch(
+        &self,
+        path: &Path,
+        map: Option<&T3Dispatch>,
+    ) -> Option<HostDispatch> {
+        let id = self.source_session_id.as_deref()?;
+        let root = match self.source {
+            SnapshotSource::ClaudeCode => {
+                self.origin.entrypoint.as_deref() == Some("t3-code")
+                    && self.claude_owned_session_id_observed
+                    && !self.claude_owned_session_id_conflicted
+                    && path.file_stem().and_then(|s| s.to_str()) == Some(id)
+                    && self.origin.is_sidechain != Some(true)
+                    && claude_subagent_identity(path).is_none()
+            }
+            SnapshotSource::Codex => {
+                self.origin.originator.as_deref() == Some("T3 Code")
+                    && self.origin.thread_source.as_deref() != Some("subagent")
+                    && self.origin.source_subagent != Some(true)
+                    && !self.codex_sidecar_identity_ambiguous
+                    && !self.codex_creator_evidence_conflicted
+            }
+            SnapshotSource::Pi => false,
+        };
+        if !root {
+            return None;
+        }
+        let session = map.and_then(|m| m.sessions[self.source.slot()].get(id));
+        let result = session.filter(|s| s.executed && !s.incomplete).map(|s| {
+            let mut dispatch = s.dispatch;
+            if !self.owned_fresh_start() {
+                dispatch.opening = None;
+            }
+            dispatch
+        });
+        crate::local_resource_diagnostics::pass_outcomes(|counts| {
+            counts.t3_no_map += u64::from(map.is_none());
+            counts.t3_omitted += u64::from(result.is_none());
+            counts.t3_incomplete += u64::from(session.is_some_and(|s| s.incomplete));
+            if let Some(sender) = result.and_then(|d| d.opening) {
+                match sender {
+                    Sender::Person => counts.t3_opening_person += 1,
+                    Sender::Agent => counts.t3_opening_agent += 1,
+                    Sender::App => counts.t3_opening_app += 1,
+                    Sender::Schedule => counts.t3_opening_schedule += 1,
+                }
+            }
+        });
+        result
+    }
+}
+
+pub(in crate::snapshots) fn load(home: &Path, facts: &mut Facts) -> Option<Arc<T3Dispatch>> {
+    let path = t3_userdata_dir(home).join("statev2.sqlite");
+    let before = SourceStamp::capture_sqlite(&path);
+    let mut initial = Some(before.clone());
+    facts
+        .reuse_or_load(
+            path.clone(),
+            || {
+                initial
+                    .take()
+                    .unwrap_or_else(|| SourceStamp::capture_sqlite(&path))
+                    .ok_or_else(|| std::io::Error::other("unverified store"))
+            },
+            || {
+                let result = match before.as_ref() {
+                    Some(SourceStamp::Absent) => Err("absent"),
+                    Some(stamp) => read(&path, stamp),
+                    None => Err("busy"),
+                };
+                let (state, threads, sessions) = match &result {
+                    Ok(map) => ("ok", map.threads, map.len()),
+                    Err(state) => (*state, 0, 0),
+                };
+                eprintln!("t3_dispatch state={state} threads={threads} bound_sessions={sessions}");
+                result.map(Arc::new)
+            },
+        )
+        .ok()
+}
+
+fn read(path: &Path, stamp: &SourceStamp) -> Result<T3Dispatch, &'static str> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let db = CodexSqliteRead::open_stamped(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        Duration::from_millis(100),
+        Some(stamp),
+    )
+    .map_err(failure)?;
+    let (map, after) = db.read_until(&deadline, query).map_err(failure)?;
+    after.map(|_| map).ok_or("busy")
+}
+
+fn failure(error: anyhow::Error) -> &'static str {
+    use rusqlite::ErrorCode;
+    match error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+    {
+        Some(
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::OperationInterrupted,
+        ) => "busy",
+        _ if error.downcast_ref::<crate::codex_scan_diagnostics::LoaderStage>()
+            == Some(&crate::codex_scan_diagnostics::LoaderStage::Prepare) =>
+        {
+            "unsupported"
+        }
+        _ => "error",
+    }
+}
+
+#[derive(Default)]
+struct Flags {
+    restarted: bool,
+    scheduled: bool,
+    agent: bool,
+    linked: bool,
+    server: bool,
+    automatic: bool,
+    person: bool,
+}
+
+fn classify(f: Flags) -> Option<Sender> {
+    if f.restarted {
+        None
+    } else if f.scheduled {
+        Some(Sender::Schedule)
+    } else if f.agent && f.linked {
+        Some(Sender::Agent)
+    } else if f.automatic || (f.agent && f.server) {
+        Some(Sender::App)
+    } else if f.agent {
+        Some(Sender::Agent)
+    } else if f.person {
+        Some(Sender::Person)
+    } else {
+        None
+    }
+}
+
+// Newest inserted threads, using the table order without reading any timestamps.
+// An attempt outliving its run must invalidate the binding even after a purge.
+// Check restarts across the entire run, including still-pending attempts.
+const SQL: &str = r#"
+WITH recent AS MATERIALIZED (
+  SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY rowid DESC LIMIT 5000
+), bound AS (
+  SELECT json_extract(a.payload_json,'$.nativeThreadId') native_id,
+         p.driver = 'codex' codex, a.run_id,
+         max(json_extract(a.payload_json,'$.startedAt') IS NOT NULL AND EXISTS (
+           SELECT 1 FROM orchestration_v2_projection_provider_turns t WHERE t.run_attempt_id=a.attempt_id
+         )) executed,
+         max(json_extract(p.payload_json,'$.firstRunOrdinal')) first_ordinal
+  FROM orchestration_v2_projection_run_attempts a
+  JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=a.provider_thread_id
+  WHERE (p.driver='codex' OR p.driver GLOB 'claudeAgent*')
+    AND json_type(a.payload_json,'$.nativeThreadId')='text'
+  GROUP BY 1,2,3
+)
+SELECT b.native_id, b.codex, b.executed, r.ordinal = b.first_ordinal,
+       h.thread_id IS NULL OR h.deleted_at IS NOT NULL OR m.message_id IS NULL,
+       EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts x
+               WHERE x.run_id=b.run_id AND json_extract(x.payload_json,'$.reason')='steering_restart'),
+       json_extract(m.payload_json,'$.scheduledTaskId') IS NOT NULL,
+       json_extract(m.payload_json,'$.createdBy')='agent',
+       json_extract(m.payload_json,'$.senderThreadId') IS NOT NULL OR json_type(m.payload_json,'$.linkedSender')='object',
+       json_extract(m.payload_json,'$.creationSource')='server',
+       json_extract(m.payload_json,'$.idleCompaction') IS NOT NULL
+         OR json_type(m.payload_json,'$.notification')='object'
+         OR json_type(m.payload_json,'$.delegatedCompletion')='object'
+         OR json_extract(r.payload_json,'$.restartContinuationOfRunId') IS NOT NULL
+         OR json_extract(r.payload_json,'$.usageLimitContinuationOfRunId') IS NOT NULL
+         OR json_type(h.payload_json,'$.workflowRun')='object'
+         OR json_extract(h.payload_json,'$.lineage.workflowStep')=1
+         OR json_extract(m.payload_json,'$.createdBy')='system',
+       json_extract(m.payload_json,'$.createdBy')='user'
+         AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile'),
+       (SELECT count(*) FROM recent)
+FROM bound b
+LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
+LEFT JOIN orchestration_v2_projection_threads h ON h.thread_id=r.thread_id
+LEFT JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId')
+WHERE h.thread_id IS NULL OR h.thread_id IN (SELECT thread_id FROM recent)
+"#;
+
+fn query(c: &Connection) -> Result<T3Dispatch> {
+    c.execute_batch("PRAGMA trusted_schema=OFF")?;
+    let mut stmt = c
+        .prepare(SQL)
+        .context(crate::codex_scan_diagnostics::LoaderStage::Prepare)?;
+    let mut rows = stmt.query([])?;
+    let mut map = T3Dispatch::default();
+    while let Some(row) = rows.next()? {
+        let flag = |i: usize| row.get::<_, Option<bool>>(i).map(Option::unwrap_or_default);
+        let source = if flag(1)? {
+            SnapshotSource::Codex
+        } else {
+            SnapshotSource::ClaudeCode
+        };
+        map.threads = row.get(12)?;
+        let session = map.sessions[source.slot()].entry(row.get(0)?).or_default();
+        session.incomplete |= flag(4)?;
+        if !flag(2)? || session.incomplete {
+            continue;
+        }
+        session.executed = true;
+        let sender = classify(Flags {
+            restarted: flag(5)?,
+            scheduled: flag(6)?,
+            agent: flag(7)?,
+            linked: flag(8)?,
+            server: flag(9)?,
+            automatic: flag(10)?,
+            person: flag(11)?,
+        });
+        match row.get::<_, Option<bool>>(3)? {
+            Some(true) => session.dispatch.opening = sender,
+            Some(false) => {
+                if let Some(s @ (Sender::Agent | Sender::App | Sender::Schedule)) = sender {
+                    session.dispatch.followups[s as usize] = true;
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(map)
+}

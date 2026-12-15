@@ -47,6 +47,7 @@ pub(in crate::snapshots) struct DesktopSessionFileFacts {
 /// file stats): rewriting one store file can select only its matching session.
 #[derive(Debug, Clone, Default)]
 pub(in crate::snapshots) struct ClaudeTitleMetadata {
+    pub(in crate::snapshots) t3_dispatch: Option<Arc<sources::t3_dispatch::T3Dispatch>>,
     pub(in crate::snapshots) titles: BTreeMap<String, ClaudeTitleCandidate>,
     account_identifier_hashes: BTreeMap<String, BTreeSet<String>>,
     pub(in crate::snapshots) original_identity_evidence:
@@ -1285,7 +1286,7 @@ crate::heap_layout_bound::fields!(ClaudeDesktopIdentityEvidence; account_identif
 crate::heap_layout_bound::fields!(ClaudeDesktopSpawnLineage; parent_session_id);
 crate::heap_layout_bound::fields!(ClaudeDesktopTitleIndexEntry; cli_session_id, title, user_set, account_identifier_hash, original_identity, desktop_session_id, spawned_from_desktop_session_id, spawned_from_unresolved, scheduled_task, scheduled_task_id);
 crate::heap_layout_bound::fields!(ClaudeTitleCandidate; title, user_set);
-crate::heap_layout_bound::fields!(ClaudeTitleMetadata; titles, account_identifier_hashes, original_identity_evidence, spawn_lineage, scheduled_tasks, scheduled_task_ids, recovered_account_holds, legacy_sidecar_fingerprint, sidecar_census_incomplete, original_identity_census_incomplete);
+crate::heap_layout_bound::fields!(ClaudeTitleMetadata; t3_dispatch, titles, account_identifier_hashes, original_identity_evidence, spawn_lineage, scheduled_tasks, scheduled_task_ids, recovered_account_holds, legacy_sidecar_fingerprint, sidecar_census_incomplete, original_identity_census_incomplete);
 
 impl DesktopSessionFileFacts {
     fn into_entry(

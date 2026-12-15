@@ -48,7 +48,7 @@ impl SnapshotAccumulator {
             source_file_fingerprint,
             attribution_context,
             None,
-            false,
+            &Default::default(),
         )
     }
 
@@ -92,7 +92,7 @@ impl SnapshotAccumulator {
         source_file_fingerprint: String,
         attribution_context: Option<&crate::session_attribution::SessionAttributionContext>,
         measured_repository_identity: Option<crate::context_footprint::RepositoryIdentity>,
-        emit_empty_pi_fork: bool,
+        facts: &crate::snapshots::FinishFacts,
     ) -> Vec<SnapshotItem> {
         // Defence in depth: the scan already refuses to collect the Workflow
         // journal, but the parse entry points are public, so nothing downstream
@@ -408,7 +408,7 @@ impl SnapshotAccumulator {
                 .claude_money
                 .as_deref()
                 .is_some_and(|money| money.entity.resolver_conflicts > 0);
-        if session_rows.is_empty() && !conflict_carrier && !emit_empty_pi_fork {
+        if session_rows.is_empty() && !conflict_carrier && !facts.pi_allow_zero {
             return Vec::new();
         }
         let mut model_usage: Vec<SnapshotModelUsage> = session_rows
@@ -674,6 +674,7 @@ impl SnapshotAccumulator {
                 SnapshotSource::Codex => self.origin.originator.clone(),
                 SnapshotSource::ClaudeCode | SnapshotSource::Pi => None,
             },
+            host_dispatch: facts.host_dispatch,
             attribution_facts,
         };
         item.snapshot_fingerprint = snapshot_fingerprint(self.source, &item);

@@ -918,6 +918,7 @@ mod native_lines {
             let facts = FinishFacts {
                 ownership_incomplete,
                 inherited_empty: false,
+                host_dispatch: None,
                 pi_allow_zero,
             };
             (facts, capture)

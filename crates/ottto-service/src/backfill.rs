@@ -1418,6 +1418,7 @@ mod tests {
             },
             origin: None,
             originator: None,
+            host_dispatch: None,
             attribution_facts: Vec::new(),
         }
     }

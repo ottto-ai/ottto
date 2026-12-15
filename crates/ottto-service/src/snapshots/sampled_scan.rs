@@ -22,6 +22,7 @@ pub(crate) struct SharedCache {
     /// Reusable Codex home facts for the active cycle scope only. Cycles are
     /// serialized; returning facts replace every idle scope's entry.
     sidecars: Mutex<BTreeMap<String, crate::snapshots::sources::codex::sidecar::SidecarFacts>>,
+    t3: Mutex<super::sources::t3_dispatch::Facts>,
     desktop_titles: Mutex<super::sources::claude::desktop_titles::DesktopTitleFacts>,
     pub(crate) withheld_memo: withheld_account::Memo,
     /// The resumable Codex job slot and held-singleton memo. Charged once,
@@ -39,6 +40,7 @@ impl Default for SharedCache {
     fn default() -> Self {
         Self {
             sidecars: Mutex::default(),
+            t3: Mutex::default(),
             desktop_titles: Mutex::default(),
             withheld_memo: Default::default(),
             cursor: Mutex::new(codex_cursor::CursorState::default()),
@@ -73,6 +75,7 @@ impl HeapLayoutBound for SharedCache {
         self.withheld_memo.heap_bound(c)?;
         self.cursor.heap_bound(c)?;
         self.sidecars.heap_bound(c)?;
+        self.t3.heap_bound(c)?;
         self.desktop_titles.heap_bound(c)?;
         c.add(self.root_reservation())
     }
@@ -94,6 +97,17 @@ impl SharedCache {
         let mut sidecars = self.sidecars.lock().unwrap_or_else(|e| e.into_inner());
         sidecars.clear();
         sidecars.insert(scope.0.clone(), facts);
+        result
+    }
+
+    pub(in crate::snapshots) fn t3_dispatch(
+        &self,
+        home: &Path,
+    ) -> Option<Arc<super::sources::t3_dispatch::T3Dispatch>> {
+        let borrow = || self.t3.lock().unwrap_or_else(|e| e.into_inner());
+        let mut facts = std::mem::take(&mut *borrow());
+        let result = super::sources::t3_dispatch::load(home, &mut facts);
+        *borrow() = facts;
         result
     }
 

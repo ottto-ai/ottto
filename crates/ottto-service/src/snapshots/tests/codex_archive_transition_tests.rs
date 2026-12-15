@@ -232,6 +232,7 @@ fn page_observed_hinted_at(
             .with_sampled_acquisition(cache, scope)
             .with_line_observer("test", Box::new(delivered.clone()));
             observe(&mut scan);
+            let dispatch = scan.codex_title_metadata.t3_dispatch.is_some();
             for _ in 0..100_000 {
                 match scan.step(None) {
                     OwnedSourceScanStep::Pending(mut next) => {
@@ -251,10 +252,15 @@ fn page_observed_hinted_at(
                             (codex_slots, &mut [0; 9]),
                             &claude_request_accounts::MixedUploads::default(),
                         );
-                        apply_upload_policy(
+                        crate::upload_policy::apply_upload_policy_with_scheduler_labels(
                             SnapshotSource::Codex,
                             &mut scan.snapshots,
-                            SnapshotUploadPolicy::default(),
+                            SnapshotUploadPolicy {
+                                session_attribution_enabled: dispatch,
+                                ..Default::default()
+                            },
+                            false,
+                            dispatch,
                         );
                         finalize_scan_after_policy(SnapshotSource::Codex, &mut scan, &mut index);
                         scan.finish_codex_capture_boundary(&mut index);
