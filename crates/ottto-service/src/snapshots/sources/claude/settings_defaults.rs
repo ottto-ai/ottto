@@ -87,7 +87,8 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// `precompute_compaction_enabled` is `precomputeCompactionEnabled`. Like
 /// `auto_compact_enabled`, the highest file with a boolean wins, and each is
 /// absent when no file sets a boolean: Claude Code's default, on, applies.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `Debug` prints no model key or text value; see its impl.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeConfigDefaults {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -104,6 +105,37 @@ pub(crate) struct ClaudeConfigDefaults {
     pub precompute_compaction_enabled: Option<bool>,
     pub selector_context: BTreeMap<String, String>,
     pub selector_sources: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ClaudeConfigDefaults {
+    /// Text values print as `<redacted>` and maps as their entry counts.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = |value: &Option<String>| value.as_ref().map(|_| "<redacted>");
+        f.debug_struct("ClaudeConfigDefaults")
+            .field("model", &text(&self.model))
+            .field("reasoning_effort", &text(&self.reasoning_effort))
+            .field(
+                "reasoning_effort_by_model",
+                &self.reasoning_effort_by_model.len(),
+            )
+            .field("approval_policy", &text(&self.approval_policy))
+            .field("fast_mode_enabled", &self.fast_mode_enabled)
+            .field("sandbox_mode", &text(&self.sandbox_mode))
+            .field("auto_compact_tokens", &self.auto_compact_tokens)
+            .field(
+                "auto_compact_tokens_by_model",
+                &self.auto_compact_tokens_by_model.len(),
+            )
+            .field("auto_compact_enabled", &self.auto_compact_enabled)
+            .field("idle_compaction_enabled", &self.idle_compaction_enabled)
+            .field(
+                "precompute_compaction_enabled",
+                &self.precompute_compaction_enabled,
+            )
+            .field("selector_context", &self.selector_context.len())
+            .field("selector_sources", &self.selector_sources.len())
+            .finish()
+    }
 }
 
 /// `selector_sources` label for a Fast default that no settings key sets.
@@ -182,8 +214,9 @@ impl ClaudeAutoCompactWindow {
 
 /// One per-model setting from one Claude Code settings file: its top-level
 /// value and its `modelSettings.<key>` values. For effort the top-level key is
-/// `effortLevel`, except in the user file (see `legacy_effort`).
-#[derive(Debug, Clone)]
+/// `effortLevel`, except in the user file (see `legacy_effort`). No `Debug`:
+/// it holds model keys and text values.
+#[derive(Clone)]
 struct ClaudeModelScope<T> {
     label: String,
     top_level: Option<T>,

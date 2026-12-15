@@ -126,7 +126,7 @@ fn the_env_window_resolves_as_claude_code_applies_it() {
     }
 }
 
-/// [privacy] Only the one env key is read: another entry, including one
+/// [behaviour] Only the one env key is read: another entry, including one
 /// Claude Code acts on, is neither reported nor printable.
 #[test]
 fn other_env_entries_are_never_read() {
@@ -141,4 +141,25 @@ fn other_env_entries_are_never_read() {
     for text in ["sentinel", "SYNTHETIC_TOKEN", "DISABLE_AUTO_COMPACT"] {
         assert!(!printed.contains(text), "{text}");
     }
+}
+
+/// [behaviour] Printing resolved defaults shows no model key or text value.
+#[test]
+fn printed_defaults_show_no_model_key() {
+    let user = json!({
+        "model": "sk-synthetic-sentinel",
+        "effortLevel": "high",
+        "modelSettings": {"sk-synthetic-sentinel": {"autoCompactWindow": 450000, "effortLevel": "low"}},
+    });
+    let defaults = resolve(&user, None, None);
+    assert_eq!(defaults.auto_compact_tokens_by_model.len(), 1);
+    let printed = format!(
+        "{defaults:?} {:?}",
+        ClaudeConfigDefaultsOutcome::Configured(Box::new(defaults.clone()))
+    );
+    assert!(!printed.contains("sk-synthetic"), "{printed}");
+    assert!(
+        printed.contains("auto_compact_tokens_by_model: 1"),
+        "{printed}"
+    );
 }

@@ -14069,6 +14069,22 @@ fn claude_runtime_defaults_upload_the_env_auto_compact_window() {
             serde_json::json!({"claude-opus-5-5": 500000})
         )
     );
+    // The exact bytes main uploads for this fixture, which reads no `env`.
+    assert_eq!(
+        without_env,
+        concat!(
+            r#"{"captured_at":"2026-07-25T10:00:00Z","provenance":"config_file","#,
+            r#""fast_mode_enabled":false,"auto_compact_tokens":400000,"#,
+            r#""auto_compact_tokens_by_model":{"claude-opus-5-5":500000},"#,
+            r#""auto_compact_enabled":true,"selector_context":{"#,
+            r#""auto_compact_enabled":"true","auto_compact_tokens":"400000","#,
+            r#""fast_mode_enabled":"false"},"selector_sources":{"#,
+            r#""auto_compact_enabled":"claude_code.settings.autoCompactEnabled","#,
+            r#""auto_compact_tokens":"claude_code.settings.autoCompactWindow","#,
+            r#""auto_compact_tokens_by_model":"claude_code.settings.modelSettings","#,
+            r#""fast_mode_enabled":"claude_code.default.fastMode"}}"#,
+        )
+    );
     let above_bound = wire(
         "auto-compact-env-above-bound",
         ", \"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"20000000\"",

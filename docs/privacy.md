@@ -493,18 +493,20 @@ match the account Ottto last verified as signed in to that folder; otherwise,
 for a skipped folder, or when either changes during the scan, it sends no pair.
 Per config folder it uploads, while Readable labels is explicitly on, its
 home-relative path (none outside your home folder; a folder inside it whose path
-cannot be sent is skipped, with no memory folders), its auto memory setting,
-that hash pair and, while the server asks for it, the auto-compact window,
-per-model windows and switch its own settings files and managed settings set,
-read and labelled as for agent status above (none when a settings file cannot
-be read), and the UTC day a folder under its `projects/` last changed; per
-memory folder, a folder id salted with a random key that
+cannot be sent is skipped, with no memory folders), its auto memory setting
+and that hash pair; per memory folder, a folder id salted with a random key that
 never leaves this Mac, the note count, total size, `MEMORY.md` counts, a
 repository hash when a recent session shows which repository the folder belongs
 to and, while Readable labels is explicitly on, the repository folder name and each note's
 file name, name (up to 128 characters), description (up to 200), type, size and
-day (at most 2,000 notes per folder and 1 MiB per upload). With Readable labels
-off it sends counts, hashes and the salted folder id only. Note text,
+day (at most 2,000 notes per folder and 1 MiB per upload). While the server
+asks for it, each scanned config folder also sends, whatever the Readable labels
+setting: its auto-compact settings (the window, the per-model windows for model
+ids that pass the same upload check as agent status, the auto-compact switch,
+and a fixed label naming the settings key that set the window), none when one
+of its settings files cannot be read; and the UTC day a folder under its
+`projects/` last changed. Apart from these, with Readable labels off it sends
+counts, hashes and the salted folder id only. Note text,
 project folder names and memory folder paths never leave the Mac, and a value
 that looks like a path (including a `projects/<folder>` reference), a link, an
 email address (in any script) or a credential is not sent. The daemon checks
