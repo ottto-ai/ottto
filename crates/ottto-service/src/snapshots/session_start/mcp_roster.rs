@@ -1181,8 +1181,12 @@ impl McpRoster {
         for row in &mut rows.rows {
             let metrics = &mut row.metrics;
             if full_measured {
-                metrics.full_count.get_or_insert(0);
-                metrics.full_chars.get_or_insert(0);
+                // Past a roster limit a full tool may have been dropped, so a
+                // row without full metrics is unknown there, not 0.
+                if !names_saturated {
+                    metrics.full_count.get_or_insert(0);
+                    metrics.full_chars.get_or_insert(0);
+                }
                 if instructions_known {
                     metrics.instructions_chars.get_or_insert(0);
                 }

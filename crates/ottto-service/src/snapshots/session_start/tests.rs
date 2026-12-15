@@ -337,22 +337,21 @@ fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
     assert_eq!(rows("copied.jsonl", inherited), Value::Null);
 }
 
-/// [regress] An image or document in request 1's prompt keeps the split:
-/// the prompt counts its text only and the blocks are counted apart, also
-/// across a checkpoint (the opening-settings fact). A prompt without them
-/// sends no count.
+/// [regress] An image or document in request 1's user prompt keeps the
+/// split: the prompt counts its text only and the blocks are counted apart,
+/// also across a checkpoint (the opening-settings fact). A prompt without
+/// them sends no count, and media outside a user message still refuses it.
 #[test]
 fn request_one_media_blocks_keep_the_split() {
     use crate::durable_tail_codec::{Dec, Durable, Enc};
-    let start = |media: Option<&str>| {
+    let text = json!({"type":"text", "text":"look"});
+    let start = |role: &str, content: Vec<Value>| {
         let mut state = SessionStartState::default();
-        let mut content = vec![json!({"type":"text", "text":"look"})];
-        content.extend(media.map(|kind| json!({"type":kind})));
         for line in [
             json!({"type":"api-request-shape", "shapeHash":"s", "shape":{"tools":[]}}),
-            json!({"type":"api-request-blob", "hash":"user",
-                "message":{"role":"user", "content":content}}),
-            json!({"type":"api-request", "shapeHash":"s", "tail":["user"]}),
+            json!({"type":"api-request-blob", "hash":"blob",
+                "message":{"role":role, "content":content}}),
+            json!({"type":"api-request", "shapeHash":"s", "tail":["blob"]}),
         ] {
             state.observe_claude_line(&line, 0, None);
         }
@@ -367,23 +366,25 @@ fn request_one_media_blocks_keep_the_split() {
             restored.take_start_media_blocks(&mut d).unwrap();
         }
         d.finish().unwrap();
-        restored
-            .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
-            .expect("measured")
+        let start = restored.finish(true, None, CLAUDE_PARTS_METHOD, None, None, None);
+        serde_json::to_value(start).unwrap()
     };
-    for kind in ["image", "document"] {
-        let start = start(Some(kind));
-        assert_eq!(
-            start.start_parts_method,
-            Some(CLAUDE_PARTS_METHOD),
-            "{kind}"
-        );
-        assert_eq!(start.start_chars_prompt, Some(4), "{kind}");
-        assert_eq!(start.start_prompt_media_blocks, Some(1), "{kind}");
+    for (content, prompt) in [
+        (vec![json!({"type":"image"}), text.clone()], 4),
+        (vec![text.clone(), json!({"type":"document"})], 4),
+        (vec![json!({"type":"image"})], 0),
+    ] {
+        let start = start("user", content);
+        assert_eq!(start["start_parts_method"], CLAUDE_PARTS_METHOD, "{start}");
+        assert_eq!(start["start_chars_prompt"], prompt, "{start}");
+        assert_eq!(start["start_prompt_media_blocks"], 1, "{start}");
     }
-    let plain = serde_json::to_value(start(None)).unwrap();
+    let plain = start("user", vec![text.clone()]);
     assert_eq!(plain["start_chars_prompt"], 4);
     assert!(plain.get("start_prompt_media_blocks").is_none());
+    let system = start("system", vec![json!({"type":"image"})]);
+    assert!(system.get("start_parts_method").is_none(), "{system}");
+    assert!(system.get("start_prompt_media_blocks").is_none());
 }
 
 /// Unknown, never 0, when request 1 is not fully recorded: no shape record,

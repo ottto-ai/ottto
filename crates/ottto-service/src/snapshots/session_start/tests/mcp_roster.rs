@@ -335,6 +335,52 @@ fn incomplete_request_proof_withholds_full_rows() {
     }
 }
 
+/// [regress] Row overflow on a measured image opening keeps admitted full
+/// metrics and clears deferred and late counts. A row whose full tool was
+/// dropped gets no full metrics, not a 0.
+#[test]
+fn opaque_opening_overflow_keeps_only_admitted_full_metrics() {
+    let mut state = new_state();
+    deferred(&mut state, 0, &["mcp__dropped__fetch"]);
+    let instructions = "a".repeat(300);
+    attach(
+        &mut state,
+        0,
+        json!({"type":"mcp_instructions_delta",
+            "addedNames":["dropped"], "addedBlocks":[instructions]}),
+    );
+    let mut tools: Vec<Value> = (0..256)
+        .map(|i| json!({"name":format!("mcp__server-{i:03}__run")}))
+        .collect();
+    tools.push(json!({"name":"mcp__dropped__pinned"}));
+    state.observe_claude_line(&opening_shape(tools), 0, None);
+    observe_system(
+        &mut state,
+        &format!("# MCP Server Instructions\nPreamble.\n\n{instructions}"),
+    );
+    observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
+    let mut request = image_request();
+    request["tail"] = json!(["system", "opaque"]);
+    state.observe_claude_line(&request, 0, None);
+    deferred(&mut state, 1, &["mcp__server-000__late"]);
+    let wire = finish(state, true, false, true);
+    assert_eq!(wire["start_prompt_media_blocks"], 1);
+    let dropped = named(&wire, "dropped");
+    assert_eq!(dropped["deferred_chars"], units("mcp__dropped__fetch"));
+    assert!(dropped.get("deferred_count").is_none());
+    assert!(dropped.get("full_count").is_none());
+    assert!(dropped.get("full_chars").is_none());
+    let rows = wire["start_mcp_servers"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| row["full_count"].as_u64())
+            .sum::<u64>(),
+        255
+    );
+    assert!(rows.iter().all(|row| row.get("late_count").is_none()));
+    assert!(named(&wire, "server-000")["full_chars"].as_u64().unwrap() > 0);
+}
+
 /// [regress] A single server can overflow the name limit. Full metrics stay
 /// exact and the deferred and late counts are withheld only after saturation.
 #[test]

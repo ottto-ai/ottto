@@ -1255,7 +1255,9 @@ impl SessionStartState {
                     let digest = blob.config_digest.get_or_insert_with(ConfigDigest::default);
                     blob.parts[Part::McpNames as usize] += json_units_digest(tool, Some(digest));
                 }
-                (Some("image" | "document"), _) => blob.parts[BLOB_OPAQUE] += 1,
+                (Some("image" | "document"), _) if role == "user" => blob.parts[BLOB_OPAQUE] += 1,
+                // Media outside a user message stays unmeasurable.
+                (Some("image" | "document"), _) => blob.unmeasurable = true,
                 _ => blob.parts[Part::Other as usize] += json_units(item),
             }
         }
