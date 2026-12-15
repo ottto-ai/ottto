@@ -3616,7 +3616,7 @@ done
                                 "session_titles_enabled": hints == 1,
                                 "mcp_tool_catalog_contract": tool_catalog::CONTRACT,
                                 "mcp_tool_catalog_epoch": 1,
-                                "mcp_tool_catalog_consent_CATALOG_CONSENT_SINCE": CATALOG_CONSENT_SINCE,
+                                "mcp_tool_catalog_consent_since": CATALOG_CONSENT_SINCE,
                             })
                             .to_string(),
                         ),
