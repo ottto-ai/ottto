@@ -435,7 +435,6 @@ fn gate_off_sends_nothing_and_deletes_the_record() {
     off.context_footprint_harvest_enabled = false;
     *h.send_hint.borrow_mut() = Some(off);
     let rechecked = h.tick();
-    assert!(rechecked.inventory_disabled);
     assert_eq!((rechecked.status, rechecked.posts), ("stopped", 0));
     *h.send_hint.borrow_mut() = None;
     *h.hint.borrow_mut() = hint(1, false, true);

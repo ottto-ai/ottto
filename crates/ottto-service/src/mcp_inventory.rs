@@ -2378,13 +2378,18 @@ fn harvest_source(
     let hint = crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
     })
-    .ok();
+    .ok()
+    // The catalog's send-time recheck is the newer answer: an opt-out or
+    // Readable labels turned off since the first answer stops this pass too.
+    .map(|hint| {
+        catalog
+            .observe(client, &relay_token, home, &hint)
+            .unwrap_or(hint)
+    });
     if !harvest_allowed(
         &marker,
         &identity,
-        hint.as_ref().map(|hint| {
-            catalog.observe(client, &relay_token, home, hint) && inventory_harvest_enabled(hint)
-        }),
+        hint.as_ref().map(inventory_harvest_enabled),
     ) {
         return Ok(());
     }
@@ -3533,6 +3538,9 @@ done
         UploadError,
         SourceDisabled,
         NamesOff,
+        /// The first hint opens the tool-name catalog; every later one (the
+        /// catalog's send-time recheck) has Readable labels off.
+        NamesOffAtRecheck,
     }
 
     /// Mock backend accepting exactly `count` requests, dispatching by path:
@@ -3550,6 +3558,7 @@ done
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock backend");
         let address = listener.local_addr().expect("addr");
         let handle = std::thread::spawn(move || {
+            let mut hints = 0;
             for _ in 0..count {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -3587,10 +3596,27 @@ done
                             .to_string(),
                     )
                 } else if text.contains("/activity-hints") {
+                    hints += 1;
                     match hint {
                         HintMode::Error => {
                             ("500 Internal Server Error", r#"{"error":"x"}"#.to_string())
                         }
+                        HintMode::NamesOffAtRecheck => (
+                            "200 OK",
+                            json!({
+                                "source": "claude_code", "server_time": CATALOG_CONSENT_SINCE,
+                                "record_count_15m": 0, "record_count_24h": 0,
+                                "local_usage_reconciliation_enabled": true,
+                                "backfill_window_days": 183,
+                                "recommended_scan_after": CATALOG_CONSENT_SINCE,
+                                "mcp_inventory_harvest_enabled": true,
+                                "session_titles_enabled": hints == 1,
+                                "mcp_tool_catalog_contract": tool_catalog::CONTRACT,
+                                "mcp_tool_catalog_epoch": 1,
+                                "mcp_tool_catalog_consent_since": CATALOG_CONSENT_SINCE,
+                            })
+                            .to_string(),
+                        ),
                         mode => (
                             "200 OK",
                             format!(
@@ -3700,6 +3726,120 @@ done
             &destination_identity(&cc_device("device_test"), "otm_test", &base),
             None,
         ));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    const CATALOG_CONSENT_SINCE: &str = "2026-12-09T00:00:00Z";
+
+    /// Readable labels turned off between the pass's first settings answer
+    /// and the catalog's send-time recheck: the recheck stops the whole
+    /// inventory pass, so no MCP server is launched and no inventory goes.
+    #[test]
+    fn readable_labels_off_at_the_catalog_recheck_stops_the_inventory_pass() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let (home, support_dir) = mock_cc_home("harvest-late-names-off");
+        // One closed Claude opening, born now.
+        let transcripts = home.join("seed");
+        fs::create_dir_all(transcripts.join("repo")).unwrap();
+        let path = transcripts.join("repo/s1.jsonl");
+        let stamp = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+        let lines = [
+            json!({"type": "attachment", "attachment": {"type": "deferred_tools_delta",
+                "addedNames": ["mcp__docs__fetch"]}}),
+            json!({"type": "user", "message": {"role": "user", "content": "hi"}}),
+            json!({"type": "assistant", "requestId": "r1", "message": {"id": "m1",
+                "role": "assistant", "model": "claude-fable-5-1",
+                "usage": {"input_tokens": 1, "output_tokens": 1}, "content": []}}),
+        ];
+        let body: String = lines
+            .into_iter()
+            .map(|mut line| {
+                line["sessionId"] = json!("s1");
+                line["timestamp"] = json!(stamp);
+                line.to_string() + "\n"
+            })
+            .collect();
+        fs::write(&path, body).unwrap();
+        let Some(born) = fs::metadata(&path)
+            .ok()
+            .and_then(|metadata| crate::snapshots::file_birth_nanos(&metadata))
+        else {
+            eprintln!("no file birth on this platform; catalog recheck not exercised");
+            return;
+        };
+
+        // token + the pass's hint + the send-time recheck; no catalog POST, no
+        // inventory POST.
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (base, server) = mock_backend(captured.clone(), 3, HintMode::NamesOffAtRecheck);
+        let client = SnapshotApiClient::new(base.clone());
+        let device = cc_device("device_test");
+        let identity = destination_identity(&device, "otm_test", &base);
+
+        // An earlier pass: consent from two hours ago, then the opening read
+        // and its list kept pending (that pass's send-time recheck failed).
+        let open = crate::snapshot_client::decode_activity_hint(json!({
+            "source": "claude_code", "server_time": CATALOG_CONSENT_SINCE,
+            "record_count_15m": 0, "record_count_24h": 0,
+            "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
+            "recommended_scan_after": CATALOG_CONSENT_SINCE,
+            "session_titles_enabled": true, "workspace_labels_enabled": true,
+            "mcp_inventory_harvest_enabled": true,
+            "mcp_tool_catalog_contract": tool_catalog::CONTRACT,
+            "mcp_tool_catalog_epoch": 1,
+            "mcp_tool_catalog_consent_since": CATALOG_CONSENT_SINCE,
+        }))
+        .unwrap();
+        let seen = tool_catalog::Seen {
+            support_dir: &support_dir,
+            source: SnapshotSource::ClaudeCode,
+            device: &device,
+            identity: &identity,
+            authority: tool_catalog::authority(&support_dir),
+        };
+        let roots = || -> Result<Vec<PathBuf>> { Ok(vec![transcripts.clone()]) };
+        let fetch_hint =
+            || -> Result<(crate::snapshot_client::ActivityHintResponse, SystemTime)> {
+                Err(anyhow!("hint outage"))
+            };
+        let post = |_: &[u8]| -> Result<Option<Value>> { panic!("no catalog POST") };
+        let io = tool_catalog::Io {
+            roots: &roots,
+            fetch_hint: &fetch_hint,
+            post: &post,
+        };
+        let opened = SystemTime::now() - Duration::from_secs(2 * 3600);
+        tool_catalog::tick(&seen, &io, &open, SystemTime::now(), opened);
+        let settled = UNIX_EPOCH
+            + Duration::from_nanos(u64::try_from(born + 1_000_000).unwrap())
+            + Duration::from_secs(10 * 60);
+        let read = tool_catalog::tick(&seen, &io, &open, SystemTime::now(), settled);
+        assert_eq!((read.files, read.post_failed, read.pending), (1, 1, 1));
+
+        run_harvest(&client, &device, &base, &home, &support_dir)
+            .expect("the late Off stops the pass quietly");
+
+        server.join().expect("server thread");
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.contains("/activity-hints"))
+                .count(),
+            2,
+            "the catalog rechecked the settings before sending"
+        );
+        assert!(!requests
+            .iter()
+            .any(|request| request.contains("/mcp/tool-catalog")));
+        assert_eq!(inventory_post_count(&requests), 0);
+        assert!(!cache_path(&support_dir, SnapshotSource::ClaudeCode).exists());
+        assert!(
+            !remembered_policy(&support_dir, &identity, None).names(),
+            "the newer answer is the one remembered"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
