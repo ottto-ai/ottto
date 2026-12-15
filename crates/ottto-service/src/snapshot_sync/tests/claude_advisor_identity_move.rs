@@ -532,15 +532,17 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
             ([0, 0], expected.clone(), 0),
             "B's settled shares accept B's own evidence"
         );
-        // Each frozen row refuses a same-key change: r0 A->B at 07:00, the
-        // request B->A at 08:00 (each of its rows) and the side call B->A at
-        // 09:00. Money is equal; r2 and the gap keep B.
+        // Each frozen row refuses a same-key change, and only those: r0
+        // A->B at 07:00, the request B->A at 08:00 (each of its rows), and
+        // r2 and the side call B->A at 09:00. The gap's row was never frozen
+        // (a carried share is placement, never proof): it follows r2's new
+        // account as a carried A share with no refusal. Money is equal.
         publish(
             &c,
             &[
                 told("r0", 11, B, "07:00:10", Some(110)),
                 adv(A, cost),
-                r2(),
+                told("r2", 12, A, "09:00:10", Some(120)),
                 told("side", 5, A, "09:00:20", Some(50)),
             ],
         );
@@ -548,16 +550,21 @@ fn advisor_move(cost: Option<u64>, tagged_first: bool) {
         assert!(changed >= 3, "accepted_share_changed in all three hours");
         assert_eq!(vanished, 0, "every frozen row is still present");
         assert!(refusals > 0, "refused");
-        let expected = refused_at(
-            refused_at(
-                expected_shares(priced, told_origin, untagged(), true),
-                key("07:00:00", EXECUTOR, MATCHED, own(A)),
-            ),
+        let mut expected = expected_shares(priced, told_origin, untagged(), true);
+        for refused in [
+            key("07:00:00", EXECUTOR, MATCHED, own(A)),
+            key("09:00:00", EXECUTOR, MATCHED, own(B)),
             key("09:00:00", EXECUTOR, REPORTED, own(B)),
-        );
+        ] {
+            expected = refused_at(expected, refused);
+        }
+        let gap = expected
+            .remove(&key("09:00:00", EXECUTOR, None, carried(B)))
+            .expect("the gap's share");
+        expected.insert(key("09:00:00", EXECUTOR, None, carried(A)), gap);
         assert_eq!(
             refused, expected,
-            "each changed share is sent untagged with equal money"
+            "each frozen row's changed share is sent untagged, the gap follows r2"
         );
     });
 }
