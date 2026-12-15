@@ -1068,7 +1068,7 @@ fn e2_identity_move_carries_the_advisor_part() {
         let mut telemetry = row("r", 1, 10);
         telemetry.cost_usd_micros = cost;
         let telemetry = refingerprint(telemetry);
-        attach_page(&mut items, &sidecar(&[telemetry.clone()]));
+        attach_page(&mut items, &sidecar(std::slice::from_ref(&telemetry)));
         let occurrence = items[0]
             .claude_usage_occurrences
             .values()
