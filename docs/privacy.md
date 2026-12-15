@@ -478,17 +478,78 @@ check of the server's settings (usually within about five minutes; a long scan
 or a backoff after errors can delay it); a setting turned off and on again
 between two checks is not noticed.
 
-Claude Code context read: while Claude is on for this Mac and **Usage check from
-your Mac** is on, about every six hours (30 minutes after a pass skipped near a sign-in
-expiry) the daemon runs `claude -p /context --no-session-persistence
---output-format json` on Claude Code's default sign-in, in each of up to 12
-workspaces used in the last 14 days; `/context` is a local command that sends
-no prompt (Claude Code may still contact Anthropic while starting), no session
-is saved, and `--strict-mcp-config` keeps MCP servers from starting except in
-the most recently used workspace. Its upload includes the model, token totals per
-context category and, while Readable labels is on, the memory files, skills,
-custom agents and MCP tools it lists with their token counts, when the result
-changes (an unchanged result at most weekly); setting
+Claude Code context read runs while Claude is on for this Mac and **Usage check
+from your Mac** is on. About every six hours (30 minutes after a pass skipped
+near a sign-in expiry, or while an earlier read's Claude Code process still
+holds the empty folder below), the daemon runs `claude -p /context` on Claude
+Code's default sign-in for each of up to 12 workspaces used in the last 14 days.
+`/context` is a local command that sends no prompt (Claude Code may still
+contact Anthropic while starting). Every read passes `--no-session-persistence`
+(no session is saved), settings that ask Claude Code to turn its OpenTelemetry
+exporters off, and a reserved `--session-id` (the one Verify uses) that
+Ottto's local telemetry relay drops, so the read never shows up as a session in
+Ottto. An exporter your organization enforces through managed settings
+outranks those settings and stays on, so its own collector can still receive
+the read's telemetry. `--strict-mcp-config` keeps MCP servers from starting in
+every read but one per pass: the read of the most recently used workspace you
+trusted (below). On a machine with a readable, valid `managed-mcp.json`,
+[Claude Code rejects strict MCP at startup](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
+Ottto skips those reads. The one trusted MCP sample can still run, so a pass
+with no trusted workspaces collects no context data on that machine.
+Print mode skips Claude Code's folder-trust prompt, so the daemon
+follows the answer you gave in Claude Code itself: once per pass it reads
+`projects` from `~/.claude.json` and from the `.claude.json` of each Claude
+account folder registered with Ottto (trust is your answer about a folder,
+whichever account you gave it under). A file that cannot be read or parsed is
+skipped and grants nothing that pass, and a file is used only when it and the
+folder holding it are yours and writable by no one else (when `~/.claude.json`
+is a link, the folder of the file it points to as well). On macOS the daemon
+skips a trust file when an extended access control list grants access or
+cannot be checked on the file or a required containing folder. Deny-only
+lists are accepted. A workspace you
+trusted there is read inside the workspace with its own settings and hooks, as
+in your own Claude Code sessions there: hook output is part of what a session
+there starts with. Trusted means the folder itself or a folder above it, up to
+the root of the git repository it sits in and never your home folder (as in
+Claude Code, a repository inside a trusted folder, such as a clone or a
+submodule, needs its own answer), or, for a git worktree whose folders are
+yours alone, that its main checkout's own git records list and that links back
+to it, that main checkout. On macOS the worktree's folders and `.git` file
+must also pass the access control list check. The daemon checks repository
+boundaries from the opened workspace and its verified ancestors. The read
+starts in the folder whose trust was checked, even if the workspace path is
+pointed elsewhere meanwhile. One
+difference from your own sessions: in the pass's one MCP read, Claude Code
+starts the servers in the workspace's `.mcp.json` without the per-server
+approval an interactive session asks for. Any other workspace, or every
+workspace when no file says so, is read from one fixed, empty folder only you
+can open (`<support>/claude-empty-cwd`) with `--add-dir <workspace>`, hooks off
+and no MCP servers, so the workspace's own hooks, helper commands such as
+`apiKeyHelper`, environment settings and `.mcp.json` servers are not applied.
+Claude Code still reads `enabledPlugins` from an added workspace, so it can
+switch on a plugin you have installed: its skills, commands and subagents
+load, while its hooks stay off and its MCP servers do not start. Claude Code
+2.1.319 and later ignore an added workspace's `extraKnownMarketplaces` unless
+Claude Code has saved trust for that folder (which it may have even when Ottto
+reads it from the empty folder, for example when Ottto skipped the file that
+holds it); earlier versions always use them, so a workspace could name a
+plugin marketplace that Claude Code then fetches. Skills, commands, subagents
+and, with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, CLAUDE.md files also
+load from the workspace. Hooks your organization manages (managed settings, or
+plugins it force-enables) can still run, as in any Claude Code session.
+The daemon leaves any contents that appear in the empty folder in place. If
+the folder is a link, is unavailable, belongs to another user or contains
+any entry, the empty-folder reads of that pass are skipped. On macOS a grant
+in the folder's extended access control list or an error checking the list
+also makes the folder unavailable. Each pass's diagnostics line records the reason (`probe_folder`).
+Uploads mark how they were read (`counter_source`
+`claude_code_context_v1` inside the workspace, `claude_code_context_add_dir_v1`
+from the empty folder). The instruction inventory records a repository-root
+start only when Claude actually started inside that root. Uploads include the
+model, token totals per context category
+and, while Readable labels is on, the memory files, skills, custom agents and
+MCP tools it lists with their token counts, when the result changes (an
+unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 

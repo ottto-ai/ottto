@@ -1358,6 +1358,32 @@ persisted). Coverage follows that read:
 Each footprint cycle's `context_footprint_harvest_metrics` line adds these
 counts, with no paths or values:
 
+- `probe_folder` (this cycle, when at least one workspace was found): `ok`, or
+  why the fixed working folder `<support>/claude-empty-cwd` stopped the
+  cycle's empty-folder `/context` reads: `not_empty`, `symlink`,
+  `not_a_directory`, `not_owned` or `unavailable`. On macOS, a folder is
+  `unavailable` when its extended access control list grants access or
+  cannot be checked. The daemon preserves the folder's contents. Empty or remove
+  a populated folder to resume empty-folder reads. The next read recreates a
+  missing folder.
+- `managed_mcp_blocked` (this cycle): reads skipped because a readable,
+  valid `managed-mcp.json` makes Claude Code reject `--strict-mcp-config`.
+  Empty-folder reads always require strict mode. The one read that samples
+  MCP servers in a trusted workspace can still run.
+  [Claude Code managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
+- `trust_files_read`, `trust_files_missing`, `trust_files_skipped` (this
+  cycle): Claude Code `.claude.json` files (the default one and one per
+  registered Claude account folder) read for folder trust, absent, or skipped:
+  unreadable, not a regular file, over 64 MiB, not valid JSON, or a file
+  (or the folder holding it) that is not yours alone to write. On macOS,
+  access grants in an extended access control list or an error checking the
+  list also skip the file. Deny-only lists are accepted.
+  A skipped file grants no trust that cycle.
+- `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
+  selections, counted before each read starts (a read refused before Claude
+  Code starts still counts): workspaces routed to a read inside the folder
+  because you trusted it in Claude Code, and workspaces routed to the empty
+  folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
