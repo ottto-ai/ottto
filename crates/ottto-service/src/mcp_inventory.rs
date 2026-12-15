@@ -2375,20 +2375,31 @@ fn harvest_source(
 
     let marker = org_disabled_marker_path(support_dir, source);
     let catalog = tool_catalog::Inventory::new(support_dir, source, device, &identity);
-    let hint = crate::snapshot_sync::small_source_upload(source, || {
+    let first = crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
     })
     .ok();
+    // The catalog's send-time recheck is the newer answer: an opt-out or
+    // Readable labels turned off since the first answer stops this pass too.
+    // A recheck older than an Off seen meanwhile stops it as well.
+    let recheck = first
+        .as_ref()
+        .map(|hint| catalog.observe(client, &relay_token, home, hint));
+    let hint = match recheck {
+        Some(tool_catalog::Recheck::Stale) => return Ok(()),
+        Some(tool_catalog::Recheck::Newer(newer)) => Some(*newer),
+        _ => first,
+    };
+    // Remembered before any stop, so a later pass whose hint fails reads the
+    // newest answer.
+    let policy = remembered_policy(support_dir, &identity, hint.as_ref());
     if !harvest_allowed(
         &marker,
         &identity,
-        hint.as_ref().map(|hint| {
-            catalog.observe(client, &relay_token, home, hint) && inventory_harvest_enabled(hint)
-        }),
+        hint.as_ref().map(inventory_harvest_enabled),
     ) {
         return Ok(());
     }
-    let policy = remembered_policy(support_dir, &identity, hint.as_ref());
     // An inventory is nothing but names, and building one launches MCP servers.
     if !policy.names() {
         return Ok(());
@@ -3486,7 +3497,7 @@ url = "https://unset.test/mcp"
 
     /// Write a CC home whose single configured stdio server is a mock MCP server
     /// speaking line-delimited JSON-RPC. Returns `(home, support_dir)`.
-    fn mock_cc_home(name: &str) -> (PathBuf, PathBuf) {
+    pub(super) fn mock_cc_home(name: &str) -> (PathBuf, PathBuf) {
         let home = test_home(name);
         let support_dir = home.join("support");
         fs::create_dir_all(&support_dir).unwrap();
@@ -3494,6 +3505,7 @@ url = "https://unset.test/mcp"
         fs::write(
             &script,
             r#"#!/bin/sh
+: > "$0.started"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*|*'"method": "initialize"'*)
@@ -3526,30 +3538,53 @@ done
 
     /// How the mock backend answers the activity-hint poll.
     #[derive(Clone, Copy)]
-    enum HintMode {
+    pub(super) enum HintMode {
         Enabled,
         Disabled,
         Error,
         UploadError,
         SourceDisabled,
         NamesOff,
+        /// The first hint opens the tool-name catalog; every later one (the
+        /// catalog's send-time recheck) carries these two switches.
+        CatalogRecheck {
+            names: bool,
+            harvest: bool,
+        },
     }
+
+    /// When the tool-name catalog's consent began, in `NamesOffAtRecheck` hints.
+    pub(super) const CATALOG_CONSENT_SINCE: &str = "2026-12-09T00:00:00Z";
 
     /// Mock backend accepting exactly `count` requests, dispatching by path:
     /// `/relay-token` → token, `/activity-hints` → an activity hint carrying the
     /// requested `mcp_inventory_harvest_enabled` (or HTTP 500 for `Error`), and
     /// anything else → an inventory ack. Each captured request (line + headers +
     /// full body) is pushed to `captured`.
-    fn mock_backend(
+    pub(super) fn mock_backend(
         captured: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         count: usize,
         hint: HintMode,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        mock_backend_with(captured, count, hint, None)
+    }
+
+    /// Runs before the mock answers the `n`th activity-hint request.
+    pub(super) type OnHint = Box<dyn Fn(usize) + Send>;
+
+    /// `mock_backend`, calling `on_hint` before each activity-hint answer.
+    pub(super) fn mock_backend_with(
+        captured: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        count: usize,
+        hint: HintMode,
+        on_hint: Option<OnHint>,
     ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::Read;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock backend");
         let address = listener.local_addr().expect("addr");
         let handle = std::thread::spawn(move || {
+            let mut hints = 0;
             for _ in 0..count {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -3587,10 +3622,30 @@ done
                             .to_string(),
                     )
                 } else if text.contains("/activity-hints") {
+                    hints += 1;
+                    if let Some(on_hint) = &on_hint {
+                        on_hint(hints);
+                    }
                     match hint {
                         HintMode::Error => {
                             ("500 Internal Server Error", r#"{"error":"x"}"#.to_string())
                         }
+                        HintMode::CatalogRecheck { names, harvest } => (
+                            "200 OK",
+                            json!({
+                                "source": "claude_code", "server_time": CATALOG_CONSENT_SINCE,
+                                "record_count_15m": 0, "record_count_24h": 0,
+                                "local_usage_reconciliation_enabled": true,
+                                "backfill_window_days": 183,
+                                "recommended_scan_after": CATALOG_CONSENT_SINCE,
+                                "mcp_inventory_harvest_enabled": hints == 1 || harvest,
+                                "session_titles_enabled": hints == 1 || names,
+                                "mcp_tool_catalog_contract": tool_catalog::CONTRACT,
+                                "mcp_tool_catalog_epoch": 1,
+                                "mcp_tool_catalog_consent_since": CATALOG_CONSENT_SINCE,
+                            })
+                            .to_string(),
+                        ),
                         mode => (
                             "200 OK",
                             format!(
@@ -3629,7 +3684,7 @@ done
         (format!("http://{address}"), handle)
     }
 
-    fn cc_device(device_id: &str) -> LocalDeviceBinding {
+    pub(super) fn cc_device(device_id: &str) -> LocalDeviceBinding {
         LocalDeviceBinding {
             device_id: device_id.to_string(),
             machine_id: Some("otm_test".to_string()),
@@ -3637,7 +3692,7 @@ done
         }
     }
 
-    fn run_harvest(
+    pub(super) fn run_harvest(
         client: &SnapshotApiClient,
         device: &LocalDeviceBinding,
         base: &str,
@@ -3703,7 +3758,7 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
-    fn inventory_post_count(requests: &[String]) -> usize {
+    pub(super) fn inventory_post_count(requests: &[String]) -> usize {
         requests
             .iter()
             .filter(|r| r.contains("POST /api/v1/mcp/inventory"))
