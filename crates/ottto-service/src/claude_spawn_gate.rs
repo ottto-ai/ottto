@@ -352,17 +352,18 @@ impl FixedEmptyDirRefusal {
 static FIXED_EMPTY_DIR_IN_USE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The fixed folder, checked empty and owner-only for one run. One run holds
-/// it at a time; drop removes anything the run left inside, so it stays empty.
+/// The fixed folder, checked empty and owner-only for one run, and held open:
+/// the run's Claude Code process starts in this directory, whatever its path
+/// names by then, and cleanup works only inside it. One run holds it at a
+/// time; drop removes anything the run left inside, so it stays empty.
 pub(crate) struct FixedEmptyDir {
     path: std::path::PathBuf,
-    id: DirId,
+    #[cfg(unix)]
+    dir: std::fs::File,
 }
 
 #[cfg(unix)]
 type DirId = (u64, u64);
-#[cfg(not(unix))]
-type DirId = ();
 
 #[cfg(unix)]
 fn dir_id(metadata: &std::fs::Metadata) -> DirId {
@@ -370,35 +371,173 @@ fn dir_id(metadata: &std::fs::Metadata) -> DirId {
     (metadata.dev(), metadata.ino())
 }
 
-#[cfg(not(unix))]
-fn dir_id(_: &std::fs::Metadata) -> DirId {}
-
 impl FixedEmptyDir {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    /// Starts `command`'s process in this directory.
+    pub(crate) fn start_in(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            start_in_dir(command, &self.dir)
+        }
+        #[cfg(not(unix))]
+        {
+            command.current_dir(&self.path);
+            Ok(())
+        }
     }
 }
 
 impl Drop for FixedEmptyDir {
     fn drop(&mut self) {
         // The folder was empty when this run took it, so whatever is inside
-        // now was written during the run. Only the same folder is emptied: a
-        // link or another folder put in its place is left alone. Links inside
-        // are removed, never followed.
-        let same = std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
-            !metadata.file_type().is_symlink() && metadata.is_dir() && dir_id(&metadata) == self.id
-        });
-        if let Some(entries) = same.then(|| std::fs::read_dir(&self.path).ok()).flatten() {
-            for entry in entries.flatten() {
-                let child = entry.path();
-                let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    std::fs::remove_dir_all(&child)
-                } else {
-                    std::fs::remove_file(&child)
-                };
+        // now was written during the run. It is emptied only while its path
+        // still names this same directory, and only through the open handle:
+        // a link or another folder put in its place, or anything swapped in
+        // below it, is never followed or emptied.
+        #[cfg(unix)]
+        if let Ok(opened) = self.dir.metadata() {
+            let same = std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+                !metadata.file_type().is_symlink()
+                    && metadata.is_dir()
+                    && dir_id(&metadata) == dir_id(&opened)
+            });
+            if same {
+                remove_contents_at(&self.dir, dir_id(&opened).0, 0);
             }
         }
         FIXED_EMPTY_DIR_IN_USE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Starts `command`'s process in the directory `dir` is open on, whatever its
+/// path names by the time the process starts.
+#[cfg(unix)]
+pub(crate) fn start_in_dir(
+    command: &mut std::process::Command,
+    dir: &std::fs::File,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // A close-on-exec copy that the command owns and drops with itself.
+    let dir = dir.try_clone()?;
+    // SAFETY: `fchdir` is async-signal-safe and uses only this descriptor,
+    // which the closure keeps open.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(dir.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Opens a directory for [`start_in_dir`]; `no_follow` refuses a link as the
+/// last path component.
+#[cfg(unix)]
+pub(crate) fn open_dir(path: &Path, no_follow: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut flags = libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if no_follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn clear_errno() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // SAFETY: errno is thread-local and always valid to write.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: errno is thread-local and always valid to write.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+/// Every entry name inside the open directory `dir`, read through that
+/// handle; `None` when the listing fails part-way.
+#[cfg(unix)]
+fn entry_names(dir: &std::fs::File) -> Option<Vec<std::ffi::CString>> {
+    use std::os::fd::IntoRawFd;
+    // `fdopendir` owns and closes its descriptor: give it a close-on-exec copy.
+    let copy = dir.try_clone().ok()?.into_raw_fd();
+    // SAFETY: `copy` is an open directory descriptor this function owns.
+    let stream = unsafe { libc::fdopendir(copy) };
+    if stream.is_null() {
+        // SAFETY: still owned here, since `fdopendir` failed.
+        unsafe { libc::close(copy) };
+        return None;
+    }
+    // SAFETY: `stream` is a valid directory stream until `closedir` below;
+    // the copy shares the handle's offset, so start from the top.
+    unsafe { libc::rewinddir(stream) };
+    let mut names = Vec::new();
+    let complete = loop {
+        clear_errno();
+        // SAFETY: as above.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(0) | None
+            );
+        }
+        // SAFETY: `readdir` returned a valid entry with a NUL-terminated name.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    };
+    // SAFETY: closes the stream and its descriptor exactly once.
+    unsafe { libc::closedir(stream) };
+    complete.then_some(names)
+}
+
+/// Removes everything inside the open directory `dir`, never following a
+/// link: each entry is removed relative to its parent's handle, and a folder
+/// is entered only through a no-follow handle on the same device. Best
+/// effort: anything left makes the next run refuse the folder as not empty.
+#[cfg(unix)]
+fn remove_contents_at(dir: &std::fs::File, device: u64, depth: usize) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+    const MAX_DEPTH: usize = 64;
+    for name in entry_names(dir).unwrap_or_default() {
+        // SAFETY: a no-follow, non-blocking open relative to an open handle.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            // Not a folder (a file or a link): remove the name itself. A
+            // folder swapped in meanwhile is refused by `unlinkat`.
+            // SAFETY: relative to an open handle; the name is NUL-terminated.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+            continue;
+        }
+        // SAFETY: `openat` returned a new descriptor that nothing else owns.
+        let child = unsafe { std::fs::File::from_raw_fd(fd) };
+        if depth < MAX_DEPTH && child.metadata().is_ok_and(|child| child.dev() == device) {
+            remove_contents_at(&child, device, depth + 1);
+            drop(child);
+            // Fails, leaving it, if a link or file replaced the folder.
+            // SAFETY: as above.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        }
     }
 }
 
@@ -418,7 +557,7 @@ pub(crate) fn fixed_empty_working_dir(
     }
     let path = fixed_empty_dir_path(support_dir);
     match check_fixed_empty_dir(&path) {
-        Ok(id) => Ok(FixedEmptyDir { path, id }),
+        Ok(dir) => Ok(dir),
         Err(refusal) => {
             FIXED_EMPTY_DIR_IN_USE.store(false, Ordering::Release);
             Err(refusal)
@@ -426,7 +565,9 @@ pub(crate) fn fixed_empty_working_dir(
     }
 }
 
-fn check_fixed_empty_dir(path: &Path) -> Result<DirId, FixedEmptyDirRefusal> {
+/// On error nothing is held: the caller releases the in-use flag, and no
+/// [`FixedEmptyDir`] exists to empty anything on drop.
+fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefusal> {
     match create_owner_only_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -442,42 +583,47 @@ fn check_fixed_empty_dir(path: &Path) -> Result<DirId, FixedEmptyDirRefusal> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Every later check, the repair, the child's working folder and the
+        // cleanup go through this one handle on the folder looked at.
+        let dir = open_dir(path, true).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        let opened = dir
+            .metadata()
+            .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        if dir_id(&opened) != dir_id(&metadata) {
+            return Err(FixedEmptyDirRefusal::Unavailable);
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if opened.uid() != unsafe { libc::geteuid() } {
             return Err(FixedEmptyDirRefusal::NotOwned);
         }
-    }
-    let mut entries = std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
-    if entries.next().is_some() {
-        return Err(FixedEmptyDirRefusal::NotEmpty);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        if metadata.mode() & 0o777 != 0o700 {
-            // Repaired through a handle to this same folder, never by path.
-            let dir = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                .open(path)
-                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
-            let opened = dir
-                .metadata()
-                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
-            if dir_id(&opened) != dir_id(&metadata) {
-                return Err(FixedEmptyDirRefusal::Unavailable);
-            }
+        let empty = |dir: &std::fs::File| match entry_names(dir) {
+            Some(names) if names.is_empty() => Ok(()),
+            Some(_) => Err(FixedEmptyDirRefusal::NotEmpty),
+            None => Err(FixedEmptyDirRefusal::Unavailable),
+        };
+        empty(&dir)?;
+        if opened.mode() & 0o777 != 0o700 {
             dir.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
             // Another writer may have added something before the repair.
-            let mut entries =
-                std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
-            if entries.next().is_some() {
-                return Err(FixedEmptyDirRefusal::NotEmpty);
-            }
+            empty(&dir)?;
         }
+        Ok(FixedEmptyDir {
+            path: path.to_path_buf(),
+            dir,
+        })
     }
-    Ok(dir_id(&metadata))
+    #[cfg(not(unix))]
+    {
+        let mut entries = std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        if entries.next().is_some() {
+            return Err(FixedEmptyDirRefusal::NotEmpty);
+        }
+        Ok(FixedEmptyDir {
+            path: path.to_path_buf(),
+        })
+    }
 }
 
 /// Ownership for the Unix MCP/context probes only. Verify retains its existing

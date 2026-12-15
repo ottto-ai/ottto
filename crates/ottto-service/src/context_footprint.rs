@@ -4,20 +4,22 @@
 //! footprint Claude Code reports from `/context`: category totals plus memory
 //! files, skills, custom agents, and MCP tool token costs. Every MCP tool row
 //! the parser admits is kept, with no row limit; MCP servers load only in the
-//! one sampled workspace per cycle. A workspace the user trusted in Claude
-//! Code is read inside it, exactly as before, its own settings and hooks
-//! included. Any other workspace is read from one fixed, empty folder with the
-//! workspace added (`--add-dir`) and hooks off, so its own settings, hooks and
-//! helper commands do not run; hooks the organization manages (managed
-//! settings, or plugins it force-enables) can still run there, as in any
-//! Claude Code session.
+//! one sampled workspace per cycle, the most recent one the user trusted. A
+//! workspace the user trusted in Claude Code is read inside it, as before, its
+//! own settings and hooks included; in the sampled run its `.mcp.json`
+//! servers start without the per-server prompt an interactive session shows.
+//! Any other workspace is read from one fixed, empty folder with the
+//! workspace added (`--add-dir`), hooks off and no MCP servers, so its own
+//! settings, hooks and helper commands do not run; hooks the organization
+//! manages (managed settings, or plugins it force-enables) can still run
+//! there, as in any Claude Code session.
 //! It is intentionally separate from
 //! `AgentContextStatus`/`context_live`, which reflects active session load from
 //! statusLine `context_window`.
 
 mod folder_trust;
 mod memory_inventory;
-use folder_trust::ClaudeFolderTrust;
+use folder_trust::{ClaudeFolderTrust, TrustedFolder};
 pub(crate) use memory_inventory::{
     end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
@@ -80,6 +82,14 @@ enum ContextRoute {
 }
 
 impl ContextRoute {
+    fn of(trusted: Option<&TrustedFolder>) -> Self {
+        if trusted.is_some() {
+            Self::Workspace
+        } else {
+            Self::EmptyFolder
+        }
+    }
+
     /// Marks each capture with how it was read, so the server can tell
     /// empty-folder captures from in-workspace ones.
     fn counter_source(self) -> &'static str {
@@ -274,7 +284,7 @@ const CONTEXT_TRUSTED_SETTINGS: &str = r#"{"env":{"OTEL_LOGS_EXPORTER":"none","O
 const CONTEXT_PROBE_SETTINGS: &str = r#"{"disableAllHooks":true,"env":{"OTEL_LOGS_EXPORTER":"none","OTEL_TRACES_EXPORTER":"none","OTEL_METRICS_EXPORTER":"none"}}"#;
 
 /// The fixed folder the `/context` read starts in was not safe to use: the
-/// rest of the cycle is skipped, nothing is started.
+/// rest of the cycle's empty-folder reads are skipped, nothing is started.
 #[derive(Debug)]
 struct ClaudeContextFolderRefused(crate::claude_spawn_gate::FixedEmptyDirRefusal);
 
@@ -395,7 +405,9 @@ fn context_cycle(
                 "context footprint harvest skipped: {}",
                 crate::snapshot_sync::safe_error(&error)
             );
-            false
+            error
+                .downcast_ref::<ContextHarvestFailed>()
+                .is_some_and(|failed| failed.refused > 0)
         }
     };
     schedule.due = Some(Instant::now() + next_context_cycle_delay(refused));
@@ -608,14 +620,22 @@ fn harvest_recent_workspaces(
     let mut refused = 0usize;
     // Why the fixed working folder stopped this cycle, if it did.
     let mut probe_folder = "ok";
-    for (workspace_index, workspace) in workspaces.into_iter().enumerate() {
+    // Whether this cycle's one run with MCP servers was already given out.
+    let mut mcp_sampled = false;
+    for workspace in workspaces {
         if Instant::now() >= deadline {
             break;
         }
-        // Discovery is sorted newest-first, so index zero is the deterministic
-        // most-recently-active workspace selected for the cycle's sole MCP run.
-        let include_mcp_servers = should_include_mcp_servers(workspace_index);
-        let route = trust.route(&workspace.path);
+        // Held open from before its trust was checked: the read starts in
+        // exactly that directory.
+        let trusted = trust.trusted_folder(&workspace.path);
+        let route = ContextRoute::of(trusted.as_ref());
+        // Discovery is sorted newest-first, so the sole MCP run goes to the
+        // most recently active trusted workspace. An empty-folder read never
+        // starts MCP servers: an added workspace could switch on an installed
+        // plugin whose server would then start unattended.
+        let include_mcp_servers = should_include_mcp_servers(route, mcp_sampled);
+        mcp_sampled |= include_mcp_servers;
         if route == ContextRoute::EmptyFolder && probe_folder != "ok" {
             // The empty folder was refused earlier this cycle.
             continue;
@@ -626,7 +646,7 @@ fn harvest_recent_workspaces(
         }
         match build_request_for_workspace(
             &workspace.path,
-            route,
+            trusted.as_ref(),
             machine_id,
             &env,
             rules.policy.workspace(),
@@ -702,21 +722,38 @@ fn harvest_recent_workspaces(
         projection.metrics()
     );
     if failed > 0 && uploaded == 0 && skipped == 0 {
-        return Err(anyhow!(
-            "context footprint harvest failed for all workspaces"
-        ));
+        return Err(anyhow::Error::new(ContextHarvestFailed { refused }));
     }
     Ok(ContextHarvestOutcome { refused })
 }
 
-fn should_include_mcp_servers(workspace_index: usize) -> bool {
-    workspace_index == 0
+/// Every workspace that ran failed. The pass's refusals still schedule the
+/// sooner retry.
+#[derive(Debug)]
+struct ContextHarvestFailed {
+    refused: usize,
 }
 
+impl std::fmt::Display for ContextHarvestFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("context footprint harvest failed for all workspaces")
+    }
+}
+
+impl std::error::Error for ContextHarvestFailed {}
+
+/// Only a read inside a trusted workspace may start MCP servers, and only the
+/// first one of the cycle.
+fn should_include_mcp_servers(route: ContextRoute, already_sampled: bool) -> bool {
+    route == ContextRoute::Workspace && !already_sampled
+}
+
+/// `trusted` is the workspace's folder when the user trusted it in Claude
+/// Code; without it the read runs from the fixed empty folder.
 #[expect(clippy::too_many_arguments, reason = "10 args; no options struct yet")]
 fn build_request_for_workspace(
     workspace: &Path,
-    route: ContextRoute,
+    trusted: Option<&TrustedFolder>,
     machine_id: &str,
     env: &SpawnEnv,
     workspace_labels_enabled: bool,
@@ -726,7 +763,8 @@ fn build_request_for_workspace(
     support_dir: &Path,
     salt: Option<&[u8; 32]>,
 ) -> Result<ContextFootprintIngestRequest> {
-    let stdout = run_claude_context(workspace, route, env, include_mcp_servers, support_dir)?;
+    let route = ContextRoute::of(trusted);
+    let stdout = run_claude_context(workspace, trusted, env, include_mcp_servers, support_dir)?;
     let value: Value = serde_json::from_str(&stdout)
         .map_err(|_| anyhow!("Claude Code /context JSON was invalid"))?;
     if value
@@ -794,16 +832,18 @@ fn build_request_for_workspace(
     })
 }
 
+/// Inside `trusted` when given, else from the fixed empty folder, where
+/// `include_mcp_servers` is ignored: that read always runs in strict MCP mode.
 fn run_claude_context(
     workspace: &Path,
-    route: ContextRoute,
+    trusted: Option<&TrustedFolder>,
     env: &SpawnEnv,
     include_mcp_servers: bool,
     support_dir: &Path,
 ) -> Result<String> {
     // Claude Code resolves `--add-dir` against its own working folder, which
     // is not the workspace: only an absolute workspace names the same folder.
-    if route == ContextRoute::EmptyFolder && !workspace.is_absolute() {
+    if trusted.is_none() && !workspace.is_absolute() {
         return Err(anyhow!(
             "Claude Code /context workspace path is not absolute"
         ));
@@ -813,12 +853,15 @@ fn run_claude_context(
     let login = ottto_core::ClaudeConfigDirSlot::Default;
     crate::claude_spawn_gate::check_short_claude_run(&login)
         .map_err(|refusal| anyhow::Error::new(ClaudeContextRefused(refusal)))?;
-    if route == ContextRoute::Workspace {
+    if let Some(folder) = trusted {
         let mut command = env.claude_command()?;
         crate::claude_spawn_gate::pin_claude_login(&mut command, &login);
         command.stdout(Stdio::piped()).stderr(Stdio::null());
-        let command_timeout =
-            configure_trusted_context_command(&mut command, workspace, include_mcp_servers);
+        let command_timeout = configure_trusted_context_command(&mut command, include_mcp_servers);
+        // The directory whose trust was checked, whatever the path names now.
+        folder
+            .start_in(&mut command)
+            .map_err(|_| anyhow!("Claude Code /context working folder was unavailable"))?;
         return run_context_command(command, &login, command_timeout, Box::new(()));
     }
     // Held until the run's child settles; dropping it empties the folder again.
@@ -836,12 +879,11 @@ fn run_claude_context(
     let mut command = env.claude_command()?;
     crate::claude_spawn_gate::pin_claude_login(&mut command, &login);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
-    let command_timeout = configure_claude_context_command(
-        &mut command,
-        probe_dir.path(),
-        workspace,
-        include_mcp_servers,
-    );
+    let command_timeout = configure_claude_context_command(&mut command, workspace);
+    // The directory that was checked empty, whatever the path names now.
+    probe_dir
+        .start_in(&mut command)
+        .map_err(|_| anyhow!("Claude Code /context working folder was unavailable"))?;
     run_context_command(command, &login, command_timeout, Box::new(probe_dir))
 }
 
@@ -990,15 +1032,10 @@ fn capture_claude_context(
 }
 
 /// A folder the user trusted in Claude Code is read exactly as before, inside
-/// it, its hooks included: their output is real start context there. The
-/// only additions keep the read out of the user's sessions: a reserved session
-/// id and the OpenTelemetry exporters off.
-fn configure_trusted_context_command(
-    command: &mut Command,
-    workspace: &Path,
-    include_mcp_servers: bool,
-) -> Duration {
-    command.current_dir(workspace);
+/// it (the caller sets the working folder), its hooks included: their output
+/// is real start context there. The only additions keep the read out of the
+/// user's sessions: a reserved session id and the OpenTelemetry exporters off.
+fn configure_trusted_context_command(command: &mut Command, include_mcp_servers: bool) -> Duration {
     // Like the /usage refresher: a probe must not leave a saved session behind.
     command.args([
         "-p",
@@ -1015,18 +1052,14 @@ fn configure_trusted_context_command(
     context_mcp_mode(command, include_mcp_servers)
 }
 
-/// Claude Code starts in `probe_dir`, an empty folder, so it applies none of
-/// the workspace's own settings (hooks, helper commands, environment, MCP
-/// servers): print mode never asks whether to trust a folder. The workspace is
-/// named with `--add-dir`, from which Claude Code still loads skills, commands
-/// and subagents, and its CLAUDE.md files with the variable below.
-fn configure_claude_context_command(
-    command: &mut Command,
-    probe_dir: &Path,
-    workspace: &Path,
-    include_mcp_servers: bool,
-) -> Duration {
-    command.current_dir(probe_dir);
+/// Claude Code starts in an empty folder (the caller sets it), so it applies
+/// none of the workspace's own settings (hooks, helper commands, environment,
+/// MCP servers): print mode never asks whether to trust a folder. The
+/// workspace is named with `--add-dir`, from which Claude Code still loads
+/// skills, commands and subagents, and its CLAUDE.md files with the variable
+/// below. MCP servers never start here: the added workspace's `enabledPlugins`
+/// could switch on an installed plugin, whose server would start unattended.
+fn configure_claude_context_command(command: &mut Command, workspace: &Path) -> Duration {
     // Like the /usage refresher: a probe must not leave a saved session behind.
     command.args([
         "-p",
@@ -1043,7 +1076,7 @@ fn configure_claude_context_command(
         .arg("--session-id")
         .arg(crate::internal_session::internal_session_id());
     command.env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
-    let timeout = context_mcp_mode(command, include_mcp_servers);
+    let timeout = context_mcp_mode(command, false);
     // Last: `--add-dir` takes several folders, so nothing may follow it.
     command.arg("--add-dir").arg(workspace);
     timeout

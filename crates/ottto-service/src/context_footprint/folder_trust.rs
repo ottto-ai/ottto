@@ -3,7 +3,7 @@
 //! other one. Every check fails closed: anything it cannot settle counts as
 //! never trusted.
 
-use super::{git_stdout_capped, ContextRoute, GIT_STDOUT_MAX_BYTES};
+use super::{git_stdout_capped, GIT_STDOUT_MAX_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -18,10 +18,12 @@ const GIT_LINK_MAX_BYTES: u64 = 64 * 1024;
 /// the user's answer about a folder under whichever account they gave it, so
 /// the default login's `~/.claude.json` and the `.claude.json` of every
 /// Claude config slot Ottto registered all count, each read at most once. A
-/// folder counts when it, or a folder above it, has
-/// `hasTrustDialogAccepted: true`, or when it is a linked git worktree whose
-/// main checkout has and lists it; this is the rule Claude Code applies to its
-/// own working folder, which it keys by its resolved (symlink-free) path.
+/// folder counts when it, or a folder above it up to the root of the git
+/// repository it sits in, has `hasTrustDialogAccepted: true`, or when it is a
+/// linked git worktree whose main checkout has and lists it; this is the rule
+/// Claude Code applies to its own working folder, which it keys by its
+/// resolved (symlink-free) path. A repository nested inside a trusted folder,
+/// such as a clone or a submodule, needs its own answer.
 pub(super) struct ClaudeFolderTrust {
     trusted: BTreeSet<PathBuf>,
     /// Claude Code never keeps the home folder's trust past one session, so
@@ -69,24 +71,54 @@ impl ClaudeFolderTrust {
         trust
     }
 
-    pub(super) fn route(&self, workspace: &Path) -> ContextRoute {
+    #[cfg(test)]
+    pub(super) fn route(&self, workspace: &Path) -> super::ContextRoute {
+        super::ContextRoute::of(self.trusted_folder(workspace).as_ref())
+    }
+
+    /// The workspace's folder when the user trusted it, opened before its
+    /// path is checked, so the read starts in the directory that was checked.
+    pub(super) fn trusted_folder(&self, workspace: &Path) -> Option<TrustedFolder> {
         if self.trusted.is_empty() {
-            return ContextRoute::EmptyFolder;
+            return None;
         }
+        #[cfg(unix)]
+        let dir = crate::claude_spawn_gate::open_dir(workspace, false).ok()?;
         // Claude Code keys a folder by its resolved path, as its working
         // folder reports it; a path that does not resolve is not trusted.
-        let Ok(folder) = fs::canonicalize(workspace) else {
-            return ContextRoute::EmptyFolder;
-        };
-        if folder.ancestors().any(|candidate| self.counts(candidate)) {
-            return ContextRoute::Workspace;
+        let folder = fs::canonicalize(workspace).ok()?;
+        // That path must name the directory opened above.
+        #[cfg(unix)]
+        if !same_file(&dir.metadata().ok()?, &fs::metadata(&folder).ok()?) {
+            return None;
         }
-        match linked_worktree(&folder) {
-            Some(link) if self.counts(&link.main) && listed_worktree(&link.main, &link.root) => {
-                ContextRoute::Workspace
+        self.folder_trusted(&folder).then_some(TrustedFolder {
+            #[cfg(unix)]
+            dir,
+            #[cfg(not(unix))]
+            path: folder,
+        })
+    }
+
+    fn folder_trusted(&self, folder: &Path) -> bool {
+        // Trust reaches down from a folder above only to the root of the
+        // repository `folder` sits in: each repository gets its own answer.
+        for candidate in folder.ancestors() {
+            if self.counts(candidate) {
+                return true;
             }
-            _ => ContextRoute::EmptyFolder,
+            match fs::symlink_metadata(candidate.join(".git")) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // Where its repository starts cannot be told.
+                Err(_) => return false,
+            }
         }
+        linked_worktree(folder).is_some_and(|link| {
+            self.counts(&link.main)
+                && user_controls_tree(folder, &link.root)
+                && listed_worktree(&link.main, &link.root)
+        })
     }
 
     fn counts(&self, folder: &Path) -> bool {
@@ -94,21 +126,47 @@ impl ClaudeFolderTrust {
     }
 }
 
-/// One `.claude.json`'s trusted folders. A slot's file is used only when it
-/// and its folder are this user's and writable by no one else, and the file
-/// itself is not a link.
+/// A workspace the user trusted, held open from before its path was checked.
+pub(super) struct TrustedFolder {
+    #[cfg(unix)]
+    dir: fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl TrustedFolder {
+    /// Starts `command`'s process in this directory, whatever the
+    /// workspace's path names by then.
+    pub(super) fn start_in(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            crate::claude_spawn_gate::start_in_dir(command, &self.dir)
+        }
+        #[cfg(not(unix))]
+        {
+            command.current_dir(&self.path);
+            Ok(())
+        }
+    }
+}
+
+/// One `.claude.json`'s trusted folders, used only when the file and the
+/// folder holding it are this user's and writable by no one else. A slot's
+/// file is never a link; the default one may be (a linked dotfiles setup),
+/// and then both the folder of the link and the folder of the file it
+/// resolves to must pass.
 fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
     let (metadata, bytes) = match read_bounded(file, TRUST_FILE_MAX_BYTES, slot_dir.is_some()) {
         Bounded::Missing => return TrustFile::Missing,
         Bounded::Refused => return TrustFile::Skipped,
         Bounded::Bytes(metadata, bytes) => (metadata, bytes),
     };
-    if let Some(dir) = slot_dir {
-        let dir_ok =
-            fs::symlink_metadata(dir).is_ok_and(|dir| dir.is_dir() && user_controlled(&dir));
-        if !dir_ok || !user_controlled(&metadata) {
-            return TrustFile::Skipped;
-        }
+    let folders_ok = match slot_dir {
+        Some(dir) => user_controlled_dir(dir),
+        None => default_file_folders_ok(file, &metadata),
+    };
+    if !folders_ok || !user_controlled(&metadata) {
+        return TrustFile::Skipped;
     }
     let Some(config) = crate::mcp_inventory::parse_json(&bytes) else {
         return TrustFile::Skipped;
@@ -167,6 +225,51 @@ fn read_bounded(path: &Path, max: u64, no_follow: bool) -> Bounded {
     Bounded::Bytes(metadata, bytes)
 }
 
+fn user_controlled_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|dir| dir.is_dir() && user_controlled(&dir))
+}
+
+/// The default `.claude.json` was opened following links: the folder it is
+/// named in and the folder of the file it resolves to must both be this
+/// user's alone, and the resolved file must be the one that was read.
+fn default_file_folders_ok(file: &Path, opened: &fs::Metadata) -> bool {
+    let (Some(named_in), Ok(resolved)) = (file.parent(), fs::canonicalize(file)) else {
+        return false;
+    };
+    let (Ok(named_in), Some(resolved_in)) = (fs::canonicalize(named_in), resolved.parent()) else {
+        return false;
+    };
+    fs::metadata(&resolved).is_ok_and(|resolved| same_file(opened, &resolved))
+        && user_controlled_dir(&named_in)
+        && user_controlled_dir(resolved_in)
+}
+
+/// Whether this user alone controls `folder` and every folder above it up to
+/// `root`: a worktree registration left behind at a path someone else has
+/// since taken over must not lend its main checkout's trust.
+fn user_controls_tree(folder: &Path, root: &Path) -> bool {
+    for dir in folder.ancestors() {
+        if !user_controlled_dir(dir) {
+            return false;
+        }
+        if dir == root {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    true
+}
+
 #[cfg(unix)]
 fn user_controlled(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -197,7 +300,8 @@ fn linked_worktree(folder: &Path) -> Option<WorktreeLink> {
         .ancestors()
         .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())?;
     let dot_git = root.join(".git");
-    if !fs::symlink_metadata(&dot_git).ok()?.is_file() {
+    let link_file = fs::symlink_metadata(&dot_git).ok()?;
+    if !link_file.is_file() || !user_controlled(&link_file) {
         return None;
     }
     let named = read_git_link(&dot_git)?;
