@@ -12,7 +12,9 @@ static const uint64_t version = 2;
 // a 30-second Terminal budget. Cancellation closes the channel; an external
 // operation already committed finishes its bookkeeping without a retry.
 // The setup slot is freed when the worker returns. After the reply the peer
-// closes the channel; if it does not, the channel closes two seconds later.
+// closes the channel; if it does not, the channel closes two seconds later,
+// however much of its budget was left. A channel replies to one operation, so
+// this happens once.
 static const uint64_t admission_ns = 5 * NSEC_PER_SEC;
 static const uint64_t setup_ns = 120 * (uint64_t)NSEC_PER_SEC;
 static const uint64_t terminal_ns = 30 * (uint64_t)NSEC_PER_SEC;
@@ -195,7 +197,9 @@ static void activate_peer(xpc_connection_t peer, dispatch_queue_t target, xpc_ha
                 // Closing now could reach the peer before its reply, so the
                 // peer closes; a short grace bounds how long it holds the slot.
                 xpc_connection_send_message(connection, reply);
-                @synchronized (self) { self->deadline = MIN(self->deadline, monotonic_ns() + reply_grace_ns); }
+                // The grace replaces the budget: a reply sent just before the
+                // deadline needs it too.
+                @synchronized (self) { self->deadline = monotonic_ns() + reply_grace_ns; }
                 [self arm];
             } else { [self finish]; }
             free(result);

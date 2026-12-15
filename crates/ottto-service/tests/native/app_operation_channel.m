@@ -31,7 +31,8 @@ static void check_peer_queue(void) {
 // ordinary XPC messages with real reply contexts on its serial peer queue.
 @interface FixtureChannel : OtttoControlChannel {
 @public
-    bool allowHello, allowOperation, peerDisconnected, serverMayClose;
+    bool allowHello, allowOperation, peerDisconnected, serverMayClose, replyNearDeadline;
+    uint64_t returnedAt, closedAt;
     dispatch_semaphore_t returned;
 }
 @end
@@ -41,9 +42,16 @@ static void check_peer_queue(void) {
 }
 - (void)finish {
     assert(peerDisconnected || serverMayClose);
+    if (!closed) closedAt = monotonic_ns();
     [super finish];
 }
 - (void)workerReturned {
+    returnedAt = monotonic_ns();
+    if (replyNearDeadline) {
+        // Runs just before the reply: less budget is left than the reply grace.
+        @synchronized (self) { deadline = returnedAt + NSEC_PER_SEC / 2; }
+        [self arm];
+    }
     [super workerReturned];
     dispatch_semaphore_signal(returned);
 }
@@ -161,15 +169,20 @@ static void check_dispatch(bool helloAllowed, bool operationAllowed, bool extraK
     assert(atomic_load(&channels) == 0);
 }
 
-// A setup channel closed by its deadline (after the reply, or while the worker
-// runs) or by its peer (while the worker runs) answers at most once and returns
-// both slots once the worker is done.
-static void check_close(bool peerCloses, bool duringWork) {
+enum CloseCase { AFTER_REPLY, AFTER_REPLY_NEAR_DEADLINE, DEADLINE_DURING_WORK, PEER_DURING_WORK };
+
+// A setup channel closed by the server after its reply, or by its deadline or
+// its peer while the worker runs, answers at most once and returns both slots
+// once the worker is done.
+static void check_close(enum CloseCase closeCase) {
+    bool peerCloses = closeCase == PEER_DURING_WORK;
+    bool duringWork = peerCloses || closeCase == DEADLINE_DURING_WORK;
     struct DispatchProbe probe = {dispatch_semaphore_create(0), dispatch_semaphore_create(0), 0, true};
     dispatch_semaphore_t disconnected = dispatch_semaphore_create(0), answered = dispatch_semaphore_create(0);
     xpc_connection_t sender;
     FixtureChannel *channel = open_channel(&probe, true, true, true, disconnected, &sender);
     channel->serverMayClose = !peerCloses;
+    channel->replyNearDeadline = closeCase == AFTER_REPLY_NEAR_DEADLINE;
     __block unsigned answers = 0;
     __block bool answerOk = false;
     xpc_connection_send_message_with_reply(sender, request_frame(false), NULL, ^(xpc_object_t reply) {
@@ -184,13 +197,14 @@ static void check_close(bool peerCloses, bool duringWork) {
         wait_for(answered);
         assert(answerOk);
         wait_for(channel->returned);
-        // The reply frees the setup slot and caps the time left before close.
+        // The reply frees the setup slot and leaves exactly the reply grace.
         dispatch_sync(channel->queue, ^{
+            assert(channel->deadline >= channel->returnedAt + reply_grace_ns);
             assert(channel->deadline <= monotonic_ns() + reply_grace_ns);
             assert(atomic_load(&setups) == 0 && atomic_load(&channels) == 1);
         });
-    }
-    if (peerCloses) {
+        // The peer stays connected, so only the channel's own timer closes it.
+    } else if (peerCloses) {
         xpc_connection_cancel(sender);
     } else {
         dispatch_async(channel->queue, ^{
@@ -206,7 +220,9 @@ static void check_close(bool peerCloses, bool duringWork) {
         dispatch_semaphore_signal(probe.proceed);
         wait_for(channel->returned);
     }
-    dispatch_sync(channel->queue, ^{});
+    dispatch_sync(channel->queue, ^{
+        assert(duringWork || channel->closedAt >= channel->returnedAt + reply_grace_ns);
+    });
     assert(answers == 1 && atomic_load(&probe.calls) == 1);
     assert(atomic_load(&setups) == 0 && atomic_load(&channels) == 0);
     if (!peerCloses) xpc_connection_cancel(sender);
@@ -221,9 +237,10 @@ int main(void) {
         check_dispatch(false, false, false);
         check_dispatch(true, false, false);
         check_dispatch(true, true, true);
-        check_close(false, false);
-        check_close(false, true);
-        check_close(true, true);
+        check_close(AFTER_REPLY);
+        check_close(AFTER_REPLY_NEAR_DEADLINE);
+        check_close(DEADLINE_DURING_WORK);
+        check_close(PEER_DURING_WORK);
         NSMutableArray<OtttoControlChannel *> *leases = [NSMutableArray new];
         for (NSUInteger i = 0; i < 8; i++) {
             OtttoControlChannel *item = [OtttoControlChannel reserveChannel];
