@@ -1048,25 +1048,34 @@ folder taken from transcripts only when the user trusted it in Claude Code. Once
 `/context` footprint read (`context_footprint::folder_trust`) reads `projects` from
 `~/.claude.json` and from each registered Claude config slot's `.claude.json`
 (`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
-64 MiB; a slot's file counts only when it and its folder are the user's and not group- or
-world-writable, and a file that fails to parse grants nothing that cycle. A
-workspace whose resolved path, or a folder above it (never the home folder or above), has
-`hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose main
-checkout has it, is read exactly as before, inside it, hooks on (`counter_source`
-`claude_code_context_v1`). A worktree counts only when its `.git` file names a record directly
-in the main checkout's `.git/worktrees/`, that record's `gitdir` names the worktree's `.git` by
-its exact resolved path, and the main checkout's `git worktree list --porcelain -z` holds a
-complete, non-prunable record for exactly that worktree root. Any other workspace starts in one fixed, empty,
-owner-only folder, `<support>/claude-empty-cwd` (`claude_spawn_gate::fixed_empty_working_dir`:
-one run at a time, refused when it is a link, not a directory, not this user's or not empty,
-emptied once each run's Claude process settles), passes the (absolute) workspace with
-`--add-dir`, turns hooks off with `--settings`, and sets
+64 MiB; a file counts only when it and its folder are the user's and not group- or
+world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
+resolves into must pass too), and a file that fails to parse grants nothing that cycle. A
+workspace whose resolved path, or a folder above it up to the root of the git repository it sits
+in (never the home folder or above; a nested clone or submodule needs its own key, as in Claude
+Code), has `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose
+main checkout has it, is read inside it, hooks on (`counter_source`
+`claude_code_context_v1`). A worktree counts only when the user alone controls its folders, its
+`.git` file names a record directly in the main checkout's `.git/worktrees/`, that record's
+`gitdir` names the worktree's `.git` by its exact resolved path, and the main checkout's
+`git worktree list --porcelain -z` holds a complete, non-prunable record for exactly that
+worktree root. The workspace is opened before its path is checked and the child starts there by
+`fchdir` (`claude_spawn_gate::start_in_dir`), so it runs in the directory whose trust was
+verified. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Any other
+workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
+(`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
+a directory, not this user's or not empty; held open, so the child starts in the folder checked
+and cleanup, once each run's Claude process settles, removes entries relative to that handle
+without following links), passes the (absolute) workspace with `--add-dir`, always runs with
+`--strict-mcp-config` (the added workspace's `enabledPlugins` could otherwise start an installed
+plugin's MCP server), turns hooks off with `--settings`, and sets
 `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count
-(`counter_source` `claude_code_context_add_dir_v1`). Both reads turn the OpenTelemetry exporters
-off with `--settings`, pass `--no-session-persistence`, and reuse Verify's reserved
-`--session-id` (`internal_session`, dropped by the local relay). A refused folder shows as
-`probe_folder`, and the trust files and routes as `trust_files_*`, `trusted_workspaces` and
-`empty_folder_workspaces`, in the cycle's metrics line.
+(`counter_source` `claude_code_context_add_dir_v1`). Both reads ask for the OpenTelemetry
+exporters off with `--settings` (managed settings can still enforce one), pass
+`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
+routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
+metrics line.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops
 nothing, so nothing already sent is re-sent. User-facing detail: [docs/privacy.md](../../docs/privacy.md).
