@@ -42,6 +42,7 @@ impl SnapshotAccumulator {
             string_at(value, &["requestId"]).or_else(|| string_at(value, &["request_id"]));
         let key = claude_response_key(value, self.claude_response_sequence);
         self.claude_response_record_count = self.claude_response_record_count.saturating_add(1);
+        let (usage, advisor) = self.claude_response_basis(&key, usage, advisor);
         let advisor_selector = (!advisor.is_empty()).then(|| claude_advisor_selector(&selector));
         let advisor_inputs =
             (!advisor.is_empty()).then(|| (key.clone(), request_id.clone(), timestamp.clone()));
@@ -98,6 +99,33 @@ impl SnapshotAccumulator {
                 timestamp.clone(),
             );
         }
+    }
+
+    /// The record's usage and advisor parts on the basis its response's
+    /// retained records already use: a response whose records count advisor
+    /// tokens in its own usage keeps them there.
+    fn claude_response_basis(
+        &self,
+        key: &str,
+        usage: UsageTotals,
+        advisor: Vec<ClaudeAdvisorUsage>,
+    ) -> (UsageTotals, Vec<ClaudeAdvisorUsage>) {
+        if advisor.is_empty() {
+            return (usage, advisor);
+        }
+        let mut whole = usage.clone();
+        for part in &advisor {
+            let added = whole.add(&part.usage);
+            debug_assert!(added);
+        }
+        if self
+            .claude_responses
+            .get(key)
+            .is_some_and(|existing| existing.holds_whole_basis(&usage, &whole))
+        {
+            return (whole, Vec::new());
+        }
+        (usage, advisor)
     }
 
     /// Retain one advisor model's usage of the response under `key`: an

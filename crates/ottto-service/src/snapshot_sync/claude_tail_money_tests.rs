@@ -499,6 +499,10 @@ fn claude_case(name: &str) {
         }
         let mut disk = Disk::new(&c);
         let (scanner, prior) = warm_claude(&c, &disk);
+        if let Some(priced) = advisor_case(name) {
+            advisor_pages(&c, &mut disk, &path, &scanner, prior, name, priced);
+            return;
+        }
         let mode = match name {
             "quiet_sidecar_growth" => {
                 c.evidence(&[api("r1", 10, 100), api("late-side", 5, 50)], &[]);
@@ -672,9 +676,6 @@ fn claude_case(name: &str) {
         if name == MCP_START {
             assert_mcp_start_measured(&body.items);
         }
-        if let Some(priced) = advisor_case(name) {
-            assert_advisor_rows(&body.items, priced);
-        }
         receipt(name, &[body]);
     });
 }
@@ -713,6 +714,53 @@ fn advisor_line(request: &str, tokens: u64, advisor: [u64; 2]) -> String {
     value.to_string() + "\n"
 }
 
+/// The advisor rows' two steps, each across a RAM Tail, a cold Full and a
+/// new owner: the Tail growth that reveals the advisor parts (r3, then r2's
+/// late part), ACKed and committed; a quiet new owner reads nothing; then r4,
+/// which a new owner Tails from the committed split book.
+fn advisor_pages(
+    c: &Corpus,
+    disk: &mut Disk,
+    path: &Path,
+    scanner: &E2ScanFixture,
+    prior: ScanIndex,
+    name: &str,
+    priced: bool,
+) {
+    let mut priors = [prior.clone(), prior.clone(), prior];
+    let mut bodies = Vec::new();
+    for step in 0..2 {
+        if step == 0 {
+            claude_change(c, path, name);
+        } else {
+            let quiet_owner = disk.owner(SnapshotSource::ClaudeCode);
+            let quiet = c.raw(&quiet_owner, priors[2].clone(), 100, true, &[]);
+            assert_eq!(
+                quiet.modes.0 + quiet.modes.1,
+                0,
+                "a quiet new owner reads no transcript bytes"
+            );
+            append(path, &line(ROOT, "r4", AT, 40));
+        }
+        input_clock(path);
+        let restart = disk.owner(SnapshotSource::ClaudeCode);
+        let mut pages = claude_pages(c, scanner, &restart, priors, (0, 1, 0));
+        finish_claude_pages(c, &mut pages);
+        let body = compare_claude_uploads(&pages);
+        assert_advisor_rows(&body.items, priced, step == 1);
+        bodies.push(body);
+        let [_, _, mut disk_page] = pages;
+        accept_page(&mut disk_page);
+        let next = disk.commit(
+            &disk_page.cache,
+            SnapshotSource::ClaudeCode,
+            &mut disk_page.index,
+        );
+        priors = [next.clone(), next.clone(), next];
+    }
+    receipt(name, &bodies);
+}
+
 fn unpriced_api(request: &str, tokens: u64) -> crate::claude_local_otel::ClaudeLocalOtelEvidence {
     let mut row = api(request, tokens, 0);
     row.cost_usd_micros = None;
@@ -727,7 +775,7 @@ fn unpriced_api(request: &str, tokens: u64) -> crate::claude_local_otel::ClaudeL
 /// [money] Each advisor part is priced under the advisor model with no
 /// request of its own, except inside a request whose app-reported cost
 /// already covers it; every token counts exactly once.
-fn assert_advisor_rows(items: &[SnapshotItem], priced: bool) {
+fn assert_advisor_rows(items: &[SnapshotItem], priced: bool, with_r4: bool) {
     assert_eq!(items.len(), 1);
     let item = &items[0];
     let sum = |advisor: bool| {
@@ -750,11 +798,13 @@ fn assert_advisor_rows(items: &[SnapshotItem], priced: bool) {
     };
     assert_eq!(sum(true), advisor);
     let executor = sum(false);
-    assert_eq!(executor[0], 3);
-    // Requests r1..r3 (10, 20, 30 each way) plus both advisor parts.
+    // Requests r1..r3 (10, 20, 30 each way) plus both advisor parts; r4 adds
+    // 40 each way.
+    let (requests, r4) = if with_r4 { (4, 40) } else { (3, 0) };
+    assert_eq!(executor[0], requests);
     assert_eq!(
         [item.request_count, item.input_tokens, item.output_tokens],
-        [3, 983, 1_872]
+        [requests, 983 + r4, 1_872 + r4]
     );
     assert_eq!(executor[1] + advisor[1], item.input_tokens);
     assert_eq!(executor[2] + advisor[2], item.output_tokens);

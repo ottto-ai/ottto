@@ -386,3 +386,99 @@ fn claude_advisor_iterations_are_priced_under_the_advisor_model() {
         [3, 2_615, 2_179, 412]
     );
 }
+
+/// [money] [regress] One response keeps one accounting basis. Records that
+/// already count advisor tokens in the response's own usage (an older
+/// parser's, here an advisor entry naming no model, or an executor-less
+/// first record) keep the next record on that basis, so the response
+/// resolves instead of failing as a conflict; a response whose first records
+/// carry no advisor tokens splits when its advisor appears late.
+#[test]
+fn claude_advisor_basis_is_kept_per_response() {
+    let dir = crate::test_scratch::ScratchDir::canonical("claude-advisor-basis");
+    let now = OffsetDateTime::now_utc();
+    let at = |back: i64| {
+        (now - ::time::Duration::seconds(back))
+            .format(&Rfc3339)
+            .unwrap()
+    };
+    let opus = Some("claude-opus-5-5");
+    let record = |n: usize, top: Value, iterations: Value, when: &str| {
+        advisor_record(n, true, top, iterations, when)
+    };
+    let records = [
+        // Rolled up (no advisor model), then split: 150 then 120 + 50.
+        record(
+            0,
+            flat(150, 1, 0),
+            json!([
+                call("message", None, 100, 1, 0),
+                call("advisor_message", None, 50, 0, 0)
+            ]),
+            &at(4),
+        ),
+        record(
+            0,
+            flat(120, 1, 0),
+            json!([
+                call("message", None, 120, 1, 0),
+                call("advisor_message", opus, 50, 0, 0)
+            ]),
+            &at(3),
+        ),
+        // No executor usage yet, then executor 30 + advisor 40.
+        record(
+            1,
+            flat(0, 0, 0),
+            json!([call("advisor_message", opus, 40, 0, 0)]),
+            &at(4),
+        ),
+        record(
+            1,
+            flat(30, 1, 0),
+            json!([
+                call("message", None, 30, 1, 0),
+                call("advisor_message", opus, 40, 0, 0)
+            ]),
+            &at(3),
+        ),
+        // Executor only, then its advisor appears late: split.
+        record(2, flat(25, 1, 0), json!([]), &at(4)),
+        record(
+            2,
+            flat(25, 1, 0),
+            json!([
+                call("message", None, 25, 1, 0),
+                call("advisor_message", opus, 60, 0, 0)
+            ]),
+            &at(3),
+        ),
+    ];
+    let root = dir.join("projects");
+    fs::create_dir_all(&root).unwrap();
+    let contents = records
+        .iter()
+        .map(|record| record.to_string() + "\n")
+        .collect::<String>();
+    fs::write(root.join(format!("{SESSION_ADVISOR}.jsonl")), contents).unwrap();
+    let now = at(0);
+    let (_, result) =
+        crate::snapshots::source_erasure_tests::cold_full(&root, &now, ScanIndex::default());
+    let item = result
+        .snapshots
+        .iter()
+        .find(|item| item.source_session_id == SESSION_ADVISOR)
+        .expect("advisor session");
+    let rows = |model: &str| {
+        item.model_usage
+            .iter()
+            .filter(|row| row.model == model)
+            .fold([0u64; 2], |[requests, input], row| {
+                [requests + row.request_count, input + row.input_tokens]
+            })
+    };
+    // 170 and 70 on their rolled-up basis, 25 split from its late 60.
+    assert_eq!(rows("claude-sonnet-5-5"), [3, 265]);
+    assert_eq!(rows("claude-opus-5-5"), [0, 60]);
+    assert_eq!([item.request_count, item.input_tokens], [3, 325]);
+}

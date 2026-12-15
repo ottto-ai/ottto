@@ -1227,41 +1227,40 @@ fn decide_subagent_twins(items: &mut [SnapshotItem], at: usize) {
                 .iter()
                 .filter_map(|other| {
                     let peer = &items[*other];
-                    let candidate = peer.claude_usage_occurrences.get(id)?;
-                    // Twins compare whole requests, advisor parts included.
                     Some((
                         *other,
                         peer.claude_money.as_deref()?,
-                        candidate,
-                        candidate.usage_with_advisor(),
+                        peer.claude_usage_occurrences.get(id)?,
                     ))
                 })
                 .collect::<Vec<_>>();
-            let whole = occurrence.usage_with_advisor();
             let account = |fold: &FileFold, sequence| {
                 fold.accounts
                     .as_ref()
                     .and_then(|accounts| accounts.account(sequence))
             };
-            let conflict = peers.iter().any(|(_, a, x, xu)| {
-                peers.iter().any(|(_, b, y, yu)| {
+            // Twins compare model by model: a copy is dropped only for one
+            // that covers its own usage and each advisor part.
+            let conflict = peers.iter().any(|(_, a, x)| {
+                peers.iter().any(|(_, b, y)| {
                     account(a, x.sequence) != account(b, y.sequence)
-                        || (!xu.is_monotonic_after(yu) && !yu.is_monotonic_after(xu))
+                        || (!x.covers(y) && !y.covers(x))
                 })
             });
             // Disclose once per request id, on its first page fold. A
             // disagreement anywhere in the group prevents every drop of it.
-            if conflict && peers.first().is_some_and(|(other, ..)| *other == at) {
+            if conflict && peers.first().is_some_and(|(other, _, _)| *other == at) {
                 overcount += 1;
             }
             !conflict
-                && peers.iter().any(|(other, keeper, candidate, usage)| {
+                && peers.iter().any(|(other, keeper, candidate)| {
                     *other != at
                         && !keeper.is_skipped(candidate.sequence)
                         && !candidate.usage.is_zero()
                         && !keeper.is_ambiguous(id)
-                        && usage.is_monotonic_after(&whole)
-                        && (*usage != whole || keeper.copy_order() < fold.copy_order())
+                        && candidate.covers(occurrence)
+                        && (!candidate.same_usage(occurrence)
+                            || keeper.copy_order() < fold.copy_order())
                 })
         } else {
             false

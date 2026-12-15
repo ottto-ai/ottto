@@ -56,6 +56,11 @@ impl ClaudeResponseBook {
         keys
     }
 
+    pub(in crate::snapshots) fn get(&self, key: &str) -> Option<&ClaudeResponseObservation> {
+        let slot = *self.index.get(key)?;
+        self.responses.get(slot as usize)
+    }
+
     pub(in crate::snapshots) fn get_mut(
         &mut self,
         key: &str,
@@ -736,6 +741,28 @@ impl ClaudeTranscriptUsageOccurrence {
         }
         usage
     }
+
+    /// Whether this copy of a request holds at least `other`'s usage, model
+    /// by model: its own usage, and for each of `other`'s advisor parts a
+    /// part of the same model and selector. A copy that covers another can
+    /// replace it without losing a model's row.
+    pub(in crate::snapshots) fn covers(&self, other: &Self) -> bool {
+        self.usage.is_monotonic_after(&other.usage)
+            && other.advisor.iter().all(|part| {
+                self.advisor.iter().any(|mine| {
+                    mine.model == part.model
+                        && mine.selector == part.selector
+                        && mine.usage.is_monotonic_after(&part.usage)
+                })
+            })
+    }
+
+    /// Whether two copies of a request carry the same usage, model by model.
+    pub(in crate::snapshots) fn same_usage(&self, other: &Self) -> bool {
+        self.usage == other.usage
+            && self.advisor.len() == other.advisor.len()
+            && other.advisor.iter().all(|part| self.advisor.contains(part))
+    }
 }
 
 /// One advisor model's resolved usage inside one request.
@@ -824,6 +851,25 @@ impl ClaudeResponseObservation {
             cache_slot,
         );
         self.records.push(record);
+    }
+
+    /// Whether the retained records count advisor tokens inside the
+    /// response's own usage (an older parser, or an unsplit record): some
+    /// record cannot precede `usage` (the new record's own) yet every record
+    /// precedes `whole` (its own plus its advisor parts). The new record then
+    /// keeps that basis, so one response never mixes the two.
+    pub(in crate::snapshots) fn holds_whole_basis(
+        &self,
+        usage: &UsageTotals,
+        whole: &UsageTotals,
+    ) -> bool {
+        let prior = || {
+            self.records
+                .iter()
+                .map(|record| record.usage.clone().decode())
+        };
+        prior().any(|prior| !claude_usage_is_progressive_after(usage, &prior))
+            && prior().all(|prior| claude_usage_is_progressive_after(whole, &prior))
     }
 
     #[cfg(test)]
