@@ -8826,7 +8826,7 @@ fn a_continued_job_on_its_share_keeps_money_and_placement() {
                 ],
             );
             let whole = CodexTitleMetadata::load_from_roots(roots);
-            let narrowed = whole.narrowed_to(&job_path);
+            let narrowed = whole.narrowed_to(&job_path, None);
             assert_eq!(
                 narrowed.spawn_parents.get(SESSION).map(String::as_str),
                 Some(SPAWN_PARENT),

@@ -257,7 +257,7 @@ impl CodexTitleMetadata {
     /// candidates, every spawn edge reachable from them, one child edge each,
     /// every home's sidecar roots and all census flags. Diagnostics are not
     /// carried. Callers compare the two fingerprints before using it.
-    pub(in crate::snapshots) fn narrowed_to(&self, path: &Path) -> Self {
+    pub(in crate::snapshots) fn narrowed_to(&self, path: &Path, owner: Option<&String>) -> Self {
         let ids = codex_session_id_candidates_from_path(path)
             .into_iter()
             .flat_map(|id| [resolve_codex_identity(&id), id])
@@ -301,7 +301,10 @@ impl CodexTitleMetadata {
         };
         Self {
             local_diagnostics: Default::default(),
-            t3_dispatch: self.t3_dispatch.clone(),
+            t3_dispatch: self
+                .t3_dispatch
+                .as_ref()
+                .map(|map| map.for_codex(ids.iter().chain(owner))),
             titles: rows(&self.titles, &ids),
             state_threads: rows(&self.state_threads, &ids),
             rollout_extents: rows(&self.rollout_extents, &ids),

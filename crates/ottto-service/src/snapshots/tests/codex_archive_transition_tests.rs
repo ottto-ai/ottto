@@ -3443,9 +3443,10 @@ fn continuation_preserves_dispatch_across_narrowing() {
             None,
             result.take_continuation_evidence(),
         );
-        assert!(Arc::ptr_eq(
-            &map,
-            scan.codex_title_metadata.t3_dispatch.as_ref().unwrap()
-        ));
+        let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
+        acc.source_session_id = Some(MAIN.into());
+        acc.origin.originator = Some("T3 Code".into());
+        let frozen = scan.codex_title_metadata.t3_dispatch.as_deref();
+        assert!(acc.t3_dispatch(&c.path(MAIN), frozen).is_some());
     });
 }

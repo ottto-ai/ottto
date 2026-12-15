@@ -451,8 +451,10 @@ System text in session metadata.
 
 Only a live activity hint enabling attribution and advertising host dispatch
 allows a read of T3 Code's production store. The guarded SQLite reader verifies
-the main file and WAL stamps. The process shares one map across sources and
-keeps the page's map with a paused Codex job. Selection and Tail storage are
+the main file and WAL stamps. The newest 5,000 inserted threads select the
+bindings. Older attempts for those bindings can veto incomplete evidence.
+The process shares one map across sources. A paused Codex job keeps its owner
+and filename candidates from the page. Selection and Tail storage are
 independent of the map. A busy store or a late turn can leave a quiet session
 without sender evidence until the next transcript read.
 

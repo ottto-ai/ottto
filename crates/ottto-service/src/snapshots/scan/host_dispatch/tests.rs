@@ -15,6 +15,7 @@ fn schema(c: &Connection) {
         CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,deleted_at TEXT,payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY,driver TEXT,payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,thread_id TEXT,ordinal INTEGER,payload_json TEXT);
+        CREATE INDEX run_thread ON orchestration_v2_projection_runs(thread_id, ordinal);
         CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY,payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_run_attempts(attempt_id TEXT PRIMARY KEY,run_id TEXT,provider_thread_id TEXT,payload_json TEXT);
         CREATE INDEX attempt_run ON orchestration_v2_projection_run_attempts(run_id);
@@ -494,5 +495,23 @@ fn joined_owner_uses_the_page_map() {
                 break;
             }
         }
+    }
+}
+
+/// [behaviour] Unrelated bindings cannot exhaust continuation admission.
+#[test]
+fn the_paused_share_only_keeps_codex_candidates() {
+    let mut all = T3Dispatch::default();
+    let owner = String::from("owner");
+    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+        let sessions = &mut all.sessions[source.slot()];
+        sessions.insert(owner.clone(), Session::default());
+        sessions.extend((0..2500).map(|i| (i.to_string(), Session::default())));
+    }
+    let share = all.for_codex(std::iter::once(&owner));
+    assert_eq!(share.len(), 1);
+    assert!(share.sessions[SnapshotSource::Codex.slot()].contains_key(&owner));
+    if crate::heap_layout_bound::layout_supported() {
+        assert!(crate::heap_layout_bound::bound(&share, 4096).is_some());
     }
 }

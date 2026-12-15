@@ -62,7 +62,7 @@ impl Serialize for HostDispatch {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Session {
     dispatch: HostDispatch,
     executed: bool,
@@ -87,6 +87,20 @@ impl fmt::Debug for T3Dispatch {
 }
 
 impl T3Dispatch {
+    // A continuation owns and accounts for its frozen page evidence. Retain
+    // the paused owner and filename candidates without pinning the full map.
+    pub(in crate::snapshots) fn for_codex<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a String>,
+    ) -> Arc<Self> {
+        let mut share = Self::default();
+        let slot = SnapshotSource::Codex.slot();
+        share.sessions[slot] = ids
+            .filter_map(|id| self.sessions[slot].get(id).map(|s| (id.clone(), s.clone())))
+            .collect();
+        Arc::new(share)
+    }
+
     fn len(&self) -> usize {
         self.sessions.iter().map(BTreeMap::len).sum()
     }
@@ -278,24 +292,32 @@ fn classify(f: Flags) -> Option<Sender> {
 const SQL: &str = r#"
 WITH recent AS MATERIALIZED (
   SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY rowid DESC LIMIT 5000
-), attempts AS (
+), bindings AS NOT MATERIALIZED (
   SELECT json_extract(a.payload_json,'$.nativeThreadId') native_id,
-         p.driver = 'codex' codex, a.run_id,
-         json_extract(a.payload_json,'$.startedAt') IS NOT NULL AND EXISTS (
-           SELECT 1 FROM orchestration_v2_projection_provider_turns t WHERE t.run_attempt_id=a.attempt_id
-         ) executed,
-         r.ordinal = json_extract(p.payload_json,'$.firstRunOrdinal') opening,
-         r.thread_id IN (SELECT thread_id FROM recent) in_scope
+         p.driver = 'codex' codex, a.run_id, a.attempt_id,
+         json_extract(a.payload_json,'$.startedAt') IS NOT NULL started,
+         json_extract(p.payload_json,'$.firstRunOrdinal') first_ordinal
   FROM orchestration_v2_projection_run_attempts a
   JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=a.provider_thread_id
-  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
   WHERE (p.driver='codex' OR p.driver GLOB 'claudeAgent*')
     AND json_type(a.payload_json,'$.nativeThreadId')='text'
+), scope AS MATERIALIZED (
+  SELECT DISTINCT b.native_id,b.codex
+  FROM orchestration_v2_projection_runs r JOIN bindings b ON b.run_id=r.run_id
+  WHERE r.thread_id IN (SELECT thread_id FROM recent)
+), attempts AS (
+  SELECT b.native_id, b.codex, b.run_id,
+         b.started AND EXISTS (
+           SELECT 1 FROM orchestration_v2_projection_provider_turns t WHERE t.run_attempt_id=b.attempt_id
+         ) executed,
+         r.ordinal = b.first_ordinal opening
+  FROM bindings b
+  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
+  WHERE (b.native_id,b.codex) IN (SELECT native_id,codex FROM scope)
 ), bound AS (
   SELECT native_id,codex,run_id,max(executed) executed,
          CASE WHEN max(executed AND opening) THEN 1
-              WHEN max(opening IS NOT 0) THEN NULL ELSE 0 END opening,
-         max(in_scope) in_scope
+              WHEN max(opening IS NOT 0) THEN NULL ELSE 0 END opening
   FROM attempts GROUP BY 1,2,3
 )
 SELECT b.native_id, b.codex, b.executed, b.opening,
@@ -320,7 +342,6 @@ FROM bound b
 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
 LEFT JOIN orchestration_v2_projection_threads h ON h.thread_id=r.thread_id
 LEFT JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId')
-WHERE (b.native_id,b.codex) IN (SELECT native_id,codex FROM bound WHERE in_scope)
 "#;
 
 fn query(c: &Connection) -> Result<T3Dispatch> {
