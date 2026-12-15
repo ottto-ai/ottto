@@ -715,6 +715,7 @@ impl OwnedSourceScan {
             codex_join_validation,
             // Moved, not copied: the box was charged with the census.
             codex_counting_v2: self.census.codex_counting_v2.take(),
+            scheduler_counts: Default::default(),
             local_codex_diagnostics: (self.source == SnapshotSource::Codex).then_some(
                 CodexScanDiagnostics {
                     version: 1,

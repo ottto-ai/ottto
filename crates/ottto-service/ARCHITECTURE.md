@@ -382,11 +382,18 @@ deferred block that lie wholly inside the row's namespace line (the line
 `deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token
 across a line edge is in no row. A Codex full row can also carry
 `full_tokens` when the rendered request-1 tools, metered text parts and
-framing exactly reconcile with the paired input usage. The renderer keeps
-the transcript's property order and adds five tokens to the first MCP
-namespace in list order. A split across several MCP namespaces requires
-calibrated schema forms in every namespace. A sole MCP namespace can try a
-rendering outside those forms. Its count must still match exactly, and each
+framing reconcile with the paired input usage to within 3 tokens. One
+built-in Codex tool description meters a few tokens off its logged text,
+partly on the provider side. The MCP namespace counts matched the meter on
+every checked start but one, which the band still refuses. The band bounds
+the whole-request gap, not each server: an MCP-side error offset by an
+opposite built-in miss can leave one server more than 3 tokens off (an MCP
+error of -7 with a built-in miss of +4 passes at -3). No wrong count was
+observed among accepted openings. The renderer keeps the transcript's
+property order and adds five tokens to the first MCP namespace in list order.
+A split across several MCP namespaces requires calibrated schema forms in
+every namespace. A sole MCP namespace can try a
+rendering outside those forms. Its count must still reconcile, and each
 builtin section must use calibrated forms. The row and grouped counts must
 fit the receiver's signed integer range. The whole-input proof still requires
 both usage halves. An eligible opening's v4 roster carries its input message
@@ -395,7 +402,8 @@ once the tool list is counted. Contradictory repeated opening metadata clears
 that evidence. A v3 roster carries proved counts after the seal. Both versions
 require a binding to the matching restored opening.
 Local source-pass diagnostics count unavailable renderings, exact matches,
-drift and restored binding mismatches without logging tool definitions. A Full re-read whose meter fails and that
+matches inside the band, drift beyond it and restored binding mismatches
+without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
 the block on that read. Under item-size pressure an oversize item
 sheds the roster first, then chart positions, and is held if it is still

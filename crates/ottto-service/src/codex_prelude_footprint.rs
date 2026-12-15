@@ -40,7 +40,7 @@ use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshot_roots::registered_scan_roots;
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{filter_footprint, FootprintRules};
+use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules};
 use anyhow::{anyhow, Result};
 use ottto_core::{
     compiled_release_version, read_codex_config_file_secure, CodexHomeTrust, LocalDeviceBinding,
@@ -1375,21 +1375,21 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let relay_token = client.issue_relay_token(&device, &device_secret, SnapshotSource::Codex)?;
     let identity = destination_identity(&device, &machine_id, &api_base_url);
     let marker = support_dir.join(STATE_DIR).join("org_disabled");
-    // Same backend opt-out cascade as the Claude Code footprint.
-    let rules = match crate::snapshot_sync::small_source_upload(SnapshotSource::Codex, || {
+    // This marker historically stored the disabled destination as a JSON string.
+    let marker_identity = serde_json::to_string(&identity)?;
+    let hint = crate::snapshot_sync::small_source_upload(SnapshotSource::Codex, || {
         client.get_activity_hint(&relay_token)
-    }) {
-        Ok(hint) => {
-            if !hint.context_footprint_harvest_enabled {
-                write_json_atomic(&marker, &identity, JsonCacheKind::CodexPreludeFootprint);
-                return Ok(());
-            }
-            let _ = fs::remove_file(&marker);
-            FootprintRules::for_pass(support_dir, &identity, Some(&hint))
-        }
-        Err(_) if marker_matches(&marker, &identity) => return Ok(()),
-        Err(_) => FootprintRules::for_pass(support_dir, &identity, None),
-    };
+    })
+    .ok();
+    if !harvest_allowed(
+        &marker,
+        &marker_identity,
+        hint.as_ref()
+            .map(|hint| hint.context_footprint_harvest_enabled),
+    ) {
+        return Ok(());
+    }
+    let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
     let labels_enabled = rules.policy.workspace();
 
     let roots = registered_scan_roots(SnapshotSource::Codex, home)?;
@@ -1560,14 +1560,6 @@ fn destination_identity(
     api_base_url: &str,
 ) -> String {
     format!("{}|{}|{}", device.device_id, machine_id, api_base_url)
-}
-
-fn marker_matches(path: &Path, identity: &str) -> bool {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
-        .as_deref()
-        == Some(identity)
 }
 
 fn local_harvest_disabled(support_dir: &Path) -> bool {

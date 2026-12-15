@@ -169,6 +169,7 @@ pub(super) struct SyncCounts {
     pub(super) census_residue_archived_rollout_count: u64,
     pub(super) uploaded_count: u64,
     pub(super) sidecar_reads: Option<CodexScanDiagnostics>,
+    pub(super) scheduler_counts: crate::external_scheduler_attribution::SchedulerScanCounts,
 }
 
 /// How the loss a completed cycle discloses reads on its terminal receipt.
@@ -315,6 +316,7 @@ impl SyncCounts {
                 as u64,
             uploaded_count,
             sidecar_reads: scan_result.local_codex_diagnostics,
+            scheduler_counts: scan_result.scheduler_counts,
         }
     }
 
@@ -335,6 +337,13 @@ impl SyncCounts {
             self.dropped_usage_record_count,
             self.cooldown_conflict_deferred,
         );
+        let d = self.scheduler_counts;
+        line.push_str(&format!(
+            " sched_live_checks={} sched_print={} sched_print_ms={} sched_running={} sched_walk_procs={} \
+             sched_walk_paths_peak={} sched_walk_incomplete={} sched_live_ambiguous={} sched_live_ms={} sched_matched={}",
+            d.checks, d.print, d.print_micros / 1_000, d.running, d.walk_procs, d.walk_paths_peak, d.walk_incomplete,
+            d.ambiguous, d.live_micros / 1_000, d.matched,
+        ));
         if source == "codex" {
             line.push_str(&crate::snapshots::ownership_diagnostics::line(self.causes));
             if let Some(d) = self.sidecar_reads {

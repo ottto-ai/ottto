@@ -21,10 +21,12 @@
 use crate::command_env::SpawnEnv;
 use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
-use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
+use crate::snapshot_client::{
+    load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
+};
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::remembered_policy;
+use crate::upload_policy::{harvest_allowed, remembered_policy};
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
 use serde::{Deserialize, Serialize};
@@ -2247,37 +2249,15 @@ fn is_truthy(value: &str) -> bool {
     )
 }
 
-/// Path of the per-source marker recording that the org last disabled the harvest
-/// for this source. The file stores the destination identity it applies to, so a
-/// transient activity-hint failure keeps honoring a prior opt-out only for the
-/// SAME destination — a re-claim/re-onboard/repoint never inherits a stale marker.
+/// Per-source marker for the hint's last harvest setting.
 fn org_disabled_marker_path(support_dir: &Path, source: SnapshotSource) -> PathBuf {
     support_dir
         .join("mcp_inventory")
         .join(format!("{}.org_disabled", source.api_slug()))
 }
 
-/// Read the destination identity an org-disabled marker applies to, if present.
-fn read_org_disabled_marker(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-/// Record that the org disabled the harvest for `identity`. Best-effort: a write
-/// error is non-fatal (it only weakens the outage fallback, never blocks harvest).
-fn write_org_disabled_marker(path: &Path, identity: &str) {
-    if let Some(dir) = path.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::write(path, identity.as_bytes());
-}
-
-/// Clear any org-disabled marker (the org re-enabled, or a fresh observation).
-fn clear_org_disabled_marker(path: &Path) {
-    let _ = std::fs::remove_file(path);
+fn inventory_harvest_enabled(hint: &ActivityHintResponse) -> bool {
+    hint.context_footprint_harvest_enabled && hint.mcp_inventory_harvest_enabled
 }
 
 // ---------------------------------------------------------------------------
@@ -2393,31 +2373,22 @@ fn harvest_source(
     let relay_token = client.issue_relay_token(device, device_secret, source)?;
     let identity = destination_identity(device, machine_id, api_base_url);
 
-    // Honor the org opt-out within one cycle. The activity hint resolves the full
-    // cascade (telemetry-off / source-disabled / harvest-off ⇒ false). The marker
-    // records the destination that last opted out, so a transient hint failure
-    // still respects a prior opt-out — but only for the SAME destination. A
-    // re-claim/re-onboard/repoint (different identity) never inherits the marker
-    // and falls through to harvesting, the default-on behavior.
     let marker = org_disabled_marker_path(support_dir, source);
     let catalog = tool_catalog::Inventory::new(support_dir, source, device, &identity);
-    let policy = match crate::snapshot_sync::small_source_upload(source, || {
+    let hint = crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
-    }) {
-        Ok(hint) => {
-            catalog.observe(client, &relay_token, home, &hint);
-            if !hint.mcp_inventory_harvest_enabled {
-                write_org_disabled_marker(&marker, &identity);
-                return Ok(());
-            }
-            clear_org_disabled_marker(&marker);
-            remembered_policy(support_dir, &identity, Some(&hint))
-        }
-        Err(_) if read_org_disabled_marker(&marker).as_deref() == Some(identity.as_str()) => {
-            return Ok(());
-        }
-        Err(_) => remembered_policy(support_dir, &identity, None),
-    };
+    })
+    .ok();
+    if !harvest_allowed(
+        &marker,
+        &identity,
+        hint.as_ref().map(|hint| {
+            catalog.observe(client, &relay_token, home, hint) && inventory_harvest_enabled(hint)
+        }),
+    ) {
+        return Ok(());
+    }
+    let policy = remembered_policy(support_dir, &identity, hint.as_ref());
     // An inventory is nothing but names, and building one launches MCP servers.
     if !policy.names() {
         return Ok(());
@@ -3701,8 +3672,7 @@ done
         );
     }
 
-    /// With Readable labels off no MCP server is launched: the marker for an
-    /// org opt-out stays unset because the org did not opt out.
+    /// A saved harvest grant does not override Readable labels.
     #[test]
     fn harvest_source_collects_nothing_while_names_are_off() {
         use std::sync::{Arc, Mutex};
@@ -3725,31 +3695,11 @@ done
         server.join().expect("server thread");
         assert_eq!(inventory_post_count(&captured.lock().unwrap()), 0);
         assert!(!cache_path(&support_dir, SnapshotSource::ClaudeCode).exists());
-        assert!(!org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode).exists());
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    /// A failed hint with nothing remembered reads as names off.
-    #[test]
-    fn harvest_source_collects_nothing_on_hint_failure_without_a_known_policy() {
-        use std::sync::{Arc, Mutex};
-
-        let (home, support_dir) = mock_cc_home("harvest-unknown-policy");
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (base, server) = mock_backend(captured.clone(), 2, HintMode::Error);
-        let client = SnapshotApiClient::new(base.clone());
-
-        run_harvest(
-            &client,
-            &cc_device("device_test"),
-            &base,
-            &home,
-            &support_dir,
-        )
-        .expect("harvest tolerates hint outage");
-
-        server.join().expect("server thread");
-        assert_eq!(inventory_post_count(&captured.lock().unwrap()), 0);
+        assert!(harvest_allowed(
+            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
+            &destination_identity(&cc_device("device_test"), "otm_test", &base),
+            None,
+        ));
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -3914,75 +3864,47 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Phase 4 fail-safe: when the activity hint is unreachable but a prior
-    /// org-disabled marker exists FOR THIS destination, the harvest stays off
-    /// (honors the last-known opt-out) rather than falling back to default-on.
+    /// A failed hint needs a grant for this destination even when names were
+    /// already allowed by another collector.
     #[test]
-    fn harvest_source_honors_last_known_opt_out_on_hint_failure() {
+    fn harvest_source_uses_only_the_destinations_saved_grant_on_hint_failure() {
         use std::sync::{Arc, Mutex};
 
-        let (home, support_dir) = mock_cc_home("harvest-outage");
-        // token + hint(500); marker for THIS destination present → skip, no upload.
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (base, server) = mock_backend(captured.clone(), 2, HintMode::Error);
-        let client = SnapshotApiClient::new(base.clone());
-        let device = cc_device("device_test");
-        write_org_disabled_marker(
-            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
-            &destination_identity(&device, "otm_test", &base),
-        );
+        for (name, saved, foreign, posts) in [
+            ("never", None, false, 0),
+            ("off", Some(false), false, 0),
+            ("on", Some(true), false, 1),
+            ("other-destination", Some(true), true, 0),
+        ] {
+            let (home, support_dir) = mock_cc_home(name);
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let (base, server) = mock_backend(captured.clone(), 2 + posts, HintMode::Error);
+            let client = SnapshotApiClient::new(base.clone());
+            let device = cc_device("device_test");
+            let saved_device = if foreign {
+                cc_device("device_other")
+            } else {
+                device.clone()
+            };
+            let marker = org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode);
+            if let Some(saved) = saved {
+                harvest_allowed(
+                    &marker,
+                    &destination_identity(&saved_device, "otm_test", &base),
+                    Some(saved),
+                );
+            }
+            remember_names_on(&support_dir, &device, &base);
 
-        run_harvest(&client, &device, &base, &home, &support_dir)
-            .expect("harvest tolerates hint outage");
-
-        server.join().expect("server thread");
-        let requests = captured.lock().unwrap().clone();
-        assert_eq!(
-            inventory_post_count(&requests),
-            0,
-            "outage keeps honoring the prior opt-out"
-        );
-
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    /// Regression for the stale-marker gap: an org-disabled marker left by a
-    /// DIFFERENT destination (re-claim/re-onboard/repoint) must not suppress the
-    /// new principal's harvest during a hint outage.
-    #[test]
-    fn harvest_source_ignores_stale_marker_for_other_destination() {
-        use std::sync::{Arc, Mutex};
-
-        let (home, support_dir) = mock_cc_home("harvest-stale-marker");
-        // A marker from a prior, unrelated destination.
-        write_org_disabled_marker(
-            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
-            "device_old|otm_old|http://old.invalid",
-        );
-        // token + hint(500) + inventory POST — the stale marker is ignored.
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (base, server) = mock_backend(captured.clone(), 3, HintMode::Error);
-        let client = SnapshotApiClient::new(base.clone());
-        remember_names_on(&support_dir, &cc_device("device_new"), &base);
-
-        run_harvest(
-            &client,
-            &cc_device("device_new"),
-            &base,
-            &home,
-            &support_dir,
-        )
-        .expect("harvest proceeds despite a foreign marker");
-
-        server.join().expect("server thread");
-        let requests = captured.lock().unwrap().clone();
-        assert_eq!(
-            inventory_post_count(&requests),
-            1,
-            "new destination is populated despite a stale marker"
-        );
-
-        let _ = fs::remove_dir_all(&home);
+            run_harvest(&client, &device, &base, &home, &support_dir).unwrap();
+            assert_eq!(
+                inventory_post_count(&captured.lock().unwrap()),
+                posts,
+                "{name}"
+            );
+            server.join().unwrap();
+            fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]

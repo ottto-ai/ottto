@@ -16,6 +16,7 @@ use super::aggregate::{date_of, Day};
 use super::checkpoint::{read_json, write_json};
 use super::harvest::SourceStats;
 use super::{COLLECTOR_VERSION, STATE_SCHEMA};
+use crate::snapshot_client::UploadRefused;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -248,6 +249,7 @@ pub(super) trait HealthPoster {
 pub(super) struct PostCounts {
     pub(super) sent: u64,
     pub(super) failed: u64,
+    pub(super) refused: u64,
 }
 
 /// Post each agent's entry once, to the destination its run uploaded to
@@ -274,6 +276,7 @@ pub(super) fn send(
             .and_then(|body| poster.post(&entry.agent_source, &body));
         match result {
             Ok(()) => counts.sent += 1,
+            Err(error) if error.is::<UploadRefused>() => counts.refused += 1,
             Err(error) => {
                 counts.failed += 1;
                 eprintln!(
