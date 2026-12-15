@@ -136,3 +136,17 @@ The macOS job, `Rust contracts`, does not run on pull requests. It runs in the
 merge queue, which retests each queued pull request on top of `main`. The exact
 commands are in [.github/workflows/ci.yml](../.github/workflows/ci.yml) and
 [.github/workflows/linux-tests.yml](../.github/workflows/linux-tests.yml).
+
+## Landing Pull Requests
+
+Run `scripts/pr_merge_when_mac_green.sh <pr-number> [<pr-number>...]` to wait
+for the pull-request checks and land through the merge queue. Pass several PR
+numbers in one invocation to enqueue them together. Each PR is enqueued as
+soon as its own checks pass, so ready PRs can share a merge group while any
+other PR continues waiting or fails independently.
+
+For a batch, the guard prefixes its live output with the PR number and prints
+a final result and exit code per PR. The batch exits 0 when all PRs merge.
+Otherwise it returns the highest-priority failure in this order:
+2 (usage), 7 (GitHub CLI error), 3 (refused), 4 (failed check or queue removal),
+5 (head moved), 6 (timeout), then the first unexpected failure in input order.

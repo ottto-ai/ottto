@@ -21,6 +21,14 @@ mkdir -p "$FAKE_BIN"
 cat > "$FAKE_BIN/gh" <<'SH'
 #!/usr/bin/env sh
 d="${MERGE_GUARD_TEST_DIR:?}"
+# Batch cases use a second fixture directory for calls scoped to PR 8. Rules
+# and merge-group runs belong to the repository and share the main fixtures.
+if [ -d "$d/pr8" ]; then
+  case " $* " in
+    " pr view 8 "*|" pr ready 8 "*|*" number=8 "*|*" pr_id=PR_node8 "*|*"${MERGE_GUARD_TEST_SECOND_SHA:?}"*)
+      d="$d/pr8" ;;
+  esac
+fi
 # The enqueue mutation logs as "gh enqueue pr_id=.. head=..", so graphql counts
 # stay queue polls; it exits with enqueue_exit (default 0).
 case "$*" in
@@ -48,7 +56,8 @@ case "$1 $2" in
   api\ *check-runs*) reply checks ;;
   api\ *actions/runs/*/jobs*) reply jobs ;;
   api\ *actions/runs/[0-9]*) reply run ;;
-  api\ *actions/runs*event=merge_group*) reply queue_runs ;;
+  api\ *actions/runs*event=merge_group*)
+    if [ -d "$d/pr8" ]; then cat "$d/queue_runs"; else reply queue_runs; fi ;;
   api\ *actions/runs*) reply runs ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
@@ -76,10 +85,11 @@ new_case() {
   : > "$case_dir/log"
 }
 
-# pr_json <file> <state> <isDraft> <sha> <mergeable> [<fork-owner>]
+# pr_json <file> <state> <isDraft> <sha> <mergeable> [<fork-owner>] [<pr-number>]
 pr_json() {
   jq -n --arg s "$2" --argjson d "$3" --arg h "$4" --arg m "$5" --arg fork "${6:-}" \
-    '{id: "PR_node7", state: $s, isDraft: $d, headRefOid: $h, mergeable: $m,
+    --arg pr "${7:-7}" \
+    '{id: "PR_node\($pr)", state: $s, isDraft: $d, headRefOid: $h, mergeable: $m,
       title: "fix: a change", baseRefName: "main", headRefName: "feature",
       isCrossRepository: ($fork != ""),
       headRepository: {name: "repo"},
@@ -158,6 +168,7 @@ run_guard() {
   local expected="$1" status=0
   shift
   MERGE_GUARD_TEST_DIR="$case_dir" PATH="$FAKE_BIN:$PATH" \
+    MERGE_GUARD_TEST_SECOND_SHA="$NEW_SHA" \
     OTTTO_PR_TITLE_DENY_FILE="${DENY_FILE:-$TMP_DIR/no-title-deny-file}" \
     bash "$GUARD" "$@" > "$case_dir/out" 2>&1 || status=$?
   if [ "$status" -ne "$expected" ]; then
@@ -484,8 +495,64 @@ new_case usage-errors
 run_guard 2
 run_guard 2 abc
 run_guard 2 --interval 30 7
-run_guard 2 7 8
+run_guard 2 7 abc
 expect_no_log "gh "
+
+new_case batch-duplicate-pr
+run_guard 2 7 7
+expect_output 'duplicate PR number: 7'
+run_guard 2 7 007
+expect_output 'duplicate PR number: 007'
+expect_no_log 'gh '
+
+green_case single-pr-output
+printf '{"workflow_runs":[]}\n' > "$case_dir/queue_runs"
+queue_json queue MERGED "$SHA" ""
+run_guard 0 7
+diff -u - "$case_dir/out" <<EOF || fail 'single-PR output changed'
+pr-merge-guard: PR #7 head $SHA: waiting for the required checks {"Rust contracts":".github/workflows/ci.yml","Public surface checks":".github/workflows/ci.yml","Rust advisory audit":".github/workflows/ci.yml","Dependency review":".github/workflows/ci.yml","Rust tests (Linux)":".github/workflows/linux-tests.yml","Rust format (Linux)":".github/workflows/linux-tests.yml"} (interval 60s, timeout 7200s)
+pr-merge-guard: all required PR checks passed on $SHA; enqueuing PR #7
+pr-merge-guard: merged PR #7 at merge SHA $NEW_SHA
+EOF
+
+# batch_case <name> <conclusion of PR 7's Linux tests>
+batch_case() {
+  local name="$1" conclusion="$2" batch_dir
+  green_case "$name"
+  pr_checks checks 500 "10|Rust contracts|completed|skipped|500" \
+    "11|Rust tests (Linux)|completed|$conclusion|510"
+  queue_json queue MERGED "$SHA" ""
+  printf '{"workflow_runs":[]}\n' > "$case_dir/queue_runs"
+  batch_dir="$case_dir"
+
+  local SHA="$NEW_SHA"
+  new_case "$name/pr8"
+  pr_json pr OPEN false "$SHA" MERGEABLE "" 8
+  workflow_runs "500|pull_request|8" "510|pull_request|8|main||.github/workflows/linux-tests.yml"
+  pr_checks checks 500 "10|Rust contracts|completed|skipped|500"
+  queue_json queue MERGED "$SHA" ""
+  case_name="$name"
+  case_dir="$batch_dir"
+}
+
+expect_batch_summary() {
+  grep -E '^#[0-9]+ .* exit=[0-9]+$' "$case_dir/out" \
+    | diff -u <(printf '%s\n' "$@") - || fail 'unexpected batch summary'
+}
+
+batch_case batch-both-merge success
+run_guard 0 --interval 61 --timeout 99 7 8
+expect_output '#7: pr-merge-guard: merged PR #7'
+expect_output '#8: pr-merge-guard: merged PR #8'
+expect_output '(interval 61s, timeout 99s)'
+expect_batch_summary '#7 merged exit=0' '#8 merged exit=0'
+
+batch_case batch-red-and-merged failure
+run_guard 4 7 8
+expect_output '#7: pr-merge-guard: "Rust tests (Linux)" concluded failure'
+expect_output '#8: pr-merge-guard: merged PR #8'
+expect_no_log 'gh enqueue'
+expect_batch_summary '#7 red exit=4' '#8 merged exit=0'
 
 if [ "$failures" -ne 0 ]; then
   echo "pr-merge-guard tests: $failures failure(s)" >&2
