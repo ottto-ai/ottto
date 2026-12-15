@@ -4715,10 +4715,7 @@ fn safe_status_display_text(value: Option<String>, max_chars: usize) -> Option<S
     })
 }
 
-/// Whether `value` may leave the machine as a short label, such as a model
-/// id: no email address, home or agent config path, URL or credential
-/// prefix. The status upload drops what fails it, and so must any other
-/// upload of the same values.
+/// Whether a short label (such as a model id) may be uploaded: no email, path, URL or credential.
 pub fn is_safe_backend_text(value: &str) -> bool {
     !value.contains('@') && is_safe_backend_text_without_email_guard(value)
 }

@@ -98,6 +98,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                     source: Some(AutoMemorySource::Default),
                 },
                 auto_compact: None,
+                last_session_day: None,
             },
             RootRow {
                 root_id: SLOT_A.to_string(),
@@ -108,6 +109,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                 organization_identifier_hash: None,
                 auto_memory: AutoMemory::default(),
                 auto_compact: None,
+                last_session_day: None,
             },
             RootRow {
                 root_id: SLOT_B.to_string(),
@@ -123,6 +125,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                     source: Some(AutoMemorySource::UserSettings),
                 },
                 auto_compact: None,
+                last_session_day: None,
             },
         ],
         stores: vec![StoreRow {

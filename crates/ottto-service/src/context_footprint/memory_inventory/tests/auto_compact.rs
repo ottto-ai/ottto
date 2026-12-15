@@ -188,6 +188,84 @@ fn each_folder_sends_its_own_auto_compact_settings() {
         .all(|row| row.auto_compact.is_none()));
 }
 
+/// [behaviour] `last_session_day` is the UTC day of the newest project
+/// folder change, read only with the hint on: a file entry does not count,
+/// a root with an empty or no `projects/` sends none, and the stat changes
+/// which stores are read in no way.
+#[test]
+fn last_session_day_is_the_newest_project_folder_day() {
+    let tree = Tree::new("auto-compact-last-session");
+    let projects = tree.default_root().join("projects");
+    note(&tree.store(&tree.default_root(), "-b"), "a.md", "name: a");
+    fs::create_dir_all(projects.join("-a")).unwrap();
+    fs::write(projects.join("notes.txt"), "not a project").unwrap();
+    fs::create_dir_all(tree.home.join("empty").join("projects")).unwrap();
+    fs::create_dir_all(tree.home.join("none")).unwrap();
+    for (entry, secs) in [
+        ("-a", 1_796_119_200),
+        ("-b", 1_796_340_600),
+        ("notes.txt", 1_796_774_400),
+    ] {
+        fs::File::open(projects.join(entry))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::OtttoSlot, &tree.home.join("empty")),
+        spec(SLOT_B, RootKind::OtttoSlot, &tree.home.join("none")),
+    ];
+    let on = inventory(&tree, &specs, false);
+    let days: Vec<Option<&str>> = on
+        .config_roots
+        .iter()
+        .map(|row| row.last_session_day.as_deref())
+        .collect();
+    assert_eq!(days, [Some("2026-12-03"), None, None]);
+    let off = body_of(&tree, &specs, false);
+    assert!(off
+        .config_roots
+        .iter()
+        .all(|row| row.last_session_day.is_none()));
+    assert_eq!(on.stores, off.stores);
+}
+
+/// [behaviour] Turning the hint on changes the body and its digest, so the
+/// next eligible pass posts the settings with no new trigger.
+#[test]
+fn turning_the_hint_on_posts_on_the_next_eligible_pass() {
+    let tree = Tree::new("auto-compact-flip");
+    populated(&tree);
+    fs::write(
+        tree.default_root().join("settings.json"),
+        r#"{"autoCompactWindow": 400000}"#,
+    )
+    .unwrap();
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let digest = || Record::load(&record_path(&tree.support)).body_sha256;
+    let (outcome, request) = pass_once(&tree, &hint(true, true), &specs, BTreeMap::new(), t0, true);
+    assert_eq!(outcome.status, "uploaded");
+    let request = request.unwrap();
+    let row = &request["config_roots"][0];
+    assert_eq!(row.get("auto_compact"), None);
+    assert_eq!(row.get("last_session_day"), None);
+    let before = digest();
+    let on = hint_extra(
+        true,
+        true,
+        json!({"agent_memory_inventory_auto_compact": true}),
+    );
+    let (outcome, request) = pass_once(&tree, &on, &specs, BTreeMap::new(), t0 + 7 * HOUR, true);
+    assert_eq!(outcome.status, "uploaded");
+    let request = request.unwrap();
+    let row = &request["config_roots"][0];
+    assert_eq!(row["auto_compact"]["window_tokens"], 400000);
+    assert!(row["last_session_day"].is_string());
+    assert_ne!(digest(), before);
+}
+
 /// [behaviour] The settings ride only while the hint sends exactly `true`;
 /// any other value leaves them out, and the rest of the hint still holds.
 #[test]
@@ -220,8 +298,10 @@ fn only_an_explicit_hint_sends_auto_compact_settings() {
         let (outcome, request) = pass_once(&tree, &hint, &specs, BTreeMap::new(), t0, true);
         assert_eq!(outcome.status, "uploaded", "{flag:?}");
         let request = request.unwrap();
+        let row = &request["config_roots"][0];
+        assert_eq!(row.get("last_session_day").is_some(), sent, "{flag:?}");
         assert_eq!(
-            request["config_roots"][0].get("auto_compact").cloned(),
+            row.get("auto_compact").cloned(),
             sent.then(|| json!({
                 "window_tokens": 400000,
                 "enabled": null,

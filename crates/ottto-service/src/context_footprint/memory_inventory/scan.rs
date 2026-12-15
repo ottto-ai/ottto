@@ -74,9 +74,9 @@ pub(super) struct ScannedRoot {
     pub(super) home_relative: Option<String>,
     pub(super) outside_home: bool,
     pub(super) auto_memory: AutoMemory,
-    /// Only for a root that was read, while asked for; None when a settings
-    /// file in its chain cannot be read.
+    /// Both only for a read root, with `auto_compact_on`.
     pub(super) auto_compact: Option<AutoCompactRow>,
+    pub(super) last_session_day: Option<String>,
     /// None when every populated store of the root was read.
     pub(super) skipped: Option<SkipReason>,
 }
@@ -111,9 +111,9 @@ pub(super) struct Scan {
 /// is Claude Code's managed settings file (a parameter so tests need no
 /// system path). With names on, a root inside home whose path cannot be sent
 /// (unrenderable, or a part names the user) is skipped (`unsupported_path`):
-/// its stores are absent, the rest of the Mac's inventory is sent. Only with
-/// `auto_compact_on` is each read root's `settings.local.json` read, for its
-/// auto-compact settings; each settings file is read at most once a scan.
+/// its stores are absent, the rest of the Mac's inventory is sent.
+/// `settings.local.json` and project folder times are read only with
+/// `auto_compact_on`; each settings file is read at most once a scan.
 pub(super) fn scan(
     specs: &[RootSpec],
     home: &Path,
@@ -134,6 +134,7 @@ pub(super) fn scan(
             outside_home: false,
             auto_memory: AutoMemory::default(),
             auto_compact: None,
+            last_session_day: None,
             skipped: None,
         };
         match open_root(&spec.dir, &home) {
@@ -149,15 +150,23 @@ pub(super) fn scan(
                 root.auto_memory = auto_memory(settings, &managed);
                 let room = limits.stores.saturating_sub(stores.len());
                 // The root must still be the folder admitted once it is read.
-                let read =
-                    read_root(&opened.canonical, &home, &known, room, limits).and_then(|found| {
-                        same_dir(&opened.canonical, opened.id)
-                            .then_some(found)
-                            .ok_or(SkipReason::Unreadable)
-                    });
+                let read = read_root(
+                    &opened.canonical,
+                    &home,
+                    &known,
+                    room,
+                    limits,
+                    auto_compact_on,
+                )
+                .and_then(|found| {
+                    same_dir(&opened.canonical, opened.id)
+                        .then_some(found)
+                        .ok_or(SkipReason::Unreadable)
+                });
                 match read {
-                    Ok(found) => {
+                    Ok((found, modified)) => {
                         root.canonical = Some(opened.canonical.clone());
+                        root.last_session_day = modified.and_then(utc_day);
                         if auto_compact_on {
                             root.auto_compact = auto_compact(
                                 &opened.canonical,
@@ -346,27 +355,36 @@ enum Found {
 /// read error, a listing bound, a store outside both the root and home, a
 /// folder on a non-local volume, or more than `room` new stores skips the
 /// root whole, so its counts are never partial. `MEMORY.md` is read only
-/// for an admitted store.
+/// for an admitted store. With `newest`, also the latest modification time of
+/// a listed project folder (one stat per entry, none opened; a failed stat
+/// leaves that entry out).
 fn read_root(
     root: &Path,
     home: &Path,
     known: &BTreeMap<PathBuf, usize>,
     room: usize,
     limits: &Limits,
-) -> Result<Vec<Found>, SkipReason> {
+    newest: bool,
+) -> Result<(Vec<Found>, Option<SystemTime>), SkipReason> {
     let projects = root.join("projects");
     let projects_id = match local_dir(&projects) {
         Ok(id) => id,
-        Err(SkipReason::Missing) => return Ok(Vec::new()),
+        Err(SkipReason::Missing) => return Ok((Vec::new(), None)),
         Err(reason) => return Err(reason),
     };
     let entries = fs::read_dir(&projects).map_err(|error| io_reason(&error))?;
     let mut names: Vec<OsString> = Vec::new();
+    let mut modified: Option<SystemTime> = None;
     for entry in entries {
         if names.len() >= limits.entries_per_folder {
             return Err(SkipReason::TooManyEntries);
         }
-        names.push(entry.map_err(|error| io_reason(&error))?.file_name());
+        let entry = entry.map_err(|error| io_reason(&error))?;
+        if newest {
+            let metadata = entry.metadata().ok().filter(fs::Metadata::is_dir);
+            modified = modified.max(metadata.and_then(|metadata| metadata.modified().ok()));
+        }
+        names.push(entry.file_name());
     }
     if !same_dir(&projects, projects_id) {
         return Err(SkipReason::Unreadable);
@@ -426,7 +444,7 @@ fn read_root(
     if !same_dir(&projects, projects_id) {
         return Err(SkipReason::Unreadable);
     }
-    Ok(found)
+    Ok((found, modified))
 }
 
 /// `MEMORY.md`'s size and modification time.
@@ -1090,12 +1108,11 @@ fn dataless(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-/// One settings file, parsed whole: None when nothing is at the path, Err
-/// when it exists but cannot be read as JSON (a dangling link included).
+/// A settings file: None when nothing is at the path, Err when it cannot be
+/// read as JSON (a dangling link included). A link (dotfile managers link it)
+/// is followed, with the same file checks.
 type Settings = Result<Option<Value>, ()>;
 
-/// Reads a settings file. It may be a link (dotfile managers link it): it is
-/// followed, with the same file checks.
 fn settings_document(path: &Path) -> Settings {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -1113,16 +1130,6 @@ fn settings_document(path: &Path) -> Settings {
     serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
 }
 
-/// `autoMemoryEnabled`: Some(value) when it is a bool, None when absent, Err
-/// when the file cannot be read.
-fn auto_memory_setting(settings: &Settings) -> Result<Option<bool>, ()> {
-    let document = settings.as_ref().map_err(|_| ())?;
-    Ok(document
-        .as_ref()
-        .and_then(|document| document.get("autoMemoryEnabled"))
-        .and_then(Value::as_bool))
-}
-
 /// Managed settings win over the folder's own `settings.json`, which is read
 /// only when they leave it open; neither set means Claude Code's default
 /// (on). An unreadable file means unknown.
@@ -1131,22 +1138,25 @@ fn auto_memory<'a>(settings: impl FnOnce() -> &'a Settings, managed: &Settings) 
         enabled: Some(enabled),
         source: Some(source),
     };
-    match auto_memory_setting(managed) {
+    let setting = |settings: &Settings| -> Result<Option<bool>, ()> {
+        let document = settings.as_ref().map_err(|_| ())?.as_ref();
+        Ok(document.and_then(|document| document.get("autoMemoryEnabled")?.as_bool()))
+    };
+    match setting(managed) {
         Ok(Some(enabled)) => return known(enabled, AutoMemorySource::Managed),
         Ok(None) => {}
         Err(()) => return AutoMemory::default(),
     }
-    match auto_memory_setting(settings()) {
+    match setting(settings()) {
         Ok(Some(enabled)) => known(enabled, AutoMemorySource::UserSettings),
         Ok(None) => known(true, AutoMemorySource::Default),
         Err(()) => AutoMemory::default(),
     }
 }
 
-/// The auto-compact settings of the folder `root`, resolved by the rule the
-/// status upload reports the default folder with, and with the model keys
-/// it drops left out. All null when no file in the chain exists; None when
-/// one cannot be read, since the values are then unknown.
+/// The folder's auto-compact settings by the status upload's rule, without
+/// the model keys it drops. All null when no file exists; None when one
+/// cannot be read, since the values are then unknown.
 fn auto_compact(
     root: &Path,
     settings: &Settings,
@@ -1156,14 +1166,14 @@ fn auto_compact(
     let [(user, _), (local, local_path), (managed_label, _)] =
         claude_settings_chain(root, managed_path);
     let local_settings = settings_document(&local_path);
-    let mut documents = Vec::with_capacity(3);
-    for (label, document) in [
+    let documents = [
         (user, settings),
         (local, &local_settings),
         (managed_label, managed),
-    ] {
-        documents.push((label, document.as_ref().ok()?.as_ref()));
-    }
+    ]
+    .into_iter()
+    .map(|(label, document)| Some((label, document.as_ref().ok()?.as_ref())))
+    .collect::<Option<Vec<_>>>()?;
     let mut defaults = match claude_settings_defaults_from_documents(&documents) {
         ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
         ClaudeConfigDefaultsOutcome::Unreadable => return Some(AutoCompactRow::default()),

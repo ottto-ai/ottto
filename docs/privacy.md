@@ -497,7 +497,8 @@ cannot be sent is skipped, with no memory folders), its auto memory setting,
 that hash pair and, while the server asks for it, the auto-compact window,
 per-model windows and switch its own settings files and managed settings set,
 read and labelled as for agent status above (none when a settings file cannot
-be read); per memory folder, a folder id salted with a random key that
+be read), and the UTC day a folder under its `projects/` last changed; per
+memory folder, a folder id salted with a random key that
 never leaves this Mac, the note count, total size, `MEMORY.md` counts, a
 repository hash when a recent session shows which repository the folder belongs
 to and, while Readable labels is explicitly on, the repository folder name and each note's
