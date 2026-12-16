@@ -156,6 +156,14 @@ Mac-only unit or integration test outside an existing selector requires a list
 update. Adding a Mac-only doctest or connector test also requires expanding the
 native execution scope before the queue can pass.
 
+The same source guard also runs in `Public surface checks` on every pull
+request (Linux, a few seconds), so a missing list entry fails there instead of
+in the queue. It finds tests that compile only for macOS through a `cfg` on the
+test, an enclosing module, the module declaration, or a file-level `#![cfg]`.
+Such a test must be selected; an exclusion cannot cover it, because it never
+runs on Ubuntu. Run `python3 scripts/ci_rust_coverage.py check-macos-selection`
+to see the exact line to add.
+
 For a same-SHA coverage and timing comparison, use a branch with a green Linux
 run on its head and dispatch `gh workflow run ci.yml --ref <branch> -f rust_compare=true`.
 The comparison adds one full Mac baseline and requires its executed IDs to

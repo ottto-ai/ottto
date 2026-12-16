@@ -187,12 +187,78 @@ def mac_selection(discovered: set[str], manifest: Path = MANIFEST) -> set[str]:
     return selected
 
 
-def rust_functions(items: list[rust.Item], module: tuple[str, ...] = ()):
+def rust_functions(items: list[rust.Item], module: tuple[str, ...] = (), attrs: tuple[str, ...] = ()):
+    """Functions with their module path and the attributes of every enclosing module in the file."""
+    inner = tuple(item.name.replace("#!", "#", 1) for item in items if item.kind == "inner-attr")
     for item in items:
         if item.kind == "fn":
-            yield module, item
+            yield module, item, (*attrs, *inner)
         elif item.kind == "mod" and item.members is not None:
-            yield from rust_functions(item.members, (*module, item.name))
+            yield from rust_functions(item.members, (*module, item.name), (*attrs, *inner, *item.attrs))
+
+
+CFG_TOKEN = re.compile(r'\s*(?:([A-Za-z_][A-Za-z0-9_]*)|("(?:[^"\\]|\\.)*")|([(),=]))')
+
+
+def cfg_keeps(attr: str, os_name: str) -> bool | None:
+    """Whether one attribute keeps an item when compiling for os_name.
+
+    None when the answer depends on something besides the OS (a feature, say)
+    or the predicate is not understood."""
+    found = re.fullmatch(r"#\[\s*cfg\s*\((.*)\)\s*\]", attr, re.DOTALL)
+    if not found:
+        return True
+    tokens, position, text = [], 0, found[1]
+    while position < len(text.rstrip()):
+        token = CFG_TOKEN.match(text, position)
+        if not token:
+            return None
+        tokens.append(token.group(token.lastindex))
+        position = token.end()
+
+    def predicate(index: int) -> tuple[bool | None, int]:
+        word = tokens[index] if index < len(tokens) else ""
+        following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if word in ("all", "any", "not") and following == "(":
+            values, index = [], index + 2
+            while tokens[index] != ")":
+                value, index = predicate(index)
+                values.append(value)
+                if tokens[index] == ",":
+                    index += 1
+            if word == "not":
+                if len(values) != 1:
+                    raise IndexError
+                return (None if values[0] is None else not values[0]), index + 1
+            decisive = word == "any"
+            if decisive in values:
+                return decisive, index + 1
+            return (None if None in values else not decisive), index + 1
+        if following == "=":
+            value = tokens[index + 2].strip('"')
+            if word == "target_os":
+                return value == os_name, index + 3
+            if word == "target_family":
+                return {"unix": True, "windows": False, "wasm": False}.get(value), index + 3
+            return None, index + 3
+        return {"unix": True, "windows": False, "test": True}.get(word), index + 1
+
+    try:
+        value, end = predicate(0)
+    except (IndexError, TypeError):
+        return None
+    return value if end == len(tokens) else None
+
+
+def cfg_presence(attrs, os_name: str) -> bool | None:
+    values = [cfg_keeps(attr, os_name) for attr in attrs]
+    return False if False in values else None if None in values else True
+
+
+def mac_only(attrs) -> bool:
+    """The item may compile for macOS while Linux certainly or possibly drops it."""
+    mac, linux = cfg_presence(attrs, "macos"), cfg_presence(attrs, "linux")
+    return mac is not False and linux is not True and mac != linux
 
 
 def fn_body(lexed: rust.Lexed, item: rust.Item) -> list[int]:
@@ -227,11 +293,11 @@ def has_platform_branch(lexed: rust.Lexed, body: list[int]) -> bool:
 def platform_tests(lexed: rust.Lexed):
     """Test bodies with a target_os predicate or a bare call to a same-file helper with one."""
     functions = list(rust_functions(lexed.items))
-    tests = [(module, item) for module, item in functions if any(map(rust.is_test_attr, item.attrs))]
+    tests = [(module, item) for module, item, _ in functions if any(map(rust.is_test_attr, item.attrs))]
     if not tests:
         return
     helpers = {
-        item.name for _, item in functions
+        item.name for _, item, _ in functions
         if not any(map(rust.is_test_attr, item.attrs)) and has_platform_branch(lexed, fn_body(lexed, item))
     }
     for module, test in tests:
@@ -271,17 +337,38 @@ def guard_macos_selection(root: Path, manifest: Path = MANIFEST, exclusions: Pat
     checked = set()
     problems = []
     for path in source.files():
-        if not (path.startswith("crates/") and path.endswith(".rs") and "target_os" in source.read(path)):
+        if not (path.startswith("crates/") and path.endswith(".rs")):
             continue
-        tests = list(platform_tests(source.lexed(path)))
-        if not tests:
-            continue
+        text = source.read(path)
         crate = rust.crate_dir(path, source)
         if crate and crate not in trees:
             trees[crate] = rust.crate_tree(source, crate)
         contexts = trees[crate].contexts.get(path, []) if crate else []
+        chained = any("target_os" in attr for context in contexts for attr in context.chain)
+        if "target_os" not in text and not chained:
+            continue
+        lexed = source.lexed(path)
+        tests = list(platform_tests(lexed))
+        gated = [
+            (module, item, attrs) for module, item, attrs in rust_functions(lexed.items)
+            if any(map(rust.is_test_attr, item.attrs)) and not any(a.startswith("#[ignore") for a in item.attrs)
+        ]
+        if not tests and not gated:
+            continue
         if not contexts:
             problems.append(f"{path}: cannot resolve platform-sensitive tests to a Cargo target")
+        for context in contexts:
+            # Tests that only compile for macOS never run on Ubuntu, so the
+            # split needs them selected; an exclusion cannot cover them.
+            for module, item, attrs in gated:
+                if not mac_only((*context.chain, *attrs, *item.attrs)):
+                    continue
+                name = "::".join((*context.module[1:], *module, item.name))
+                if crate in runtime_crates and any(matches_selector(name, rule) for rule in selectors):
+                    continue
+                fix = (f"add it to scripts/{MANIFEST.name}" if crate in runtime_crates
+                       else "make it portable (the queue runs connector tests only on Ubuntu)")
+                problems.append(f"{path}:{lexed.line(item.lead)}: {name} (macOS-only cfg) must run on Mac: {fix}")
         for module, line, cause in tests:
             for context in contexts:
                 name = "::".join((*context.module[1:], *module))
@@ -289,7 +376,10 @@ def guard_macos_selection(root: Path, manifest: Path = MANIFEST, exclusions: Pat
                 checked.add(key)
                 selected = crate in runtime_crates and any(matches_selector(name, rule) for rule in selectors)
                 if not selected and key not in excluded:
-                    problems.append(f"{path}:{line}: {name} ({cause}) needs Mac execution or a reviewed exclusion")
+                    problems.append(
+                        f"{path}:{line}: {name} ({cause}) needs Mac execution ({MANIFEST.name}) "
+                        f"or a reviewed exclusion ({EXCLUSIONS.name})"
+                    )
     problems.extend(f"stale macOS exclusion: {key}" for key in sorted(excluded - checked))
     if problems:
         raise CoverageError("\n".join(dict.fromkeys(problems)))
@@ -354,7 +444,13 @@ def verify(selected: Path, linux: Path, sha: str, full: Path | None = None) -> N
         print(f"{label} runnable IDs ({len(ids)}):")
         for test_id in sorted(ids):
             print(f"  {test_id}")
-    compare_sets("native Mac plus Ubuntu coverage", mac_catalog, mac_run | (linux_run - linux_only))
+    try:
+        compare_sets("native Mac plus Ubuntu coverage", mac_catalog, mac_run | (linux_run - linux_only))
+    except CoverageError as error:
+        raise CoverageError(
+            f"{error}\nA missing ID ran on neither job: select it in scripts/{MANIFEST.name}, or make it "
+            "portable. 'python3 scripts/ci_rust_coverage.py check-macos-selection' finds such tests on Linux."
+        ) from None
     print(f"Rust coverage verified: {len(mac_catalog)} Mac, {len(mac_run)} Mac-selected, {len(linux_run)} Ubuntu IDs")
 
 

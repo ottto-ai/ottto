@@ -264,7 +264,7 @@ class CoverageTests(unittest.TestCase):
             runner.coverage.verify(mac, ubuntu, 'pilot-sha', full)
         write(mac / 'runtime.json', {native}, {native, portable, 'runtime/service src/lib.rs\tnew_macos_only'})
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
-                runner.coverage.CoverageError, 'missing .*new_macos_only'):
+                runner.coverage.CoverageError, '(?s)missing .*new_macos_only.*ci_macos_runtime_tests.txt'):
             runner.coverage.verify(mac, ubuntu, 'pilot-sha')
 
     def test_aggregate_requires_success_for_every_active_child(self):
@@ -346,16 +346,93 @@ fn linux_watch() {
         with self.assertRaisesRegex(runner.coverage.CoverageError, "needs a unique test and a reason"):
             self.guard("")
 
-    def test_portable_body_ignores_comments_strings_and_outer_cfg(self):
+    def test_portable_body_ignores_comments_strings_and_non_macos_outer_cfg(self):
         self.guard("""
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn portable_body() {
     // #[cfg(target_os = "macos")] panic!();
     let text = r#"cfg!(target_os = "macos")"#;
     assert!(!text.is_empty());
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_only() {}
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn not_mac() {}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn both() {}
+#[cfg(target_os = "macos")]
+#[ignore = "manual"]
+#[test]
+fn ignored_mac() {}
 """)
+
+    def test_an_unselected_macos_only_test_fails_and_no_exclusion_covers_it(self):
+        source = """
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn acl_check() {}
+"""
+        with self.assertRaisesRegex(
+                runner.coverage.CoverageError,
+                r"checks\.rs:2: checks::acl_check \(macOS-only cfg\) must run on Mac: add it to "
+                r"scripts/ci_macos_runtime_tests\.txt"):
+            self.guard(source)
+        self.exclusions.write_text('crates/runtime/src/checks.rs:checks::acl_check # Never runs on Linux.\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, "checks::acl_check \\(macOS-only cfg\\)"):
+            self.guard(source)
+        self.exclusions.write_text('# Reviewed exclusions\n')
+        self.manifest.write_text('checks::selected::*\nchecks::acl_check\n')
+        self.guard(source)
+
+    def test_macos_only_modules_and_file_attributes_need_selection(self):
+        (self.root / "crates/runtime/src/lib.rs").write_text(
+            'mod checks;\n#[cfg(all(unix, target_os = "macos"))]\nmod native;\n'
+        )
+        native = self.root / "crates/runtime/src/native.rs"
+        native.write_text('#[cfg(test)]\nmod tests {\n    #[test]\n    fn handoff() {}\n}\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"native::tests::handoff \(macOS-only cfg\)"):
+            self.guard("")
+        native.unlink()
+        (self.root / "crates/runtime/src/lib.rs").write_text('mod checks;\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::inline::gated \(macOS-only cfg\)"):
+            self.guard("""
+mod inline {
+    #![cfg(target_os = "macos")]
+    #[test]
+    fn gated() {}
+}
+""")
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::by_feature \(macOS-only cfg\)"):
+            self.guard("""
+#[cfg(all(target_os = "macos", feature = "native"))]
+#[test]
+fn by_feature() {}
+""")
+
+    def test_cfg_evaluation(self):
+        keeps = runner.coverage.cfg_keeps
+        cases = {
+            '#[cfg(target_os = "macos")]': (True, False),
+            '#[cfg(not(target_os = "macos"))]': (False, True),
+            '#[cfg(all(unix, any(target_os = "macos", target_os = "ios")))]': (True, False),
+            '#[cfg(any())]': (False, False),
+            '#[cfg(all())]': (True, True),
+            '#[cfg(feature = "x")]': (None, None),
+            '#[cfg(any(feature = "x", target_os = "macos"))]': (True, None),
+            '#[cfg(target_family = "windows")]': (False, False),
+            '#[cfg(not(target_os = "macos", unix))]': (None, None),
+            '#[cfg(target_os = )]': (None, None),
+            '#[cfg_attr(target_os = "macos", ignore)]': (True, True),
+            '#[serial_test::serial]': (True, True),
+        }
+        for attr, expected in cases.items():
+            with self.subTest(attr=attr):
+                self.assertEqual((keeps(attr, "macos"), keeps(attr, "linux")), expected)
 
     def test_connector_cfg_requires_review_even_if_name_matches_runtime_selector(self):
         crate = self.root / "crates/connector"
