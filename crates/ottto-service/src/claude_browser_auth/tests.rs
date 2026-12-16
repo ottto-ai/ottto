@@ -1302,7 +1302,20 @@ fn same_operation_stale_root_remains_a_strict_replay_error() {
 
 #[test]
 fn duplicate_requires_the_same_account_and_organization() {
-    let mut status = ClaudeAccountsStatusV1 {
+    let mut existing = ClaudeConfigDirSlot::registered("/tmp/existing".to_string())
+        .expect("descriptor")
+        .descriptor(
+            "claude_slot_60606060606060606060606060606060",
+            ottto_protocol::ClaudeConfigSlotOwnership::Managed,
+        );
+    existing.collection.account_identifier_hash = Some("a".repeat(64));
+    existing.collection.organization_identifier_hash = Some("b".repeat(64));
+    existing.collection.access_expires_at = Some(
+        (time::OffsetDateTime::now_utc() + time::Duration::hours(8))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+    );
+    let status = ClaudeAccountsStatusV1 {
         schema_version: 1,
         consent: ottto_protocol::ClaudeAccountUpkeepConsentState::ConsentRequired,
         setup_operation: synthetic_operation(&PersistedOperation {
@@ -1329,7 +1342,7 @@ fn duplicate_requires_the_same_account_and_organization() {
             "default",
             ottto_protocol::ClaudeConfigSlotOwnership::External,
         ),
-        managed_slots: Vec::new(),
+        managed_slots: vec![existing],
         external_slots: Vec::new(),
         unresolved_accounts: Vec::new(),
         anchor_coverage: Default::default(),
@@ -1343,21 +1356,8 @@ fn duplicate_requires_the_same_account_and_organization() {
         auth_code_entry_supported: Some(true),
         retained_provisional_login_count: None,
         consent_covers_limit_reads: None,
+        host_apps: Vec::new(),
     };
-    let mut existing = ClaudeConfigDirSlot::registered("/tmp/existing".to_string())
-        .expect("descriptor")
-        .descriptor(
-            "claude_slot_60606060606060606060606060606060",
-            ottto_protocol::ClaudeConfigSlotOwnership::Managed,
-        );
-    existing.collection.account_identifier_hash = Some("a".repeat(64));
-    existing.collection.organization_identifier_hash = Some("b".repeat(64));
-    existing.collection.access_expires_at = Some(
-        (time::OffsetDateTime::now_utc() + time::Duration::hours(8))
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap(),
-    );
-    status.managed_slots.push(existing);
     assert!(serving_slot_for_binding(
         &status,
         "claude_slot_50505050505050505050505050505050",

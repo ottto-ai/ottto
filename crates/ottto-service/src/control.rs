@@ -231,6 +231,7 @@ use accounts::claude::set_claude_account_upkeep_consent;
 use accounts::claude::start_claude_browser_login;
 use accounts::claude::start_claude_browser_reconnect;
 use accounts::claude::stop_waiting_for_claude_account;
+use accounts::claude::with_host_app_settings;
 pub(crate) use accounts::claude::ManagedClaudeRelaySettings;
 use accounts::codex::check_codex_account;
 #[cfg(test)]
@@ -1438,21 +1439,27 @@ fn handle_command_with_work(
         LocalControlCommand::Account => to_value(account_for(daemon, &authorization)?),
         LocalControlCommand::ClaudeAccountsStatus => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(load_claude_config_slot_settings()?)
+            to_value(with_host_app_settings(load_claude_config_slot_settings()?))
         }
         LocalControlCommand::ClaudeAccountSetUpkeepConsent {
             schema_version,
             consent,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(set_claude_account_upkeep_consent(schema_version, consent)?)
+            to_value(with_host_app_settings(set_claude_account_upkeep_consent(
+                schema_version,
+                consent,
+            )?))
         }
         LocalControlCommand::ClaudeAccountRemove {
             schema_version,
             slot_id,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(remove_claude_account(schema_version, &slot_id)?)
+            to_value(with_host_app_settings(remove_claude_account(
+                schema_version,
+                &slot_id,
+            )?))
         }
         LocalControlCommand::ClaudeAccountPrepare {
             schema_version,
@@ -1460,11 +1467,11 @@ fn handle_command_with_work(
             expected_account_identifier_hash,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(prepare_claude_account_legacy(
+            to_value(with_host_app_settings(prepare_claude_account_legacy(
                 schema_version,
                 operation_id,
                 expected_account_identifier_hash,
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountPrepareTarget {
             schema_version,
@@ -1472,11 +1479,11 @@ fn handle_command_with_work(
             target_id,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(prepare_claude_account_target(
+            to_value(with_host_app_settings(prepare_claude_account_target(
                 schema_version,
                 operation_id,
                 target_id,
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountReconnect {
             schema_version,
@@ -1485,14 +1492,14 @@ fn handle_command_with_work(
             expected_account_identifier_hash,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(reconnect_claude_account(
+            to_value(with_host_app_settings(reconnect_claude_account(
                 schema_version,
                 operation_id,
                 &slot_id,
                 None,
                 expected_account_identifier_hash,
                 None,
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountReconnectTarget {
             schema_version,
@@ -1501,12 +1508,12 @@ fn handle_command_with_work(
             target_id,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(reconnect_claude_account_target(
+            to_value(with_host_app_settings(reconnect_claude_account_target(
                 schema_version,
                 operation_id,
                 &slot_id,
                 target_id,
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountCheck {
             schema_version,
@@ -1514,21 +1521,21 @@ fn handle_command_with_work(
             expected_account_identifier_hash,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(check_claude_account(
+            to_value(with_host_app_settings(check_claude_account(
                 schema_version,
                 &operation_id,
                 expected_account_identifier_hash.as_deref(),
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountStopWaiting {
             schema_version,
             operation_id,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(stop_waiting_for_claude_account(
+            to_value(with_host_app_settings(stop_waiting_for_claude_account(
                 schema_version,
                 &operation_id,
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountStartBrowserLogin {
             schema_version,
@@ -1536,11 +1543,11 @@ fn handle_command_with_work(
             target_id,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(start_claude_browser_login(
+            to_value(with_host_app_settings(start_claude_browser_login(
                 schema_version,
                 operation_id,
                 target_id,
-            )?)
+            )?))
         }
         LocalControlCommand::ClaudeAccountStartBrowserReconnect {
             schema_version,
@@ -1549,12 +1556,12 @@ fn handle_command_with_work(
             target_id,
         } => {
             require_authorized_local_client(daemon, &authorization)?;
-            to_value(start_claude_browser_reconnect(
+            to_value(with_host_app_settings(start_claude_browser_reconnect(
                 schema_version,
                 operation_id,
                 &slot_id,
                 target_id,
-            )?)
+            )?))
         }
         LocalControlCommand::RetiredClaudeAccountSubmitAuthCode {} => {
             // Authorization runs first so untrusted callers keep the normal

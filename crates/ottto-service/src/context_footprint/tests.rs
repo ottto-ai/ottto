@@ -72,28 +72,61 @@ use crate::claude_spawn_gate::test_support::{set_probe_fault, ProbeFault, ProbeF
 #[cfg(unix)]
 fn probe_context(fixture: &ProbeFixture, timeout: Duration) -> Result<String> {
     let mut command = fixture.command();
-    configure_claude_context_command(&mut command, false);
-    capture_claude_context(command, &ottto_core::ClaudeConfigDirSlot::Default, timeout)
+    let root = &fixture.fake.root;
+    configure_claude_context_command(&mut command, root);
+    command.current_dir(root);
+    capture_claude_context(
+        command,
+        &ottto_core::ClaudeConfigDirSlot::Default,
+        timeout,
+        Box::new(()),
+    )
 }
 
+/// Only the sampled run inside a trusted workspace waits for MCP servers; an
+/// empty-folder read is always strict, so a plugin the added workspace
+/// switches on never starts its server.
 #[test]
 fn only_the_sampled_mcp_run_waits_for_mcp_servers() {
-    for sampled in [false, true] {
-        let mut command = Command::new("claude");
-        let timeout = configure_claude_context_command(&mut command, sampled);
-        let nonblocking: Vec<_> = command
+    let nonblocking = |command: &Command| -> Vec<_> {
+        command
             .get_envs()
             .filter(|(key, _)| *key == "MCP_CONNECTION_NONBLOCKING")
             .map(|(_, value)| value.map(|value| value.to_owned()))
-            .collect();
+            .collect()
+    };
+    let strict = |command: &Command| command.get_args().any(|arg| arg == "--strict-mcp-config");
+    for sampled in [false, true] {
+        let mut command = Command::new("claude");
+        let timeout = configure_trusted_context_command(&mut command, sampled);
         if sampled {
-            assert_eq!(nonblocking, [Some(std::ffi::OsString::from("0"))]);
+            assert_eq!(nonblocking(&command), [Some(std::ffi::OsString::from("0"))]);
             assert_eq!(timeout, CONTEXT_MCP_COMMAND_TIMEOUT);
+            assert!(!strict(&command));
         } else {
-            assert!(nonblocking.is_empty());
+            assert!(nonblocking(&command).is_empty());
             assert_eq!(timeout, CONTEXT_COMMAND_TIMEOUT);
+            assert!(strict(&command));
         }
     }
+    let mut command = Command::new("claude");
+    let timeout = configure_claude_context_command(&mut command, Path::new("/"));
+    assert!(nonblocking(&command).is_empty());
+    assert_eq!(timeout, CONTEXT_COMMAND_TIMEOUT);
+    assert!(strict(&command));
+    // The cycle's one MCP run goes to its first trusted workspace, never to an
+    // empty-folder read, however recent.
+    use ContextRoute::{EmptyFolder, Workspace};
+    let mut sampled = false;
+    let picks: Vec<bool> = [EmptyFolder, Workspace, Workspace, EmptyFolder]
+        .into_iter()
+        .map(|route| {
+            let pick = should_include_mcp_servers(route, sampled);
+            sampled |= pick;
+            pick
+        })
+        .collect();
+    assert_eq!(picks, [false, true, false, false]);
 }
 
 #[cfg(unix)]
@@ -102,22 +135,39 @@ fn only_the_sampled_mcp_run_waits_for_mcp_servers() {
 fn probe_context_drains_large_complete_output_and_preserves_modes() {
     let payload = json!({"result":"λ".repeat(600_000),"is_error":false}).to_string();
     let fixture = ProbeFixture::new("probe-context-fidelity", "output", payload.as_bytes(), 0);
-    for sampled in [false, true] {
+    let root = &fixture.fake.root;
+    for trusted_sampled in [false, true] {
         let mut command = fixture.command();
-        configure_claude_context_command(&mut command, sampled);
+        if trusted_sampled {
+            configure_trusted_context_command(&mut command, true);
+        } else {
+            configure_claude_context_command(&mut command, root);
+        }
+        command.current_dir(root);
         assert_eq!(
             capture_claude_context(
                 command,
                 &ottto_core::ClaudeConfigDirSlot::Default,
-                Duration::from_secs(3)
+                Duration::from_secs(3),
+                Box::new(()),
             )
             .unwrap(),
             payload
         );
         let arguments = fs::read_to_string(fixture.fake.root.join("arguments")).unwrap();
-        assert!(arguments
-            .starts_with("\n-p\n/context\n--no-session-persistence\n--output-format\njson\n"));
-        assert_eq!(arguments.contains("--strict-mcp-config"), !sampled);
+        let settings = if trusted_sampled {
+            CONTEXT_TRUSTED_SETTINGS
+        } else {
+            CONTEXT_PROBE_SETTINGS
+        };
+        assert!(arguments.starts_with(&format!(
+            "\n-p\n/context\n--no-session-persistence\n--output-format\njson\n--settings\n{settings}\n--session-id\n"
+        )));
+        assert_eq!(
+            arguments.ends_with(&format!("\n--add-dir\n{}\n", root.display())),
+            !trusted_sampled
+        );
+        assert_eq!(arguments.contains("--strict-mcp-config"), !trusted_sampled);
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
     }
     fixture.wait_settled();
@@ -198,6 +248,39 @@ fn probe_context_held_writers_cannot_hold_active_deadline() {
         }
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
     }
+}
+
+/// A child left running past the deadline keeps what the run holds (its
+/// working folder) until it settles, not just until the caller returns.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn probe_context_hold_outlives_a_child_left_running() {
+    struct Flag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let fixture = ProbeFixture::new("probe-context-hold", "protected", &[], 0);
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut command = fixture.command();
+    let root = &fixture.fake.root;
+    configure_claude_context_command(&mut command, root);
+    command.current_dir(root);
+    assert!(capture_claude_context(
+        command,
+        &ottto_core::ClaudeConfigDirSlot::Default,
+        Duration::from_millis(500),
+        Box::new(Flag(Arc::clone(&dropped))),
+    )
+    .is_err());
+    fixture.wait_started();
+    assert!(ProbeFixture::alive(fixture.pid("direct")));
+    assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    fixture.release();
+    fixture.wait_settled();
+    fixture.wait_until(|| dropped.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 use crate::test_scratch;
@@ -376,6 +459,45 @@ fn context_file_counts_generated_wire_fixture() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A memory file `/context` prints relative to its working folder (the fixed
+/// empty folder) is measured there, not joined to the workspace; absolute
+/// paths, as Claude Code prints them for an added folder, are kept.
+#[test]
+fn relative_memory_paths_resolve_against_claude_working_folder() {
+    let dir = temp_dir("context-memory-cwd");
+    let home = dir.join("home");
+    let probe = dir.join("support").join("claude-empty-cwd");
+    let workspace = dir.join("repo");
+    fs::create_dir_all(&probe).unwrap();
+    fs::create_dir_all(workspace.join("sub")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(workspace.join("CLAUDE.md"), "root instruction").unwrap();
+    fs::write(workspace.join("sub/CLAUDE.md"), "nested instruction text").unwrap();
+    let markdown = format!(
+        "**Tokens:** 10k / 200k (5%)\n### Memory Files\n| Project | ../../repo/CLAUDE.md | 1k |\n| Project | {} | 1k |",
+        workspace.join("sub/CLAUDE.md").display()
+    );
+    let mut parsed = parse_context_markdown(&markdown).unwrap();
+    let observed = measure_memory_files(&mut parsed, &probe, &home, Some(&[7; 32]));
+    assert_eq!(
+        observed,
+        BTreeSet::from([
+            workspace.join("CLAUDE.md").canonicalize().unwrap(),
+            workspace.join("sub/CLAUDE.md").canonicalize().unwrap(),
+        ])
+    );
+    assert_eq!(parsed.memory_files[0].file_counts.file_bytes, Some(16));
+    assert_eq!(parsed.memory_files[1].file_counts.file_bytes, Some(23));
+    // No raw path is uploaded: a relative one escaping the folder is dropped,
+    // an absolute one keeps its file name.
+    assert_eq!(parsed.memory_files[0].relative_path, None);
+    assert_eq!(
+        parsed.memory_files[1].relative_path.as_deref(),
+        Some("CLAUDE.md")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The `/context` read runs an hour before expiry and is refused ten
 /// minutes before it (never started), with a 30-minute retry.
 #[test]
@@ -389,11 +511,14 @@ fn context_run_waits_inside_the_quiet_window() {
         path: crate::command_env::path_env(),
         provider: BTreeMap::new(),
     };
+    let support = fake.root.join("support");
     fake.default_login_expires_in(time::Duration::hours(1));
-    run_claude_context(&workspace, &env, false).expect("admitted an hour out");
+    run_claude_context(&workspace, None, &env, ContextMcp::default(), &support)
+        .expect("admitted an hour out");
     assert_eq!(fake.spawns().len(), 1);
     fake.default_login_expires_in(time::Duration::minutes(10));
-    let error = run_claude_context(&workspace, &env, false).expect_err("refused");
+    let error = run_claude_context(&workspace, None, &env, ContextMcp::default(), &support)
+        .expect_err("refused");
     assert!(error.downcast_ref::<ClaudeContextRefused>().is_some());
     assert_eq!(fake.spawns().len(), 1, "the refused run never started");
     // The started run is logged as a possible Anthropic contact (at
@@ -411,6 +536,1024 @@ fn context_run_waits_inside_the_quiet_window() {
     );
     assert_eq!(next_context_cycle_delay(true), Duration::from_secs(30 * 60));
     let _ = fs::remove_dir_all(workspace);
+}
+
+/// A fake `claude` that records its working folder, the CLAUDE.md variable and
+/// every argument and prints `output`.
+#[cfg(unix)]
+fn fixed_folder_fake(fake: &crate::claude_spawn_gate::test_support::FakeClaudeEnv, output: &str) {
+    fs::write(fake.root.join("output"), output).unwrap();
+    test_scratch::write_executable(
+        &fake.root.join("bin/claude"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo fixture; exit 0; fi\n{{\nprintf 'cwd=%s\\n' \"$(pwd -P)\"\nprintf 'claude_md=%s\\n' \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\"\nfor arg in \"$@\"; do printf 'arg=%s\\n' \"$arg\"; done\n}} >> '{log}'\n/bin/cat '{output}'\n",
+            log = fake.root.join("probe-log").display(),
+            output = fake.root.join("output").display(),
+        )
+        .as_bytes(),
+        0o755,
+    );
+}
+
+/// The recorded runs, each as its lines.
+#[cfg(unix)]
+fn fixed_folder_runs(
+    fake: &crate::claude_spawn_gate::test_support::FakeClaudeEnv,
+) -> Vec<Vec<String>> {
+    let mut runs: Vec<Vec<String>> = Vec::new();
+    for line in fs::read_to_string(fake.root.join("probe-log"))
+        .unwrap_or_default()
+        .lines()
+    {
+        if line.starts_with("cwd=") {
+            runs.push(Vec::new());
+        }
+        runs.last_mut().unwrap().push(line.to_string());
+    }
+    runs
+}
+
+#[cfg(unix)]
+fn fake_spawn_env() -> SpawnEnv {
+    SpawnEnv {
+        path: crate::command_env::path_env(),
+        provider: BTreeMap::new(),
+    }
+}
+
+/// The `/context` read runs in one fixed, empty, owner-only folder inside the
+/// support folder, names the workspace with `--add-dir`, turns hooks off,
+/// asks for the workspace's CLAUDE.md files, saves no session, never starts
+/// MCP servers (even when asked for the cycle's MCP sample), and reuses an
+/// empty working folder.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn context_read_starts_in_the_fixed_empty_folder_with_the_workspace_added() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-fixed-cwd");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(&fake, "{}");
+    let support = fake.root.join("support");
+    let workspace = temp_dir("context-fixed-cwd-workspace");
+    fs::create_dir_all(workspace.join(".claude")).unwrap();
+    fs::write(
+        workspace.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+    )
+    .unwrap();
+    let fixed = support.join(crate::claude_spawn_gate::FIXED_EMPTY_DIR_NAME);
+    for sampled in [true, false] {
+        assert_eq!(
+            run_claude_context(
+                &workspace,
+                None,
+                &fake_spawn_env(),
+                ContextMcp {
+                    sample: sampled,
+                    managed: false
+                },
+                &support
+            )
+            .unwrap()
+            .stdout,
+            "{}"
+        );
+        // The fixture leaves the folder empty for reuse.
+        let metadata = fs::symlink_metadata(&fixed).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert!(fs::read_dir(&fixed).unwrap().next().is_none());
+    }
+    let runs = fixed_folder_runs(&fake);
+    assert_eq!(runs.len(), 2);
+    let mut sessions = Vec::new();
+    let cwd = format!("cwd={}", fixed.canonicalize().unwrap().display());
+    for (run, sampled) in runs.iter().zip([true, false]) {
+        assert_eq!(run[0], cwd);
+        assert_eq!(run[1], "claude_md=1");
+        let args: Vec<&str> = run[2..]
+            .iter()
+            .map(|line| line.strip_prefix("arg=").unwrap())
+            .collect();
+        let after = |flag: &str| {
+            args.iter()
+                .position(|arg| *arg == flag)
+                .map(|index| args[index + 1])
+        };
+        assert_eq!(&args[..2], ["-p", "/context"]);
+        assert!(args.contains(&"--no-session-persistence"));
+        // Hooks and the OpenTelemetry exporters off, as for Verify's run.
+        let settings: Value = serde_json::from_str(after("--settings").unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            json!({"disableAllHooks": true, "env": {
+                "OTEL_LOGS_EXPORTER": "none",
+                "OTEL_TRACES_EXPORTER": "none",
+                "OTEL_METRICS_EXPORTER": "none",
+            }})
+        );
+        // A reserved id, fresh per run, that the telemetry relay drops.
+        let session = after("--session-id").unwrap();
+        assert!(crate::internal_session::is_internal_session_id(session));
+        sessions.push(session.to_string());
+        assert_eq!(
+            &args[args.len() - 2..],
+            ["--add-dir", &*workspace.to_string_lossy()]
+        );
+        assert!(args.contains(&"--strict-mcp-config"), "sampled={sampled}");
+    }
+    assert_ne!(sessions[0], sessions[1]);
+    // The workspace itself is never written to.
+    assert!(!workspace.join("written-by-run").exists());
+    assert!(!workspace.join(".claude/settings.local.json").exists());
+    let _ = fs::remove_dir_all(workspace);
+}
+
+/// A fixed folder that is a link, not a folder, not empty or held by another
+/// run is refused: nothing starts and nothing in it is changed.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn context_read_refuses_an_unsafe_fixed_folder_without_starting() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-fixed-refused");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(&fake, "{}");
+    let support = fake.root.join("support");
+    let workspace = temp_dir("context-fixed-refused-workspace");
+    let fixed = support.join(crate::claude_spawn_gate::FIXED_EMPTY_DIR_NAME);
+    let elsewhere = fake.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let refusal = |expected: &str| {
+        let error = run_claude_context(
+            &workspace,
+            None,
+            &fake_spawn_env(),
+            ContextMcp::default(),
+            &support,
+        )
+        .expect_err("refused");
+        let refused = error
+            .downcast_ref::<ClaudeContextFolderRefused>()
+            .expect("folder refusal");
+        assert_eq!(refused.0.code(), expected);
+        assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
+    };
+
+    std::os::unix::fs::symlink(&elsewhere, &fixed).unwrap();
+    refusal("symlink");
+    assert!(fs::symlink_metadata(&fixed)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    fs::remove_file(&fixed).unwrap();
+
+    fs::write(&fixed, "not a folder").unwrap();
+    refusal("not_a_directory");
+    assert_eq!(fs::read_to_string(&fixed).unwrap(), "not a folder");
+    fs::remove_file(&fixed).unwrap();
+
+    fs::create_dir(&fixed).unwrap();
+    fs::create_dir(fixed.join(".claude")).unwrap();
+    fs::write(fixed.join(".claude/settings.json"), "{}").unwrap();
+    refusal("not_empty");
+    assert_eq!(
+        fs::read_to_string(fixed.join(".claude/settings.json")).unwrap(),
+        "{}"
+    );
+    fs::remove_dir_all(fixed.join(".claude")).unwrap();
+
+    // Held by another run (or its child still settling): retried like a
+    // quiet-window refusal, not a folder refusal.
+    let held = crate::claude_spawn_gate::fixed_empty_working_dir(&support).unwrap();
+    let error = run_claude_context(
+        &workspace,
+        None,
+        &fake_spawn_env(),
+        ContextMcp::default(),
+        &support,
+    )
+    .expect_err("held elsewhere");
+    assert!(error.downcast_ref::<ClaudeContextRefused>().is_some());
+    assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
+    drop(held);
+
+    // A relative workspace would name a folder inside the empty folder.
+    assert!(run_claude_context(
+        Path::new("."),
+        None,
+        &fake_spawn_env(),
+        ContextMcp::default(),
+        &support
+    )
+    .is_err());
+    assert!(fixed_folder_runs(&fake).is_empty(), "nothing started");
+
+    // Once the folder is usable again the next run starts.
+    run_claude_context(
+        &workspace,
+        None,
+        &fake_spawn_env(),
+        ContextMcp::default(),
+        &support,
+    )
+    .unwrap();
+    assert_eq!(fixed_folder_runs(&fake).len(), 1);
+    assert!(fs::read_to_string(elsewhere.join("written-by-run")).is_err());
+    let _ = fs::remove_dir_all(workspace);
+}
+
+/// A `.claude.json` in `config_dir` holding `projects` with these answers.
+fn write_claude_json(config_dir: &Path, projects: &[(&Path, bool)]) {
+    let projects: serde_json::Map<String, Value> = projects
+        .iter()
+        .map(|(folder, trusted)| {
+            (
+                folder.to_string_lossy().into_owned(),
+                json!({"hasTrustDialogAccepted": trusted, "allowedTools": []}),
+            )
+        })
+        .collect();
+    fs::write(
+        config_dir.join(".claude.json"),
+        json!({"numStartups": 3, "projects": projects}).to_string(),
+    )
+    .unwrap();
+    // Only this user may write it, whatever the umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            config_dir.join(".claude.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+}
+
+/// The route and the (read, missing, skipped) file counts.
+fn trust_route(home: &Path, workspace: &Path) -> (ContextRoute, (usize, usize, usize)) {
+    trust_route_with_slots(home, &[], workspace)
+}
+
+fn trust_route_with_slots(
+    home: &Path,
+    slots: &[PathBuf],
+    workspace: &Path,
+) -> (ContextRoute, (usize, usize, usize)) {
+    let trust = ClaudeFolderTrust::load(home, slots);
+    (
+        trust.route(workspace),
+        (trust.files_read, trust.files_missing, trust.files_skipped),
+    )
+}
+
+/// A folder counts as trusted when it, or a folder above it, carries Claude
+/// Code's accepted trust answer under its resolved path, or when it is a git
+/// worktree whose main checkout does. Everything else, including any file
+/// that cannot be read, reads from the empty folder.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn trust_follows_claude_code_answers_and_fails_toward_untrusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("context-trust").canonicalize().unwrap();
+    let home = dir.join("home");
+    let outside = dir.join("outside");
+    let repo = outside.join("repo");
+    let nested = repo.join("sub/deeper");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    use ContextRoute::{EmptyFolder, Workspace};
+
+    // Missing and malformed files: nothing is trusted, and the reason shows.
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 1, 0)));
+    fs::write(home.join(".claude.json"), "{\"projects\": {").unwrap();
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
+
+    // The folder itself, and a folder below a trusted one.
+    write_claude_json(&home, &[(&repo, true)]);
+    assert_eq!(trust_route(&home, &repo), (Workspace, (1, 0, 0)));
+    assert_eq!(trust_route(&home, &nested), (Workspace, (1, 0, 0)));
+    // A file that stops parsing grants nothing, even right after a good read.
+    fs::write(home.join(".claude.json"), "{\"projects\"").unwrap();
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
+    // A missing key, or an answer that is not `true`, is not trust.
+    write_claude_json(&home, &[(&nested, true)]);
+    assert_eq!(trust_route(&home, &repo).0, EmptyFolder);
+    write_claude_json(&home, &[(&repo, false)]);
+    assert_eq!(trust_route(&home, &repo).0, EmptyFolder);
+
+    // Trust given only under a registered Claude account slot counts; a slot
+    // file that cannot be parsed is skipped without hiding the others, and
+    // the same file named twice is read once.
+    let slot = dir.join("slot");
+    let broken_slot = dir.join("broken-slot");
+    let empty_slot = dir.join("empty-slot");
+    for slot_dir in [&slot, &broken_slot, &empty_slot] {
+        fs::create_dir_all(slot_dir).unwrap();
+        fs::set_permissions(slot_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_claude_json(&slot, &[(&repo, true)]);
+    fs::write(broken_slot.join(".claude.json"), "not json").unwrap();
+    // A slot whose `.claude.json` is a pipe is skipped: opened without
+    // blocking, then refused as not a regular file.
+    let pipe_slot = dir.join("pipe-slot");
+    fs::create_dir_all(&pipe_slot).unwrap();
+    fs::set_permissions(&pipe_slot, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(pipe_slot.join(".claude.json"))
+        .status()
+        .unwrap()
+        .success());
+    let slots = [
+        slot.clone(),
+        broken_slot.clone(),
+        empty_slot,
+        pipe_slot,
+        slot.clone(),
+    ];
+    assert_eq!(
+        trust_route_with_slots(&home, &slots, &nested),
+        (Workspace, (2, 1, 2))
+    );
+    assert_eq!(trust_route(&home, &nested).0, EmptyFolder);
+    write_claude_json(&slot, &[(&repo, false)]);
+    assert_eq!(trust_route_with_slots(&home, &slots, &repo).0, EmptyFolder);
+    // A slot file is used only when it and its folder are this user's and
+    // writable by no one else, and the file is not a link.
+    let shared_dir = dir.join("shared-slot");
+    let shared_file = dir.join("shared-file-slot");
+    let linked_file = dir.join("linked-file-slot");
+    for unsafe_slot in [&shared_dir, &shared_file, &linked_file] {
+        fs::create_dir_all(unsafe_slot).unwrap();
+        fs::set_permissions(unsafe_slot, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_claude_json(&shared_dir, &[(&repo, true)]);
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o770)).unwrap();
+    write_claude_json(&shared_file, &[(&repo, true)]);
+    fs::set_permissions(
+        shared_file.join(".claude.json"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    let trusting = dir.join("trusting");
+    fs::create_dir_all(&trusting).unwrap();
+    write_claude_json(&trusting, &[(&repo, true)]);
+    std::os::unix::fs::symlink(
+        trusting.join(".claude.json"),
+        linked_file.join(".claude.json"),
+    )
+    .unwrap();
+    let unsafe_slots = [shared_dir, shared_file, linked_file];
+    assert_eq!(
+        trust_route_with_slots(&home, &unsafe_slots, &repo),
+        (EmptyFolder, (1, 0, 3))
+    );
+
+    // The default file is held to the same rule: a file or a folder others
+    // can write grants nothing. It may be a link (a linked dotfiles setup),
+    // but only into a folder that is this user's alone.
+    let default_file = home.join(".claude.json");
+    write_claude_json(&home, &[(&repo, true)]);
+    fs::set_permissions(&default_file, fs::Permissions::from_mode(0o664)).unwrap();
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
+    fs::set_permissions(&default_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(trust_route(&home, &repo), (Workspace, (1, 0, 0)));
+    let dotfiles = dir.join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o700)).unwrap();
+    write_claude_json(&dotfiles, &[(&repo, true)]);
+    fs::remove_file(&default_file).unwrap();
+    std::os::unix::fs::symlink(dotfiles.join(".claude.json"), &default_file).unwrap();
+    assert_eq!(trust_route(&home, &repo), (Workspace, (1, 0, 0)));
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(trust_route(&home, &repo), (EmptyFolder, (0, 0, 1)));
+    fs::remove_file(&default_file).unwrap();
+
+    // Claude Code keys its working folder by the resolved path: a link to a
+    // trusted folder resolves to it; a key written through a link never
+    // matches.
+    let link = dir.join("link-to-repo");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    write_claude_json(&home, &[(&repo, true)]);
+    assert_eq!(trust_route(&home, &link).0, Workspace);
+    write_claude_json(&home, &[(&link, true)]);
+    assert_eq!(trust_route(&home, &repo).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &link).0, EmptyFolder);
+
+    // The home folder's trust is session-only in Claude Code: neither it nor
+    // a folder above it counts, for itself or for a folder below it.
+    let in_home = home.join("project");
+    fs::create_dir_all(&in_home).unwrap();
+    write_claude_json(&home, &[(&home, true), (&dir, true)]);
+    assert_eq!(trust_route(&home, &home).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &in_home).0, EmptyFolder);
+    write_claude_json(&home, &[(&in_home, true)]);
+    assert_eq!(trust_route(&home, &in_home).0, Workspace);
+
+    // Each git repository needs its own answer, as in Claude Code: trust
+    // reaches down from a folder above only to the root of the repository a
+    // folder sits in. A clone inside a trusted plain folder, and a clone or a
+    // submodule inside a trusted repository, are not trusted by it; a plain
+    // folder inside a trusted repository is.
+    let code = outside.join("code");
+    let clone = code.join("clone");
+    fs::create_dir_all(clone.join(".git")).unwrap();
+    fs::create_dir_all(clone.join("src")).unwrap();
+    write_claude_json(&home, &[(&code, true)]);
+    assert_eq!(trust_route(&home, &code).0, Workspace);
+    assert_eq!(trust_route(&home, &clone).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &clone.join("src")).0, EmptyFolder);
+    let parent_repo = outside.join("parent-repo");
+    let inner_clone = parent_repo.join("clone");
+    let submodule = parent_repo.join("vendor/lib");
+    fs::create_dir_all(parent_repo.join(".git/modules/lib")).unwrap();
+    fs::create_dir_all(inner_clone.join(".git")).unwrap();
+    fs::create_dir_all(submodule.join("src")).unwrap();
+    fs::write(submodule.join(".git"), "gitdir: ../../.git/modules/lib\n").unwrap();
+    write_claude_json(&home, &[(&parent_repo, true)]);
+    assert_eq!(trust_route(&home, &parent_repo.join("vendor")).0, Workspace);
+    assert_eq!(trust_route(&home, &inner_clone).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &submodule).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &submodule.join("src")).0, EmptyFolder);
+    // With its own answer a nested repository is trusted, a folder in it too.
+    write_claude_json(&home, &[(&code, true), (&clone, true), (&submodule, true)]);
+    assert_eq!(trust_route(&home, &clone.join("src")).0, Workspace);
+    assert_eq!(trust_route(&home, &submodule.join("src")).0, Workspace);
+
+    // A linked worktree shares its main checkout's trust; an unrelated
+    // repository does not.
+    let main = init_git_repo("context-trust-main").canonicalize().unwrap();
+    let worktree = outside.join("linked");
+    let worktree_text = worktree.to_string_lossy().to_string();
+    run_git(
+        &main,
+        &["worktree", "add", "-b", "trust-test", &worktree_text],
+    );
+    let mode = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&worktree, 0o755);
+    write_claude_json(&home, &[(&main, true)]);
+    assert_eq!(trust_route(&home, &worktree).0, Workspace);
+    fs::create_dir_all(worktree.join("sub")).unwrap();
+    mode(&worktree.join("sub"), 0o755);
+    assert_eq!(trust_route(&home, &worktree.join("sub")).0, Workspace);
+    // Only while this user alone controls the worktree's folders: one that
+    // others can write (as at a reused path in a shared parent) does not
+    // inherit the main checkout's trust.
+    mode(&worktree, 0o775);
+    assert_eq!(trust_route(&home, &worktree).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &worktree.join("sub")).0, EmptyFolder);
+    mode(&worktree, 0o755);
+    mode(&worktree.join("sub"), 0o777);
+    assert_eq!(trust_route(&home, &worktree.join("sub")).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &worktree).0, Workspace);
+    mode(&worktree.join("sub"), 0o755);
+    // A worktree kept inside its trusted main checkout is its own repository
+    // root, so it is trusted through the main checkout's record, not as a
+    // folder below it.
+    let inner = main.join("worktrees-here/inner");
+    let inner_text = inner.to_string_lossy().to_string();
+    run_git(
+        &main,
+        &["worktree", "add", "-b", "trust-inner", &inner_text],
+    );
+    mode(&inner, 0o755);
+    assert_eq!(trust_route(&home, &inner).0, Workspace);
+    write_claude_json(&home, &[(&main.join("worktrees-here"), true)]);
+    assert_eq!(trust_route(&home, &inner).0, EmptyFolder);
+    write_claude_json(&home, &[(&main, true)]);
+    let other = init_git_repo("context-trust-other");
+    assert_eq!(trust_route(&home, &other).0, EmptyFolder);
+    // A folder whose own git metadata claims the trusted repository, but
+    // which that repository does not list as a worktree, is not trusted.
+    let forged = outside.join("forged");
+    let forged_gitdir = forged.join("meta");
+    fs::create_dir_all(&forged_gitdir).unwrap();
+    fs::write(forged.join(".git"), "gitdir: meta\n").unwrap();
+    fs::write(forged_gitdir.join("HEAD"), "ref: refs/heads/trust-test\n").unwrap();
+    fs::write(
+        forged_gitdir.join("commondir"),
+        format!("{}\n", main.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(
+        repository_main_checkout(&forged).and_then(|path| path.canonicalize().ok()),
+        Some(main.clone()),
+        "the forged metadata names the trusted checkout"
+    );
+    assert_eq!(trust_route(&home, &forged).0, EmptyFolder);
+    // Still not when the trusted repository reads per-worktree config and the
+    // forged folder's own `config.worktree` points git at a listed worktree.
+    run_git(&main, &["config", "extensions.worktreeConfig", "true"]);
+    fs::write(
+        forged_gitdir.join("config.worktree"),
+        format!("[core]\n\tworktree = {}\n", worktree.display()),
+    )
+    .unwrap();
+    assert_eq!(trust_route(&home, &forged).0, EmptyFolder);
+    // Nor a folder whose `.git` file names the listed worktree's own record:
+    // that record points back at the real worktree, not at this folder.
+    let borrowed = outside.join("borrowed");
+    fs::create_dir_all(&borrowed).unwrap();
+    let admin = fs::read_to_string(worktree.join(".git")).unwrap();
+    fs::write(borrowed.join(".git"), &admin).unwrap();
+    assert_eq!(trust_route(&home, &borrowed).0, EmptyFolder);
+    assert_eq!(trust_route(&home, &worktree).0, Workspace);
+    write_claude_json(&home, &[(&worktree, false)]);
+    assert_eq!(trust_route(&home, &worktree).0, EmptyFolder);
+
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "remove", "--force", &worktree_text])
+        .status();
+    let _ = fs::remove_dir_all(&main);
+    let _ = fs::remove_dir_all(&other);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Only complete, live records count; a path is matched whole, so a newline in
+/// a listed path cannot make another path appear listed.
+#[test]
+fn worktree_listing_matches_complete_live_records_only() {
+    use super::folder_trust::live_worktree_listed;
+    let listing = b"worktree /repo\0HEAD 1\0branch refs/heads/main\0\0\
+worktree /wt\0HEAD 2\0detached\0\0\
+worktree /stale\0HEAD 3\0prunable gitdir file points to non-existent location\0\0\
+worktree /odd\n/trusted\0HEAD 4\0\0\
+worktree /tail\0HEAD 5\0";
+    assert!(live_worktree_listed(listing, "/repo"));
+    assert!(live_worktree_listed(listing, "/wt"));
+    assert!(!live_worktree_listed(listing, "/stale"));
+    assert!(!live_worktree_listed(listing, "/trusted"));
+    assert!(live_worktree_listed(listing, "/odd\n/trusted"));
+    assert!(
+        !live_worktree_listed(listing, "/tail"),
+        "an unfinished record"
+    );
+    assert!(!live_worktree_listed(listing, "/w"));
+}
+
+/// A trusted folder is read exactly as before (inside it, hooks on, no added
+/// folder, no CLAUDE.md variable) plus only the session exclusion; any other
+/// folder is read from the empty folder. Each capture sends its own marker,
+/// and both runs carry the reserved session id and save no session.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn context_capture_runs_and_marks_by_trust() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-marker");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(
+        &fake,
+        &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)", "is_error": false})
+            .to_string(),
+    );
+    let home = fake.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let support = fake.root.join("support");
+    let trusted = temp_dir("context-marker-trusted").canonicalize().unwrap();
+    let untrusted = temp_dir("context-marker-untrusted");
+    write_claude_json(&home, &[(&trusted, true), (&untrusted, false)]);
+    let trust = ClaudeFolderTrust::load(&home, &[]);
+    let capture = |workspace: &Path, sampled: bool| {
+        let mut request = build_request_for_workspace(
+            workspace,
+            trust.trusted_folder(workspace).as_ref(),
+            "machine-a",
+            &fake_spawn_env(),
+            false,
+            None,
+            ContextMcp {
+                sample: sampled,
+                managed: false,
+            },
+            &home,
+            &support,
+            None,
+        )
+        .unwrap();
+        let body = upload_and_capture_body(&mut request, "context-marker-upload");
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        (
+            request.counter_source.clone(),
+            sent["counter_source"].clone(),
+        )
+    };
+    for sampled in [false, true] {
+        assert_eq!(
+            capture(&trusted, sampled),
+            (
+                "claude_code_context_v1".to_string(),
+                json!("claude_code_context_v1")
+            )
+        );
+    }
+    assert_eq!(
+        capture(&untrusted, false),
+        (
+            "claude_code_context_add_dir_v1".to_string(),
+            json!("claude_code_context_add_dir_v1")
+        )
+    );
+    // With the file gone every folder reads from the empty folder.
+    fs::remove_file(home.join(".claude.json")).unwrap();
+    let trust_gone = ClaudeFolderTrust::load(&home, &[]);
+    assert_eq!(trust_gone.route(&trusted), ContextRoute::EmptyFolder);
+
+    let runs = fixed_folder_runs(&fake);
+    assert_eq!(runs.len(), 3);
+    let args = |run: &[String]| -> Vec<String> {
+        run[2..]
+            .iter()
+            .map(|line| line.strip_prefix("arg=").unwrap().to_string())
+            .collect()
+    };
+    for (run, sampled) in runs[..2].iter().zip([false, true]) {
+        // Today's command, inside the workspace, with only the session id and
+        // the exporters-off settings added.
+        assert_eq!(run[0], format!("cwd={}", trusted.display()));
+        assert_eq!(run[1], "claude_md=");
+        let args = args(run);
+        let mut expected = vec![
+            "-p",
+            "/context",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+            "--settings",
+            CONTEXT_TRUSTED_SETTINGS,
+            "--session-id",
+            &args[8],
+        ];
+        if !sampled {
+            expected.push("--strict-mcp-config");
+        }
+        assert_eq!(args, expected);
+        assert!(crate::internal_session::is_internal_session_id(&args[8]));
+        let settings: Value = serde_json::from_str(CONTEXT_TRUSTED_SETTINGS).unwrap();
+        assert_eq!(
+            settings,
+            json!({"env": {
+                "OTEL_LOGS_EXPORTER": "none",
+                "OTEL_TRACES_EXPORTER": "none",
+                "OTEL_METRICS_EXPORTER": "none",
+            }})
+        );
+    }
+    let fixed = support.join(crate::claude_spawn_gate::FIXED_EMPTY_DIR_NAME);
+    assert_eq!(
+        runs[2][0],
+        format!("cwd={}", fixed.canonicalize().unwrap().display())
+    );
+    assert_eq!(runs[2][1], "claude_md=1");
+    let empty_args = args(&runs[2]);
+    assert!(empty_args.contains(&"--no-session-persistence".to_string()));
+    assert!(empty_args.contains(&CONTEXT_PROBE_SETTINGS.to_string()));
+    assert_eq!(
+        &empty_args[empty_args.len() - 2..],
+        [
+            "--add-dir".to_string(),
+            untrusted.to_string_lossy().into_owned()
+        ]
+    );
+    let _ = fs::remove_dir_all(trusted);
+    let _ = fs::remove_dir_all(untrusted);
+}
+
+/// The trusted read starts in the directory whose trust was checked, even
+/// when the workspace path names another folder by the time Claude starts.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn trusted_read_starts_in_the_folder_whose_trust_was_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-trust-bind");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(
+        &fake,
+        &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### Memory Files\n| Project | CLAUDE.md | 2 |", "is_error": false})
+            .to_string(),
+    );
+    let home = fake.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let support = fake.root.join("support");
+    let trusted = init_git_repo("context-trust-bind-trusted")
+        .canonicalize()
+        .unwrap();
+    let other = init_git_repo("context-trust-bind-other")
+        .canonicalize()
+        .unwrap();
+    let original = "original\n";
+    fs::write(trusted.join("CLAUDE.md"), original).unwrap();
+    fs::write(other.join("CLAUDE.md"), "other\nother\n").unwrap();
+    write_claude_json(&home, &[(&trusted, true)]);
+    let workspace = fake.root.join("workspace-link");
+    std::os::unix::fs::symlink(&trusted, &workspace).unwrap();
+    let trust = ClaudeFolderTrust::load(&home, &[]);
+    let folder = trust.trusted_folder(&workspace).expect("trusted");
+    fs::remove_file(&workspace).unwrap();
+    std::os::unix::fs::symlink(&other, &workspace).unwrap();
+    assert_eq!(trust.route(&workspace), ContextRoute::EmptyFolder);
+
+    let capture = |folder: Option<&TrustedFolder>| {
+        build_request_for_workspace(
+            &workspace,
+            folder,
+            "machine-a",
+            &fake_spawn_env(),
+            true,
+            Some(InventoryPaths::Collect),
+            ContextMcp::default(),
+            &home,
+            &support,
+            None,
+        )
+        .unwrap()
+    };
+    let request = capture(Some(&folder));
+    let runs = fixed_folder_runs(&fake);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0][0], format!("cwd={}", trusted.display()));
+    assert_eq!(
+        request.workspace_hash,
+        sha256_hex(&[workspace.to_string_lossy().as_ref()])
+    );
+    assert_eq!(
+        request.repository_hash,
+        resolve_repository_identity(&trusted, true).repository_hash
+    );
+    assert_eq!(request.memory_files[0].file_counts.file_lines, Some(1));
+    let inventory = request.instruction_inventory.unwrap();
+    assert!(inventory.started_at_root);
+    assert_eq!(inventory.files.entries.len(), 1);
+    let entry = &inventory.files.entries[0];
+    assert_eq!(entry.relative_path, "CLAUDE.md");
+    assert_eq!(entry.file_bytes, original.len() as u64);
+    assert!(entry.observed_at_start);
+
+    fs::rename(&trusted, trusted.with_extension("moved")).unwrap();
+    fs::create_dir(&trusted).unwrap();
+    let request = capture(Some(&folder));
+    assert!(request.repository_hash.is_none());
+    assert!(request.instruction_inventory.is_none());
+    assert!(request.memory_files[0].file_counts.file_lines.is_none());
+    fs::remove_dir(&trusted).unwrap();
+    fs::remove_dir_all(trusted.with_extension("moved")).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn empty_folder_inventory_does_not_report_a_repository_root_start() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-root-start");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(
+        &fake,
+        &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)", "is_error": false})
+            .to_string(),
+    );
+    let home = fake.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let support = fake.root.join("support");
+    let workspace = init_git_repo("context-root-start-workspace")
+        .canonicalize()
+        .unwrap();
+    write_claude_json(&home, &[(&workspace, true)]);
+    let trust = ClaudeFolderTrust::load(&home, &[]);
+    let trusted = trust.trusted_folder(&workspace).unwrap();
+    for (folder, expected) in [(Some(&trusted), true), (None, false)] {
+        let request = build_request_for_workspace(
+            &workspace,
+            folder,
+            "machine-a",
+            &fake_spawn_env(),
+            false,
+            Some(InventoryPaths::Withhold),
+            ContextMcp::default(),
+            &home,
+            &support,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            request.instruction_inventory.unwrap().started_at_root,
+            expected
+        );
+    }
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn managed_mcp_policy_blocks_every_strict_capture_before_spawn() {
+    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("context-managed-mcp");
+    fake.default_login_expires_in(time::Duration::hours(1));
+    fixed_folder_fake(&fake, "{}");
+    let home = fake.root.join("home");
+    let workspace = fake.root.join("workspace");
+    let support = fake.root.join("support");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    write_claude_json(&home, &[(&workspace, true)]);
+    let trust = ClaudeFolderTrust::load(&home, &[]);
+    let trusted = trust.trusted_folder(&workspace).unwrap();
+    let run = |folder, sample| {
+        run_claude_context(
+            &workspace,
+            folder,
+            &fake_spawn_env(),
+            ContextMcp {
+                sample,
+                managed: true,
+            },
+            &support,
+        )
+    };
+    for (folder, sample) in [(None, false), (None, true), (Some(&trusted), false)] {
+        assert!(run(folder, sample)
+            .unwrap_err()
+            .downcast_ref::<ContextManagedMcpBlocked>()
+            .is_some());
+    }
+    assert!(fixed_folder_runs(&fake).is_empty());
+    assert!(!crate::claude_spawn_gate::fixed_empty_dir_path(&support).exists());
+    assert_eq!(run(Some(&trusted), true).unwrap().stdout, "{}");
+    assert_eq!(fixed_folder_runs(&fake).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn fixed_folder_preserves_unexpected_contents_and_refuses_reuse() {
+    use crate::claude_spawn_gate::{
+        fixed_empty_working_dir, FixedEmptyDirRefusal, FIXED_EMPTY_DIR_NAME,
+    };
+    let root = temp_dir("context-fixed-contents").canonicalize().unwrap();
+    let support = root.join("support");
+    fs::create_dir(&support).unwrap();
+    let fixed = support.join(FIXED_EMPTY_DIR_NAME);
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("sentinel"), "keep").unwrap();
+
+    let held = fixed_empty_working_dir(&support).unwrap();
+    let child = fixed.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::rename(&child, root.join("original-child")).unwrap();
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("sentinel"), "preserve the restored file").unwrap();
+    std::os::unix::fs::symlink(&outside, fixed.join("dir-link")).unwrap();
+    drop(held);
+    assert_eq!(
+        fs::read_to_string(child.join("sentinel")).unwrap(),
+        "preserve the restored file"
+    );
+    assert_eq!(fs::read_link(fixed.join("dir-link")).unwrap(), outside);
+    assert_eq!(
+        fs::read_to_string(outside.join("sentinel")).unwrap(),
+        "keep"
+    );
+    assert!(matches!(
+        fixed_empty_working_dir(&support),
+        Err(FixedEmptyDirRefusal::NotEmpty)
+    ));
+
+    fs::remove_dir_all(&fixed).unwrap();
+    let held = fixed_empty_working_dir(&support).unwrap();
+    let moved = root.join("moved");
+    fs::rename(&fixed, &moved).unwrap();
+    fs::create_dir(&fixed).unwrap();
+    fs::write(fixed.join("sentinel"), "keep").unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "pwd -P"]);
+    held.start_in(&mut command).unwrap();
+    let output = command.output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim_end(),
+        moved.to_string_lossy()
+    );
+    drop(held);
+    assert_eq!(fs::read_to_string(fixed.join("sentinel")).unwrap(), "keep");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn one_opaque_entry_prevents_reusing_the_fixed_folder() {
+    use crate::claude_spawn_gate::{
+        fixed_empty_dir_path, fixed_empty_working_dir, FixedEmptyDirRefusal,
+    };
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("context-fixed-opaque-entry");
+    let fixed = fixed_empty_dir_path(&root);
+    fs::create_dir(&fixed).unwrap();
+    fs::set_permissions(&fixed, fs::Permissions::from_mode(0o755)).unwrap();
+    let entry = fixed.join(std::ffi::OsStr::from_bytes(b"opaque-\xff"));
+    fs::write(&entry, "keep").unwrap();
+    assert!(matches!(
+        fixed_empty_working_dir(&root),
+        Err(FixedEmptyDirRefusal::NotEmpty)
+    ));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "keep");
+    assert_eq!(
+        fs::metadata(&fixed).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn acl_grants_refuse_trust_files_and_the_fixed_folder() {
+    use crate::claude_spawn_gate::{
+        fixed_empty_dir_path, fixed_empty_working_dir, FixedEmptyDirRefusal,
+    };
+    let root = temp_dir("context-fixed-acl").canonicalize().unwrap();
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    write_claude_json(&home, &[(&workspace, true)]);
+    assert_eq!(trust_route(&home, &workspace).0, ContextRoute::Workspace);
+    drop(fixed_empty_working_dir(&root).unwrap());
+
+    let fixed = fixed_empty_dir_path(&root);
+    let chmod = |path: &Path, args: &[&str]| {
+        let status = Command::new("/bin/chmod")
+            .args(args)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    for path in [&home, &fixed] {
+        chmod(path, &["+a", "everyone deny delete"]);
+    }
+    assert_eq!(trust_route(&home, &workspace).0, ContextRoute::Workspace);
+    drop(fixed_empty_working_dir(&root).unwrap());
+
+    chmod(
+        &home.join(".claude.json"),
+        &["+a", "everyone allow readattr"],
+    );
+    chmod(&fixed, &["+a#", "1", "everyone allow readattr"]);
+    assert_eq!(
+        trust_route(&home, &workspace),
+        (ContextRoute::EmptyFolder, (0, 0, 1))
+    );
+    assert!(matches!(
+        fixed_empty_working_dir(&root),
+        Err(FixedEmptyDirRefusal::Unavailable)
+    ));
+    for path in [&home, &fixed] {
+        chmod(path, &["-N"]);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A pass in which every read failed still retries in 30 minutes when some
+/// reads were refused (for example while a read that timed out still holds
+/// the empty folder), and after six hours otherwise.
+#[test]
+fn an_all_failed_pass_keeps_its_refusal_retry() {
+    let inputs = FootprintInputs::default();
+    for (refused, expected) in [
+        (1, CONTEXT_REFUSED_RETRY_INTERVAL),
+        (0, CONTEXT_FOOTPRINT_INTERVAL),
+    ] {
+        let mut schedule = ContextSchedule {
+            harvested: [true, false],
+            due: Some(Instant::now()),
+        };
+        let mut harvest = |_: [bool; 2]| -> Result<ContextHarvestOutcome> {
+            Err(anyhow::Error::new(ContextHarvestFailed { refused }))
+        };
+        context_cycle(&inputs, &mut schedule, &mut harvest);
+        let left = schedule
+            .due
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(left > expected - Duration::from_secs(60) && left <= expected);
+    }
 }
 
 #[test]

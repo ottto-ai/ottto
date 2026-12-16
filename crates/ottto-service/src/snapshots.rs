@@ -1374,9 +1374,10 @@ pub(crate) use discovery::candidate::{
 const CODEX_SIDECAR_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) use sources::claude::settings_defaults::{
-    load_claude_settings_defaults, parse_claude_settings_bytes, read_bounded_settings_file,
-    read_claude_settings_document, ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument,
-    ClaudeSettingsScope, SettingsFileOwner, SettingsFileRefusal,
+    claude_settings_chain, claude_settings_defaults_from_documents, load_claude_settings_defaults,
+    parse_claude_settings_bytes, read_bounded_settings_file, read_claude_settings_document,
+    ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument, ClaudeSettingsScope, SettingsFileOwner,
+    SettingsFileRefusal,
 };
 pub(crate) use sources::codex::config_defaults::parse_codex_config_defaults;
 

@@ -653,8 +653,12 @@ fn agent_source_for(source: SnapshotSource) -> &'static str {
 // ---------------------------------------------------------------------------
 
 fn load_json(path: &Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    parse_json(&std::fs::read(path).ok()?)
+}
+
+/// The JSON value of a config file's bytes, as every reader here parses it.
+pub(crate) fn parse_json(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice(bytes).ok()
 }
 
 /// Normalize one Claude Code MCP server config block into a [`Transport`].
@@ -820,11 +824,16 @@ fn project_server_approved(
             .copied()
             .chain(project_settings)
             .any(|scope| enable_all(&scope) == Some(false));
+    project_trusted(project_cfg) && (by_name || all)
+}
+
+/// Whether the user accepted Claude Code's folder-trust prompt for this
+/// `.claude.json` `projects` entry.
+pub(crate) fn project_trusted(project_cfg: &Value) -> bool {
     project_cfg
         .get("hasTrustDialogAccepted")
         .and_then(Value::as_bool)
         == Some(true)
-        && (by_name || all)
 }
 
 /// Extract `mcpServers` from a JSON object as a name->config map.
@@ -1210,6 +1219,12 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 mod managed_policy;
 mod project_config;
 pub(crate) mod tool_catalog;
+
+pub(crate) fn claude_has_managed_mcp_config() -> bool {
+    managed_policy::claude_managed_dir()
+        .as_deref()
+        .is_some_and(managed_policy::has_managed_mcp_config)
+}
 
 /// Discover `source`'s servers, then veto the Claude Code servers its
 /// managed and deny policy blocks (read from `claude_managed_dir`), so they

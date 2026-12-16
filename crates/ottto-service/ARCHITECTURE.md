@@ -459,7 +459,7 @@ inventory. A refused settings file also never approves that project's
 I/O errors resolving a Codex plugin's declared MCP file defer publication.
 Missing files and files outside the plugin root declare nothing.
 
-The daemon builds its `rev-parse` and cached `ls-files` probes with
+The daemon builds its `rev-parse`, cached `ls-files` and `worktree list` probes with
 `context_footprint::git_command`. It disables hooks, fsmonitor, credential
 helpers, prompts and lazy fetching where supported. A random protocol
 allowlist restricts transports even when Git starts a lazy fetch child.
@@ -1070,6 +1070,50 @@ that read its settings; it never refuses a body, and hashes are computed afterwa
 sent.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
+Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
+folder taken from transcripts only when the user trusted it in Claude Code. Once per cycle the
+`/context` footprint read (`context_footprint::folder_trust`) reads `projects` from
+`~/.claude.json` and from each registered Claude config slot's `.claude.json`
+(`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
+64 MiB on the user read pool with its two-second deadline. A file counts only when it
+and its folder are the user's and not group- or
+world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
+resolves into must pass too). On macOS the daemon refuses access grants in extended
+ACLs on the opened file and required containing folders. It accepts deny-only ACLs.
+A file that fails to parse grants nothing that cycle. A
+workspace whose resolved path, or a folder above it up to the root of the git repository it sits
+in (never the home folder or above; a nested clone or submodule needs its own key, as in Claude
+Code), has `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose
+main checkout has it, is read inside it, hooks on (`counter_source`
+`claude_code_context_v1`). A worktree counts only when the user alone controls its folders, its
+`.git` file names a record directly in the main checkout's `.git/worktrees/`, that record's
+`gitdir` names the worktree's `.git` by its exact resolved path, and the main checkout's
+`git worktree list --porcelain -z` holds a complete, non-prunable record for exactly that
+worktree root. On macOS the worktree folders and `.git` file must also pass the ACL check.
+The trust walk checks `.git` and worktree ownership from the open workspace
+and verified ancestor handles. The child starts in the checked workspace by `fchdir`
+(`claude_spawn_gate::start_in_dir`). Capture metadata uses the verified workspace and launch
+folder while their directory identities still match. The upload keeps the original workspace
+hash. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Claude Code
+rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon skips strict reads
+in that case and counts them in `managed_mcp_blocked`. A refused read of that file
+(including over 1 MiB) also blocks strict reads and MCP inventory probes. Any other
+workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
+(`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
+a directory, not this user's, not empty, or on macOS when its extended ACL grants access
+or cannot be checked). The child starts in the checked folder and keeps the reservation until it settles.
+Contents that appear remain in place and block future reads while present. This route passes
+the absolute workspace with `--add-dir`, always runs with
+`--strict-mcp-config` (the added workspace's `enabledPlugins` could otherwise start an installed
+plugin's MCP server), turns hooks off with `--settings`, and sets
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count
+(`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
+`started_at_root: false`. Both reads ask for the OpenTelemetry
+exporters off with `--settings` (managed settings can still enforce one), pass
+`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
+routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
+metrics line.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops
 nothing, so nothing already sent is re-sent. User-facing detail: [docs/privacy.md](../../docs/privacy.md).

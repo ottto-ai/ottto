@@ -6,6 +6,17 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[test]
+fn managed_mcp_blocks_on_refusal_but_skips_malformed_json() {
+    let dir = ScratchDir::new("managed-mcp-bounds");
+    let path = dir.join("managed-mcp.json");
+    assert!(!super::has_managed_mcp_config(&dir));
+    fs::write(&path, "{").unwrap();
+    assert!(!super::has_managed_mcp_config(&dir));
+    fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    assert!(super::has_managed_mcp_config(&dir));
+}
+
 /// A project's config files are read only when they are regular files: a
 /// `.mcp.json` or settings file that links to an endless device or is a pipe
 /// never exhausts memory or blocks discovery and the policy pass. Such a

@@ -37,9 +37,26 @@ pub enum Owner {
 /// any wait for a free worker. A timed-out read retains its worker slot until
 /// the underlying operation returns.
 pub fn read(path: &Path, limit: usize, owner: Owner) -> Result<Vec<u8>, Refusal> {
+    read_checked(path, limit, owner, false, |_, _| true)
+}
+
+/// Like [`read`], with a caller's ownership check on the same descriptor
+/// after reading, inside the deadline. On Unix `no_follow` also refuses a
+/// final symlink at open time.
+pub fn read_checked(
+    path: &Path,
+    limit: usize,
+    owner: Owner,
+    no_follow: bool,
+    accept: impl FnOnce(&Path, &File) -> bool + Send + 'static,
+) -> Result<Vec<u8>, Refusal> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let path = path.to_path_buf();
-    pool(owner).run(deadline, move || read_file(&path, limit))
+    pool(owner).run(deadline, move || {
+        let file = open_file(&path, limit, no_follow)?;
+        let bytes = read_opened(&file, limit)?;
+        accept(&path, &file).then_some(bytes).ok_or(Refusal::Io)
+    })
 }
 
 fn pool(owner: Owner) -> &'static ReadPool {
@@ -183,17 +200,23 @@ impl ReadPool {
     }
 }
 
-fn read_file(path: &Path, limit: usize) -> ReadResult {
-    checked_len(fs::metadata(path).map_err(path_error)?, limit)?;
+fn open_file(path: &Path, limit: usize, no_follow: bool) -> Result<File, Refusal> {
+    let metadata = if no_follow {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    checked_len(metadata.map_err(path_error)?, limit)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let flags = if no_follow { libc::O_NOFOLLOW } else { 0 };
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | flags);
     }
     // Once the path was present, a failed open is an unknown config.
-    read_opened(options.open(path).map_err(|_| Refusal::Io)?, limit)
+    options.open(path).map_err(|_| Refusal::Io)
 }
 
 fn path_error(error: io::Error) -> Refusal {
@@ -204,7 +227,7 @@ fn path_error(error: io::Error) -> Refusal {
     }
 }
 
-fn read_opened(file: File, limit: usize) -> ReadResult {
+fn read_opened(file: &File, limit: usize) -> ReadResult {
     let len = checked_len(file.metadata().map_err(|_| Refusal::Io)?, limit)?;
     read_bytes(file, len, limit)
 }

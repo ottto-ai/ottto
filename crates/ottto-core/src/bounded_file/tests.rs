@@ -17,7 +17,7 @@ fn a_nonregular_open_descriptor_is_refused_before_reading() {
     let (socket, _open_peer) = UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
     assert_eq!(
-        read_opened(File::from(OwnedFd::from(socket)), 4),
+        read_opened(&File::from(OwnedFd::from(socket)), 4),
         Err(Refusal::NotRegular)
     );
 }

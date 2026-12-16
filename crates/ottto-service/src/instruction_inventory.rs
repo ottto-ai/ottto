@@ -189,9 +189,11 @@ pub(crate) fn build_instruction_inventory(
     observed: &BTreeSet<PathBuf>,
     claude_mode: ClaudeInstructionMode,
     paths: InventoryPaths,
+    started_in_workspace: bool,
 ) -> Option<InstructionInventory> {
     let toplevel = crate::context_footprint::git_toplevel(workspace)?;
-    let started_at_root = canonical_or_self(workspace) == canonical_or_self(&toplevel);
+    let started_at_root =
+        started_in_workspace && canonical_or_self(workspace) == canonical_or_self(&toplevel);
     let files = match paths {
         InventoryPaths::Withhold => InstructionInventoryFiles {
             complete: false,
@@ -418,13 +420,22 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::{build_instruction_inventory as build, *};
     use crate::test_scratch;
     use std::fs;
     use std::process::Command;
 
     const FIXTURE: &str =
         include_str!("../../../fixtures/context-footprint/instruction-inventory-v1.json");
+
+    fn build_instruction_inventory(
+        workspace: &Path,
+        observed: &BTreeSet<PathBuf>,
+        mode: ClaudeInstructionMode,
+        paths: InventoryPaths,
+    ) -> Option<InstructionInventory> {
+        build(workspace, observed, mode, paths, true)
+    }
 
     fn fixture_variant(name: &str) -> Value {
         let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
