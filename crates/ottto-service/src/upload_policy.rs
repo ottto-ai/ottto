@@ -301,6 +301,7 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
     host_dispatch_supported: bool,
 ) {
     let scheduler_labels = policy.scheduler_labels(receiver_supports);
+    let mut origins = None;
     let mut links_over_limit = 0_u64;
     for item in snapshots {
         let mut fingerprint_needs_refresh =
@@ -327,6 +328,22 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
         }
         if !policy.names() {
             fingerprint_needs_refresh |= hide_names(item);
+        } else if let Some(rows) = item
+            .session_start
+            .as_deref_mut()
+            .and_then(|s| s.start_mcp_servers.as_mut())
+        {
+            for row in rows {
+                if let Some(plugin) = &row.plugin {
+                    let origins = origins.get_or_insert_with(|| {
+                        crate::snapshot_sync::home_dir()
+                            .ok()
+                            .map(|home| crate::mcp_inventory::plugin_origin::Origins::new(&home))
+                            .unwrap_or_default()
+                    });
+                    row.origin = origins.lookup(plugin);
+                }
+            }
         }
         if fingerprint_needs_refresh {
             item.snapshot_fingerprint = snapshot_fingerprint(source, item);

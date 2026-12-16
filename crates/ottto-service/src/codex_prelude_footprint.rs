@@ -944,6 +944,7 @@ fn sized_item(
             ..FileCounts::default()
         });
     ContextFootprintItemInput {
+        origin: None,
         o200k_tokens: None,
         kind: "memory_file".to_string(),
         name: name.to_string(),
@@ -1144,6 +1145,7 @@ fn skill_items(
             kind: "skill".to_string(),
             name,
             tokens: char_count(line),
+            origin: None,
             o200k_tokens: None,
             pct: None,
             source: Some(source.to_string()),

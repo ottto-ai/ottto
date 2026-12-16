@@ -1361,3 +1361,112 @@ fn roster_with_rows_keeps_its_bytes() {
         "{sent}"
     );
 }
+
+/// [regress] Servers without tools share a rendered notice. A late sign-in
+/// adds tools to the original spelling, even after a checkpoint and freeze.
+#[test]
+fn claude_notices_share_opening_size_and_count_late_repeats() {
+    let mut state = new_state();
+    let delta = json!({"type":"deferred_tools_delta",
+        "needsAuthMcpServers":["plugin:studio:draw", "claude.ai Example (2)"],
+        "failedMcpServers":["offline"], "pendingMcpServers":["slow"]});
+    attach(&mut state, 0, delta.clone());
+    assert_eq!(state.mcp_roster_fact().version(), 5);
+    let mut state = round_trip(&state);
+    let block = "The following MCP servers require authentication before their tools can be used:\nplugin:studio:draw\nclaude.ai Example (2)\n\nSign in 🔑.";
+    observe_blob(
+        &mut state,
+        "notice",
+        "user",
+        json!({"type":"text",
+        "text":format!("<system-reminder>\n{block}\n</system-reminder>")}),
+    );
+    let mut state = round_trip(&state);
+    attach(&mut state, 6, delta);
+    let changed = state
+        .clone()
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    assert!(changed.mcp_roster_changed);
+    deferred(
+        &mut state,
+        7,
+        &[
+            "mcp__plugin_studio_draw__read",
+            "mcp__plugin_studio_draw__list",
+            "mcp__claude_ai_Example_2__read",
+        ],
+    );
+    let state = round_trip(&state);
+    let hidden = finish(state.clone(), true, false, false);
+    assert!(hidden.get("start_mcp_servers").is_none());
+    assert!(hidden.get("start_mcp_servers_method").is_none());
+    let wire = finish(state, true, false, true);
+    assert_eq!(wire["start_mcp_servers_method"], "mcp_servers_v2");
+    assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        named(&wire, "plugin:studio:draw"),
+        &json!({
+            "server":"plugin:studio:draw", "plugin":"studio", "state":"needs_auth",
+            "notice_count":2, "notice_chars":units(block).div_ceil(2), "late_count":2
+        })
+    );
+    let second = named(&wire, "claude.ai Example (2)");
+    assert_eq!(second["notice_chars"], units(block) / 2);
+    assert_eq!(second["late_count"], 1);
+    assert_eq!(
+        named(&wire, "offline"),
+        &json!({"server":"offline","state":"failed"})
+    );
+    let slow = named(&wire, "slow");
+    assert_eq!(slow["state"], "pending");
+    assert_eq!(slow["notice_chars_estimated"], true);
+    assert_eq!(slow["notice_count"], 2);
+}
+
+/// [behaviour] Only unresolved opening states remain. Groups carry counts
+/// and estimates, never the hidden plugin, spelling or connection state.
+#[test]
+fn opening_tool_and_final_delta_resolve_pending_across_tail() {
+    let mut state = new_state();
+    attach(
+        &mut state,
+        0,
+        json!({"type":"deferred_tools_delta","addedNames":[],
+        "pendingMcpServers":["plugin:studio:one","gone","waiting","full"]}),
+    );
+    let mut state = round_trip(&state);
+    attach(
+        &mut state,
+        0,
+        json!({"type":"deferred_tools_delta",
+        "addedNames":["mcp__plugin_studio_one__read"],"pendingMcpServers":["waiting","full"],
+        "needsAuthMcpServers":["plugin:unsafe/name:test","bad/path"]}),
+    );
+    state.observe_claude_line(
+        &opening_shape(vec![json!({"name":"mcp__full__read"})]),
+        0,
+        None,
+    );
+    observe_system(&mut state, "System");
+    state.observe_claude_line(&closing_request(), 0, None);
+    let wire = finish(round_trip(&state), true, false, true);
+    for server in ["gone", "plugin:studio:one", "full"] {
+        assert!(named(&wire, server).get("state").is_none());
+    }
+    assert_eq!(named(&wire, "plugin:studio:one")["deferred_count"], 1);
+    assert_eq!(named(&wire, "full")["full_count"], 1);
+    assert_eq!(named(&wire, "waiting")["state"], "pending");
+    assert_eq!(named(&wire, "waiting")["notice_count"], 2);
+    let group = wire["start_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["group"] == "unnamed")
+        .unwrap();
+    assert_eq!(group["servers"], 2);
+    assert_eq!(group["notice_count"], 2);
+    assert_eq!(group["notice_chars_estimated"], true);
+    assert!(group.get("state").is_none() && group.get("plugin").is_none());
+    assert!(!wire.to_string().contains("unsafe"));
+}

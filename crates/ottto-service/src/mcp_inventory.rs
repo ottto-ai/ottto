@@ -1207,6 +1207,7 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+pub(crate) mod plugin_origin;
 mod project_config;
 pub(crate) mod tool_catalog;
 

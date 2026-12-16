@@ -399,12 +399,12 @@ fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -
 }
 
 /// [format] An unknown fact version or kind holds the file as a newer
-/// build's: roster version 5 and kind 7.
+/// build's: roster version 6 and kind 7.
 #[test]
 fn other_unknown_facts_still_hold() {
     let mut route = route();
     for (name, page, bytes) in [
-        ("v5.jsonl", 6, &[6, 5, 0, 0, 0, 0, 0][..]),
+        ("v6.jsonl", 6, &[6, 6, 0, 0, 0, 0, 0][..]),
         ("kind7.jsonl", 7, &[7, 1, 0][..]),
     ] {
         let key = committed_with_fact(&mut route, name, page, bytes);
@@ -418,4 +418,45 @@ fn other_unknown_facts_still_hold() {
         assert_eq!(counted(&records), ("held".into(), vec![]));
         assert_eq!(counters::total("tail_held_newer_build", "fact"), before + 1);
     }
+}
+
+/// [format] An old Claude checkpoint can count new notices without
+/// replaying history. A truncated notice extension cannot become a v1 page.
+#[test]
+fn claude_roster_upgrades_on_the_first_notice() {
+    use crate::snapshots::tail_source::{fact_pages, read_fact_page};
+
+    let mut state = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    read_fact_page(6, &[6, 1, 0, 0, 0, 0, 0], &mut state).unwrap();
+    state.session_start.observe_claude_line(
+        &serde_json::json!({
+            "type":"attachment", "attachment":{"type":"deferred_tools_delta",
+                "needsAuthMcpServers":["plugin:studio:draw"]}
+        }),
+        8,
+        None,
+    );
+    let facts = fact_pages(&state).unwrap();
+    let (_, page) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+    assert_eq!(page[..2], [6, 5]);
+    let mut restored = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    assert!(matches!(
+        read_fact_page(6, &page[..page.len() - 1], &mut restored),
+        Err(ReconstructCause::Corrupt)
+    ));
+    read_fact_page(6, page, &mut restored).unwrap();
+    assert_eq!(facts, fact_pages(&restored).unwrap());
+    let mut start = restored
+        .session_start
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    assert!(!start.mcp_roster_changed);
+    start.apply_mcp_upload_policy(true);
+    let wire = serde_json::to_value(start).unwrap();
+    assert_eq!(
+        wire["start_mcp_servers"][0],
+        serde_json::json!({
+            "server":"plugin:studio:draw", "plugin":"studio", "notice_count":1
+        })
+    );
 }

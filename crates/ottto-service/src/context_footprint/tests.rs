@@ -1133,7 +1133,7 @@ fn context_capture_runs_and_marks_by_trust() {
             trust.trusted_folder(workspace).as_ref(),
             "machine-a",
             &fake_spawn_env(),
-            false,
+            SnapshotUploadPolicy::MOST_PRIVATE,
             None,
             ContextMcp {
                 sample: sampled,
@@ -1274,7 +1274,7 @@ fn trusted_read_starts_in_the_folder_whose_trust_was_checked() {
             folder,
             "machine-a",
             &fake_spawn_env(),
-            true,
+            SnapshotUploadPolicy::default(),
             Some(InventoryPaths::Collect),
             ContextMcp::default(),
             &home,
@@ -1341,7 +1341,7 @@ fn empty_folder_inventory_does_not_report_a_repository_root_start() {
             folder,
             "machine-a",
             &fake_spawn_env(),
-            false,
+            SnapshotUploadPolicy::MOST_PRIVATE,
             Some(InventoryPaths::Withhold),
             ContextMcp::default(),
             &home,
@@ -2823,4 +2823,37 @@ fn captures_of_at_most_500_mcp_rows_upload_unchanged() {
         assert_eq!(body, expected);
         assert_eq!(request_content_hash_for_request(&request).unwrap(), hash);
     }
+}
+
+/// [behaviour] Existing skill labels identify the plugin. A synced directory
+/// wins over installation, and missing metadata leaves the origin unknown.
+#[test]
+fn qualified_skill_origins_use_local_plugin_metadata() {
+    let home = temp_dir("skill-origins");
+    let plugins = home.join(".claude/plugins");
+    fs::create_dir_all(plugins.join("synced/account/studio")).unwrap();
+    fs::write(
+        plugins.join("installed_plugins.json"),
+        br#"{"plugins":{"studio@market":[{}],"local@market":[{}]}}"#,
+    )
+    .unwrap();
+    let mut skills = [
+        "studio:draw",
+        "local:read",
+        "unknown:test",
+        "..:test",
+        "other",
+    ]
+    .map(|name| {
+        parse_named_item_row(&[name.into(), "source".into(), "42".into()], "skill").unwrap()
+    });
+    annotate_skill_origins(&mut skills, &home);
+    let wire = serde_json::to_value(skills).unwrap();
+    assert_eq!(wire[0]["source"], "source");
+    assert_eq!(wire[0]["origin"], "claude_ai_synced");
+    assert_eq!(wire[1]["origin"], "installed");
+    for item in &wire.as_array().unwrap()[2..] {
+        assert!(item.get("origin").is_none());
+    }
+    fs::remove_dir_all(home).unwrap();
 }

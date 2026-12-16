@@ -419,6 +419,14 @@ no MCP servers. They keep its checkpoint and facts as stored and update only
 its upload-debt record, as for any held file. After upgrading again, a held
 file continues from its checkpoint and collects what was deferred.
 
+[Claude connection notices](../../docs/claude-mcp-notices.md) use the same
+owned lines, roster and label filter. Catalog replay ignores the notices.
+Claude roster fact kind 6 version 5 appends one tag per v1 row, with
+optional whole-session notice count and opening size varints. The local
+change digest includes this extension. Only files with notice evidence
+need v5. Its first writer is the rollback floor for those files. Older
+readers hold them until upgrade. Legacy facts still decode without replay.
+
 The MCP tool-name catalog (`mcp_inventory/tool_catalog.rs`) runs in the 6-hour
 inventory job. Under a permit from one owner (fresh hint with its contract,
 Readable labels, MCP harvesting, local uploads; Claude source on, kill switch

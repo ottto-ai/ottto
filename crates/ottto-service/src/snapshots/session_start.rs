@@ -47,8 +47,8 @@ pub(crate) use mcp_roster::McpServerRow;
 pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
 pub(super) use mcp_roster::{
-    McpRosterFact, MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_OPEN_TOKENS_VERSION,
-    MCP_SERVER_TOKENS_VERSION,
+    McpRosterFact, MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_NOTICES_VERSION,
+    MCP_SERVER_OPEN_TOKENS_VERSION, MCP_SERVER_TOKENS_VERSION,
 };
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
@@ -1205,6 +1205,13 @@ impl SessionStartState {
             .into_iter()
             .flatten()
         {
+            if str_at(item, "type") == Some("text")
+                && let Some(text) = str_at(item, "text")
+                && (role == "system" || text.starts_with("<system-reminder>"))
+                && let Some(roster) = &mut self.mcp_roster
+            {
+                roster.measure_notice(text);
+            }
             match (str_at(item, "type"), str_at(item, "text")) {
                 (Some("text"), Some(text)) if role == "system" => {
                     split_claude_system_text(text, &mut blob)
