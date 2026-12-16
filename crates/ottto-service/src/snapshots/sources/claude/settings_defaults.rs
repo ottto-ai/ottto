@@ -21,8 +21,7 @@ const MAX_CLAUDE_AUTO_COMPACT_ENV_WINDOW: u64 = 10_000_000;
 /// The one `env` entry read; Claude Code applies it over every window.
 const CLAUDE_AUTO_COMPACT_ENV_KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
-/// Most models reported in a per-model map such as `reasoning_effort_by_model`.
-/// Real files hold a handful; the cap only bounds a pathological one.
+/// Agent status limits both maps. The folder inventory limits only windows.
 const MAX_CLAUDE_BY_MODEL_ENTRIES: usize = 16;
 
 /// Models that still take the user file's legacy top-level `effortLevel` when
@@ -67,8 +66,7 @@ const CLAUDE_LEGACY_EFFORT_MODELS: &[&str] = &[
 /// no default is invented when the key is absent. `reasoning_effort_by_model` reports every saved per-model effort
 /// on its own, so a `/effort` change shows even when no model is saved.
 ///
-/// `fast_mode_enabled` is the one field with a default: Claude Code's Fast is
-/// off until `fastMode` is saved, so a readable chain without that key reports
+/// Only the runtime view fills in Claude Code's Fast default when unset:
 /// `false` with the `claude_code.default.fastMode` source.
 ///
 /// `auto_compact_tokens` is the top-level `autoCompactWindow` and
@@ -145,8 +143,7 @@ const CLAUDE_FAST_MODE_DEFAULT_SOURCE: &str = "claude_code.default.fastMode";
 /// Result of reading the Claude Code settings chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClaudeConfigDefaultsOutcome {
-    /// At least one settings file parsed cleanly. Fast mode is always known
-    /// then: a chain without `fastMode` reports Claude Code's default, off.
+    /// At least one settings file parsed cleanly.
     Configured(Box<ClaudeConfigDefaults>),
     /// No settings file in the chain could be read and parsed, so nothing is
     /// reported, not even the Fast default.
@@ -253,13 +250,22 @@ pub(crate) fn load_claude_settings_defaults(
         .zip(&documents)
         .map(|(scope, document)| (scope.label, document.as_ref()))
         .collect();
-    claude_settings_defaults_from_documents(&documents)
+    claude_settings_defaults_from_documents(&documents, ClaudeDefaultsView::Runtime)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeDefaultsView {
+    /// Include the Fast default and bound each per-model map for agent status.
+    Runtime,
+    /// Report saved settings only, with every per-model effort.
+    Inventory,
 }
 
 /// `load_claude_settings_defaults` for files the caller read: `(label,
 /// document)` in the same order, `None` for a missing or unreadable file.
 pub(crate) fn claude_settings_defaults_from_documents(
     documents: &[(&str, Option<&Value>)],
+    view: ClaudeDefaultsView,
 ) -> ClaudeConfigDefaultsOutcome {
     let mut raw = ClaudeSettingsRaw::default();
     let mut any_readable = false;
@@ -295,8 +301,9 @@ pub(crate) fn claude_settings_defaults_from_documents(
         insert(&mut defaults, "reasoning_effort", effort.clone(), &source);
         defaults.reasoning_effort = Some(effort);
     }
+    let effort_limit = (view == ClaudeDefaultsView::Runtime).then_some(MAX_CLAUDE_BY_MODEL_ENTRIES);
     if let Some((by_model, source)) =
-        claude_value_by_model(&raw.effort_scopes, "effortLevel", |effort| {
+        claude_value_by_model(&raw.effort_scopes, "effortLevel", effort_limit, |effort| {
             Some(effort.clone())
         })
     {
@@ -312,21 +319,21 @@ pub(crate) fn claude_settings_defaults_from_documents(
     // `fastModePerSessionOptIn` means Fast never persists across sessions, so
     // the durable default is off regardless of a stored `fastMode` flag. This
     // mirrors how Codex's `fast_default_opt_out` overrides `[features].fast_mode`.
-    // At least one file was read, so a chain without `fastMode` means Claude
-    // Code's own default: off. That default is labelled as such, never as a key.
-    let (fast_mode_enabled, fast_mode_source) =
-        match (&raw.fast_mode_per_session_opt_in, &raw.fast_mode) {
-            (Some((true, source)), _) => (false, source.clone()),
-            (_, Some((enabled, source))) => (*enabled, source.clone()),
-            _ => (false, CLAUDE_FAST_MODE_DEFAULT_SOURCE.to_string()),
-        };
-    insert(
-        &mut defaults,
-        "fast_mode_enabled",
-        fast_mode_enabled.to_string(),
-        &fast_mode_source,
-    );
-    defaults.fast_mode_enabled = Some(fast_mode_enabled);
+    let fast_mode = match (&raw.fast_mode_per_session_opt_in, &raw.fast_mode) {
+        (Some((true, source)), _) => Some((false, source.as_str())),
+        (_, Some((enabled, source))) => Some((*enabled, source.as_str())),
+        _ if view == ClaudeDefaultsView::Runtime => Some((false, CLAUDE_FAST_MODE_DEFAULT_SOURCE)),
+        _ => None,
+    };
+    if let Some((enabled, source)) = fast_mode {
+        insert(
+            &mut defaults,
+            "fast_mode_enabled",
+            enabled.to_string(),
+            source,
+        );
+        defaults.fast_mode_enabled = Some(enabled);
+    }
     // `autoAllowBashIfSandboxed` only means something once the sandbox is on,
     // so an unset `sandbox.enabled` stays quiet rather than guessing a mode.
     let sandbox_mode = match &raw.sandbox_enabled {
@@ -375,9 +382,12 @@ pub(crate) fn claude_settings_defaults_from_documents(
     let by_model = if env_wins {
         None
     } else {
-        claude_value_by_model(&raw.auto_compact_scopes, "autoCompactWindow", |window| {
-            window.tokens()
-        })
+        claude_value_by_model(
+            &raw.auto_compact_scopes,
+            "autoCompactWindow",
+            Some(MAX_CLAUDE_BY_MODEL_ENTRIES),
+            |window| window.tokens(),
+        )
     };
     if let Some((by_model, source)) = by_model {
         defaults
@@ -711,12 +721,12 @@ fn resolve_claude_effort(raw: &ClaudeSettingsRaw) -> Option<(String, String)> {
 /// mapped through `report` (`None` leaves the model out), plus a source naming
 /// each file and field (`modelSettings` or `top_level_field`) that supplied a
 /// reported value, lowest precedence first. Keys are canonical `modelSettings`
-/// keys, already display-safe. Past `MAX_CLAUDE_BY_MODEL_ENTRIES` reported
-/// values the first keys in sort order are kept; a model `report` leaves out
-/// does not use up a slot.
+/// keys, already display-safe. When limited, keep the first keys in sort
+/// order. A model `report` leaves out does not use up a slot.
 fn claude_value_by_model<T, V>(
     scopes: &[ClaudeModelScope<T>],
     top_level_field: &str,
+    limit: Option<usize>,
     report: impl Fn(&T) -> Option<V>,
 ) -> Option<(BTreeMap<String, V>, String)> {
     let keys: BTreeSet<&str> = scopes
@@ -726,7 +736,7 @@ fn claude_value_by_model<T, V>(
     let mut by_model = BTreeMap::new();
     let mut supplied = BTreeSet::new();
     for key in keys {
-        if by_model.len() == MAX_CLAUDE_BY_MODEL_ENTRIES {
+        if Some(by_model.len()) == limit {
             break;
         }
         let Some((value, label, per_model)) = value_for_key(scopes, key) else {

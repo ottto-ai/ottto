@@ -70,13 +70,15 @@ pub(super) struct RootRow {
     pub(super) account_identifier_hash: Option<String>,
     pub(super) organization_identifier_hash: Option<String>,
     pub(super) auto_memory: AutoMemory,
-    /// Both only while the hint asks; absent for a skipped folder, and
-    /// `auto_compact` also when a settings file cannot be read. Posted like
-    /// any body change: retried until accepted, unchanged content weekly.
+    /// Both settings rows are omitted together when the hint is off, the
+    /// folder was skipped or any settings file could not be read. Retried
+    /// until accepted, with unchanged content sent weekly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) auto_compact: Option<AutoCompactRow>,
-    /// UTC day of the newest project folder change: an approximate last
-    /// session start (a resumed session does not move it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) runtime_defaults: Option<RuntimeDefaultsRow>,
+    /// With the same hint, UTC day of the newest project folder change,
+    /// an approximate last session start (resuming does not move it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_session_day: Option<String>,
 }
@@ -89,6 +91,18 @@ pub(super) struct AutoCompactRow {
     pub(super) window_tokens_by_model: BTreeMap<String, u64>,
     pub(super) enabled: Option<bool>,
     pub(super) source: Option<String>,
+}
+
+/// A measured folder sends nulls for unknown values and omits an empty map.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct RuntimeDefaultsRow {
+    pub(super) model: Option<String>,
+    pub(super) reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) reasoning_effort_by_model: BTreeMap<String, String>,
+    pub(super) fast_mode_enabled: Option<bool>,
+    pub(super) idle_compaction_enabled: Option<bool>,
+    pub(super) precompute_compaction_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]

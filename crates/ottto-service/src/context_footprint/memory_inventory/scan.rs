@@ -15,13 +15,15 @@
 
 use super::wire::{
     AutoCompactRow, AutoMemory, AutoMemorySource, IndexRow, NoteRow, NoteType, RootKind,
-    SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
+    RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
 };
 use crate::context_file_counts::{measure_bytes, MAX_FILE_BYTES};
 use crate::context_footprint::safe_text;
 use crate::snapshots::{
     claude_settings_chain, claude_settings_defaults_from_documents, ClaudeConfigDefaultsOutcome,
+    ClaudeDefaultsView,
 };
+use ottto_protocol::is_safe_backend_text;
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,8 +76,9 @@ pub(super) struct ScannedRoot {
     pub(super) home_relative: Option<String>,
     pub(super) outside_home: bool,
     pub(super) auto_memory: AutoMemory,
-    /// Both only for a read root, with `auto_compact_on`.
+    /// Only for a read root, with `auto_compact_on`.
     pub(super) auto_compact: Option<AutoCompactRow>,
+    pub(super) runtime_defaults: Option<RuntimeDefaultsRow>,
     pub(super) last_session_day: Option<String>,
     /// None when every populated store of the root was read.
     pub(super) skipped: Option<SkipReason>,
@@ -134,6 +137,7 @@ pub(super) fn scan(
             outside_home: false,
             auto_memory: AutoMemory::default(),
             auto_compact: None,
+            runtime_defaults: None,
             last_session_day: None,
             skipped: None,
         };
@@ -168,12 +172,13 @@ pub(super) fn scan(
                         root.canonical = Some(opened.canonical.clone());
                         root.last_session_day = modified.and_then(utc_day);
                         if auto_compact_on {
-                            root.auto_compact = auto_compact(
+                            (root.auto_compact, root.runtime_defaults) = folder_settings(
                                 &opened.canonical,
                                 settings(),
                                 &managed,
                                 managed_settings,
-                            );
+                            )
+                            .unzip();
                         }
                         for store in found {
                             match store {
@@ -1154,15 +1159,14 @@ fn auto_memory<'a>(settings: impl FnOnce() -> &'a Settings, managed: &Settings) 
     }
 }
 
-/// The folder's auto-compact settings by the status upload's rule, without
-/// the model keys it drops. All null when no file exists; None when one
-/// cannot be read, since the values are then unknown.
-fn auto_compact(
+/// Resolve both rows from one settings chain, applying the status upload's
+/// text check. Missing files leave nulls. A read error omits both rows.
+fn folder_settings(
     root: &Path,
     settings: &Settings,
     managed: &Settings,
     managed_path: &Path,
-) -> Option<AutoCompactRow> {
+) -> Option<(AutoCompactRow, RuntimeDefaultsRow)> {
     let [(user, _), (local, local_path), (managed_label, _)] =
         claude_settings_chain(root, managed_path);
     let local_settings = settings_document(&local_path);
@@ -1174,22 +1178,37 @@ fn auto_compact(
     .into_iter()
     .map(|(label, document)| Some((label, document.as_ref().ok()?.as_ref())))
     .collect::<Option<Vec<_>>>()?;
-    let mut defaults = match claude_settings_defaults_from_documents(&documents) {
-        ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
-        ClaudeConfigDefaultsOutcome::Unreadable => return Some(AutoCompactRow::default()),
-    };
-    Some(AutoCompactRow {
+    let mut defaults =
+        match claude_settings_defaults_from_documents(&documents, ClaudeDefaultsView::Inventory) {
+            ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
+            ClaudeConfigDefaultsOutcome::Unreadable => return Some(Default::default()),
+        };
+    let auto_compact = AutoCompactRow {
         window_tokens: defaults.auto_compact_tokens,
         window_tokens_by_model: defaults
             .auto_compact_tokens_by_model
             .into_iter()
-            .filter(|(model, _)| ottto_protocol::is_safe_backend_text(model))
+            .filter(|(model, _)| is_safe_backend_text(model))
             .collect(),
         enabled: defaults.auto_compact_enabled,
         source: defaults
             .auto_compact_tokens
             .and(defaults.selector_sources.remove("auto_compact_tokens")),
-    })
+    };
+    defaults
+        .reasoning_effort_by_model
+        .retain(|model, effort| is_safe_backend_text(model) && is_safe_backend_text(effort));
+    let runtime_defaults = RuntimeDefaultsRow {
+        model: defaults.model.filter(|text| is_safe_backend_text(text)),
+        reasoning_effort: defaults
+            .reasoning_effort
+            .filter(|text| is_safe_backend_text(text)),
+        reasoning_effort_by_model: defaults.reasoning_effort_by_model,
+        fast_mode_enabled: defaults.fast_mode_enabled,
+        idle_compaction_enabled: defaults.idle_compaction_enabled,
+        precompute_compaction_enabled: defaults.precompute_compaction_enabled,
+    };
+    Some((auto_compact, runtime_defaults))
 }
 
 /// Claude Code's project folder name for `project` (every character other

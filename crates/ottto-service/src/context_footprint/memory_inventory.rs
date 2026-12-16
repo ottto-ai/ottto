@@ -873,6 +873,7 @@ fn build_body(
                 .map(|(_, organization)| organization.clone()),
             auto_memory: root.auto_memory,
             auto_compact: root.auto_compact.clone(),
+            runtime_defaults: root.runtime_defaults.clone(),
             last_session_day: root.last_session_day.clone(),
         })
         .collect();
