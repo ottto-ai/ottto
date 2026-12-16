@@ -1097,7 +1097,8 @@ folder while their directory identities still match. The upload keeps the origin
 hash. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Claude Code
 rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon skips strict reads
 in that case and counts them in `managed_mcp_blocked`. A refused read of that file
-(including over 1 MiB) also blocks strict reads and MCP inventory probes. Any other
+(including over 1 MiB) also blocks strict reads and MCP inventory probes. It
+leaves the inventory config unknown, preserving the last upload and cache. Any other
 workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
 (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
 a directory, not this user's, not empty, or on macOS when its extended ACL grants access

@@ -1,10 +1,16 @@
 use super::super::{claude_loading_env, discover_servers_in, ProjectReads, SnapshotSource};
+use crate::snapshots::SettingsFileRefusal;
 use crate::test_scratch::ScratchDir;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+thread_local! {
+    pub(super) static MANAGED_MCP_REFUSAL: std::cell::Cell<Option<SettingsFileRefusal>> =
+        const { std::cell::Cell::new(None) };
+}
 
 #[test]
 fn managed_mcp_blocks_on_refusal_but_skips_malformed_json() {
@@ -15,6 +21,72 @@ fn managed_mcp_blocks_on_refusal_but_skips_malformed_json() {
     assert!(!super::has_managed_mcp_config(&dir));
     fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
     assert!(super::has_managed_mcp_config(&dir));
+}
+
+#[test]
+fn refused_managed_mcp_is_unknown_and_blocks_strict_probes() {
+    let home = ScratchDir::new("managed-mcp-unknown");
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"tools":{"command":"unused"}}}"#,
+    )
+    .unwrap();
+    for refusal in [
+        SettingsFileRefusal::Busy,
+        SettingsFileRefusal::TimedOut,
+        SettingsFileRefusal::Io,
+        SettingsFileRefusal::Oversized,
+        SettingsFileRefusal::ParentNotFolder,
+        SettingsFileRefusal::NotRegular,
+    ] {
+        MANAGED_MCP_REFUSAL.set(Some(refusal));
+        assert!(super::has_managed_mcp_config(&home), "{refusal:?}");
+        MANAGED_MCP_REFUSAL.set(Some(refusal));
+        let reads = ProjectReads::default();
+        let servers = discover_servers_in(&home, SnapshotSource::ClaudeCode, Some(&home), &reads);
+        assert!(reads.unknown(), "{refusal:?}");
+        assert_eq!(servers.len(), 1);
+        assert!(!servers[0].disabled, "{refusal:?}");
+    }
+}
+
+#[test]
+fn refused_managed_mcp_preserves_the_last_inventory_until_recovery() {
+    use super::super::tests::{
+        cc_device, inventory_post_count, mock_backend, mock_cc_home, run_harvest, HintMode,
+    };
+    use super::super::{cache_path, SnapshotApiClient};
+    use std::sync::{Arc, Mutex};
+
+    let (home, support) = mock_cc_home("managed-mcp-retry");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    // One token, three hints and two inventory posts.
+    let (base, server) = mock_backend(captured.clone(), 6, HintMode::Enabled);
+    let client = SnapshotApiClient::new(base.clone());
+    let device = cc_device("device_test");
+    let harvest = || run_harvest(&client, &device, &base, &home, &support).unwrap();
+    let cache = cache_path(&support, SnapshotSource::ClaudeCode);
+    let marker = home.join("mock_mcp.sh.started");
+    harvest();
+    let saved = fs::read(&cache).unwrap();
+    fs::remove_file(&marker).unwrap();
+
+    let config = home.join(".claude.json");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(config, original.replace("echo-srv", "new-srv")).unwrap();
+    MANAGED_MCP_REFUSAL.set(Some(SettingsFileRefusal::Busy));
+    harvest();
+    assert!(!marker.exists());
+    assert_eq!(inventory_post_count(&captured.lock().unwrap()), 1);
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+
+    harvest();
+    assert!(marker.exists());
+    assert_eq!(inventory_post_count(&captured.lock().unwrap()), 2);
+    assert!(captured.lock().unwrap().last().unwrap().contains("new-srv"));
+    assert_ne!(fs::read(cache).unwrap(), saved);
+    server.join().unwrap();
+    fs::remove_dir_all(home).unwrap();
 }
 
 /// A project's config files are read only when they are regular files: a
@@ -155,9 +227,7 @@ fn project_settings_cap_is_exactly_one_mebibyte() {
 /// missing path or one under a `.claude` file reads as `Missing`.
 #[test]
 fn refused_project_config_names_its_reason() {
-    use crate::snapshots::{
-        read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileOwner, SettingsFileRefusal,
-    };
+    use crate::snapshots::{read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileOwner};
 
     let dir = ScratchDir::new("ottto-mcp-config-refused");
     let oversized = dir.join("oversized.json");

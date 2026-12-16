@@ -34,6 +34,16 @@ pub(super) struct ProjectReads {
 }
 
 impl ProjectReads {
+    /// Unlike a project's .claude path, a non-directory parent of the
+    /// managed policy file is a refusal, not an absent setting.
+    pub(super) fn managed_policy_refused(&self, refusal: SettingsFileRefusal) {
+        self.unknown.set(true);
+        count(match refusal {
+            SettingsFileRefusal::ParentNotFolder => SettingsFileRefusal::NotRegular,
+            other => other,
+        });
+    }
+
     /// A loading-only override can make the mode unknown without vetoing probes.
     pub(super) fn loading_settings(&self, path: &Path) -> ClaudeSettingsDocument {
         document(self.outcome(path))
