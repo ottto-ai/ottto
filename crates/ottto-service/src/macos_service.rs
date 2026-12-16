@@ -373,7 +373,7 @@ fn launchctl_print_job() -> Option<String> {
 
 /// The job's running pid, from the `pid = <n>` line directly inside the job
 /// block; a `pid` inside a nested block (an endpoint, a coalition) is not it.
-fn parse_launchctl_pid(output: &str) -> Option<u32> {
+pub(crate) fn parse_launchctl_pid(output: &str) -> Option<u32> {
     let mut depth = 0usize;
     for line in output.lines() {
         let line = line.trim();

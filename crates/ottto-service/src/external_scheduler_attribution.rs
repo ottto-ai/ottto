@@ -6,6 +6,8 @@
 //! never enter a session fact.
 
 #[cfg(any(target_os = "macos", test))]
+mod detached;
+#[cfg(any(target_os = "macos", test))]
 mod live_owner;
 
 use crate::context_footprint::resolve_repository_identity;
@@ -922,15 +924,51 @@ impl ExternalSchedulerInventory {
                 (label, job)
             })
             .collect::<Vec<_>>();
-        let labels = {
+        let (mut labels, timers, need_rollouts) = {
             let mut live = self.live_scan();
             live.record_jobs(looked_up);
             let labels = live.owner_labels(host, &query, &candidate_labels, claude_owner);
-            live.counts.print_micros += print_micros;
+            let timers = if labels.is_empty() && query.source != SnapshotSource::Pi {
+                live.stopped_timers(&candidate_labels)
+            } else {
+                BTreeMap::new()
+            };
+            (labels, timers, live.rollouts.is_none())
+        };
+        let mut counts = SchedulerScanCounts::default();
+        if !timers.is_empty() {
+            let writer = if query.source == SnapshotSource::Codex {
+                let fetched = need_rollouts.then(|| host.rollout_processes());
+                let mut live = self.live_scan();
+                if let Some(rollouts) = fetched {
+                    live.rollouts.get_or_insert(rollouts);
+                }
+                live.rollouts
+                    .as_ref()
+                    .and_then(|rollouts| detached::writer(host, query.transcript_path, rollouts))
+            } else {
+                claude_owner
+            };
+            if let Some(owner) = writer {
+                if let Some(label) = detached::owner_label(
+                    host,
+                    &query,
+                    session.source_started_at,
+                    owner,
+                    &timers,
+                    &mut counts,
+                ) {
+                    labels.insert(label);
+                }
+            }
+        }
+        {
+            let mut live = self.live_scan();
+            live.counts.print += counts.print;
+            live.counts.print_micros += print_micros + counts.print_micros;
             live.counts.ambiguous += usize::from(labels.len() > 1);
             live.counts.live_micros += started.elapsed().as_micros();
-            labels
-        };
+        }
         proven
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -957,20 +995,13 @@ fn transcript_may_have_live_owner(modified: Option<SystemTime>, now: SystemTime)
 }
 
 #[cfg(target_os = "macos")]
-fn launchd_job_pid(label: &str) -> Option<u32> {
-    // SAFETY: `geteuid` has no preconditions and does not access memory.
-    let domain = format!("gui/{}/{}", unsafe { libc::geteuid() }, label);
-    let body = bounded_command_stdout(
+fn launchctl_print(target: &str) -> Option<String> {
+    bounded_command_stdout(
         "/bin/launchctl",
-        &["print", &domain],
+        &["print", target],
         MAX_LAUNCHD_FILE_BYTES as usize,
     )
-    .and_then(|value| String::from_utf8(value).ok())?;
-    body.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("pid = ")
-            .and_then(|value| value.trim().parse::<u32>().ok())
-    })
+    .and_then(|value| String::from_utf8(value).ok())
 }
 
 #[cfg(target_os = "macos")]
