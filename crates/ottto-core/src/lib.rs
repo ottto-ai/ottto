@@ -1,4 +1,5 @@
 pub mod account_store;
+pub mod bounded_file;
 pub mod claude_account;
 pub mod claude_config_slots;
 pub mod claude_statusline;

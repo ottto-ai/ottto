@@ -4,11 +4,13 @@
 //! never trusted.
 
 #[cfg(unix)]
-use super::{read_git_command, GIT_STDOUT_MAX_BYTES};
+use super::{git_command, read_git_command, GIT_COMMAND_TIMEOUT, GIT_STDOUT_MAX_BYTES};
 #[cfg(unix)]
 use crate::claude_spawn_gate::{acl_grants_no_access, open_dir, same_file, start_in_dir};
+use ottto_core::bounded_file::{read_checked, Owner, Refusal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -17,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Larger than any `.claude.json` seen in practice; a bigger file is skipped.
-const TRUST_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const TRUST_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// A `.git` file or a worktree's `gitdir` record holds one path.
 #[cfg(unix)]
 const GIT_LINK_MAX_BYTES: u64 = 64 * 1024;
@@ -169,10 +171,9 @@ impl ClaudeFolderTrust {
         if Path::new(&read_git_link(&backlink)?) != root.join(".git") {
             return None;
         }
-        let mut command = std::process::Command::new("git");
-        start_in_dir(&mut command, &common_dir).ok()?;
-        command.args(["--git-dir=.", "worktree", "list", "--porcelain", "-z"]);
-        let listing = read_git_command(command, GIT_STDOUT_MAX_BYTES).ok()?;
+        let deadline = std::time::Instant::now() + GIT_COMMAND_TIMEOUT;
+        let command = worktree_list_command(&common_dir)?;
+        let listing = read_git_command(command, GIT_STDOUT_MAX_BYTES, deadline).ok()?;
         (live_worktree_listed(&listing, root.to_str()?)
             && matches_dir(main, &main_dir)
             && matches_dir(common, &common_dir)
@@ -180,6 +181,19 @@ impl ClaudeFolderTrust {
             && matches_dir(root, root_dir))
         .then_some(())
     }
+}
+
+#[cfg(unix)]
+fn worktree_list_command(common_dir: &fs::File) -> Option<std::process::Command> {
+    // Resolve both -C and --git-dir from the directory held open above.
+    let mut command = git_command(
+        Path::new("."),
+        &["--git-dir=.", "worktree", "list", "--porcelain", "-z"],
+        std::env::vars_os().map(|(name, _)| name),
+    )
+    .ok()?;
+    start_in_dir(&mut command, common_dir).ok()?;
+    Some(command)
 }
 
 #[cfg(unix)]
@@ -299,18 +313,26 @@ impl TrustedFolder {
 /// and then both the folder of the link and the folder of the file it
 /// resolves to must pass.
 fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
-    let (opened, bytes) = match read_bounded(file, TRUST_FILE_MAX_BYTES, slot_dir.is_some()) {
-        Bounded::Missing => return TrustFile::Missing,
-        Bounded::Refused => return TrustFile::Skipped,
-        Bounded::Bytes(metadata, bytes) => (metadata, bytes),
+    let slot = slot_dir.map(Path::to_path_buf);
+    let check = move |path: &Path, opened: &fs::File| {
+        let folders_ok = match &slot {
+            Some(dir) => user_controlled_dir(dir),
+            None => default_file_folders_ok(path, opened),
+        };
+        folders_ok && user_controlled(opened)
     };
-    let folders_ok = match slot_dir {
-        Some(dir) => user_controlled_dir(dir),
-        None => default_file_folders_ok(file, &opened),
+    let read = read_checked(
+        file,
+        TRUST_FILE_MAX_BYTES,
+        Owner::User,
+        slot_dir.is_some(),
+        check,
+    );
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(Refusal::Missing) => return TrustFile::Missing,
+        Err(_) => return TrustFile::Skipped,
     };
-    if !folders_ok || !user_controlled(&opened) {
-        return TrustFile::Skipped;
-    }
     let Some(config) = crate::mcp_inventory::parse_json(&bytes) else {
         return TrustFile::Skipped;
     };
@@ -327,40 +349,7 @@ fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
     )
 }
 
-enum Bounded {
-    Missing,
-    Refused,
-    Bytes(fs::File, Vec<u8>),
-}
-
-/// A regular file's bytes, read through the one handle that was checked:
-/// opened without blocking (a pipe never stalls the cycle), and refused past
-/// `max` bytes even if the file grows while it is read.
-fn read_bounded(path: &Path, max: u64, no_follow: bool) -> Bounded {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
-        if no_follow {
-            flags |= libc::O_NOFOLLOW;
-        }
-        options.custom_flags(flags);
-    }
-    #[cfg(not(unix))]
-    let _ = no_follow;
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Bounded::Missing,
-        Err(_) => return Bounded::Refused,
-    };
-    match read_regular(&file, max) {
-        Some(bytes) => Bounded::Bytes(file, bytes),
-        None => Bounded::Refused,
-    }
-}
-
+#[cfg(unix)]
 fn read_regular(file: &fs::File, max: u64) -> Option<Vec<u8>> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > max {
@@ -449,6 +438,35 @@ pub(super) fn live_worktree_listed(listing: &[u8], root: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_listing_uses_the_git_probe_settings() {
+        let dir = fs::File::open(".").unwrap();
+        let command = worktree_list_command(&dir).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("core.fsmonitor=")));
+        assert!(command.get_envs().any(|(key, value)| {
+            key == "GIT_NO_LAZY_FETCH" && value == Some(std::ffi::OsStr::new("1"))
+        }));
+    }
+
+    #[test]
+    fn oversized_trust_file_is_skipped() {
+        use std::io::Write;
+
+        const CAP: usize = 64 * 1024 * 1024;
+        let home = crate::test_scratch::ScratchDir::new("context-trust-cap");
+        let mut file = fs::File::create(home.join(".claude.json")).unwrap();
+        let mut json = br#"{"projects":{}}"#.to_vec();
+        json.resize(CAP, b' ');
+        file.write_all(&json).unwrap();
+        drop(json);
+        assert_eq!(ClaudeFolderTrust::load(&home, &[]).files_read, 1);
+
+        file.write_all(b" ").unwrap();
+        let trust = ClaudeFolderTrust::load(&home, &[]);
+        assert_eq!(trust.files_skipped, 1);
+    }
 
     #[test]
     fn repository_boundary_belongs_to_the_open_directory() {

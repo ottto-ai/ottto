@@ -2521,6 +2521,217 @@ fn capped_git_output_drains_large_output_and_refuses_over_cap() {
     fs::remove_dir_all(repo).unwrap();
 }
 
+#[test]
+fn git_probes_turn_off_the_folders_fsmonitor() {
+    let injected = ["GIT_CONFIG_KEY_7", "GIT_CONFIG_VALUE_7"];
+    let command = git_command(
+        Path::new("/repo"),
+        &["ls-files", "-z"],
+        injected.map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    let argv: Vec<&std::ffi::OsStr> = command.get_args().collect();
+    assert_eq!(
+        argv,
+        [
+            "-c",
+            "core.fsmonitor=",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "fetch.bundleURI=",
+            "-C",
+            "/repo",
+            "ls-files",
+            "-z"
+        ]
+    );
+    let envs: BTreeMap<_, _> = command.get_envs().collect();
+    let os = std::ffi::OsStr::new;
+    let set: BTreeMap<_, _> = envs
+        .iter()
+        .filter_map(|(name, value)| Some((*name, (*value)?)))
+        .collect();
+    assert_eq!(set.len(), 4);
+    assert_eq!(set[os("GIT_NO_LAZY_FETCH")], os("1"));
+    assert_eq!(set[os("GIT_TERMINAL_PROMPT")], os("0"));
+    assert_eq!(set[os("GIT_ASKPASS")], os(""));
+    let protocol = set[os("GIT_ALLOW_PROTOCOL")].to_str().unwrap();
+    assert_eq!(protocol.len(), 32);
+    assert!(protocol.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    // Config the daemon's environment would inject is never passed on.
+    for name in GIT_CONFIG_ENV.into_iter().chain(injected) {
+        assert_eq!(envs.get(os(name)), Some(&None), "{name}");
+    }
+
+    // A folder whose own config names an fsmonitor command: plain git runs
+    // it while reading the index; the daemon's probe does not. The fixture's
+    // git ignores host config; the hook is named relative to the worktree
+    // and names its marker from its own path, so no temp path reaches a shell.
+    let repo = temp_dir("git-fsmonitor");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("README.md"), "test\n").unwrap();
+    git(&["add", "README.md"]);
+    let hook = repo.join("fsmonitor-hook");
+    let marker = repo.join("fsmonitor-hook.ran");
+    test_scratch::write_executable(&hook, b"#!/bin/sh\ntouch \"$0.ran\"\n", 0o755);
+    git(&["config", "core.fsmonitor", "./fsmonitor-hook"]);
+    git(&["ls-files", "-z"]);
+    assert!(
+        marker.exists(),
+        "plain git ls-files runs the folder's fsmonitor"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let listed = git_stdout_capped(&repo, &["ls-files", "-z"], GIT_STDOUT_MAX_BYTES).unwrap();
+    assert_eq!(listed, b"README.md\0");
+    assert_eq!(
+        git_stdout(&repo, &["rev-parse", "--is-inside-work-tree"]).as_deref(),
+        Some("true")
+    );
+    assert!(!marker.exists(), "the probe never runs the fsmonitor");
+    fs::remove_dir_all(repo).unwrap();
+}
+
+/// Use cat-file to request a missing object on the installed Git. Check the
+/// transport marker both with normal probe settings and with lazy fetching
+/// enabled to exercise the protocol restriction independently.
+#[test]
+fn git_probes_never_fetch_through_a_repository_configured_transport() {
+    let repo = temp_dir("git-lazy-fetch");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "ext::sh -c touch% lazy-fetch.ran"),
+        ("protocol.ext.allow", "always"),
+    ] {
+        assert!(git(&["config", key, value]).status.success(), "{key}");
+    }
+    let missing = "1".repeat(40);
+    let marker = repo.join("lazy-fetch.ran");
+    assert!(!git(&["cat-file", "-p", &missing]).status.success());
+    assert!(marker.exists(), "plain git fetches through the transport");
+    fs::remove_file(&marker).unwrap();
+
+    let probe = git_stdout_capped(&repo, &["cat-file", "-p", &missing], 1024);
+    assert!(matches!(probe, Err(GitOutputError::Exit(_))), "{probe:?}");
+    assert!(!marker.exists(), "the probe did not run the transport");
+    let names = std::env::vars_os().map(|(name, _)| name);
+    let output = git_command(&repo, &["cat-file", "-p", &missing], names)
+        .unwrap()
+        .env("GIT_NO_LAZY_FETCH", "0")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("transport 'ext' not allowed"), "{stderr}");
+    assert!(!marker.exists());
+    fs::remove_dir_all(repo).unwrap();
+}
+
+/// A git call is bounded by its caller's deadline: none starts after it, and
+/// a running one is stopped at it rather than at the default timeout.
+#[test]
+fn git_output_stops_at_the_callers_deadline() {
+    let repo = init_git_repo("git-deadline");
+    let started = Instant::now();
+    assert_eq!(
+        git_stdout_capped_until(&repo, &["rev-parse", "HEAD"], 1024, started),
+        Err(GitOutputError::TimedOut)
+    );
+    let alias = "alias.slow=!exec sleep 5";
+    let deadline = Instant::now() + Duration::from_millis(300);
+    assert_eq!(
+        git_stdout_capped_until(&repo, &["-c", alias, "slow"], 1024, deadline),
+        Err(GitOutputError::TimedOut)
+    );
+    assert!(started.elapsed() < GIT_COMMAND_TIMEOUT);
+    fs::remove_dir_all(repo).unwrap();
+}
+
+/// Every git process the daemon starts goes through `git_command`: no other
+/// production source spawns git.
+#[test]
+fn every_daemon_git_process_is_built_by_git_command() {
+    fn production_sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    production_sources(&path, out);
+                }
+            } else if name.ends_with(".rs")
+                && name != "tests.rs"
+                && !name.ends_with("_tests.rs")
+                && !name.starts_with("tests_")
+                && !name.starts_with("test_")
+            {
+                let text = fs::read_to_string(&path).unwrap();
+                // An inline test module ends the production part of a file.
+                let end = text.find("\nmod tests {").unwrap_or(text.len());
+                out.push((path, text[..end].to_string()));
+            }
+        }
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    production_sources(&manifest.join("src"), &mut files);
+    production_sources(&manifest.join("../ottto-core/src"), &mut files);
+    assert!(files.len() > 100, "{}", files.len());
+    // Built here so this file does not match its own search.
+    let spawns = [
+        format!("Command::new({:?})", "git"),
+        format!("\"{}", "git-"),
+        format!("{}\"", "/bin/git"),
+    ];
+    let found: Vec<String> = files
+        .iter()
+        .flat_map(|(path, text)| {
+            spawns
+                .iter()
+                .filter(|needle| text.contains(needle.as_str()))
+                .map(move |needle| format!("{}: {needle}", path.display()))
+        })
+        .collect();
+    let builder = manifest.join("src/context_footprint.rs");
+    assert_eq!(found, [format!("{}: {}", builder.display(), spawns[0])]);
+    let text = &files.iter().find(|(path, _)| *path == builder).unwrap().1;
+    assert_eq!(text.matches(&spawns[0]).count(), 1);
+    let body = &text[text.find("fn git_command(").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(body.contains(&spawns[0]), "{body}");
+}
+
 fn context_markdown_with_mcp_tools(count: usize) -> String {
     let mut markdown = String::from(
         "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### MCP Tools\n| Tool | Server | Tokens |\n|---|---|---:|\n",

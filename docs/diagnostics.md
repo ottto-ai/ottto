@@ -1368,6 +1368,7 @@ counts, with no paths or values:
   missing folder.
 - `managed_mcp_blocked` (this cycle): reads skipped because a readable,
   valid `managed-mcp.json` makes Claude Code reject `--strict-mcp-config`.
+  A refused file read, including one over 1 MiB or two seconds, also counts.
   Empty-folder reads always require strict mode. The one read that samples
   MCP servers in a trusted workspace can still run.
   [Claude Code managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).

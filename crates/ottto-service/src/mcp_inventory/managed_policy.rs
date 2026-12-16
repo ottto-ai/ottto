@@ -5,7 +5,8 @@
 //! managed-mcp, managed-settings and settings-reference):
 //!
 //!   * A `managed-mcp.json` that parses takes exclusive control: only its own
-//!     servers load, so every discovered server is vetoed.
+//!     servers load, so every discovered server is vetoed. A refused read
+//!     leaves policy unknown and defers the whole harvest.
 //!   * A managed settings file that exists but is not valid JSON or not a JSON
 //!     object stops Claude Code from starting, so every server is vetoed. An
 //!     absent or unreadable file is skipped. `managed-settings.json` and the
@@ -28,9 +29,12 @@
 //! client, never its inventory row name. This step only ever sets `disabled`;
 //! it never enables a server. Nothing here is logged.
 
+use super::project_config::ProjectReads;
 use super::{
-    claude_project_settings, get_disabled_servers, load_json, ConfiguredServer, ServerSource,
-    Transport,
+    claude_settings_paths, get_disabled_servers, ConfiguredServer, ServerSource, Transport,
+};
+use crate::snapshots::{
+    read_bounded_settings_file, ClaudeSettingsDocument, SettingsFileOwner, SettingsFileRefusal,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -49,9 +53,27 @@ pub(super) fn claude_managed_dir() -> Option<PathBuf> {
     }
 }
 
-/// A readable managed MCP file gives Claude Code exclusive MCP policy.
+fn managed_mcp_bytes(dir: &Path) -> Result<Vec<u8>, Option<SettingsFileRefusal>> {
+    #[cfg(test)]
+    if let Some(refusal) = tests::MANAGED_MCP_REFUSAL.take() {
+        return Err(Some(refusal));
+    }
+    read_bounded_settings_file(&dir.join("managed-mcp.json"), SettingsFileOwner::User)
+}
+
+/// Only a parsed file establishes exclusive policy. Missing or malformed
+/// files take no control, while a refusal leaves the policy unknown.
+fn managed_mcp_config(dir: &Path) -> Result<bool, SettingsFileRefusal> {
+    match managed_mcp_bytes(dir) {
+        Ok(bytes) => Ok(super::parse_json(&bytes).is_some()),
+        Err(None) => Ok(false),
+        Err(Some(refusal)) => Err(refusal),
+    }
+}
+
+/// Strict context probes must rule out exclusive policy before starting.
 pub(super) fn has_managed_mcp_config(dir: &Path) -> bool {
-    load_json(&dir.join("managed-mcp.json")).is_some()
+    managed_mcp_config(dir).unwrap_or(true)
 }
 
 /// One `allowedMcpServers` / `deniedMcpServers` entry.
@@ -84,10 +106,11 @@ pub(super) fn apply_claude_policy(
     servers: &mut [ConfiguredServer],
     user_settings: &[Value],
     managed_dir: Option<&Path>,
+    reads: &ProjectReads,
 ) {
-    let policy = ClaudeMcpPolicy::read(user_settings, managed_dir);
+    let policy = ClaudeMcpPolicy::read(user_settings, managed_dir, reads);
     for server in servers.iter_mut() {
-        if policy.blocks(server) {
+        if policy.blocks(server, reads) {
             server.disabled = true;
         }
     }
@@ -235,7 +258,7 @@ fn plugin_only(value: Option<&Value>) -> bool {
 }
 
 impl ClaudeMcpPolicy {
-    fn read(user: &[Value], managed_dir: Option<&Path>) -> Self {
+    fn read(user: &[Value], managed_dir: Option<&Path>, reads: &ProjectReads) -> Self {
         let empty = Value::Object(Default::default());
         let Some(managed) = managed_dir.map_or(Some(empty), managed_settings) else {
             return Self {
@@ -244,7 +267,12 @@ impl ClaudeMcpPolicy {
             };
         };
         let mut policy = Self {
-            block_all: managed_dir.is_some_and(has_managed_mcp_config),
+            block_all: managed_dir.is_some_and(|dir| {
+                managed_mcp_config(dir).unwrap_or_else(|refusal| {
+                    reads.managed_policy_refused(refusal);
+                    false
+                })
+            }),
             plugin_only: plugin_only(managed.get("strictPluginOnlyCustomization")),
             project_disabled: get_disabled_servers(&managed),
             managed_env: managed
@@ -281,7 +309,7 @@ impl ClaudeMcpPolicy {
         policy
     }
 
-    fn blocks(&self, server: &ConfiguredServer) -> bool {
+    fn blocks(&self, server: &ConfiguredServer, reads: &ProjectReads) -> bool {
         let plugin = matches!(server.source, ServerSource::Plugin { .. });
         if self.block_all || (self.plugin_only && !plugin) {
             return true;
@@ -306,12 +334,19 @@ impl ClaudeMcpPolicy {
         if rejected(&self.project_disabled) {
             return true;
         }
-        for settings in project
-            .map(|dir| claude_project_settings(dir))
+        for path in project
+            .map(|dir| claude_settings_paths(dir))
             .unwrap_or_default()
-            .iter()
-            .filter_map(|path| load_json(path))
         {
+            // A project settings file that is present but cannot be read (not
+            // a regular file, oversized or an I/O error) may hold a veto: the
+            // server is not started. An empty or malformed one is skipped, as
+            // Claude Code skips it; a `.claude` that is a file holds none.
+            let settings = match reads.settings(&path) {
+                ClaudeSettingsDocument::Parsed(settings) => settings,
+                ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
+                ClaudeSettingsDocument::Failed => return true,
+            };
             let denied = rules(&settings, "deniedMcpServers").unwrap_or_default();
             if rejected(&get_disabled_servers(&settings)) || denies(&denied) {
                 return true;
@@ -512,3 +547,6 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
     p[pi..].iter().all(|c| *c == '*')
 }
+
+#[cfg(test)]
+mod tests;

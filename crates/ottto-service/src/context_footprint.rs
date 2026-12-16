@@ -53,7 +53,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -1324,6 +1324,74 @@ pub(crate) enum GitOutputError {
     TimedOut,
 }
 
+/// Build the daemon's rev-parse, cached ls-files and worktree list probes. Review any new
+/// command separately. For example, status and diff can invoke workspace
+/// filters that these settings do not disable.
+///
+/// Git 2.45+ honors `GIT_NO_LAZY_FETCH`. Older Git may start a fetch child
+/// that inherits `GIT_ALLOW_PROTOCOL`. This random allowlist overrides even
+/// repository-specific `protocol.<name>.allow` settings. Clear the bundle URI,
+/// credential helpers and askpass, and disable prompts, hooks and fsmonitor.
+/// Use an empty `core.fsmonitor` because Git 2.35 and older treat `false`
+/// as a hook command.
+fn git_command(
+    dir: &Path,
+    args: &[&str],
+    env_names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Command, GitOutputError> {
+    static PROTOCOL: OnceLock<Option<String>> = OnceLock::new();
+    let protocol = PROTOCOL
+        .get_or_init(|| {
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).ok()?;
+            Some(crate::hex::encode(&nonce))
+        })
+        .as_deref()
+        .ok_or(GitOutputError::Failed)?;
+    let mut command = Command::new("git");
+    for config in GIT_SAFE_CONFIG {
+        command.args(["-c", config]);
+    }
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_ALLOW_PROTOCOL", protocol)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "");
+    for name in GIT_CONFIG_ENV {
+        command.env_remove(name);
+    }
+    for name in env_names {
+        let text = name.to_string_lossy();
+        if text.starts_with("GIT_CONFIG_KEY_") || text.starts_with("GIT_CONFIG_VALUE_") {
+            command.env_remove(&name);
+        }
+    }
+    Ok(command)
+}
+
+/// Command-line config for every daemon git process. It outranks repository
+/// config and reaches git's own child processes.
+const GIT_SAFE_CONFIG: [&str; 5] = [
+    "core.fsmonitor=",
+    "core.hooksPath=/dev/null",
+    "protocol.allow=never",
+    "credential.helper=",
+    "fetch.bundleURI=",
+];
+
+/// Environment variables through which git takes config from its caller.
+const GIT_CONFIG_ENV: [&str; 6] = [
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
 /// Successful git stdout, read while git runs so output over the pipe buffer
 /// cannot stall it. Reading stops past `max_bytes` (git then gets SIGPIPE).
 /// On timeout the child is killed and reaped; a reader still held open by a
@@ -1333,15 +1401,31 @@ pub(crate) fn git_stdout_capped(
     args: &[&str],
     max_bytes: usize,
 ) -> Result<Vec<u8>, GitOutputError> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
-    read_git_command(command, max_bytes)
+    git_stdout_capped_until(dir, args, max_bytes, Instant::now() + GIT_COMMAND_TIMEOUT)
 }
 
-fn read_git_command(mut command: Command, max_bytes: usize) -> Result<Vec<u8>, GitOutputError> {
+/// [`git_stdout_capped`] within a caller's `deadline`; nothing is started
+/// once it has passed.
+pub(crate) fn git_stdout_capped_until(
+    dir: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, GitOutputError> {
+    let command = git_command(dir, args, std::env::vars_os().map(|(name, _)| name))?;
+    read_git_command(command, max_bytes, deadline)
+}
+
+fn read_git_command(
+    mut command: Command,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, GitOutputError> {
+    if Instant::now() >= deadline {
+        return Err(GitOutputError::TimedOut);
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| GitOutputError::Failed)?;
-    let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
     fn stop(
         mut child: std::process::Child,
         error: GitOutputError,

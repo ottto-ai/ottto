@@ -1,14 +1,15 @@
 //! Claude Code runtime defaults read from the settings file chain.
 
+pub(crate) use ottto_core::bounded_file::{
+    Owner as SettingsFileOwner, Refusal as SettingsFileRefusal,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 /// Defensive size ceiling for a Claude Code settings file. Real settings files
 /// are a few KiB; anything larger is not a config file we should be parsing.
-const MAX_CLAUDE_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_CLAUDE_SETTINGS_FILE_BYTES: usize = 1024 * 1024;
 
 /// Smallest auto-compact window Claude Code accepts: a smaller or non-integer
 /// setting is ignored as if unset, a smaller env value is raised to it.
@@ -434,47 +435,54 @@ pub(crate) fn claude_settings_chain(
 fn load_claude_settings_document(path: &Path) -> Option<Value> {
     match read_claude_settings_document(path) {
         ClaudeSettingsDocument::Parsed(document) => Some(document),
-        ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Failed => None,
+        ClaudeSettingsDocument::Missing
+        | ClaudeSettingsDocument::Failed
+        | ClaudeSettingsDocument::Malformed => None,
     }
 }
 
-/// One Claude Code settings file: absent, present but not usable (unreadable,
-/// not a regular file, oversized or malformed), or parsed. No `Debug`: the
+/// One Claude Code settings file: absent, present but not readable (not a
+/// regular file, oversized, or an I/O error), read but not valid JSON (empty,
+/// not UTF-8 or malformed), or parsed. No `Debug` because the
 /// parsed document holds every setting, `env` included.
 pub(crate) enum ClaudeSettingsDocument {
     Missing,
     Failed,
+    Malformed,
     Parsed(Value),
 }
 
-/// Read line-by-line to satisfy the streaming guard (no whole-file reads in this
-/// module); settings files are small, so the accumulated string is fine.
+/// Parse one of the user's own bounded settings files (see
+/// [`read_bounded_settings_file`]).
 pub(crate) fn read_claude_settings_document(path: &Path) -> ClaudeSettingsDocument {
-    let opened = fs::metadata(path).and_then(|metadata| {
-        if !metadata.is_file() || metadata.len() > MAX_CLAUDE_SETTINGS_FILE_BYTES {
-            return Err(std::io::Error::other("not a bounded settings file"));
-        }
-        File::open(path)
-    });
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ClaudeSettingsDocument::Missing
-        }
-        Err(_) => return ClaudeSettingsDocument::Failed,
-    };
-    let mut raw = String::new();
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            return ClaudeSettingsDocument::Failed;
-        };
-        raw.push_str(line.as_str());
-        raw.push('\n');
+    match read_bounded_settings_file(path, SettingsFileOwner::User) {
+        Ok(bytes) => parse_claude_settings_bytes(&bytes),
+        Err(None) => ClaudeSettingsDocument::Missing,
+        Err(Some(_)) => ClaudeSettingsDocument::Failed,
     }
-    match serde_json::from_str::<Value>(&raw) {
+}
+
+/// `Parsed`, or `Malformed` for bytes that are not a JSON document.
+pub(crate) fn parse_claude_settings_bytes(bytes: &[u8]) -> ClaudeSettingsDocument {
+    match serde_json::from_slice::<Value>(bytes) {
         Ok(document) => ClaudeSettingsDocument::Parsed(document),
-        Err(_) => ClaudeSettingsDocument::Failed,
+        Err(_) => ClaudeSettingsDocument::Malformed,
     }
+}
+
+/// The bytes of a settings-sized regular file, read into one buffer on the
+/// workers of the path's `owner`. `Err(None)` when absent; otherwise `Err`
+/// carries why it was refused.
+pub(crate) fn read_bounded_settings_file(
+    path: &Path,
+    owner: SettingsFileOwner,
+) -> Result<Vec<u8>, Option<SettingsFileRefusal>> {
+    ottto_core::bounded_file::read(path, MAX_CLAUDE_SETTINGS_FILE_BYTES, owner).map_err(|refusal| {
+        match refusal {
+            SettingsFileRefusal::Missing => None,
+            refusal => Some(refusal),
+        }
+    })
 }
 
 fn apply_claude_settings_scope(

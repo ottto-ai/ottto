@@ -496,7 +496,8 @@ the read's telemetry. `--strict-mcp-config` keeps MCP servers from starting in
 every read but one per pass: the read of the most recently used workspace you
 trusted (below). On a machine with a readable, valid `managed-mcp.json`,
 [Claude Code rejects strict MCP at startup](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
-Ottto skips those reads. The one trusted MCP sample can still run, so a pass
+Ottto skips those reads, including when it cannot check the file within its
+1 MiB and two-second limits. The one trusted MCP sample can still run, so a pass
 with no trusted workspaces collects no context data on that machine.
 Print mode skips Claude Code's folder-trust prompt, so the daemon
 follows the answer you gave in Claude Code itself: once per pass it reads

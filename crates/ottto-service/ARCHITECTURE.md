@@ -439,6 +439,33 @@ permit check and the POST hold one dispatch lock that every local stop waits
 on; logout, forget and account change hold permits off until the new
 credentials are in.
 
+MCP project settings and plugin declarations have a 1 MiB raw input limit.
+An MCP server's selected Claude account file has a separate 16 MiB limit.
+These reads check the resolved target before opening and the descriptor before
+reading. Paths a workspace supplies and the user's own settings (home and
+managed) each have two workers, so stalled workspace reads cannot block the
+user's defaults. Each read has one two-second deadline, which includes any
+wait for a worker. A stalled read keeps its slot; a timeout, or a pool whose
+workers all hold stalled reads, refuses the read. The harvest logs refusals
+by reason without paths or config contents.
+
+One harvest reads each project config path once. Approval, cross-project
+vetoes, managed policy and loading mode share that outcome. A refused
+project settings file, or an MCP file whose read timed out, found no worker
+or failed, leaves the harvest's config unknown, even when no server was
+found: the harvest starts no server and preserves its last published
+inventory. A refused settings file also never approves that project's
+`.mcp.json` servers. A refused loading-only override yields an unknown mode.
+I/O errors resolving a Codex plugin's declared MCP file defer publication.
+Missing files and files outside the plugin root declare nothing.
+
+The daemon builds its `rev-parse`, cached `ls-files` and `worktree list` probes with
+`context_footprint::git_command`. It disables hooks, fsmonitor, credential
+helpers, prompts and lazy fetching where supported. A random protocol
+allowlist restricts transports even when Git starts a lazy fetch child.
+Review new commands separately. For example, `status` and `diff` can run
+repository-defined filters that the helper leaves in place.
+
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
@@ -1048,7 +1075,8 @@ folder taken from transcripts only when the user trusted it in Claude Code. Once
 `/context` footprint read (`context_footprint::folder_trust`) reads `projects` from
 `~/.claude.json` and from each registered Claude config slot's `.claude.json`
 (`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
-64 MiB; a file counts only when it and its folder are the user's and not group- or
+64 MiB on the user read pool with its two-second deadline. A file counts only when it
+and its folder are the user's and not group- or
 world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
 resolves into must pass too). On macOS the daemon refuses access grants in extended
 ACLs on the opened file and required containing folders. It accepts deny-only ACLs.
@@ -1068,7 +1096,9 @@ and verified ancestor handles. The child starts in the checked workspace by `fch
 folder while their directory identities still match. The upload keeps the original workspace
 hash. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Claude Code
 rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon skips strict reads
-in that case and counts them in `managed_mcp_blocked`. Any other
+in that case and counts them in `managed_mcp_blocked`. A refused read of that file
+(including over 1 MiB) also blocks strict reads and MCP inventory probes. It
+leaves the inventory config unknown, preserving the last upload and cache. Any other
 workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
 (`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
 a directory, not this user's, not empty, or on macOS when its extended ACL grants access

@@ -637,16 +637,19 @@ impl<'a> Accounts<'a> {
 /// settings reader, else its default.
 fn claude_settings_window(settings: &Path) -> HostAppAutoCompactV1 {
     use crate::snapshots::{
-        load_claude_settings_defaults, read_claude_settings_document, ClaudeConfigDefaultsOutcome,
-        ClaudeSettingsDocument, ClaudeSettingsScope,
+        claude_settings_defaults_from_documents, read_claude_settings_document,
+        ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument,
     };
     use HostAppAutoCompactSourceV1 as Source;
     let window = |source, tokens| HostAppAutoCompactV1 { source, tokens };
-    let scope = ClaudeSettingsScope {
-        label: "claude_code.settings",
-        path: settings,
+    let document = match read_claude_settings_document(settings) {
+        ClaudeSettingsDocument::Missing => return window(Source::ClaudeDefault, None),
+        ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Malformed => {
+            return window(Source::Unknown, None);
+        }
+        ClaudeSettingsDocument::Parsed(document) => document,
     };
-    match load_claude_settings_defaults(&[scope]) {
+    match claude_settings_defaults_from_documents(&[("claude_code.settings", Some(&document))]) {
         ClaudeConfigDefaultsOutcome::Configured(defaults) => {
             if !defaults.auto_compact_tokens_by_model.is_empty() {
                 window(Source::ClaudeSettingsPerModel, defaults.auto_compact_tokens)
@@ -656,13 +659,7 @@ fn claude_settings_window(settings: &Path) -> HostAppAutoCompactV1 {
                 window(Source::ClaudeDefault, None)
             }
         }
-        // The reader does not tell a missing file from a broken one.
-        ClaudeConfigDefaultsOutcome::Unreadable => match read_claude_settings_document(settings) {
-            ClaudeSettingsDocument::Missing => window(Source::ClaudeDefault, None),
-            ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Parsed(_) => {
-                window(Source::Unknown, None)
-            }
-        },
+        ClaudeConfigDefaultsOutcome::Unreadable => window(Source::Unknown, None),
     }
 }
 

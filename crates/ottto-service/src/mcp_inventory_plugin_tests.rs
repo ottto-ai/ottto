@@ -28,7 +28,7 @@ fn claude_plugin_servers_need_install_and_enablement() {
         json!({"enabledPlugins": {"ask@m": true, "off@m": false, "cached@m": true}}),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
 
     assert_eq!(
         servers.len(),
@@ -91,10 +91,11 @@ enabled = true
     )
     .expect("write config.toml");
 
-    let servers: BTreeMap<String, ConfiguredServer> = discover_codex(&home)
-        .into_iter()
-        .map(|server| (server.name.clone(), server))
-        .collect();
+    let servers: BTreeMap<String, ConfiguredServer> =
+        discover_codex(&home, &ProjectReads::default())
+            .into_iter()
+            .map(|server| (server.name.clone(), server))
+            .collect();
 
     assert_eq!(
         servers.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -112,6 +113,21 @@ enabled = true
     assert_eq!(lint["plugin"], json!("tools"));
     let shared = serde_json::to_value(unreachable_server(&servers["shared"])).unwrap();
     assert!(shared.get("plugin").is_none());
+
+    // Only the explicit server remains for a missing, escaped or looping path.
+    let unknown = || {
+        let reads = ProjectReads::default();
+        assert_eq!(discover_codex(&home, &reads).len(), 1);
+        reads.unknown()
+    };
+    let file = declared.join(".mcp.json");
+    fs::remove_file(&file).unwrap();
+    assert!(!unknown());
+    std::os::unix::fs::symlink(undeclared.join(".mcp.json"), &file).unwrap();
+    assert!(!unknown());
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(".mcp.json", &file).unwrap();
+    assert!(unknown(), "resolution failed before the bounded read");
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -181,7 +197,7 @@ fn unsafe_plugin_name_is_left_out_of_the_server_row() {
         json!({"enabledPlugins": {"a\\b@m": true}}),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
 
     assert_eq!(servers.len(), 1);
     assert!(matches!(&servers[0].source, ServerSource::Plugin { plugin, .. } if plugin == "a\\b"));
@@ -497,7 +513,7 @@ fn claude_json_project_disable_blocks_the_launch() {
         }),
     );
 
-    let servers = discover_claude_code(&home);
+    let servers = discover_claude_code(&home, &ProjectReads::default());
 
     for name in ["off", "legacy", "single", "plugin_ask_srv"] {
         let server = servers.iter().find(|server| server.name == name);

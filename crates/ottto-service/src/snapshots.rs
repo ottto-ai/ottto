@@ -1375,8 +1375,9 @@ const CODEX_SIDECAR_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 pub(crate) use sources::claude::settings_defaults::{
     claude_settings_chain, claude_settings_defaults_from_documents, load_claude_settings_defaults,
-    read_claude_settings_document, ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument,
-    ClaudeSettingsScope,
+    parse_claude_settings_bytes, read_bounded_settings_file, read_claude_settings_document,
+    ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument, ClaudeSettingsScope, SettingsFileOwner,
+    SettingsFileRefusal,
 };
 pub(crate) use sources::codex::config_defaults::parse_codex_config_defaults;
 
