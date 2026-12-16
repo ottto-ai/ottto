@@ -49,6 +49,8 @@ pub(crate) struct ExternalSchedulerInventory {
     /// Each scan gets a fresh inventory value and so a fresh `live`.
     #[cfg(any(target_os = "macos", test))]
     live: Mutex<live_owner::LiveScan>,
+    #[cfg(any(target_os = "macos", test))]
+    listing: live_owner::JobListing,
 }
 
 #[derive(Clone)]
@@ -243,6 +245,8 @@ impl ExternalSchedulerInventory {
             definitions,
             #[cfg(any(target_os = "macos", test))]
             live: Mutex::default(),
+            #[cfg(any(target_os = "macos", test))]
+            listing: live_owner::JobListing::default(),
         }
     }
 
@@ -409,6 +413,7 @@ impl ExternalSchedulerInventory {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SchedulerScanCounts {
     pub(crate) checks: usize,
+    pub(crate) list: usize,
     pub(crate) print: usize,
     pub(crate) print_micros: u128,
     pub(crate) running: usize,
@@ -420,7 +425,7 @@ pub(crate) struct SchedulerScanCounts {
     pub(crate) matched: usize,
 }
 
-crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, print, print_micros, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
+crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, list, print, print_micros, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
 
 fn refresh_launchd_inventory(
     paths: &[PathBuf],
@@ -933,9 +938,7 @@ impl ExternalSchedulerInventory {
             source_session_id: session.source_session_id,
             transcript_path: session.transcript_path,
         };
-        // `launchctl` runs outside the lock, so a slow command never stalls
-        // another thread on this scan; what runs under it is kernel reads and
-        // small registry files. Serial scans still ask once per label.
+        // Keep both the list and any fallback prints outside the scan mutex.
         let (claude_owner, unknown) = {
             let mut live = self.live_scan();
             live.counts.checks += 1;
@@ -950,16 +953,24 @@ impl ExternalSchedulerInventory {
             };
             (claude_owner, live.unknown_labels(&candidate_labels))
         };
+        let mut list = 0;
+        let listed = self.listing.get(host, &self.definitions, &mut list);
+        let prints = if listed.is_some() { 0 } else { unknown.len() };
         let mut print_micros = 0;
         let looked_up = unknown
             .into_iter()
             .map(|label| {
-                let job = live_owner::running_job(host, &label, &mut print_micros);
+                let job = match listed {
+                    Some(jobs) => jobs.get(&label).copied(),
+                    None => live_owner::running_job(host, &label, &mut print_micros),
+                };
                 (label, job)
             })
             .collect::<Vec<_>>();
         let labels = {
             let mut live = self.live_scan();
+            live.counts.list += list;
+            live.counts.print += prints;
             live.record_jobs(looked_up);
             let labels = live.owner_labels(host, &query, &candidate_labels, claude_owner);
             live.counts.print_micros += print_micros;
@@ -1483,7 +1494,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ExternalSchedulerInventory; definitions, #[cfg(any(target_os = "macos", test))] live);
+crate::heap_layout_bound::fields!(ExternalSchedulerInventory; definitions, #[cfg(any(target_os = "macos", test))] live, #[cfg(any(target_os = "macos", test))] listing);
 
 crate::heap_layout_bound::fields!(ExternalSchedulerDefinition; scheduler_kind, opaque_id, launchd_label, provider_source, prompt_signature, repository_hash, schedule);
 

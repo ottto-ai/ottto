@@ -355,8 +355,14 @@ LaunchAgent plists on inventory use, and checks for in-place edits and crontab
 changes at the daily refresh. Raw
 plist, crontab, wrapper-script, command, and path content stays local. Only
 for a recently written session that already matches a plausible scheduler
-definition, a bounded `launchctl print` lookup runs at most once per candidate
-job per scan. The reader signals completion on command exit. For Claude Code,
+definition, the daemon runs one bounded `launchctl list` per scan on demand.
+The list contains job labels, PIDs and exit statuses. The daemon checks that
+the list includes its own GUI agent and keeps only running inventory jobs and
+their process starts for that scan. A failed, timed-out, malformed or truncated
+list (over 128 KiB or ending mid-row) leaves all labels unknown. The daemon
+then uses bounded `launchctl print` lookups for candidate labels and reuses
+their answers within the scan. The reader signals completion on command exit.
+Local census counts include list attempts and fallback prints. For Claude Code,
 the daemon first checks its running-session
 registration files (`sessions/<pid>.json`: pid, session id, process start)
 for a unique claim whose pid still runs with the recorded start. For a running
