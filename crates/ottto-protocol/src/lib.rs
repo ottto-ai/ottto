@@ -1271,8 +1271,10 @@ pub struct AgentRuntimeDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,
     /// Configured auto-compact window in tokens (Claude Code
-    /// `autoCompactWindow`, Codex `model_auto_compact_token_limit`). Absent:
-    /// not configured, so the app's own default applies.
+    /// `autoCompactWindow`, or its settings `env` entry
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which overrides every window; Codex
+    /// `model_auto_compact_token_limit`). Absent: not configured, so the
+    /// app's own default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_tokens: Option<u64>,
     /// Auto-compact window in effect for each model with a per-model setting
@@ -1281,7 +1283,8 @@ pub struct AgentRuntimeDefaults {
     /// window; `selector_sources` names the files. Wins over
     /// `auto_compact_tokens` for that model. A model whose window resolves to
     /// `auto` (the app's own window) is not listed, so for it
-    /// `auto_compact_tokens` is not authoritative.
+    /// `auto_compact_tokens` is not authoritative. Empty when the Claude Code
+    /// `env` window overrides them all.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_compact_tokens_by_model: BTreeMap<String, u64>,
     /// Configured auto-compact switch (Claude Code `autoCompactEnabled`).
@@ -3584,6 +3587,162 @@ pub struct ClaudeAccountsStatusV1 {
     /// renewal and expired saved slots only); older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_covers_limit_reads: Option<bool>,
+    /// Settings of desktop apps that run Claude Code with these accounts, one
+    /// entry per app found. Authenticated local control only: never uploaded,
+    /// saved, logged or put in diagnostics. Absent while the Claude source is
+    /// paused or not approved, and from older daemons; older clients ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_apps: Vec<HostAppSettingsV1>,
+}
+
+/// A desktop app that starts Claude Code sessions with its own settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppV1 {
+    T3Code,
+}
+
+/// Whether the app's settings file could be read. Only `ok` carries values.
+/// An app with no settings file has no entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppSettingsFileStateV1 {
+    Ok,
+    /// Present but not readable as JSON: permissions, a link, another
+    /// owner, a file changing during the read, comments or bad syntax.
+    Unreadable,
+}
+
+/// One desktop app's settings as they apply to this machine's Claude accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppSettingsV1 {
+    pub app: HostAppV1,
+    pub settings_file: HostAppSettingsFileStateV1,
+    /// The settings file's modification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<Rfc3339Timestamp>,
+    /// T3 Code "Background compaction" (Labs). `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_compaction: Option<bool>,
+    /// Claude providers in the app that use no account known here.
+    #[serde(default)]
+    pub unmatched_providers: u16,
+    /// Providers that use an account, ordered by `slot_id`, then by the app's
+    /// provider id. Two providers on one account stay two rows.
+    #[serde(default)]
+    pub providers: Vec<HostAppProviderV1>,
+}
+
+/// One Claude provider configured in a desktop app, under the account
+/// (`slot_id` of `default_slot`, `managed_slots` or `external_slots`) whose
+/// Claude login it uses. Display only: it never moves usage or placement.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppProviderV1 {
+    pub slot_id: String,
+    /// The display name the user gave the provider in the app, or the app's
+    /// own "Claude" when none is set. Never the app's internal provider id.
+    pub label: String,
+    /// The app's built-in Claude provider.
+    #[serde(default)]
+    pub default_provider: bool,
+    pub match_basis: HostAppMatchBasisV1,
+    /// On machine-wide in the app.
+    pub enabled: bool,
+    /// When off machine-wide: saved project settings that switch it on.
+    #[serde(default)]
+    pub enabled_in_projects: u16,
+    pub auto_compact_after: HostAppAutoCompactV1,
+    pub compact_idle_threads: HostAppIdleCompactionV1,
+}
+
+/// Lengths and kinds only: the label is text the user typed.
+impl std::fmt::Debug for HostAppProviderV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostAppProviderV1")
+            .field("slot_id_len", &self.slot_id.len())
+            .field("label_len", &self.label.len())
+            .field("default_provider", &self.default_provider)
+            .field("match_basis", &self.match_basis)
+            .field("enabled", &self.enabled)
+            .field("enabled_in_projects", &self.enabled_in_projects)
+            .field("auto_compact_after", &self.auto_compact_after.source)
+            .field("compact_idle_threads", &self.compact_idle_threads)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppMatchBasisV1 {
+    /// The provider names a Claude folder whose login is this account's.
+    ConfiguredFolder,
+    /// The provider names no folder, so Claude Code's default login is
+    /// assumed; the app's own environment could name another.
+    DefaultFolderUnconfirmed,
+}
+
+/// T3 Code "Auto-compact after": where the window comes from, and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppAutoCompactV1 {
+    pub source: HostAppAutoCompactSourceV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+/// `app` is set in the app. Every other source means not set there: Claude
+/// Code then uses the account folder's own `settings.json`, else its default.
+/// Only that file is read: project or managed Claude settings, the app's
+/// launch arguments and environment are not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppAutoCompactSourceV1 {
+    /// Set in the app, in `tokens`.
+    App,
+    /// Set in the app to a value the app rejects.
+    AppInvalid,
+    /// Not set in the app; `autoCompactWindow` in the account folder's
+    /// `settings.json`, in `tokens`.
+    ClaudeSettings,
+    /// Not set in the app; that file sets windows for some models, so the
+    /// window varies by model. `tokens` is its window for other models, if any.
+    ClaudeSettingsPerModel,
+    /// Not set in the app or that file: Claude Code's own default.
+    ClaudeDefault,
+    /// Not set in the app; that file could not be read.
+    Unknown,
+}
+
+/// T3 Code "Compact idle threads".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppIdleCompactionV1 {
+    pub mode: HostAppIdleCompactionModeV1,
+    /// `instance`: set on the provider. Otherwise the provider is on
+    /// "Use default".
+    pub source: HostAppIdleCompactionSourceV1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppIdleCompactionModeV1 {
+    /// "When you return"
+    OnReturn,
+    /// "Before the cache expires (beta)"
+    BeforeCacheExpires,
+    /// "Never"
+    Off,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppIdleCompactionSourceV1 {
+    /// Set on this provider.
+    Instance,
+    /// "Use default": the app-wide setting (Providers > Advanced).
+    Global,
+    /// "Use default" with nothing set app-wide: the app's own default.
+    Default,
 }
 
 /// Provider-owned Codex sign-in observation for one daemon-created home. The
@@ -4712,7 +4871,8 @@ fn safe_status_display_text(value: Option<String>, max_chars: usize) -> Option<S
     })
 }
 
-fn is_safe_backend_text(value: &str) -> bool {
+/// Whether a short label (such as a model id) may be uploaded: no email, path, URL or credential.
+pub fn is_safe_backend_text(value: &str) -> bool {
     !value.contains('@') && is_safe_backend_text_without_email_guard(value)
 }
 
@@ -6782,6 +6942,52 @@ mod tests {
         for forbidden in ["access_token", "refresh_token", "config_dir"] {
             assert!(wire.get(forbidden).is_none());
         }
+    }
+
+    /// [behaviour] `host_apps` is additive: an older daemon's status decodes
+    /// with none, a status without any omits the key, and an entry keeps its
+    /// snake_case wire names.
+    #[test]
+    fn claude_accounts_status_host_apps_are_additive() {
+        let old = serde_json::json!({
+            "schema_version": 1,
+            "consent": "granted",
+            "setup_operation": {"state": "idle"},
+            "default_slot": {
+                "slot_id": "default",
+                "ownership": "external",
+                "service_name": "Claude Code-credentials"
+            },
+            "capacity": {"max_slots": 8, "used_slots": 1, "remaining_slots": 7}
+        });
+        let mut status: ClaudeAccountsStatusV1 =
+            serde_json::from_value(old).expect("older daemon status");
+        assert!(status.host_apps.is_empty());
+        let wire = serde_json::to_value(&status).expect("status json");
+        assert!(wire.get("host_apps").is_none());
+
+        let entry = serde_json::json!({
+            "app": "t3_code",
+            "settings_file": "ok",
+            "observed_at": "2026-12-15T18:00:00Z",
+            "background_compaction": false,
+            "unmatched_providers": 1,
+            "providers": [{
+                "slot_id": "default",
+                "label": "Claude Work",
+                "default_provider": false,
+                "match_basis": "configured_folder",
+                "enabled": false,
+                "enabled_in_projects": 2,
+                "auto_compact_after": {"source": "claude_settings", "tokens": 400000},
+                "compact_idle_threads": {"mode": "before_cache_expires", "source": "global"}
+            }]
+        });
+        status.host_apps = vec![serde_json::from_value(entry.clone()).expect("entry")];
+        let wire = serde_json::to_value(&status).expect("status json");
+        assert_eq!(wire["host_apps"], serde_json::json!([entry]));
+        let debug = format!("{:?}", status.host_apps);
+        assert!(!debug.contains("Claude Work"), "{debug}");
     }
 
     #[test]

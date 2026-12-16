@@ -49,6 +49,11 @@ pub(super) fn claude_managed_dir() -> Option<PathBuf> {
     }
 }
 
+/// A readable managed MCP file gives Claude Code exclusive MCP policy.
+pub(super) fn has_managed_mcp_config(dir: &Path) -> bool {
+    load_json(&dir.join("managed-mcp.json")).is_some()
+}
+
 /// One `allowedMcpServers` / `deniedMcpServers` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Rule {
@@ -239,8 +244,7 @@ impl ClaudeMcpPolicy {
             };
         };
         let mut policy = Self {
-            block_all: managed_dir
-                .is_some_and(|dir| load_json(&dir.join("managed-mcp.json")).is_some()),
+            block_all: managed_dir.is_some_and(has_managed_mcp_config),
             plugin_only: plugin_only(managed.get("strictPluginOnlyCustomization")),
             project_disabled: get_disabled_servers(&managed),
             managed_env: managed
