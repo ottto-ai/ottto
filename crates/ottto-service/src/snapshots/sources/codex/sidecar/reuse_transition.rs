@@ -169,6 +169,21 @@ fn sidecar_transition(dispatch: bool, conductor: bool) {
             &emitted(&cold_index, &cold_scan),
         );
         for id in [MAIN, OTHER, SIDE, GAP] {
+            let [baseline, marked] = [&scan, &cold_scan].map(|route| {
+                let item = route
+                    .snapshots
+                    .iter()
+                    .find(|item| item.source_session_id == id)
+                    .unwrap();
+                let source = SnapshotSource::Codex;
+                let mut components = snapshot_semantic_component_hashes(source, item);
+                let content = snapshot_content_hash(source, id, &components);
+                if id == OTHER {
+                    components.remove("attribution").unwrap();
+                }
+                (components, content, snapshot_upload_body_witness(item))
+            });
+            assert_eq!(baseline, marked, "{id} content and witness");
             let before = &control.accepted_identity_buckets.as_ref().unwrap()[id]["stored_body"];
             let after = &cold.accepted_identity_buckets.as_ref().unwrap()[id]["stored_body"];
             assert!(before["model_usage"].is_array());

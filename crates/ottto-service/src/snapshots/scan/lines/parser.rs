@@ -615,7 +615,7 @@ impl OwnedJsonlParser {
                 "opened snapshot candidate changed while it was parsed"
             ));
         }
-        scan::host_dispatch::conductor::validated(dispatch_read);
+        scan::host_dispatch::conductor::validated(dispatch_read, &accumulator);
         let _plain_reader = if reader.is_compressed() {
             reader.close();
             None

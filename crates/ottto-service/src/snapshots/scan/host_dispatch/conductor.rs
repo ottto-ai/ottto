@@ -113,8 +113,9 @@ fn ticket() -> u64 {
     READ.get()
 }
 
-pub(in crate::snapshots) fn validated(ticket: u64) {
-    if ticket != 0 {
+pub(in crate::snapshots) fn validated(ticket: u64, acc: &SnapshotAccumulator) {
+    // The last owned line may contradict the caller seen at the tool result.
+    if ticket != 0 && !acc.claude_owned_session_id_conflicted {
         active(|page| {
             let mut slot = page.cache.conductor.lock().ok()?;
             let links = slot.as_mut()?;

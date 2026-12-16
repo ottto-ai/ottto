@@ -109,10 +109,9 @@ fn deliver(cache: &Arc<SharedCache>, (request, result): (Value, Value)) {
     for row in [request, result] {
         let _page = page(cache);
         let mut read = 0;
-        reading(&mut read, || {
-            apply_claude_code_line(&row, &mut native(ClaudeCode))
-        });
-        validated(read);
+        let mut acc = native(ClaudeCode);
+        reading(&mut read, || apply_claude_code_line(&row, &mut acc));
+        validated(read, &acc);
     }
 }
 
@@ -261,7 +260,7 @@ fn codex_target(id: &str, opening: &str, at: &str) -> SnapshotAccumulator {
             );
         }
     });
-    validated(read);
+    validated(read, &acc);
     acc
 }
 
@@ -378,14 +377,22 @@ fn only_revalidated_reads_can_supply_sender_evidence() {
     let _page = page(&cache);
     let child = child(json!("sdk-ts"), MARKER, AFTER);
     let (request, result) = pair("CreateSession", "pending", "claude", "start");
-    let mut read = 0;
-    reading(&mut read, || {
+    for conflict in [true, false] {
+        let mut read = 0;
         let mut acc = native(ClaudeCode);
-        apply_claude_code_line(&request, &mut acc);
-        apply_claude_code_line(&result, &mut acc);
-    });
-    assert!(claude_member(&child).get("opening_sender").is_none());
-    validated(read);
+        reading(&mut read, || {
+            apply_claude_code_line(&request, &mut acc);
+            apply_claude_code_line(&result, &mut acc);
+            if conflict {
+                apply_claude_code_line(&json!({"sessionId":"another"}), &mut acc);
+            }
+        });
+        assert!(claude_member(&child).get("opening_sender").is_none());
+        validated(read, &acc);
+        if conflict {
+            assert!(claude_member(&child).get("opening_sender").is_none());
+        }
+    }
     assert_eq!(claude_member(&child)["opening_sender"], "agent");
 }
 
