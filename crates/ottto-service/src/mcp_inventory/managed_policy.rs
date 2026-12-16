@@ -29,7 +29,9 @@
 //! it never enables a server. Nothing here is logged.
 
 use super::project_config::ProjectReads;
-use super::{claude_settings_paths, get_disabled_servers, ConfiguredServer, ServerSource, Transport};
+use super::{
+    claude_settings_paths, get_disabled_servers, ConfiguredServer, ServerSource, Transport,
+};
 use crate::snapshots::{read_claude_settings_document, ClaudeSettingsDocument};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
