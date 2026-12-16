@@ -1,7 +1,8 @@
 //! Claude Code's connection notices share rows with tools and instructions.
 
+use super::super::ClaudeRequestKey;
 use super::{add_to, catalog_active, local_name, sum, units, McpRoster, MAX_ROWS};
-use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, Refuse, Shape};
+use crate::durable_tail_codec::{Corrupt, Dec, Durable, Enc, GrownArray, Refuse, Shape};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -75,6 +76,7 @@ impl McpRoster {
             return;
         }
         if opening {
+            self.notice_blobs = [None; 2];
             for row in &mut self.rows.rows {
                 if row.metrics.notice.state == Some(State::Pending)
                     || (row.metrics.notice.state == Some(State::NeedsAuth)
@@ -140,11 +142,15 @@ impl McpRoster {
 
     /// Replace a single listing's estimate only for an unambiguous, complete
     /// rendered block. No name is ever taken from the blob to create a row.
-    pub(in crate::snapshots::session_start) fn measure_notice(&mut self, text: &str) {
+    pub(in crate::snapshots::session_start) fn measure_notice(
+        &mut self,
+        key: ClaudeRequestKey,
+        text: &str,
+    ) {
         if self.rows.rows.is_empty() || !text.contains("The following MCP servers") {
             return;
         }
-        for (state, header, _) in TEMPLATES {
+        for (slot, (state, header, _)) in TEMPLATES.into_iter().enumerate() {
             let Some((_, rest)) = text.split_once(header) else {
                 continue;
             };
@@ -157,29 +163,48 @@ impl McpRoster {
             if !paragraph.ends_with('.') {
                 continue;
             }
-            let mut indices = [0; MAX_ROWS];
-            let mut count = 0;
-            for name in names.lines() {
-                let Some(index) =
-                    self.rows.rows.iter().position(|row| {
-                        row.name == name && row.metrics.notice.state == Some(state)
-                    })
-                else {
-                    count = 0;
-                    break;
-                };
-                if count == MAX_ROWS || indices[..count].contains(&index) {
-                    count = 0;
-                    break;
-                }
-                indices[count] = index;
-                count += 1;
+            let expected = self
+                .rows
+                .rows
+                .iter()
+                .filter(|row| row.metrics.notice.state == Some(state))
+                .map(|row| row.name.as_str());
+            if !names.is_empty() && names.lines().eq(expected) {
+                self.notice_blobs[slot] =
+                    Some((key, units(header) + units(names) + units(paragraph) + 3));
             }
-            let total = units(header) + units(names) + units(paragraph) + 3;
-            for (position, &index) in indices[..count].iter().enumerate() {
-                let notice = &mut self.rows.rows[index].metrics.notice;
-                if notice.notice_count == Some(1) && notice.notice_chars_estimated.is_some() {
-                    notice.notice_chars = Some(share(total, count as u64, position));
+        }
+    }
+
+    /// A rendered candidate may belong to an abandoned request. Only a
+    /// matching entry in the proven request tail can replace the estimate.
+    pub(in crate::snapshots::session_start) fn select_notices(&mut self, tail: &[Value]) {
+        for ((state, _, _), candidate) in TEMPLATES.into_iter().zip(self.notice_blobs) {
+            let Some((key, total)) = candidate else {
+                continue;
+            };
+            if !tail
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|hash| ClaudeRequestKey::blob(hash) == key)
+            {
+                continue;
+            }
+            let count = self
+                .rows
+                .rows
+                .iter()
+                .filter(|row| row.metrics.notice.state == Some(state))
+                .count() as u64;
+            let matching = self
+                .rows
+                .rows
+                .iter_mut()
+                .map(|row| &mut row.metrics.notice)
+                .filter(|notice| notice.state == Some(state));
+            for (position, notice) in matching.enumerate() {
+                if notice.notice_count == Some(1) {
+                    notice.notice_chars = Some(share(total, count, position));
                     notice.notice_chars_estimated = None;
                 }
             }
@@ -190,7 +215,7 @@ impl McpRoster {
         for row in &self.rows.rows {
             row.metrics.notice.put(e)?;
         }
-        Ok(())
+        self.notice_blobs.put_grown(e)
     }
 
     pub(super) fn take_notices(d: &mut Dec<'_>) -> Result<Self, Corrupt> {
@@ -198,6 +223,7 @@ impl McpRoster {
         for row in &mut roster.rows.rows {
             row.metrics.notice = Notice::take(d)?;
         }
+        roster.notice_blobs = GrownArray::take_grown(d, || None)?;
         if !roster.has_notices() {
             return Err(Corrupt);
         }

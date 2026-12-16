@@ -270,11 +270,14 @@ pub(super) struct McpRoster {
     full_tokens_proven: bool,
     /// Discarded after all fact pages have loaded and the opening is known.
     pending_full_tokens_binding: Option<[u8; 32]>,
+    // Rendered connecting and authentication blocks awaiting request 1.
+    notice_blobs: [Option<(super::ClaudeRequestKey, u64)>; 2],
 }
 
 impl PartialEq for McpRoster {
     fn eq(&self, other: &Self) -> bool {
         (&self.rows, &self.hashes, &self.staged) == (&other.rows, &other.hashes, &other.staged)
+            && self.notice_blobs == other.notice_blobs
             && (self.names_saturated, self.world_tools)
                 == (other.names_saturated, other.world_tools)
     }
@@ -305,7 +308,7 @@ struct StagedName {
 }
 
 crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, plugin, origin, metrics);
-crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven, pending_full_tokens_binding);
+crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven, pending_full_tokens_binding, notice_blobs);
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
@@ -761,6 +764,9 @@ impl McpRoster {
     }
 
     pub(super) fn finish_shape(&mut self, measured: bool) {
+        if self.notice_blobs.iter().any(Option::is_some) {
+            self.notice_blobs = [None; 2];
+        }
         let Some(staged) = self.staged.take() else {
             return;
         };
@@ -1440,6 +1446,7 @@ impl Durable for McpRoster {
             opening_tools: None,
             full_tokens_proven: false,
             pending_full_tokens_binding: None,
+            notice_blobs: [None; 2],
         };
         roster.stored = roster.digest();
         Ok(roster)

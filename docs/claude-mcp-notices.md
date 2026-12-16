@@ -13,7 +13,7 @@ A notice alone can produce a row.
 | `state` | string | `needs_auth`, `pending` or `failed` at the end of the opening, before the first response. Opening tools resolve the state. A later sign-in contributes to `late_count` and leaves opening state intact. |
 | `notice_count` | positive unsigned 64-bit integer | Deltas listing the server for authentication or connection across the **whole session**, including after response one. A failure alone contributes no notice. |
 | `notice_chars` | unsigned 64-bit integer | Server share of authentication and connecting text in the **opening only**, summed across opening deltas. Split each block evenly in UTF-16 code units, assigning leftover units in list order. Count once when attributing existing start text. |
-| `notice_chars_estimated` | boolean | Present and true if any share uses the Claude Code 2.1.347 template. A matching rendered block replaces a single listing's estimate. |
+| `notice_chars_estimated` | boolean | Present and true if any share uses the Claude Code 2.1.347 template. A matching rendered block in the first request replaces a single listing's estimate. |
 | `plugin` | string | Middle component of `plugin:<plugin>:<server>`. |
 | `origin` | string | `claude_ai_synced` for a locally synced plugin, otherwise `installed` for an entry in the installation registry. Local presence establishes no account ownership. |
 

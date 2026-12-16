@@ -1205,21 +1205,20 @@ impl SessionStartState {
             .into_iter()
             .flatten()
         {
-            if str_at(item, "type") == Some("text")
-                && let Some(text) = str_at(item, "text")
-                && (role == "system" || text.starts_with("<system-reminder>"))
-                && let Some(roster) = &mut self.mcp_roster
-            {
-                roster.measure_notice(text);
-            }
             match (str_at(item, "type"), str_at(item, "text")) {
                 (Some("text"), Some(text)) if role == "system" => {
+                    if let Some(roster) = &mut self.mcp_roster {
+                        roster.measure_notice(key, text);
+                    }
                     split_claude_system_text(text, &mut blob)
                 }
                 (Some("text"), Some(text)) => {
                     let part = if text.starts_with(CLAUDE_INSTRUCTIONS_PREFIX) {
                         Part::Instructions
                     } else if text.starts_with("<system-reminder>") {
+                        if let Some(roster) = &mut self.mcp_roster {
+                            roster.measure_notice(key, text);
+                        }
                         Part::Other
                     } else {
                         Part::Prompt
@@ -1278,6 +1277,9 @@ impl SessionStartState {
         {
             self.parts_unmeasurable = true;
             return shape_proven;
+        }
+        if shape_proven && let Some(roster) = &mut self.mcp_roster {
+            roster.select_notices(tail);
         }
         self.parts[Part::System as usize] += system;
         self.parts[Part::Tools as usize] += tools;

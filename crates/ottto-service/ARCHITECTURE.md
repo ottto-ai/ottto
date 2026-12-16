@@ -422,7 +422,10 @@ file continues from its checkpoint and collects what was deferred.
 [Claude connection notices](../../docs/claude-mcp-notices.md) use the same
 owned lines, roster and label filter. Catalog replay ignores the notices.
 Claude roster fact kind 6 version 5 appends one tag per v1 row, with
-optional whole-session notice count and opening size varints. The local
+optional whole-session notice count and opening size varints. A trailing
+length-prefixed pair holds candidate block sizes and hashed blob keys
+until the first request selects its tail. A missing or unselected blob
+leaves the estimate in place. The local
 change digest includes this extension. Only files with notice evidence
 need v5. Its first writer is the rollback floor for those files. Older
 readers hold them until upgrade. Legacy facts still decode without replay.

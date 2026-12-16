@@ -1381,6 +1381,24 @@ fn claude_notices_share_opening_size_and_count_late_repeats() {
         json!({"type":"text",
         "text":format!("<system-reminder>\n{block}\n</system-reminder>")}),
     );
+    state.observe_claude_line(&opening_shape(vec![]), 0, None);
+    let mut state = round_trip(&state);
+    let mut abandoned = state.clone();
+    abandoned.observe_claude_line(
+        &json!({"type":"api-request","shapeHash":"opening","tail":[]}),
+        0,
+        None,
+    );
+    let unselected = finish(abandoned, true, false, true);
+    assert_eq!(
+        named(&unselected, "plugin:studio:draw")["notice_chars_estimated"],
+        true
+    );
+    state.observe_claude_line(
+        &json!({"type":"api-request","shapeHash":"opening","tail":["notice"]}),
+        0,
+        None,
+    );
     let mut state = round_trip(&state);
     attach(&mut state, 6, delta);
     let changed = state
@@ -1408,7 +1426,8 @@ fn claude_notices_share_opening_size_and_count_late_repeats() {
         named(&wire, "plugin:studio:draw"),
         &json!({
             "server":"plugin:studio:draw", "plugin":"studio", "state":"needs_auth",
-            "notice_count":2, "notice_chars":units(block).div_ceil(2), "late_count":2
+            "notice_count":2, "notice_chars":units(block).div_ceil(2), "late_count":2,
+            "full_count":0, "full_chars":0, "instructions_chars":0
         })
     );
     let second = named(&wire, "claude.ai Example (2)");
@@ -1416,7 +1435,7 @@ fn claude_notices_share_opening_size_and_count_late_repeats() {
     assert_eq!(second["late_count"], 1);
     assert_eq!(
         named(&wire, "offline"),
-        &json!({"server":"offline","state":"failed"})
+        &json!({"server":"offline","state":"failed","full_count":0,"full_chars":0,"instructions_chars":0})
     );
     let slow = named(&wire, "slow");
     assert_eq!(slow["state"], "pending");
