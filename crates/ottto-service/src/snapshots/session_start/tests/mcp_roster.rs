@@ -1489,3 +1489,73 @@ fn opening_tool_and_final_delta_resolve_pending_across_tail() {
     assert!(group.get("state").is_none() && group.get("plugin").is_none());
     assert!(!wire.to_string().contains("unsafe"));
 }
+
+/// [behaviour] The upload boundary resolves only readable server rows.
+/// Give the child a synthetic HOME without modifying other tests' environment.
+#[test]
+fn upload_resolves_only_readable_plugin_origins() {
+    use crate::snapshots::{
+        apply_upload_policy, cache_adapter_tests::cache_fixture_item, SnapshotSource,
+        SnapshotUploadPolicy,
+    };
+    const CHILD: &str = "OTTTO_MCP_ROSTER_ORIGIN_FIXTURE";
+    if std::env::var_os(CHILD).is_none() {
+        let home = crate::test_scratch::ScratchDir::new("roster-origin");
+        let plugins = home.join(".claude/plugins");
+        std::fs::create_dir_all(plugins.join("synced/account/studio")).unwrap();
+        std::fs::write(
+            plugins.join("installed_plugins.json"),
+            br#"{"plugins":{"local@market":[{}]}}"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "snapshots::session_start::mcp_roster_tests::upload_resolves_only_readable_plugin_origins"])
+            .env(CHILD, "1")
+            .env("HOME", &*home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let mut state = new_state();
+    attach(
+        &mut state,
+        0,
+        json!({"type":"deferred_tools_delta",
+        "needsAuthMcpServers":["plugin:studio:draw","plugin:local:read","plugin:studio:bad/path"]}),
+    );
+    let mut item = cache_fixture_item();
+    item.session_start = state
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .map(Box::new);
+    let mut private = item.clone();
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        std::slice::from_mut(&mut private),
+        SnapshotUploadPolicy::MOST_PRIVATE,
+    );
+    let hidden = serde_json::to_value(private.session_start).unwrap();
+    assert!(hidden.get("start_mcp_servers").is_none());
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy::default(),
+    );
+    let wire = serde_json::to_value(item.session_start).unwrap();
+    assert_eq!(
+        named(&wire, "plugin:studio:draw")["origin"],
+        "claude_ai_synced"
+    );
+    assert_eq!(named(&wire, "plugin:local:read")["origin"], "installed");
+    let group = wire["start_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["group"] == "unnamed")
+        .unwrap();
+    assert!(group.get("origin").is_none() && group.get("plugin").is_none());
+}
