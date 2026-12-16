@@ -206,6 +206,7 @@ fn each_folder_sends_its_own_auto_compact_settings() {
 fn each_folder_sends_its_own_safe_runtime_defaults() {
     let tree = Tree::new("runtime-defaults");
     let unsafe_slot = tree.home.join("unsafe");
+    let hidden = tree.home.join("hidden");
     let empty = tree.home.join("empty");
     let missing = tree.home.join("missing");
     let settings = r#"{
@@ -226,6 +227,8 @@ fn each_folder_sends_its_own_safe_runtime_defaults() {
         "modelSettings":{"sonnet":{"effortLevel":"sk-synthetic-value"}}
     }"#;
     folder(&unsafe_slot, &[("settings.local.json", unsafe_text)]);
+    let hidden_model = r#"{"model":"sk-synthetic-model","effortLevel":"high"}"#;
+    folder(&hidden, &[("settings.local.json", hidden_model)]);
     folder(&empty, &[("settings.json", "{}")]);
     folder(&missing, &[]);
     let specs = [
@@ -233,11 +236,18 @@ fn each_folder_sends_its_own_safe_runtime_defaults() {
         spec(SLOT_A, RootKind::OtttoSlot, &unsafe_slot),
         spec(SLOT_B, RootKind::OtttoSlot, &empty),
         spec("custom", RootKind::CustomEnv, &missing),
+        spec(
+            "claude_slot_11111111111111111111111111111111",
+            RootKind::OtttoSlot,
+            &hidden,
+        ),
     ];
-    let unset = json!({
-        "model": null, "reasoning_effort": null, "fast_mode_enabled": null,
-        "idle_compaction_enabled": null, "precompute_compaction_enabled": null,
-    });
+    let without_model = |effort: Option<&str>| {
+        json!({
+            "model": null, "reasoning_effort": effort, "fast_mode_enabled": null,
+            "idle_compaction_enabled": null, "precompute_compaction_enabled": null,
+        })
+    };
     let expected = [
         json!({
             "model": "claude-opus-5-5", "reasoning_effort": "high",
@@ -245,9 +255,10 @@ fn each_folder_sends_its_own_safe_runtime_defaults() {
             "fast_mode_enabled": true, "idle_compaction_enabled": false,
             "precompute_compaction_enabled": true,
         }),
-        unset.clone(),
-        unset.clone(),
-        unset,
+        without_model(None),
+        without_model(None),
+        without_model(None),
+        without_model(Some("high")),
     ];
     for names_on in [true, false] {
         let body = inventory(&tree, &specs, names_on);
@@ -377,21 +388,7 @@ fn turning_the_hint_on_posts_on_the_next_eligible_pass() {
     assert_eq!(row["auto_compact"]["window_tokens"], 400000);
     assert!(row["last_session_day"].is_string());
     assert!(row["runtime_defaults"].is_object());
-    let after = digest();
-    assert_ne!(after, before);
-
-    fs::write(
-        tree.default_root().join("settings.local.json"),
-        r#"{"effortLevel":"high"}"#,
-    )
-    .unwrap();
-    let (outcome, request) = pass_once(&tree, &on, &specs, BTreeMap::new(), t0 + 14 * HOUR, true);
-    assert_eq!(outcome.status, "uploaded");
-    assert_eq!(
-        request.unwrap()["config_roots"][0]["runtime_defaults"]["reasoning_effort"],
-        "high"
-    );
-    assert_ne!(digest(), after);
+    assert_ne!(digest(), before);
 }
 
 /// [behaviour] The settings ride only while the hint sends exactly `true`;

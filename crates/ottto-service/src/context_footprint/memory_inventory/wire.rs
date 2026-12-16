@@ -93,7 +93,8 @@ pub(super) struct AutoCompactRow {
     pub(super) source: Option<String>,
 }
 
-/// A measured folder sends nulls for unknown values and omits an empty map.
+/// A measured folder sends nulls for unset or filtered values and omits an
+/// empty map. Unset Fast is null here, while agent status reports its default (off).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(super) struct RuntimeDefaultsRow {
     pub(super) model: Option<String>,

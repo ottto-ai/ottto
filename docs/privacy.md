@@ -596,12 +596,20 @@ regardless of the Readable labels setting.
   Fast mode, idle compaction and precomputed compaction. Model ids and effort
   words must pass the same upload check as agent status. A per-model effort
   is sent only if both its model id and effort pass. Unset or filtered values
-  are reported as null, and empty maps are omitted.
+  are reported as null, and empty maps are omitted. A null `fast_mode_enabled`
+  means no Fast setting was saved. Claude Code defaults to off, which agent
+  status reports as `false` when it can read a settings file.
 - The UTC day a folder under its `projects/` last changed.
 
-If any settings file cannot be read, the folder omits both groups of settings
-but can still report the day. Apart from these, with Readable labels off it sends
-counts, hashes and the salted folder id only. Note text,
+The folder inventory reads up to 256 KiB per settings file. Agent status reads
+up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot
+be read, the folder omits both groups of settings but can still report the day.
+The inventory includes all eligible per-model efforts and up to 16 per-model
+windows per folder. If the summaries alone exceed the 1 MiB upload budget,
+the daemon skips the entire inventory upload for that pass.
+
+Apart from these details, with Readable labels off it sends counts, hashes
+and the salted folder id only. Note text,
 project folder names and memory folder paths never leave the Mac, and a value
 that looks like a path (including a `projects/<folder>` reference), a link, an
 email address (in any script) or a credential is not sent. The daemon checks
