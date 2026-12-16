@@ -356,7 +356,8 @@ changes at the daily refresh. Raw
 plist, crontab, wrapper-script, command, and path content stays local. Only
 for a recently written session that already matches a plausible scheduler
 definition, a bounded `launchctl print` lookup runs at most once per candidate
-job per scan. For Claude Code, the daemon first checks its running-session
+job per scan. The reader signals completion on command exit. For Claude Code,
+the daemon first checks its running-session
 registration files (`sessions/<pid>.json`: pid, session id, process start)
 for a unique claim whose pid still runs with the recorded start. For a running
 candidate job, the daemon checks process parents and start times. For Codex and Pi
@@ -367,7 +368,9 @@ survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
 repository. Interval jobs require a live job-PID relationship. Missing access,
 timeouts, and ambiguity prevent live attribution. A calendar job can still
-qualify through static correlation.
+qualify through static correlation. For a direct Claude print job with a
+trailing model option, the calendar check can match the exact normalized
+prompt argument without the option. This leaves the live candidate set unchanged.
 For an attributed launchd run, the daemon uploads a keyed job identifier.
 With readable labels and attribution labels enabled and server support,
 it also uploads the job's label when it fits the 96-byte ASCII token limit.
