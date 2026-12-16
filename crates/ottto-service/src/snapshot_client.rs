@@ -807,8 +807,7 @@ pub struct ActivityHintResponse {
     pub scheduled_task_inventory_contract: Option<String>,
     #[serde(default)]
     pub session_attribution_enabled: bool,
-    /// The server derives this label capability from session-title consent.
-    /// Older servers omit it, which keeps the optional labels off.
+    /// Derived from session-title consent. Labels stay off if the server omits this flag.
     #[serde(default)]
     pub session_attribution_labels_enabled: bool,
     #[serde(default, skip_serializing)]
@@ -874,8 +873,7 @@ pub struct ActivityHintResponse {
     pub mcp_tool_catalog_consent_since: Option<String>,
 }
 
-/// Decodes an activity hint and records whether `workspace_labels_enabled`
-/// was actually sent.
+/// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
 pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse> {
     let mut hint = ActivityHintResponse::deserialize(&value)
         .map_err(|error| anyhow!("parse activity hint response failed: {error}"))?;
