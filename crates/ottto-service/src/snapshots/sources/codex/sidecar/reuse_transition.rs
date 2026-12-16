@@ -21,17 +21,24 @@ pub(super) fn seed_sidecars(c: &Corpus) -> rusqlite::Connection {
 /// every route through its tier receipt.
 #[test]
 fn codex_sidecar_reuse_transition() {
-    sidecar_transition(false);
+    sidecar_transition(false, false);
 }
 
 /// [money] Exercise the same account switch, gap, tagged rows, post-ACK
 /// placement and quiet restart with observed host dispatch.
 #[test]
 fn host_dispatch_money_oracle() {
-    sidecar_transition(true);
+    sidecar_transition(true, false);
 }
 
-fn sidecar_transition(dispatch: bool) {
+/// [money] The same positive controls with Conductor, including an independent
+/// control scan with the member disabled and a real accepted identity ledger.
+#[test]
+fn conductor_money_oracle() {
+    sidecar_transition(false, true);
+}
+
+fn sidecar_transition(dispatch: bool, conductor: bool) {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -46,6 +53,18 @@ fn sidecar_transition(dispatch: bool) {
     }
     let _db = seed_sidecars(&c);
     let home = c.scratch.as_ref();
+    let root = Arc::new(home.join("conductor/workspaces"));
+    if conductor {
+        let mut opening: Value = serde_json::from_str(&header(OTHER, Some("b"))).unwrap();
+        opening["payload"]["originator"] = json!("codex_sdk_ts");
+        opening["payload"]["cwd"] = json!(root.join("repo/branch"));
+        let tools = json!({"type":"world_state","payload":{"full":true,"state":{"tools":{"mcp__conductor":"local"}}}});
+        fs::write(
+            c.path(OTHER),
+            format!("{opening}\n{tools}\n{}{}", turn(1), turn(2)),
+        )
+        .unwrap();
+    }
     let store = dispatch.then(|| {
         let mut opening: Value = serde_json::from_str(&header(OTHER, Some("b"))).unwrap();
         opening["payload"]["originator"] = json!("T3 Code");
@@ -97,6 +116,9 @@ fn sidecar_transition(dispatch: bool) {
         let map = store.as_ref().and_then(|_| cache.t3_dispatch(home));
         page_observed_with_limit(&c.roots(), index, cache, 100, &slots, |scan| {
             scan.codex_title_metadata.t3_dispatch.clone_from(&map);
+            if conductor {
+                scan.sampling.as_mut().unwrap().conductor_root = Some(root.clone());
+            }
         })
     };
     let (session, prior) = StateV2ColdSession::publish(
@@ -120,8 +142,26 @@ fn sidecar_transition(dispatch: bool) {
         crate::snapshot_sync::codex_transition_acked_route(&cold_index, &cold_scan, Mode::ColdFull);
     assert_eq!(
         cold.snapshots[OTHER].get("host_dispatch").is_some(),
-        dispatch
+        dispatch || conductor
     );
+    if conductor {
+        assert_eq!(
+            cold.snapshots[OTHER]["host_dispatch"],
+            json!({"app":"conductor","version":1})
+        );
+        let (index, scan, ..) = page_observed_with_limit(
+            &c.roots(),
+            ScanIndex::default(),
+            Arc::default(),
+            100,
+            &slots,
+            |_| {},
+        );
+        let control =
+            crate::snapshot_sync::codex_transition_acked_route(&index, &scan, Mode::ColdFull);
+        assert!(control.snapshots[OTHER].get("host_dispatch").is_none());
+        money_oracle::assert_placement_equivalent(&control, &cold);
+    }
     if dispatch {
         assert_eq!(
             cold.snapshots[OTHER]["host_dispatch"]["followup_senders"],

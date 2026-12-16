@@ -719,6 +719,9 @@ fn note_claude_capability_calls(
     accumulator: &mut SnapshotAccumulator,
 ) {
     if !string_eq_at(value, &["message", "role"], "assistant") {
+        if string_eq_at(value, &["message", "role"], "user") {
+            scan::host_dispatch::conductor::results(accumulator, value);
+        }
         return;
     }
     let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
@@ -731,6 +734,7 @@ fn note_claude_capability_calls(
         let Some(name) = string_at(block, &["name"]) else {
             continue;
         };
+        scan::host_dispatch::conductor::call(accumulator, &name, block, timestamp);
         note_claude_skill_signal(&name, block.get("input"), accumulator);
         let Some((capability_id, raw_origin)) = claude_capability_from_tool_name(&name) else {
             continue;

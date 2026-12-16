@@ -1361,3 +1361,20 @@ fn roster_with_rows_keeps_its_bytes() {
         "{sent}"
     );
 }
+
+/// [format] The host marker is identical on a cold fold, a split opening
+/// restored from its stored facts, and a refold with no further lines.
+#[test]
+fn host_marker_survives_a_split_and_refold() {
+    let marker = "mcp__conductor__GetDiffComments";
+    let mut full = new_state();
+    deferred(&mut full, 0, &[marker]);
+    let mut tail = round_trip(&full);
+    for state in [&mut full, &mut tail] {
+        deferred(state, 1, &["mcp__fixture__later"]);
+    }
+    for state in [&full, &tail, &round_trip(&tail)] {
+        assert!(state.has_tool(marker));
+        assert!(!state.has_tool("mcp__conductor__get_diff_comments"));
+    }
+}

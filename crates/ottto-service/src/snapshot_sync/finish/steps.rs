@@ -102,6 +102,12 @@ pub(super) fn fold_local_evidence(
         activity_hint,
         ..
     } = *env;
+    // The other source may have supplied a matching call since the file closed.
+    if activity_hint.session_attribution_enabled && activity_hint.host_dispatch_supported {
+        daemon
+            .transcript_cache
+            .refresh_conductor(source, &mut scan_result.snapshots);
+    }
     let scan_agent_status = reconciliation_agent_status(scan_agent_status_collection);
     // State advances only after the exact paged replay census and its upload
     // both finish. Incomplete pages persist their cursor in the destination

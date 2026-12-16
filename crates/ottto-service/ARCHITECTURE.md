@@ -494,6 +494,27 @@ makes that run's sender unknown. Missing records or deleted threads suppress
 the member. Only sender classes enter the optional attribution component.
 Size pressure drops them before identity evidence.
 
+## Conductor sender evidence
+
+The same live attribution and receiver gates enable Conductor detection.
+Claude needs a nonterminal entrypoint and a local Conductor tool in the
+stored roster. Codex needs the TypeScript SDK, the opening Conductor
+namespace and a first-header directory below the default workspaces root.
+Pi has no matching host signal. A custom Codex workspace stays unclassified.
+
+Owned Claude tool calls pair with a single successful result by caller and
+tool id. Claude targets bind by session id. Codex targets have different
+native ids, so a unique message and timestamp match is required in both
+directions within a minute. The opening can have prefixed context. Later
+messages must match exactly. Pending and confirmed calls share 64 slots,
+user items have 64 slots, and each text is at most 16 KiB. Text expires
+after ten minutes of scan time, checked on access and at scan boundaries.
+A separate 64-entry Claude binding cache holds only digests and times.
+The cache clears when support or consent is disabled. A restart, eviction,
+or late evidence can leave the sender unknown until another normal read.
+No additional file is selected. Only the app and proved sender classes
+enter the existing optional member.
+
 ## Codex sidecar facts
 
 The process-owned transcript cache retains complete Codex home facts in RAM,
