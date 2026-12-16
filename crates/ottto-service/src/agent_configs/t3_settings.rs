@@ -638,7 +638,7 @@ impl<'a> Accounts<'a> {
 fn claude_settings_window(settings: &Path) -> HostAppAutoCompactV1 {
     use crate::snapshots::{
         claude_settings_defaults_from_documents, read_claude_settings_document,
-        ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument,
+        ClaudeConfigDefaultsOutcome, ClaudeDefaultsView, ClaudeSettingsDocument,
     };
     use HostAppAutoCompactSourceV1 as Source;
     let window = |source, tokens| HostAppAutoCompactV1 { source, tokens };
@@ -649,7 +649,10 @@ fn claude_settings_window(settings: &Path) -> HostAppAutoCompactV1 {
         }
         ClaudeSettingsDocument::Parsed(document) => document,
     };
-    match claude_settings_defaults_from_documents(&[("claude_code.settings", Some(&document))]) {
+    match claude_settings_defaults_from_documents(
+        &[("claude_code.settings", Some(&document))],
+        ClaudeDefaultsView::Runtime,
+    ) {
         ClaudeConfigDefaultsOutcome::Configured(defaults) => {
             if !defaults.auto_compact_tokens_by_model.is_empty() {
                 window(Source::ClaudeSettingsPerModel, defaults.auto_compact_tokens)
