@@ -452,11 +452,18 @@ mod tests {
 
     #[test]
     fn oversized_trust_file_is_skipped() {
+        use std::io::Write;
+
+        const CAP: usize = 64 * 1024 * 1024;
         let home = crate::test_scratch::ScratchDir::new("context-trust-cap");
-        fs::File::create(home.join(".claude.json"))
-            .unwrap()
-            .set_len(TRUST_FILE_MAX_BYTES as u64 + 1)
-            .unwrap();
+        let mut file = fs::File::create(home.join(".claude.json")).unwrap();
+        let mut json = br#"{"projects":{}}"#.to_vec();
+        json.resize(CAP, b' ');
+        file.write_all(&json).unwrap();
+        drop(json);
+        assert_eq!(ClaudeFolderTrust::load(&home, &[]).files_read, 1);
+
+        file.write_all(b" ").unwrap();
         let trust = ClaudeFolderTrust::load(&home, &[]);
         assert_eq!(trust.files_skipped, 1);
     }
