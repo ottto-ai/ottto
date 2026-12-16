@@ -1423,13 +1423,7 @@ impl SessionStartState {
 
     pub(in crate::snapshots) fn has_opening_namespace(&self, name: &str) -> bool {
         self.mcp_roster.as_ref().is_some_and(|roster| {
-            roster.world_tools
-                && !roster.names_saturated
-                && roster
-                    .rows
-                    .rows
-                    .iter()
-                    .any(|row| row.name == name && row.metrics.deferred_chars.is_some())
+            roster.world_tools && !roster.names_saturated && roster.listed(name)
         })
     }
 

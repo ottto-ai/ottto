@@ -155,12 +155,33 @@ fn sidecar_transition(dispatch: bool, conductor: bool) {
             Arc::default(),
             100,
             &slots,
-            |_| {},
+            // Keep attribution on, with no Conductor producer.
+            |scan| scan.codex_title_metadata.t3_dispatch = Some(Arc::default()),
         );
         let control =
             crate::snapshot_sync::codex_transition_acked_route(&index, &scan, Mode::ColdFull);
         assert!(control.snapshots[OTHER].get("host_dispatch").is_none());
-        money_oracle::assert_placement_equivalent(&control, &cold);
+        // The ACK ledger includes the whole stored body and its digest.
+        // Compare placement across the two emissions and then compare the
+        // actual ACKed rows. The same-member routes below compare whole ledgers.
+        money_oracle::assert_placement_equivalent(
+            &emitted(&index, &scan),
+            &emitted(&cold_index, &cold_scan),
+        );
+        for id in [MAIN, OTHER, SIDE, GAP] {
+            let before = &control.accepted_identity_buckets.as_ref().unwrap()[id]["stored_body"];
+            let after = &cold.accepted_identity_buckets.as_ref().unwrap()[id]["stored_body"];
+            assert!(before["model_usage"].is_array());
+            for field in [
+                "session_account_evidence",
+                "request_evidence",
+                "model_usage",
+                "usage_buckets",
+                "attribution_facts",
+            ] {
+                assert_eq!(before.get(field), after.get(field), "{id} {field}");
+            }
+        }
     }
     if dispatch {
         assert_eq!(

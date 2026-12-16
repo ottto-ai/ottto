@@ -261,6 +261,7 @@ pub(in crate::snapshots) struct OwnedJsonlParser {
     pub(in crate::snapshots) reader: BoundedJsonlReader<OpenedInput>,
     pub(in crate::snapshots) accumulator: SnapshotAccumulator,
     pub(in crate::snapshots) source: SnapshotSource,
+    dispatch_read: u64,
     apply_line: LineFn,
     pub(in crate::snapshots) recognized_usage_drop_count: usize,
     pub(in crate::snapshots) positive_recognized_usage_count: usize,
@@ -330,6 +331,7 @@ impl OwnedJsonlParser {
             reader,
             accumulator,
             source,
+            dispatch_read: 0,
             apply_line: S::apply_line,
             recognized_usage_drop_count: 0,
             positive_recognized_usage_count: 0,
@@ -461,7 +463,9 @@ impl OwnedJsonlParser {
             }
             apply_line(value, raw, accumulator, &mut evidence);
         };
-        drive(&mut self.reader, &mut sink)
+        scan::host_dispatch::conductor::reading(&mut self.dispatch_read, || {
+            drive(&mut self.reader, &mut sink)
+        })
     }
     #[cfg(test)]
     #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
@@ -566,6 +570,7 @@ impl OwnedJsonlParser {
         }
         let Self {
             reader: bounded,
+            dispatch_read,
             mut accumulator,
             source,
             mut recognized_usage_drop_count,
@@ -610,6 +615,7 @@ impl OwnedJsonlParser {
                 "opened snapshot candidate changed while it was parsed"
             ));
         }
+        scan::host_dispatch::conductor::validated(dispatch_read);
         let _plain_reader = if reader.is_compressed() {
             reader.close();
             None
@@ -828,7 +834,7 @@ crate::heap_layout_bound::fields!(ParsedJsonlFile; snapshots, report, recognized
     ownership_incomplete_file_count, cause, zero_snapshot_usage_evidence, dropped_usage_record_count,
     codex_parent_session_ref,
     source_session_id_seen);
-crate::heap_layout_bound::fields!(OwnedJsonlParser; #[cfg(test)] source_read_probe, reader, accumulator, source, apply_line, recognized_usage_drop_count, positive_recognized_usage_count, positive_usage_evidence, claude_opened_birth; optional pending);
+crate::heap_layout_bound::fields!(OwnedJsonlParser; #[cfg(test)] source_read_probe, reader, accumulator, source, apply_line, recognized_usage_drop_count, positive_recognized_usage_count, positive_usage_evidence, claude_opened_birth; inline dispatch_read; optional pending);
 
 #[cfg(test)]
 pub(in crate::snapshots) fn recognized_positive_usage_shape(

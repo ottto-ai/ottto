@@ -153,25 +153,31 @@ impl T3Dispatch {
 pub(in crate::snapshots) type Facts = StampedFacts<PathBuf, Arc<T3Dispatch>>;
 
 impl OwnedSourceScan {
+    // Continuations use the same hint and cache without reopening a host store.
+    pub(crate) fn with_conductor(mut self, home: &Path, hint: &ActivityHintResponse) -> Self {
+        if let Some(context) = &mut self.sampling {
+            context.conductor_root = (!self.walk_idle
+                && self.source != SnapshotSource::Pi
+                && hint.session_attribution_enabled
+                && hint.host_dispatch_supported)
+                .then(|| Arc::new(home.join("conductor/workspaces")));
+        }
+        self
+    }
+
     pub(crate) fn with_host_dispatch(
         mut self,
         home: &Path,
         cache: &SharedCache,
         hint: &ActivityHintResponse,
     ) -> Self {
-        let enabled = hint.session_attribution_enabled && hint.host_dispatch_supported;
-        if self.source != SnapshotSource::Pi {
-            cache.maintain_conductor(enabled);
-        }
-        if !self.walk_idle && enabled {
+        self = self.with_conductor(home, hint);
+        if !self.walk_idle && hint.session_attribution_enabled && hint.host_dispatch_supported {
             let target = match self.source {
                 SnapshotSource::ClaudeCode => &mut self.claude_title_metadata.t3_dispatch,
                 SnapshotSource::Codex => &mut self.codex_title_metadata.t3_dispatch,
                 SnapshotSource::Pi => return self,
             };
-            if let Some(context) = &mut self.sampling {
-                context.conductor_root = Some(Arc::new(home.join("conductor/workspaces")));
-            }
             *target = cache.t3_dispatch(home);
             if target.is_none() {
                 crate::local_resource_diagnostics::pass_outcomes(|counts| counts.t3_no_map += 1);

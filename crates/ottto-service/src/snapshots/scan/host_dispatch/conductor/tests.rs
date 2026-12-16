@@ -6,6 +6,14 @@ use crate::snapshots::sources::{
 use crate::snapshots::SnapshotSource::{ClaudeCode, Codex, Pi};
 use serde_json::json;
 
+fn hint(supported: bool) -> ActivityHintResponse {
+    crate::snapshot_client::decode_activity_hint(json!({
+        "source":"codex","server_time":AT,"record_count_15m":0,"record_count_24h":0,
+        "local_usage_reconciliation_enabled":true,"backfill_window_days":30,"recommended_scan_after":AFTER,
+        "session_attribution_enabled":true,"host_dispatch_supported":supported
+    })).unwrap()
+}
+
 const CHILD: &str = "00000000-0000-4000-8000-00000000000a";
 const AT: &str = "2026-01-01T00:00:00Z";
 const AFTER: &str = "2026-01-01T00:00:01Z";
@@ -100,7 +108,11 @@ fn pair(kind: &str, id: &str, agent: &str, text: &str) -> (Value, Value) {
 fn deliver(cache: &Arc<SharedCache>, (request, result): (Value, Value)) {
     for row in [request, result] {
         let _page = page(cache);
-        apply_claude_code_line(&row, &mut native(ClaudeCode));
+        let mut read = 0;
+        reading(&mut read, || {
+            apply_claude_code_line(&row, &mut native(ClaudeCode))
+        });
+        validated(read);
     }
 }
 
@@ -121,6 +133,7 @@ fn claude_links_cross_pages_without_changing_lineage() {
         "multiple",
         "copied",
         "wrong tool",
+        "trimmed",
         "wrong owner",
     ] {
         let (mut request, mut result) = pair("CreateSession", case, "claude", "create");
@@ -145,6 +158,9 @@ fn claude_links_cross_pages_without_changing_lineage() {
                 .unwrap()
                 .push(json!({"type":"text","text":"extra"})),
             "copied" => result["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"}),
+            "trimmed" => {
+                request["message"]["content"][0]["name"] = json!("mcp__conductor__CreateSession ")
+            }
             "wrong tool" => block["tool_use_id"] = json!("unrelated"),
             _ => result["sessionId"] = json!("other"),
         }
@@ -164,7 +180,8 @@ fn claude_links_cross_pages_without_changing_lineage() {
         claude_member(&early),
         json!({"app":"conductor","version":1,"followup_senders":["agent"]})
     );
-    cache.maintain_conductor(false);
+    cache.observe_conductor_hint(ClaudeCode, &hint(false));
+    cache.observe_conductor_hint(ClaudeCode, &hint(true));
     assert_eq!(claude_member(&early), base);
 }
 
@@ -233,14 +250,18 @@ fn codex_target(id: &str, opening: &str, at: &str) -> SnapshotAccumulator {
         json!({"mcp__conductor":"local"}),
         at,
     );
-    for text in [opening, "follow"] {
-        apply_codex_line(
-            &json!({"type":"response_item","timestamp":at,"payload":{"role":"user","type":"message",
+    let mut read = 0;
+    reading(&mut read, || {
+        for text in [opening, "follow"] {
+            apply_codex_line(
+                &json!({"type":"response_item","timestamp":at,"payload":{"role":"user","type":"message",
             "internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]},
             "content":[{"type":"input_text","text":text}]}}),
-            &mut acc,
-        );
-    }
+                &mut acc,
+            );
+        }
+    });
+    validated(read);
     acc
 }
 
@@ -322,6 +343,77 @@ fn codex_link_boundaries() {
     }
 }
 
+/// [behaviour] A prompt read only by a continuation survives until the
+/// ordinary page finishes. An off hint without any intervening scan clears it.
+#[test]
+fn continuation_uses_cached_consent_without_another_host_read() {
+    use crate::snapshots::{OwnedSourceScan, ScanIndex};
+    use crate::transcript_acquisition::Scope;
+    let cache = Arc::new(SharedCache::default());
+    let scan = OwnedSourceScan::new_continuation(&[], ScanIndex::default(), AT, 30, 10, None, None)
+        .with_sampled_acquisition(cache.clone(), Scope("fixture".into()))
+        .with_conductor(Path::new("fixture"), &hint(true));
+    let acc = {
+        let _step = Page::enter(scan.sampling.as_ref());
+        codex_target(CHILD, "context start", AFTER)
+    };
+    let _step = page(&cache);
+    deliver(&cache, pair("CreateSession", "open", "codex", "start"));
+    assert_eq!(json!(codex_member(&acc))["opening_sender"], "agent");
+    let mut off = hint(true);
+    off.session_attribution_enabled = false;
+    cache.observe_conductor_hint(Codex, &off);
+    cache.observe_conductor_hint(Codex, &hint(true));
+    deliver(&cache, pair("CreateSession", "open", "codex", "start"));
+    assert_eq!(
+        json!(codex_member(&acc)),
+        json!({"app":"conductor","version":1})
+    );
+}
+
+/// [behaviour] A refused file cannot supply either half of a link.
+#[test]
+fn only_revalidated_reads_can_supply_sender_evidence() {
+    let cache = Arc::default();
+    let _page = page(&cache);
+    let child = child(json!("sdk-ts"), MARKER, AFTER);
+    let (request, result) = pair("CreateSession", "pending", "claude", "start");
+    let mut read = 0;
+    reading(&mut read, || {
+        let mut acc = native(ClaudeCode);
+        apply_claude_code_line(&request, &mut acc);
+        apply_claude_code_line(&result, &mut acc);
+    });
+    assert!(claude_member(&child).get("opening_sender").is_none());
+    validated(read);
+    assert_eq!(claude_member(&child)["opening_sender"], "agent");
+}
+
+/// [behaviour] An expired competitor cannot turn a tie into a positive.
+#[test]
+fn ambiguity_survives_eviction_on_either_side() {
+    let cache = Arc::default();
+    let _page = page(&cache);
+    deliver(&cache, pair("CreateSession", "one", "codex", "start"));
+    deliver(&cache, pair("CreateSession", "two", "codex", "start"));
+    deliver(
+        &cache,
+        pair("SendSessionMessage", "send", "codex", "follow"),
+    );
+    let acc = codex_target(CHILD, "context start", AFTER);
+    codex_target("00000000-0000-4000-8000-00000000000b", "unrelated", AFTER);
+    {
+        let mut guard = cache.conductor.lock().unwrap();
+        let links = guard.as_mut().unwrap();
+        links.calls.pop_front();
+        links.items.pop_back();
+    }
+    assert_eq!(
+        json!(codex_member(&acc)),
+        json!({"app":"conductor","version":1})
+    );
+}
+
 /// [behaviour] History length does not grow retained message storage.
 #[test]
 fn bounded_cache_is_charged_once() {
@@ -342,6 +434,8 @@ fn bounded_cache_is_charged_once() {
                 push(
                     &mut links.items,
                     Item {
+                        read: 0,
+                        ambiguous: false,
                         session,
                         opening: true,
                         at: 0,
@@ -357,7 +451,9 @@ fn bounded_cache_is_charged_once() {
                         opening: true,
                         at: 0,
                         text: message(&text),
-                        confirmed: true,
+                        read: 0,
+                        result: Some((0, Agent::Codex)),
+                        ambiguous: false,
                         seen,
                     },
                 );

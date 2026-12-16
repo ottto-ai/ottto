@@ -2,6 +2,7 @@
 //! lives only in the consenting scan's shared cache, never in a saved reduction.
 use super::{App, HostDispatch, Sender};
 use crate::codex_prelude_footprint::{labeled_message, labeled_text, BlockKind};
+use crate::snapshot_client::ActivityHintResponse;
 use crate::snapshots::{
     claude_subagent_identity, rfc3339_unix_nanos,
     sampled_scan::{Context, SharedCache},
@@ -11,9 +12,10 @@ use crate::snapshots::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +69,7 @@ struct Active {
     root: Arc<PathBuf>,
 }
 thread_local! {
+    static READ: Cell<u64> = const { Cell::new(0) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
@@ -91,6 +94,35 @@ impl Drop for Page {
 
 fn active<T>(read: impl FnOnce(&Active) -> Option<T>) -> Option<T> {
     ACTIVE.with_borrow(|page| read(page.as_ref()?))
+}
+
+// Only a read with evidence needs a ticket. The parser carries it across
+// pauses. Abandoned reads never make their entries visible to other files.
+pub(in crate::snapshots) fn reading<T>(ticket: &mut u64, f: impl FnOnce() -> T) -> T {
+    let previous = READ.replace(*ticket);
+    let result = f();
+    *ticket = READ.replace(previous);
+    result
+}
+
+fn ticket() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if READ.get() == 0 {
+        READ.set(NEXT.fetch_add(1, Ordering::Relaxed));
+    }
+    READ.get()
+}
+
+pub(in crate::snapshots) fn validated(ticket: u64) {
+    if ticket != 0 {
+        active(|page| {
+            let mut slot = page.cache.conductor.lock().ok()?;
+            let links = slot.as_mut()?;
+            links.expire(Instant::now());
+            links.accept(ticket);
+            Some(())
+        });
+    }
 }
 
 impl Active {
@@ -165,16 +197,27 @@ fn key(parts: &[&str]) -> Key {
 
 // Pending calls and proved Codex sends share one text allowance. Claude
 // bindings need only the target and the time, never the message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    Claude,
+    Codex,
+}
+crate::heap_layout_bound::no_heap!(true; Agent: Claude | Codex);
+
 struct Call {
     id: Key,
     target: Key,
     opening: bool,
     at: i128,
     text: Option<Box<str>>,
-    confirmed: bool,
+    read: u64,
+    result: Option<(u64, Agent)>,
+    ambiguous: bool,
     seen: Instant,
 }
 struct Item {
+    read: u64,
+    ambiguous: bool,
     session: Key,
     opening: bool,
     at: i128,
@@ -195,8 +238,8 @@ pub(in crate::snapshots) struct Links {
 }
 
 crate::heap_layout_bound::no_heap!(true; Key, Binding { session, opening, at });
-crate::heap_layout_bound::fields!(Call; text; inline id, target, opening, at, confirmed, seen);
-crate::heap_layout_bound::fields!(Item; text; inline session, opening, at, seen);
+crate::heap_layout_bound::fields!(Call; text, result; inline id, target, opening, at, read, ambiguous, seen);
+crate::heap_layout_bound::fields!(Item; text; inline session, opening, at, read, ambiguous, seen);
 crate::heap_layout_bound::fields!(Links; calls, items, claude);
 
 fn push<T>(entries: &mut VecDeque<T>, value: T) {
@@ -208,7 +251,8 @@ fn push<T>(entries: &mut VecDeque<T>, value: T) {
 
 impl Item {
     fn matches(&self, call: &Call) -> bool {
-        call.confirmed
+        self.read == 0
+            && call.result == Some((0, Agent::Codex))
             && self.opening == call.opening
             && (0..=WINDOW_NS).contains(&(self.at - call.at))
             && call.text.as_deref().is_some_and(|text| {
@@ -229,26 +273,78 @@ impl Links {
             .retain(|i| now.saturating_duration_since(i.seen) < TTL);
     }
 
-    // Re-evaluate both directions, so a second matching call or item vetoes
-    // the claim regardless of discovery order.
+    fn accept(&mut self, ticket: u64) {
+        let mut changed = false;
+        self.calls.retain_mut(|call| {
+            if call.read == ticket {
+                call.read = 0;
+            }
+            let Some((result, agent)) = call.result else {
+                return true;
+            };
+            if result != ticket {
+                return true;
+            }
+            if agent == Agent::Codex {
+                call.result = Some((0, Agent::Codex));
+                changed = true;
+                return true;
+            }
+            self.claude
+                .retain(|b| b.session != call.target || b.opening != call.opening);
+            push(
+                &mut self.claude,
+                Binding {
+                    session: call.target,
+                    opening: call.opening,
+                    at: call.at,
+                },
+            );
+            false
+        });
+        for item in &mut self.items {
+            if item.read == ticket {
+                item.read = 0;
+                changed = true;
+            }
+        }
+        // Remember ambiguity on the opposite endpoint before either side
+        // expires. Eviction must never turn an observed tie into evidence.
+        if changed {
+            for call in &mut self.calls {
+                call.ambiguous |= self
+                    .items
+                    .iter()
+                    .filter(|i| i.matches(call))
+                    .nth(1)
+                    .is_some();
+            }
+            for item in &mut self.items {
+                item.ambiguous |= self
+                    .calls
+                    .iter()
+                    .filter(|c| item.matches(c))
+                    .nth(1)
+                    .is_some();
+            }
+        }
+    }
+
     fn unique(&self, item: &Item) -> bool {
-        let mut calls = self.calls.iter().filter(|c| item.matches(c));
-        let Some(call) = calls.next() else {
-            return false;
-        };
-        calls.next().is_none()
-            && self
-                .items
-                .iter()
-                .filter(|i| i.matches(call))
-                .take(2)
-                .count()
-                == 1
+        !item.ambiguous && self.calls.iter().any(|c| !c.ambiguous && item.matches(c))
     }
 }
 
 impl SharedCache {
-    pub(in crate::snapshots) fn maintain_conductor(&self, enabled: bool) {
+    pub(crate) fn observe_conductor_hint(
+        &self,
+        source: SnapshotSource,
+        hint: &ActivityHintResponse,
+    ) {
+        if source == SnapshotSource::Pi {
+            return;
+        }
+        let enabled = hint.session_attribution_enabled && hint.host_dispatch_supported;
         if let Ok(mut slot) = self.conductor.lock() {
             if !enabled {
                 *slot = None;
@@ -347,11 +443,10 @@ fn tool_key(acc: &SnapshotAccumulator, tool: &Value) -> Option<Key> {
 
 pub(in crate::snapshots) fn call(
     acc: &SnapshotAccumulator,
-    name: &str,
     block: &Value,
     timestamp: Option<&str>,
 ) {
-    let opening = match name {
+    let opening = match block["name"].as_str().unwrap_or_default() {
         "mcp__conductor__CreateSession" => true,
         "mcp__conductor__SendSessionMessage" => false,
         _ => return,
@@ -365,6 +460,10 @@ pub(in crate::snapshots) fn call(
         }
         let at = rfc3339_unix_nanos(timestamp?)?;
         page.record(|links, seen| {
+            let read = ticket();
+            links
+                .calls
+                .retain(|c| c.id != id || c.read == 0 || c.read == read);
             if !links.calls.iter().any(|c| c.id == id) {
                 push(
                     &mut links.calls,
@@ -374,7 +473,9 @@ pub(in crate::snapshots) fn call(
                         opening,
                         at,
                         text: input["message"].as_str().and_then(message),
-                        confirmed: false,
+                        read,
+                        result: None,
+                        ambiguous: false,
                         seen,
                     },
                 );
@@ -428,33 +529,27 @@ pub(in crate::snapshots) fn results(acc: &SnapshotAccumulator, value: &Value) {
                 continue;
             };
             links.expire(Instant::now());
-            let Some(index) = links.calls.iter().position(|c| c.id == id && !c.confirmed) else {
+            let Some(index) = links
+                .calls
+                .iter()
+                .position(|c| c.id == id && c.result != Some((0, Agent::Codex)))
+            else {
                 continue;
             };
-            let mut call = links.calls.remove(index)?;
-            let Some(body) = proof(block) else { continue };
-            if key(&[body.session.id]) != call.target || (call.opening && !body.sent) {
+            let read = ticket();
+            let call = &mut links.calls[index];
+            if call.read != 0 && call.read != read {
                 continue;
             }
-            match body.session.agent {
-                "claude" => {
-                    links
-                        .claude
-                        .retain(|b| b.session != call.target || b.opening != call.opening);
-                    push(
-                        &mut links.claude,
-                        Binding {
-                            session: call.target,
-                            opening: call.opening,
-                            at: call.at,
-                        },
-                    );
+            let result = proof(block).filter(|body| {
+                key(&[body.session.id]) == call.target && (!call.opening || body.sent)
+            });
+            match result.map(|body| body.session.agent) {
+                Some("claude") => call.result = Some((read, Agent::Claude)),
+                Some("codex") if call.text.is_some() => call.result = Some((read, Agent::Codex)),
+                _ => {
+                    links.calls.remove(index);
                 }
-                "codex" if call.text.is_some() => {
-                    call.confirmed = true;
-                    push(&mut links.calls, call);
-                }
-                _ => {}
             }
         }
         Some(())
@@ -499,12 +594,22 @@ pub(in crate::snapshots) fn user_item(acc: &SnapshotAccumulator, row: &Value) {
         };
         let session = key(&[acc.source_session_id.as_deref()?]);
         page.record(|links, seen| {
-            links.items.retain(|i| {
-                !(i.session == session && i.opening == opening && i.at == at && i.text == text)
-            });
+            let read = ticket();
+            // A replay of an already validated user item adds no candidate.
+            if links.items.iter().any(|i| {
+                i.read == 0
+                    && i.session == session
+                    && i.opening == opening
+                    && i.at == at
+                    && i.text == text
+            }) {
+                return;
+            }
             push(
                 &mut links.items,
                 Item {
+                    read,
+                    ambiguous: false,
                     session,
                     opening,
                     at,
