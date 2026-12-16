@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use ottto_core::{
     install_owner_for_path, macos_launch_agent_target, user_launchctl_domain,
-    MACOS_LAUNCH_AGENT_LABEL, OTTTO_CONTROL_TOKEN_ENV, OTTTO_SERVICE_SOCKET_NAME, OTTTO_SOCKET_ENV,
+    MACOS_LAUNCH_AGENT_LABEL, OTTTO_CONTROL_TOKEN_ENV, OTTTO_SERVICE_SOCKET_NAME,
 };
 use ottto_protocol::InstallOwner;
 use plist::{Dictionary, Value};
@@ -26,7 +26,12 @@ pub const OTTTO_COMPANION_CODE_REQUIREMENT_ENV: &str = "OTTTO_COMPANION_CODE_REQ
 pub struct LaunchAgentConfig {
     pub label: String,
     pub executable_path: PathBuf,
+    /// The legacy default address. The service resolves it at startup, so a
+    /// short per-user address is always selected and validated by the binary
+    /// that binds it, never serialized as an ordinary path.
     pub socket_path: PathBuf,
+    #[serde(skip)]
+    short_socket_support_dir: Option<PathBuf>,
     pub mach_service_name: String,
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
@@ -69,16 +74,47 @@ pub struct LaunchAgentOwnerState {
 
 impl LaunchAgentConfig {
     pub fn local_user_default(home: &Path, executable_path: PathBuf) -> Self {
-        let support_dir = home
+        Self::for_socket_scope(
+            home,
+            executable_path,
+            std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR")
+                .ok()
+                .map(PathBuf::from),
+        )
+    }
+
+    fn for_socket_scope(
+        home: &Path,
+        executable_path: PathBuf,
+        support_dir: Option<PathBuf>,
+    ) -> Self {
+        let default_support_dir = home
             .join("Library")
             .join("Application Support")
             .join("Ottto");
         let log_dir = home.join("Library").join("Logs").join("Ottto");
-
+        // A short address is named by its support scope, so the job keeps a
+        // non-default scope that the CLI uses too.
+        #[cfg(target_os = "macos")]
+        let short_socket_support_dir = support_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .filter(|path| {
+                ottto_core::local_client::LocalSocketPath::for_home(home, Some(path.as_path()))
+                    .requires_reserved_directory()
+            })
+            .and_then(|path| {
+                ottto_core::local_client::darwin_socket_path::normalize_support_dir(&path).ok()
+            });
+        #[cfg(not(target_os = "macos"))]
+        let short_socket_support_dir = {
+            let _ = support_dir;
+            None
+        };
         Self {
             label: LAUNCH_AGENT_LABEL.to_string(),
             executable_path,
-            socket_path: support_dir.join(OTTTO_SERVICE_SOCKET_NAME),
+            socket_path: default_support_dir.join(OTTTO_SERVICE_SOCKET_NAME),
+            short_socket_support_dir,
             mach_service_name: MACH_SERVICE_NAME.to_string(),
             stdout_path: log_dir.join("ottto-service.out.log"),
             stderr_path: log_dir.join("ottto-service.err.log"),
@@ -445,10 +481,14 @@ pub fn render_launch_agent_plist(config: &LaunchAgentConfig) -> Result<Vec<u8>> 
         "MallocSpaceEfficient".to_string(),
         Value::String("1".to_string()),
     );
-    env.insert(
-        OTTTO_SOCKET_ENV.to_string(),
-        Value::String(config.socket_path.display().to_string()),
-    );
+    // `--socket` names the address; a shell override of the socket variable
+    // stays local to the registering invocation.
+    if let Some(support) = &config.short_socket_support_dir {
+        env.insert(
+            "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR".to_string(),
+            Value::String(support.display().to_string()),
+        );
+    }
     if let Some(requirement) = config
         .companion_code_requirement
         .as_deref()
@@ -536,7 +576,7 @@ fn conflicting_owner(state: &LaunchAgentOwnerState) -> InstallOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ottto_core::OTTTO_SERVICE_BINARY_NAME;
+    use ottto_core::{OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV};
 
     fn ensure_launch_agent_write_allowed(
         config: &LaunchAgentConfig,
@@ -611,6 +651,75 @@ mod tests {
                 .and_then(|services| services.get(MACH_SERVICE_NAME))
                 .and_then(Value::as_boolean),
             Some(true)
+        );
+    }
+
+    /// A shell socket override stays local to the registering invocation:
+    /// `--socket` names the default and the job carries no socket variable.
+    #[test]
+    fn registration_ignores_and_omits_the_shell_socket_override() {
+        if !crate::test_isolation::run_here() {
+            return;
+        }
+        // SAFETY: this test runs alone in a single-test process.
+        unsafe { std::env::set_var(OTTTO_SOCKET_ENV, "/fixture/ephemeral.sock") };
+        let config = config();
+        let plist = render_launch_agent_plist(&config).unwrap();
+        assert!(!String::from_utf8_lossy(&plist).contains(OTTTO_SOCKET_ENV));
+        let root = Value::from_reader_xml(plist.as_slice()).unwrap();
+        let root = root.as_dictionary().unwrap();
+        assert_eq!(
+            root["ProgramArguments"].as_array().unwrap()[5].as_string(),
+            Some("/Users/test/Library/Application Support/Ottto/ottto-service.sock")
+        );
+        assert!(!root["EnvironmentVariables"]
+            .as_dictionary()
+            .unwrap()
+            .contains_key(OTTTO_SOCKET_ENV));
+    }
+
+    /// An oversized home still registers the legacy default, exactly as the
+    /// previous release did. That release reads the same arguments and never
+    /// creates the reserved directory; this release resolves the default to
+    /// the short address with its directory checks. Only the support scope
+    /// that names the short address is kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn oversized_home_registers_the_legacy_default_and_its_support_scope() {
+        use ottto_core::local_client::{darwin_socket_path, LocalSocketPath};
+        let home = PathBuf::from("/Users").join("ü".repeat(60));
+        let support = PathBuf::from("isolated/state/.");
+        let normalized = darwin_socket_path::normalize_support_dir(
+            &std::env::current_dir().unwrap().join("isolated/state"),
+        )
+        .unwrap();
+        let config = LaunchAgentConfig::for_socket_scope(
+            &home,
+            PathBuf::from("/fixture/ottto-service"),
+            Some(support),
+        );
+        let legacy = home.join("Library/Application Support/Ottto/ottto-service.sock");
+        assert_eq!(config.socket_path, legacy);
+        let plist = render_launch_agent_plist(&config).unwrap();
+        let text = String::from_utf8(plist.clone()).unwrap();
+        let short = LocalSocketPath::for_home(&home, Some(&normalized));
+        assert!(short.requires_reserved_directory());
+        assert!(!text.contains(short.as_ref().to_str().unwrap()));
+        assert!(!text.contains(OTTTO_SOCKET_ENV));
+        let value = Value::from_reader(std::io::Cursor::new(plist)).unwrap();
+        let root = value.as_dictionary().unwrap();
+        assert_eq!(
+            root["ProgramArguments"].as_array().unwrap()[4..]
+                .iter()
+                .map(Value::as_string)
+                .collect::<Vec<_>>(),
+            vec![Some("--socket"), legacy.to_str()]
+        );
+        assert_eq!(
+            root["EnvironmentVariables"].as_dictionary().unwrap()
+                ["OTTTO_LOCAL_PLATFORM_SUPPORT_DIR"]
+                .as_string(),
+            normalized.to_str()
         );
     }
 

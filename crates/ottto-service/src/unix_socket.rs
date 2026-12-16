@@ -3,6 +3,7 @@ use crate::control_plane_health::{self, PublishedListener};
 use crate::local_resource_diagnostics::{control_class, StageWindow};
 use crate::LocalDaemon;
 use anyhow::{Context, Result};
+use ottto_core::local_client::LocalSocketPath;
 use ottto_protocol::{CliError, CliErrorCode, LocalControlRequest, LocalControlResponse};
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,15 +40,47 @@ pub fn serve_unix_socket_with_limit(
     daemon: LocalDaemon,
     max_requests: Option<usize>,
 ) -> Result<()> {
-    let handler = Arc::new(move |request, peer| handle_request_with_peer(&daemon, request, peer));
-    serve_unix_socket_with_limit_and_handler(path, max_requests, handler)
+    serve_resolved_socket(
+        &LocalSocketPath::from(path.to_path_buf()),
+        daemon,
+        max_requests,
+    )
 }
 
+pub fn serve_resolved_socket(
+    socket: &LocalSocketPath,
+    daemon: LocalDaemon,
+    max_requests: Option<usize>,
+) -> Result<()> {
+    let handler = Arc::new(move |request, peer| handle_request_with_peer(&daemon, request, peer));
+    serve_socket(socket, max_requests, handler)
+}
+
+#[cfg(test)]
 fn serve_unix_socket_with_limit_and_handler(
     path: &Path,
     max_requests: Option<usize>,
     handler: RequestHandler,
 ) -> Result<()> {
+    serve_socket(
+        &LocalSocketPath::from(path.to_path_buf()),
+        max_requests,
+        handler,
+    )
+}
+
+fn serve_socket(
+    socket: &LocalSocketPath,
+    max_requests: Option<usize>,
+    handler: RequestHandler,
+) -> Result<()> {
+    let path = socket.as_ref();
+    // A reserved address never falls back to the ordinary branch below,
+    // which removes an existing entry and creates its parent.
+    #[cfg(target_os = "macos")]
+    if let Some(listener) = socket.bind_reserved() {
+        return serve_listener(listener?, path, max_requests, handler);
+    }
     if path.exists() {
         fs::remove_file(path).with_context(|| format!("remove stale socket {}", path.display()))?;
     }

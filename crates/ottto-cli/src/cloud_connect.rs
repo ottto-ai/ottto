@@ -314,13 +314,7 @@ fn call(
     let bound = crate::ExchangeBound::Until(until);
     let response =
         crate::request_with_autostart_budget(invocation, &request, bound, Some(deadline), &retry)
-            .map_err(|error| {
-            if Instant::now() >= deadline {
-                timed_out()
-            } else {
-                daemon_failure(error)
-            }
-        })?;
+            .map_err(|error| request_failure(error, deadline))?;
     if !response.ok {
         return Err(response.error.map_or_else(invalid_server, daemon_failure));
     }
@@ -333,6 +327,16 @@ fn call(
         return Err(normalize_error(error));
     }
     Ok(value)
+}
+
+/// A failed exchange after the deadline reads as a timeout, except a socket
+/// path refusal: that is final and keeps its own code and exit status.
+fn request_failure(error: CliError, deadline: Instant) -> Failure {
+    if error.code != CliErrorCode::UnsafeSocketPath && Instant::now() >= deadline {
+        timed_out()
+    } else {
+        daemon_failure(error)
+    }
 }
 
 /// The service's own cap on a cloud command's `timeout_ms`.
@@ -440,6 +444,17 @@ fn daemon_failure(error: CliError) -> Failure {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
         }
         CliErrorCode::DaemonUnavailable => return daemon_unavailable_because(&error),
+        CliErrorCode::UnsafeSocketPath => {
+            let mut failure = Failure::new(
+                "unsafe_socket_path",
+                "Ottto refused the local service socket path.",
+                "none",
+            );
+            if let Some(RedactedValue::String(cause)) = error.details.get("cause") {
+                failure.reason = Some(cause.as_str().into());
+            }
+            return failure;
+        }
         CliErrorCode::LocalAuthFailed => "local_auth_failed",
         CliErrorCode::LocalClientNotTrusted => "local_client_not_trusted",
         CliErrorCode::PermissionDenied => "permission_denied",
@@ -1547,9 +1562,48 @@ mod tests {
         assert_eq!(error.message.as_ref(), "Failed.");
     }
 
+    #[test]
+    fn cloud_connect_keeps_unsafe_socket_refusal_non_retryable_and_path_free() {
+        let error = ottto_core::LocalRequestError::UnsafeSocketPath(
+            anyhow::anyhow!("unsafe socket directory").context("/fixture/private/path"),
+        );
+        let failure = daemon_failure(crate::unsafe_socket_path_error(&error, true));
+        assert_eq!(failure.code, "unsafe_socket_path");
+        assert_eq!(exit_code(&failure), 18);
+        assert!(!failure.retryable);
+        assert!(!failure.message.contains("/fixture/private/path"));
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some("socket_path: unsafe socket directory")
+        );
+    }
+
+    /// The refusal can arrive as the outer deadline expires, including on the
+    /// first probe after a kickstart. It must not turn into a retryable timeout.
+    #[test]
+    fn an_expired_deadline_keeps_the_unsafe_socket_refusal() {
+        let expired = Instant::now();
+        let error = ottto_core::LocalRequestError::UnsafeSocketPath(anyhow::anyhow!("unsafe"));
+        for attempted in [false, true] {
+            let failure =
+                request_failure(crate::unsafe_socket_path_error(&error, attempted), expired);
+            assert_eq!(failure.code, "unsafe_socket_path");
+            assert_eq!(exit_code(&failure), 18);
+            assert!(!failure.retryable);
+        }
+        let unavailable = ottto_core::LocalRequestError::Connect(anyhow::anyhow!("refused"));
+        let error = crate::daemon_unavailable_error(
+            unavailable.to_string(),
+            std::path::Path::new("/fixture/socket"),
+            true,
+            None,
+        );
+        assert_eq!(request_failure(error, expired).code, "timed_out");
+    }
+
     fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
         Invocation {
-            socket,
+            socket: socket.into(),
             request: LocalControlRequest {
                 request_id: "req_cloud_budget".into(),
                 protocol_version: 0,

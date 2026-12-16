@@ -4738,6 +4738,7 @@ pub struct LocalControlResponse {
 #[serde(rename_all = "snake_case")]
 pub enum CliErrorCode {
     DaemonUnavailable,
+    UnsafeSocketPath,
     LocalAuthFailed,
     LocalClientNotTrusted,
     AccountResetRequired,
@@ -4769,6 +4770,7 @@ impl CliErrorCode {
             CliErrorCode::BackendRejected => 15,
             CliErrorCode::BackendUnavailable => 16,
             CliErrorCode::BackendResponseUnexpected => 17,
+            CliErrorCode::UnsafeSocketPath => 18,
             CliErrorCode::SourceUnsupported => 20,
             CliErrorCode::SourceNotFound => 21,
             CliErrorCode::RepairLocked => 30,
@@ -5274,6 +5276,11 @@ mod tests {
     fn cli_exit_codes_are_stable() {
         assert_eq!(CliErrorCode::InvalidRequest.exit_code(), 2);
         assert_eq!(CliErrorCode::DaemonUnavailable.exit_code(), 10);
+        assert_eq!(CliErrorCode::UnsafeSocketPath.exit_code(), 18);
+        assert_eq!(
+            serde_json::to_value(CliErrorCode::UnsafeSocketPath).unwrap(),
+            "unsafe_socket_path"
+        );
         assert_eq!(CliErrorCode::BackendUnavailable.exit_code(), 16);
         assert_eq!(CliErrorCode::BackendResponseUnexpected.exit_code(), 17);
         assert_eq!(CliErrorCode::PermissionDenied.exit_code(), 50);
