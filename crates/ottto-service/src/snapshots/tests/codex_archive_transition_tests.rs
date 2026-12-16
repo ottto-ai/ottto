@@ -232,6 +232,7 @@ fn page_observed_hinted_at(
             .with_sampled_acquisition(cache, scope)
             .with_line_observer("test", Box::new(delivered.clone()));
             observe(&mut scan);
+            let dispatch = scan.codex_title_metadata.t3_dispatch.is_some();
             for _ in 0..100_000 {
                 match scan.step(None) {
                     OwnedSourceScanStep::Pending(mut next) => {
@@ -251,10 +252,15 @@ fn page_observed_hinted_at(
                             (codex_slots, &mut [0; 9]),
                             &claude_request_accounts::MixedUploads::default(),
                         );
-                        apply_upload_policy(
+                        crate::upload_policy::apply_upload_policy_with_scheduler_labels(
                             SnapshotSource::Codex,
                             &mut scan.snapshots,
-                            SnapshotUploadPolicy::default(),
+                            SnapshotUploadPolicy {
+                                session_attribution_enabled: dispatch,
+                                ..Default::default()
+                            },
+                            false,
+                            dispatch,
                         );
                         finalize_scan_after_policy(SnapshotSource::Codex, &mut scan, &mut index);
                         scan.finish_codex_capture_boundary(&mut index);
@@ -3404,4 +3410,43 @@ mod sidecar_reuse_transition {
 mod removed_root_transition {
     use super::*;
     include!("../discovery/removed_root_transition.rs");
+}
+
+/// [behaviour] A paused job sees its own frozen T3 evidence after store removal.
+#[test]
+fn continuation_preserves_dispatch_across_narrowing() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let c = Corpus::new();
+    let home = c.scratch.as_ref();
+    let db = crate::snapshots::scan::host_dispatch::tests::codex_store(home, MAIN);
+    let mut body = header(MAIN, None);
+    for ordinal in 1..=80 {
+        body += &turn(ordinal);
+    }
+    fs::write(c.path(MAIN), body).unwrap();
+    let cache = Arc::new(sampled_scan::SharedCache::default());
+    sampled_scan::codex_cursor::with_test_limits(2048, 1024, 64, || {
+        let map = cache.t3_dispatch(home).unwrap();
+        let (index, mut result, ..) =
+            page_observed(&c, ScanIndex::default(), cache.clone(), |scan| {
+                scan.codex_title_metadata.t3_dispatch = Some(map.clone());
+            });
+        fs::remove_file(&db).unwrap();
+        let scan = OwnedSourceScan::new_continuation(
+            &c.roots(),
+            index,
+            NOW,
+            BACKFILL_WINDOW_DAYS,
+            10,
+            None,
+            result.take_continuation_evidence(),
+        );
+        let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
+        acc.source_session_id = Some(MAIN.into());
+        acc.origin.originator = Some("T3 Code".into());
+        let frozen = scan.codex_title_metadata.t3_dispatch.as_deref();
+        assert!(acc.t3_dispatch(&c.path(MAIN), frozen).is_some());
+    });
 }

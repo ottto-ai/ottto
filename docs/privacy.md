@@ -318,6 +318,13 @@ Codex marks `agent_created_thread` is stated as an agent launch, with no parent
 unless the delegation wrapper below supplies one. This applies to such threads
 read after the update; an ended thread uploaded before it keeps what it uploaded.
 
+For T3 Code sessions, a receiver that supports sender attribution can request
+a read of the local T3 Code database while session attribution is enabled.
+The daemon matches provider sessions locally and uploads only the opening
+sender class when known and the set of automated sender classes seen later.
+These distinguish people, schedules, agents and app actions. This lookup
+reads no prompt text and sends no T3 Code record identifiers or times.
+
 Job grouping also uses a tenant-keyed HMAC of the masked first qualifying human
 task, separately from its display title. Only the opaque identifier is uploaded;
 the masked words are temporary local memory. The server issues the tenant key and

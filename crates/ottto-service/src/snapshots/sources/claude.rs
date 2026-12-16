@@ -208,7 +208,16 @@ mod native_lines {
                     }
                 }
             }
-            (FinishFacts::default(), capture)
+            let host_dispatch = input
+                .claude_title_metadata
+                .and_then(|metadata| acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref()));
+            (
+                FinishFacts {
+                    host_dispatch,
+                    ..Default::default()
+                },
+                capture,
+            )
         }
     }
 

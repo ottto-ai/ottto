@@ -474,6 +474,26 @@ The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
 a logged System copy. Tested `codex_exec` versions may fall back to the
 System text in session metadata.
 
+## T3 Code sender evidence
+
+Only a live activity hint enabling attribution and advertising host dispatch
+allows a read of T3 Code's production store. The guarded SQLite reader verifies
+the main file and WAL stamps. One query scans attempts across all threads.
+An orphan attempt can invalidate a binding. A read that exceeds the one-second
+deadline counts as a missing map and publishes no partial evidence.
+The shared map stores one sorted entry per provider and native session pair.
+It retains no T3 record ids. A paused Codex job keeps its owner
+and filename candidates from the page. Selection and Tail storage are
+independent of the map. A busy store or a late turn can leave a quiet session
+without sender evidence until the next transcript read.
+
+For T3-launched Claude and Codex roots, an attempt binds by provider and native
+session id. A started attempt needs a provider turn. The provider thread's
+first run can establish an opening only on a fresh session. Restart steering
+makes that run's sender unknown. Missing records or deleted threads suppress
+the member. Only sender classes enter the optional attribution component.
+Size pressure drops them before identity evidence.
+
 ## Codex sidecar facts
 
 The process-owned transcript cache retains complete Codex home facts in RAM,

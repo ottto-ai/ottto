@@ -21,6 +21,17 @@ pub(super) fn seed_sidecars(c: &Corpus) -> rusqlite::Connection {
 /// every route through its tier receipt.
 #[test]
 fn codex_sidecar_reuse_transition() {
+    sidecar_transition(false);
+}
+
+/// [money] Exercise the same account switch, gap, tagged rows, post-ACK
+/// placement and quiet restart with observed host dispatch.
+#[test]
+fn host_dispatch_money_oracle() {
+    sidecar_transition(true);
+}
+
+fn sidecar_transition(dispatch: bool) {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -34,6 +45,17 @@ fn codex_sidecar_reuse_transition() {
         c.write(id, account);
     }
     let _db = seed_sidecars(&c);
+    let home = c.scratch.as_ref();
+    let store = dispatch.then(|| {
+        let mut opening: Value = serde_json::from_str(&header(OTHER, Some("b"))).unwrap();
+        opening["payload"]["originator"] = json!("T3 Code");
+        fs::write(
+            c.path(OTHER),
+            opening.to_string() + "\n" + &turn(1) + &turn(2),
+        )
+        .unwrap();
+        crate::snapshots::scan::host_dispatch::tests::codex_store(home, OTHER)
+    });
     // An older build priced MAIN's opening turn priority from Codex logs. The
     // cold Full below is that build's output; every later route runs after the
     // logs evidence is gone and must equal it through the tier receipt.
@@ -71,8 +93,12 @@ fn codex_sidecar_reuse_transition() {
             crate::codex_scan_diagnostics::CREATOR_NAMED,
         )
     });
-    let run =
-        |index, cache| page_observed_with_limit(&c.roots(), index, cache, 100, &slots, |_| {});
+    let run = |index, cache: Arc<sampled_scan::SharedCache>| {
+        let map = store.as_ref().and_then(|_| cache.t3_dispatch(home));
+        page_observed_with_limit(&c.roots(), index, cache, 100, &slots, |scan| {
+            scan.codex_title_metadata.t3_dispatch.clone_from(&map);
+        })
+    };
     let (session, prior) = StateV2ColdSession::publish(
         Source::Codex,
         &ScanIndex::default(),
@@ -92,6 +118,16 @@ fn codex_sidecar_reuse_transition() {
     let (cold_index, cold_scan, ..) = run(ScanIndex::default(), Arc::default());
     let cold =
         crate::snapshot_sync::codex_transition_acked_route(&cold_index, &cold_scan, Mode::ColdFull);
+    assert_eq!(
+        cold.snapshots[OTHER].get("host_dispatch").is_some(),
+        dispatch
+    );
+    if dispatch {
+        assert_eq!(
+            cold.snapshots[OTHER]["host_dispatch"]["followup_senders"],
+            json!(["agent"])
+        );
+    }
     assert_ne!(
         cold.snapshots[MAIN]["session_account_evidence"],
         cold.snapshots[OTHER]["session_account_evidence"]
@@ -181,8 +217,29 @@ fn codex_sidecar_reuse_transition() {
         println!("CODEX_SIDECAR_REUSE_ORACLE {label} ok");
     }
     let (working, scan) = committed.unwrap();
-    let (index, posts) = working.checkpoint_with_captured_posts(&scan, &prior, "accept");
+    let (mut index, posts) = working.checkpoint_with_captured_posts(&scan, &prior, "accept");
     let accepted = route(&index, &scan, posts);
+    if let Some(path) = &store {
+        rusqlite::Connection::open(path).unwrap().execute_batch(
+            "UPDATE orchestration_v2_projection_messages SET payload_json=json_object('scheduledTaskId','task')"
+        ).unwrap();
+        let ((quiet_index, quiet_scan, delivered), io) =
+            oracle::observe_codex_quiet_with_bytes(|| {
+                let (working, quiet, lines, bytes, _) = run(index.clone(), cache.clone());
+                ((working, quiet, lines), bytes)
+            });
+        assert!(delivered.0.lock().unwrap().is_empty());
+        let previous = quiet_index.clone();
+        let (checkpoint, posts) =
+            quiet_index.checkpoint_with_captured_posts(&quiet_scan, &previous, "accept");
+        index = checkpoint;
+        assert!(posts.is_empty());
+        let mut quiet = route(&index, &quiet_scan, posts);
+        quiet.accepted = accepted.accepted.clone();
+        quiet.mode = Mode::Restart;
+        quiet.io = io;
+        money_oracle::assert_quiet_restart_zero_bytes(&quiet);
+    }
     let (index, _) = assert_quiet(&c, index, &accepted);
     assert_quiet_on(&c, index, &accepted, cache);
     println!("CODEX_SIDECAR_REUSE_ORACLE quiet_restart ok");

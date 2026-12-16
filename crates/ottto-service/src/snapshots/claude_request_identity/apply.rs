@@ -294,7 +294,12 @@ pub(super) fn apply_grouped_with_accepted(
     // byte counts and closed reason labels enter local diagnostics. Recovery
     // below must satisfy the same wire bounds and reconciliation rules.
     install(item, &evidence, top_identities, bucket_identities, refusals);
-    let attempted_bytes = grouping.item_bytes(item);
+    let mut attempted_bytes = grouping.item_bytes(item);
+    // The dispatch contributes to the fingerprint. Drop it before the
+    // identity decision and the fold's final fingerprint refresh.
+    if attempted_bytes > max_item_bytes && item.host_dispatch.take().is_some() {
+        attempted_bytes = grouping.item_bytes(item);
+    }
     if max_item_bytes > MAX_ITEM_BYTES && attempted_bytes > max_item_bytes / 2 {
         crate::local_resource_diagnostics::claude_identity_over_cap(
             &BTreeSet::from([OverCap::NearCap]),

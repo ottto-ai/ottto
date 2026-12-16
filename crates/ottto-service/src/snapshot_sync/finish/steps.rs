@@ -234,7 +234,27 @@ pub(super) fn fold_local_evidence(
         &mut scan_result.snapshots,
         upload_policy,
         activity_hint.session_attribution_scheduler_labels,
+        activity_hint.host_dispatch_supported,
     );
+
+    // Not every item goes through the tagged identity budget. Reserve the
+    // same upload framing here, while we can still change the fingerprint.
+    for item in &mut scan_result.snapshots {
+        if item.host_dispatch.is_none() {
+            continue;
+        }
+        let reserve = if env.cache_observations_enabled {
+            super::identity_cache_wire_reserve(item, upload_progress, env.cache_full_replacement)
+        } else {
+            0
+        };
+        if crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve)
+            > env.identity_item_cap
+        {
+            item.host_dispatch = None;
+            item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
+        }
+    }
 
     // Account-switch backfill cutoff (server-issued at claim completion): a
     // machine claimed by a different same-org user must not re-attribute the

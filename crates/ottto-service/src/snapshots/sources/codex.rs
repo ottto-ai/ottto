@@ -171,6 +171,9 @@ mod native_lines {
                 acc.codex_creator_evidence_conflicted = true;
             }
             let facts = FinishFacts {
+                host_dispatch: input.codex_title_metadata.and_then(|metadata| {
+                    acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref())
+                }),
                 ownership_incomplete,
                 inherited_empty: prefix_only_closed,
                 pi_allow_zero: false,

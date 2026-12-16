@@ -378,24 +378,11 @@ fn codex_folders(
         Duration::from_millis(100),
     )
     .map_err(|_| "codex_database")?;
-    // SQLite must stop CPU-bound scans too, not only lock waits. The callback
-    // borrows this stack deadline only until connection/statement destruction.
-    unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> libc::c_int {
-        let deadline = unsafe { &*(context.cast::<Instant>()) };
-        i32::from(Instant::now() >= *deadline)
-    }
-    unsafe {
-        rusqlite::ffi::sqlite3_progress_handler(
-            connection.handle(),
-            1000,
-            Some(progress),
-            (&deadline as *const Instant).cast_mut().cast(),
-        );
-    }
     // A snapshot the database moved past fails as a database error before
     // any schema error its moved pages may show.
     connection
-        .read(|connection| Ok(codex_folder_rows(connection)))
+        .read_until(&deadline, |connection| Ok(codex_folder_rows(connection)))
+        .map(|(rows, _)| rows)
         .map_err(|_| "codex_database")?
 }
 

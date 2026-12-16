@@ -2558,6 +2558,7 @@ fn test_snapshot(session_id: &str, last_activity: &str) -> SnapshotItem {
         },
         origin: None,
         originator: None,
+        host_dispatch: None,
         attribution_facts: Vec::new(),
     }
 }

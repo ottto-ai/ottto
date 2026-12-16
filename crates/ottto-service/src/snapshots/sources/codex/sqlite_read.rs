@@ -45,7 +45,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The guard VFS. URI-safe, so it goes into the query unencoded.
 const GUARD_VFS: &CStr = c"ottto-codex-read";
@@ -159,6 +159,30 @@ impl CodexSqliteRead {
             .busy_timeout(busy_timeout)
             .context(LoaderStage::Open)?;
         Ok(read)
+    }
+
+    /// Consume the connection so its progress callback cannot outlive the deadline.
+    pub(crate) fn read_until<T>(
+        self,
+        deadline: &Instant,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<(T, Option<SourceStamp>)> {
+        // SQLite must stop CPU-bound scans too, not only lock waits. The callback
+        // borrows this stack deadline only until connection/statement destruction.
+        unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> libc::c_int {
+            let deadline = unsafe { &*(context.cast::<Instant>()) };
+            i32::from(Instant::now() >= *deadline)
+        }
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                self.connection.handle(),
+                1000,
+                Some(progress),
+                (deadline as *const Instant).cast_mut().cast(),
+            );
+        }
+        let result = self.read(read)?;
+        Ok((result, self.after_stamp()))
     }
 
     pub(crate) fn is_snapshot(&self) -> bool {
