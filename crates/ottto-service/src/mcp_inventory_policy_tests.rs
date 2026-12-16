@@ -20,10 +20,15 @@ fn policy_home(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn policy_server(home: &Path, managed: &Path, name: &str) -> ConfiguredServer {
-    discover_servers_in(home, SnapshotSource::ClaudeCode, Some(managed))
-        .into_iter()
-        .find(|server| server.name == name)
-        .expect("the server is still reported")
+    discover_servers_in(
+        home,
+        SnapshotSource::ClaudeCode,
+        Some(managed),
+        &ProjectReads::default(),
+    )
+    .into_iter()
+    .find(|server| server.name == name)
+    .expect("the server is still reported")
 }
 
 /// Harvest `server` and return whether its process ran (it creates `marker`).
@@ -156,7 +161,12 @@ fn managed_mcp_json_vetoes_every_discovered_server() {
     );
     write_json(&managed.join("managed-mcp.json"), json!({"mcpServers": {}}));
 
-    let servers = discover_servers_in(&home, SnapshotSource::ClaudeCode, Some(&managed));
+    let servers = discover_servers_in(
+        &home,
+        SnapshotSource::ClaudeCode,
+        Some(&managed),
+        &ProjectReads::default(),
+    );
     assert_eq!(servers.len(), 2);
     assert!(servers.iter().all(|server| server.disabled));
     assert!(!policy_started(&home, &managed, &marker));

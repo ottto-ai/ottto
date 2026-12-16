@@ -480,6 +480,25 @@ rotating the token and Claude Code saving it; the customer's own short Claude
 Code commands; and Claude processes started under user MCP servers or hooks of
 the `/context` read.
 
+## Accounts used by T3 Code
+
+When T3 Code is installed, authenticated account status lists each T3 Code
+Claude provider under the account whose config folder it uses, in
+`host_apps`. Each provider shows its display name and its two compaction
+settings under T3 Code's own names: **Auto-compact after** (set in T3 Code,
+or not set, and then the account folder's own `settings.json` window or
+Claude Code's default) and **Compact idle threads** (set on the provider, or
+"Use default" with the app-wide value it falls to). Two providers on one
+folder are two rows. A provider with no folder is shown on the default account
+as unconfirmed, because its own environment could point elsewhere.
+
+The daemon reads only named keys of `~/.t3/userdata/settings.json`, again only
+when the file changes, and only while the Claude source is on. It never
+decodes a provider's `environment` (where API keys live) or launch arguments,
+never writes T3 Code's files, and never reads T3 Code's database or secrets.
+Nothing is saved, logged beyond a count line, or uploaded. The match is
+display only: it never moves usage or cost between accounts.
+
 ## Tips
 
 - To get full quota visibility for an account, its default or explicitly

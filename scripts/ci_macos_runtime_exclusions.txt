@@ -1,0 +1,13 @@
+# Exact source path:test name # review reason. Keep each reason on the same line.
+crates/ottto-cli/src/main.rs:tests::open_browser_refuses_untrusted_claim_url # The invalid URL returns before the native browser dispatch.
+crates/ottto-core/src/local_client.rs:local_client::tests::request_unix_socket_until_refuses_an_empty_socket_path # Only Linux adds a real abstract socket and verifies it receives no request.
+crates/ottto-service/src/heap_layout_bound.rs:heap_layout_bound::sampled_scalar_buffer_tests::sampled_completed_accounting_composes_one_diminishing_byte_budget # The pinned compiler enables the same heap-layout assertions on both test builds.
+crates/ottto-service/src/heap_layout_bound.rs:heap_layout_bound::sampled_scalar_buffer_tests::sampled_release_layout_bounds_nested_requested_allocations # The pinned compiler enables the same requested-byte bound assertions on both test builds.
+crates/ottto-service/src/heap_layout_bound.rs:heap_layout_bound::sampled_scalar_buffer_tests::sampled_scalar_buffers_charge_capacity_without_per_byte_traversal # The pinned compiler enables the same scalar-capacity assertions on both test builds.
+crates/ottto-service/src/heap_layout_bound.rs:heap_layout_bound::sampled_scalar_buffer_tests::sampled_shared_strings_charge_padded_allocations # The test asserts computed padding and capacity on both 64-bit test builds.
+crates/ottto-service/src/heap_layout_bound.rs:heap_layout_bound::sampled_scalar_buffer_tests::sampled_unknown_elements_keep_recursive_visit_and_heap_checks # The pinned compiler enables the same recursive-visit assertions on both test builds.
+crates/ottto-service/src/mcp_inventory_version_tests.rs:mcp_inventory::tests::harvest_seed_post_success_failure_restart_and_read_free_dumps # Only Linux adds the inotify positive control and the no-open assertion.
+crates/ottto-service/src/net_transition.rs:net_transition::readiness_tests::quiet_deadline_and_rebuild_suppression # The helper's Mac branch records metrics while the test asserts portable debounce and suppression.
+crates/ottto-service/src/net_transition.rs:net_transition::readiness_tests::route_burst_coalesces_into_one_wake # The helper's Mac branch records metrics while the test asserts portable wake coalescing.
+crates/ottto-service/src/transcript_acquisition/tests.rs:transcript_acquisition::tests::prefix_seal_keeps_proof_fences_and_neither_refuses_by_age # Its metadata helper receives only Chmod, so it cannot exercise the Mac xattr arm.
+crates/ottto-service/src/unix_socket.rs:unix_socket::tests::socket_request_counts_its_control_class # The control-class instrumentation is compiled by cfg(test) on both operating systems.

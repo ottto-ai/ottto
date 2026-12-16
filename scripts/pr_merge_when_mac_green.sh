@@ -4,7 +4,7 @@ set -euo pipefail
 # Enqueue a pull request only after the Public CI (ci.yml) pull-request checks
 # passed on the pull-request run for the PR's current head commit, then wait
 # for the merge queue to merge it. The base branch must have a merge queue:
-# "Rust contracts" (macOS) is skipped on pull requests and runs only there.
+# The queue requires the "Rust contracts" aggregate, which is skipped on PRs.
 
 # Required job name -> its workflow; every other check is informational. Only
 # check runs of the named workflow count, so a same-named job elsewhere cannot
@@ -36,11 +36,11 @@ NOT_ACQUIRED="was not acquired by Runner"
 usage() {
   cat <<'USAGE'
 Usage: pr_merge_when_mac_green.sh [--repo <owner/name>] [--interval <seconds>]
-                                  [--timeout <seconds>] <pr-number>
+                                  [--timeout <seconds>] <pr-number> [<pr-number>...]
 
 Refuses at once unless the base branch has a merge queue. Marks the PR ready
 for review if it is a draft, then waits until each pull-request check
-  "Rust contracts"          (ci.yml, macOS; skipped on pull requests counts as passed)
+  "Rust contracts"          (ci.yml; skipped on pull requests counts as passed)
   "Public surface checks"   (ci.yml, Linux)
   "Rust advisory audit"     (ci.yml, Linux)
   "Dependency review"       (ci.yml, Linux)
@@ -59,12 +59,14 @@ the guard enqueues the same head again, at most twice per guard run, and only
 for a queue run created after this guard run first enqueued the PR.
 The queue's configured merge method applies; no administrator bypass is used.
 Rerunning the guard for a PR that is already queued resumes the wait.
+With several distinct PR numbers, each guard runs concurrently and enqueues its
+PR as soon as it is ready, so ready PRs can share a merge group.
 
 Not ready (keeps waiting): a required check run missing, still queued or in
 progress, skipped or neutral; mergeability UNKNOWN. A workflow_dispatch or push
 run on the same commit is not evidence: it tests the branch head, not the merge
-with the base branch. `gh pr checks` exit 0 is not evidence either, and no
-Linux job stands in for the macOS "Rust contracts" job.
+with the base branch. `gh pr checks` exit 0 is not evidence either. The queue
+requires both the macOS and Ubuntu children of "Rust contracts".
 
 Options:
   --repo      owner/name; default: the repository gh resolves (or GH_REPO)
@@ -87,6 +89,11 @@ Exit codes:
   5  the PR head changed while waiting; rerun for the new head
   6  timed out waiting for required checks or the merge queue
   7  a gh command failed (view, rules, ready, or enqueue)
+
+Batch mode prefixes each guard's output with its PR number and prints one
+summary line per PR. The batch exits 0 if all merged. Otherwise it returns the
+highest-priority failure in order 2, 7, 3, 4, 5, 6, then the first unexpected
+nonzero status in input order. INT and TERM stop the guards (130 and 143).
 USAGE
 }
 
@@ -108,7 +115,61 @@ is_uint() {
   esac
 }
 
-pr=""
+stop_batch() {
+  local status="$1" pid
+  trap '' INT TERM
+  # Each worker has its own process group, including its poll and output commands.
+  for pid in $(jobs -pr); do
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  wait
+  exit "$status"
+}
+
+run_batch() {
+  local prs=("$@") pids=() statuses=()
+  local pr i status result priority batch_priority=0 batch_status=0
+
+  set -m
+  trap 'stop_batch 130' INT
+  trap 'stop_batch 143' TERM
+  for pr in "${prs[@]}"; do
+    (
+      set +m
+      "$BASH" "${BASH_SOURCE[0]}" --interval "$interval" --timeout "$timeout" "$pr" 2>&1 \
+        | awk -v prefix="#$pr: " '{ print prefix $0; fflush() }'
+    ) &
+    pids+=("$!")
+  done
+
+  for i in "${!pids[@]}"; do
+    status=0
+    wait "${pids[i]}" || status=$?
+    statuses[i]="$status"
+  done
+
+  for i in "${!prs[@]}"; do
+    status="${statuses[i]}"
+    case "$status" in
+      0) result=merged; priority=0 ;;
+      "$EXIT_USAGE") result=usage; priority=7 ;;
+      "$EXIT_GH") result=gh-error; priority=6 ;;
+      "$EXIT_REFUSED") result=refused; priority=5 ;;
+      "$EXIT_RED") result=red; priority=4 ;;
+      "$EXIT_HEAD_MOVED") result=head-moved; priority=3 ;;
+      "$EXIT_TIMEOUT") result=timeout; priority=2 ;;
+      *) result=failed; priority=1 ;;
+    esac
+    printf '#%s %s exit=%s\n' "${prs[i]}" "$result" "$status"
+    if [ "$priority" -gt "$batch_priority" ]; then
+      batch_priority="$priority"
+      batch_status="$status"
+    fi
+  done
+  exit "$batch_status"
+}
+
+prs=()
 interval="$DEFAULT_INTERVAL"
 timeout="$DEFAULT_TIMEOUT"
 
@@ -138,20 +199,41 @@ while [ "$#" -gt 0 ]; do
       die "$EXIT_USAGE" "unknown option: $1"
       ;;
     *)
-      [ -z "$pr" ] || die "$EXIT_USAGE" "only one PR number is accepted"
-      pr="$1"
+      prs+=("$1")
       shift
       ;;
   esac
 done
 
-[ -n "$pr" ] || { usage >&2; die "$EXIT_USAGE" "missing PR number"; }
-is_uint "$pr" || die "$EXIT_USAGE" "PR must be a number: $pr"
-pr=$((10#$pr))
+[ -n "${prs[0]:-}" ] || { usage >&2; die "$EXIT_USAGE" "missing PR number"; }
+if [ "${#prs[@]}" -eq 1 ]; then
+  pr="${prs[0]}"
+  is_uint "$pr" || die "$EXIT_USAGE" "PR must be a number: $pr"
+  pr=$((10#$pr))
+else
+  seen=" "
+  for i in "${!prs[@]}"; do
+    pr="${prs[i]}"
+    is_uint "$pr" || die "$EXIT_USAGE" "PR must be a number: $pr"
+    # Strip leading zeroes so alternate spellings cannot launch two guards.
+    number="${pr#"${pr%%[!0]*}"}"
+    number="${number:-0}"
+    [ "$number" = "$((10#$number))" ] || die "$EXIT_USAGE" "PR number is out of range: $pr"
+    case "$seen" in
+      *" $number "*) die "$EXIT_USAGE" "duplicate PR number: $pr" ;;
+    esac
+    seen="$seen$number "
+    prs[i]="$number"
+  done
+fi
 is_uint "$interval" || die "$EXIT_USAGE" "--interval must be whole seconds: $interval"
 is_uint "$timeout" || die "$EXIT_USAGE" "--timeout must be whole seconds: $timeout"
 [ "$interval" -ge "$MIN_INTERVAL" ] \
   || die "$EXIT_USAGE" "--interval must be at least $MIN_INTERVAL seconds"
+
+if [ "${#prs[@]}" -gt 1 ]; then
+  run_batch "${prs[@]}"
+fi
 
 for tool in gh jq; do
   command -v "$tool" >/dev/null 2>&1 || die "$EXIT_USAGE" "required command not found: $tool"
@@ -346,9 +428,10 @@ queue_query() {
 }
 
 # Returns 0 when queue run $1 has finished, every one of its jobs is listed,
-# and every unsuccessful job never ran a step and GitHub annotated it as not
-# acquired by a runner; 2 while the run or a job is unfinished; 1 otherwise, including
-# any read error.
+# and every root failure is an annotated runner acquisition miss.
+# The Rust aggregate can run and fail specifically because a required child
+# missed acquisition. Its own coverage, setup or other failure still blocks.
+# 2 while the run or a job is unfinished; 1 otherwise, including any read error.
 not_acquired_only() {
   local run jobs bad id
   run="$(gh api "repos/{owner}/{repo}/actions/runs/$1")" || return 1
@@ -360,10 +443,29 @@ not_acquired_only() {
     return 2
   fi
   bad="$(printf '%s' "$jobs" | jq -r '
-    [.jobs[]
-     | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")]
-    | if length == 0 or any(.[]; any(.steps[]?; .conclusion != null)) then "no"
-      else .[].id end')" || return 1
+    def bad: .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral";
+    def unstarted: all(.steps[]?; .conclusion == null);
+    def child_gate_failed:
+      .name == "Rust contracts" and .conclusion == "failure"
+      and ([.steps[]? | select(.conclusion != "success" and .conclusion != "skipped") |
+             [.name, .conclusion]] == [["Require Rust children", "failure"]]);
+    def children:
+      [.[] | select(.name == "Rust contracts (macOS)" or .name == "Rust contracts (Ubuntu)")];
+    .jobs as $all
+    | ($all | children) as $children
+    | if ($children | length) > 0 and (
+           ([$children[].name] | sort) != ["Rust contracts (Ubuntu)", "Rust contracts (macOS)"]
+           or ([$all[] | select(.name == "Rust contracts")] | length) != 1
+         ) then "no"
+      elif any($children[]; .conclusion == "skipped" or .conclusion == "neutral") then "no"
+      else
+        [$all[] | select(bad)] as $bad
+        | if any($children[]; bad and unstarted) then
+            [$bad[] | select(child_gate_failed | not)]
+          else $bad
+          end
+        | if length == 0 or any(.[]; unstarted | not) then "no" else .[].id end
+      end')" || return 1
   [ -n "$bad" ] && [ "$bad" != no ] || return 1
   for id in $bad; do
     gh api "repos/{owner}/{repo}/check-runs/$id/annotations" \

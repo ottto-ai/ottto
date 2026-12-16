@@ -127,7 +127,9 @@ pub(crate) fn resolve_claude_mode(settings_files: &[&Path]) -> ClaudeInstruction
     for path in settings_files {
         match read_claude_settings_document(path) {
             ClaudeSettingsDocument::Missing => {}
-            ClaudeSettingsDocument::Failed => return ClaudeInstructionMode::Unknown,
+            ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Malformed => {
+                return ClaudeInstructionMode::Unknown
+            }
             ClaudeSettingsDocument::Parsed(document) => {
                 if !collect_mode_values(&document, &mut values) {
                     return ClaudeInstructionMode::Unknown;
@@ -187,9 +189,11 @@ pub(crate) fn build_instruction_inventory(
     observed: &BTreeSet<PathBuf>,
     claude_mode: ClaudeInstructionMode,
     paths: InventoryPaths,
+    started_in_workspace: bool,
 ) -> Option<InstructionInventory> {
     let toplevel = crate::context_footprint::git_toplevel(workspace)?;
-    let started_at_root = canonical_or_self(workspace) == canonical_or_self(&toplevel);
+    let started_at_root =
+        started_in_workspace && canonical_or_self(workspace) == canonical_or_self(&toplevel);
     let files = match paths {
         InventoryPaths::Withhold => InstructionInventoryFiles {
             complete: false,
@@ -215,7 +219,7 @@ fn collect_files(
     for name in ROOT_FILES {
         stat_into(toplevel, name.to_string(), &mut found, &mut reasons);
     }
-    match nested_agents_paths(toplevel, &mut reasons) {
+    match nested_agents_paths(toplevel, deadline, &mut reasons) {
         Some(nested) => {
             let mut chain_checked = BTreeSet::new();
             'nested: for agents in nested {
@@ -252,6 +256,10 @@ fn collect_files(
                     folder = dir.parent();
                 }
             }
+        }
+        // The index read is bounded by the same deadline.
+        None if Instant::now() >= deadline => {
+            reasons.insert(PartialReason::TimeBudget);
         }
         None => {
             reasons.insert(PartialReason::GitFailed);
@@ -316,15 +324,20 @@ fn capped_entries(
 }
 
 /// Tracked nested AGENTS.md paths in bytewise order, from the index only (no
-/// untracked walk). `None` when git failed, timed out or over-produced.
+/// untracked walk). `None` when git failed, over-produced or did not finish
+/// by the collector's `deadline`. The git process cannot fetch, run a
+/// command or prompt, whatever the repository's config (see
+/// `context_footprint::git_command`).
 fn nested_agents_paths(
     toplevel: &Path,
+    deadline: Instant,
     reasons: &mut BTreeSet<PartialReason>,
 ) -> Option<BTreeSet<String>> {
-    let output = crate::context_footprint::git_stdout_capped(
+    let output = crate::context_footprint::git_stdout_capped_until(
         toplevel,
         &["ls-files", "-z", "--", "AGENTS.md", ":(glob)**/AGENTS.md"],
         LS_FILES_MAX_BYTES,
+        deadline,
     )
     .ok()?;
     let mut paths = BTreeSet::new();
@@ -407,13 +420,22 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::{build_instruction_inventory as build, *};
     use crate::test_scratch;
     use std::fs;
     use std::process::Command;
 
     const FIXTURE: &str =
         include_str!("../../../fixtures/context-footprint/instruction-inventory-v1.json");
+
+    fn build_instruction_inventory(
+        workspace: &Path,
+        observed: &BTreeSet<PathBuf>,
+        mode: ClaudeInstructionMode,
+        paths: InventoryPaths,
+    ) -> Option<InstructionInventory> {
+        build(workspace, observed, mode, paths, true)
+    }
 
     fn fixture_variant(name: &str) -> Value {
         let fixture: Value = serde_json::from_str(FIXTURE).unwrap();

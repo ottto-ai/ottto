@@ -301,13 +301,324 @@ pub(crate) fn empty_working_dir() -> std::io::Result<EmptyWorkingDir> {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
-    std::fs::create_dir(&path)?;
+    create_owner_only_dir(&path)?;
+    Ok(EmptyWorkingDir { path })
+}
+
+/// Created owner-only in the `mkdir` itself, so nothing else is ever chmodded.
+fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// The one fixed folder, inside the support folder, that the `/context` read
+/// starts Claude Code in. Fixed rather than fresh per run: Claude Code keeps a
+/// small per-folder entry in its own config for every folder it starts in.
+pub(crate) const FIXED_EMPTY_DIR_NAME: &str = "claude-empty-cwd";
+
+/// Where the fixed folder is: Claude Code's working folder for the read.
+pub(crate) fn fixed_empty_dir_path(support_dir: &Path) -> std::path::PathBuf {
+    support_dir.join(FIXED_EMPTY_DIR_NAME)
+}
+
+/// Why the fixed folder was not used for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedEmptyDirRefusal {
+    NotADirectory,
+    Symlink,
+    #[cfg(unix)]
+    NotOwned,
+    NotEmpty,
+    InUse,
+    Unavailable,
+}
+
+impl FixedEmptyDirRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::NotADirectory => "not_a_directory",
+            Self::Symlink => "symlink",
+            #[cfg(unix)]
+            Self::NotOwned => "not_owned",
+            Self::NotEmpty => "not_empty",
+            Self::InUse => "in_use",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+static FIXED_EMPTY_DIR_IN_USE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The fixed folder, checked empty and owner-only for one run. The guard
+/// stays with the child until it settles. Contents that appear during a run
+/// are preserved, and prevent the next acquisition.
+pub(crate) struct FixedEmptyDir {
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    dir: std::fs::File,
+}
+
+#[cfg(unix)]
+pub(crate) fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+/// Refuse macOS access grants beyond the Unix mode bits. Deny entries
+/// cannot grant access, and a home folder can carry a deny-delete entry.
+#[cfg(target_os = "macos")]
+pub(crate) fn acl_grants_no_access(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            index: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_uint) -> libc::c_int;
+    }
+    // SAFETY: the descriptor stays open through the call. On Darwin this
+    // function queries the extended ACL, returning ENOENT when absent.
+    let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+    if acl.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+    }
+    let mut index = ACL_FIRST_ENTRY;
+    let denies_only = loop {
+        let mut entry = std::ptr::null_mut();
+        // SAFETY: the ACL came from acl_get_fd, is still live, and entry is
+        // writable storage for an ACL entry borrowed from it.
+        if unsafe { acl_get_entry(acl, index, &mut entry) } != 0 {
+            // Darwin signals the end of a valid ACL's entries with EINVAL.
+            break std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        }
+        let mut tag = 0;
+        // SAFETY: the successful call above returned an entry in the live ACL.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            break false;
+        }
+        index = ACL_NEXT_ENTRY;
+    };
+    // SAFETY: the non-null ACL is allocated by acl_get_fd and owned here.
+    unsafe { acl_free(acl) };
+    denies_only
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn acl_grants_no_access(_file: &std::fs::File) -> bool {
+    // Linux POSIX ACLs are constrained by the group class mode bits.
+    true
+}
+
+impl FixedEmptyDir {
+    /// A retained identity for resolving relative paths from the capture.
+    #[cfg(unix)]
+    pub(crate) fn clone_directory(&self) -> std::io::Result<std::fs::File> {
+        self.dir.try_clone()
+    }
+
+    /// Starts `command`'s process in this directory.
+    pub(crate) fn start_in(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            start_in_dir(command, &self.dir)
+        }
+        #[cfg(not(unix))]
+        {
+            command.current_dir(&self.path);
+            Ok(())
+        }
+    }
+}
+
+impl Drop for FixedEmptyDir {
+    fn drop(&mut self) {
+        FIXED_EMPTY_DIR_IN_USE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Starts `command`'s process in the directory `dir` is open on, whatever its
+/// path names by the time the process starts.
+#[cfg(unix)]
+pub(crate) fn start_in_dir(
+    command: &mut std::process::Command,
+    dir: &std::fs::File,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // A close-on-exec copy that the command owns and drops with itself.
+    let dir = dir.try_clone()?;
+    // SAFETY: `fchdir` is async-signal-safe and uses only this descriptor,
+    // which the closure keeps open.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(dir.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Opens a directory for [`start_in_dir`]; `no_follow` refuses a link as the
+/// last path component.
+#[cfg(unix)]
+pub(crate) fn open_dir(path: &Path, no_follow: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut flags = libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if no_follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn clear_errno() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // SAFETY: errno is thread-local and always valid to write.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: errno is thread-local and always valid to write.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+/// Check through the held directory and stop at the first real entry.
+#[cfg(unix)]
+fn directory_is_empty(dir: &std::fs::File) -> Option<bool> {
+    use std::os::fd::IntoRawFd;
+    // `fdopendir` owns and closes its descriptor: give it a close-on-exec copy.
+    let copy = dir.try_clone().ok()?.into_raw_fd();
+    // SAFETY: `copy` is an open directory descriptor this function owns.
+    let stream = unsafe { libc::fdopendir(copy) };
+    if stream.is_null() {
+        // SAFETY: still owned here, since `fdopendir` failed.
+        unsafe { libc::close(copy) };
+        return None;
+    }
+    // SAFETY: `stream` is a valid directory stream until `closedir` below;
+    // the copy shares the handle's offset, so start from the top.
+    unsafe { libc::rewinddir(stream) };
+    let empty = loop {
+        clear_errno();
+        // SAFETY: as above.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(0) | None
+            )
+            .then_some(true);
+        }
+        // SAFETY: `readdir` returned a valid entry with a NUL-terminated name.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            break Some(false);
+        }
+    };
+    // SAFETY: closes the stream and its descriptor exactly once.
+    unsafe { libc::closedir(stream) };
+    empty
+}
+
+/// Takes `<support_dir>/claude-empty-cwd` for one run, creating it (owner-only)
+/// when missing. Refuses, and never changes or removes anything, when the path
+/// is a link, not a directory, not owned by this user or not empty, or while
+/// another run (or a child of one still being settled) holds it.
+pub(crate) fn fixed_empty_working_dir(
+    support_dir: &Path,
+) -> Result<FixedEmptyDir, FixedEmptyDirRefusal> {
+    use std::sync::atomic::Ordering;
+    if FIXED_EMPTY_DIR_IN_USE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(FixedEmptyDirRefusal::InUse);
+    }
+    let path = fixed_empty_dir_path(support_dir);
+    match check_fixed_empty_dir(&path) {
+        Ok(dir) => Ok(dir),
+        Err(refusal) => {
+            FIXED_EMPTY_DIR_IN_USE.store(false, Ordering::Release);
+            Err(refusal)
+        }
+    }
+}
+
+/// On error nothing is held: the caller releases the in-use flag, and no
+/// [`FixedEmptyDir`] exists.
+fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefusal> {
+    match create_owner_only_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(FixedEmptyDirRefusal::Unavailable),
+    }
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+    if metadata.file_type().is_symlink() {
+        return Err(FixedEmptyDirRefusal::Symlink);
+    }
+    if !metadata.is_dir() {
+        return Err(FixedEmptyDirRefusal::NotADirectory);
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Check, repair and launch through the same directory handle.
+        let dir = open_dir(path, true).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        let opened = dir
+            .metadata()
+            .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        if !same_file(&opened, &metadata) {
+            return Err(FixedEmptyDirRefusal::Unavailable);
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if opened.uid() != unsafe { libc::geteuid() } {
+            return Err(FixedEmptyDirRefusal::NotOwned);
+        }
+        if !acl_grants_no_access(&dir) {
+            return Err(FixedEmptyDirRefusal::Unavailable);
+        }
+        let empty = |dir: &std::fs::File| match directory_is_empty(dir) {
+            Some(true) => Ok(()),
+            Some(false) => Err(FixedEmptyDirRefusal::NotEmpty),
+            None => Err(FixedEmptyDirRefusal::Unavailable),
+        };
+        empty(&dir)?;
+        if opened.mode() & 0o777 != 0o700 {
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+            // Another writer may have added something before the repair.
+            empty(&dir)?;
+        }
+        Ok(FixedEmptyDir { dir })
     }
-    Ok(EmptyWorkingDir { path })
+    #[cfg(not(unix))]
+    {
+        let mut entries = std::fs::read_dir(path).map_err(|_| FixedEmptyDirRefusal::Unavailable)?;
+        if entries.next().is_some() {
+            return Err(FixedEmptyDirRefusal::NotEmpty);
+        }
+        Ok(FixedEmptyDir {
+            path: path.to_path_buf(),
+        })
+    }
 }
 
 /// Ownership for the Unix MCP/context probes only. Verify retains its existing
@@ -378,6 +689,8 @@ pub(crate) mod probe {
         child: Child,
         stdin: Option<File>,
         stdout: Option<File>,
+        /// Dropped only with the packet, after the child has settled.
+        _held: Option<Box<dyn std::any::Any + Send>>,
     }
 
     enum Event {
@@ -615,9 +928,16 @@ pub(crate) mod probe {
                     child,
                     stdin,
                     stdout: Some(stdout),
+                    _held: None,
                 }),
                 reservation,
             })
+        }
+
+        /// Keeps `value` until the child has settled, also when its cleanup
+        /// worker settles it after the caller returned.
+        pub(crate) fn hold_until_settled(&mut self, value: Box<dyn std::any::Any + Send>) {
+            self.packet.as_mut().expect("owned probe")._held = Some(value);
         }
 
         pub(crate) fn stdin_stdout(&mut self) -> (&mut File, &mut File) {

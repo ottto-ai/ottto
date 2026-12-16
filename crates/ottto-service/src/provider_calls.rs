@@ -3,7 +3,7 @@
 //! become result classes. Every site that contacts OpenAI or Anthropic, over
 //! HTTP or through a provider CLI, records one line here after the call.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub(crate) use ottto_core::provider_call_log::{
@@ -26,6 +26,13 @@ pub(crate) fn trigger_or(default: Trigger) -> Trigger {
 
 /// The account identifier hash a Claude login's `.claude.json` names.
 pub(crate) fn claude_slot_account_hash(slot: &ottto_core::ClaudeConfigDirSlot) -> Option<String> {
+    claude_slot_account_hash_with(slot, ottto_core::claude_cli_account_identifier_hash_at)
+}
+
+pub(crate) fn claude_slot_account_hash_with(
+    slot: &ottto_core::ClaudeConfigDirSlot,
+    read: impl FnOnce(&Path) -> String,
+) -> Option<String> {
     let path = match slot {
         ottto_core::ClaudeConfigDirSlot::Default => ottto_core::default_claude_cli_config_path(),
         ottto_core::ClaudeConfigDirSlot::Registered { .. } => {
@@ -35,7 +42,7 @@ pub(crate) fn claude_slot_account_hash(slot: &ottto_core::ClaudeConfigDirSlot) -
     if !readable_for_account(&path) {
         return None;
     }
-    let hash = ottto_core::claude_cli_account_identifier_hash_at(&path);
+    let hash = read(&path);
     (!hash.is_empty()).then_some(hash)
 }
 
