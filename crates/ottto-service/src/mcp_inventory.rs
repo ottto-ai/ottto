@@ -521,20 +521,10 @@ pub(crate) fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// The user's Claude Code settings files, lowest precedence first.
-fn claude_user_settings(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".claude").join("settings.json"),
-        home.join(".claude").join("settings.local.json"),
-    ]
-}
-
-/// A project's Claude Code settings files, lowest precedence first.
-fn claude_project_settings(project_dir: &Path) -> Vec<PathBuf> {
-    vec![
-        project_dir.join(".claude").join("settings.json"),
-        project_dir.join(".claude").join("settings.local.json"),
-    ]
+/// Claude Code settings under a home or project, lowest precedence first.
+fn claude_settings_paths(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join(".claude");
+    vec![dir.join("settings.json"), dir.join("settings.local.json")]
 }
 
 /// Read the deferral settings from the `env` blocks of the user's, then the
@@ -544,12 +534,12 @@ fn claude_loading_env(
     project: Option<(&Path, &ProjectReads)>,
 ) -> Option<ClaudeLoadingEnv> {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
-    let user = claude_user_settings(home)
+    let user = claude_settings_paths(home)
         .into_iter()
         .filter_map(|path| load_json(&path))
         .map(ClaudeSettingsDocument::Parsed);
     let project = project.into_iter().flat_map(|(dir, reads)| {
-        claude_project_settings(dir)
+        claude_settings_paths(dir)
             .into_iter()
             .map(move |path| reads.loading_settings(&path))
     });
@@ -910,7 +900,7 @@ fn discover_claude_code(home: &Path, reads: &ProjectReads) -> Vec<ConfiguredServ
     let mut servers: BTreeMap<String, ConfiguredServer> = BTreeMap::new();
     // Project servers awaiting approval; any loaded server of the name replaces one.
     let mut pending = std::collections::BTreeSet::new();
-    let user_settings: Vec<Value> = claude_user_settings(home)
+    let user_settings: Vec<Value> = claude_settings_paths(home)
         .iter()
         .filter_map(|path| load_json(path))
         .collect();
@@ -1227,28 +1217,23 @@ pub(crate) fn claude_has_managed_mcp_config() -> bool {
 }
 
 /// Discover `source`'s servers, then veto the Claude Code servers its
-/// managed and deny policy blocks (read from `claude_managed_dir`), so they
+/// managed and deny policy blocks (read from `managed_dir`), so they
 /// are reported disabled and never started. Project config is read through
 /// `reads`, once per path.
 fn discover_servers_in(
     home: &Path,
     source: SnapshotSource,
-    claude_managed_dir: Option<&Path>,
+    managed_dir: Option<&Path>,
     reads: &ProjectReads,
 ) -> Vec<ConfiguredServer> {
     match source {
         SnapshotSource::ClaudeCode => {
             let mut servers = discover_claude_code(home, reads);
-            let user_settings: Vec<Value> = claude_user_settings(home)
+            let user_settings: Vec<Value> = claude_settings_paths(home)
                 .iter()
                 .filter_map(|path| load_json(path))
                 .collect();
-            managed_policy::apply_claude_policy(
-                &mut servers,
-                &user_settings,
-                claude_managed_dir,
-                reads,
-            );
+            managed_policy::apply_claude_policy(&mut servers, &user_settings, managed_dir, reads);
             servers
         }
         SnapshotSource::Codex => discover_codex(home, reads),

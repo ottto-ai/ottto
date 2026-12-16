@@ -5,7 +5,7 @@
 //! workspace-selected Claude account file has its own byte cap.
 //! Each harvest cycle logs the refused reads by reason without path or content.
 
-use super::{claude_project_settings, get_disabled_servers};
+use super::{claude_settings_paths, get_disabled_servers};
 use crate::snapshots::{
     parse_claude_settings_bytes, read_bounded_settings_file, ClaudeSettingsDocument,
     SettingsFileOwner, SettingsFileRefusal,
@@ -52,7 +52,7 @@ impl ProjectReads {
     /// A project's parsed settings files, or `None` when one was refused.
     pub(super) fn project_settings(&self, dir: &Path) -> Option<Vec<Value>> {
         let mut parsed = Vec::new();
-        for path in claude_project_settings(dir) {
+        for path in claude_settings_paths(dir) {
             match self.settings(&path) {
                 ClaudeSettingsDocument::Parsed(value) => parsed.push(value),
                 ClaudeSettingsDocument::Failed => return None,
@@ -149,7 +149,7 @@ pub(super) fn cross_project_disables(
         .and_then(Value::as_object);
     for (dir, config) in projects.into_iter().flatten() {
         names.extend(get_disabled_servers(config));
-        for settings in claude_project_settings(Path::new(dir)) {
+        for settings in claude_settings_paths(Path::new(dir)) {
             if let ClaudeSettingsDocument::Parsed(value) = reads.settings(&settings) {
                 names.extend(get_disabled_servers(&value));
             }
