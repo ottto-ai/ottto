@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
 /// One serialized budget per upload.
@@ -69,6 +70,25 @@ pub(super) struct RootRow {
     pub(super) account_identifier_hash: Option<String>,
     pub(super) organization_identifier_hash: Option<String>,
     pub(super) auto_memory: AutoMemory,
+    /// Both only while the hint asks; absent for a skipped folder, and
+    /// `auto_compact` also when a settings file cannot be read. Posted like
+    /// any body change: retried until accepted, unchanged content weekly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auto_compact: Option<AutoCompactRow>,
+    /// UTC day of the newest project folder change: an approximate last
+    /// session start (a resumed session does not move it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_session_day: Option<String>,
+}
+
+/// Nulls are sent: a null window means Claude Code's default applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct AutoCompactRow {
+    pub(super) window_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) window_tokens_by_model: BTreeMap<String, u64>,
+    pub(super) enabled: Option<bool>,
+    pub(super) source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]

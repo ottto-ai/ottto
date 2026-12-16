@@ -52,13 +52,13 @@
   share one machine. For compile and test feedback, push a branch and run the
   free Linux lane on it: `gh workflow run linux-tests.yml --ref <branch>`, then
   read `Rust tests (Linux)`. Pull-request runs use no macOS runner either: the
-  macOS `Rust contracts` job runs only in the merge queue, on manual dispatch and
-  in the daily `main` cache refresh. Build locally only when
+  macOS child of `Rust contracts` runs only in the merge queue, on manual dispatch
+  and in the daily `main` cache refresh. Build locally only when
   no CI path works: one changed crate, one build at a time, on an idle machine,
   and say why in your report. Linux unit-test builds also run the heap-layout
   (`layout_supported()`) paths; macOS APIs, tools and `cfg(target_os = "macos")`
-  tests still run only on the Mac. A Linux green is fast feedback, not Mac evidence;
-  the macOS `Rust contracts` job in the merge queue stays the merge gate.
+  tests still run on the Mac. The queue's `Rust contracts` verdict requires both
+  the selected macOS tests and the full Ubuntu runtime suite on the merged SHA.
 - CI runs on ready pull requests. Draft pushes start no jobs; marking the PR
   ready (the merge guard does) starts both workflows. For feedback on a draft,
   dispatch `linux-tests.yml` on its branch. Do not also start Public CI by
@@ -97,18 +97,17 @@
 - Merge only with `scripts/pr_merge_when_mac_green.sh <pr>`. It marks a draft
   ready, waits until the pull-request checks on the PR's head commit pass
   (`ci.yml`: `Public surface checks`, `Rust advisory audit`, `Dependency review`,
-  with macOS `Rust contracts` skipped on pull requests; `linux-tests.yml`: `Rust
+  with `Rust contracts` skipped on pull requests; `linux-tests.yml`: `Rust
   tests (Linux)`, `Rust format (Linux)`), and enqueues
   exactly that head. `main`'s ruleset requires `Rust contracts`, `Public surface
   checks` and `Rust advisory audit` in the merge queue. `gh pr checks` exit 0 is
-  not evidence, and no Linux job stands in for the macOS `Rust contracts` job. A
-  manually started (`workflow_dispatch`) run tests the branch head, not the
-  merge with `main`.
+  not evidence. The queue requires both platform jobs through `Rust contracts`.
+  A manually started (`workflow_dispatch`) run tests only the branch head.
 - The PR title becomes the squash subject on `main`: keep it a plain
   conventional title with no internal tracking tags. The guard refuses a title
   that matches the local deny list in `OTTTO_PR_TITLE_DENY_FILE` (default
   `${XDG_CONFIG_HOME:-~/.config}/ottto/pr-title-deny.ere`) when that file exists.
-- `main` has a merge queue: the guard enqueues the PR and waits for the merge (default timeout 2 h; rerunning it for a queued PR resumes the wait). The queue retests the PR on top of `main` and the PRs ahead of it, including the macOS `Rust contracts` job; a PR that fails there is removed (exit 4, with the failing run): fix it, push and rerun the guard.
+- `main` has a merge queue: the guard enqueues the PR and waits for the merge (default timeout 2 h; rerunning it for a queued PR resumes the wait). The queue retests the PR on top of `main` and the PRs ahead of it, including both children of `Rust contracts`; a PR that fails there is removed (exit 4, with the failing run): fix it, push and rerun the guard.
 - The author merges its own reviewed, green, mergeable PR; no merge window, slot
   or extra approval is needed. Wait only for a real dependency or conflict, an
   explicit dated hold, or an announced release freeze.

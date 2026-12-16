@@ -2661,6 +2661,7 @@ fn status_contract_with_selected_operation(
         retained_provisional_login_count: None,
         // This daemon's consent also withholds background limit reads.
         consent_covers_limit_reads: Some(true),
+        host_apps: Vec::new(),
     }
 }
 

@@ -30,6 +30,41 @@ pub(in crate::control) fn load_claude_config_slot_settings(
         .map(crate::claude_browser_auth::annotate_status)
 }
 
+/// Adds the settings of desktop apps that run Claude Code with these
+/// accounts to a Claude account reply. Read only while the Claude source is
+/// approved and not paused, so a pause, a sign-out or a withdrawn approval
+/// stops this read too.
+pub(in crate::control) fn with_host_app_settings(
+    mut status: ottto_protocol::ClaudeAccountsStatusV1,
+) -> ottto_protocol::ClaudeAccountsStatusV1 {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return status;
+    };
+    if claude_source_reads_allowed() {
+        status.host_apps = crate::agent_configs::t3_settings::host_app_settings(&status, &home)
+            .into_iter()
+            .collect();
+    }
+    status
+}
+
+/// The Claude source is approved on this device and not paused. Reads only
+/// local files: no Keychain item.
+fn claude_source_reads_allowed() -> bool {
+    !source_patch_disabled(&SourceKind::ClaudeCode)
+        && FileDeviceStore::default()
+            .load()
+            .ok()
+            .flatten()
+            .is_some_and(|device| {
+                crate::snapshot_sync::agent_status_source_enabled_in(
+                    &device,
+                    &default_support_dir(),
+                    &SourceKind::ClaudeCode,
+                )
+            })
+}
+
 fn complete_claude_registry_mutation(
     status: ottto_protocol::ClaudeAccountsStatusV1,
 ) -> ottto_protocol::ClaudeAccountsStatusV1 {

@@ -276,6 +276,9 @@ run_step P "shellcheck public scripts" bash -c 'shellcheck scripts/*.sh'
 run_step P "test local autoreview helper" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_autoreview.py
 run_step P "test money equivalence decoded-body comparison" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_money_equivalence.py
 run_step P "test runtime test split" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_ci_runtime_tests.py
+# A test that compiles only for macOS never runs on Ubuntu, so the queue's split
+# needs it in ci_macos_runtime_tests.txt. Catch a missing entry on the PR.
+run_step P "check macOS test selection" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci_rust_coverage.py check-macos-selection
 run_step P "test flaky test report" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_flaky_tests.py
 run_step P "test previous-release carry checks" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_previous_release_carry.py
 run_step P "test PR merge guard" bash scripts/test_pr_merge_when_mac_green.sh
