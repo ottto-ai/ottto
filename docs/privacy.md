@@ -364,7 +364,10 @@ it checks the paths open for writing by the user's own processes in that job's t
 once per scan. This tree evidence requires a live job process with its original start.
 
 After a timer wrapper exits, a running Claude Code or Codex process can still
-belong to that job. For Codex a bounded `lsof` lookup lists open rollouts for
+belong to that job. The provider must mark the run as headless and its live
+process chain must reach launchd without a controlling terminal. This rules
+out interactive sessions in a terminal server the job left running.
+For Codex a bounded `lsof` lookup lists open rollouts for
 the same user. The daemon verifies the unique writer through its writable file
 descriptors. For Claude Code it verifies the unique session registration. Both
 the transcript and its earliest observed activity must start during that process.

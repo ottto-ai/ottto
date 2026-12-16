@@ -44,6 +44,7 @@ pub(super) struct ProcessRecord {
     pub(super) parent: u32,
     pub(super) started_unix_seconds: u64,
     pub(super) started_us: u64,
+    pub(super) terminal: bool,
     pub(super) uid: u32,
 }
 
@@ -379,6 +380,17 @@ fn ancestors(
     values
 }
 
+/// A timer can start a terminal server that later accepts interactive
+/// commands. Those sessions inherit both coalitions too. Decline any live
+/// chain containing a terminal or missing a link back to launchd.
+pub(super) fn detached_chain(host: &impl ProcessHost, pid: u32, owner: ProcessRecord) -> bool {
+    let chain = ancestors(host, pid, owner);
+    chain
+        .values()
+        .all(|p| !p.terminal && p.uid == host.user_id())
+        && chain.values().any(|p| p.parent == LAUNCHD_PID)
+}
+
 /// Open files across a running job's process tree. The root must still be the
 /// job's own process. Any other process counts only when it is still the
 /// listed parent's child and started no earlier than that parent, so a reused
@@ -653,6 +665,8 @@ mod native {
                 parent: info.pbi_ppid,
                 started_unix_seconds: info.pbi_start_tvsec,
                 started_us: info.pbi_start_tvusec,
+                // PROC_FLAG_CTTY and PROC_FLAG_CONTROLT from sys/proc_info.h.
+                terminal: info.pbi_flags & (0x40 | 0x80) != 0,
                 uid: info.pbi_uid,
             })
         }
@@ -812,7 +826,7 @@ crate::heap_layout_bound::fields!(LiveScan; jobs, rollouts, claude_registries, j
 
 crate::heap_layout_bound::fields!(RunningJob; pid, started_unix_seconds);
 
-crate::heap_layout_bound::fields!(ProcessRecord; parent, started_unix_seconds, started_us, uid);
+crate::heap_layout_bound::fields!(ProcessRecord; parent, started_unix_seconds, started_us, terminal, uid);
 
 crate::heap_layout_bound::fields!(ClaudeSessionClaim; pid, session_id, proc_start);
 
@@ -969,6 +983,7 @@ mod tests {
             normalized_template: None,
             repository_hash: Some("repository"),
             source_started_at: Some("2026-10-14T14:55:37Z"),
+            headless: true,
             source_session_id: session_id,
             transcript_path,
         }
@@ -1068,6 +1083,7 @@ mod tests {
             parent,
             started_unix_seconds,
             started_us: 0,
+            terminal: false,
             uid: USER,
         }
     }
@@ -1449,6 +1465,28 @@ mod tests {
             assert_eq!(check(&host, source, None), None);
         }
         assert_eq!(check(&host, SnapshotSource::Pi, born), None);
+        // Interactive/background sessions can inherit both job IDs
+        // from a detached terminal server. Reject them even on a timer.
+        let mut interactive = session(SnapshotSource::ClaudeCode, "detached", &path);
+        interactive.headless = false;
+        assert!(scan_inventory(SnapshotSource::ClaudeCode, &[JOB])
+            .live_owner_labels(&interactive, &host, &Mutex::default(), SystemTime::now())
+            .is_empty());
+        // A headless command typed in that terminal is still interactive.
+        host.set(700, record(600, start));
+        host.set(
+            600,
+            ProcessRecord {
+                terminal: true,
+                ..record(1, start)
+            },
+        );
+        assert_eq!(check(&host, SnapshotSource::Codex, born), None);
+        host.set(600, record(1, start));
+        assert_eq!(
+            check(&host, SnapshotSource::Codex, born),
+            Some(format!("opaque-{JOB}"))
+        );
         host.open_files.insert(701, vec![path.clone()]);
         assert_eq!(check(&host, SnapshotSource::Codex, born), None);
         host.open_files.remove(&701);

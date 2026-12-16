@@ -127,6 +127,9 @@ pub(super) fn owner_label(
     {
         return None;
     }
+    if !super::live_owner::detached_chain(host, pid, record) {
+        return None;
+    }
     let target = format!("pid/{pid}");
     let body = report(host, &target, counts)?;
     let (label, pair) = identity(&body, &target)?;

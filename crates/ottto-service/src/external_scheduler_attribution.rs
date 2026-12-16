@@ -154,6 +154,8 @@ pub(crate) struct ExternalSchedulerSession<'a> {
     pub(crate) repository_hash: Option<&'a str>,
     pub(crate) source_started_at: Option<&'a str>,
     #[cfg(any(target_os = "macos", test))]
+    pub(crate) headless: bool,
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) source_session_id: &'a str,
     #[cfg(any(target_os = "macos", test))]
     pub(crate) transcript_path: &'a Path,
@@ -928,11 +930,12 @@ impl ExternalSchedulerInventory {
             let mut live = self.live_scan();
             live.record_jobs(looked_up);
             let labels = live.owner_labels(host, &query, &candidate_labels, claude_owner);
-            let timers = if labels.is_empty() && query.source != SnapshotSource::Pi {
-                live.stopped_timers(&candidate_labels)
-            } else {
-                BTreeMap::new()
-            };
+            let timers =
+                if labels.is_empty() && session.headless && query.source != SnapshotSource::Pi {
+                    live.stopped_timers(&candidate_labels)
+                } else {
+                    BTreeMap::new()
+                };
             (labels, timers, live.rollouts.is_none())
         };
         let mut counts = SchedulerScanCounts::default();
@@ -1253,6 +1256,7 @@ mod tests {
             normalized_template: Some(&prompt),
             repository_hash: Some("repository"),
             source_started_at: Some("2026-07-19T03:00:00Z"),
+            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
@@ -1276,6 +1280,7 @@ mod tests {
             normalized_template: Some("repeat this every day"),
             repository_hash: None,
             source_started_at: Some("2026-07-19T03:00:00Z"),
+            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
@@ -1324,6 +1329,7 @@ mod tests {
             normalized_template: None,
             repository_hash: Some("repository"),
             source_started_at: Some("2026-07-19T03:00:00Z"),
+            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
@@ -1362,6 +1368,7 @@ mod tests {
             normalized_template: Some("inspect the landing queue safely"),
             repository_hash: Some("repository"),
             source_started_at: Some("2026-07-19T03:00:00Z"),
+            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
