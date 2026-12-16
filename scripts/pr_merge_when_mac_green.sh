@@ -4,7 +4,7 @@ set -euo pipefail
 # Enqueue a pull request only after the Public CI (ci.yml) pull-request checks
 # passed on the pull-request run for the PR's current head commit, then wait
 # for the merge queue to merge it. The base branch must have a merge queue:
-# "Rust contracts" (macOS) is skipped on pull requests and runs only there.
+# The queue requires the "Rust contracts" aggregate, which is skipped on PRs.
 
 # Required job name -> its workflow; every other check is informational. Only
 # check runs of the named workflow count, so a same-named job elsewhere cannot
@@ -40,7 +40,7 @@ Usage: pr_merge_when_mac_green.sh [--repo <owner/name>] [--interval <seconds>]
 
 Refuses at once unless the base branch has a merge queue. Marks the PR ready
 for review if it is a draft, then waits until each pull-request check
-  "Rust contracts"          (ci.yml, macOS; skipped on pull requests counts as passed)
+  "Rust contracts"          (ci.yml; skipped on pull requests counts as passed)
   "Public surface checks"   (ci.yml, Linux)
   "Rust advisory audit"     (ci.yml, Linux)
   "Dependency review"       (ci.yml, Linux)
@@ -65,8 +65,8 @@ PR as soon as it is ready, so ready PRs can share a merge group.
 Not ready (keeps waiting): a required check run missing, still queued or in
 progress, skipped or neutral; mergeability UNKNOWN. A workflow_dispatch or push
 run on the same commit is not evidence: it tests the branch head, not the merge
-with the base branch. `gh pr checks` exit 0 is not evidence either, and no
-Linux job stands in for the macOS "Rust contracts" job.
+with the base branch. `gh pr checks` exit 0 is not evidence either. The queue
+requires both the macOS and Ubuntu children of "Rust contracts".
 
 Options:
   --repo      owner/name; default: the repository gh resolves (or GH_REPO)
@@ -428,9 +428,10 @@ queue_query() {
 }
 
 # Returns 0 when queue run $1 has finished, every one of its jobs is listed,
-# and every unsuccessful job never ran a step and GitHub annotated it as not
-# acquired by a runner; 2 while the run or a job is unfinished; 1 otherwise, including
-# any read error.
+# and every root failure is an annotated runner acquisition miss.
+# The Rust aggregate can run and fail specifically because a required child
+# missed acquisition. Its own coverage, setup or other failure still blocks.
+# 2 while the run or a job is unfinished; 1 otherwise, including any read error.
 not_acquired_only() {
   local run jobs bad id
   run="$(gh api "repos/{owner}/{repo}/actions/runs/$1")" || return 1
@@ -442,10 +443,29 @@ not_acquired_only() {
     return 2
   fi
   bad="$(printf '%s' "$jobs" | jq -r '
-    [.jobs[]
-     | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")]
-    | if length == 0 or any(.[]; any(.steps[]?; .conclusion != null)) then "no"
-      else .[].id end')" || return 1
+    def bad: .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral";
+    def unstarted: all(.steps[]?; .conclusion == null);
+    def child_gate_failed:
+      .name == "Rust contracts" and .conclusion == "failure"
+      and ([.steps[]? | select(.conclusion != "success" and .conclusion != "skipped") |
+             [.name, .conclusion]] == [["Require Rust children", "failure"]]);
+    def children:
+      [.[] | select(.name == "Rust contracts (macOS)" or .name == "Rust contracts (Ubuntu)")];
+    .jobs as $all
+    | ($all | children) as $children
+    | if ($children | length) > 0 and (
+           ([$children[].name] | sort) != ["Rust contracts (Ubuntu)", "Rust contracts (macOS)"]
+           or ([$all[] | select(.name == "Rust contracts")] | length) != 1
+         ) then "no"
+      elif any($children[]; .conclusion == "skipped" or .conclusion == "neutral") then "no"
+      else
+        [$all[] | select(bad)] as $bad
+        | if any($children[]; bad and unstarted) then
+            [$bad[] | select(child_gate_failed | not)]
+          else $bad
+          end
+        | if length == 0 or any(.[]; unstarted | not) then "no" else .[].id end
+      end')" || return 1
   [ -n "$bad" ] && [ "$bad" != no ] || return 1
   for id in $bad; do
     gh api "repos/{owner}/{repo}/check-runs/$id/annotations" \
