@@ -5,13 +5,32 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) fn exited(child: &Child) -> io::Result<bool> {
+    observe_exit(child.id(), libc::WNOHANG)
+}
+
+/// Block until the owned child exits, leaving its status for the caller.
+/// The owner must keep the pid reserved until this observer returns.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn wait_for_exit(pid: u32) -> io::Result<()> {
+    loop {
+        match observe_exit(pid, 0) {
+            Ok(true) => return Ok(()),
+            Ok(false) => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn observe_exit(pid: u32, flags: libc::c_int) -> io::Result<bool> {
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: waitid writes a single siginfo_t to this initialized buffer.
     let result = unsafe {
         libc::waitid(
             libc::P_PID,
-            child.id() as libc::id_t,
+            pid as libc::id_t,
             &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            libc::WEXITED | libc::WNOWAIT | flags,
         )
     };
     if result < 0 {
@@ -103,6 +122,14 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).env_clear().process_group(0);
         command
+    }
+
+    #[test]
+    fn blocking_observation_leaves_the_exit_status_for_the_owner() {
+        let mut child = command("exit 7").spawn().unwrap();
+        wait_for_exit(child.id()).unwrap();
+        assert!(exited(&child).unwrap());
+        assert_eq!(child.wait().unwrap().code(), Some(7));
     }
 
     #[test]
