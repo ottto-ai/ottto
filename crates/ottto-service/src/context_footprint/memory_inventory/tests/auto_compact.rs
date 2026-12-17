@@ -20,7 +20,7 @@ fn folder(dir: &Path, files: &[(&str, &str)]) {
 /// the first two folders.
 pub(super) fn inventory(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
     let managed = tree.base.join("managed.json");
-    let scan = scan::scan(specs, &tree.home, &LIMITS, &managed, names_on, true);
+    let scan = scan::scan(specs, &tree.home, &LIMITS, &managed, names_on, true, false);
     let salt = store_salt(&LOCAL_SALT);
     let keys: Vec<String> = scan
         .stores

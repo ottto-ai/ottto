@@ -1160,7 +1160,11 @@ fn skill_items(
 // Request.
 // -------------------------------------------------------------------------
 
+mod login;
+pub(crate) use login::LoginFacts;
+
 pub(crate) struct RequestInputs<'a> {
+    pub(crate) login: Option<login::Capture<'a>>,
     pub(crate) prelude: &'a CodexPrelude,
     pub(crate) skill_tokens: Option<&'a SkillTokenCounts>,
     pub(crate) workspace: &'a Path,
@@ -1308,6 +1312,15 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         instruction_inventory: None,
         codex_skill_list,
         names_withheld: None,
+        codex_login: inputs.login.and_then(|capture| {
+            capture.measure(
+                config.as_ref(),
+                root.as_deref().unwrap_or(inputs.workspace),
+                inputs.home,
+                inputs.codex_home,
+                login::cached_pair,
+            )
+        }),
     })
 }
 
@@ -1392,7 +1405,15 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
     let labels_enabled = rules.policy.workspace();
 
-    let roots = registered_scan_roots(SnapshotSource::Codex, home)?;
+    let enabled = hint.as_ref().filter(|h| h.codex_footprint_login_enabled);
+    let (roots, folders) = if enabled.is_some() {
+        crate::snapshot_roots::folders::footprint_roots(home)?
+    } else {
+        (
+            registered_scan_roots(SnapshotSource::Codex, home)?,
+            Vec::new(),
+        )
+    };
     let salt = load_or_create_salt(support_dir);
     let deadline = Instant::now() + CYCLE_BUDGET;
     let candidates = select_candidates(feed, &roots, support_dir, &identity, deadline);
@@ -1402,6 +1423,10 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
             break;
         }
         let mut request = build_request(RequestInputs {
+            login: enabled.map(|hint| login::Capture {
+                folders: &folders,
+                labels: hint.workspace_labels_explicit == Some(true) && rules.policy.names(),
+            }),
             prelude: &prelude,
             skill_tokens: Some(&skill_tokens),
             workspace: &workspace,
@@ -1537,6 +1562,13 @@ pub(crate) fn upload_if_changed(
             );
             return Ok(false);
         }
+    }
+    // The optional block does not affect upload selection or crowd out a capture.
+    if request.codex_login.is_some()
+        && !crate::snapshot_sync::snapshot_packing_json_length(request)
+            .is_ok_and(|size| size <= 1024 * 1024)
+    {
+        request.codex_login = None;
     }
     let payload = serde_json::to_value(request)
         .map_err(|error| anyhow!("encode codex session start footprint: {error}"))?;

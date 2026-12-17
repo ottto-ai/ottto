@@ -80,6 +80,7 @@ fn fixture_body(names_on: bool) -> Inventory {
         },
         config_roots: vec![
             RootRow {
+                facts: Default::default(),
                 root_id: "default".to_string(),
                 kind: RootKind::Default,
                 path: path("~/.claude"),
@@ -103,6 +104,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                 last_session_day: Some("2026-12-03".to_string()),
             },
             RootRow {
+                facts: Default::default(),
                 root_id: SLOT_A.to_string(),
                 kind: RootKind::OtttoSlot,
                 path: None,
@@ -115,6 +117,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                 last_session_day: None,
             },
             RootRow {
+                facts: Default::default(),
                 root_id: SLOT_B.to_string(),
                 kind: RootKind::CustomEnv,
                 path: path(&format!(
@@ -258,6 +261,7 @@ fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
         &LIMITS,
         &tree.base.join("managed.json"),
         names_on,
+        false,
         false,
     );
     let salt = store_salt(&LOCAL_SALT);
@@ -1088,7 +1092,7 @@ fn a_note_added_after_the_count_changes_nothing() {
     let before = serde_json::to_string(&body_of(&tree, &specs, true)).unwrap();
 
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false, false);
     // Past the file system's timestamp granularity.
     std::thread::sleep(Duration::from_millis(50));
     note(&memory, "aaa_added.md", "name: added");
@@ -1385,7 +1389,7 @@ fn the_owner_pair_needs_the_verified_owner_in_the_folders_own_config() {
         spec(SLOT_B, RootKind::CustomEnv, &tree.home.join("gone")),
     ];
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false, false);
     let home = tree.home.canonicalize().unwrap();
     let configs: Vec<Option<PathBuf>> = specs
         .iter()
@@ -2109,14 +2113,14 @@ fn store_and_listing_bounds_skip_the_crossing_root() {
         head_bytes: 64,
     };
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true, false);
+    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true, false, false);
     assert_eq!(scanned.stores.len(), 3);
     assert_eq!(scanned.roots[1].skipped, Some(SkipReason::TooManyStores));
     let tiny = Limits {
         entries_per_folder: 2,
         ..small
     };
-    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true, false);
+    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true, false, false);
     assert_eq!(scanned.roots[0].skipped, Some(SkipReason::TooManyEntries));
     assert_eq!(scanned.roots[1].skipped, None);
     assert_eq!(scanned.stores.len(), 1);
@@ -2273,7 +2277,7 @@ fn a_folder_swapped_after_admission_is_not_listed() {
     let memory = populated(&tree);
     let specs = [spec("default", RootKind::Default, &tree.default_root())];
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false, false);
     let admitted = scanned.stores[0].dir_id;
     let real = memory.canonicalize().unwrap();
     assert!(scan::same_dir(&real, admitted));
@@ -2717,4 +2721,82 @@ fn a_forget_deletes_a_record_it_cannot_read() {
     assert!(Record::read(&path).is_none(), "unreadable");
     forget_root(&tree.support, SLOT_A);
     assert!(!path.exists(), "deleted, not left behind");
+}
+
+/// [off=main] The live opt-in adds just three fields, independently of the
+/// compact settings. Missing listings and skipped roots contribute nothing.
+#[test]
+fn folder_facts_are_additive() {
+    let tree = Tree::new("folder-facts");
+    let root = tree.default_root();
+    fs::create_dir_all(root.join("skills/one/nested")).unwrap();
+    fs::create_dir_all(root.join("agents/nested")).unwrap();
+    fs::write(root.join("agents/nested/two.md"), "").unwrap();
+    fs::write(root.join("agents/one.md"), "").unwrap();
+    fs::write(root.join("agents/other.txt"), "").unwrap();
+    std::os::unix::fs::symlink("one.md", root.join("agents/link.md")).unwrap();
+    fs::write(root.join("settings.json"), r#"{"pluginConfigs":{"agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}"#).unwrap();
+    let other = tree.home.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("settings.json"), "{").unwrap();
+    let specs = [
+        spec("default", RootKind::Default, &root),
+        spec(SLOT_A, RootKind::CustomEnv, &other),
+        spec(SLOT_B, RootKind::CustomEnv, &tree.home.join("missing")),
+    ];
+    let managed = tree.base.join("managed.json");
+    for compact in [true, false] {
+        let body = |extra| {
+            let hint = hint_extra(false, true, extra);
+            assert!(serde_json::to_value(&hint)
+                .unwrap()
+                .get("agent_memory_inventory_folders")
+                .is_none());
+            let scan = scan::scan(
+                &specs,
+                &tree.home,
+                &LIMITS,
+                &managed,
+                false,
+                compact,
+                hint.agent_memory_inventory_folders,
+            );
+            build_body(
+                &specs,
+                scan,
+                &[],
+                &[],
+                &[None, None, None],
+                false,
+                "machine-a",
+                "2026-12-07T10:00:00Z",
+            )
+            .unwrap()
+        };
+        let base = body(json!({}));
+        for flag in [Value::Null, json!("true"), json!(false)] {
+            assert_eq!(
+                encode(&body(json!({"agent_memory_inventory_folders":flag}))).unwrap(),
+                encode(&base).unwrap()
+            );
+        }
+        let mut expected = serde_json::to_value(base).unwrap();
+        let rows = &mut expected["config_roots"];
+        rows[0]["claude_mode"] = json!("claude-md-and-agents-md");
+        rows[0]["personal_skills"] = json!(1);
+        rows[0]["personal_agents"] = json!(1);
+        rows[1]["claude_mode"] = json!("unknown");
+        assert_eq!(
+            serde_json::to_value(body(json!({"agent_memory_inventory_folders":true}))).unwrap(),
+            expected
+        );
+    }
+    let tiny = Limits {
+        entries_per_folder: 1,
+        ..LIMITS
+    };
+    let scan = scan::scan(&specs, &tree.home, &tiny, &managed, false, false, true);
+    assert_eq!(scan.roots[0].facts.personal_agents, None);
+    assert_eq!(scan.roots[0].facts.personal_skills, Some(1));
+    assert!(scan.roots[0].skipped.is_none());
 }

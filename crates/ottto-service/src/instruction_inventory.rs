@@ -123,18 +123,24 @@ pub(crate) fn default_login_claude_mode(home: &Path) -> ClaudeInstructionMode {
 /// disabled plugin, a value outside the two proven ones, or values that
 /// disagree all give `unknown`. No value anywhere is Claude Code's default.
 pub(crate) fn resolve_claude_mode(settings_files: &[&Path]) -> ClaudeInstructionMode {
-    let mut values = BTreeSet::new();
-    for path in settings_files {
+    mode_from_documents(settings_files.iter().map(|path| {
         match read_claude_settings_document(path) {
-            ClaudeSettingsDocument::Missing => {}
-            ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Malformed => {
-                return ClaudeInstructionMode::Unknown
-            }
-            ClaudeSettingsDocument::Parsed(document) => {
-                if !collect_mode_values(&document, &mut values) {
-                    return ClaudeInstructionMode::Unknown;
-                }
-            }
+            ClaudeSettingsDocument::Missing => Ok(None),
+            ClaudeSettingsDocument::Failed | ClaudeSettingsDocument::Malformed => Err(()),
+            ClaudeSettingsDocument::Parsed(document) => Ok(Some(document)),
+        }
+    }))
+}
+
+pub(crate) fn mode_from_documents<T: std::borrow::Borrow<Value>>(
+    documents: impl IntoIterator<Item = Result<Option<T>, ()>>,
+) -> ClaudeInstructionMode {
+    let mut values = BTreeSet::new();
+    for document in documents {
+        match document {
+            Ok(None) => {}
+            Ok(Some(document)) if collect_mode_values(document.borrow(), &mut values) => {}
+            _ => return ClaudeInstructionMode::Unknown,
         }
     }
     let mut values = values.into_iter();

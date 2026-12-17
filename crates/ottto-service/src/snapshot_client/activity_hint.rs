@@ -25,6 +25,11 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
     hint.agent_memory_inventory_auto_compact =
         flag("agent_memory_inventory_auto_compact").unwrap_or(false);
+    hint.agent_memory_inventory_folders = flag("agent_memory_inventory_folders").unwrap_or(false);
+    hint.codex_footprint_login_enabled = value
+        .get("codex_footprint_login_contract")
+        .and_then(Value::as_str)
+        == Some("codex_footprint_login.v1");
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
