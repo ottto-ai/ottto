@@ -363,7 +363,6 @@ pub(super) struct SourcePreparation {
     pub(super) source: SnapshotSource,
     /// Walk-gate inputs, and whether the cycle's own state owed no walk.
     pub(super) walk_idle_pass: Option<(crate::snapshots::walk_idle::Pass, bool)>,
-    pub(super) admitted_folders: Option<crate::snapshot_roots::folders::Admitted>,
     pub(super) claude_scan_roots: Option<Vec<PathBuf>>,
     pub(super) account_witness: [u8; 32],
     pub(super) scan_started_at: String,
@@ -897,7 +896,7 @@ pub(super) fn prepare_sync_source_inner(
     }
     crate::local_resource_diagnostics::prepare_due(due);
 
-    let (roots, admitted_folders) = crate::snapshot_roots::prepare_roots(
+    let roots = crate::snapshot_roots::scan_roots(
         source,
         home,
         &scan_agent_status_collection.codex_scan_homes,
@@ -1234,7 +1233,7 @@ pub(super) fn prepare_sync_source_inner(
         walk_idle,
     )
     .with_sampled_acquisition(daemon.transcript_cache.clone(), sampled_scope.clone())
-    .with_folders(admitted_folders.as_ref(), &activity_hint)
+    .with_folders(home, &roots, &activity_hint)
     .with_host_dispatch(home, &daemon.transcript_cache, &activity_hint)
     .with_launch_events(home)
     .with_codex_versions(daemon.codex_versions.clone());
@@ -1249,7 +1248,6 @@ pub(super) fn prepare_sync_source_inner(
     Ok(Some(SourcePreparation {
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),
-        admitted_folders,
         claude_scan_roots: mode.map(|_| roots),
         account_witness,
         scan_started_at,

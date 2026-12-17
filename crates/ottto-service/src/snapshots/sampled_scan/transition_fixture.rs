@@ -10,6 +10,30 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Only the current copy is read. The earlier path comes from the same
+/// membership and traversal lookup as an ordinary Claude page.
+pub(crate) fn observe_indexed_twin(
+    folders: &mut crate::snapshot_roots::folders::Page,
+    item: &SnapshotItem,
+    read: &std::path::Path,
+    indexed: &std::path::Path,
+) {
+    use super::super::*;
+    let mut index = ScanIndex::default();
+    let name = &item.source_session_id;
+    let key = local_index_key(&indexed.join("project").join(format!("{name}.jsonl")));
+    index.files.insert(key, ScanIndexEntry::default());
+    index.traversal = Some(ScanTraversalCheckpoint {
+        scan_roots: vec![read.to_owned(), indexed.to_owned()],
+        ..super::super::tests::traversal_checkpoint()
+    });
+    let members = BTreeSet::from([name.clone()]);
+    let groups = claude_history_upgrade::claude_path_twin_groups(&index, &members);
+    let history = HistoryPage::with_twin_groups(groups.into(), BTreeSet::new());
+    let twins = history.indexed_twin_roots(&index, name);
+    folders.observe(std::iter::once(Some(read)).chain(twins), item);
+}
+
 /// Apply the source-aware loader's existing Codex owed-group hook after a
 /// fixture restores custody, without exposing the private join module.
 pub(crate) fn codex_rearm_unsettled(index: &mut super::super::ScanIndex) {

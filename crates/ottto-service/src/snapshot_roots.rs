@@ -10,46 +10,14 @@ pub(crate) fn scan_roots(
     home: &Path,
     codex_homes: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    if matches!(source, SnapshotSource::ClaudeCode) {
-        return Ok(claude_roots(home, &Default::default())?.0);
-    }
-    Ok(compose_roots(source, home, codex_homes, &[]))
-}
-
-fn claude_roots(
-    home: &Path,
-    store: &FileClaudeConfigSlotSettingsStore,
-) -> Result<(Vec<PathBuf>, folders::Admitted)> {
-    let registered =
-        folders::claude(home, store).context("read registered Claude transcript roots")?;
-    let homes = registered
-        .iter()
-        .map(|folder| folder.dir.clone())
-        .collect::<Vec<_>>();
-    Ok((
-        compose_roots(SnapshotSource::ClaudeCode, home, &[], &homes),
-        folders::Admitted::new(registered),
-    ))
-}
-
-/// Status still controls which Codex homes to scan, including process
-/// sightings. Failure to read optional labels cannot remove those homes.
-pub(crate) fn prepare_roots(
-    source: SnapshotSource,
-    home: &Path,
-    codex_homes: &[PathBuf],
-) -> Result<(Vec<PathBuf>, Option<folders::Admitted>)> {
-    match source {
-        SnapshotSource::ClaudeCode => {
-            let (roots, registered) = claude_roots(home, &Default::default())?;
-            Ok((roots, Some(registered)))
-        }
-        SnapshotSource::Codex => Ok((
-            scan_roots(source, home, codex_homes)?,
-            folders::Admitted::codex(home).ok(),
-        )),
-        SnapshotSource::Pi => Ok((scan_roots(source, home, codex_homes)?, None)),
-    }
+    let claude_homes = if source.claude_prepare().is_some() {
+        FileClaudeConfigSlotSettingsStore::default()
+            .registered_config_dirs()
+            .context("read registered Claude transcript roots")?
+    } else {
+        Vec::new()
+    };
+    Ok(compose_roots(source, home, codex_homes, &claude_homes))
 }
 
 /// Roots for collectors that run without an agent-status collection, such as
@@ -76,7 +44,18 @@ fn registered_codex_homes<'a>(
     home: &Path,
     store: &'a FileCodexAccountSlotSettingsStore,
 ) -> Result<impl Iterator<Item = Result<PathBuf>> + use<'a>> {
-    Ok(folders::codex(home, store)?.map(|entry| entry.map(|folder| folder.dir)))
+    Ok(folders::codex(home, store)?
+        .skip(1)
+        .map(|entry| entry.map(|folder| folder.dir)))
+}
+
+fn folder_roots(source: SnapshotSource, dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let trees: &[&str] = match source {
+        SnapshotSource::Codex => &["sessions", "archived_sessions"],
+        SnapshotSource::ClaudeCode => &["projects"],
+        SnapshotSource::Pi => &[],
+    };
+    trees.iter().map(move |tree| dir.join(tree))
 }
 
 fn compose_roots(
@@ -86,17 +65,12 @@ fn compose_roots(
     claude_homes: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = source.default_roots(home);
-    let extras = match source {
-        SnapshotSource::Codex => codex_homes
-            .iter()
-            .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
-            .collect::<Vec<_>>(),
-        SnapshotSource::ClaudeCode => claude_homes
-            .iter()
-            .map(|home| home.join("projects"))
-            .collect(),
-        SnapshotSource::Pi => Vec::new(),
+    let homes = if source.claude_prepare().is_some() {
+        claude_homes
+    } else {
+        codex_homes
     };
+    let extras = homes.iter().flat_map(|dir| folder_roots(source, dir));
     for root in extras {
         if !roots.contains(&root) {
             roots.push(root);
@@ -104,7 +78,7 @@ fn compose_roots(
     }
     // Registration order is not collection authority. A reordered registry
     // with the same paths must not restart a traversal or replace the watcher.
-    if source == SnapshotSource::ClaudeCode {
+    if source.claude_prepare().is_some() {
         roots.sort();
     }
     roots
@@ -164,6 +138,29 @@ fn watcher_roots_with(
 pub(crate) const CLAUDE_ROOTS_CHANGED_DURING_SCAN: &str =
     "registered Claude transcript roots changed during scan";
 
+pub(crate) fn validate_claude_roots(home: &Path, expected: &[PathBuf]) -> Result<()> {
+    validate_claude_roots_at(
+        home,
+        expected,
+        &FileClaudeConfigSlotSettingsStore::default(),
+    )
+}
+
+fn validate_claude_roots_at(
+    home: &Path,
+    expected: &[PathBuf],
+    store: &FileClaudeConfigSlotSettingsStore,
+) -> Result<()> {
+    let current = compose_roots(
+        SnapshotSource::ClaudeCode,
+        home,
+        &[],
+        &store.registered_config_dirs()?,
+    );
+    anyhow::ensure!(current == expected, CLAUDE_ROOTS_CHANGED_DURING_SCAN);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,7 +170,12 @@ mod tests {
     use std::fs;
 
     fn registered_roots(store: &FileClaudeConfigSlotSettingsStore, home: &Path) -> Vec<PathBuf> {
-        claude_roots(home, store).unwrap().0
+        compose_roots(
+            SnapshotSource::ClaudeCode,
+            home,
+            &[],
+            &store.registered_config_dirs().unwrap(),
+        )
     }
 
     fn write_session(root: &Path, id: &str, tokens: u64) {
@@ -194,7 +196,22 @@ mod tests {
 
     #[test]
     fn registered_claude_folders_include_default_once_without_account_inputs() {
+        let scratch = ScratchDir::new("registered-spelling");
         let home = Path::new("/synthetic/user");
+        let store = FileClaudeConfigSlotSettingsStore::new(scratch.join("slots.json"));
+        let external = home.join("./slot");
+        store
+            .register_path(1, external.to_string_lossy().into_owned())
+            .unwrap();
+        store
+            .register_managed_path(1, home.join("slot").to_string_lossy().into_owned())
+            .unwrap();
+        let retained = registered_roots(&store, home);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(
+            retained[1].as_os_str(),
+            external.join("projects").as_os_str()
+        );
         let slots = [
             home.join(".claude"),
             home.join("slot-a"),
@@ -291,16 +308,13 @@ mod tests {
         store
             .register_path(1, home.join("slot-a").to_string_lossy().into_owned())
             .unwrap();
-        let (before, initial) = claude_roots(&home, &store).unwrap();
-        let check = |expected: &folders::Admitted| {
-            expected.compare(SnapshotSource::ClaudeCode, &claude_roots(&home, &store)?.1)
-        };
-        assert!(check(&initial).unwrap());
+        let before = registered_roots(&store, &home);
+        validate_claude_roots_at(&home, &before, &store).unwrap();
         store
             .register_path(1, home.join("slot-b").to_string_lossy().into_owned())
             .unwrap();
-        let (added, second) = claude_roots(&home, &store).unwrap();
-        assert!(check(&initial).is_err());
+        let added = registered_roots(&store, &home);
+        assert!(validate_claude_roots_at(&home, &before, &store).is_err());
         assert_eq!(added.len(), before.len() + 1);
         let mut registry: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -310,12 +324,12 @@ mod tests {
             .reverse();
         fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
         assert_eq!(registered_roots(&store, &home), added);
-        check(&second).unwrap();
+        validate_claude_roots_at(&home, &added, &store).unwrap();
         registry["registered_slots"].as_array_mut().unwrap().pop();
         registry["registered_slots"][0]["config_dir"] =
             json!(home.join("repointed").to_string_lossy());
         fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
-        let (current, last) = claude_roots(&home, &store).unwrap();
+        let current = registered_roots(&store, &home);
         assert_eq!(
             current,
             compose_roots(
@@ -326,11 +340,11 @@ mod tests {
             )
         );
         assert_ne!(before, current);
-        assert!(check(&second).is_err());
+        assert!(validate_claude_roots_at(&home, &added, &store).is_err());
         assert!(!current.contains(&home.join("slot-b/projects")));
         fs::write(&path, b"invalid JSON").unwrap();
         assert!(store.registered_config_dirs().is_err());
-        assert!(check(&last).is_err());
+        assert!(validate_claude_roots_at(&home, &current, &store).is_err());
     }
 
     #[cfg(unix)]

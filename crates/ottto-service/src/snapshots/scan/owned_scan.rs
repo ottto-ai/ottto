@@ -512,15 +512,13 @@ pub(crate) enum OwnedSourceScanStep {
 impl OwnedSourceScan {
     pub(crate) fn with_folders(
         mut self,
-        admitted: Option<&crate::snapshot_roots::folders::Admitted>,
+        home: &Path,
+        roots: &[PathBuf],
         hint: &crate::snapshot_client::ActivityHintResponse,
     ) -> Self {
-        if let Some(folders) = admitted.filter(|_| {
-            hint.config_root_sources
-                .iter()
-                .any(|s| s == self.source.api_slug())
-        }) {
-            self.folders = crate::snapshot_roots::folders::Page::new(folders);
+        if hint.config_root_enabled && hint.source == self.source.api_slug() {
+            self.folders = crate::snapshot_roots::folders::Page::capture(self.source, home, roots)
+                .unwrap_or_default();
         }
         self
     }

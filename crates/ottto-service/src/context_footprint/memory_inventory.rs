@@ -550,8 +550,10 @@ fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
 }
 
 fn roots_at(home: &Path, store: &FileClaudeConfigSlotSettingsStore) -> Result<Vec<RootSpec>> {
-    let registered =
+    let mut registered =
         folders::claude(home, store).map_err(|_| anyhow!("Claude slot registry unavailable"))?;
+    // Only inventory groups managed folders ahead of external ones.
+    registered.sort_by_key(|folder| folder.kind);
     Ok(registered
         .into_iter()
         .filter(|folder| root_id_shape(&folder.id))

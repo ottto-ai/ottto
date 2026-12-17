@@ -1153,7 +1153,6 @@ pub(super) fn finish_sync_source(
         source,
         walk_idle_pass,
         claude_scan_roots,
-        admitted_folders,
         account_witness,
         scan_started_at,
         activity_hint,
@@ -1202,21 +1201,13 @@ pub(super) fn finish_sync_source(
     };
     let state_v2_guard = crate::snapshots::state_v2_side_effect_guard(&index_path, &index);
     let recovery_save_guard = crate::snapshots::state_v2_recovery_save_guard(&index_path, &index)?;
-    let labels_current = std::cell::Cell::new(true);
-    let check_folders = || -> Result<()> {
-        if let Some(folders) = &admitted_folders {
-            labels_current.set(folders.check(source, home)? && labels_current.get());
-        }
-        Ok(())
-    };
-    let save_progress = |progress: &mut SnapshotUploadProgress| {
-        check_folders()?;
-        progress.save(&upload_progress_path)
-    };
     let ensure_destination_authority = || {
         ensure_snapshot_scan_authority(device, source, client, &account_witness, daemon)?;
         ensure_snapshot_destination_current(&upload_destination_namespace)?;
-        check_folders()
+        if let Some(roots) = &claude_scan_roots {
+            crate::snapshot_roots::validate_claude_roots(home, roots)?;
+        }
+        Ok(())
     };
     let ensure_authority = || {
         state_v2_guard()?;
@@ -1386,7 +1377,7 @@ pub(super) fn finish_sync_source(
         &index,
         scan_result.local_codex_diagnostics.as_mut(),
     ) {
-        save_progress(&mut upload_progress)?;
+        upload_progress.save(&upload_progress_path)?;
     }
     if !scan_result.census_complete {
         // A stale prior manifest must not survive a lossy census. The healthy
@@ -1501,7 +1492,7 @@ pub(super) fn finish_sync_source(
     if pending_cache_heads_changed {
         // Durable before ordinary delivery can acquire a head or fail. The
         // obligation survives until both cache settlement and index save.
-        save_progress(&mut upload_progress)?;
+        upload_progress.save(&upload_progress_path)?;
     }
     upload_progress
         .reason_reoffer_counts
@@ -1512,7 +1503,7 @@ pub(super) fn finish_sync_source(
     if upload_progress
         .extend_reason_reoffers_before_upload(&scan_result.snapshots, locally_held_fingerprints)
     {
-        save_progress(&mut upload_progress)?;
+        upload_progress.save(&upload_progress_path)?;
     }
     let attempted_reason_reoffers = upload_progress.active_reason_reoffers.clone();
     // Existing entities cannot authorize their first cache enrichment without
@@ -1540,7 +1531,7 @@ pub(super) fn finish_sync_source(
     if source.context_refusal_reprojection()
         && upload_progress.note_reprojected_context_refusals(&scan_result.snapshots)
     {
-        save_progress(&mut upload_progress)?;
+        upload_progress.save(&upload_progress_path)?;
     }
     upload_progress.request_contributions.extend(
         scan_result
@@ -1586,6 +1577,7 @@ pub(super) fn finish_sync_source(
     // fresh relay token, Codex joins, then the exact ACK (validated by the
     // client before it returns).
     let page_folders = std::mem::take(&mut scan_result.folders);
+    let labels_current = std::cell::Cell::new(true);
     let upload_checked = |request: &SnapshotBatchRequest<&SnapshotItem>,
                           enforce_head_cas: bool|
      -> Result<crate::snapshot_client::SnapshotBatchResponse> {
@@ -1595,6 +1587,8 @@ pub(super) fn finish_sync_source(
             |request, trimmed_items| {
                 ensure_authority()?;
                 let token = client.issue_relay_token(device, device_secret, source)?;
+                ensure_authority()?;
+                validate_joined(&request.snapshots)?;
                 client.upload_batch_with_item_cap(
                     &token,
                     request,
@@ -1602,12 +1596,11 @@ pub(super) fn finish_sync_source(
                     identity_item_cap,
                     trimmed_items,
                     || {
-                        ensure_authority()?;
-                        validate_joined(&request.snapshots)?;
-                        Ok(labels_current
-                            .get()
-                            .then_some(&page_folders)
-                            .filter(|page| !page.is_empty()))
+                        if !labels_current.get() || !page_folders.has_labels(request.items()) {
+                            return None;
+                        }
+                        labels_current.set(page_folders.current(source, home));
+                        labels_current.get().then_some(&page_folders)
                     },
                 )
             },
@@ -1642,7 +1635,7 @@ pub(super) fn finish_sync_source(
                 );
                 upload_checked(&request, enforce_head_cas)
             },
-            save_progress,
+            |progress| progress.save(&upload_progress_path),
         )
         .inspect_err(log_bootstrap_failure("probe"));
         match bootstrap_result {
@@ -1701,7 +1694,7 @@ pub(super) fn finish_sync_source(
     // The same hook every resend path calls; nothing held is left by now.
     index.retain_claude_history_emission_permitted(&mut scan_result.snapshots);
     if upload_progress.defer_held_quarantine_retries(&scan_result.snapshots, &index, source) {
-        save_progress(&mut upload_progress)?;
+        upload_progress.save(&upload_progress_path)?;
     }
     // After bootstrap set each base, so an answer never borrows a fresh head.
     let head_conflict_answers = attach_head_conflict_answers(
@@ -1722,7 +1715,7 @@ pub(super) fn finish_sync_source(
         .iter()
         .any(|item| item.evidence_basis == Some("otel_only"))
     {
-        save_progress(&mut upload_progress)?;
+        upload_progress.save(&upload_progress_path)?;
     }
     let projected_pending_head_file_witnesses =
         upload_progress.pending_cache_head_file_witnesses(&index);
@@ -1769,7 +1762,7 @@ pub(super) fn finish_sync_source(
                 client_report.commit();
                 Ok(response)
             },
-            save_progress,
+            |progress| progress.save(&upload_progress_path),
         )
         .and_then(|result| {
             if matches!(
@@ -1825,7 +1818,7 @@ pub(super) fn finish_sync_source(
         let retry_at = current_unix_seconds().saturating_add(shed_backoff(retry_after).as_secs());
         let held = upload_progress.hold_outage_bodies(&scan_result.snapshots, retry_at);
         if held > 0 {
-            if save_progress(&mut upload_progress).is_err() {
+            if upload_progress.save(&upload_progress_path).is_err() {
                 // Nothing durable changed: the page stays owed as before.
                 upload_progress = before;
             } else {

@@ -802,7 +802,7 @@ pub struct ActivityHintResponse {
     pub agent_memory_inventory_contract: Option<String>,
     /// Only names in this live response enable folder labels.
     #[serde(skip)]
-    pub config_root_sources: Vec<String>,
+    pub config_root_enabled: bool,
     /// Only an explicit `true` adds each folder's auto-compact settings.
     #[serde(skip)]
     pub agent_memory_inventory_auto_compact: bool,
@@ -2418,7 +2418,7 @@ impl SnapshotApiClient {
             enforce_head_cas,
             crate::snapshots::claude_request_identity::MAX_ITEM_BYTES,
             0,
-            || Ok(None),
+            || None,
         )
     }
 
@@ -2430,16 +2430,16 @@ impl SnapshotApiClient {
         enforce_head_cas: bool,
         item_cap: usize,
         trimmed_items: usize,
-        folders: impl Fn() -> Result<Option<&'a crate::snapshot_roots::folders::Page>>,
+        folders: impl Fn() -> Option<&'a crate::snapshot_roots::folders::Page>,
     ) -> Result<SnapshotBatchResponse> {
         let mut resources = crate::local_resource_diagnostics::UploadCall::start(&request.source);
         let enforce_head_cas = enforce_head_cas || request.items().any(declares_head_cas);
-        let encode = || -> Result<Vec<u8>> {
+        let encode = || {
             request
-                .upload_bytes(enforce_head_cas, folders()?, item_cap)
+                .upload_bytes(enforce_head_cas, folders(), item_cap)
                 .map_err(|error| anyhow!("serialize snapshot batch failed: {error}"))
         };
-        let mut body = encode()?;
+        let (mut body, projected) = encode()?;
         resources.serialized(body.len());
         let compressed = gzip_snapshot_batch(&body, snapshot_upload_gzip_enabled(), item_cap);
         // Counts only for the server's logs: why each item is sent.
@@ -2493,7 +2493,9 @@ impl SnapshotApiClient {
         let refused_gzip = compressed.is_some() && encoding_was_refused(&outcome);
         if refused_gzip {
             disable_snapshot_upload_gzip();
-            body = encode()?;
+            if projected {
+                body = encode()?.0;
+            }
             let post = request_builder();
             resources.attempt(body.len(), false);
             outcome = relay_sent(relay_token, post.send_bytes(&body));
@@ -5567,7 +5569,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, config_root_sources, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline config_root_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

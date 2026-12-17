@@ -1392,7 +1392,6 @@ pub(super) struct ContinuationInputs {
     pub(super) receipt_window_days: u64,
     pub(super) cache_observations_enabled: bool,
     /// The one status input a continuation page reads: its finish never runs.
-    pub(super) admitted_folders: Option<crate::snapshot_roots::folders::Admitted>,
     pub(super) codex_scan_homes: Vec<PathBuf>,
     pub(super) attribution_context: Option<SessionAttributionContext>,
     pub(super) upload_policy: SnapshotUploadPolicy,
@@ -1406,7 +1405,7 @@ pub(super) struct ContinuationInputs {
 
 crate::heap_layout_bound::fields!(ContinuationInputs; codex_preludes, account_witness, activity_hint,
     receipt_window_days, cache_observations_enabled,
-    admitted_folders, codex_scan_homes, attribution_context, upload_policy,
+    codex_scan_homes, attribution_context, upload_policy,
     upload_destination_namespace, receipt_client, index_path, upload_progress_path, evidence, runtime_context; shared codex_versions);
 
 impl ContinuationInputs {
@@ -1463,7 +1462,6 @@ pub(super) fn take_continuation_inputs(
         activity_hint,
         receipt_window_days: preparation.receipt_window_days,
         cache_observations_enabled: preparation.cache_observations_enabled,
-        admitted_folders: preparation.admitted_folders.clone(),
         codex_scan_homes: preparation
             .scan_agent_status_collection
             .as_ref()
@@ -1636,13 +1634,6 @@ pub(super) fn prepare_continuation_source(
     deadline: Instant,
 ) -> Result<std::result::Result<SourcePreparation, ContinuationRefusal>> {
     let source = CONTINUATION_SOURCE;
-    let labels_current = match &inputs.admitted_folders {
-        Some(folders) => match folders.check(source, home) {
-            Ok(current) => current,
-            Err(_) => return Ok(Err(ContinuationRefusal::EvidenceChanged)),
-        },
-        None => false,
-    };
     let scan_started_at = current_rfc3339();
     let checkpoint_namespace = inputs
         .attribution_context
@@ -1740,10 +1731,6 @@ pub(super) fn prepare_continuation_source(
         ordinary_equivalent,
         inputs.evidence.take(),
     )
-    .with_folders(
-        inputs.admitted_folders.as_ref().filter(|_| labels_current),
-        &inputs.activity_hint,
-    )
     .with_continuation_deadline(deadline)
     .with_sampled_acquisition(std::sync::Arc::clone(cache), sampled_scope)
     .with_launch_events(home)
@@ -1756,7 +1743,6 @@ pub(super) fn prepare_continuation_source(
     Ok(Ok(SourcePreparation {
         source,
         walk_idle_pass: None,
-        admitted_folders: inputs.admitted_folders.clone(),
         claude_scan_roots: None,
         account_witness: inputs.account_witness,
         scan_started_at,

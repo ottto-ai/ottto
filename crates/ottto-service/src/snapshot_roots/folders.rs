@@ -4,7 +4,7 @@ use crate::snapshots::SnapshotItem;
 use ottto_protocol::ClaudeConfigSlotOwnership;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Default,
@@ -38,23 +38,26 @@ pub(crate) fn claude(
     home: &Path,
     store: &FileClaudeConfigSlotSettingsStore,
 ) -> Result<Vec<Folder>> {
-    let status = store.load_bounded()?;
-    Ok(std::iter::once(status.default_slot)
-        .chain(status.managed_slots)
-        .chain(status.external_slots)
-        .map(|slot| Folder {
-            source: SnapshotSource::ClaudeCode,
-            kind: match (&slot.config_dir, slot.ownership) {
-                (None, _) => Kind::Default,
-                (_, ClaudeConfigSlotOwnership::Managed) => Kind::OtttoSlot,
-                (_, ClaudeConfigSlotOwnership::External) => Kind::CustomEnv,
+    let source = SnapshotSource::ClaudeCode;
+    let slots = store
+        .registered_folders()?
+        .map(|(dir, id, ownership)| Folder {
+            source,
+            dir,
+            id,
+            kind: match ownership {
+                ClaudeConfigSlotOwnership::Managed => Kind::OtttoSlot,
+                ClaudeConfigSlotOwnership::External => Kind::CustomEnv,
             },
-            dir: slot
-                .config_dir
-                .map_or_else(|| home.join(".claude"), PathBuf::from),
-            id: slot.slot_id,
-        })
-        .collect())
+        });
+    Ok(std::iter::once(Folder {
+        source,
+        dir: home.join(".claude"),
+        kind: Kind::Default,
+        id: "default".into(),
+    })
+    .chain(slots)
+    .collect())
 }
 
 /// Resolve lazily so aggregate collectors fail on the first unavailable
@@ -71,74 +74,42 @@ pub(super) fn codex<'a>(
         id: "default".into(),
     };
     let slots = store
-        .registered_bindings()
+        .registered_transcript_homes()
         .context("read registered Codex transcript homes")?
-        .into_iter()
-        .filter(|binding| binding.accepted)
-        .map(move |binding| {
+        .map(move |entry| {
+            let (id, dir) = entry.context("resolve registered Codex transcript home")?;
             Ok(Folder {
                 source,
-                dir: store
-                    .slot_home(&binding.slot_id)
-                    .context("resolve registered Codex transcript home")?,
+                dir,
                 kind: Kind::OtttoSlot,
-                id: binding.slot_id,
+                id,
             })
         });
     Ok(std::iter::once(Ok(default)).chain(slots))
 }
 
-/// Keys are the registration scope. A duplicate home has no unique label.
-#[derive(Clone, Default)]
-pub(crate) struct Admitted {
-    homes: BTreeMap<PathBuf, Option<String>>,
+/// Discovery keeps the configured spelling except for a relocated leaf.
+/// Keep both sides so a retargeted link also invalidates the projection.
+#[derive(Clone, PartialEq, Eq)]
+struct Binding {
+    id: Option<String>,
+    roots: Vec<(PathBuf, PathBuf)>,
 }
 
-crate::heap_layout_bound::fields!(Admitted; homes);
-
-impl Admitted {
-    pub(super) fn new(folders: impl IntoIterator<Item = Folder>) -> Self {
-        let mut map = Self::default();
-        for folder in folders {
-            let id = valid_id(folder.source, &folder.id).then_some(folder.id);
-            map.homes
-                .entry(folder.dir)
-                .and_modify(|old| *old = None)
-                .or_insert(id);
-        }
-        map
-    }
-
-    pub(super) fn codex(home: &Path) -> Result<Self> {
-        let store = FileCodexAccountSlotSettingsStore::default();
-        Ok(Self::new(codex(home, &store)?.filter_map(Result::ok)))
-    }
-
-    pub(crate) fn check(&self, source: SnapshotSource, home: &Path) -> Result<bool> {
-        let current = match source {
-            SnapshotSource::ClaudeCode => Self::new(claude(home, &Default::default())?),
-            SnapshotSource::Codex => Self::codex(home)?,
-            SnapshotSource::Pi => return Ok(false),
-        };
-        self.compare(source, &current)
-    }
-
-    pub(super) fn compare(&self, source: SnapshotSource, current: &Self) -> Result<bool> {
-        if !self.homes.keys().eq(current.homes.keys()) {
-            anyhow::bail!(match source {
-                SnapshotSource::ClaudeCode => CLAUDE_ROOTS_CHANGED_DURING_SCAN,
-                _ => "registered Codex transcript roots changed during scan",
-            });
-        }
-        Ok(self.homes == current.homes)
-    }
+fn pair(configured: PathBuf) -> Result<(PathBuf, PathBuf)> {
+    let resolved = match std::fs::symlink_metadata(&configured) {
+        Ok(meta) if meta.is_symlink() => std::fs::canonicalize(&configured)?,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => configured.clone(),
+    };
+    Ok((configured, resolved))
 }
 
 /// The page owns one ordinal per emitted session. No path or label enters
 /// a snapshot, even temporarily. Missing proof and disagreements are sticky.
 #[derive(Default, Clone)]
 pub(crate) struct Page {
-    homes: Vec<(PathBuf, Option<String>)>,
+    bindings: Vec<Binding>,
     sessions: BTreeMap<String, Option<usize>>,
 }
 
@@ -151,45 +122,90 @@ impl std::fmt::Debug for Page {
 }
 
 impl Page {
-    pub(crate) fn new(admitted: &Admitted) -> Self {
-        Self {
-            homes: admitted.homes.clone().into_iter().collect(),
-            ..Default::default()
+    pub(crate) fn capture(source: SnapshotSource, home: &Path, roots: &[PathBuf]) -> Result<Self> {
+        let folders = match source {
+            SnapshotSource::ClaudeCode => claude(home, &Default::default())?,
+            SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
+            SnapshotSource::Pi => return Ok(Self::default()),
+        };
+        Self::bind(folders, roots)
+    }
+
+    fn bind(folders: impl IntoIterator<Item = Folder>, roots: &[PathBuf]) -> Result<Self> {
+        let mut bindings = Vec::new();
+        for folder in folders {
+            bindings.push(Binding {
+                id: valid_id(folder.source, &folder.id).then_some(folder.id),
+                roots: folder_roots(folder.source, &folder.dir)
+                    .map(pair)
+                    .collect::<Result<_>>()?,
+            });
         }
+        // A process-only root can resolve to the same directory as a registration.
+        for root in roots {
+            if !bindings
+                .iter()
+                .flat_map(|b| &b.roots)
+                .any(|(path, _)| path == root)
+            {
+                bindings.push(Binding {
+                    id: None,
+                    roots: vec![pair(root.clone())?],
+                });
+            }
+        }
+        Ok(Self {
+            bindings,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn current(&self, source: SnapshotSource, home: &Path) -> bool {
+        let unknown = self
+            .bindings
+            .iter()
+            .filter(|b| b.id.is_none())
+            .flat_map(|b| b.roots.iter().map(|(root, _)| root.clone()))
+            .collect::<Vec<_>>();
+        Self::capture(source, home, &unknown).is_ok_and(|now| self.bindings == now.bindings)
+    }
+
+    fn unique(&self, root: &Path) -> Option<usize> {
+        let mut matches = self
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.roots.iter().any(|(_, resolved)| resolved == root));
+        let (index, binding) = matches.next()?;
+        (binding.id.is_some() && matches.next().is_none()).then_some(index)
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.bindings.is_empty()
     }
 
     pub(crate) fn observe<'a>(
         &mut self,
-        roots: impl Iterator<Item = &'a Path>,
-        items: &[SnapshotItem],
+        roots: impl Iterator<Item = Option<&'a Path>>,
+        item: &SnapshotItem,
     ) {
-        if self.homes.is_empty() {
-            return;
-        }
-        let mut proofs = roots.map(|root| {
-            let home = root.parent()?;
-            self.homes
-                .binary_search_by(|(path, _)| path.as_path().cmp(home))
-                .ok()
-        });
+        let mut proofs = roots.map(|root| self.unique(root?));
         let proof = proofs
             .next()
             .flatten()
             .filter(|first| proofs.all(|next| next == Some(*first)));
-        for item in items {
-            self.sessions
-                .entry(item.source_session_id.clone())
-                .and_modify(|previous| {
-                    if *previous != proof {
-                        *previous = None
-                    }
-                })
-                .or_insert(proof);
-        }
+        self.sessions
+            .entry(item.source_session_id.clone())
+            .and_modify(|previous| {
+                if *previous != proof {
+                    *previous = None
+                }
+            })
+            .or_insert(proof);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+    pub(crate) fn has_labels<'a>(&self, mut items: impl Iterator<Item = &'a SnapshotItem>) -> bool {
+        !self.sessions.is_empty() && items.any(|item| self.id(item).is_some())
     }
 
     pub(crate) fn id(&self, item: &SnapshotItem) -> Option<&str> {
@@ -197,7 +213,7 @@ impl Page {
             return None;
         }
         let index = (*self.sessions.get(&item.source_session_id)?)?;
-        self.homes[index].1.as_deref()
+        self.bindings[index].id.as_deref()
     }
 }
 
@@ -225,24 +241,30 @@ mod tests {
             ),
         ] {
             let slot = format!("{prefix}{}", "a".repeat(32));
+            let scratch = crate::test_scratch::ScratchDir::canonical("folder-labels");
+            let one = scratch.join("one");
+            let two = scratch.join("two");
             let registered = |id: &str| {
-                Admitted::new([
-                    Folder {
-                        source,
-                        dir: "one".into(),
-                        kind: Kind::Default,
-                        id: "default".into(),
-                    },
-                    Folder {
-                        source,
-                        dir: "two".into(),
-                        kind: Kind::OtttoSlot,
-                        id: id.into(),
-                    },
-                ])
+                Page::bind(
+                    [
+                        Folder {
+                            source,
+                            dir: one.clone(),
+                            kind: Kind::Default,
+                            id: "default".into(),
+                        },
+                        Folder {
+                            source,
+                            dir: two.clone(),
+                            kind: Kind::OtttoSlot,
+                            id: id.into(),
+                        },
+                    ],
+                    &[],
+                )
+                .unwrap()
             };
-            let admitted = registered(&slot);
-            let mut page = Page::new(&admitted);
+            let mut page = registered(&slot);
             let mut item = SnapshotItem {
                 source_session_id: "parent".into(),
                 ..Default::default()
@@ -251,12 +273,12 @@ mod tests {
                 source_session_id: "child".into(),
                 ..Default::default()
             };
-            let root = Path::new("one").join(tree);
-            let other = Path::new("two").join(tree);
-            let archive = Path::new("one").join(alias);
+            let root = one.join(tree);
+            let other = two.join(tree);
+            let archive = one.join(alias);
             let process = Path::new("unregistered").join(tree);
             let observe = |page: &mut Page, roots: &[&Path], item: &SnapshotItem| {
-                page.observe(roots.iter().copied(), std::slice::from_ref(item));
+                page.observe(roots.iter().copied().map(Some), item);
             };
             observe(&mut page, &[&root, &archive], &item);
             assert_eq!(page.id(&item), Some("default"));
@@ -270,8 +292,37 @@ mod tests {
             observe(&mut page, &[&other, &process], &item);
             assert_eq!(page.id(&item), None);
             let changed = registered(&format!("{prefix}{}", "b".repeat(32)));
-            assert!(!admitted.compare(source, &changed).unwrap());
-            assert!(admitted.compare(source, &Admitted::default()).is_err());
+            assert!(page.bindings != changed.bindings);
+
+            // On either page the other path is known only from the twin index.
+            if tree == "projects" {
+                for (read, indexed) in [(&root, &other), (&other, &root)] {
+                    let mut next = registered(&slot);
+                    crate::snapshots::sampled_scan::transition_fixture::observe_indexed_twin(
+                        &mut next, &item, read, indexed,
+                    );
+                    assert_eq!(next.id(&item), None);
+                }
+            }
+
+            // The configured leaf can point inside a different registered
+            // home or outside either home. Two bindings to one target conflict.
+            let target = if tree == "projects" {
+                two.join("relocated")
+            } else {
+                scratch.join("relocated")
+            };
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::create_dir_all(&one).unwrap();
+            std::fs::create_dir_all(&two).unwrap();
+            std::os::unix::fs::symlink(&target, &root).unwrap();
+            let mut relocated = registered(&slot);
+            observe(&mut relocated, &[&target], &item);
+            assert_eq!(relocated.id(&item), Some("default"));
+            std::os::unix::fs::symlink(&target, &other).unwrap();
+            let mut ambiguous = registered(&slot);
+            observe(&mut ambiguous, &[&target], &item);
+            assert_eq!(ambiguous.id(&item), None);
         }
     }
 
@@ -280,17 +331,18 @@ mod tests {
     #[test]
     fn folder_labels_yield_to_the_original_offer() {
         let source = SnapshotSource::Codex;
-        let mut page = Page::new(&Admitted::new([Folder {
-            source,
-            dir: "one".into(),
-            kind: Kind::Default,
-            id: "default".into(),
-        }]));
+        let mut page = Page::bind(
+            [Folder {
+                source,
+                dir: "one".into(),
+                kind: Kind::Default,
+                id: "default".into(),
+            }],
+            &[],
+        )
+        .unwrap();
         let mut item = crate::snapshots::cache_adapter_tests::cache_fixture_item();
-        page.observe(
-            std::iter::once(Path::new("one/sessions")),
-            std::slice::from_ref(&item),
-        );
+        page.observe(std::iter::once(Some(Path::new("one/sessions"))), &item);
         let encode = |item: &SnapshotItem, cap, labels: bool| {
             let request = crate::snapshot_sync::snapshot_batch_request(
                 source,
@@ -303,16 +355,19 @@ mod tests {
                 .upload_bytes(true, labels.then_some(&page), cap)
                 .unwrap()
         };
-        let baseline = encode(&item, usize::MAX, false);
+        let (baseline, projected) = encode(&item, usize::MAX, false);
+        assert!(!projected);
         let wire: serde_json::Value = serde_json::from_slice(&baseline).unwrap();
         let size = serde_json::to_vec(&wire["snapshots"][0]).unwrap().len();
-        assert_eq!(encode(&item, size + 27, true).len(), baseline.len() + 27);
-        assert_eq!(encode(&item, size + 26, true), baseline);
+        let (labelled, projected) = encode(&item, size + 27, true);
+        assert!(projected);
+        assert_eq!(labelled.len(), baseline.len() + 27);
+        assert_eq!(encode(&item, size + 26, true), (baseline, false));
         item.session_display_name = Some(String::new());
-        let pad = MAX_SNAPSHOT_BATCH_WIRE_BYTES - encode(&item, usize::MAX, false).len();
+        let pad = MAX_SNAPSHOT_BATCH_WIRE_BYTES - encode(&item, usize::MAX, false).0.len();
         item.session_display_name = Some("x".repeat(pad));
         let full = encode(&item, usize::MAX, false);
-        assert_eq!(full.len(), MAX_SNAPSHOT_BATCH_WIRE_BYTES);
+        assert_eq!(full.0.len(), MAX_SNAPSHOT_BATCH_WIRE_BYTES);
         assert_eq!(encode(&item, usize::MAX, true), full);
         item.evidence_basis = Some("otel_only");
         assert!(page.id(&item).is_none());

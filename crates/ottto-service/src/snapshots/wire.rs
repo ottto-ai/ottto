@@ -319,7 +319,7 @@ const TELEMETRY_ONLY_FIELDS: &[&str] = &[
 pub(crate) struct SnapshotBatchWireRequest<'a, T> {
     request: &'a SnapshotBatchRequest<T>,
     enforce_head_cas: bool,
-    projection: Option<(&'a FolderPage, usize)>,
+    projection: Option<(&'a FolderPage, usize, &'a std::cell::Cell<bool>)>,
 }
 
 impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
@@ -342,23 +342,25 @@ impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
         enforce_head_cas: bool,
         folders: Option<&FolderPage>,
         item_cap: usize,
-    ) -> serde_json::Result<Vec<u8>> {
+    ) -> serde_json::Result<(Vec<u8>, bool)> {
         if let Some(page) = folders {
+            let projected = std::cell::Cell::new(false);
             let wire = SnapshotBatchWireRequest {
                 request: self,
                 enforce_head_cas,
-                projection: Some((page, item_cap)),
+                projection: Some((page, item_cap, &projected)),
             };
             let body = serde_json::to_vec(&wire)?;
             if body.len() <= MAX_SNAPSHOT_BATCH_WIRE_BYTES {
-                return Ok(body);
+                return Ok((body, projected.get()));
             }
         }
-        if enforce_head_cas {
+        let body = if enforce_head_cas {
             serde_json::to_vec(&self.wire_with_head_cas())
         } else {
             serde_json::to_vec(self)
-        }
+        }?;
+        Ok((body, false))
     }
 }
 
@@ -376,7 +378,7 @@ pub(crate) fn declares_usage_decrease_hold_ack(
 fn serialize_snapshot_batch<S: Serializer>(
     request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
     enforce_head_cas: bool,
-    projection: Option<(&FolderPage, usize)>,
+    projection: Option<(&FolderPage, usize, &std::cell::Cell<bool>)>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let source = SnapshotSource::from_api_slug(&request.source)
@@ -398,14 +400,17 @@ fn serialize_snapshot_batch<S: Serializer>(
                     snapshot,
                     semantic_envelope,
                 },
-                config_root_id: projection.and_then(|(page, _)| page.id(snapshot)),
+                config_root_id: projection.and_then(|(page, ..)| page.id(snapshot)),
             };
-            if let Some((_, cap)) = projection.filter(|_| item.config_root_id.is_some()) {
+            if let Some((_, cap, projected)) = projection.filter(|_| item.config_root_id.is_some())
+            {
                 if crate::snapshot_sync::snapshot_packing_json_length(&item)
                     .map_err(serde::ser::Error::custom)?
                     > cap
                 {
                     item.config_root_id = None;
+                } else {
+                    projected.set(true);
                 }
             }
             Ok(item)

@@ -1,3 +1,4 @@
+//! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
 /// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
@@ -24,16 +25,15 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
     hint.agent_memory_inventory_auto_compact =
         flag("agent_memory_inventory_auto_compact").unwrap_or(false);
-    hint.config_root_sources = value
+    hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
-        .and_then(|names| {
-            names
-                .iter()
-                .map(|name| name.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+        .is_some_and(|names| {
+            names.iter().all(Value::is_string)
+                && names
+                    .iter()
+                    .any(|name| name.as_str() == Some(hint.source.as_str()))
+        });
     Ok(hint)
 }
 
@@ -46,13 +46,11 @@ mod tests {
     #[test]
     fn config_roots_need_a_live_string_list() {
         for (names, expected) in [
-            (Value::Null, vec![]),
-            (json!("codex"), vec![]),
-            (json!(["codex", false]), vec![]),
-            (
-                json!(["claude_code", "codex"]),
-                vec!["claude_code", "codex"],
-            ),
+            (Value::Null, false),
+            (json!("codex"), false),
+            (json!(["codex", false]), false),
+            (json!(["claude_code", "Codex"]), false),
+            (json!(["claude_code", "codex"]), true),
         ] {
             let hint = decode_activity_hint(json!({
                 "source":"codex", "server_time":"2026-01-01T00:00:00Z",
@@ -62,11 +60,10 @@ mod tests {
                 "config_root_sources":names
             }))
             .unwrap();
-            assert_eq!(hint.config_root_sources, expected);
-            assert!(serde_json::to_value(hint)
-                .unwrap()
-                .get("config_root_sources")
-                .is_none());
+            assert_eq!(hint.config_root_enabled, expected);
+            let cached = serde_json::to_value(hint).unwrap();
+            assert!(cached.get("config_root_sources").is_none());
+            assert!(cached.get("config_root_enabled").is_none());
         }
     }
 }

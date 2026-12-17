@@ -918,13 +918,16 @@ impl OwnedSourceScan {
             // All members, including earlier folded contributions, belong
             // to the same emitted session. Observe the whole group before
             // alias copies or the later family and path-twin selection.
-            if parse_complete {
-                self.folders.observe(
-                    std::iter::once(&candidate)
+            if parse_complete && self.folders.enabled() {
+                for item in &parsed {
+                    let roots = std::iter::once(&candidate)
                         .chain(&aliases)
-                        .map(|file| file.scan_root.as_path()),
-                    &parsed,
-                );
+                        .map(|file| Some(file.scan_root.as_path()));
+                    let indexed = self
+                        .history_upgrade
+                        .indexed_twin_roots(&self.index, &item.source_session_id);
+                    self.folders.observe(roots.chain(indexed), item);
+                }
             }
             if parse_complete && !aliases.is_empty() {
                 self.record_joined_aliases(
@@ -1126,6 +1129,7 @@ impl OwnedSourceScan {
                             .count(),
                     )
                 });
+                // Every emission follows folders.observe in this pass when labels are enabled.
                 self.snapshots.extend(parsed);
             }
             return true;
@@ -1188,6 +1192,7 @@ impl OwnedSourceScan {
                 .observed_index_keys
                 .insert(local_index_key(&alias.path));
             if !independent_group {
+                // Every alias emission follows folders.observe for the group in this pass.
                 self.snapshots.extend(alias_items);
             }
         }

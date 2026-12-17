@@ -946,7 +946,7 @@ fn item_cap_shedding_preserves_upload_and_refusal_boundaries() {
                     refusal.is_none(),
                     "{label}: refused batch reached the client"
                 );
-                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count, || Ok(None))
+                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count, || None)
             })
         };
         let witnesses = final_request

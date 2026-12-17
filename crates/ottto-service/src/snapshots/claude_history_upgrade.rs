@@ -746,6 +746,27 @@ impl HistoryPage {
         &self.twin_index
     }
 
+    /// Include settled paths even when only the new copy is on this page.
+    /// A path with no current owner must invalidate the member's folder proof.
+    pub(super) fn indexed_twin_roots<'a>(
+        &'a self,
+        index: &'a ScanIndex,
+        member: &str,
+    ) -> impl Iterator<Item = Option<&'a Path>> {
+        self.twin_groups()
+            .get()
+            .and_then(|groups| groups.get(member))
+            .into_iter()
+            .flatten()
+            .map(move |(key, _)| {
+                index
+                    .traversal
+                    .as_ref()?
+                    .owning_scan_root(Path::new(key))
+                    .map(PathBuf::as_path)
+            })
+    }
+
     /// Reserve this page's budget for one file. A file reserved earlier on
     /// this page keeps its reservation and is not charged twice.
     pub(super) fn reserve(&mut self, index_key: &str, size_bytes: u64) -> bool {
