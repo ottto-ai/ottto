@@ -1160,7 +1160,11 @@ fn skill_items(
 // Request.
 // -------------------------------------------------------------------------
 
+mod login;
+pub(crate) use login::LoginFacts;
+
 pub(crate) struct RequestInputs<'a> {
+    pub(crate) login: Option<login::Capture<'a>>,
     pub(crate) prelude: &'a CodexPrelude,
     pub(crate) skill_tokens: Option<&'a SkillTokenCounts>,
     pub(crate) workspace: &'a Path,
@@ -1308,6 +1312,19 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         instruction_inventory: None,
         codex_skill_list,
         names_withheld: None,
+        codex_login: inputs.login.and_then(|capture| {
+            let project = root.as_deref().unwrap_or(inputs.workspace);
+            if capture.shared_root || !inputs.workspace.starts_with(project) {
+                return None;
+            }
+            capture.measure(
+                config.as_ref(),
+                project,
+                inputs.home,
+                inputs.codex_home,
+                login::cached_pair,
+            )
+        }),
     })
 }
 
@@ -1392,16 +1409,33 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
     let labels_enabled = rules.policy.workspace();
 
-    let roots = registered_scan_roots(SnapshotSource::Codex, home)?;
+    let enabled = hint.as_ref().filter(|h| h.codex_footprint_login_enabled);
+    let roster =
+        crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, SnapshotSource::Codex)?;
+    let (mut roots, mut folders) = if enabled.is_some() {
+        crate::snapshot_roots::folders::footprint_roots(home)?
+    } else {
+        (
+            registered_scan_roots(SnapshotSource::Codex, home)?,
+            Vec::new(),
+        )
+    };
     let salt = load_or_create_salt(support_dir);
     let deadline = Instant::now() + CYCLE_BUDGET;
-    let candidates = select_candidates(feed, &roots, support_dir, &identity, deadline);
+    roster.append(&mut roots);
+    folders.extend(roster.folders());
+    let candidates = select_registered(feed, &roots, support_dir, &identity, deadline, &folders);
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (prelude, workspace, codex_home, skill_tokens) in candidates {
+    for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
         if Instant::now() >= deadline {
             break;
         }
         let mut request = build_request(RequestInputs {
+            login: enabled.map(|hint| login::Capture {
+                folders: &folders,
+                shared_root,
+                labels: hint.workspace_labels_explicit == Some(true) && rules.policy.names(),
+            }),
             prelude: &prelude,
             skill_tokens: Some(&skill_tokens),
             workspace: &workspace,
@@ -1416,7 +1450,11 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
             skipped += 1;
             continue;
         };
-        match upload_if_changed(
+        if !roster.current() {
+            break;
+        }
+        match upload_checked(
+            Some(&roster),
             &client,
             &relay_token,
             support_dir,
@@ -1444,8 +1482,9 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     Ok(())
 }
 
-type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts);
+type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts, bool);
 
+#[cfg(test)]
 fn select_candidates(
     feed: &CodexPreludeFeed,
     roots: &[PathBuf],
@@ -1453,8 +1492,18 @@ fn select_candidates(
     identity: &str,
     deadline: Instant,
 ) -> Vec<Candidate> {
+    select_registered(feed, roots, support_dir, identity, deadline, &[])
+}
+fn select_registered(
+    feed: &CodexPreludeFeed,
+    roots: &[PathBuf],
+    support_dir: &Path,
+    identity: &str,
+    deadline: Instant,
+    folders: &[crate::snapshot_roots::folders::Folder],
+) -> Vec<Candidate> {
     let (mut starts, mut scopes) = feed.snapshot(SystemTime::now());
-    starts.retain(|(_, p, home, _, _, _)| {
+    starts.retain(|(_, p, home, _, _, _, _)| {
         p.is_owned_fresh_start() && roots.iter().any(|r| r.parent() == Some(home.as_path()))
     });
     let rank = |s: &feed::Start| {
@@ -1465,7 +1514,7 @@ fn select_candidates(
     let mut seen_cwds = BTreeSet::new();
     let mut seen_scopes = BTreeSet::new();
     let mut chosen = Vec::new();
-    for (_, prelude, codex_home, capped, mtime, skill_tokens) in starts {
+    for (_, prelude, codex_home, status, mtime, skill_tokens, registration) in starts {
         if Instant::now() >= deadline || chosen.len() >= MAX_WORKSPACES_PER_CYCLE {
             break;
         }
@@ -1495,15 +1544,47 @@ fn select_candidates(
         let sent = last_upload(support_dir, identity, &sha256_hex(&[cwd.as_str()]))
             .and_then(|entry| entry.started_at)
             .is_some_and(|sent| started <= sent);
-        if !sent && !capped {
-            chosen.push((prelude, workspace, codex_home, skill_tokens));
+        if !sent && status != feed::StartStatus::Capped {
+            let current = folders.iter().find(|f| {
+                f.dir == codex_home && f.kind == crate::snapshot_roots::folders::Kind::Confirmed
+            });
+            let ambiguous = status != feed::StartStatus::Ready
+                || current.map(|f| f.id.as_bytes())
+                    != registration.as_ref().map(<[u8; 39]>::as_slice);
+            chosen.push((prelude, workspace, codex_home, skill_tokens, ambiguous));
         }
     }
     feed.remember_scopes(scopes);
     chosen
 }
 
+#[cfg(test)]
 pub(crate) fn upload_if_changed(
+    client: &SnapshotApiClient,
+    relay_token: &str,
+    support_dir: &Path,
+    identity: &str,
+    request: &mut ContextFootprintIngestRequest,
+    rules: FootprintRules,
+    started_at: Option<i64>,
+) -> Result<bool> {
+    upload_checked(
+        None,
+        client,
+        relay_token,
+        support_dir,
+        identity,
+        request,
+        rules,
+        started_at,
+    )
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the upload inputs together with the pass that guards both cache and network writes"
+)]
+pub(crate) fn upload_checked(
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
     client: &SnapshotApiClient,
     relay_token: &str,
     support_dir: &Path,
@@ -1527,6 +1608,9 @@ pub(crate) fn upload_if_changed(
         // A newer start with the same sizes is sent at most weekly; between
         // those, the scope's latest observation stays the one already sent.
         if entry.request_sha256 == hash && entry.posted_within_week() {
+            if roster.is_some_and(|r| !r.current()) {
+                return Ok(false);
+            }
             write_json_atomic(
                 &path,
                 &UploadCacheEntry {
@@ -1538,8 +1622,18 @@ pub(crate) fn upload_if_changed(
             return Ok(false);
         }
     }
+    // The optional block does not affect upload selection or crowd out a capture.
+    if request.codex_login.is_some()
+        && !crate::snapshot_sync::snapshot_packing_json_length(request)
+            .is_ok_and(|size| size <= 1024 * 1024)
+    {
+        request.codex_login = None;
+    }
     let payload = serde_json::to_value(request)
         .map_err(|error| anyhow!("encode codex session start footprint: {error}"))?;
+    if roster.is_some_and(|r| !r.current()) {
+        return Ok(false);
+    }
     client.upload_context_footprint(relay_token, &payload)?;
     write_json_atomic(
         &path,

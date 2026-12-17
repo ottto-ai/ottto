@@ -37,6 +37,34 @@ routes (`/v1/logs`, `/v1/metrics`, `/v1/traces`) refuse any request that
 carries an Origin header and store nothing from it. The exporter settings
 Ottto manages send no Origin header.
 
+## Additional transcript folders
+
+The Mac app can ask the daemon to collect from a Claude Code or Codex folder
+you select. It can suggest recent Codex homes already seen on this Mac.
+Suggestions stay local. The daemon keeps the registration, directory identity
+and a random folder id in a private file. It checks ownership, links and
+overlap before admitting a folder. Selection grants no access to sign-in
+credentials, account switching or quota checks.
+
+Normal collection settings apply. With their existing permissions, memory inventory,
+Codex session-start footprint, context composition and the MCP tool catalog
+can read confirmed folders. Confirmation supplies no account hash pair.
+Previously unseen transcripts updated
+within the last 60 days qualify for the first scan. A session or folder
+summary may include the random id. The selected path stays on the Mac except
+where Readable labels already permits a home-relative folder label.
+
+Remove stops future collection through that registration. An independently
+discovered running Codex process can still make the same home eligible.
+Work already in progress can finish and saved summaries may sync later.
+Remove leaves local history, sync progress and previously uploaded data in
+place. A session assembled from several copies may wait for the removed
+folder before further usage can be counted. Adding it again gives the
+folder a new id. If a damaged local record prevents the daemon from identifying
+a Codex session in a removed folder, even unrelated new Codex usage can wait
+until the daemon can read that record. Adding the folder again allows a scan
+but does not repair the record.
+
 ## Device Details
 
 Connecting a Mac (setup, claim completion and device registration) uploads:
@@ -432,7 +460,7 @@ mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
-in Ottto-managed Codex account folders) the daemon reads only the rows before
+in Ottto-managed or user-confirmed Codex folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what
 Codex loaded, dated at that session's start. For each AGENTS.md file that is
 its loaded size in characters, its byte size (omitted above 1 MiB) and whether
@@ -445,6 +473,14 @@ the user, the system or a plugin. Paths are repository-relative. Instruction
 and skill text never leave the Mac. The context-footprint opt-outs (including
 `<support>/context_footprint/disabled`) apply, and
 `OTTTO_CODEX_SESSION_START_HARVEST_DISABLED=1` turns off this collector alone.
+
+When requested, a Codex footprint also identifies the registered config folder,
+reports whether its fallback list includes CLAUDE.md and gives the byte sizes
+of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
+uses file metadata only. Missing files count as zero bytes. The group is
+omitted without a parsed configuration or complete measurements. Only with
+Readable labels on can it include the home-relative config folder and the
+verified account and workspace hashes.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
@@ -591,12 +627,14 @@ Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
 opt-outs above are not set, the daemon
 lists the auto memory folders (`projects/*/memory`) in `~/.claude` and in every
-Claude account folder registered with Ottto. The pass runs at most every six
+Claude account folder registered with Ottto. When the server accepts confirmed
+folders, the list also includes the Claude Code folders you confirmed. The pass runs at most every six
 hours (sooner after the destination changes or Readable labels is turned off).
 It reads file sizes and times, the line counts of `MEMORY.md` and, while
 Readable labels is explicitly on, the first 4 KiB of each note for its
 frontmatter `name`, `description` and `type`. It never starts `claude` and
-never reads sign-in tokens. From each scanned config folder's own `.claude.json`
+never reads sign-in tokens. Confirmed folders supply no account or organization hash pair. From each
+default or account folder's own `.claude.json`
 (`~/.claude.json` for `~/.claude`,
 never through a link) it reads only the account and organization ids, and
 sends them as a pair of one-way hashes (never the email address) only when they
@@ -624,6 +662,11 @@ regardless of the Readable labels setting.
   means no Fast setting was saved. Claude Code defaults to off, which agent
   status reports as `false` when it can read a settings file.
 - The UTC day a folder under its `projects/` last changed.
+- When requested separately, the project instruction mode and counts of
+  personal skills and agents. The daemon checks file metadata, following
+  links, for `skills/*/SKILL.md` and `agents/*.md`. It counts regular files
+  without reading their contents or sending names. Missing or incomplete
+  listings omit the count.
 
 The folder inventory reads up to 256 KiB per settings file. Agent status reads
 up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot

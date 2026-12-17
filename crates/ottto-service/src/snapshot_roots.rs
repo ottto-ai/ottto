@@ -1,4 +1,6 @@
 //! Transcript roots are registration metadata, never account evidence.
+pub(crate) mod confirmed;
+pub(crate) mod folders;
 use crate::snapshots::SnapshotSource;
 use anyhow::{Context, Result};
 use ottto_core::{FileClaudeConfigSlotSettingsStore, FileCodexAccountSlotSettingsStore};
@@ -9,7 +11,7 @@ pub(crate) fn scan_roots(
     home: &Path,
     codex_homes: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    let claude_homes = if source == SnapshotSource::ClaudeCode {
+    let claude_homes = if source.claude_prepare().is_some() {
         FileClaudeConfigSlotSettingsStore::default()
             .registered_config_dirs()
             .context("read registered Claude transcript roots")?
@@ -42,16 +44,32 @@ pub(crate) fn registered_scan_roots(source: SnapshotSource, home: &Path) -> Resu
 fn registered_codex_homes(
     store: &FileCodexAccountSlotSettingsStore,
 ) -> Result<impl Iterator<Item = Result<PathBuf>> + '_> {
+    Ok(registered_codex_slots(store)?.map(|slot| slot.map(|(_, dir)| dir)))
+}
+
+fn registered_codex_slots(
+    store: &FileCodexAccountSlotSettingsStore,
+) -> Result<impl Iterator<Item = Result<(String, PathBuf)>> + '_> {
     Ok(store
         .registered_bindings()
         .context("read registered Codex transcript homes")?
         .into_iter()
         .filter(|binding| binding.accepted)
         .map(|binding| {
-            store
+            let dir = store
                 .slot_home(&binding.slot_id)
-                .context("resolve registered Codex transcript home")
+                .context("resolve registered Codex transcript home")?;
+            Ok((binding.slot_id, dir))
         }))
+}
+
+fn folder_roots(source: SnapshotSource, dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let trees: &[&str] = match source {
+        SnapshotSource::Codex => &["sessions", "archived_sessions"],
+        SnapshotSource::ClaudeCode => &["projects"],
+        SnapshotSource::Pi => &[],
+    };
+    trees.iter().map(move |tree| dir.join(tree))
 }
 
 fn compose_roots(
@@ -61,17 +79,12 @@ fn compose_roots(
     claude_homes: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = source.default_roots(home);
-    let extras = match source {
-        SnapshotSource::Codex => codex_homes
-            .iter()
-            .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
-            .collect::<Vec<_>>(),
-        SnapshotSource::ClaudeCode => claude_homes
-            .iter()
-            .map(|home| home.join("projects"))
-            .collect(),
-        SnapshotSource::Pi => Vec::new(),
+    let homes = if source.claude_prepare().is_some() {
+        claude_homes
+    } else {
+        codex_homes
     };
+    let extras = homes.iter().flat_map(|dir| folder_roots(source, dir));
     for root in extras {
         if !roots.contains(&root) {
             roots.push(root);
@@ -79,7 +92,7 @@ fn compose_roots(
     }
     // Registration order is not collection authority. A reordered registry
     // with the same paths must not restart a traversal or replace the watcher.
-    if source == SnapshotSource::ClaudeCode {
+    if source.claude_prepare().is_some() {
         roots.sort();
     }
     roots
@@ -95,44 +108,95 @@ pub(crate) fn watcher_roots(
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
     let read = registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())
         .map(|homes| homes.filter_map(Result::ok).collect());
-    watcher_roots_with(home, read, prior)
+    refresh_watches(
+        home,
+        prior,
+        read,
+        confirmed::Registry::load(&ottto_core::default_support_dir()),
+        &FileClaudeConfigSlotSettingsStore::default(),
+    )
 }
 
-/// An unreadable slot registry keeps the `prior` watcher's Codex roots (the
-/// defaults at start); the other sources' roots are composed fresh.
+fn refresh_watches(
+    home: &Path,
+    prior: &[(SnapshotSource, PathBuf)],
+    read: Result<Vec<PathBuf>>,
+    registry: confirmed::Checked<confirmed::Registry>,
+    claude: &FileClaudeConfigSlotSettingsStore,
+) -> Result<Vec<(SnapshotSource, PathBuf)>> {
+    let Ok(registry) = registry else {
+        // Keep the last usable coverage for the affected sources only.
+        let pi = SnapshotSource::Pi;
+        let mut roots: Vec<_> = prior.iter().filter(|(s, _)| *s != pi).cloned().collect();
+        roots.extend(
+            scan_roots(pi, home, &[])?
+                .into_iter()
+                .map(|root| (pi, root)),
+        );
+        return Ok(roots);
+    };
+    let mut roots = Vec::new();
+    let codex = SnapshotSource::Codex;
+    let code = SnapshotSource::ClaudeCode;
+    let registrations = !registry.rows.is_empty();
+    let codex_roots = read.map(|mut homes| {
+        homes.sort();
+        compose_roots(codex, home, &homes, &[])
+    });
+    let claude_roots = claude
+        .registered_config_dirs()
+        .context("read registered Claude transcript roots")
+        .map(|homes| compose_roots(code, home, &[], &homes));
+    // Preserve the original failure contract without registrations.
+    let claude_roots = if registrations {
+        claude_roots
+    } else {
+        Ok(claude_roots?)
+    };
+    for (source, fresh) in [(codex, codex_roots), (code, claude_roots)] {
+        let current = fresh.unwrap_or_else(|_| {
+            // Any fallback may reuse only independent roots. Registration
+            // watches return below solely through current validation.
+            let kept: Vec<_> = prior
+                .iter()
+                .filter(|(s, path)| {
+                    *s == source
+                        && !registry
+                            .rows
+                            .iter()
+                            .any(|row| row.source == source && path.starts_with(&row.path))
+                })
+                .map(|(_, path)| path.clone())
+                .collect();
+            if kept.is_empty() {
+                source.default_roots(home)
+            } else {
+                kept
+            }
+        });
+        roots.extend(current.into_iter().map(|path| (source, path)));
+    }
+    let pi = SnapshotSource::Pi;
+    roots.extend(pi.default_roots(home).into_iter().map(|path| (pi, path)));
+    for source in [code, codex] {
+        confirmed::Scope::extend_watch(&registry, home, source, &mut roots);
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
 fn watcher_roots_with(
     home: &Path,
     read: Result<Vec<PathBuf>>,
     prior: &[(SnapshotSource, PathBuf)],
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
-    let codex = SnapshotSource::Codex;
-    let codex_roots = match read {
-        Ok(mut homes) => {
-            homes.sort();
-            scan_roots(codex, home, &homes)?
-        }
-        Err(_) => {
-            let kept = prior
-                .iter()
-                .filter(|(source, _)| *source == codex)
-                .map(|(_, root)| root.clone())
-                .collect::<Vec<_>>();
-            if kept.is_empty() {
-                scan_roots(codex, home, &[])?
-            } else {
-                kept
-            }
-        }
-    };
-    let mut roots = codex_roots
-        .into_iter()
-        .map(|root| (codex, root))
-        .collect::<Vec<_>>();
-    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Pi] {
-        let fresh = scan_roots(source, home, &[])?;
-        roots.extend(fresh.into_iter().map(|root| (source, root)));
-    }
-    Ok(roots)
+    refresh_watches(
+        home,
+        prior,
+        read,
+        confirmed::Registry::load(home),
+        &FileClaudeConfigSlotSettingsStore::default(),
+    )
 }
 
 /// Fixed message `safe_error` prints when a scan's Claude roots moved under it.
@@ -197,7 +261,22 @@ mod tests {
 
     #[test]
     fn registered_claude_folders_include_default_once_without_account_inputs() {
+        let scratch = ScratchDir::new("registered-spelling");
         let home = Path::new("/synthetic/user");
+        let store = FileClaudeConfigSlotSettingsStore::new(scratch.join("slots.json"));
+        let external = home.join("./slot");
+        store
+            .register_path(1, external.to_string_lossy().into_owned())
+            .unwrap();
+        store
+            .register_managed_path(1, home.join("slot").to_string_lossy().into_owned())
+            .unwrap();
+        let retained = registered_roots(&store, home);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(
+            retained[1].as_os_str(),
+            external.join("projects").as_os_str()
+        );
         let slots = [
             home.join(".claude"),
             home.join("slot-a"),

@@ -1128,7 +1128,7 @@ pub(crate) fn scan(
     index: ScanIndex,
     limit: usize,
 ) -> (ScanIndex, SourceScanResult) {
-    let mut owned = OwnedSourceScan::new(
+    let owned = OwnedSourceScan::new(
         SnapshotSource::Codex,
         &[root.join("sessions")],
         index,
@@ -1139,6 +1139,10 @@ pub(crate) fn scan(
         &[],
         false,
     );
+    finish_scan(owned)
+}
+
+fn finish_scan(mut owned: OwnedSourceScan) -> (ScanIndex, SourceScanResult) {
     // A reader step is one line; one fixture member holds ~1,030 lines.
     for _ in 0..10_000 {
         match owned.step(None) {
@@ -3497,3 +3501,4 @@ fn missing_owner_or_native_fields_are_not_accepted() {
 
 #[cfg(unix)]
 mod fresh_probe;
+pub(in crate::snapshots) mod stopped;

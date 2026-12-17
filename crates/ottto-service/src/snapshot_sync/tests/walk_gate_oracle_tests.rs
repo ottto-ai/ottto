@@ -11,6 +11,14 @@ use crate::snapshots::walk_idle::{self, WALK_GAP};
 const STEP: u64 = 1800;
 const SECOND_CODEX_THREAD: &str = "3338a80a-f36e-4cbc-a5bb-50fc66430ba5";
 
+// Give the relative trace labels the same Claude roots as the real page.
+pub(super) fn projection_roots(home: &OracleHome, frame: &SourcePreparation) -> Vec<PathBuf> {
+    frame
+        .claude_scan_roots
+        .clone()
+        .unwrap_or_else(|| roots(home))
+}
+
 fn roots(home: &OracleHome) -> Vec<PathBuf> {
     home.source.default_roots(&home.fixture.home)
 }
@@ -1632,7 +1640,7 @@ fn acknowledged_sessions(cycles: &[Cycle]) -> Vec<String> {
 /// grown body is acknowledged before the restart point and the other after
 /// it. Returns the money through the walk's end, and whether that walk armed
 /// the gate.
-fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) {
+fn walk_across_a_restart(row: &'static str, restart: bool, labels: bool) -> (Lifecycle, bool) {
     let recording = Recording::start();
     let source = SnapshotSource::ClaudeCode;
     let server = OracleServer::new(source, recording.handle());
@@ -1647,6 +1655,13 @@ fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) 
         walk_idle::restart_for_test();
         let mut cycles = settle(&mut home, &server, &recording);
         let settled = cycles.len();
+        if labels {
+            server
+                .hint_extra
+                .lock()
+                .unwrap()
+                .insert("config_root_sources".into(), json!(["claude_code"]));
+        }
         change(&home);
         grow_other(&home);
         request_listing_all(ListingTrigger::Rescan);
@@ -1684,6 +1699,20 @@ fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) 
             "{row}: the other grown body after: {after:?}"
         );
         assert_ne!(after, before, "{row}: each session once");
+        if labels {
+            for page in &cycles[settled..] {
+                let mut batches = page.batches.clone();
+                for batch in &mut batches {
+                    transition::line_restart::take_default_folder(batch);
+                }
+                transition::RouteResult::emitted(
+                    transition::Mode::Restart,
+                    source,
+                    batches,
+                    &page.finalized,
+                );
+            }
+        }
         // 10 + 20 + 5 and 6 + 4: each grown session's whole body.
         let grown = cycles[settled..]
             .iter()
@@ -1716,8 +1745,13 @@ fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) 
 #[serial(source_cadences, source_manifests, client_report)]
 fn restart_in_the_middle_of_a_walk_matches_the_unbroken_walk() {
     assert!(crate::heap_layout_bound::layout_supported());
-    let (restarted, restarted_armed) = walk_across_a_restart("w19_restarted", true);
-    let (unbroken, unbroken_armed) = walk_across_a_restart("w19_unbroken", false);
+    let (restarted, restarted_armed) = walk_across_a_restart("w19_restarted", true, false);
+    let (unbroken, unbroken_armed) = walk_across_a_restart("w19_unbroken", false, false);
+    let (tagged, _) = walk_across_a_restart("folder_restart", true, true);
+    assert_eq!(tagged.amounts, restarted.amounts);
+    assert_eq!(tagged.placement, restarted.placement);
+    assert_eq!(tagged.acknowledged, restarted.acknowledged);
+    assert_eq!(tagged.passes, restarted.passes);
     assert!(!restarted_armed, "the resumed walk arms nothing");
     assert!(unbroken_armed, "the unbroken walk arms");
     assert_eq!(restarted.passes, unbroken.passes, "passes");
@@ -2540,4 +2574,74 @@ mod money_equivalence_tests {
             );
         });
     }
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn parked_claude_copy_keeps_manifest_and_allows_idle_across_restart() {
+    use crate::snapshot_roots::confirmed::Registry;
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let recording = Recording::start();
+    let source = SnapshotSource::ClaudeCode;
+    let server = OracleServer::new(source, recording.handle());
+    let mut home = OracleHome::new(source, &server);
+    home.row = "parked-copy";
+    let mut watched = roots(&home);
+    let extra = home.fixture.base.join("profile");
+    let tree = extra.join("projects");
+    let original = home.transcript();
+    let copy = tree
+        .join("-synthetic-repo")
+        .join(original.file_name().unwrap());
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&original, &copy).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(std::fs::metadata(&original).unwrap().modified().unwrap())
+        .unwrap();
+    let mut registry = Registry::load(&home.support).unwrap();
+    let id = registry.add(&home.fixture.home, source, &extra).unwrap().id;
+    registry.save(&home.support).unwrap();
+    watched.push(tree);
+    with_simulated_watch(&watched, || {
+        walk_idle::restart_for_test();
+        settle(&mut home, &server, &recording);
+        let expected = manifest(source).unwrap();
+        assert!(expected.entity_count > 0);
+        registry.remove(source, &id).unwrap();
+        registry.save(&home.support).unwrap();
+        crate::snapshot_watcher::cover_paths_for_test(Some(roots(&home)));
+        for visit in 0..5 {
+            if visit == 2 {
+                home.cold_restart();
+                walk_idle::restart_for_test();
+            }
+            request_listing_all(ListingTrigger::Rescan);
+            let cycles = settle(&mut home, &server, &recording);
+            assert!(cycles.iter().all(|page| page.batches.is_empty()));
+            assert_eq!(
+                manifest(source).unwrap().rolling_hash,
+                expected.rolling_hash
+            );
+            assert_idle(&pass(&mut home, &server, &recording, STEP));
+        }
+        assert_ne!(
+            registry.add(&home.fixture.home, source, &extra).unwrap().id,
+            id
+        );
+        registry.save(&home.support).unwrap();
+        crate::snapshot_watcher::cover_paths_for_test(Some(watched.clone()));
+        request_listing_all(ListingTrigger::Rescan);
+        let cycles = settle(&mut home, &server, &recording);
+        assert!(cycles.iter().all(|page| page.batches.is_empty()));
+        assert_eq!(
+            manifest(source).unwrap().rolling_hash,
+            expected.rolling_hash
+        );
+    });
 }

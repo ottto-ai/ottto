@@ -514,7 +514,7 @@ impl SnapshotUploadProgress {
     ) -> bool {
         // Invalid-index quarantine and absent-index adoption return generation 0.
         // Such fallback/default state cannot certify an orphan disposition.
-        if index.generation == 0 || self.pending_cache_heads.is_empty() {
+        if index.generation == 0 || self.pending_cache_heads.is_empty() || index.may_hide_files() {
             return false;
         }
         let indexed = index
@@ -603,7 +603,7 @@ impl SnapshotUploadProgress {
             .files
             .iter()
             .filter_map(|(key, entry)| {
-                if index.decode_holds_file(key) {
+                if index.parked(key) || index.decode_holds_file(key) {
                     return None;
                 }
                 let entities = index.file_snapshot_fingerprints.get(key)?;
@@ -640,19 +640,30 @@ impl SnapshotUploadProgress {
         if !enabled || self.pending_cache_heads.is_empty() {
             return 0;
         }
-        for pending in self.pending_cache_heads.values_mut() {
+        // A hash alone cannot authorize changing a potentially parked head.
+        let scoped = index.may_hide_files();
+        let clean = |pending: &mut PendingCacheHeadFile| {
             pending
                 .reselected_heads
                 .retain(|session, _| self.accepted_cache_heads.contains_key(session));
+        };
+        if !scoped {
+            self.pending_cache_heads.values_mut().for_each(clean);
         }
         let mut selected = 0;
         for (index_key, entry) in index.files.slots_mut() {
             let Some(pending) = self
                 .pending_cache_heads
-                .get(&cache_head_index_key(index_key))
+                .get_mut(&cache_head_index_key(index_key))
             else {
                 continue;
             };
+            if scoped {
+                if index.admission.parked(std::path::Path::new(index_key)) {
+                    continue;
+                }
+                clean(pending);
+            }
             if entry.source_file_fingerprint == pending.source_file_fingerprint
                 && entry.last_snapshot_fingerprint.as_ref() == Some(&pending.group_fingerprint)
                 && pending.entities.values().any(|session| {
@@ -671,6 +682,66 @@ impl SnapshotUploadProgress {
             }
         }
         selected
+    }
+
+    // A pending head names a hash of its file key. Recover the association
+    // before selection can omit a live file and before the old index is freed.
+    pub(super) fn deleted_cache_heads(
+        &self,
+        previous: &ScanIndex,
+        scanned: &ScanIndex,
+        complete: bool,
+    ) -> BTreeSet<String> {
+        if !complete || self.pending_cache_heads.is_empty() || !scanned.may_hide_files() {
+            return BTreeSet::new();
+        }
+        previous
+            .files
+            .keys()
+            .filter(|key| {
+                !scanned.files.contains_key(*key)
+                    && !previous.parked(key)
+                    && !scanned.parked(key)
+                    && !previous.decode_holds_file(key)
+                    && !scanned.decode_holds_file(key)
+            })
+            .map(|key| cache_head_index_key(key))
+            .filter(|hash| self.pending_cache_heads.contains_key(hash))
+            .collect()
+    }
+
+    pub(super) fn unmapped_heads(&self, index: &ScanIndex) -> BTreeSet<&str> {
+        let mut unknown = self
+            .pending_cache_heads
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        for key in index
+            .files
+            .keys()
+            .map(String::as_str)
+            .chain(index.decode_held_file_keys())
+        {
+            if unknown.is_empty() {
+                break;
+            }
+            unknown.remove(cache_head_index_key(key).as_str());
+        }
+        unknown
+    }
+
+    pub(super) fn retire_deleted_heads(
+        &mut self,
+        saved: &ScanIndex,
+        mut deleted: BTreeSet<String>,
+    ) {
+        if !deleted.is_empty() {
+            let unknown = self.unmapped_heads(saved);
+            deleted.retain(|hash| unknown.contains(hash.as_str()));
+            for hash in deleted {
+                self.pending_cache_heads.remove(&hash);
+            }
+        }
     }
 
     pub(super) fn pending_cache_head_file_witnesses(
@@ -726,9 +797,9 @@ impl SnapshotUploadProgress {
                 return true;
             }
             let Some((index_key, entry)) = current_files.get(file) else {
-                return !census_complete;
+                return !census_complete || index.may_hide_files();
             };
-            if index.decode_holds_file(index_key) {
+            if index.parked(index_key) || index.decode_holds_file(index_key) {
                 return true;
             }
             // Neither held absence nor a changed aggregate alone certifies

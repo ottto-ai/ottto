@@ -384,6 +384,7 @@ pub(super) fn settle_pass_and_markers(
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("unverified_marker")?;
     if claude_replay_suppressed(source, backfill_state)
         && scan_result.census_complete
+        && !upload_progress.history_parked(index)
         && upload_fully_settled
     {
         clear_unverified_marker(source, support_dir)?;
@@ -425,7 +426,7 @@ pub(super) fn settle_pass_and_markers(
 
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("backfill_completion")?;
-    if backfill_succeeded {
+    if backfill_succeeded && !upload_progress.history_parked(index) {
         record_backfill_completion(
             source,
             support_dir,

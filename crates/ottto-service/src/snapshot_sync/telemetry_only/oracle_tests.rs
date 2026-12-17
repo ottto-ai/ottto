@@ -497,6 +497,7 @@ fn telemetry_only_carry_child() {
                 root: base.join("projects"),
                 support: base.join("support"),
                 base,
+                additional_roots: Vec::new(),
                 births: BTreeMap::new(),
             };
             quiet(&c, &mut state, index);

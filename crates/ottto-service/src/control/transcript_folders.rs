@@ -1,0 +1,102 @@
+//! Trusted companion access to the local transcript registry.
+use super::{default_support_dir, local_lifecycle_home_dir};
+use crate::{
+    snapshot_roots::confirmed::{legacy, Checked, Registry, Row, Scope},
+    snapshots::SnapshotSource,
+};
+use ottto_protocol::{LocalControlCommand as Command, SessionLaunchProviderV1 as App};
+use serde_json::{json, Value};
+
+fn app(version: u16, app: App) -> Checked<SnapshotSource> {
+    if version != 1 {
+        return Err("invalid_folder");
+    }
+    match app {
+        App::ClaudeCode => Ok(SnapshotSource::ClaudeCode),
+        App::Codex => Ok(SnapshotSource::Codex),
+        App::Unknown => Err("wrong_source"),
+    }
+}
+
+fn view(row: &Row, available: bool) -> Value {
+    json!({"source":row.source,"id":row.id,"path":row.path,"state":if available {"active"} else {"unavailable"}})
+}
+
+pub(super) fn run(cmd: Command) -> Checked<Value> {
+    let support = default_support_dir();
+    let home = local_lifecycle_home_dir().map_err(|_| "registry_unavailable")?;
+    if let Command::TranscriptFoldersList {
+        schema_version,
+        source,
+        after_id,
+    } = cmd
+    {
+        let source = app(schema_version, source)?;
+        let scope = Scope::capture(&support, &home, source).map_err(|_| "registry_unavailable")?;
+        let registry = Registry::load(&support)?;
+        let mut covered = legacy(&home, source)?;
+        let rows = registry.rows.iter().filter(|r| r.source == source);
+        let recent = match source {
+            SnapshotSource::Codex => crate::agent_status::recent_process_homes(),
+            SnapshotSource::ClaudeCode | SnapshotSource::Pi => vec![],
+        };
+        let recent: Vec<_> = recent
+            .into_iter()
+            .filter(|p| {
+                p.to_str().is_some() && !covered.contains(p) && !rows.clone().any(|r| r.path == *p)
+            })
+            .collect();
+        if after_id.is_some() {
+            covered.clear();
+        } else {
+            covered.extend(rows.clone().filter(|r| r.active).map(|r| r.path.clone()));
+        }
+        let mut rows = rows.filter(|r| r.active);
+        if let Some(after) = after_id {
+            rows.find(|r| r.id == after.expose_secret())
+                .ok_or("stale_folder")?;
+        }
+        let mut folders = vec![];
+        let mut last = None;
+        for row in rows.by_ref().take(64) {
+            folders.push(view(row, scope.folders().any(|f| f.id == row.id)));
+            last = Some(&row.id);
+        }
+        if !scope.current() {
+            return Err("registry_unavailable");
+        }
+        let mut reply = json!({"schema_version":1,"folders":folders,"covered_paths":covered,"recent_process_homes":recent});
+        if rows.next().is_some() {
+            reply["next_after_id"] = json!(last)
+        }
+        return Ok(reply);
+    }
+    crate::snapshot_sync::change_transcript_folders(|| {
+        let mut registry = Registry::load(&support)?;
+        let reply = match cmd {
+            Command::TranscriptFolderAdd {
+                schema_version,
+                source,
+                path,
+            } => {
+                let row = registry.add(
+                    &home,
+                    app(schema_version, source)?,
+                    std::path::Path::new(path.expose_secret()),
+                )?;
+                json!({"schema_version":1,"folder":view(&row,true)})
+            }
+            Command::TranscriptFolderRemove {
+                schema_version,
+                source,
+                id,
+            } => {
+                registry.remove(app(schema_version, source)?, id.expose_secret())?;
+                json!({"schema_version":1,"id":id.expose_secret(),"active":false})
+            }
+            _ => return Err("invalid_folder"),
+        };
+        registry.save(&support)?;
+        Ok(reply)
+    })
+}

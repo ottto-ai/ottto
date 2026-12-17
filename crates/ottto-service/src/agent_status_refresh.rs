@@ -619,6 +619,11 @@ fn setup_snapshot_of(
     .pop()
 }
 
+/// A footprint may consult the last collection but never wake the owner.
+pub(crate) fn cached_codex_collection() -> Option<Arc<AgentStatusCollection>> {
+    owner()?.lanes[index(&SourceKind::Codex)].cached()
+}
+
 /// Revalidate the existing local auth-file witness immediately before binding
 /// scanned sessions. A cached provider reading cannot attest a later login.
 /// Missing/changed witnesses withhold new ownership; persisted session ownership

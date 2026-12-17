@@ -746,6 +746,30 @@ impl HistoryPage {
         &self.twin_index
     }
 
+    /// Include settled paths even when only the new copy is on this page.
+    /// A path with no current owner must invalidate the member's folder proof.
+    pub(super) fn indexed_twin_roots<'a>(
+        &'a self,
+        index: &'a ScanIndex,
+        path: &Path,
+    ) -> impl Iterator<Item = Option<&'a Path>> + Clone {
+        self.twin_groups()
+            .get()
+            .and_then(|groups| {
+                let (_, member) = super::claude_index_path_family_member(path)?;
+                groups.get(&member)
+            })
+            .into_iter()
+            .flatten()
+            .map(move |(key, _)| {
+                index
+                    .traversal
+                    .as_ref()?
+                    .owning_scan_root(Path::new(key))
+                    .map(PathBuf::as_path)
+            })
+    }
+
     /// Reserve this page's budget for one file. A file reserved earlier on
     /// this page keeps its reservation and is not charged twice.
     pub(super) fn reserve(&mut self, index_key: &str, size_bytes: u64) -> bool {
@@ -986,7 +1010,7 @@ impl super::ScanIndex {
         {
             if let Some(keys) = path_twins(groups, &member) {
                 for (key, _) in keys {
-                    if self.claude_money_birth_store.staged(key) {
+                    if self.parked(key) || self.claude_money_birth_store.staged(key) {
                         continue;
                     }
                     // Exactly one metadata read per indexed twin per page. No content read.
@@ -1001,7 +1025,7 @@ impl super::ScanIndex {
             .map(|keys| {
                 // Only indexed twins carry a size to reserve.
                 keys.iter()
-                    .filter(|(key, _)| key != index_key)
+                    .filter(|(key, _)| key != index_key && !self.parked(key))
                     .filter_map(|(key, size)| Some((key.clone(), (*size)?)))
                     .collect()
             })

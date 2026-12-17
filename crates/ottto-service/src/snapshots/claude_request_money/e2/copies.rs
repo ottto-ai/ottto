@@ -98,6 +98,9 @@ pub(crate) fn decide_page_copies_planned(
         .map(|(session, _)| session.to_owned())
         .collect::<BTreeSet<_>>();
     for at in 0..items.len() {
+        if index.admission.has_exclusions() && content_held.contains(&items[at].source_session_id) {
+            continue;
+        }
         let page_twin = uncopied.contains(&items[at].source_session_id);
         let Some(fold) = items[at].claude_money.as_deref_mut() else {
             continue;
@@ -1040,7 +1043,7 @@ fn census_holder(
     if !record.proves_scan() || !record.holds_hash(hash) {
         return None;
     }
-    let holder = holder_order(&index.claude_money_birth_store, root, key)?;
+    let holder = holder_order(index, root, key)?;
     Some((
         holder,
         holder_proof(index, live, holder.1, hash, HolderUse::New(local)),
@@ -1069,7 +1072,7 @@ pub(in crate::snapshots) fn copied_file_holders<'a>(
         else {
             continue;
         };
-        let Some(order) = holder_order(&index.claude_money_birth_store, member.root, key) else {
+        let Some(order) = holder_order(index, member.root, key) else {
             continue;
         };
         let Some(record) = index.claude_request_census.get(key) else {
@@ -1394,7 +1397,7 @@ pub(super) fn scan_evidence(
     key: &str,
     record: &crate::snapshots::claude_request_census::ClaudeRequestCensusRecord,
 ) -> Evidence {
-    if !record.proves_scan() {
+    if index.parked(key) || !record.proves_scan() {
         return Evidence::None;
     }
     let settled = index
@@ -1442,16 +1445,18 @@ fn queued(index: &ScanIndex, key: &str) -> bool {
 
 /// A holder's place in the total copy order: (effective birth, location).
 /// A holder without a stored birth is probed once.
-fn holder_order(
-    store: &crate::snapshots::claude_money_birth_store::BirthStore,
-    root: &str,
-    key: &str,
-) -> Option<(i128, LocationKey)> {
-    let birth = store.effective_cutoff(root, key).or_else(|| {
-        probe_opened_birth(key)
-            .filter(|opened| opened.birth != 0)
-            .map(|opened| i128::from(opened.birth))
-    })?;
+fn holder_order(index: &ScanIndex, root: &str, key: &str) -> Option<(i128, LocationKey)> {
+    let birth = index
+        .claude_money_birth_store
+        .effective_cutoff(root, key)
+        .or_else(|| {
+            if index.parked(key) {
+                return None;
+            }
+            probe_opened_birth(key)
+                .filter(|opened| opened.birth != 0)
+                .map(|opened| i128::from(opened.birth))
+        })?;
     Some((birth, location_key(key)))
 }
 
@@ -1478,7 +1483,7 @@ fn local_owned(index: &ScanIndex, page: &[SnapshotItem], key: &str, need_census:
     let Some(entry) = index.files.get(key) else {
         return false;
     };
-    if copy_held(index, key) || index.claude_family_listed(key) {
+    if index.parked(key) || copy_held(index, key) || index.claude_family_listed(key) {
         return false;
     }
     let page_body = page.iter().find(|item| {
@@ -1620,8 +1625,7 @@ pub(super) fn parent_proves(
                     .claude_request_census
                     .get(parent)
                     .is_some_and(|record| record.proves_scan())))
-        && holder_order(&index.claude_money_birth_store, member.root, parent)
-            .is_some_and(|holder| holder < order)
+        && holder_order(index, member.root, parent).is_some_and(|holder| holder < order)
 }
 
 /// 2026-11-04T00:00:00Z (UTC ms). A copy whose own turns start at or after
@@ -1791,7 +1795,7 @@ fn decide_holders(
         page_live().carrier(member.root)
     };
     let owned = |key: &str| {
-        if newer_build_held.contains(key) {
+        if index.parked(key) || newer_build_held.contains(key) {
             None
         } else if held_here.contains(&location_key(key)) {
             let depends_on_held_twin = newer_build_held.iter().any(|twin| {
@@ -1905,7 +1909,7 @@ fn decide_holders(
                 } else {
                     Evidence::None
                 };
-                let holder = holder_order(store, root, key);
+                let holder = holder_order(index, root, key);
                 for &hash in hits {
                     let proven = holder_proof(
                         index,
@@ -2216,6 +2220,9 @@ pub(super) fn restore_uncovered(item: &mut SnapshotItem, uncovered: &[String]) {
 /// No path, account or birth-time preference grants redundancy.
 fn redundant_twin(key: &str, other: &str, folded: &SnapshotItem, index: &ScanIndex) -> bool {
     use std::io::{BufRead, BufReader, Read};
+    if index.parked(key) || index.parked(other) {
+        return false;
+    }
     let proof = || -> Option<bool> {
         let metadata = std::fs::metadata(key).ok()?;
         if let Some(record) = index.claude_request_census.get(key).filter(|record| {
@@ -2287,7 +2294,7 @@ fn content_twin_holds(
     for (key, twin) in index
         .claude_request_census
         .records()
-        .filter(|(_, r)| r.is_twin())
+        .filter(|(key, r)| r.is_twin() || index.parked(key))
     {
         twin_locations.insert(location_key(key));
         for &hash in twin.request_hashes() {
@@ -2322,6 +2329,9 @@ fn content_twin_holds(
     sessions
         .iter()
         .filter(|(session, here)| {
+            if index.admission.held(session) {
+                return true;
+            }
             // Filename absence still takes precedence over content overlap.
             if only_twins.contains(*session)
                 && groups
@@ -2329,7 +2339,8 @@ fn content_twin_holds(
                     .and_then(|groups| groups.get(*session))
                     .is_some_and(|keys| {
                         keys.iter().any(|(key, _)| {
-                            Path::new(key).is_file() && !here.contains(&location_key(key))
+                            (index.parked(key) || Path::new(key).is_file())
+                                && !here.contains(&location_key(key))
                         })
                     })
             {
@@ -2345,6 +2356,22 @@ fn content_twin_holds(
                 .collect::<BTreeSet<_>>();
             overlapping.into_iter().any(|key| {
                 let twin = index.claude_request_census.get(key).unwrap();
+                if index.parked(key) {
+                    // Only an already accepted owner may ignore an unavailable
+                    // holder in another session. A superset alone proves nothing.
+                    let slot =
+                        crate::snapshots::upload_context_receipt::SlotRows::session_slot(session);
+                    let accepted = index.upload_context_proof.request_contributions.get(&slot);
+                    return twin.request_hashes().iter().any(|hash| {
+                        hashes.contains(hash)
+                            && !accepted.is_some_and(|proof| {
+                                proof
+                                    .rows
+                                    .iter()
+                                    .any(|(loc, owned)| here.contains(loc) && owned.contains(hash))
+                            })
+                    });
+                }
                 !(twin.is_exact()
                     && twin
                         .request_hashes()
@@ -2387,6 +2414,9 @@ pub(super) fn absent_twins(
     for (session, here) in suspects {
         let absent = path_twins(&groups, session).is_some_and(|keys| {
             keys.iter().any(|(key, size)| {
+                if index.parked(key) {
+                    return true;
+                }
                 if size.is_none() || here.contains(&location_key(key)) || !Path::new(key).is_file()
                 {
                     return false;

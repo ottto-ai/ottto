@@ -146,6 +146,7 @@ pub(super) fn ack_path(state_dir: &Path, source: Source, scope_id: &str) -> Path
 }
 
 /// Upload one scope if it changed (or is stale), and record the ack.
+#[cfg(test)]
 pub(super) fn upload_scope(
     state_dir: &Path,
     source: Source,
@@ -153,6 +154,18 @@ pub(super) fn upload_scope(
     target: &mut UploadTarget,
     now: OffsetDateTime,
     window: Window,
+) -> UploadResult {
+    upload_checked(state_dir, source, scope, target, now, window, None)
+}
+
+pub(super) fn upload_checked(
+    state_dir: &Path,
+    source: Source,
+    scope: &Scope,
+    target: &mut UploadTarget,
+    now: OffsetDateTime,
+    window: Window,
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
     let ack = read_json::<UploadAck>(&path)
@@ -185,6 +198,9 @@ pub(super) fn upload_scope(
         .as_ref()
         .filter(|ack| !stale && ack.state_sha == state_sha)
     {
+        if roster.is_some_and(|r| !r.current()) {
+            return UploadResult::only(UploadOutcome::Failed);
+        }
         // Same content as acknowledged (a re-read that changed nothing):
         // move the acknowledgment forward instead of uploading.
         let _ = write_json(
@@ -206,6 +222,9 @@ pub(super) fn upload_scope(
     let Ok(payload) = serde_json::to_value(&request) else {
         return failed;
     };
+    if roster.is_some_and(|r| !r.current()) {
+        return failed;
+    }
     let Ok(receipt) = target.uploader.upload(&payload) else {
         return failed;
     };

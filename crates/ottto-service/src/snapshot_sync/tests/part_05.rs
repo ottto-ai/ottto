@@ -489,3 +489,80 @@ fn cache_pending_head_quarantined_entity_keeps_row() {
     assert_eq!(retired, 0);
     assert_eq!(progress.pending_cache_heads.len(), 1);
 }
+
+#[test]
+fn parked_unchanged_head_cannot_settle_or_be_pruned_from_an_unmatched_hash() {
+    let (mut index, item, mut progress, _) = unchanged_head_answer_progress();
+    progress.retire_pending_cache_heads(
+        &index,
+        &[item],
+        &Default::default(),
+        true,
+        &progress.pending_cache_head_file_witnesses(&index),
+    );
+    index
+        .admission
+        .stop_for_test(std::path::Path::new("synthetic"));
+    assert_eq!(
+        progress.retire_pending_cache_heads(
+            &index,
+            &[],
+            &Default::default(),
+            true,
+            &Default::default()
+        ),
+        0
+    );
+    assert_eq!(progress.pending_cache_heads.len(), 1);
+    index.files.clear();
+    index.generation = 1;
+    assert!(!progress.prune_pending_cache_head_orphans_from_loaded_index(&index));
+    progress.retire_pending_cache_heads(
+        &index,
+        &[],
+        &Default::default(),
+        true,
+        &Default::default(),
+    );
+    assert_eq!(progress.pending_cache_heads.len(), 1);
+}
+
+#[test]
+fn independent_deleted_head_needs_a_complete_walk_and_saved_absence() {
+    let (mut prior, item, mut progress, _) = unchanged_head_answer_progress();
+    progress.retire_pending_cache_heads(
+        &prior,
+        &[item],
+        &Default::default(),
+        true,
+        &progress.pending_cache_head_file_witnesses(&prior),
+    );
+    prior.admission.stop_for_test(std::path::Path::new("empty"));
+    progress.configure_ack_capacity(&prior);
+    assert!(!progress.history_parked(&prior));
+    let mut gone = prior.clone();
+    gone.files.clear();
+    gone.file_snapshot_fingerprints.clear();
+    assert!(progress.history_parked(&gone));
+    assert!(progress
+        .deleted_cache_heads(&prior, &gone, false)
+        .is_empty());
+    assert!(progress.deleted_cache_heads(&gone, &gone, true).is_empty());
+    let deleted = progress.deleted_cache_heads(&prior, &gone, true);
+    assert_eq!(deleted.len(), 1);
+    progress.retire_deleted_heads(&prior, deleted.clone());
+    assert_eq!(progress.pending_cache_heads.len(), 1);
+    progress.retire_deleted_heads(&gone, deleted);
+    assert!(progress.pending_cache_heads.is_empty());
+    assert!(
+        progress.history_parked(&gone),
+        "orphan ACK is independent of the head"
+    );
+    progress.configure_ack_capacity(&gone);
+    assert!(
+        !progress.history_parked(&prior),
+        "restored file maps the ACK"
+    );
+    progress.accepted_fingerprints.clear();
+    assert!(!progress.history_parked(&gone));
+}

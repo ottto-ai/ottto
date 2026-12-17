@@ -1579,3 +1579,34 @@ fn claude_entry_stamp_debt_is_unchanged() {
         f.close();
     }
 }
+
+#[test]
+fn unlisted_stopped_heads_keep_their_debt_after_save() {
+    let mut f = Fixture::new(Source::Claude, "stopped-tail");
+    let never = f.file("never.jsonl", 70);
+    let held = f.file("held.jsonl", 100);
+    f.index.files.insert(local_index_key(&held), entry(&held));
+    assert_eq!(f.walk()["debt"]["outstanding_files"], 2);
+    f.save();
+    let other = f.dir.join("live");
+    std::fs::create_dir(&other).unwrap();
+    f.index.admission.stop_for_test(&f.root);
+    let files = std::mem::take(&mut f.index.files);
+    assert!(f.index.parked_history(), "Tail alone retains stopped work");
+    f.index.files = files;
+    f.index.tail_discovery.last_complete_discovery_at = Some(1);
+    let row = walk(f.source, &[other], &mut f.index);
+    assert_eq!(row["debt"]["outstanding_files"], 2);
+    assert_eq!(row["debt"]["deleted_unaccepted_files"], 0);
+    assert!(row["debt"]["last_complete_discovery_at"]
+        .as_u64()
+        .is_some_and(|at| at > 1));
+    tail_source::load::retire_absent(f.source, &f.index, &Default::default(), &Default::default());
+    f.save();
+    assert_eq!(f.walk()["debt"]["outstanding_files"], 2);
+    f.save();
+    for path in [held, never] {
+        assert_eq!(committed(&f.index, &path).len(), 1);
+    }
+    f.close();
+}

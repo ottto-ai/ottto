@@ -1201,11 +1201,15 @@ pub(super) fn finish_sync_source(
     };
     let state_v2_guard = crate::snapshots::state_v2_side_effect_guard(&index_path, &index);
     let recovery_save_guard = crate::snapshots::state_v2_recovery_save_guard(&index_path, &index)?;
+    let legacy_count = index.legacy_root_count();
     let ensure_destination_authority = || {
         ensure_snapshot_scan_authority(device, source, client, &account_witness, daemon)?;
         ensure_snapshot_destination_current(&upload_destination_namespace)?;
         if let Some(roots) = &claude_scan_roots {
-            crate::snapshot_roots::validate_claude_roots(home, roots)?;
+            crate::snapshot_roots::validate_claude_roots(
+                home,
+                &roots[..legacy_count.unwrap_or(roots.len())],
+            )?;
         }
         Ok(())
     };
@@ -1576,6 +1580,8 @@ pub(super) fn finish_sync_source(
     // (counted request positions never refuse a body), authority around a
     // fresh relay token, Codex joins, then the exact ACK (validated by the
     // client before it returns).
+    let page_folders = std::mem::take(&mut scan_result.folders);
+    let labels_current = std::cell::Cell::new(true);
     let upload_checked = |request: &SnapshotBatchRequest<&SnapshotItem>,
                           enforce_head_cas: bool|
      -> Result<crate::snapshot_client::SnapshotBatchResponse> {
@@ -1593,6 +1599,13 @@ pub(super) fn finish_sync_source(
                     enforce_head_cas,
                     identity_item_cap,
                     trimmed_items,
+                    || {
+                        if !labels_current.get() || !page_folders.has_labels(request.items()) {
+                            return None;
+                        }
+                        labels_current.set(page_folders.current(source, home));
+                        labels_current.get().then_some(&page_folders)
+                    },
                 )
             },
         )
@@ -1853,6 +1866,8 @@ pub(super) fn finish_sync_source(
     let mut isolated_only = false;
     let mut deferred_cause = UnsettledUploadCause::DeferredConflict;
     let walk_retired = index.walk_retired_since(&committed_index);
+    let deleted_heads =
+        upload_progress.deleted_cache_heads(&committed_index, &index, scan_result.census_complete);
     // Local-hold Completed/Deferred/Rejected subsets and selected-state
     // restoration below can omit a still-live file. Capture which retirement
     // obligations this full scan references before any selection.
@@ -2178,6 +2193,7 @@ pub(super) fn finish_sync_source(
     }
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("selected_save")?;
+    upload_progress.retire_deleted_heads(&index, deleted_heads);
     // Tail state staged after this pass's last full save commits here, once.
     // On error the guard's drop discards and counts it; the next read replays
     // from the previous head. Never print private engine errors.

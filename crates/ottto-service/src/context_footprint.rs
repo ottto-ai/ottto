@@ -21,9 +21,10 @@ mod folder_trust;
 mod memory_inventory;
 use folder_trust::{ClaudeFolderTrust, TrustedFolder, WorkspaceFolder};
 pub(crate) use memory_inventory::{
-    end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
+    checked_home_label, end_passes as end_memory_inventory_passes,
+    erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
-    forget_root as forget_memory_inventory_root,
+    forget_root as forget_memory_inventory_root, open_regular, sha256_hex_shape, volume_is_local,
 };
 
 use crate::command_env::SpawnEnv;
@@ -206,6 +207,8 @@ pub(crate) struct ContextFootprintIngestRequest {
     pub(crate) codex_skill_list: Option<CodexSkillListInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) names_withheld: Option<NamesWithheld>,
+    #[serde(flatten)]
+    pub(crate) codex_login: Option<crate::codex_prelude_footprint::LoginFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -891,6 +894,7 @@ fn build_request_for_workspace(
         custom_agents: parsed.custom_agents,
         mcp_tools: parsed.mcp_tools,
         instruction_inventory,
+        codex_login: None,
         codex_skill_list: None,
         names_withheld: None,
     })

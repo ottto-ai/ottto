@@ -280,14 +280,16 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
         })
         .map(PathBuf::from)
         .filter(|known| {
-            fs::symlink_metadata(known)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            !index.admission.excluded(known)
+                && fs::symlink_metadata(known)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         })
         .collect::<Vec<_>>();
     let out_of_scope = |key: &str| {
         let key = Path::new(key);
-        deconfigured_roots.iter().any(|root| key.starts_with(root))
-            && !roots.iter().any(|root| key.starts_with(root))
+        index.admission.excluded(key)
+            || deconfigured_roots.iter().any(|root| key.starts_with(root))
+                && !roots.iter().any(|root| key.starts_with(root))
     };
     if prior_traversal_context_matches {
         index.legacy_unresolved_root_file_witnesses.retain(|key| {
@@ -593,16 +595,25 @@ pub(in crate::snapshots) fn changed_watcher_hints(
     index: &ScanIndex,
     hinted_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
+    checked_hints(index, hinted_paths, |path| fs::symlink_metadata(path))
+}
+
+fn checked_hints(
+    index: &ScanIndex,
+    hinted_paths: &[PathBuf],
+    stat: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> Vec<PathBuf> {
     let census_unix_seconds = index
         .traversal
         .as_ref()
         .and_then(|walk| rfc3339_unix_seconds(&walk.census_window_end));
     hinted_paths
         .iter()
+        .filter(|path| index.admission.hint(path))
         .filter(|path| {
             index.reason_reoffer_leased(&local_index_key(path))
                 || index.quarantine_retry_leased(&local_index_key(path))
-                || !fs::symlink_metadata(path).is_ok_and(|metadata| {
+                || !stat(path).is_ok_and(|metadata| {
                     metadata.is_file()
                         && (index.hint_settled(path, &metadata)
                             || first_read_aged(
@@ -926,8 +937,13 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
                 && !index.terminal_jsonl_dispositions.contains_key(*key)
                 && !index.claude_account_deferred_holds.contains_key(*key)
                 && !index.decode_holds_file(key)
-                && fs::symlink_metadata(key)
-                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                && index.admission.probe(Path::new(key), |path| {
+                    #[cfg(test)]
+                    codex_file_join::tests::stopped::check_probe(path);
+                    fs::symlink_metadata(path).is_ok_and(|metadata| {
+                        metadata.is_file() && !metadata.file_type().is_symlink()
+                    })
+                }) == Some(true)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1126,4 +1142,19 @@ impl ScanIndex {
                 withheld_content_stamp: None,
             }) == CandidateDecision::Skip
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_hint_never_reaches_stat_or_the_open_queue() {
+    use crate::snapshot_roots::confirmed;
+    let dir = crate::test_scratch::ScratchDir::canonical("stopped-queued-hint");
+    let source = SnapshotSource::Codex;
+    confirmed::tests::change_roster(&dir, source);
+    let scope = confirmed::Scope::capture(&dir, &dir, source).unwrap();
+    let mut index = ScanIndex::default();
+    index.admit_folders(source, &scope, &mut vec![dir.join("live/sessions")]);
+    let hints = [dir.join("removed/sessions/a.jsonl")];
+    let queue = checked_hints(&index, &hints, |_| panic!("stat after removal"));
+    assert!(queue.is_empty());
 }

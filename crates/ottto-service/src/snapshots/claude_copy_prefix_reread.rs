@@ -114,7 +114,7 @@ fn group_runnable(group: &[&Member], now: u64, days: u64) -> bool {
 /// Compute precisely the native family expansion from the index metadata.
 /// All indexed keys are retained here: an unfinished census cannot narrow the
 /// operator's request. Preparation rejects any change before re-owing a file.
-fn closure(index: &ScanIndex, listed: &Request) -> Result<Request> {
+fn closure(index: &ScanIndex, listed: &Request) -> Result<Option<Request>> {
     let paths = listed
         .members
         .iter()
@@ -160,11 +160,15 @@ fn closure(index: &ScanIndex, listed: &Request) -> Result<Request> {
         &forced,
     );
     closed.extend(holders);
+    if closed.iter().any(|p| index.admission.parked(p)) {
+        return Ok(None);
+    }
     plan(
         closed.iter().map(|p| member(p)).collect::<Result<_>>()?,
         listed.window_days,
         listed.nonce.clone(),
     )
+    .map(Some)
 }
 
 /// Called under the existing sync lock, before the partial-commit baseline.
@@ -182,6 +186,13 @@ pub(crate) fn prepare(
         return Ok(Vec::new());
     }
     let request: Request = bounded_json(&path)?;
+    if request
+        .members
+        .iter()
+        .any(|m| index.admission.parked(&m.path))
+    {
+        return Ok(Vec::new());
+    }
     // An accepted nonce already published this request's debt in the index;
     // ordinary re-owe and selection own it now. A refused spent request is
     // retired, never re-armed; the index debt is left exactly as it is.
@@ -217,7 +228,10 @@ fn prepare_request(
     window_days: u64,
 ) -> Result<Vec<PathBuf>> {
     let mut request = plan(request.members, request.window_days, request.nonce)?;
-    let closed = closure(index, &request)?;
+    let Some(closed) = closure(index, &request)? else {
+        // Keep the request and its nonce while one of its contributors is parked.
+        return Ok(Vec::new());
+    };
     ensure!(
         closed
             .members

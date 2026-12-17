@@ -628,6 +628,7 @@ impl<'a> Page<'a> {
             fold.debt.incomplete =
                 listing_errors(counts) != (0, 0) || counts.disappeared_file_count > 0;
         }
+        fold.debt.incomplete |= index.admission.incomplete();
         fold.debt.unavailable |= unavailable;
         Self {
             source,
@@ -977,11 +978,15 @@ fn aggregate(index: &mut ScanIndex, route: &Path, walk: &Walk, now_ms: u64) -> R
     let Ok(keys) = state_v2::tail_head_keys(index) else {
         return Report::UNAVAILABLE;
     };
-    let complete = walk.started_at.filter(|_| !walk.incomplete);
+    let complete = walk
+        .started_at
+        .filter(|_| !walk.incomplete && !index.admission.incomplete());
     let mut report = walk.sums;
     let mut gone = Vec::new();
     for key in keys.into_iter().filter(|key| !walk.listed.contains(key)) {
-        if complete.is_some() && !index.files.contains_key(&key) {
+        if index.parked(&key) {
+            report.add(FileDebt::committed(index, &key), now_ms);
+        } else if complete.is_some() && !index.files.contains_key(&key) {
             gone.push(key);
         } else {
             let mut debt = FileDebt::committed(index, &key);

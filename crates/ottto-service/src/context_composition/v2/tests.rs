@@ -797,6 +797,7 @@ impl Env {
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
         let mut run = Run {
+            roster: None,
             start_verdicts: crate::snapshots::start_verdict_store::load(
                 &self.state,
                 "synthetic-destination",
@@ -1125,6 +1126,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
         );
         let mut resolver = FolderResolver::default();
         let mut run = Run {
+            roster: None,
             state_dir: env.state.clone(),
             now: born,
             deadline,
@@ -1897,6 +1899,7 @@ fn scope_key_is_stable_across_worktrees() {
     let now = base_now();
     let run = |now: OffsetDateTime, resolver: &mut dyn ScopeResolver| {
         let mut run = Run {
+            roster: None,
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,
@@ -2370,6 +2373,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
         let mut run = Run {
+            roster: None,
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,

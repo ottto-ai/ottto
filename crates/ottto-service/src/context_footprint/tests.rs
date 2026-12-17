@@ -2329,6 +2329,7 @@ fn sample_request() -> ContextFootprintIngestRequest {
         custom_agents: Vec::new(),
         mcp_tools: Vec::new(),
         instruction_inventory: None,
+        codex_login: None,
         codex_skill_list: None,
         names_withheld: None,
     }
@@ -2823,4 +2824,31 @@ fn captures_of_at_most_500_mcp_rows_upload_unchanged() {
         assert_eq!(body, expected);
         assert_eq!(request_content_hash_for_request(&request).unwrap(), hash);
     }
+}
+
+#[test]
+fn codex_prelude_does_not_post_after_a_folder_change() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let support = temp_dir("prelude-roster-change");
+    let roster = confirmed::Scope::capture(&support, &support, SnapshotSource::Codex).unwrap();
+    let mut request = sample_request();
+    request.agent_source = "codex".to_owned();
+    confirmed::tests::change_roster(&support, SnapshotSource::Codex);
+    let client = crate::snapshot_client::SnapshotApiClient::new("http://127.0.0.1:9".to_owned());
+    assert!(!crate::codex_prelude_footprint::upload_checked(
+        Some(&roster),
+        &client,
+        "synthetic-relay",
+        &support,
+        "synthetic-destination",
+        &mut request,
+        FootprintRules {
+            policy: Default::default(),
+            names_withheld: false,
+            codex_skill_list: false
+        },
+        Some(1)
+    )
+    .unwrap());
+    fs::remove_dir_all(support).unwrap();
 }

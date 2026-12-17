@@ -84,7 +84,12 @@ impl Claude {
             || index.claude_desktop_store_sweep_had_errors;
         let mut claude_title_metadata = {
             let mut load = |facts: &mut _| {
-                ClaudeTitleMetadata::load_from_roots_reusing(roots, index, collected_at, facts)
+                ClaudeTitleMetadata::load_from_roots_reusing(
+                    index.admission.desktop(roots),
+                    index,
+                    collected_at,
+                    facts,
+                )
             };
             if let Some((cache, _)) = carry_cache {
                 cache.with_desktop_titles(load)
@@ -115,6 +120,7 @@ impl Claude {
         cwds: &Arc<CwdProjection>,
         _preludes: &Arc<CodexPreludeFeed>,
         _roots: &[PathBuf],
+        _scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
         scan.with_line_observer("footprint", cwds.observer())
     }

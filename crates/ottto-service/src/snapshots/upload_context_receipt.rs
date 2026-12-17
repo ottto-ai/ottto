@@ -23,13 +23,16 @@ pub(crate) struct SlotRows {
     pub rows: RequestRows,
 }
 impl SlotRows {
-    pub(crate) fn capture(item: &SnapshotItem) -> (String, Self) {
+    pub(crate) fn session_slot(session: &str) -> String {
         let mut hash = Sha256::new();
         hash.update(SnapshotSource::ClaudeCode.api_slug().as_bytes());
         hash.update([0]);
-        hash.update(item.source_session_id.as_bytes());
+        hash.update(session.as_bytes());
+        crate::hex::encode(&hash.finalize()[..16])
+    }
+    pub(crate) fn capture(item: &SnapshotItem) -> (String, Self) {
         (
-            crate::hex::encode(&hash.finalize()[..16]),
+            Self::session_slot(&item.source_session_id),
             Self {
                 fingerprint: item.snapshot_fingerprint.clone(),
                 body_witness: snapshot_upload_body_witness(item),
@@ -1104,7 +1107,9 @@ impl ScanIndex {
             return Some(Exempt::Listed);
         }
         if self.confirmed_empty_files.contains(key) {
-            let absent = std::fs::symlink_metadata(key)
+            let absent = self
+                .admission
+                .probe(std::path::Path::new(key), |p| std::fs::symlink_metadata(p))?
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             return absent.then_some(Exempt::Empty);
         }

@@ -268,6 +268,35 @@ file-system hint / periodic listing → select file → read new bytes from save
   different telemetry accounts; the keeper's placement
   follows the existing reconciliation policy.
 
+- **Confirmed transcript folders.** The trusted companion lists, adds and
+  removes Claude Code and Codex folders through protocol 16. The daemon owns
+  `transcript-folders.json` in its support directory. The schema 1 registry
+  holds the source, random id, path, device, inode and active bit for each
+  registration. Writers take the sync turn and invalidate retained Codex work.
+  Missing means empty. An unreadable registry defers both sources and keeps
+  the previous watches. Unavailable individual folders prevent a full census.
+  `snapshot_roots::confirmed` validates the directory and transcript trees.
+  The inventory, composition, prelude and tool readers compare the confirmed
+  set again before saving or sending. Their existing permissions still apply.
+  Folder selection grants no account, launch or quota authority.
+- **Stopping collection.** The scan derives eligibility from the current roots
+  and saved evidence. It keeps stopped paths out of probes and retirement,
+  preserving offsets, ownership, accepted copies and pending delivery. An
+  independent process sighting can still admit a path. A Claude session that
+  needs an unavailable contributor waits for a complete fold. A missing
+  protected Codex owner holds matching updates, including compressed single
+  rollouts. An unknown owner holds all new and changed Codex bodies. Adding
+  the folder again gives it a fresh label and restores inventory eligibility.
+  A matching inventory can resolve a missing readable record. Undecodable
+  records retain their holds until a compatible decoder recovers them.
+- **Config folder labels.** For Claude Code and Codex, the live activity hint's
+  `config_root_sources` opts each source into `config_root_id`. A page combines
+  transcript roots by session, including indexed Claude twins on other pages.
+  Only one proven registered home qualifies. Process sightings alone provide no
+  label. Missing or changed registrations suppress labels. The existing Claude
+  scan scope check still governs acquisition independently.
+  Projection happens after packing and yields to the item and request limits.
+  The label is absent from saved state, account binding, hashes and ACKs.
 - **Upload.** A session is uploaded as a whole-session replacement, idempotent at the receiver. It
   settles only on an exact acknowledgement of the exact bytes sent to that destination. A local
   receipt never counts as an acknowledgement; refused, not-stored and partial answers are not

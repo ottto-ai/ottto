@@ -465,6 +465,19 @@ impl CodexContinuationEvidence {
     ) -> Option<Self> {
         let job = cache.and_then(|cache| cache.paused_singleton(ticket));
         let narrowed = job.and_then(|(path, owner, _decided)| {
+            // A continuation skips planning. Only hand off an eligible job,
+            // then drop the page-wide proof before retaining its header share.
+            if owner
+                .as_deref()
+                .is_some_and(|id| self.inventory.stopped.blocks(&path, Some(id)))
+                || self
+                    .inventory
+                    .stopped
+                    .blocks(&path, self.inventory.owner_for_path(&path))
+            {
+                return None;
+            }
+            self.inventory.stopped = Default::default();
             let codex = self.codex.narrowed_to(&path, owner.as_ref());
             #[cfg(test)]
             let codex = {

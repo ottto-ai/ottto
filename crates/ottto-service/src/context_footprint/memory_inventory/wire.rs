@@ -53,13 +53,7 @@ pub(super) enum SkipReason {
     UnsupportedPath,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RootKind {
-    Default,
-    OtttoSlot,
-    CustomEnv,
-}
+pub(super) use crate::snapshot_roots::folders::Kind as RootKind;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct RootRow {
@@ -81,6 +75,18 @@ pub(super) struct RootRow {
     /// an approximate last session start (resuming does not move it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_session_day: Option<String>,
+    #[serde(flatten)]
+    pub(super) facts: FolderFacts,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub(super) struct FolderFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) claude_mode: Option<crate::instruction_inventory::ClaudeInstructionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) personal_skills: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) personal_agents: Option<usize>,
 }
 
 /// Nulls are sent: a null window means Claude Code's default applies.

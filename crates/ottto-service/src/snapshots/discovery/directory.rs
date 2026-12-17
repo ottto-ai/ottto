@@ -235,6 +235,9 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
         let Some(directory) = traversal.pending_directories.pop_front() else {
             break;
         };
+        if index.admission.excluded(&directory.path) {
+            continue;
+        }
         let relisting = !directory.census_member;
         relisted_counts = relisting.then(|| traversal.counts.clone());
         let metadata = match fs::symlink_metadata(&directory.path) {
@@ -385,6 +388,11 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
                 if codex_file_join::shadowed_compressed_path(&path, &sibling_paths) {
                     continue;
                 }
+            }
+            if index.admission.parked(&path) {
+                // The retained owner carries this member's debt. Its presence
+                // says nothing about readability or loss in this walk.
+                continue;
             }
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
@@ -664,7 +672,8 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
             .index_keys
             .iter()
             .filter(|key| {
-                index.files.contains_key(*key)
+                !index.parked(key)
+                    && index.files.contains_key(*key)
                     && index
                         .v2()
                         .growth_retention
@@ -708,6 +717,9 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
     let unacked = index.unacked_bodies(&page);
     let mut tally = (0, 0);
     for key in &page {
+        if index.parked(key) {
+            continue;
+        }
         let observed = index
             .traversal
             .as_ref()

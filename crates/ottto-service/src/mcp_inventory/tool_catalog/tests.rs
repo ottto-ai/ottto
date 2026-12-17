@@ -123,7 +123,11 @@ impl Harness {
                 "list_hash": list["list_hash"], "status": status, "reason": reason,
             })).collect::<Vec<_>>()})))
         };
+        let roster =
+            crate::snapshot_roots::confirmed::Scope::capture(&support, &support, seen.source)
+                .unwrap();
         let io = Io {
+            current: &|| roster.current(),
             roots: &roots,
             fetch_hint: &fetch_hint,
             post: &post,
@@ -882,3 +886,25 @@ fn the_context_composition_worker_never_touches_the_catalog() {
 }
 
 mod inventory_pass;
+
+#[test]
+fn a_folder_change_at_dispatch_keeps_the_pending_list_for_the_next_tick() {
+    let h = Harness::new("catalog-folder-change");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    let support = h.support();
+    BEFORE_DISPATCH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            crate::snapshot_roots::confirmed::tests::change_roster(
+                &support,
+                SnapshotSource::ClaudeCode,
+            );
+        }));
+    });
+    let held = h.tick();
+    BEFORE_DISPATCH.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!((held.status, held.posts), ("stopped", 0));
+    assert_eq!(h.tick().posts, 1);
+}
