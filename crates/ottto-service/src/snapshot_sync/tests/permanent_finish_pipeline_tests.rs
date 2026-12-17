@@ -853,6 +853,9 @@ pub(crate) mod reason_reoffer_pipeline_tests {
         assert_eq!(item.snapshot_fingerprint, old);
         item.origin.as_mut().unwrap().entrypoint_inherited = None;
         item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
+        // The observer runs before finish applies the cache contract.
+        assert!(!next.cache_enabled);
+        prepare_snapshot_cache_for_upload(item, &first.progress, next.cache_enabled);
         let mut expected = serde_json::to_value(&*item).unwrap();
         expected["semantic_envelope"] =
             serde_json::json!(crate::snapshots::snapshot_semantic_envelope(
