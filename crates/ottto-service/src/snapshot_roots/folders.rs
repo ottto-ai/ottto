@@ -105,7 +105,7 @@ pub(crate) fn codex_folders<I: Iterator<Item = Result<(String, PathBuf)>>>(
             id,
         })
     });
-    Ok(std::iter::once(Ok(default)).chain(slots))
+    std::iter::once(Ok(default)).chain(slots)
 }
 
 /// Discovery keeps the configured spelling except for a relocated leaf.
