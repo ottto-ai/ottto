@@ -36,9 +36,9 @@ CI checks for it. Example (remove the indent when you use it):
 <!--
 No new service size, count, byte or entry limit may refuse, drop or hold data.
 Only pacing, wire, safety and display bounds are allowed. For each new or
-changed limit or first use in a file, name it and explain what happens at
+changed limit or use, name it and explain what happens at
 the boundary so a reviewer can check. Use nonlimit for an incidental match.
-Copy the reported path and symbol (or numeric literal) into one line per match.
+Copy the reported path and symbol (or numeric expression) into one line per match.
 Caps: crates/ottto-service/src/example.rs::PAGE_LIMIT | pacing | Resume at the next row on the next page.
 With no matches, omit the line or write "Caps: none new".
 -->

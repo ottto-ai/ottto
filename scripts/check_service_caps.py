@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+from bisect import bisect_left
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -20,11 +21,7 @@ from check_source_layout import CRATE, SCOPE_DIR, is_test_file
 
 NAME = re.compile(r"MAX|LIMIT|BUDGET|WINDOW|TRUNCAT|(?:^|_)CAP(?:_|$)")
 SQL = re.compile(r"\bLIMIT\s+([0-9]+)\b", re.I)
-ROW = re.compile(r"Caps:\s+([^|]+?)\s*\|\s*(pacing|wire|safety|display|nonlimit|drops)\s*\|\s*(\S.*)")
-
-
-def test_attr(attr):
-    return rust.is_test_attr(attr) or re.sub(r"\s+", "", attr) in ("#[cfg(test)]", "#![cfg(test)]")
+ROW = re.compile(r"Caps:\s+(\S+)\s*\|\s*(pacing|wire|safety|display|nonlimit|drops)\s*\|\s*(\S.*)")
 
 
 class Modules(rust.GitSource):
@@ -45,16 +42,15 @@ class Modules(rust.GitSource):
 
     def production(self, path):
         contexts = self.tree.contexts.get(path, [])
-        return not is_test_file(path) and (not contexts or any(
-            not any(map(test_attr, context.chain)) for context in contexts))
+        return self.exists(path) and not (contexts and all(rust.test_only(c.chain) for c in contexts))
 
 
 def code(lex, items):
     """Keep significant tokens, excluding test items and import-only mentions."""
-    if any(item.kind == "inner-attr" and test_attr(item.name) for item in items):
+    if any(item.kind == "inner-attr" and rust.test_only([item.name.replace("#!", "#")]) for item in items):
         return
     for item in items:
-        if item.kind == "use" or any(map(test_attr, item.attrs)):
+        if item.kind == "use" or rust.test_only(item.attrs) or any(map(rust.is_test_attr, item.attrs)):
             continue
         if item.members is not None:
             if item.kind != "mod" or item.name != "tests":
@@ -80,7 +76,7 @@ def initializer(words, i):
     return (), i
 
 
-def sites(lex, renamed):
+def sites(lex):
     lines = lex.text.split("\n")
     indices = list(code(lex, lex.items))
     words = [lex.tok(i) for i in indices]
@@ -88,10 +84,8 @@ def sites(lex, renamed):
     def line(i):
         return lex.line(lex.tokens[indices[i]].start)
 
-    def literal(method, start, end):
-        # On a rename compare by symbol. Within a file only cancel identical
-        # moved lines so changing the consumer but keeping the number counts.
-        return (method, None if renamed else tuple(part.strip() for part in lines[start-1:end]))
+    def consumer(method, start, end):
+        return method, tuple(part.strip() for part in lines[start-1:end])
 
     for i, index in enumerate(indices):
         token, word = lex.tokens[index], words[i]
@@ -100,29 +94,24 @@ def sites(lex, renamed):
                 if match[1].lstrip("0") not in ("", "1"):
                     start = lex.line(token.start + match.start())
                     end = lex.line(token.start + match.start(1))
-                    yield match[1], literal("LIMIT", start, end), start, end
-        elif token.kind == "num" and i >= 3 and words[i-3:i] in ([".", "take", "("], [".", "truncate", "("]):
-            if words[i+1:i+2] == [")"] or words[i+1:i+3] == [",", ")"]:
-                start, end = line(i-3), line(i)
-                yield word, literal(words[i-2], start, end), start, end
+                    yield match[1], consumer("LIMIT", start, end), start, end
+        elif word == "(" and i >= 2 and words[i-2] == "." and words[i-1] in ("take", "truncate"):
+            close = bisect_left(indices, lex.match[index])
+            arg = indices[i+1:close]
+            if any(lex.tokens[j].kind == "num" for j in arg) and all(
+                lex.tokens[j].kind in ("num", "punct") or (lex.is_ident(j) and lex.tok(j).isupper())
+                for j in arg
+            ):
+                key = "".join(words[i+1:close]).removesuffix(",")
+                start, end = line(i-2), lex.line(lex.tokens[lex.match[index]].start)
+                yield key, consumer(words[i-1], start, end), start, end
         elif token.kind == "ident" and word.isupper() and NAME.search(word):
             if i and (words[i-1] in ("const", "static") or words[i-2:i] == ["static", "mut"]):
                 value, end = initializer(words, i)
                 yield word, ("declaration", value), line(i), line(end)
             elif not (word == "MAX" and i >= 3 and words[i-2:i] == [":", ":"]
                       and re.fullmatch(r"[uif](?:size|\d+)", words[i-3])):
-                yield word, "use", line(i), line(i)
-
-
-def changed_paths(repo, base, head):
-    output = rust.git(repo, "diff", "-M", "--name-status", "-z", "--diff-filter=AMR",
-                      base, head, "--", SCOPE_DIR)
-    fields = iter(output.split("\0")[:-1])
-    for status in fields:
-        old = next(fields)
-        path = next(fields) if status.startswith("R") else old
-        if path.endswith(".rs") and not is_test_file(path):
-            yield path, old if status != "A" and old.endswith(".rs") else None
+                yield word, consumer("use", line(i), line(i)), line(i), line(i)
 
 
 def added_lines(repo, before, after):
@@ -132,35 +121,33 @@ def added_lines(repo, before, after):
 
 
 def signals(repo, base, head):
-    paths = dict(changed_paths(repo, base, head))
-    found = {}
+    # Treat renames as deletion plus addition, just like a split across files.
+    paths = [p for p in rust.changed_files(repo, base, head)
+             if p.startswith(SCOPE_DIR + "/") and p.endswith(".rs") and not is_test_file(p)]
     if not paths:
-        return found
-    parents = set(paths.values()) - {None}
-    with closing(Modules(repo, base, parents)) as old, closing(Modules(repo, head, paths)) as new:
-        for path, prior in paths.items():
+        return {}
+    removed = Counter()
+    candidates = []
+    with closing(Modules(repo, base, paths)) as old, closing(Modules(repo, head, paths)) as new:
+        for path in paths:
+            before = old.production(path)
+            if before:
+                removed.update((name, kind) for name, kind, *_ in sites(old.lexed(path)))
             if not new.production(path):
                 continue
-            renamed = prior is not None and prior != path
-            previous = Counter()
-            changed = None
-            if prior and old.production(prior):
-                previous.update((name, kind) for name, kind, *_ in sites(old.lexed(prior), renamed))
-                changed = set(added_lines(repo, f"{base}:{prior}", f"{head}:{path}"))
-            # Reserve unchanged occurrences first. A move keeps its old allowance,
-            # but a second copy of a literal or declaration is new. Uses count once per file.
-            candidates = []
-            for name, kind, start, end in sites(new.lexed(path), renamed):
+            changed = set(added_lines(repo, f"{base}:{path}", f"{head}:{path}")) if before else None
+            # Reserve unchanged occurrences before matching moves anywhere in the crate.
+            for name, kind, start, end in sites(new.lexed(path)):
                 if changed is None or not changed.isdisjoint(range(start, end + 1)):
-                    candidates.append((name, kind, start))
-                elif kind != "use":
-                    previous[name, kind] -= 1
-            for name, kind, start in candidates:
-                if previous[name, kind] > 0:
-                    if kind != "use":
-                        previous[name, kind] -= 1
+                    candidates.append((path, start, name, kind))
                 else:
-                    found.setdefault(f"{path}::{name}", (path, start, name))
+                    removed[name, kind] -= 1
+    found = {}
+    for path, start, name, kind in candidates:
+        if removed[name, kind] > 0:
+            removed[name, kind] -= 1
+        else:
+            found.setdefault(f"{path}::{name}", (path, start, name))
     return found
 
 
@@ -178,7 +165,7 @@ def check(found, event, body):
         if line.strip() == "Caps: none new" and not found:
             continue
         match = ROW.fullmatch(line)
-        if re.match(r"Caps:[^|]*\|\s*drops\s*(?:\||$)", line):
+        if re.match(r"Caps:\s+\S+\s*\|\s*drops\s*(?:\||$)", line):
             print("A limit that refuses, drops or holds data needs the owner's explicit approval "
                   "recorded outside this repository and a reviewer to confirm it. CI cannot verify approval.")
             failed = True
@@ -202,8 +189,6 @@ def main():
     parser.add_argument("--head", default="HEAD")
     args = parser.parse_args()
     event = os.getenv("GITHUB_EVENT_NAME")
-    if not args.base:
-        return int(event == "pull_request")
     try:
         found = signals(Path.cwd(), args.base, args.head)
     except rust.SourceError:

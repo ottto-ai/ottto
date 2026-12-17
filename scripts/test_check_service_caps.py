@@ -32,7 +32,7 @@ class ServiceCaps(unittest.TestCase):
         return result.stdout
 
     def test_map_and_newest_window_need_separate_rows(self):
-        """[regress] A 16-entry map and newest 5,000 results both need review."""
+        """[behaviour] A new map bound and newest 5,000 results need separate rows."""
         sql = 'const SQL: &str = r#"SELECT id FROM events ORDER BY id DESC limit\n 5000"#;\n'
         self.revisions({}, {FILE: MAP + sql + "fn insert() { if map.len() == MAX_ENTRIES { return; } }"})
         output = self.check()
@@ -59,13 +59,21 @@ class ServiceCaps(unittest.TestCase):
         for event in ("push", "merge_group"):
             self.assertIn("MAX_ENTRIES", self.check(event=event, status=0))
 
+    def test_second_consumer_in_the_same_file(self):
+        """[regress] A second map can inherit the same 16-entry bound."""
+        old = MAP + "fn insert() { if map.len() == MAX_ENTRIES { return; } }\n"
+        new = "fn collect() { let limit = runtime.then_some(MAX_ENTRIES); }\n"
+        self.revisions({FILE: old}, {FILE: old + new})
+        self.assertIn(f"{FILE}:3: MAX_ENTRIES", self.check())
+        self.check(ROW, status=0)
+
     def test_first_consumer_in_another_file(self):
-        """[behaviour] Imports don't excuse new uses. Further uses in the same file are quiet."""
+        """[behaviour] An existing import doesn't excuse a new use."""
         consumer = f"{SRC}/rows.rs"
         imports = "use super::MAX_ENTRIES;\n"
         use = "fn read() { read_rows(MAX_ENTRIES); }\n"
         self.revisions({FILE: MAP + use, consumer: imports},
-                       {FILE: MAP + use + "fn more() { read_rows(MAX_ENTRIES); }", consumer: imports + use})
+                       {consumer: imports + use})
         self.assertIn(f"{consumer}:2: MAX_ENTRIES", self.check())
         self.check(ROW.replace(FILE, consumer), status=0)
 
@@ -85,6 +93,18 @@ class ServiceCaps(unittest.TestCase):
         self.check(f"Caps: {FILE}::5_000 | pacing | Next batch continues.\n"
                    f"Caps: {FILE}::2 | safety | Split at the boundary.", status=0)
 
+    def test_arithmetic_arguments(self):
+        """[regress] Include arithmetic byte bounds, skip expressions with runtime names."""
+        self.revisions({}, {FILE: """fn read() {
+            file.take(2 * 1024 * 1024 + 1);
+            data.truncate((4 * 8) | 1,);
+            stream.take(remaining + 1);
+        }"""})
+        body = (f"Caps: {FILE}::2*1024*1024+1 | safety | Check for an extra byte.\n"
+                f"Caps: {FILE}::(4*8)|1 | display | Show a shorter preview.")
+        self.check(body, status=0)
+        self.assertIn("approval", self.check(body.replace("display", "drops")))
+
     def test_moving_a_literal_and_changing_its_consumer(self):
         """[regress] A moved call is quiet. Applying its number to different data is new."""
         call = "    rows.take(32);\n"
@@ -98,7 +118,8 @@ class ServiceCaps(unittest.TestCase):
     def test_excludes_tests_comments_and_unrelated_names(self):
         """[behaviour] Ignore test code, unrelated literals, capacity and capture names."""
         self.revisions({}, {
-            FILE: """#[cfg(test)] mod support;
+            FILE: """#[cfg(all(test, unix))] mod support;
+                #[cfg(all(any(unix, windows), test))] fn demo() { items.take(4); }
                 #[cfg(test)] mod fixtures { const WINDOW: usize = 32; }
                 #[tokio::test] async fn t() { data.take(42); }
                 mod tests { static TRUNCATED: usize = 3; }
@@ -114,6 +135,17 @@ class ServiceCaps(unittest.TestCase):
         self.check("Caps: none new", status=0)
         self.check(ROW.replace("display", "drops"))
 
+    def test_split_moves_only_existing_sites(self):
+        """[behaviour] A split carries existing bounds with it. A new one still needs review."""
+        moved = f"{SRC}/rows.rs"
+        keep = "fn keep() {}\n"
+        chunk = MAP + "fn read() { rows.take(MAX_ENTRIES); data.truncate(32); }\n"
+        self.revisions({FILE: keep + chunk}, {FILE: keep, moved: chunk})
+        self.check(status=0)
+        self.head = self.repo.commit({moved: chunk + "const BYTE_LIMIT: usize = 512;\n"})
+        self.assertIn(f"{moved}:3: BYTE_LIMIT", self.check())
+        self.check(f"Caps: {moved}::BYTE_LIMIT | wire | Start the next frame.", status=0)
+
     def test_renamed_file_keeps_existing_symbols(self):
         """[behaviour] Move existing bounds unchanged, then change one on a rename."""
         text = MAP + "const ROW_CAP: usize = 128;\nfn old() { items.take(4); }\n"
@@ -122,6 +154,8 @@ class ServiceCaps(unittest.TestCase):
         self.check(status=0)
         self.head = self.repo.commit({moved: text.replace("128", "256")})
         self.check(f"Caps: {moved}::ROW_CAP | nonlimit | Just a counter label.", status=0)
+        self.head = self.repo.commit({moved: text.replace("items.take", "rows.take")})
+        self.assertIn(f"{moved}:3: 4", self.check())
 
 
 if __name__ == "__main__":
