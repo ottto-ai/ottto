@@ -9,7 +9,7 @@ crates/ottto-service/src/control/tests.rs	17694
 crates/ottto-service/src/lib_tests.rs	4495
 crates/ottto-service/src/local_resource_diagnostics.rs	5212
 crates/ottto-service/src/mcp_inventory.rs	4172
-crates/ottto-service/src/snapshot_client.rs	5616
+crates/ottto-service/src/snapshot_client.rs	4667
 crates/ottto-service/src/snapshot_sync/claude_money_e2_pipeline_tests.rs	7667
 crates/ottto-service/src/snapshot_sync/claude_tail_money_tests.rs	4546
 crates/ottto-service/src/snapshot_sync/copied_session_file_tests.rs	3286
