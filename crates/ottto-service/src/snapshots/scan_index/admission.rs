@@ -79,6 +79,12 @@ impl Admission {
         self.members.contains(session)
             || (!self.slots.is_empty() && self.slots.contains(&SlotRows::session_slot(session)))
     }
+    pub(in crate::snapshots) fn park_dependent(&mut self, path: &Path) {
+        self.linked.insert(crate::snapshots::local_index_key(path));
+    }
+    pub(in crate::snapshots) fn stopped_only(&self, path: &Path) -> bool {
+        self.excluded(path) && !inside(path, &self.unavailable)
+    }
     pub(in crate::snapshots) fn protects(&self, path: &Path) -> bool {
         inside(path, &self.stopped)
     }
@@ -178,7 +184,8 @@ impl ScanIndex {
             }
             for (slot, proof) in &self.upload_context_proof.request_contributions {
                 if proof.rows.iter().any(|(loc, _)| stopped.contains(loc))
-                    || (!returning.is_empty()
+                    || (proof.rows.len() > 1
+                        && !returning.is_empty()
                         && proof.rows.iter().any(|(loc, _)| returning.contains(loc))
                         && proof.rows.iter().any(|(loc, _)| {
                             !contributors.get(loc).is_some_and(|(key, size)| {
@@ -271,6 +278,16 @@ impl ScanIndex {
                 .chain(&a.unavailable)
                 .any(|root| a.excluded(root))
     }
+    // Legacy rebuild carry under the empty key retains an ACK without
+    // identifying a file. Only an actual association resolves that ambiguity.
+    pub(crate) fn mapped_ack_incidence(&self) -> impl Iterator<Item = &str> {
+        self.current_snapshot_fingerprint_refs().chain(
+            self.accepted_rebuild_incidence
+                .iter()
+                .filter(|(key, _)| !key.is_empty())
+                .flat_map(|(_, members)| members.iter().map(String::as_str)),
+        )
+    }
     pub(crate) fn parked_history(&self) -> bool {
         self.may_hide_files()
             && (!self.admission.members.is_empty()
@@ -282,7 +299,18 @@ impl ScanIndex {
                     .chain(self.accepted_rebuild_incidence.keys())
                     .chain(self.claude_account_deferred_holds.keys())
                     .any(|key| self.parked(key))
-                || self.decode_held_file_keys().any(|key| self.parked(key)))
+                || self.decode_held_file_keys().any(|key| self.parked(key))
+                // A never-indexed file can still own a committed Tail head.
+                || self.parked_tail())
+    }
+    fn parked_tail(&self) -> bool {
+        use crate::snapshots::state_v2;
+        match state_v2::tail_route_path(self) {
+            Ok(None) => false,
+            Ok(Some(_)) => state_v2::tail_head_keys(self)
+                .map_or(true, |keys| keys.iter().any(|key| self.parked(key))),
+            Err(_) => true,
+        }
     }
     pub(crate) fn parked(&self, key: &str) -> bool {
         self.admission.parked(Path::new(key))

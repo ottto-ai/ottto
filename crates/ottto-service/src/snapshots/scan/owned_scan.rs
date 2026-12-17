@@ -268,9 +268,9 @@ fn schedule_claude_twins(
     // child, an unidentified twin, a changed or unverified other home)
     // forces the whole family, and so does any other forced cause.
     let settled = |key: &String| {
-        let path = Path::new(key);
-        !index.parked(key)
-            && std::fs::metadata(path).is_ok_and(|meta| index.listing_unchanged(path, &meta))
+        index.admission.probe(Path::new(key), |path| {
+            std::fs::metadata(path).is_ok_and(|meta| index.listing_unchanged(path, &meta))
+        }) == Some(true)
     };
     let mut scoped = BTreeMap::new();
     let mut seeds = Vec::new();

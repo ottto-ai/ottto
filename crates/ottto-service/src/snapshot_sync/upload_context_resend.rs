@@ -684,6 +684,66 @@ impl SnapshotUploadProgress {
         selected
     }
 
+    // A pending head names a hash of its file key. Recover the association
+    // before selection can omit a live file and before the old index is freed.
+    pub(super) fn deleted_cache_heads(
+        &self,
+        previous: &ScanIndex,
+        scanned: &ScanIndex,
+        complete: bool,
+    ) -> BTreeSet<String> {
+        if !complete || self.pending_cache_heads.is_empty() || !scanned.may_hide_files() {
+            return BTreeSet::new();
+        }
+        previous
+            .files
+            .keys()
+            .filter(|key| {
+                !scanned.files.contains_key(*key)
+                    && !previous.parked(key)
+                    && !scanned.parked(key)
+                    && !previous.decode_holds_file(key)
+                    && !scanned.decode_holds_file(key)
+            })
+            .map(|key| cache_head_index_key(key))
+            .filter(|hash| self.pending_cache_heads.contains_key(hash))
+            .collect()
+    }
+
+    pub(super) fn unmapped_heads(&self, index: &ScanIndex) -> BTreeSet<&str> {
+        let mut unknown = self
+            .pending_cache_heads
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        for key in index
+            .files
+            .keys()
+            .map(String::as_str)
+            .chain(index.decode_held_file_keys())
+        {
+            if unknown.is_empty() {
+                break;
+            }
+            unknown.remove(cache_head_index_key(key).as_str());
+        }
+        unknown
+    }
+
+    pub(super) fn retire_deleted_heads(
+        &mut self,
+        saved: &ScanIndex,
+        mut deleted: BTreeSet<String>,
+    ) {
+        if !deleted.is_empty() {
+            let unknown = self.unmapped_heads(saved);
+            deleted.retain(|hash| unknown.contains(hash.as_str()));
+            for hash in deleted {
+                self.pending_cache_heads.remove(&hash);
+            }
+        }
+    }
+
     pub(super) fn pending_cache_head_file_witnesses(
         &self,
         index: &ScanIndex,

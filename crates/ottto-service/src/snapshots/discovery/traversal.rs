@@ -927,8 +927,7 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
         .observed_index_keys
         .iter()
         .filter(|key| {
-            !index.parked(key)
-                && !index.files.contains_key(*key)
+            !index.files.contains_key(*key)
                 && !traversal.residue.index_keys.contains(*key)
                 && !traversal
                     .residue
@@ -938,13 +937,13 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
                 && !index.terminal_jsonl_dispositions.contains_key(*key)
                 && !index.claude_account_deferred_holds.contains_key(*key)
                 && !index.decode_holds_file(key)
-                && {
+                && index.admission.probe(Path::new(key), |path| {
                     #[cfg(test)]
-                    codex_file_join::tests::stopped::check_probe(Path::new(key));
-                    fs::symlink_metadata(key).is_ok_and(|metadata| {
+                    codex_file_join::tests::stopped::check_probe(path);
+                    fs::symlink_metadata(path).is_ok_and(|metadata| {
                         metadata.is_file() && !metadata.file_type().is_symlink()
                     })
-                }
+                }) == Some(true)
         })
         .cloned()
         .collect::<Vec<_>>();

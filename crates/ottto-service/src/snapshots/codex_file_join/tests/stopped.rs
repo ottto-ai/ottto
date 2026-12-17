@@ -219,7 +219,22 @@ fn typed_history_recovers_through_matching_inventory_only() {
         let prior = restart(&previous, &path);
         let duplicate = live_pair(&base, compressed);
         let id = stop(&base);
-        let partial = held_page(&base, &prior, false);
+        let mut seeded = prior.clone();
+        let gone = local_index_key(&base.join("live/sessions/deleted.jsonl"));
+        seeded.files.insert(
+            gone.clone(),
+            crate::snapshots::tests::manifest_index_entry(None),
+        );
+        let (next, result) = page(&base, seeded, FIRST);
+        assert_eq!(result.unreadable_path_count, 0);
+        assert_eq!(result.ownership_incomplete_file_count, 0);
+        assert!(result.census_complete);
+        assert!(!next.files.contains_key(&gone));
+        assert!(next.parked(&local_index_key(&duplicate)));
+        assert_eq!(result.snapshots.len(), 1);
+        assert_eq!(result.snapshots[0].source_session_id, UNRELATED);
+        assert_eq!(result.snapshots[0].input_tokens, 100);
+        let partial = next.committable_subset(&prior, &BTreeSet::new(), &BTreeMap::new());
         let restarted = restart(&partial, &path);
         assert_eq!(&*restarted.accepted_snapshot_fingerprints, &accepted);
         for (key, entry) in &prior.files {
@@ -235,7 +250,8 @@ fn typed_history_recovers_through_matching_inventory_only() {
         grown.extend(member(ORIGINAL, "r-c", 100, 400).into_iter().skip(1));
         write(&old, "b", grown, false);
         readd(&base, &id);
-        let (_, caught_up) = page(&base, restarted, LATER);
+        let (recovered, caught_up) = page(&base, restarted.clone(), LATER);
+        assert!(!recovered.parked_history());
         let offered: Vec<_> = caught_up
             .snapshots
             .iter()
@@ -243,6 +259,17 @@ fn typed_history_recovers_through_matching_inventory_only() {
             .map(|s| s.input_tokens)
             .collect();
         assert_eq!(offered, [400, 400], "same recovered total on both aliases");
+        let acknowledged = caught_up
+            .snapshots
+            .iter()
+            .map(|s| s.snapshot_fingerprint.clone())
+            .collect();
+        let saved = recovered.committable_subset(&restarted, &acknowledged, &BTreeMap::new());
+        let (_, quiet) = page(&base, restart(&saved, &path), "2026-10-08T23:00:00Z");
+        assert!(!quiet
+            .snapshots
+            .iter()
+            .any(|s| s.source_session_id == ORIGINAL));
     }
 }
 

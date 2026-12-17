@@ -1866,6 +1866,8 @@ pub(super) fn finish_sync_source(
     let mut isolated_only = false;
     let mut deferred_cause = UnsettledUploadCause::DeferredConflict;
     let walk_retired = index.walk_retired_since(&committed_index);
+    let deleted_heads =
+        upload_progress.deleted_cache_heads(&committed_index, &index, scan_result.census_complete);
     // Local-hold Completed/Deferred/Rejected subsets and selected-state
     // restoration below can omit a still-live file. Capture which retirement
     // obligations this full scan references before any selection.
@@ -2191,6 +2193,7 @@ pub(super) fn finish_sync_source(
     }
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::ack_post_save_failure("selected_save")?;
+    upload_progress.retire_deleted_heads(&index, deleted_heads);
     // Tail state staged after this pass's last full save commits here, once.
     // On error the guard's drop discards and counts it; the next read replays
     // from the previous head. Never print private engine errors.

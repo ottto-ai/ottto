@@ -491,14 +491,14 @@ crate::heap_layout_bound::fields!(HeaderCache; entries, durable_route, heap_byte
 // Rebuilt from each header inventory. Re-admission can supply a missing
 // typed owner, but cannot make an undecodable stored record trustworthy.
 #[derive(Clone, Default)]
-pub(in crate::snapshots) struct StoppedOwners {
+pub(in crate::snapshots) struct OwnerHolds {
     known: BTreeSet<String>,
     opaque: bool,
     repurposed: BTreeSet<String>,
 }
-crate::heap_layout_bound::fields!(StoppedOwners; known,opaque,repurposed);
+crate::heap_layout_bound::fields!(OwnerHolds; known,opaque,repurposed);
 
-impl StoppedOwners {
+impl OwnerHolds {
     pub(in crate::snapshots) fn remember(&mut self, owner: Option<&str>, changed: Option<&str>) {
         if let Some(owner) = owner {
             self.known.insert(owner.to_owned());
@@ -510,23 +510,27 @@ impl StoppedOwners {
         }
     }
 
-    pub(in crate::snapshots) fn blocks(&self, path: &Path, owner: Option<&str>) -> bool {
+    pub(in crate::snapshots) fn holds_owner(&self, owner: Option<&str>) -> bool {
         self.opaque
-            || (!self.repurposed.is_empty()
-                && self
-                    .repurposed
-                    .contains(&crate::snapshots::local_index_key(path)))
             || (!self.known.is_empty()
                 && owner.is_none_or(|id| {
                     self.known
                         .contains(&crate::snapshots::codex_protected_owner(id))
                 }))
     }
+
+    pub(in crate::snapshots) fn blocks(&self, path: &Path, owner: Option<&str>) -> bool {
+        self.holds_owner(owner)
+            || (!self.repurposed.is_empty()
+                && self
+                    .repurposed
+                    .contains(&crate::snapshots::local_index_key(path)))
+    }
 }
 
-impl std::fmt::Debug for StoppedOwners {
+impl std::fmt::Debug for OwnerHolds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoppedOwners")
+        f.debug_struct("OwnerHolds")
             .field("known", &self.known.len())
             .field("opaque", &self.opaque)
             .finish_non_exhaustive()
@@ -543,7 +547,7 @@ pub(super) struct HeaderInventory {
     pub(super) directories: DirectoryCensus,
     pub(super) complete: bool,
     pub(super) held_owners: BTreeSet<String>,
-    pub(super) stopped: StoppedOwners,
+    pub(super) stopped: OwnerHolds,
     pub(super) read_bytes: usize,
     pub(super) reuse_hits: usize,
     pub(super) reuse_misses: usize,

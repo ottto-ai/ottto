@@ -661,3 +661,45 @@ fn returning_differently_named_contributor_requires_the_full_accepted_set() {
         });
     }
 }
+
+#[test]
+fn post_rejoin_single_location_rewrites_and_deletes_normally() {
+    for deleted in [false, true] {
+        with_e2(|| {
+            let mut c = Corpus::new("post-rejoin-single");
+            let source = SnapshotSource::ClaudeCode;
+            let tree = c.base.join("extra/projects");
+            fs::create_dir_all(&tree).unwrap();
+            let id = register(&c, &tree, source);
+            stop(&c, &id);
+            let empty = project(&mut c, source, ScanIndex::default());
+            assert!(!e2_progress().history_parked(&empty));
+            assert_ne!(id, register(&c, &tree, source));
+            let path = claude_file(&mut c, &tree, ROOT, &resumed(ROOT, &[A, B, D]), BORN);
+            let key = path.to_str().unwrap();
+            let mut disk = Disk::new(&c);
+            let initial = project(&mut c, source, empty);
+            let mut first = claude_page(&c, &disk.owner(source), initial);
+            assert_eq!(body(&first, ROOT).unwrap().request_count, 3);
+            accept_page(&mut first);
+            let saved = disk.commit(&first.cache, source, &mut first.index);
+            assert!(saved.files.contains_key(key));
+            assert!(!saved.upload_context_proof.request_contributions.is_empty());
+            if deleted {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::write(&path, resumed(ROOT, &[A, B])).unwrap();
+            }
+            c.additional_roots.clear();
+            let prior = project(&mut c, source, saved);
+            assert!(!prior.parked(key));
+            assert!(!e2_progress().history_parked(&prior));
+            let scanner = disk.owner(source);
+            let page = claude_page(&c, &scanner, prior);
+            assert_eq!(page.index.files.contains_key(key), !deleted);
+            if !deleted {
+                assert!(scanner.paths().contains(&path));
+            }
+        });
+    }
+}

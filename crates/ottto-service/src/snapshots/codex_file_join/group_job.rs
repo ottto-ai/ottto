@@ -120,7 +120,8 @@ pub(in crate::snapshots) fn rearm_unsettled(index: &mut ScanIndex) {
             || keys.len() < 2
             || keys.iter().any(|key| {
                 let entry = &index.files[key];
-                !codex_archive_path(Path::new(key))
+                index.parked(key)
+                    || !codex_archive_path(Path::new(key))
                     || entry.codex_joined_member_set.is_some()
                     || entry.codex_captured_joined_member_set.is_some()
             })
