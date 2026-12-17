@@ -475,6 +475,24 @@ The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
 a logged System copy. Tested `codex_exec` versions may fall back to the
 System text in session metadata.
 
+## Claude entrypoint inheritance
+
+The first owned row with an entrypoint supplies both the raw launcher and
+any affirmative `entrypointInherited` evidence. Copied fork history cannot
+set either. An inherited launcher supplies no surface or execution mode.
+Other signals such as the background marker still apply. Account placement
+continues to use the raw entrypoint.
+
+Claude stores affirmative evidence as session fact kind 7, version 1. The
+tag alone records presence. Shared positional heads keep their layout.
+An older head has no observation, even if later rows carry the flag. An
+older daemon holds files with the unfamiliar fact until upgraded.
+
+Only a live `entrypoint_inherited_supported: true` hint permits
+`origin.entrypoint_inherited: true` in an upload. This qualifies the raw
+origin independently of optional attribution facts. The upload filter
+removes unsupported evidence before final hashing on each pass.
+
 ## T3 Code sender evidence
 
 Only a live activity hint enabling attribution and advertising host dispatch

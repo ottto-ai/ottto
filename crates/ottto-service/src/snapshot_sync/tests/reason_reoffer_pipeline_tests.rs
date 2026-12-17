@@ -41,6 +41,8 @@ enum Answer {
     /// Permanent refusal with this wire reason.
     Refuse(&'static str),
     Retryable(&'static str),
+    /// The hint reached a newer receiver than the batch POST.
+    MixedReceivers,
     Accept,
     /// `unchanged` with an `unchanged_basis`: the server did not store it.
     Unstored,
@@ -193,6 +195,9 @@ impl ReofferServer {
                         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
                         "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
                         "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                    if *current.lock().unwrap() == Answer::MixedReceivers {
+                        hint["entrypoint_inherited_supported"] = true.into();
+                    }
                     if cache.load(Ordering::Relaxed) {
                         hint["session_cache_observations_contract"] =
                             "session_cache_observations:v1".into();
@@ -212,6 +217,7 @@ impl ReofferServer {
                         value["cache_state_ack_contract"].clone(),
                     ));
                     let outage = match *current.lock().unwrap() {
+                        Answer::MixedReceivers => Some("422 Unprocessable Entity"),
                         Answer::Shed => Some("503 Service Unavailable"),
                         Answer::ServerError => Some("500 Internal Server Error"),
                         Answer::Dropped => {
@@ -332,7 +338,10 @@ impl ReofferServer {
                         Answer::Conflict => {
                             outcome["conflict_entities"] = references.into();
                         }
-                        Answer::Shed | Answer::ServerError | Answer::Dropped => {
+                        Answer::MixedReceivers
+                        | Answer::Shed
+                        | Answer::ServerError
+                        | Answer::Dropped => {
                             unreachable!("answered above")
                         }
                     }
@@ -3232,4 +3241,58 @@ fn exhausted_cache_head_retired_then_growth_offers_and_accepts() {
         "nothing owed"
     );
     assert!(settled.progress.pending_cache_heads.is_empty());
+}
+
+/// [regress] A request-level validation refusal earns no ACK. The next
+/// due prepare fetches the older receiver's hint and re-hashes the body.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests)]
+#[serial(client_report)]
+fn inherited_entrypoint_rollback_retries_without_the_member() {
+    use super::prior_index_lifetime_tests::Guard as RetryClock;
+    if !supported("inherited_entrypoint_rollback") {
+        return;
+    }
+    let now = current_unix_seconds();
+    let mut pipeline = ReofferPipeline::new("entrypoint-rollback", Answer::MixedReceivers, now);
+    let path = pipeline.transcript();
+    let rows = std::fs::read_to_string(&path).unwrap();
+    let header = serde_json::json!({"type":"system","sessionId":IDENTITY_PIPELINE_ROOT,
+        "entrypoint":"claude-desktop","entrypointInherited":true});
+    std::fs::write(path, format!("{header}\n{rows}")).unwrap();
+    let first = pipeline.cycle(now);
+    let sent = pipeline.server.offered();
+    assert_eq!(sent.len(), 1);
+    let refused = &sent[0];
+    assert_eq!(refused["origin"]["entrypoint_inherited"], true);
+    let old = fingerprint_of(refused);
+    assert!(!first.index.accepted_snapshot_fingerprint_recorded(&old));
+    assert_eq!(
+        pipeline.server.last_terminal()["last_error_code"],
+        "backend_validation_error"
+    );
+
+    pipeline.server.answer(Answer::Accept);
+    let _clock = RetryClock::new(false, None, Some(now + DAY));
+    let next = pipeline.cycle(now + DAY);
+    assert!(next.result.is_ok(), "{:?}", next.result);
+    let offers = pipeline.server.offered();
+    assert_eq!(offers.len(), 2);
+    let accepted = &offers[1];
+    assert!(accepted["origin"].get("entrypoint_inherited").is_none());
+    assert_eq!(accepted["origin"]["entrypoint"], "claude-desktop");
+    assert_ne!(
+        accepted["semantic_envelope"]["component_hashes"]["attribution"],
+        refused["semantic_envelope"]["component_hashes"]["attribution"]
+    );
+    assert_eq!(
+        accepted["semantic_envelope"]["content_hash"],
+        refused["semantic_envelope"]["content_hash"]
+    );
+    assert_ne!(old, fingerprint_of(accepted));
+    assert!(next
+        .index
+        .accepted_snapshot_fingerprint_recorded(&fingerprint_of(accepted)));
+    assert!(!next.index.accepted_snapshot_fingerprint_recorded(&old));
 }

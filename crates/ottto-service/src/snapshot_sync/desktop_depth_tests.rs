@@ -323,3 +323,72 @@ fn unchanged_warm_desktop_pass_reads_zero_bodies() {
         );
     });
 }
+
+/// [money] The raw Desktop entrypoint still drives placement across a
+/// login switch, side call and gap. An older receiver gets the exact batch
+/// and ACK ledger of a parser that did not observe inheritance.
+#[test]
+fn inherited_entrypoint_money_oracle() {
+    with_e2(|| {
+        for inherited in [false, true] {
+            let (corpus, _) = desktop_corpus();
+            for session in [ROOT, COPY] {
+                let path = corpus.root.join(format!("{session}.jsonl"));
+                let mut header =
+                    json!({"type":"system","sessionId":session,"entrypoint":"claude-desktop"});
+                if inherited {
+                    header["entrypointInherited"] = true.into();
+                }
+                let rows = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, format!("{header}\n{rows}")).unwrap();
+            }
+            let scanner = E2ScanFixture::capturing_identity();
+            let raw = corpus.raw(&scanner, ScanIndex::default(), 100, true, &[]);
+            let run = |legacy: bool, support: bool| {
+                let mut page = twin(&raw);
+                if legacy {
+                    for item in &mut page.scan.snapshots {
+                        let origin = item.origin.as_mut().unwrap();
+                        origin.entrypoint_inherited = None;
+                        item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(
+                            SnapshotSource::ClaudeCode,
+                            item,
+                        );
+                    }
+                }
+                page.enrich_with_budget(&corpus, None, Default::default(), support);
+                page.finish();
+                page
+            };
+            let legacy = run(true, false);
+            let supported = run(false, true);
+            let rollback = run(false, false);
+            let logins = body(&supported, COPY)
+                .model_usage
+                .iter()
+                .flat_map(|row| {
+                    row.identity_parts
+                        .iter()
+                        .flatten()
+                        .filter_map(|part| part.account_identifier_hash.as_deref())
+                        .chain(row.account_identifier_hash.as_deref())
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(logins.len(), 2);
+            for session in [ROOT, COPY] {
+                let origin = body(&supported, session).origin.as_ref().unwrap();
+                assert_eq!(origin.entrypoint.as_deref(), Some("claude-desktop"));
+                assert_eq!(origin.entrypoint_inherited, inherited.then_some(true));
+                let before = emitted(&legacy, session, Mode::ColdFull);
+                let after = emitted(&supported, session, Mode::Ram);
+                let pruned = emitted(&rollback, session, Mode::Restart);
+                money_oracle::assert_placement_equivalent(&before, &after);
+                money_oracle::assert_equivalent(&before, &pruned);
+                assert_eq!(before.batches, pruned.batches);
+                if !inherited {
+                    assert_eq!(before.batches, after.batches);
+                }
+            }
+        }
+    });
+}
