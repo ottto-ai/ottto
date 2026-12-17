@@ -7,9 +7,10 @@
 //! still runs. Codex keeps its rollout open for the life of a session, so the
 //! owner shows up in the open files of a running candidate job's process tree.
 //!
-//! A scan asks `launchctl` about each candidate label at most once and lists
-//! each running job tree's open files at most once. Claude checks for a unique
-//! live registration before asking about candidate jobs. Process records are read fresh for
+//! A scan lists launchd jobs once on demand, falling back to individual prints
+//! if the list is unavailable. It lists each running tree's open files at most
+//! once. Claude checks for a unique live registration before asking about
+//! candidate jobs. Process records are read fresh for
 //! every decision, and a job counts only while its pid still runs with the
 //! start read right after `launchctl`, so a pid reused during the scan cannot
 //! stand in for the job or one of its processes. A proven owner is remembered
@@ -77,8 +78,11 @@ pub(super) struct OpenFileList {
     pub(super) complete: bool,
 }
 
+pub(super) type LaunchdPids = BTreeMap<String, Option<u32>>;
+
 /// What the live check reads from the operating system.
 pub(super) trait ProcessHost {
+    fn launchd_jobs(&self) -> Option<LaunchdPids>;
     fn launchd_job_pid(&self, label: &str) -> Option<u32>;
     fn read_process(&self, pid: u32) -> ProcessRead;
     fn children(&self, pid: u32) -> ChildList;
@@ -110,6 +114,14 @@ pub(super) struct RunningJob {
 }
 
 impl RunningJob {
+    fn anchor(host: &impl ProcessHost, pid: u32) -> Option<Self> {
+        let record = host.process(pid)?;
+        (record.parent == LAUNCHD_PID).then_some(Self {
+            pid,
+            started_unix_seconds: record.started_unix_seconds,
+        })
+    }
+
     /// Whether `record` is still the job's own process, not a later process
     /// that reused its pid.
     fn is_own_process(&self, record: &ProcessRecord) -> bool {
@@ -122,8 +134,78 @@ impl RunningJob {
     }
 }
 
-/// The job `launchctl` reports for `label`, anchored to its start time read
-/// right after. Runs a subprocess, so callers keep it outside any lock.
+/// Only a complete list from the bootstrap domain containing this GUI agent
+/// can establish that a missing job isn't loaded. An over-limit command is
+/// rejected by the reader. Reject partial lines and ambiguous rows as well.
+fn parse_launchd_list(bytes: &[u8], agent: &str, own_pid: u32) -> Option<LaunchdPids> {
+    let mut lines = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?.lines();
+    if !lines
+        .next()?
+        .split_ascii_whitespace()
+        .eq(["PID", "Status", "Label"])
+    {
+        return None;
+    }
+    let mut jobs = BTreeMap::new();
+    for line in lines {
+        let mut fields = line.splitn(3, '\t');
+        let pid = match fields.next()?.trim() {
+            "-" => None,
+            value => Some(value.parse::<i32>().ok().filter(|&pid| pid > 1)? as u32),
+        };
+        fields.next()?.trim().parse::<i32>().ok()?;
+        let label = fields.next()?;
+        if label.is_empty()
+            || label.chars().any(char::is_control)
+            || jobs.insert(label.to_string(), pid).is_some()
+        {
+            return None;
+        }
+    }
+    (jobs.get(agent) == Some(&Some(own_pid))).then_some(jobs)
+}
+
+/// The first eligible lookup anchors every running inventory job immediately.
+/// A later session must never attach a fresh start to a pid from an old list.
+/// Only inventory labels survive parsing. A failed attempt is cached too.
+#[derive(Default)]
+pub(super) struct JobListing(OnceLock<Option<BTreeMap<String, RunningJob>>>);
+
+impl JobListing {
+    pub(super) fn get(
+        &self,
+        host: &impl ProcessHost,
+        definitions: &[super::ExternalSchedulerDefinition],
+        attempts: &mut usize,
+    ) -> Option<&BTreeMap<String, RunningJob>> {
+        self.0
+            .get_or_init(|| {
+                *attempts += 1;
+                let listed = host.launchd_jobs()?;
+                let mut jobs = BTreeMap::new();
+                for label in definitions.iter().filter_map(|d| d.launchd_label.as_ref()) {
+                    if let Some(&Some(pid)) = listed.get(label)
+                        && let Some(job) = RunningJob::anchor(host, pid)
+                    {
+                        jobs.insert(label.clone(), job);
+                    }
+                }
+                Some(jobs)
+            })
+            .as_ref()
+    }
+}
+
+impl crate::heap_layout_bound::HeapLayoutBound for JobListing {
+    fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {
+        match self.0.get() {
+            Some(jobs) => jobs.heap_bound(c),
+            None => c.add(0),
+        }
+    }
+}
+
+/// Per-label fallback when the scan could not obtain a complete listing.
 pub(super) fn running_job(
     host: &impl ProcessHost,
     label: &str,
@@ -132,12 +214,7 @@ pub(super) fn running_job(
     let started = Instant::now();
     let pid = host.launchd_job_pid(label);
     *print_micros += started.elapsed().as_micros();
-    let pid = pid?;
-    let record = host.process(pid)?;
-    (record.parent == LAUNCHD_PID).then_some(RunningJob {
-        pid,
-        started_unix_seconds: record.started_unix_seconds,
-    })
+    RunningJob::anchor(host, pid?)
 }
 
 struct TreeOpenFiles {
@@ -167,7 +244,6 @@ impl LiveScan {
     /// Jobs looked up outside the scan lock. A label already answered keeps
     /// its first answer.
     pub(super) fn record_jobs(&mut self, jobs: Vec<(String, Option<RunningJob>)>) {
-        self.counts.print += jobs.len();
         for (label, job) in jobs {
             self.jobs.entry(label).or_insert_with(|| {
                 self.counts.running += usize::from(job.is_some());
@@ -568,6 +644,20 @@ mod native {
     }
 
     impl ProcessHost for NativeHost {
+        fn launchd_jobs(&self) -> Option<super::LaunchdPids> {
+            // The installed agent inherits its user's GUI bootstrap domain.
+            let bytes = super::super::bounded_command_stdout(
+                "/bin/launchctl",
+                &["list"],
+                super::super::MAX_LAUNCHD_FILE_BYTES as usize,
+            )?;
+            super::parse_launchd_list(
+                &bytes,
+                crate::macos_service::LAUNCH_AGENT_LABEL,
+                std::process::id(),
+            )
+        }
+
         fn launchd_job_pid(&self, label: &str) -> Option<u32> {
             super::super::launchd_job_pid(label)
         }
@@ -787,6 +877,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        listing: Option<&'static str>,
         jobs: BTreeMap<String, u32>,
         processes: RefCell<BTreeMap<u32, ProcessRecord>>,
         /// Once a pid has been read this many times, it reads as the given
@@ -803,6 +894,11 @@ mod tests {
     }
 
     impl ProcessHost for FakeHost {
+        fn launchd_jobs(&self) -> Option<LaunchdPids> {
+            self.calls.borrow_mut().push("list");
+            parse_launchd_list(self.listing?.as_bytes(), "com.example.agent", 42)
+        }
+
         fn launchd_job_pid(&self, label: &str) -> Option<u32> {
             self.calls.borrow_mut().push("launchctl");
             self.jobs.get(label).copied()
@@ -878,6 +974,8 @@ mod tests {
 
     const JOB: &str = "com.example.scheduled";
     const OTHER_JOB: &str = "com.example.other";
+    const LIST: &str = "PID\tStatus\tLabel\n42\t0\tcom.example.agent\n\
+        500\t-9\tcom.example.scheduled\n-\t0\tcom.example.other\n";
     const JOB_STARTED: u64 = 1_791_989_000;
     const OWNER_STARTED: u64 = 1_791_989_736;
     const USER: u32 = 501;
@@ -982,6 +1080,7 @@ mod tests {
     /// launchd job 500 -> /bin/sh 600 -> provider 700.
     fn job_tree() -> FakeHost {
         FakeHost {
+            listing: Some(LIST),
             jobs: BTreeMap::from([(JOB.to_string(), 500)]),
             processes: RefCell::new(BTreeMap::from([
                 (500, record(1, JOB_STARTED)),
@@ -1009,6 +1108,84 @@ mod tests {
             parent,
             started_unix_seconds,
             uid: USER,
+        }
+    }
+
+    #[test]
+    fn launchd_list_requires_complete_rows_and_the_gui_agent() {
+        let parse = |bytes: &[u8]| parse_launchd_list(bytes, "com.example.agent", 42);
+        let jobs = parse(LIST.as_bytes()).unwrap();
+        assert_eq!(jobs[JOB], Some(500));
+        assert_eq!(jobs[OTHER_JOB], None);
+        assert!(parse_launchd_list(LIST.as_bytes(), "com.example.agent", 43).is_none());
+        for bad in [
+            "PID\tStatus\tLabel\n500\t0\tcom.example.scheduled\n",
+            "PID\tStatus\tLabel\n42\t0\tcom.example.agent",
+            "unexpected header\n42\t0\tcom.example.agent\n",
+        ] {
+            assert!(parse(bad.as_bytes()).is_none());
+        }
+        for bad_row in [
+            "123\t0\tcom.example.other\n",
+            "abc\t0\tcom.example.invalid\n",
+            "123\tbad\tcom.example.invalid\n",
+            "123\t0\t\n",
+        ] {
+            assert!(parse(format!("{LIST}{bad_row}").as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn failed_or_truncated_list_falls_back_once_per_label_even_for_missing_rows() {
+        let fixture = ClaudeFixture::new("session", &[(700, &witness())]);
+        let session = session(SnapshotSource::ClaudeCode, "session", &fixture.transcript);
+        for listing in [
+            None,
+            Some("PID\tStatus\tLabel\n42\t0\tcom.example.agent\n-\t0\tcom.example.ot"),
+            Some("PID\tStatus\tLabel\n42\t0\tcom.example.agent\n-\tbad\tcom.example.other\n"),
+        ] {
+            let mut host = job_tree();
+            host.listing = listing;
+            let inventory = scan_inventory(SnapshotSource::ClaudeCode, &[JOB, OTHER_JOB]);
+            for _ in 0..2 {
+                let labels = inventory.live_owner_labels(
+                    &session,
+                    &host,
+                    &Mutex::new(ProvenOwners::default()),
+                    SystemTime::now(),
+                );
+                assert_eq!(labels, BTreeSet::from([JOB.to_string()]));
+            }
+            let counts = inventory.live_scan().counts;
+            assert_eq!((counts.list, counts.print, counts.running), (1, 2, 1));
+            let calls = host.calls();
+            assert_eq!(calls.iter().filter(|&&call| call == "list").count(), 1);
+            assert_eq!(calls.iter().filter(|&&call| call == "launchctl").count(), 2);
+        }
+    }
+
+    #[test]
+    fn later_candidate_uses_the_start_seen_at_list_time() {
+        let fixture = ClaudeFixture::new("session", &[(700, &witness())]);
+        let mut session = session(SnapshotSource::ClaudeCode, "session", &fixture.transcript);
+        for reused in [false, true] {
+            let proven = Mutex::new(ProvenOwners::default());
+            let host = job_tree();
+            let mut inventory = scan_inventory(SnapshotSource::ClaudeCode, &[OTHER_JOB, JOB]);
+            inventory.definitions[0].repository_hash = Some("other".into());
+            session.repository_hash = Some("other");
+            assert!(inventory
+                .live_owner_labels(&session, &host, &proven, SystemTime::now())
+                .is_empty());
+            if reused {
+                host.set(500, record(1, JOB_STARTED + 1));
+                host.set(600, record(500, JOB_STARTED + 2));
+            }
+            session.repository_hash = Some("repository");
+            let labels = inventory.live_owner_labels(&session, &host, &proven, SystemTime::now());
+            assert_eq!(labels.contains(JOB), !reused);
+            let counts = inventory.live_scan().counts;
+            assert_eq!((counts.list, counts.print), (1, 0));
         }
     }
 
@@ -1081,6 +1258,7 @@ mod tests {
             session.normalized_template = Some(prompt);
             let labels = inventory.live_owner_labels(&session, &host, &proven, SystemTime::now());
             assert!(labels.is_empty(), "{case}");
+            assert!(!host.calls().contains(&"list"), "{case}");
             assert!(!host.calls().contains(&"launchctl"), "{case}");
             assert_eq!(
                 inventory
@@ -1130,7 +1308,8 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(calls.iter().filter(|&&call| call == "launchctl").count(), 2);
+        assert_eq!(calls.iter().filter(|&&call| call == "list").count(), 1);
+        assert!(!calls.contains(&"launchctl"));
     }
 
     #[test]
@@ -1220,7 +1399,8 @@ mod tests {
             }
             let calls = host.calls();
             let count = |name| calls.iter().filter(|call| **call == name).count();
-            assert_eq!(count("launchctl"), 1);
+            assert_eq!(count("list"), 1);
+            assert_eq!(count("launchctl"), 0);
             assert_eq!(count("open_files"), 3);
             assert_eq!(count("claude_sessions"), 0);
         }
@@ -1317,6 +1497,10 @@ mod tests {
         fs::write(&rollout, "{}\n").expect("rollout");
         let path = fs::canonicalize(&rollout).expect("path");
         let host = FakeHost {
+            listing: Some(
+                "PID\tStatus\tLabel\n42\t0\tcom.example.agent\n\
+                500\t0\tcom.example.scheduled\n800\t0\tcom.example.other\n",
+            ),
             jobs: BTreeMap::from([(JOB.to_string(), 500), (OTHER_JOB.to_string(), 800)]),
             processes: RefCell::new(BTreeMap::from([
                 (500, record(1, JOB_STARTED)),
