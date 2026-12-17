@@ -39,6 +39,13 @@ NATIVE_FIXTURES = frozenset({
 # only, never a match or a diff). Once the base emits it, it is compared like
 # any other fixture and can be removed here.
 HEAD_ONLY_FIXTURES = (
+    "claude_folder_first", "claude_folder_first_control",
+    "claude_folder_copy", "claude_folder_copy_control",
+    "codex_folder_first", "codex_folder_first_control",
+    "codex_folder_creator", "codex_folder_creator_control",
+    "codex_folder_empty", "codex_folder_collision_held", "codex_folder_old_unseen",
+    "codex_folder_process_seen", "claude_folder_duplicate_only",
+    "claude_folder_stopped", "claude_folder_unchanged_readd", "claude_folder_divergent_union",
     "claude_bad_record_sibling", "claude_paused_suffix", "codex_bad_record_sibling",
     "claude_witnessed_family_growth", "claude_witness_legacy_owner_root",
     "claude_listed_witness_placement",
