@@ -224,6 +224,7 @@ ottto_macos_companion_resource_names() {
     brand-openai-blossom-black.png \
     brand-openai-blossom-white.png \
     brand-pi.png \
+    brand-t3code.png \
     oto-attention.png \
     oto-error.png \
     oto-happy.png \
