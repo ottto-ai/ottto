@@ -2763,13 +2763,8 @@ pub(in crate::snapshots) fn group_dependencies(
     sha256_hex_owned(&parts)
 }
 
-/// Every file a job holds: a group's members, else the singleton's file.
-pub(in crate::snapshots) fn job_files(job: &OwnedActiveFile) -> Vec<&CandidateFile> {
-    match job.group.as_ref() {
-        Some(group) => group.members.iter().collect(),
-        None => vec![&job.candidate],
-    }
-}
+mod admission;
+pub(in crate::snapshots) use admission::job_files;
 
 thread_local! {
     /// This thread holds the cursor lock (inside `with_cursor`). Always
@@ -3645,17 +3640,13 @@ impl SharedCache {
         })
     }
 
-    /// Take the paused job for this scan namespace and claim the slot. A
-    /// live job of another namespace is left alone: this scan's large
-    /// files wait their rotation turn. Only a stale job (not paused or
-    /// resumed for `NAMESPACE_STALE_PAGES` cursor pages, so its namespace
-    /// stopped scanning) is evicted; its path restarts in its namespace.
-    /// A continuation page never evicts: it only resumes its
-    /// own namespace's job.
+    /// Claim an eligible paused job in this namespace. Only ordinary pages
+    /// can evict a foreign job after NAMESPACE_STALE_PAGES without activity.
     pub(in crate::snapshots) fn cursor_resume(
         self: &Arc<Self>,
         namespace: &Scope,
         continuation: bool,
+        allowed: impl FnOnce(&OwnedActiveFile) -> bool,
     ) -> Option<(Box<OwnedActiveFile>, CursorLease)> {
         let mut group_held = false;
         let claimed = self.with_cursor(|cursor| {
@@ -3689,6 +3680,9 @@ impl SharedCache {
                 cursor.slot_members.clear();
                 cursor.slot_charge = 0;
                 cursor.counters.jobs_lost += 1;
+                return None;
+            }
+            if !allowed(job) {
                 return None;
             }
             let token = cursor.next_token;
@@ -3973,9 +3967,12 @@ pub(in crate::snapshots) fn resume_paused_job(
     targets: DisclosureTargets<'_>,
 ) -> Resumed {
     let sampling = context.sampling;
-    let Some((mut job, lease)) = sampling
-        .cache
-        .cursor_resume(&sampling.namespace, context.continuation)
+    let Some((mut job, lease)) =
+        sampling
+            .cache
+            .cursor_resume(&sampling.namespace, context.continuation, |job| {
+                admission::allowed(job, index, &context)
+            })
     else {
         return Resumed::Idle;
     };

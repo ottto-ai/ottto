@@ -6878,7 +6878,7 @@ fn continuation_prepares_no_group_attempt() {
         let started = first.jobs_started;
         // Even a future acceleration regression must not mint a group ticket.
         let (mut job, lease) = cache
-            .cursor_resume(&Scope("group-fixture".into()), false)
+            .cursor_resume(&Scope("group-fixture".into()), false, |_| true)
             .unwrap();
         let mut budget = PageBudget::default();
         budget.charge(true, Limits::current().cursor);
@@ -7169,7 +7169,9 @@ fn paced_defer_is_pending_not_waiter_not_fenced() {
             cache
                 .with_cursor(|cursor| cursor.rotation.page += NAMESPACE_STALE_PAGES)
                 .unwrap();
-            assert!(cache.cursor_resume(&Scope("other".into()), false).is_none());
+            assert!(cache
+                .cursor_resume(&Scope("other".into()), false, |_| true)
+                .is_none());
         });
         assert_eq!(counter(&cache, |c| c.jobs_lost), 1);
         cache

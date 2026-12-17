@@ -283,9 +283,12 @@ file-system hint / periodic listing → select file → read new bytes from save
   and saved evidence. It keeps stopped paths out of probes and retirement,
   preserving offsets, ownership, accepted copies and pending delivery. An
   independent process sighting can still admit a path. A Claude session that
-  needs an unavailable contributor waits for a complete fold. An unreadable
-  protected Codex owner continues to block new bodies until recovery. Adding
-  the folder again assigns a fresh label and resumes normal discovery.
+  needs an unavailable contributor waits for a complete fold. A missing
+  protected Codex owner holds matching updates, including compressed single
+  rollouts. An unknown owner holds all new and changed Codex bodies. Adding
+  the folder again gives it a fresh label and restores inventory eligibility.
+  A matching inventory can resolve a missing readable record. Undecodable
+  records retain their holds until a compatible decoder recovers them.
 - **Config folder labels.** For Claude Code and Codex, the live activity hint's
   `config_root_sources` opts each source into `config_root_id`. A page combines
   transcript roots by session, including indexed Claude twins on other pages.

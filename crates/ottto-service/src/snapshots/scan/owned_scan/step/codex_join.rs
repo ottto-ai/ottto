@@ -73,7 +73,10 @@ impl OwnedSourceScan {
                 let mut repurposed_protected_paths = BTreeSet::new();
                 let mut missing_protected_owners = BTreeSet::new();
                 let mut missing_unknown_owner = false;
-                for owner in self.index.decode_held_codex_owners() {
+                for (key, owner) in self.index.decode_held_codex_files() {
+                    if self.index.admission.protects(Path::new(key)) {
+                        inventory.stopped.remember(owner, None);
+                    }
                     match owner {
                         Some(owner) => {
                             missing_protected_owners.insert(owner.to_owned());
@@ -97,11 +100,17 @@ impl OwnedSourceScan {
                     if entry.codex_history_is_protected()
                         && (!inventoried.contains(key) || repurposed)
                     {
-                        if let Some(owner) = entry
+                        let owner = entry
                             .codex_protected_owner
                             .as_ref()
-                            .filter(|owner| valid_codex_protected_owner(owner))
-                        {
+                            .filter(|owner| valid_codex_protected_owner(owner));
+                        if self.index.admission.protects(Path::new(key)) {
+                            inventory.stopped.remember(
+                                owner.map(String::as_str),
+                                repurposed.then_some(key.as_str()),
+                            );
+                        }
+                        if let Some(owner) = owner {
                             missing_protected_owners.insert(owner.clone());
                         } else {
                             missing_unknown_owner = true;
@@ -344,6 +353,9 @@ impl OwnedSourceScan {
                 }
                 self.identified_candidates
                     .retain(|candidate| !grouped_paths.contains(&local_index_key(&candidate.path)));
+                // Ordinary compressed rollouts leave groups() as singletons.
+                // They owe the same ownership proof as a grouped member.
+                let mut stopped_count = 0;
                 let held = self
                     .identified_candidates
                     .iter()
@@ -351,6 +363,10 @@ impl OwnedSourceScan {
                         !inventory
                             .owner_for_path(&candidate.path)
                             .is_some_and(|owner| {
+                                if inventory.stopped.blocks(&candidate.path, Some(owner)) {
+                                    stopped_count += 1;
+                                    return false;
+                                }
                                 inventory.membership_complete(owner, affected_owners.as_ref())
                             })
                     })
@@ -359,6 +375,10 @@ impl OwnedSourceScan {
                 self.identified_candidates
                     .retain(|candidate| !held.contains(&local_index_key(&candidate.path)));
                 if inventory.complete {
+                    if stopped_count != 0 {
+                        self.census
+                            .record_unreadable(UnreadableCause::AliasParser, stopped_count);
+                    }
                     self.census.ownership_incomplete_file_count += held.len();
                     self.census.causes.add(ownership::INVENTORY, held.len());
                     self.residue_index_keys.extend(held);

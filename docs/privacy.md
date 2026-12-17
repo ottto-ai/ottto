@@ -57,7 +57,10 @@ Work already in progress can finish and saved summaries may sync later.
 Remove leaves local history, sync progress and previously uploaded data in
 place. A session assembled from several copies may wait for the removed
 folder before further usage can be counted. Adding it again gives the
-folder a new id.
+folder a new id. If a damaged local record prevents the daemon from identifying
+a Codex session in a removed folder, even unrelated new Codex usage can wait
+until the daemon can read that record. Adding the folder again allows a scan
+but does not repair the record.
 
 ## Device Details
 
