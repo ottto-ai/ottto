@@ -2,62 +2,229 @@
 use super::*;
 use crate::snapshot_roots::confirmed::{Registry, Scope};
 use crate::snapshots::e2_pipeline_scan_fixture::{attach_raw_for_test, seed_index_for_test};
+use crate::snapshots::lenient_decode_tests::raw_slot;
+
+const ORIGINAL: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const UNRELATED: &str = "ffffffff-1111-4111-8111-ffffffffffff";
+const SOURCE: SnapshotSource = SnapshotSource::Codex;
+const FIRST: &str = "2026-10-06T23:00:00Z";
+const LATER: &str = "2026-10-07T23:00:00Z";
+
+thread_local! {
+    static STOPPED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::snapshots) fn check_probe(path: &Path) {
+    STOPPED.with_borrow(|root| {
+        assert!(
+            !root.as_ref().is_some_and(|root| path.starts_with(root)),
+            "stopped transcript probe"
+        );
+    });
+}
+
+fn write(root: &Path, name: &str, rows: Vec<Value>, compressed: bool) -> PathBuf {
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let body = rows
+        .into_iter()
+        .map(|r| r.to_string() + "\n")
+        .collect::<String>();
+    let path = sessions.join(format!("{name}.jsonl"));
+    if compressed {
+        let archive = path.with_extension("jsonl.zst");
+        fs::write(
+            &archive,
+            zstd::stream::encode_all(body.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        archive
+    } else {
+        fs::write(&path, body).unwrap();
+        path
+    }
+}
+
+fn stop(base: &Path) -> String {
+    let old = base.join("old");
+    let mut registry = Registry::load(base).unwrap();
+    let id = registry.add(base, SOURCE, &old).unwrap().id;
+    registry.remove(SOURCE, &id).unwrap();
+    registry.save(base).unwrap();
+    STOPPED.set(Some(old));
+    id
+}
+
+fn readd(base: &Path, previous: &str) {
+    STOPPED.set(None);
+    let mut registry = Registry::load(base).unwrap();
+    let row = registry.add(base, SOURCE, &base.join("old")).unwrap();
+    assert_ne!(row.id, previous);
+    registry.save(base).unwrap();
+}
+
+fn page(base: &Path, mut prior: ScanIndex, at: &str) -> (ScanIndex, SourceScanResult) {
+    let mut roots = vec![base.join("live/sessions")];
+    let scope = Scope::capture(base, base, SOURCE).unwrap();
+    prior.admit_folders(SOURCE, &scope, &mut roots);
+    let (mut next, mut result) = scan_roots_at(&roots, prior, 5, at);
+    finalize_scan_after_policy(SOURCE, &mut result, &mut next);
+    result.finish_codex_capture_boundary(&mut next);
+    (next, result)
+}
+
+fn restart(index: &ScanIndex, path: &Path) -> ScanIndex {
+    let mut saved = seed_index_for_test(index, path);
+    saved.save(path).unwrap();
+    drop(saved);
+    ScanIndex::load(path).unwrap()
+}
+
+fn live_pair(base: &Path, compressed: bool) -> PathBuf {
+    let live = base.join("live");
+    write(
+        &live,
+        "other",
+        member(UNRELATED, "other", 100, 100),
+        compressed,
+    );
+    write(
+        &live,
+        "match",
+        member(ORIGINAL, "match", 100, 100),
+        compressed,
+    )
+}
+
+fn held_page(base: &Path, prior: &ScanIndex, opaque: bool) -> ScanIndex {
+    let (next, result) = page(base, prior.clone(), FIRST);
+    assert_eq!(result.snapshots.len(), usize::from(!opaque));
+    assert!(result
+        .snapshots
+        .iter()
+        .all(|s| s.source_session_id == UNRELATED && s.input_tokens == 100));
+    assert_eq!(
+        result.ownership_incomplete_file_count,
+        if opaque { 2 } else { 1 }
+    );
+    let before = all_transcript_opens_for_test();
+    let (quiet, retry) = page(base, next.clone(), FIRST);
+    assert_eq!(retry.scanned_file_count, 0);
+    assert!(retry.snapshots.is_empty());
+    assert_eq!(all_transcript_opens_for_test(), before);
+    assert_eq!(
+        quiet
+            .traversal
+            .as_ref()
+            .unwrap()
+            .unhealthy_retry_not_before_unix_seconds,
+        next.traversal
+            .as_ref()
+            .unwrap()
+            .unhealthy_retry_not_before_unix_seconds
+    );
+    next.committable_subset(prior, &BTreeSet::new(), &BTreeMap::new())
+}
 
 #[test]
-fn stopped_history_guards_matching_owner_or_all_when_opaque_after_reload() {
-    let source = SnapshotSource::Codex;
-    let original = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    let unrelated = "ffffffff-1111-4111-8111-ffffffffffff";
-    for opaque in [false, true] {
-        let scratch = crate::test_scratch::ScratchDir::canonical("stopped-owner");
-        let old = scratch.join("old");
-        let key = local_index_key(&old.join("sessions/previous.jsonl"));
-        fs::create_dir_all(old.join("sessions")).unwrap();
-        let mut registry = Registry::load(&scratch).unwrap();
-        let id = registry.add(&scratch, source, &old).unwrap().id;
-        registry.remove(source, &id).unwrap();
-        registry.save(&scratch).unwrap();
-        let mut seed = ScanIndex::default();
-        let owner = if opaque {
-            "invalid".to_string()
-        } else {
-            codex_protected_owner(original)
-        };
-        attach_raw_for_test(
-            &mut seed,
-            "files",
-            &key,
-            &json!({"size_bytes":[],"codex_protected_owner":owner}).to_string(),
-        );
-        let path = scratch.join("codex-index.json");
-        let mut seed = seed_index_for_test(&seed, &path);
-        seed.save(&path).unwrap();
-        drop(seed);
-        let mut prior = ScanIndex::load(&path).unwrap();
-        let live = scratch.join("live");
-        fs::create_dir_all(live.join("sessions")).unwrap();
-        for (name, session) in [("match", original), ("other", unrelated)] {
-            let body = member(session, name, 100, 100)
+fn damaged_record_keeps_owner_or_wildcard_and_ack_across_partial_save_and_readd() {
+    for compressed in [false, true] {
+        for opaque in [false, true] {
+            let base = crate::test_scratch::ScratchDir::canonical("stopped-raw-owner");
+            let old = base.join("old");
+            let key = local_index_key(&write(
+                &old,
+                "previous",
+                member(ORIGINAL, "previous", 300, 300),
+                false,
+            ));
+            live_pair(&base, compressed);
+            let id = stop(&base);
+            let mut seed = ScanIndex::default();
+            let owner = if opaque {
+                "invalid".to_string()
+            } else {
+                codex_protected_owner(ORIGINAL)
+            };
+            let raw = json!({"size_bytes":[],"codex_protected_owner":owner}).to_string();
+            attach_raw_for_test(&mut seed, "files", &key, &raw);
+            let ack = "a".repeat(64);
+            seed.accepted_snapshot_fingerprints.insert(ack.clone());
+            let path = base.join("codex-index.json");
+            let prior = restart(&seed, &path);
+            let partial = held_page(&base, &prior, opaque);
+            let restarted = restart(&partial, &path);
+            let check = |index: &ScanIndex| {
+                assert!(index.decode_holds_file(&key));
+                assert_eq!(
+                    raw_slot(&serde_json::to_vec(index).unwrap(), "files", &key),
+                    raw
+                );
+                assert_eq!(index.accepted_snapshot_fingerprints.len(), 1);
+                assert!(index.accepted_snapshot_fingerprints.contains(&ack));
+            };
+            check(&restarted);
+            let (after, retry) = page(&base, restarted, LATER);
+            assert!(retry
+                .snapshots
                 .iter()
-                .map(|r| r.to_string() + "\n")
-                .collect::<String>();
-            fs::write(live.join(format!("sessions/{name}.jsonl")), body).unwrap();
+                .all(|s| !opaque && s.source_session_id == UNRELATED));
+            check(&after);
+            readd(&base, &id);
+            let (again, scan) = page(&base, after, "2026-10-08T23:00:00Z");
+            assert!(scan
+                .snapshots
+                .iter()
+                .all(|s| !opaque && s.source_session_id == UNRELATED));
+            check(&restart(&again, &path));
         }
-        let scope = Scope::capture(&scratch, &scratch, source).unwrap();
-        prior.admit_folders(source, &scope, &mut vec![live.join("sessions")]);
-        assert!(prior.parked(&key));
-        let (mut next, mut result) = scan(&live, prior, 3);
-        finalize_scan_after_policy(source, &mut result, &mut next);
-        result.finish_codex_capture_boundary(&mut next);
-        assert!(next.decode_holds_file(&key));
-        assert_eq!(result.snapshots.len(), usize::from(!opaque));
-        assert!(result
+    }
+}
+
+#[test]
+fn typed_history_recovers_through_matching_inventory_only() {
+    for compressed in [false, true] {
+        let base = crate::test_scratch::ScratchDir::canonical("stopped-typed-owner");
+        let old = base.join("old");
+        write(&old, "a", member(ORIGINAL, "r-a", 100, 100), false);
+        write(&old, "b", member(ORIGINAL, "r-b", 200, 300), false);
+        let (mut working, mut initial) = scan(&old, ScanIndex::default(), 3);
+        finalize_scan_after_policy(SOURCE, &mut initial, &mut working);
+        initial.finish_codex_capture_boundary(&mut working);
+        assert_eq!(initial.snapshots.len(), 1);
+        assert_eq!(initial.snapshots[0].input_tokens, 300);
+        let ack = initial.snapshots[0].snapshot_fingerprint.clone();
+        let previous = working.committable_subset(
+            &ScanIndex::default(),
+            &BTreeSet::from([ack.clone()]),
+            &BTreeMap::new(),
+        );
+        let path = base.join("codex-index.json");
+        let prior = restart(&previous, &path);
+        let duplicate = live_pair(&base, compressed);
+        let id = stop(&base);
+        let partial = held_page(&base, &prior, false);
+        let restarted = restart(&partial, &path);
+        assert_eq!(restarted.accepted_snapshot_fingerprints.len(), 1);
+        assert!(restarted.accepted_snapshot_fingerprints.contains(&ack));
+        for (key, entry) in &prior.files {
+            assert_eq!(
+                serde_json::to_value(&restarted.files[key]).unwrap(),
+                serde_json::to_value(entry).unwrap()
+            );
+        }
+        // The smaller live copy departs. Only the original home now
+        // supplies this owner's members, with one new increment.
+        fs::remove_file(duplicate).unwrap();
+        write(&old, "c", member(ORIGINAL, "r-c", 100, 400), false);
+        readd(&base, &id);
+        let (_, caught_up) = page(&base, restarted, LATER);
+        let offered: Vec<_> = caught_up
             .snapshots
             .iter()
-            .all(|s| s.source_session_id == unrelated));
-        assert_eq!(
-            result.ownership_incomplete_file_count,
-            if opaque { 2 } else { 1 }
-        );
+            .filter(|s| s.source_session_id == ORIGINAL)
+            .map(|s| s.input_tokens)
+            .collect();
+        assert_eq!(offered, [400]);
     }
 }

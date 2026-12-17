@@ -1123,16 +1123,18 @@ pub(crate) fn native_join_fixture_root(priority: bool) -> PathBuf {
     }
     root
 }
-pub(crate) fn scan(
-    root: &Path,
-    index: ScanIndex,
-    limit: usize,
+pub(crate) fn scan(root: &Path, index: ScanIndex, limit: usize) -> (ScanIndex, SourceScanResult) {
+    scan_roots_at(&[root.join("sessions")], index, limit, "2026-10-06T23:00:00Z")
+}
+
+fn scan_roots_at(
+    roots: &[PathBuf], index: ScanIndex, limit: usize, at: &str,
 ) -> (ScanIndex, SourceScanResult) {
     let mut owned = OwnedSourceScan::new(
         SnapshotSource::Codex,
-        &[root.join("sessions")],
+        roots,
         index,
-        "2026-10-06T23:00:00Z",
+        at,
         7,
         limit,
         None,
@@ -3497,4 +3499,4 @@ fn missing_owner_or_native_fields_are_not_accepted() {
 
 #[cfg(unix)]
 mod fresh_probe;
-mod stopped;
+pub(in crate::snapshots) mod stopped;

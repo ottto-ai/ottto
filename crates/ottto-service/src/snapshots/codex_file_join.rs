@@ -161,6 +161,8 @@ impl DirectoryCensus {
             } else if kind.is_file() && transcript_path_admitted(SnapshotSource::Codex, &path) {
                 let key = local_index_key(&path);
                 if !paths.contains(&key) {
+                    #[cfg(test)]
+                    tests::stopped::check_probe(&path);
                     let stat = fs::symlink_metadata(&path)?;
                     anyhow::ensure!(stat.is_file(), DIRECTORY_MEMBERSHIP_CHANGED);
                     appeared.push((path, stat));
@@ -775,6 +777,8 @@ impl HeaderInventory {
         let mut retry_candidate = None;
         let (mut lookups, mut reused_bytes) = (0, None);
         let result = (|| -> Result<HeaderWitness> {
+            #[cfg(test)]
+            tests::stopped::check_probe(&path);
             let stat = fs::symlink_metadata(&path)?;
             anyhow::ensure!(
                 stat.is_file() && !stat.file_type().is_symlink(),
