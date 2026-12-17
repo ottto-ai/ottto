@@ -3,6 +3,7 @@
 
 use super::{
     claude_settings_defaults_from_documents, ClaudeConfigDefaults, ClaudeConfigDefaultsOutcome,
+    ClaudeDefaultsView,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -14,7 +15,7 @@ fn resolve(user: &Value, local: Option<&Value>, managed: Option<&Value>) -> Clau
         ("claude_code.settings_local", local),
         ("claude_code.managed_settings", managed),
     ];
-    match claude_settings_defaults_from_documents(&documents) {
+    match claude_settings_defaults_from_documents(&documents, ClaudeDefaultsView::Runtime) {
         ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
         ClaudeConfigDefaultsOutcome::Unreadable => panic!("the user file was given"),
     }

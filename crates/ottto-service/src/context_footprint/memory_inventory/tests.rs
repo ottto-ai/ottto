@@ -20,9 +20,9 @@ const NAMES_OFF_FIXTURE: &str = include_str!(
 );
 /// The receiver's fixtures, byte for byte; it pins the same digests.
 const NAMES_ON_FIXTURE_SHA256: &str =
-    "a827fab49d69f2c87d7aa87fffa8136dd7c8f17ca088a91279aeefce0fdfb987";
+    "63c4393ad5a6622fdf885452d25a49bd234361a0d2b4c47623fb8176a80e53c1";
 const NAMES_OFF_FIXTURE_SHA256: &str =
-    "cbb7f9bbc6dc7e4ac7a357b5e8456de1026322d78d22dbc64c72a91196027716";
+    "163e4ba5b5f13d2c3400362e9d21175034afdddbc7f82b7007247995b5334602";
 /// The receiver's shared text-rule cases, byte for byte; it pins the same
 /// digest.
 const PLAIN_TEXT_CASES: &str =
@@ -39,6 +39,7 @@ fn sha256_text(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+/// The settings hint is on. Both scanned roots have a project folder.
 fn fixture_body(names_on: bool) -> Inventory {
     let repository = "3f1e2d4c5b6a79880716253443526170819a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
     let path = |path: &str| names_on.then(|| path.to_string());
@@ -97,8 +98,9 @@ fn fixture_body(names_on: bool) -> Inventory {
                     enabled: Some(true),
                     source: Some(AutoMemorySource::Default),
                 },
-                auto_compact: None,
-                last_session_day: None,
+                auto_compact: Some(AutoCompactRow::default()),
+                runtime_defaults: Some(RuntimeDefaultsRow::default()),
+                last_session_day: Some("2026-12-03".to_string()),
             },
             RootRow {
                 root_id: SLOT_A.to_string(),
@@ -109,6 +111,7 @@ fn fixture_body(names_on: bool) -> Inventory {
                 organization_identifier_hash: None,
                 auto_memory: AutoMemory::default(),
                 auto_compact: None,
+                runtime_defaults: None,
                 last_session_day: None,
             },
             RootRow {
@@ -124,8 +127,23 @@ fn fixture_body(names_on: bool) -> Inventory {
                     enabled: Some(false),
                     source: Some(AutoMemorySource::UserSettings),
                 },
-                auto_compact: None,
-                last_session_day: None,
+                auto_compact: Some(AutoCompactRow {
+                    window_tokens: Some(400_000),
+                    source: Some("claude_code.settings.autoCompactWindow".to_string()),
+                    ..Default::default()
+                }),
+                runtime_defaults: Some(RuntimeDefaultsRow {
+                    model: Some("claude-sonnet-4-6".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    reasoning_effort_by_model: BTreeMap::from([(
+                        "claude-sonnet-4-6".to_string(),
+                        "high".to_string(),
+                    )]),
+                    fast_mode_enabled: Some(false),
+                    idle_compaction_enabled: None,
+                    precompute_compaction_enabled: Some(true),
+                }),
+                last_session_day: Some("2026-12-02".to_string()),
             },
         ],
         stores: vec![StoreRow {
@@ -1980,10 +1998,16 @@ fn a_scanned_tree_matches_the_contract_shape() {
     symlink(&outside, escaped.join("projects").join("-x").join("memory")).unwrap();
     let specs = [
         spec("default", RootKind::Default, &tree.default_root()),
-        spec(SLOT_B, RootKind::CustomEnv, &slot),
         spec(SLOT_A, RootKind::OtttoSlot, &escaped),
+        spec(SLOT_B, RootKind::CustomEnv, &slot),
     ];
-    let body = body_of(&tree, &specs, true);
+    let settings = json!({
+        "model": "claude-sonnet-4-6",
+        "modelSettings": {"claude-sonnet-4-6": {"effortLevel": "high"}},
+        "autoCompactWindow": 400000, "fastMode": false, "precomputeCompactionEnabled": true,
+    });
+    fs::write(slot.join("settings.json"), settings.to_string()).unwrap();
+    let body = auto_compact::inventory(&tree, &specs, true);
     assert_eq!(body.stores.len(), 1);
     let store = &body.stores[0];
     assert_eq!(
@@ -2013,6 +2037,14 @@ fn a_scanned_tree_matches_the_contract_shape() {
         keys(&scanned["config_roots"][0]),
         keys(&fixture["config_roots"][0])
     );
+    for index in 0..specs.len() {
+        for field in ["auto_compact", "runtime_defaults"] {
+            assert_eq!(
+                scanned["config_roots"][index].get(field),
+                fixture["config_roots"][index].get(field),
+            );
+        }
+    }
     let mut store_keys = keys(&scanned["stores"][0]);
     store_keys.push("repository".to_string());
     store_keys.sort();
