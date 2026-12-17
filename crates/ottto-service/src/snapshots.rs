@@ -1164,8 +1164,8 @@ pub use scan::lines::parser::{
     parse_claude_code_jsonl_file, parse_codex_jsonl_file, parse_pi_jsonl_file,
 };
 use scan::lines::parser::{
-    FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines, OwnedJsonlParser,
-    ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
+    ClaudeFinish, FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines,
+    OpenFacts, OwnedJsonlParser, ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
 };
 
 pub(crate) use scan::lines::parser::release_line_buffer;
