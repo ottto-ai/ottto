@@ -35,11 +35,8 @@ fn status(
     deadline: Instant,
     result: &mut ResultState,
 ) -> Result<Value, Failure> {
-    let status = call(invocation, deadline, |timeout_ms| {
-        Command::CloudConnectStatus {
-            attempt_id: None,
-            timeout_ms,
-        }
+    let status = call(invocation, deadline, |_| Command::CloudStatus {
+        source: Some("vertex".into()),
     })?;
     result.web_url = web_url(&status);
     if status["agent_connect"]["enabled"] == false {
@@ -199,6 +196,9 @@ pub(super) fn connect(
     deadline: Instant,
     result: &mut ResultState,
 ) -> Result<(), Failure> {
+    // Even a failed preflight must preserve a targeted resume.
+    result.request_id = args.request_id.clone();
+    result.attempt_id = args.attempt.clone();
     progress(invocation, "checking_ottto", json!({}));
     let features = status(invocation, deadline, result)?;
     let human = invocation.output_mode == OutputMode::Human;
@@ -217,7 +217,6 @@ pub(super) fn connect(
                 "fix_flags",
             )
         })?;
-        result.attempt_id = Some(id.clone());
         if let Expect::Gcp { target, .. } = &expect {
             result.target = Some(summary(target)?);
         }
@@ -348,7 +347,7 @@ pub(super) fn connect(
             }
             println!("Next, approve saving with Touch ID.");
         }
-        let _lock = runner.lock(&code)?;
+        let lock = runner.lock(&code)?;
         capable(&status(invocation, deadline, result)?)?;
         let current = call(invocation, deadline, |timeout_ms| {
             Command::CloudConnectStatus {
@@ -356,10 +355,14 @@ pub(super) fn connect(
                 timeout_ms,
             }
         })?;
-        if current["source"] != "vertex"
-            || current["state"] != attempt["state"]
+        if current["source"] != "vertex" {
+            return Err(invalid_server());
+        }
+        if current["state"] != attempt["state"]
             || current["input_revision"] != revision
+            || terminal(&current)
         {
+            drop(lock);
             return poll(invocation, deadline, result, current, &id, &expect);
         }
         if remaining(deadline)? < Duration::from_secs(300) {
@@ -522,6 +525,68 @@ mod tests {
         .is_ok());
     }
 
+    /// [behaviour] The app must offer Touch ID and the server must pin the shipped bytes.
+    #[test]
+    fn preflight_and_resume() {
+        let mut features = json!({"agent_connect":{"approval_methods":["browser"]},"approval_kinds":["gcp_billing_export"]});
+        assert_eq!(capable(&features).unwrap_err().next_action, "set_up_on_mac");
+        features["agent_connect"]["approval_methods"] = json!(["mac"]);
+        assert!(capable(&features).is_ok());
+        features["approval_kinds"] = json!([]);
+        assert!(capable(&features).is_err());
+
+        let target = GcpTarget {
+            export_table: "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC".into(),
+            location: "EU".into(),
+            metrics_projects: vec!["my-test".into(), "second".into()],
+        };
+        let code = "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz";
+        let attempt = json!({"gcp":{"script":{"version":GCP_SCRIPT_PIN.0,"sha256":GCP_SCRIPT_PIN.1},"setup_code":code}});
+        assert_eq!(checked_code(&attempt, &target).unwrap(), code);
+        for field in ["version", "sha256"] {
+            let mut bad = attempt.clone();
+            bad["gcp"]["script"][field] = json!("other");
+            assert_eq!(
+                checked_code(&bad, &target).unwrap_err().next_action,
+                "use_web"
+            );
+        }
+        let parse = |argv: Vec<String>| {
+            let crate::Command::Cloud(cloud) = crate::Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!()
+            };
+            let crate::CloudCommand::Connect(args) = cloud.command else {
+                panic!()
+            };
+            args
+        };
+        let mut args = parse(
+            ["ottto", "cloud", "connect", "--source", "vertex"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        args.0.table = Some(target.export_table.clone());
+        args.0.metrics_project = target.metrics_projects.clone();
+        args.0.setup_code = Some(code.into());
+        args.0.location = Some(target.location.clone());
+        let argv = super::super::resume(
+            &args,
+            OutputMode::Json,
+            &timed_out(),
+            Some("retry"),
+            Some("44444444-4444-4444-8444-444444444444"),
+        );
+        assert_eq!(
+            resume_expect(&parse(argv)),
+            Some(Expect::Gcp {
+                target,
+                setup_code: code.into()
+            })
+        );
+    }
+
     /// [behaviour] Expiry can race a save. Only a matching cancel reply offers undo.
     #[test]
     fn settlement() {
@@ -553,10 +618,13 @@ mod tests {
     /// [behaviour] Old services fail the preflight before any Google work.
     #[test]
     fn old_service() {
-        let command = Command::CloudConnectStatus {
-            attempt_id: None,
-            timeout_ms: 1,
+        let command = Command::CloudStatus {
+            source: Some("vertex".into()),
         };
+        assert_eq!(
+            ottto_protocol::expected_local_control_protocol_version(&command),
+            30
+        );
         let message =
             ottto_protocol::validate_local_control_protocol_version(29, &command).unwrap_err();
         let error = super::super::daemon_failure(ottto_protocol::CliError {

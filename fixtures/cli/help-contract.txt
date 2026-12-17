@@ -279,9 +279,9 @@ Options:
       --attempt <ID>     Cloud setup attempt UUID
       --json             Print one final JSON object and no human summary text
       --socket <SOCKET>  Override the ottto-service Unix socket path
-      --undo             Remove an unsaved Vertex setup in Google Cloud
       --token <TOKEN>    Override the local-control token for CLI and agent requests
       --no-autostart     Do not kickstart the standard per-user ottto-service
+      --undo             Remove an unsaved Vertex setup in Google Cloud
       --watch            Emit NDJSON progress events and a final event; requires --json
   -h, --help             Print help
 ### ottto sessions --help

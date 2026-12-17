@@ -144,9 +144,8 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
                     argv.push(args.attempt);
-                    if args.undo {
-                        argv.push("--undo".into());
-                    }
+                    // An unsuccessful cancel cannot authorize deletion. Retry settlement
+                    // only, even if the original command requested undo.
                     add_profile_flag(&mut argv, args.profile.as_deref());
                     add_output_flags(&mut argv, invocation.output_mode);
                     result.finish(&invocation, Some(error), Some(argv), None, None)
@@ -1037,6 +1036,14 @@ fn resume_after(
     error: &mut Failure,
     result: &ResultState,
 ) -> Option<Vec<String>> {
+    if args.source.slug() == "vertex"
+        && (error.next_action == "use_web"
+            || (result.attempt_id.is_some()
+                && args.setup_code.is_none()
+                && error.next_action != "restart"))
+    {
+        return None;
+    }
     let request_id = result
         .request_id
         .as_deref()

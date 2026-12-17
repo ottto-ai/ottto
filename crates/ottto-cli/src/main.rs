@@ -235,7 +235,10 @@ impl clap::FromArgMatches for CloudConnectArgs {
             }
         };
         if conflict {
-            return Err(clap::Error::raw(clap::error::ErrorKind::ArgumentConflict,"Use --profile and --metrics with bedrock and --table and --metrics-project with vertex."));
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "Use --profile and --metrics with bedrock and --table and --metrics-project with vertex.",
+            ));
         }
         args.metrics_project.sort();
         args.metrics_project.dedup();
@@ -2451,8 +2454,8 @@ fn local_command(command: Command) -> LocalControlCommand {
                 timeout_ms: 30_000,
             },
             // Connect starts with the feature check; `cloud_connect::run` builds the rest.
-            CloudCommand::Connect(_) => LocalControlCommand::CloudStatus {
-                source: Some("bedrock".to_string()),
+            CloudCommand::Connect(args) => LocalControlCommand::CloudStatus {
+                source: Some(args.source.slug().to_string()),
             },
             CloudCommand::Cancel(args) => LocalControlCommand::CloudConnectCancel {
                 attempt_id: args.attempt,

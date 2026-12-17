@@ -1409,10 +1409,6 @@ fn handle_command_with_work(
             agent_provider_impact(daemon, &authorization, query)
         }
         LocalControlCommand::CloudStatus { source } => cloud_status(daemon, &authorization, source),
-        // Use the versioned command for Vertex preflight, before any local discovery.
-        LocalControlCommand::CloudConnectStatus {
-            attempt_id: None, ..
-        } => cloud_status(daemon, &authorization, Some("vertex".into())),
         command @ (LocalControlCommand::CloudConnectStatus { .. }
         | LocalControlCommand::CloudConnectEnsure { .. }
         | LocalControlCommand::CloudConnectSubmit { .. }
