@@ -15,6 +15,7 @@
 //! lifecycle generation ([`LIFECYCLE`]).
 
 mod scan;
+pub(crate) use scan::checked_home_label;
 mod scheduled_tasks;
 #[cfg(test)]
 mod tests;
@@ -383,6 +384,7 @@ fn pass_steps(
         managed_settings,
         names_on,
         pass.hint.agent_memory_inventory_auto_compact,
+        pass.hint.agent_memory_inventory_folders,
     );
     let scan_ms = started.elapsed().as_millis();
     // Each admitted folder's own config file; none for a skipped folder.
@@ -682,7 +684,7 @@ fn owner_pair(config: &Path) -> Option<OwnerPair> {
     ))
 }
 
-fn sha256_hex_shape(value: &str) -> bool {
+pub(crate) fn sha256_hex_shape(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -860,6 +862,7 @@ fn build_body(
             auto_compact: root.auto_compact.take(),
             runtime_defaults: root.runtime_defaults.take(),
             last_session_day: root.last_session_day.take(),
+            facts: Default::default(),
         })
         .collect();
     let skipped: Vec<Skipped> = specs
@@ -932,6 +935,21 @@ fn build_body(
             })
         },
     )?;
+    // Optional facts never displace a note or prevent the ordinary body.
+    if scan
+        .roots
+        .iter()
+        .any(|root| root.facts != wire::FolderFacts::default())
+    {
+        for (row, root) in body.config_roots.iter_mut().zip(scan.roots) {
+            row.facts = root.facts;
+        }
+        if !wire::encoded_len(&body).is_ok_and(|size| size <= BODY_BUDGET_BYTES) {
+            for row in &mut body.config_roots {
+                row.facts = Default::default();
+            }
+        }
+    }
     Ok(body)
 }
 
