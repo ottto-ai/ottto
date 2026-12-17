@@ -67,7 +67,15 @@ fn page(base: &Path, mut prior: ScanIndex, at: &str) -> (ScanIndex, SourceScanRe
     let mut roots = vec![base.join("live/sessions")];
     let scope = Scope::capture(base, base, SOURCE).unwrap();
     prior.admit_folders(SOURCE, &scope, &mut roots);
-    let (mut next, mut result) = scan_roots_at(&roots, prior, 5, at);
+    // Archive recognition and decoding require a funded scan, even for a
+    // single small file. Hold the same decoder lock as the archive oracle.
+    let _decoder = sampled_scan::transition_fixture::codex_decoder_test_lock();
+    let owned = OwnedSourceScan::new(SOURCE, &roots, prior, at, 7, 5, None, &[], false)
+        .with_sampled_acquisition(
+            Arc::new(sampled_scan::SharedCache::default()),
+            crate::transcript_acquisition::Scope("stopped-owner".into()),
+        );
+    let (mut next, mut result) = finish_scan(owned);
     finalize_scan_after_policy(SOURCE, &mut result, &mut next);
     result.finish_codex_capture_boundary(&mut next);
     (next, result)
@@ -191,22 +199,25 @@ fn typed_history_recovers_through_matching_inventory_only() {
         let (mut working, mut initial) = scan(&old, ScanIndex::default(), 3);
         finalize_scan_after_policy(SOURCE, &mut initial, &mut working);
         initial.finish_codex_capture_boundary(&mut working);
-        assert_eq!(initial.snapshots.len(), 1);
-        assert_eq!(initial.snapshots[0].input_tokens, 300);
-        let ack = initial.snapshots[0].snapshot_fingerprint.clone();
-        let previous = working.committable_subset(
-            &ScanIndex::default(),
-            &BTreeSet::from([ack.clone()]),
-            &BTreeMap::new(),
-        );
+        assert_eq!(initial.snapshots.len(), 2, "one alias per group member");
+        assert!(initial
+            .snapshots
+            .iter()
+            .all(|item| item.input_tokens == 300));
+        let accepted: BTreeSet<_> = initial
+            .snapshots
+            .iter()
+            .map(|item| item.snapshot_fingerprint.clone())
+            .collect();
+        let previous =
+            working.committable_subset(&ScanIndex::default(), &accepted, &BTreeMap::new());
         let path = base.join("codex-index.json");
         let prior = restart(&previous, &path);
         let duplicate = live_pair(&base, compressed);
         let id = stop(&base);
         let partial = held_page(&base, &prior, false);
         let restarted = restart(&partial, &path);
-        assert_eq!(restarted.accepted_snapshot_fingerprints.len(), 1);
-        assert!(restarted.accepted_snapshot_fingerprints.contains(&ack));
+        assert_eq!(&*restarted.accepted_snapshot_fingerprints, &accepted);
         for (key, entry) in &prior.files {
             assert_eq!(
                 serde_json::to_value(&restarted.files[key]).unwrap(),
@@ -216,7 +227,9 @@ fn typed_history_recovers_through_matching_inventory_only() {
         // The smaller live copy departs. Only the original home now
         // supplies this owner's members, with one new increment.
         fs::remove_file(duplicate).unwrap();
-        write(&old, "c", member(ORIGINAL, "r-c", 100, 400), false);
+        let mut grown = member(ORIGINAL, "r-b", 200, 300);
+        grown.extend(member(ORIGINAL, "r-c", 100, 400).into_iter().skip(1));
+        write(&old, "b", grown, false);
         readd(&base, &id);
         let (_, caught_up) = page(&base, restarted, LATER);
         let offered: Vec<_> = caught_up
@@ -225,6 +238,6 @@ fn typed_history_recovers_through_matching_inventory_only() {
             .filter(|s| s.source_session_id == ORIGINAL)
             .map(|s| s.input_tokens)
             .collect();
-        assert_eq!(offered, [400]);
+        assert_eq!(offered, [400, 400], "same recovered total on both aliases");
     }
 }

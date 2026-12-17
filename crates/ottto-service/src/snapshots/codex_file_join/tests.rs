@@ -1123,24 +1123,26 @@ pub(crate) fn native_join_fixture_root(priority: bool) -> PathBuf {
     }
     root
 }
-pub(crate) fn scan(root: &Path, index: ScanIndex, limit: usize) -> (ScanIndex, SourceScanResult) {
-    scan_roots_at(&[root.join("sessions")], index, limit, "2026-10-06T23:00:00Z")
-}
-
-fn scan_roots_at(
-    roots: &[PathBuf], index: ScanIndex, limit: usize, at: &str,
+pub(crate) fn scan(
+    root: &Path,
+    index: ScanIndex,
+    limit: usize,
 ) -> (ScanIndex, SourceScanResult) {
-    let mut owned = OwnedSourceScan::new(
+    let owned = OwnedSourceScan::new(
         SnapshotSource::Codex,
-        roots,
+        &[root.join("sessions")],
         index,
-        at,
+        "2026-10-06T23:00:00Z",
         7,
         limit,
         None,
         &[],
         false,
     );
+    finish_scan(owned)
+}
+
+fn finish_scan(mut owned: OwnedSourceScan) -> (ScanIndex, SourceScanResult) {
     // A reader step is one line; one fixture member holds ~1,030 lines.
     for _ in 0..10_000 {
         match owned.step(None) {
