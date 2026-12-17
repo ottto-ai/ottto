@@ -155,7 +155,7 @@ fn fable_context_buckets_survive_restart_and_growth() {
     assert_eq!(bytes, len(&path) - sealed);
     money_oracle::assert_equivalent(&full(&route, &path), &warm);
     let body = warm.snapshots.values().next().unwrap();
-    let rows = body["usage_buckets"][0]["model_usage"].as_array().unwrap();
+    let rows = body["model_usage"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for (bucket, input) in [("short", 10), ("long", 11)] {
         let row = rows
