@@ -157,7 +157,7 @@ impl OwnedSourceScan {
     pub(crate) fn with_conductor(mut self, home: &Path, hint: &ActivityHintResponse) -> Self {
         if let Some(context) = &mut self.sampling {
             context.conductor_root = (!self.walk_idle
-                && self.source != SnapshotSource::Pi
+                && self.source.supports_conductor()
                 && hint.session_attribution_enabled
                 && hint.host_dispatch_supported)
                 .then(|| Arc::new(home.join("conductor/workspaces")));

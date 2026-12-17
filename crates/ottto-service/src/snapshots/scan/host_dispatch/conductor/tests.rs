@@ -107,12 +107,16 @@ fn pair(kind: &str, id: &str, agent: &str, text: &str) -> (Value, Value) {
 
 fn deliver(cache: &Arc<SharedCache>, (request, result): (Value, Value)) {
     for row in [request, result] {
-        let _page = page(cache);
-        let mut read = 0;
-        let mut acc = native(ClaudeCode);
-        reading(&mut read, || apply_claude_code_line(&row, &mut acc));
-        validated(read, &acc);
+        deliver_row(cache, row);
     }
+}
+
+fn deliver_row(cache: &Arc<SharedCache>, row: Value) {
+    let _page = page(cache);
+    let mut read = 0;
+    let mut acc = native(ClaudeCode);
+    reading(&mut read, || apply_claude_code_line(&row, &mut acc));
+    validated(read, &acc);
 }
 
 /// [behaviour] Only a successful owned result binds. An earlier child or
@@ -242,6 +246,15 @@ fn codex_requires_all_legs_on_the_opening() {
 }
 
 fn codex_target(id: &str, opening: &str, at: &str) -> SnapshotAccumulator {
+    codex_target_with_followup(id, opening, "follow", at)
+}
+
+fn codex_target_with_followup(
+    id: &str,
+    opening: &str,
+    followup: &str,
+    at: &str,
+) -> SnapshotAccumulator {
     let mut acc = rollout(
         id,
         "codex_sdk_ts",
@@ -251,7 +264,7 @@ fn codex_target(id: &str, opening: &str, at: &str) -> SnapshotAccumulator {
     );
     let mut read = 0;
     reading(&mut read, || {
-        for text in [opening, "follow"] {
+        for text in [opening, followup] {
             apply_codex_line(
                 &json!({"type":"response_item","timestamp":at,"payload":{"role":"user","type":"message",
             "internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]},
@@ -398,22 +411,31 @@ fn only_revalidated_reads_can_supply_sender_evidence() {
 
 /// [behaviour] An expired competitor cannot turn a tie into a positive.
 #[test]
-fn ambiguity_survives_eviction_on_either_side() {
+fn ambiguity_survives_expiry_on_either_side() {
     let cache = Arc::default();
     let _page = page(&cache);
     deliver(&cache, pair("CreateSession", "one", "codex", "start"));
+    codex_target("00000000-0000-4000-8000-00000000000b", "unrelated", AFTER);
     deliver(&cache, pair("CreateSession", "two", "codex", "start"));
     deliver(
         &cache,
         pair("SendSessionMessage", "send", "codex", "follow"),
     );
     let acc = codex_target(CHILD, "context start", AFTER);
-    codex_target("00000000-0000-4000-8000-00000000000b", "unrelated", AFTER);
     {
         let mut guard = cache.conductor.lock().unwrap();
         let links = guard.as_mut().unwrap();
-        links.calls.pop_front();
-        links.items.pop_back();
+        let later = Instant::now() + TTL;
+        for call in links.calls.iter_mut().skip(1) {
+            call.seen = later;
+        }
+        for item in links.items.iter_mut().skip(2) {
+            item.seen = later;
+        }
+        links.expire(later);
+        assert_eq!((links.calls.len(), links.items.len()), (2, 2));
+        assert!(links.items[0].matches(&links.calls[0], &links.suffixes));
+        assert!(links.items[1].matches(&links.calls[1], &links.suffixes));
     }
     assert_eq!(
         json!(codex_member(&acc)),
@@ -421,64 +443,147 @@ fn ambiguity_survives_eviction_on_either_side() {
     );
 }
 
-/// [behaviour] History length does not grow retained message storage.
+/// [regress] Even the earliest pending requests, their successful results
+/// and the first targets remain eligible throughout a burst.
 #[test]
-fn bounded_cache_is_charged_once() {
+fn all_pending_calls_inside_the_ttl_can_match() {
+    let cache = Arc::default();
+    let _page = page(&cache);
+    let mut results = Vec::new();
+    let mut sessions = Vec::new();
+    for i in 0..70 {
+        let id = format!("00000000-0000-4000-8000-{i:012x}");
+        let text = format!("start-{i:03}");
+        let (request, result) = pair("CreateSession", &format!("codex-{i}"), "codex", &text);
+        deliver_row(&cache, request);
+        results.push(result);
+        let (mut request, mut result) =
+            pair("CreateSession", &format!("claude-{i}"), "claude", &text);
+        request["message"]["content"][0]["input"]["sessionId"] = json!(id);
+        result["message"]["content"][0]["content"][0]["text"] =
+            json!(json!({"session":{"id":id,"agent":"claude"},"messageError":null}).to_string());
+        deliver_row(&cache, request);
+        results.push(result);
+        sessions.push((id, text));
+    }
+    assert_eq!(
+        cache
+            .conductor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .calls
+            .len(),
+        140
+    );
+    for row in results {
+        deliver_row(&cache, row);
+    }
+    for (id, text) in &sessions {
+        codex_target(id, &format!("context {text}"), AFTER);
+    }
+    for (id, _) in &sessions {
+        for source in [ClaudeCode, Codex] {
+            let member = cache.senders(source, id, Some(AFTER), true);
+            assert_eq!(json!(member)["opening_sender"], "agent");
+        }
+    }
+    cache
+        .conductor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .expire(Instant::now() + TTL);
+    for source in [ClaudeCode, Codex] {
+        let member = cache.senders(source, &sessions[0].0, Some(AFTER), true);
+        assert!(json!(member).get("opening_sender").is_none());
+    }
+}
+
+/// [regress] Full hashes distinguish messages that differ past 16 KiB.
+/// Opening suffixes can start after arbitrary Unicode context in either order.
+#[test]
+fn long_messages_match_without_truncation_in_either_order() {
+    let text = format!("{}終", "a".repeat(16 * 1024));
+    let changed = format!("{}別", "a".repeat(16 * 1024));
+    for reverse in [false, true] {
+        let cache = Arc::default();
+        let _page = page(&cache);
+        let send = || {
+            deliver(&cache, pair("CreateSession", "start", "codex", &text));
+            deliver(&cache, pair("SendSessionMessage", "follow", "codex", &text));
+        };
+        if !reverse {
+            send();
+        }
+        let acc = codex_target_with_followup(CHILD, &format!("前置{text}"), &text, AFTER);
+        let other = codex_target_with_followup(
+            "00000000-0000-4000-8000-00000000000b",
+            &changed,
+            &changed,
+            AFTER,
+        );
+        if reverse {
+            send();
+        }
+        assert_eq!(
+            json!(codex_member(&acc)),
+            json!({"app":"conductor","version":1,"opening_sender":"agent","followup_senders":["agent"]})
+        );
+        assert_eq!(
+            json!(codex_member(&other)),
+            json!({"app":"conductor","version":1})
+        );
+    }
+}
+
+/// [behaviour] Charge live slots exactly once. Expired history leaves no
+/// spare storage and no extra visits over the same active tail.
+#[test]
+fn live_digest_storage_is_charged_once_and_released_on_expiry() {
     use crate::heap_layout_bound::{Counter, HeapLayoutBound};
-    assert!(message(&"a".repeat(TEXT_BYTES + 1)).is_none());
+    use std::mem::{align_of, size_of};
+    assert!(size_of::<Call>() <= 208);
+    assert!(size_of::<Item>() <= 160);
+    assert!(size_of::<Binding>() <= 80);
+    assert_eq!(size_of::<Key>(), 32);
     let measure = |count| {
         let cache = Arc::new(SharedCache::default());
-        let page = Active {
-            cache: cache.clone(),
-            root: Arc::new(ROOT.into()),
-        };
+        let _page = page(&cache);
         let mut before = Counter::new(usize::MAX);
         cache.heap_bound(&mut before).unwrap();
-        page.record(|links, seen| {
-            let text = "a".repeat(TEXT_BYTES);
-            for n in 0..count {
-                let session = key(&[&format!("{n}")]);
-                push(
-                    &mut links.items,
-                    Item {
-                        read: 0,
-                        ambiguous: false,
-                        session,
-                        opening: true,
-                        at: 0,
-                        text: message(&text).unwrap(),
-                        seen,
-                    },
-                );
-                push(
-                    &mut links.calls,
-                    Call {
-                        id: session,
-                        target: session,
-                        opening: true,
-                        at: 0,
-                        text: message(&text),
-                        read: 0,
-                        result: Some((0, Agent::Codex)),
-                        ambiguous: false,
-                        seen,
-                    },
-                );
-                push(
-                    &mut links.claude,
-                    Binding {
-                        session,
-                        opening: true,
-                        at: 0,
-                    },
-                );
-            }
-        });
+        for n in 0..count {
+            deliver(
+                &cache,
+                pair("CreateSession", &format!("pending-{n}"), "codex", "text"),
+            );
+        }
+        deliver(&cache, pair("CreateSession", "binding", "claude", "text"));
+        codex_target(CHILD, "context text", AFTER);
         let mut after = Counter::new(usize::MAX);
         cache.heap_bound(&mut after).unwrap();
-        after.bytes - before.bytes
+        {
+            let mut guard = cache.conductor.lock().unwrap();
+            let links = guard.as_mut().unwrap();
+            assert_eq!(links.suffixes.keys.len(), "context text".len() - 1);
+            assert_eq!(
+                after.bytes - before.bytes,
+                size_of::<Links>()
+                    + align_of::<Links>()
+                    + links.calls.capacity() * size_of::<Call>()
+                    + links.items.capacity() * size_of::<Item>()
+                    + links.claude.capacity() * size_of::<Binding>()
+                    + links.suffixes.keys.capacity() * size_of::<Key>()
+            );
+            links.expire(Instant::now() + TTL);
+        }
+        deliver(&cache, pair("CreateSession", "tail", "codex", "text"));
+        codex_target(CHILD, "context text", AFTER);
+        let mut tail = Counter::new(usize::MAX);
+        cache.heap_bound(&mut tail).unwrap();
+        (after.visits_for_test(), tail.bytes, tail.visits_for_test())
     };
-    let retained = measure(LIMIT);
-    assert!((2 * LIMIT * TEXT_BYTES..=2 * LIMIT * TEXT_BYTES + 32768).contains(&retained));
-    assert_eq!(retained, measure(8 * LIMIT));
+    assert_eq!(measure(65), measure(512));
 }

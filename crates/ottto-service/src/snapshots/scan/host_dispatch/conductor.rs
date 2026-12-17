@@ -12,20 +12,35 @@ use crate::snapshots::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
 
-const LIMIT: usize = 64;
-const TEXT_BYTES: usize = 16 * 1024;
 const TTL: Duration = Duration::from_secs(600);
 const WINDOW_NS: i128 = 60_000_000_000;
+
+impl SnapshotSource {
+    pub(super) fn supports_conductor(self) -> bool {
+        match self {
+            Self::ClaudeCode | Self::Codex => true,
+            Self::Pi => false,
+        }
+    }
+
+    fn uses_conductor_prompt(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+}
 
 fn conductor_app(
     source: SnapshotSource,
@@ -119,8 +134,9 @@ pub(in crate::snapshots) fn validated(ticket: u64, acc: &SnapshotAccumulator) {
         active(|page| {
             let mut slot = page.cache.conductor.lock().ok()?;
             let links = slot.as_mut()?;
-            links.expire(Instant::now());
-            links.accept(ticket);
+            let now = Instant::now();
+            links.expire(now);
+            links.accept(ticket, now);
             Some(())
         });
     }
@@ -182,7 +198,7 @@ pub(in crate::snapshots) fn dispatch(
     fresh: bool,
 ) -> Option<HostDispatch> {
     active(|page| {
-        if source != SnapshotSource::Codex || !page.marked(source, origin, start) {
+        if !source.uses_conductor_prompt() || !page.marked(source, origin, start) {
             return None;
         }
         Some(page.cache.senders(source, id, at, fresh))
@@ -196,39 +212,106 @@ fn key(parts: &[&str]) -> Key {
     Key(sha256_digest(parts).into())
 }
 
-// Pending calls and proved Codex sends share one text allowance. Claude
-// bindings need only the target and the time, never the message.
+// Feed the opening in reverse character order. Every prefix of this stream
+// is an exact suffix of the original, even across multibyte boundaries. A
+// process-local random salt keeps even short suffix keys process-specific.
+#[derive(Clone, Copy)]
+struct Message {
+    digest: Key,
+    count: usize,
+}
+
+fn message(text: &str, opening: bool, mut suffixes: Option<&mut Vec<Key>>) -> Option<Message> {
+    if text.is_empty() {
+        return None;
+    }
+    static SALT: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    let salt = SALT
+        .get_or_init(|| {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).ok()?;
+            Some(bytes)
+        })
+        .as_ref()?;
+    let mut hash = Sha256::new_with_prefix(salt);
+    let mut count = 1;
+    if opening {
+        let mut end = text.len();
+        for (start, _) in text.char_indices().rev() {
+            hash.update(&text.as_bytes()[start..end]);
+            if start != 0 {
+                if let Some(out) = &mut suffixes {
+                    out.push(Key(hash.clone().finalize().into()));
+                }
+                count += 1;
+            }
+            end = start;
+        }
+    } else {
+        hash.update(text.as_bytes());
+    }
+    Some(Message {
+        digest: Key(hash.finalize().into()),
+        count,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Agent {
     Claude,
     Codex,
 }
-crate::heap_layout_bound::no_heap!(true; Agent: Claude | Codex);
+
+// Each pair is considered once, when its second endpoint is validated.
+// A simultaneous tie stays ambiguous even after a competitor expires.
+#[derive(Default)]
+struct Matches {
+    previous: Option<Instant>,
+    ambiguous: bool,
+}
+
+impl Matches {
+    fn note(&mut self, other: Instant, now: Instant) {
+        if let Some(previous) = self.previous.replace(other) {
+            self.ambiguous |= now.saturating_duration_since(previous) < TTL;
+        }
+    }
+}
 
 struct Call {
     id: Key,
     target: Key,
     opening: bool,
     at: i128,
-    text: Option<Box<str>>,
+    message: Option<Message>,
     read: u64,
     result: Option<(u64, Agent)>,
-    ambiguous: bool,
+    matches: Matches,
     seen: Instant,
 }
 struct Item {
     read: u64,
-    ambiguous: bool,
+    matches: Matches,
     session: Key,
     opening: bool,
     at: i128,
-    text: Box<str>,
+    message: Message,
+    start: usize,
     seen: Instant,
 }
 struct Binding {
     session: Key,
     opening: bool,
     at: i128,
+    seen: Instant,
+}
+
+// Proper suffixes of opening items only, in item order. Flat storage keeps
+// heap accounting constant-time and lookup independent of prompt length.
+#[derive(Default)]
+struct Suffixes {
+    first: usize,
+    keys: VecDeque<Key>,
 }
 
 #[derive(Default)]
@@ -236,46 +319,73 @@ pub(in crate::snapshots) struct Links {
     calls: VecDeque<Call>,
     items: VecDeque<Item>,
     claude: VecDeque<Binding>,
+    suffixes: Suffixes,
 }
 
-crate::heap_layout_bound::no_heap!(true; Key, Binding { session, opening, at });
-crate::heap_layout_bound::fields!(Call; text, result; inline id, target, opening, at, read, ambiguous, seen);
-crate::heap_layout_bound::fields!(Item; text; inline session, opening, at, read, ambiguous, seen);
-crate::heap_layout_bound::fields!(Links; calls, items, claude);
-
-fn push<T>(entries: &mut VecDeque<T>, value: T) {
-    if entries.len() == LIMIT {
-        entries.pop_front();
-    }
-    entries.push_back(value);
-}
+crate::heap_layout_bound::no_heap!(true; Key, Message { digest, count }, Agent: Claude | Codex,
+    Matches { previous, ambiguous },
+    Call { id, target, opening, at, message, read, result, matches, seen },
+    Item { read, matches, session, opening, at, message, start, seen },
+    Binding { session, opening, at, seen });
+crate::heap_layout_bound::fields!(Suffixes; keys; inline first);
+crate::heap_layout_bound::fields!(Links; calls, items, claude, suffixes);
 
 impl Item {
-    fn matches(&self, call: &Call) -> bool {
+    fn link(&mut self, call: &mut Call, suffixes: &Suffixes, now: Instant) {
+        if self.matches(call, suffixes) {
+            self.matches.note(call.seen, now);
+            call.matches.note(self.seen, now);
+        }
+    }
+
+    fn matches(&self, call: &Call, suffixes: &Suffixes) -> bool {
         self.read == 0
             && call.result == Some((0, Agent::Codex))
             && self.opening == call.opening
             && (0..=WINDOW_NS).contains(&(self.at - call.at))
-            && call.text.as_deref().is_some_and(|text| {
-                if self.opening {
-                    self.text.ends_with(text)
+            && call.message.is_some_and(|m| {
+                if m.count == self.message.count {
+                    self.message.digest == m.digest
                 } else {
-                    &*self.text == text
+                    self.opening
+                        && m.count < self.message.count
+                        && suffixes.keys.get(self.start - suffixes.first + m.count - 1)
+                            == Some(&m.digest)
                 }
             })
     }
 }
 
+fn release_spare<T>(queue: &mut VecDeque<T>) {
+    if queue.len() < queue.capacity() / 2 || queue.is_empty() {
+        queue.shrink_to_fit();
+    }
+}
+
 impl Links {
     fn expire(&mut self, now: Instant) {
+        let stale = |seen| now.saturating_duration_since(seen) >= TTL;
+        // All insertions take their time under the cache lock. Validation
+        // can publish a binding later, so it carries the validation time.
+        let expired = self.items.partition_point(|i| stale(i.seen));
+        let removed = self
+            .items
+            .drain(..expired)
+            .map(|i| i.message.count - 1)
+            .sum::<usize>();
+        self.suffixes.keys.drain(..removed);
+        self.suffixes.first += removed;
         self.calls
-            .retain(|c| now.saturating_duration_since(c.seen) < TTL);
-        self.items
-            .retain(|i| now.saturating_duration_since(i.seen) < TTL);
+            .drain(..self.calls.partition_point(|c| stale(c.seen)));
+        self.claude
+            .drain(..self.claude.partition_point(|b| stale(b.seen)));
+        release_spare(&mut self.suffixes.keys);
+        release_spare(&mut self.items);
+        release_spare(&mut self.calls);
+        release_spare(&mut self.claude);
     }
 
-    fn accept(&mut self, ticket: u64) {
-        let mut changed = false;
+    fn accept(&mut self, ticket: u64, now: Instant) {
         self.calls.retain_mut(|call| {
             if call.read == ticket {
                 call.read = 0;
@@ -288,51 +398,37 @@ impl Links {
             }
             if agent == Agent::Codex {
                 call.result = Some((0, Agent::Codex));
-                changed = true;
+                for item in &mut self.items {
+                    item.link(call, &self.suffixes, now);
+                }
                 return true;
             }
             self.claude
                 .retain(|b| b.session != call.target || b.opening != call.opening);
-            push(
-                &mut self.claude,
-                Binding {
-                    session: call.target,
-                    opening: call.opening,
-                    at: call.at,
-                },
-            );
+            self.claude.push_back(Binding {
+                session: call.target,
+                opening: call.opening,
+                at: call.at,
+                seen: now,
+            });
             false
         });
         for item in &mut self.items {
             if item.read == ticket {
                 item.read = 0;
-                changed = true;
-            }
-        }
-        // Remember ambiguity on the opposite endpoint before either side
-        // expires. Eviction must never turn an observed tie into evidence.
-        if changed {
-            for call in &mut self.calls {
-                call.ambiguous |= self
-                    .items
-                    .iter()
-                    .filter(|i| i.matches(call))
-                    .nth(1)
-                    .is_some();
-            }
-            for item in &mut self.items {
-                item.ambiguous |= self
-                    .calls
-                    .iter()
-                    .filter(|c| item.matches(c))
-                    .nth(1)
-                    .is_some();
+                for call in &mut self.calls {
+                    item.link(call, &self.suffixes, now);
+                }
             }
         }
     }
 
     fn unique(&self, item: &Item) -> bool {
-        !item.ambiguous && self.calls.iter().any(|c| !c.ambiguous && item.matches(c))
+        !item.matches.ambiguous
+            && self
+                .calls
+                .iter()
+                .any(|c| !c.matches.ambiguous && item.matches(c, &self.suffixes))
     }
 }
 
@@ -342,7 +438,7 @@ impl SharedCache {
         source: SnapshotSource,
         hint: &ActivityHintResponse,
     ) {
-        if source == SnapshotSource::Pi {
+        if !source.supports_conductor() {
             return;
         }
         let enabled = hint.session_attribution_enabled && hint.host_dispatch_supported;
@@ -431,10 +527,6 @@ impl SharedCache {
     }
 }
 
-fn message(text: &str) -> Option<Box<str>> {
-    (!text.is_empty() && text.len() <= TEXT_BYTES).then(|| text.into())
-}
-
 fn tool_key(acc: &SnapshotAccumulator, tool: &Value) -> Option<Key> {
     let id = tool.as_str().filter(|s| !s.is_empty())?;
     let owner = acc.source_session_id.as_deref()?;
@@ -460,26 +552,26 @@ pub(in crate::snapshots) fn call(
             return None;
         }
         let at = rfc3339_unix_nanos(timestamp?)?;
+        let message = input["message"]
+            .as_str()
+            .and_then(|text| message(text, opening, None));
         page.record(|links, seen| {
             let read = ticket();
             links
                 .calls
                 .retain(|c| c.id != id || c.read == 0 || c.read == read);
             if !links.calls.iter().any(|c| c.id == id) {
-                push(
-                    &mut links.calls,
-                    Call {
-                        id,
-                        target: key(&[target]),
-                        opening,
-                        at,
-                        text: input["message"].as_str().and_then(message),
-                        read,
-                        result: None,
-                        ambiguous: false,
-                        seen,
-                    },
-                );
+                links.calls.push_back(Call {
+                    id,
+                    target: key(&[target]),
+                    opening,
+                    at,
+                    message,
+                    read,
+                    result: None,
+                    matches: Matches::default(),
+                    seen,
+                });
             }
         });
         Some(())
@@ -513,8 +605,8 @@ fn proof(block: &Value) -> Option<ResultBody<'_>> {
     if part["type"] != "text" {
         return None;
     }
-    let text = part["text"].as_str().filter(|s| s.len() <= 64 * 1024)?;
-    serde_json::from_str(text).ok()
+    // Borrow only the three fields from one block of the admitted native line.
+    serde_json::from_str(part["text"].as_str()?).ok()
 }
 
 pub(in crate::snapshots) fn results(acc: &SnapshotAccumulator, value: &Value) {
@@ -547,7 +639,7 @@ pub(in crate::snapshots) fn results(acc: &SnapshotAccumulator, value: &Value) {
             });
             match result.map(|body| body.session.agent) {
                 Some("claude") => call.result = Some((read, Agent::Claude)),
-                Some("codex") if call.text.is_some() => call.result = Some((read, Agent::Codex)),
+                Some("codex") if call.message.is_some() => call.result = Some((read, Agent::Codex)),
                 _ => {
                     links.calls.remove(index);
                 }
@@ -583,7 +675,6 @@ pub(in crate::snapshots) fn user_item(acc: &SnapshotAccumulator, row: &Value) {
         if prompts.next().is_some() {
             return None;
         }
-        let text = message(text)?;
         let at = if opening {
             let t = rfc3339_unix_nanos(acc.started_at.as_deref()?)?;
             if t.div_euclid(1_000_000_000) != i128::from(header.started_at?) {
@@ -594,6 +685,12 @@ pub(in crate::snapshots) fn user_item(acc: &SnapshotAccumulator, row: &Value) {
             rfc3339_unix_nanos(row["timestamp"].as_str()?)?
         };
         let session = key(&[acc.source_session_id.as_deref()?]);
+        let mut suffixes = if opening {
+            Vec::with_capacity(text.chars().count().saturating_sub(1))
+        } else {
+            Vec::new()
+        };
+        let message = message(text, opening, Some(&mut suffixes))?;
         page.record(|links, seen| {
             let read = ticket();
             // A replay of an already validated user item adds no candidate.
@@ -602,22 +699,26 @@ pub(in crate::snapshots) fn user_item(acc: &SnapshotAccumulator, row: &Value) {
                     && i.session == session
                     && i.opening == opening
                     && i.at == at
-                    && i.text == text
+                    && i.message.digest == message.digest
             }) {
                 return;
             }
-            push(
-                &mut links.items,
-                Item {
-                    read,
-                    ambiguous: false,
-                    session,
-                    opening,
-                    at,
-                    text,
-                    seen,
-                },
-            );
+            let start = links.suffixes.first + links.suffixes.keys.len();
+            if links.suffixes.keys.is_empty() {
+                links.suffixes.keys = suffixes.into();
+            } else {
+                links.suffixes.keys.extend(suffixes);
+            }
+            links.items.push_back(Item {
+                read,
+                matches: Matches::default(),
+                session,
+                opening,
+                at,
+                message,
+                start,
+                seen,
+            });
         });
         Some(())
     });

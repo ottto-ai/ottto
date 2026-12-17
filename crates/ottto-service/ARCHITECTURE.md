@@ -506,12 +506,17 @@ Owned Claude tool calls pair with a single successful result by caller and
 tool id. Claude targets bind by session id. Codex targets have different
 native ids, so a unique message and timestamp match is required in both
 directions within a minute. The opening can have prefixed context. Later
-messages must match exactly. Pending and confirmed calls share 64 slots,
-user items have 64 slots, and each text is at most 16 KiB. Text expires
-after ten minutes of scan time, checked on access and at scan boundaries.
-A separate 64-entry Claude binding cache holds only digests and times.
-The cache clears when support or consent is disabled. A restart, eviction,
-or late evidence can leave the sender unknown until another normal read.
+messages must match exactly. The cache keeps process-salted SHA-256
+digests of complete messages and no message text. To recognize a call
+that arrives after its target, an opening also indexes one 32-byte digest
+per proper nonempty suffix. Hashing in reverse Unicode scalar order lets
+one pass produce every suffix without splitting a character. Calls and
+follow-ups need only the complete digest. All slots, including Claude
+bindings and the suffix index, expire after ten minutes of scan time,
+checked on access and at scan boundaries. Space scales with live calls,
+items, bindings and opening characters. The cache clears when support
+or consent is disabled. Restart, expiry or late evidence can leave the
+sender unknown until another normal read.
 No additional file is selected. Only the app and proved sender classes
 enter the existing optional member.
 
