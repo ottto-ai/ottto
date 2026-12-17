@@ -611,15 +611,19 @@ impl SnapshotAccumulator {
     }
 
     pub(in crate::snapshots) fn set_title(&mut self, title: Option<String>, source: &str) {
-        // Claude transcript titles come from already validated customTitle records.
-        // Preserve that validation policy through this second normalization while
-        // retaining the existing emitted source and Codex transcript-title policy.
-        let normalization_source =
-            if self.source == SnapshotSource::ClaudeCode && source == "transcript_title" {
-                "custom_title"
-            } else {
-                source
-            };
+        // Preserve an explicit rename across generated and sidecar titles.
+        // A Claude subagent still gets its own independent label.
+        if self.title_source.as_deref() == Some("custom_title")
+            && !matches!(source, "custom_title" | "agent_label")
+        {
+            return;
+        }
+        // Preserve each provider's existing identifier filters regardless of provenance.
+        let normalization_source = match (self.source, source) {
+            (SnapshotSource::ClaudeCode, "transcript_title") => "custom_title",
+            (SnapshotSource::Codex, "custom_title") => "transcript_title",
+            _ => source,
+        };
         let Some(title) =
             title.and_then(|value| normalize_display_title(value, normalization_source))
         else {
@@ -792,8 +796,7 @@ impl SnapshotAccumulator {
             return;
         };
         if candidate.user_set {
-            // An explicit user rename in the desktop app beats any
-            // transcript-derived title.
+            // Desktop renames override generated transcript titles.
             self.set_title(Some(candidate.title.clone()), "desktop_title");
         } else {
             self.set_title_if_absent(Some(candidate.title.clone()), "desktop_title");

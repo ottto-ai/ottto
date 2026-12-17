@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::snapshots::scan::json_fields::{string_at, u64_at};
+use crate::snapshots::scan::json_fields::{string_at, string_eq_at, u64_at};
 use crate::snapshots::session_facts::display_title::claude_custom_title_display_title;
 use crate::snapshots::sources::codex::identity::{
     codex_identity_at, resolve_codex_identity_option, safe_codex_agent_display_label,
@@ -17,10 +17,16 @@ use crate::snapshots::{
 
 fn claude_title_content(value: &Value, accumulator: &mut SnapshotAccumulator) {
     accumulator.set_title(string_at(value, &["aiTitle"]), "ai_title");
-    accumulator.set_title(
-        string_at(value, &["customTitle"]).and_then(claude_custom_title_display_title),
-        "transcript_title",
-    );
+    if let Some(title) =
+        string_at(value, &["customTitle"]).and_then(claude_custom_title_display_title)
+    {
+        let source = if string_eq_at(value, &["type"], "custom-title") {
+            "custom_title"
+        } else {
+            "transcript_title"
+        };
+        accumulator.set_title(Some(title), source);
+    }
     accumulator.set_title_if_absent(
         string_at(value, &["summary"])
             .or_else(|| string_at(value, &["title"]))
@@ -74,7 +80,9 @@ pub(in crate::snapshots) fn codex_prompt_content(
     value: &Value,
     accumulator: &mut SnapshotAccumulator,
 ) {
-    accumulator.set_title(codex_transcript_title(value), "transcript_title");
+    if let Some((title, source)) = codex_transcript_title(value) {
+        accumulator.set_title(Some(title), source);
+    }
     if accumulator.job_pending() {
         if let Some(raw) = crate::snapshots::sources::codex::line::codex_user_text(value, false) {
             accumulator.observe_job(&raw);

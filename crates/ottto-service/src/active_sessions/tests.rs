@@ -357,6 +357,7 @@ fn duplicate_snapshots_use_the_selected_rows_title_provenance() {
 fn registrations_preserve_intentional_names_policy_and_children() {
     for title_source in [
         Some("transcript_title"),
+        Some("custom_title"),
         Some("desktop_title"),
         Some("agent_label"),
         None,
@@ -439,6 +440,7 @@ fn unnamed_codex_rows_show_filtered_prompt_prefix_label_without_touching_upload(
         let dir = temp_dir("codex-prefix-title");
         let mut snapshot = test_snapshot("unnamed-session", "2026-07-19T10:04:00Z");
         snapshot.session_display_name = native.map(str::to_string);
+        snapshot.session_display_name_source = native.map(|_| "custom_title".to_string());
         snapshot.origin = Some(crate::snapshots::SnapshotOrigin {
             source: (origin != "subagent").then(|| origin.to_string()),
             thread_source: (origin == "subagent").then(|| origin.to_string()),

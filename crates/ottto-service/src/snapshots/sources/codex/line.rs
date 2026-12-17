@@ -884,19 +884,23 @@ pub(in crate::snapshots) fn codex_extract_quota_window_selectors(
     }
 }
 
-pub(in crate::snapshots) fn codex_transcript_title(value: &Value) -> Option<String> {
-    if string_eq_at(value, &["payload", "type"], "thread_name_updated") {
-        return string_at(value, &["payload", "thread_name"])
-            .or_else(|| string_at(value, &["payload", "name"]))
-            .or_else(|| string_at(value, &["payload", "title"]));
-    }
-    if string_eq_at(value, &["type"], "thread_name_updated") {
-        return string_at(value, &["thread_name"])
-            .or_else(|| string_at(value, &["name"]))
-            .or_else(|| string_at(value, &["title"]));
-    }
-    string_at(value, &["thread_name_updated", "payload", "name"])
-        .or_else(|| string_at(value, &["thread_name_updated", "name"]))
+pub(in crate::snapshots) fn codex_transcript_title(
+    value: &Value,
+) -> Option<(String, &'static str)> {
+    let event = if string_eq_at(value, &["payload", "type"], "thread_name_updated") {
+        value.get("payload")?
+    } else if string_eq_at(value, &["type"], "thread_name_updated") {
+        value
+    } else {
+        // A legacy name without a typed event is display evidence only.
+        let title = string_at(value, &["thread_name_updated", "payload", "name"])
+            .or_else(|| string_at(value, &["thread_name_updated", "name"]))?;
+        return Some((title, "transcript_title"));
+    };
+    let title = string_at(event, &["thread_name"])
+        .or_else(|| string_at(event, &["name"]))
+        .or_else(|| string_at(event, &["title"]))?;
+    Some((title, "custom_title"))
 }
 
 pub(in crate::snapshots) fn codex_first_user_prompt(value: &Value) -> Option<String> {
