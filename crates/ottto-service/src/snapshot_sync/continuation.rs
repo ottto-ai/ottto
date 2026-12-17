@@ -1716,6 +1716,7 @@ pub(super) fn prepare_continuation_source(
     );
     let mut roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
     let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
+    let legacy = roots.len();
     index.admit_folders(source, &scope, &mut roots);
     // Reuse the ordinary page's namespace and durable pass, including GC/breaker state.
     let sampled_scope = cycle_sampled_scope(
@@ -1742,7 +1743,7 @@ pub(super) fn prepare_continuation_source(
             "codex_prelude",
             inputs
                 .codex_preludes
-                .observer_for_folders(&roots, Some(&scope)),
+                .observer_for_folders(&roots, legacy, Some(&scope)),
         )
     } else {
         scan
