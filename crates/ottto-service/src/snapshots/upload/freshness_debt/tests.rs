@@ -1594,6 +1594,10 @@ fn unlisted_stopped_heads_keep_their_debt_after_save() {
     let row = walk(f.source, &[other], &mut f.index);
     assert_eq!(row["debt"]["outstanding_files"], 2);
     assert_eq!(row["debt"]["deleted_unaccepted_files"], 0);
+    assert!(row["debt"]["last_complete_discovery_at"].is_u64());
+    tail_source::load::retire_absent(f.source, &f.index, &Default::default(), &Default::default());
+    f.save();
+    assert_eq!(f.walk()["debt"]["outstanding_files"], 2);
     f.save();
     for path in [held, never] {
         assert_eq!(committed(&f.index, &path).len(), 1);

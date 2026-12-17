@@ -489,3 +489,40 @@ fn cache_pending_head_quarantined_entity_keeps_row() {
     assert_eq!(retired, 0);
     assert_eq!(progress.pending_cache_heads.len(), 1);
 }
+
+#[test]
+fn parked_unchanged_head_cannot_settle_or_be_pruned_from_an_unmatched_hash() {
+    let (mut index, item, mut progress, _) = unchanged_head_answer_progress();
+    progress.retire_pending_cache_heads(
+        &index,
+        &[item],
+        &Default::default(),
+        true,
+        &progress.pending_cache_head_file_witnesses(&index),
+    );
+    index
+        .admission
+        .stop_for_test(std::path::Path::new("synthetic"));
+    assert_eq!(
+        progress.retire_pending_cache_heads(
+            &index,
+            &[],
+            &Default::default(),
+            true,
+            &Default::default()
+        ),
+        0
+    );
+    assert_eq!(progress.pending_cache_heads.len(), 1);
+    index.files.clear();
+    index.generation = 1;
+    assert!(!progress.prune_pending_cache_head_orphans_from_loaded_index(&index));
+    progress.retire_pending_cache_heads(
+        &index,
+        &[],
+        &Default::default(),
+        true,
+        &Default::default(),
+    );
+    assert_eq!(progress.pending_cache_heads.len(), 1);
+}

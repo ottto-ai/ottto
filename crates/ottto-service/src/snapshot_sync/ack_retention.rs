@@ -227,6 +227,14 @@ impl SnapshotUploadProgress {
             .saturating_add(MAX_UNSETTLED_ACKS);
     }
 
+    // Exact associations come from retained evidence. A crash can also
+    // leave an unmatched ACK or hashed head in the progress ledger.
+    pub(super) fn history_parked(&self, index: &ScanIndex) -> bool {
+        index.parked_history()
+            || (index.may_hide_files()
+                && (self.retained_stale_ack_count != 0 || !self.pending_cache_heads.is_empty()))
+    }
+
     /// Freeze a capacity-bounded subset before bootstrap. Already accepted
     /// entities may replace their body in the same slot. Omitted work remains
     /// uncommitted and the caller must force the partial-index settlement path.
@@ -419,7 +427,10 @@ impl SnapshotUploadProgress {
         scanned: &ScanIndex,
         census_complete: bool,
     ) -> BTreeSet<String> {
-        if !census_complete || scanned.upload_progress_ack_incidence_unknown() {
+        if !census_complete
+            || scanned.may_hide_files()
+            || scanned.upload_progress_ack_incidence_unknown()
+        {
             return BTreeSet::new();
         }
         let mut absent = self.accepted_fingerprints.clone();
@@ -534,6 +545,15 @@ impl SnapshotUploadProgress {
         census_absent: &BTreeSet<String>,
     ) -> Result<()> {
         let mut candidates = self.retirement_obligations(previous);
+        // A saved obligation without a file association cannot be promoted
+        // while a tree is hidden. Positive independent deletions still retire.
+        let mut ambiguous = BTreeSet::new();
+        if selected.may_hide_files() && !candidates.is_empty() {
+            ambiguous.clone_from(&candidates);
+            for fp in self.ack_incidence(previous) {
+                ambiguous.remove(fp);
+            }
+        }
         candidates.extend(census_absent.iter().cloned());
         let mut live = BTreeSet::new();
         for fp in self.ack_incidence(selected) {
@@ -549,6 +569,7 @@ impl SnapshotUploadProgress {
                 continue;
             };
             if unknown
+                || ambiguous.contains(&fp)
                 || locally_held.contains(&fp)
                 || selected.decode_holds_entity(&fp)
                 || (scan_referenced.contains(&fp) && !live.contains(&fp))
@@ -597,7 +618,7 @@ impl SnapshotUploadProgress {
         }) else {
             return BTreeSet::new();
         };
-        if saved.upload_progress_ack_incidence_unknown() {
+        if saved.may_hide_files() || saved.upload_progress_ack_incidence_unknown() {
             return BTreeSet::new();
         }
         let mut retired = handoff

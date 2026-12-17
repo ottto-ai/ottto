@@ -583,7 +583,7 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
 }
 
 #[test]
-fn new_live_member_of_stopped_session_stays_owed_without_reading() {
+fn new_live_member_of_stopped_session_does_not_block_the_census() {
     with_e2(|| {
         let mut c = Corpus::new("parked-live-name");
         let tree = c.base.join("extra/projects");
@@ -600,8 +600,9 @@ fn new_live_member_of_stopped_session_stays_owed_without_reading() {
         let scanner = E2ScanFixture::default();
         let held = claude_page(&c, &scanner, prior);
         assert!(!scanner.paths().contains(&live));
-        assert!(!held.scan.census_complete);
-        assert!(held.scan.ownership_incomplete_file_count > 0);
+        assert!(held.scan.census_complete);
+        assert_eq!(held.scan.ownership_incomplete_file_count, 0);
+        assert!(held.index.parked(live.to_str().unwrap()));
         assert!(held.scan.snapshots.is_empty());
     });
 }

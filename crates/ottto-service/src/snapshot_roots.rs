@@ -113,6 +113,7 @@ pub(crate) fn watcher_roots(
         prior,
         read,
         confirmed::Registry::load(&ottto_core::default_support_dir()),
+        &FileClaudeConfigSlotSettingsStore::default(),
     )
 }
 
@@ -121,6 +122,7 @@ fn refresh_watches(
     prior: &[(SnapshotSource, PathBuf)],
     read: Result<Vec<PathBuf>>,
     registry: confirmed::Checked<confirmed::Registry>,
+    claude: &FileClaudeConfigSlotSettingsStore,
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
     let Ok(registry) = registry else {
         // Keep the last usable coverage for the affected sources only.
@@ -133,65 +135,68 @@ fn refresh_watches(
         );
         return Ok(roots);
     };
-    let slots;
-    let fallback = if read.is_err() && !registry.rows.is_empty() {
-        // Tombstones survive re-registration, so the readable registry
-        // identifies prior registration roots even after a Remove.
-        slots = prior
-            .iter()
-            .filter(|(source, path)| {
-                !registry.rows.iter().any(|r| {
-                    r.source == *source && folder_roots(r.source, &r.path).any(|tree| tree == *path)
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        &slots[..]
+    let mut roots = Vec::new();
+    let codex = SnapshotSource::Codex;
+    let code = SnapshotSource::ClaudeCode;
+    let registrations = !registry.rows.is_empty();
+    let codex_roots = read.map(|mut homes| {
+        homes.sort();
+        compose_roots(codex, home, &homes, &[])
+    });
+    let claude_roots = claude
+        .registered_config_dirs()
+        .context("read registered Claude transcript roots")
+        .map(|homes| compose_roots(code, home, &[], &homes));
+    // Preserve the original failure contract without registrations.
+    let claude_roots = if registrations {
+        claude_roots
     } else {
-        prior
+        Ok(claude_roots?)
     };
-    let mut roots = watcher_roots_with(home, read, fallback)?;
-    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+    for (source, fresh) in [(codex, codex_roots), (code, claude_roots)] {
+        let current = fresh.unwrap_or_else(|_| {
+            // Any fallback may reuse only independent roots. Registration
+            // watches return below solely through current validation.
+            let kept: Vec<_> = prior
+                .iter()
+                .filter(|(s, path)| {
+                    *s == source
+                        && !registry
+                            .rows
+                            .iter()
+                            .any(|row| row.source == source && path.starts_with(&row.path))
+                })
+                .map(|(_, path)| path.clone())
+                .collect();
+            if kept.is_empty() {
+                source.default_roots(home)
+            } else {
+                kept
+            }
+        });
+        roots.extend(current.into_iter().map(|path| (source, path)));
+    }
+    let pi = SnapshotSource::Pi;
+    roots.extend(pi.default_roots(home).into_iter().map(|path| (pi, path)));
+    for source in [code, codex] {
         confirmed::Scope::extend_watch(&registry, home, source, &mut roots);
     }
     Ok(roots)
 }
 
-/// An unreadable slot registry keeps the `prior` watcher's Codex roots (the
-/// defaults at start); the other sources' roots are composed fresh.
+#[cfg(test)]
 fn watcher_roots_with(
     home: &Path,
     read: Result<Vec<PathBuf>>,
     prior: &[(SnapshotSource, PathBuf)],
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
-    let codex = SnapshotSource::Codex;
-    let codex_roots = match read {
-        Ok(mut homes) => {
-            homes.sort();
-            scan_roots(codex, home, &homes)?
-        }
-        Err(_) => {
-            let kept = prior
-                .iter()
-                .filter(|(source, _)| *source == codex)
-                .map(|(_, root)| root.clone())
-                .collect::<Vec<_>>();
-            if kept.is_empty() {
-                scan_roots(codex, home, &[])?
-            } else {
-                kept
-            }
-        }
-    };
-    let mut roots = codex_roots
-        .into_iter()
-        .map(|root| (codex, root))
-        .collect::<Vec<_>>();
-    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Pi] {
-        let fresh = scan_roots(source, home, &[])?;
-        roots.extend(fresh.into_iter().map(|root| (source, root)));
-    }
-    Ok(roots)
+    refresh_watches(
+        home,
+        prior,
+        read,
+        confirmed::Registry::load(home),
+        &FileClaudeConfigSlotSettingsStore::default(),
+    )
 }
 
 /// Fixed message `safe_error` prints when a scan's Claude roots moved under it.

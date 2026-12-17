@@ -670,12 +670,35 @@ pub(super) fn prepare_sync_source(
 
 /// Check progress lock admission before the first publication. Existing
 /// custody authenticates the route before progress is opened.
+#[cfg(test)]
 pub(super) fn load_source_checkpoints(
     index_path: &Path,
     progress_path: &Path,
     source: SnapshotSource,
     destination: &str,
     witness: SnapshotQuarantineWitness,
+) -> Result<(
+    ScanIndex,
+    crate::snapshots::ScanIndexLoadOrigin,
+    SnapshotUploadProgress,
+)> {
+    load_admitted_checkpoints(
+        index_path,
+        progress_path,
+        source,
+        destination,
+        witness,
+        |_| {},
+    )
+}
+
+fn load_admitted_checkpoints(
+    index_path: &Path,
+    progress_path: &Path,
+    source: SnapshotSource,
+    destination: &str,
+    witness: SnapshotQuarantineWitness,
+    admit: impl FnOnce(&mut ScanIndex),
 ) -> Result<(
     ScanIndex,
     crate::snapshots::ScanIndexLoadOrigin,
@@ -692,8 +715,7 @@ pub(super) fn load_source_checkpoints(
         // A busy progress owner refuses the pass before first publication.
         drop(SnapshotProgressLock::acquire(progress_path)?);
     }
-    let (index, origin) =
-        ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
+    let (index, origin) = ScanIndex::load_admitted(index_path, source, Some(custody), admit)?;
     crate::snapshots::state_v2_before_collection(&index)?;
     drop(hydrate);
     // A fresh store may publish during this load: progress follows the index.
@@ -949,14 +971,14 @@ pub(super) fn prepare_sync_source_inner(
     let index_path = snapshot_v3_index_path(&destination_index_path);
     let upload_progress_path = snapshot_upload_progress_path(&index_path);
     drop(rpc_status);
-    let (mut index, load_origin, mut upload_progress) = load_source_checkpoints(
+    let (mut index, load_origin, mut upload_progress) = load_admitted_checkpoints(
         &index_path,
         &upload_progress_path,
         source,
         &upload_destination_namespace,
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
+        |index| index.admit_folders(source, &scope, &mut roots),
     )?;
-    index.admit_folders(source, &scope, &mut roots);
     stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
     let claims = stage_memory::interval(Stage::Claims);
     let first_census_end = crate::backfill::record_first_census(
@@ -1072,11 +1094,13 @@ pub(super) fn prepare_sync_source_inner(
     // index and saved below before any lease reaches the scan or uploader.
     let reoffer_now = reason_reoffer::now_unix_seconds();
     let reoffer_scope = reason_reoffer::Scope::for_window(&index, reoffer_now, receipt_window_days);
+    // Neither half of a new generation may reset ahead of the other.
+    let replay = backfill_pending && !upload_progress.history_parked(&index);
     if prepare_upload_progress_for_cycle_with_reoffer(
         &mut upload_progress,
         &index,
         &replay_generation,
-        backfill_pending,
+        replay,
         Some(&reoffer_scope),
     ) {
         // Claim the new generation before the potentially long historical
@@ -1098,7 +1122,7 @@ pub(super) fn prepare_sync_source_inner(
     // Under this pass's sync lock, before the scan is built. Every source
     // replays when one is pending; true when it reset the index.
     let replay_dropped_entries =
-        backfill_pending && index.prepare_historical_replay(replay_generation.clone());
+        replay && index.prepare_historical_replay(replay_generation.clone());
     if let Some(prior_history) = prior_claude_history {
         note_claude_history_cutoff_for_cycle(
             &mut index,

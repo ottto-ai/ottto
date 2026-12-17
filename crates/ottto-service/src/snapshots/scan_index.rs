@@ -31,7 +31,7 @@ use serde_lenient::{deserialize_lenient_default, deserialize_unsettled_causes};
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScanIndex {
     #[serde(skip)]
-    pub(super) admission: admission::Admission,
+    pub(crate) admission: admission::Admission,
     /// V2-only custody and growth debt; absent on ordinary v1 paths.
     #[serde(skip)]
     pub(super) v2: Option<Box<state_v2::IndexState>>,

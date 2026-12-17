@@ -160,7 +160,14 @@ fn watcher_keeps_only_slots_on_slot_failure_and_pi_on_registry_failure() {
     let prior = vec![(source, slot.clone()), (source, tree.clone())];
     db.remove(source, &id).unwrap();
     let refresh = |prior: &[(SnapshotSource, PathBuf)], registry| {
-        super::super::refresh_watches(&dir, prior, Err(anyhow::anyhow!("slot")), registry).unwrap()
+        super::super::refresh_watches(
+            &dir,
+            prior,
+            Err(anyhow::anyhow!("slot")),
+            registry,
+            &ottto_core::FileClaudeConfigSlotSettingsStore::default(),
+        )
+        .unwrap()
     };
     let next = refresh(&prior, Ok(db));
     assert!(next.contains(&(source, slot)));
@@ -173,4 +180,33 @@ fn watcher_keeps_only_slots_on_slot_failure_and_pi_on_registry_failure() {
             .iter()
             .all(|path| kept.contains(&(SnapshotSource::Pi, path.clone()))));
     }
+}
+
+#[test]
+fn broken_claude_slots_do_not_keep_a_removed_codex_watch() {
+    let dir = ScratchDir::canonical("watcher-invalid-claude");
+    let source = SnapshotSource::Codex;
+    let old = dir.join("old");
+    let tree = old.join("sessions");
+    fs::create_dir_all(&tree).unwrap();
+    let mut registry = Registry::load(&dir).unwrap();
+    let id = registry.add(&dir, source, &old).unwrap().id;
+    registry.remove(source, &id).unwrap();
+    let path = dir.join("broken.json");
+    fs::write(&path, b"{").unwrap();
+    let slots = ottto_core::FileClaudeConfigSlotSettingsStore::new(path);
+    assert!(slots.registered_config_dirs().is_err());
+    let claude = (SnapshotSource::ClaudeCode, dir.join("slot/projects"));
+    let prior = [claude.clone(), (source, tree.clone())];
+    let fresh = dir.join("fresh");
+    let roots =
+        super::super::refresh_watches(&dir, &prior, Ok(vec![fresh.clone()]), Ok(registry), &slots)
+            .unwrap();
+    assert!(roots.contains(&claude));
+    assert!(roots.contains(&(source, fresh.join("sessions"))));
+    assert!(!roots.contains(&(source, tree)));
+    assert!(SnapshotSource::Pi
+        .default_roots(&dir)
+        .iter()
+        .all(|root| roots.contains(&(SnapshotSource::Pi, root.clone()))));
 }

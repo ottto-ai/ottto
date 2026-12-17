@@ -938,8 +938,13 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
                 && !index.terminal_jsonl_dispositions.contains_key(*key)
                 && !index.claude_account_deferred_holds.contains_key(*key)
                 && !index.decode_holds_file(key)
-                && fs::symlink_metadata(key)
-                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                && {
+                    #[cfg(test)]
+                    codex_file_join::tests::stopped::check_probe(Path::new(key));
+                    fs::symlink_metadata(key).is_ok_and(|metadata| {
+                        metadata.is_file() && !metadata.file_type().is_symlink()
+                    })
+                }
         })
         .cloned()
         .collect::<Vec<_>>();

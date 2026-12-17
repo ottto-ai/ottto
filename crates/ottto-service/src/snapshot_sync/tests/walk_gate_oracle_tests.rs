@@ -2567,3 +2567,73 @@ mod money_equivalence_tests {
         });
     }
 }
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn parked_claude_copy_keeps_manifest_and_allows_idle_across_restart() {
+    use crate::snapshot_roots::confirmed::Registry;
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let recording = Recording::start();
+    let source = SnapshotSource::ClaudeCode;
+    let server = OracleServer::new(source, recording.handle());
+    let mut home = OracleHome::new(source, &server);
+    home.row = "parked-copy";
+    let mut watched = roots(&home);
+    let extra = home.fixture.base.join("profile");
+    let tree = extra.join("projects");
+    let original = home.transcript();
+    let copy = tree
+        .join("-synthetic-repo")
+        .join(original.file_name().unwrap());
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&original, &copy).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(std::fs::metadata(&original).unwrap().modified().unwrap())
+        .unwrap();
+    let mut registry = Registry::load(&home.support).unwrap();
+    let id = registry.add(&home.fixture.home, source, &extra).unwrap().id;
+    registry.save(&home.support).unwrap();
+    watched.push(tree);
+    with_simulated_watch(&watched, || {
+        walk_idle::restart_for_test();
+        settle(&mut home, &server, &recording);
+        let expected = manifest(source).unwrap();
+        assert!(expected.entity_count > 0);
+        registry.remove(source, &id).unwrap();
+        registry.save(&home.support).unwrap();
+        crate::snapshot_watcher::cover_paths_for_test(Some(roots(&home)));
+        for visit in 0..5 {
+            if visit == 2 {
+                home.cold_restart();
+                walk_idle::restart_for_test();
+            }
+            request_listing_all(ListingTrigger::Rescan);
+            let cycles = settle(&mut home, &server, &recording);
+            assert!(cycles.iter().all(|page| page.batches.is_empty()));
+            assert_eq!(
+                manifest(source).unwrap().rolling_hash,
+                expected.rolling_hash
+            );
+            assert_idle(&pass(&mut home, &server, &recording, STEP));
+        }
+        assert_ne!(
+            registry.add(&home.fixture.home, source, &extra).unwrap().id,
+            id
+        );
+        registry.save(&home.support).unwrap();
+        crate::snapshot_watcher::cover_paths_for_test(Some(watched.clone()));
+        request_listing_all(ListingTrigger::Rescan);
+        let cycles = settle(&mut home, &server, &recording);
+        assert!(cycles.iter().all(|page| page.batches.is_empty()));
+        assert_eq!(
+            manifest(source).unwrap().rolling_hash,
+            expected.rolling_hash
+        );
+    });
+}

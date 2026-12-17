@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub(in crate::snapshots) struct Admission {
+pub(crate) struct Admission {
     admitted: Vec<PathBuf>,
     stopped: Vec<PathBuf>,
     unavailable: Vec<PathBuf>,
@@ -35,7 +35,7 @@ impl Admission {
         (inside(path, &self.stopped) || inside(path, &self.unavailable))
             && !inside(path, &self.admitted)
     }
-    pub(in crate::snapshots) fn parked(&self, path: &Path) -> bool {
+    pub(crate) fn parked(&self, path: &Path) -> bool {
         self.excluded(path)
             || (!self.members.is_empty()
                 && claude_index_path_family_member(path)
@@ -54,7 +54,7 @@ impl Admission {
         self.admitted.is_empty() || (inside(path, &self.admitted) && !self.parked(path))
     }
     pub(in crate::snapshots) fn incomplete(&self) -> bool {
-        !self.unavailable.is_empty() || !self.linked.is_empty()
+        !self.unavailable.is_empty()
     }
     pub(in crate::snapshots) fn desktop<'a>(&self, roots: &'a [PathBuf]) -> &'a [PathBuf] {
         if self.admitted.is_empty() {
@@ -64,7 +64,11 @@ impl Admission {
         }
     }
     pub(in crate::snapshots) fn filter_if_needed(&self, filter: impl FnOnce(&Self)) {
+        #[cfg(test)]
+        FILTER_CALLS.set(FILTER_CALLS.get() + 1);
         if self.has_exclusions() {
+            #[cfg(test)]
+            FILTER_WALKS.set(FILTER_WALKS.get() + 1);
             filter(self);
         }
     }
@@ -116,6 +120,12 @@ impl ScanIndex {
                     .keys()
                     .map(String::as_str)
                     .chain(self.decode_held_file_keys())
+                    .chain(self.accepted_rebuild_incidence.keys().map(String::as_str))
+                    .chain(
+                        self.claude_account_deferred_holds
+                            .keys()
+                            .map(String::as_str),
+                    )
                     .chain(self.file_snapshot_fingerprints.keys().map(String::as_str))
                     .chain(
                         self.claude_request_census
@@ -250,6 +260,30 @@ impl ScanIndex {
         }
         self.admission = admission;
     }
+    // An ACK or hashed cache head can outlive its file association after a
+    // crash. Absence outside the admitted roots cannot discharge it.
+    pub(crate) fn may_hide_files(&self) -> bool {
+        let a = &self.admission;
+        !a.members.is_empty()
+            || !a.linked.is_empty()
+            || a.stopped
+                .iter()
+                .chain(&a.unavailable)
+                .any(|root| a.excluded(root))
+    }
+    pub(crate) fn parked_history(&self) -> bool {
+        self.may_hide_files()
+            && (!self.admission.members.is_empty()
+                || !self.admission.linked.is_empty()
+                || self
+                    .files
+                    .keys()
+                    .chain(self.file_snapshot_fingerprints.keys())
+                    .chain(self.accepted_rebuild_incidence.keys())
+                    .chain(self.claude_account_deferred_holds.keys())
+                    .any(|key| self.parked(key))
+                || self.decode_held_file_keys().any(|key| self.parked(key)))
+    }
     pub(crate) fn parked(&self, key: &str) -> bool {
         self.admission.parked(Path::new(key))
     }
@@ -257,7 +291,13 @@ impl ScanIndex {
 
 #[cfg(test)]
 impl Admission {
-    pub(in crate::snapshots) fn stop_for_test(&mut self, root: &Path) {
+    pub(crate) fn stop_for_test(&mut self, root: &Path) {
         self.stopped.push(root.to_owned());
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::snapshots) static FILTER_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(in crate::snapshots) static FILTER_WALKS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }

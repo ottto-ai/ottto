@@ -1644,8 +1644,12 @@ pub(super) fn prepare_continuation_source(
         checkpoint_namespace.as_deref(),
         inputs.cache_observations_enabled,
     );
-    let (mut index, _) =
-        ScanIndex::load_for_snapshot_source_with_origin(&inputs.index_path, source)?;
+    let mut roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
+    let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
+    let legacy = roots.len();
+    let (mut index, _) = ScanIndex::load_admitted(&inputs.index_path, source, None, |index| {
+        index.admit_folders(source, &scope, &mut roots)
+    })?;
     let mut upload_progress = SnapshotUploadProgress::load_for_index(
         &index,
         &inputs.index_path,
@@ -1714,10 +1718,6 @@ pub(super) fn prepare_continuation_source(
         false,
         inputs.cache_observations_enabled,
     );
-    let mut roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
-    let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
-    let legacy = roots.len();
-    index.admit_folders(source, &scope, &mut roots);
     // Reuse the ordinary page's namespace and durable pass, including GC/breaker state.
     let sampled_scope = cycle_sampled_scope(
         &inputs.account_witness,

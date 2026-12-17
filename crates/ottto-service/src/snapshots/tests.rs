@@ -148,7 +148,7 @@ fn single_request_context_curve(
     }
 }
 
-fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
+pub(super) fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
     ScanTraversalCheckpoint {
         context_fingerprint,
         census_window_end: "2026-07-31T00:00:00Z".to_string(),
