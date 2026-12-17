@@ -1,0 +1,150 @@
+use super::*;
+use std::os::unix::fs::{symlink, PermissionsExt};
+
+fn stub() -> Runner {
+    Runner {
+        user: launch_user().unwrap(),
+        path: SYSTEM.into(),
+        human: false,
+    }
+}
+
+/// [format] The embedded bytes match the server's v4 pin.
+#[test]
+fn embedded_script_digest() {
+    let work = Work::new().unwrap();
+    work.file("script").unwrap().write_all(SCRIPT).unwrap();
+    let output = Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(work.0.join("script"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next(),
+        Some(ottto_protocol::GCP_SCRIPT_PIN.1)
+    );
+}
+
+/// [behaviour] No inherited tool or configuration can change the resolved command.
+#[test]
+fn tools_and_environment() {
+    assert_eq!(resolve(&[]).unwrap_err().next_action, "use_web");
+    let work = Work::new().unwrap();
+    for tool in ["gcloud", "jq"] {
+        let file = work.file(tool).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let runner = Runner {
+        path: resolve(std::slice::from_ref(&work.0)).unwrap(),
+        ..stub()
+    };
+    let mut cmd = Command::new("/bin/bash");
+    cmd.env("CLOUDSDK_PYTHON", "bad")
+        .env("BASH_ENV", "bad")
+        .env("HTTPS_PROXY", "bad")
+        .env("PATH", "./bad")
+        .args(["-c", "echo \"$CLOUDSDK_PYTHON$BASH_ENV$HTTPS_PROXY$PATH\""]);
+    let output = runner
+        .execute(
+            &work,
+            &mut cmd,
+            Instant::now() + Duration::from_secs(10),
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(output.trim(), format!("{SYSTEM}:{}", work.0.display()));
+}
+
+/// [behaviour] An untrusted result cannot escape its directory or extend the schema.
+#[test]
+fn result_file() {
+    let work = Work::new().unwrap();
+    let path = work.0.join("result.json");
+    let valid = r#"{"project_id":"my-test","project_number":"123","pool_id":"ottto-abcdefgh","provider_id":"ottto-aws-abcdefgh","billing_export_table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC","location":"EU","script_version":"v4","billing_view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_requested":[],"metrics_effective":[]}"#;
+    fs::write(work.0.join("other"), valid).unwrap();
+    symlink("other", &path).unwrap();
+    assert!(work.result().is_err());
+    fs::remove_file(&path).unwrap();
+    for bad in [
+        format!("{valid}{}", " ".repeat(3001)),
+        valid.replacen('{', "{\"extra\":true,", 1),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(work.result().is_err());
+    }
+    fs::write(&path, valid).unwrap();
+    assert!(work.result().is_ok());
+}
+
+/// [behaviour] Choices come from the entire stream. Never offer the script's own undo.
+#[test]
+fn exit_status_and_choices() {
+    let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
+    for (n, code, action) in [
+        (2, "internal", "none"),
+        (3, "gcp_preflight_failed", "run_again"),
+        (4, "table_choice_needed", "fix_flags"),
+        (5, "gcp_setup_failed", "run_again"),
+        (6, "gcp_setup_refused", "run_again"),
+    ] {
+        let script = format!(
+            "echo ' 1) {table}
+ 2) bad
+Stopped: reason
+Stopped part way. To undo what was created, run:
+  bash forbidden' >&2
+exit {n}"
+        );
+        let mut choices = vec![];
+        let err = stub()
+            .script(
+                &Work::new().unwrap(),
+                script.as_bytes(),
+                &[],
+                Instant::now() + Duration::from_secs(10),
+                &mut choices,
+            )
+            .unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.next_action.as_str()),
+            (code, action)
+        );
+        assert_eq!(&*err.message, "Stopped: reason");
+        if n == 4 {
+            assert_eq!(choices, [table]);
+        }
+    }
+    assert_eq!(
+        failure(Some(3), &["HTTP 000.".into()], &mut vec![]).next_action,
+        "use_web"
+    );
+}
+
+/// [behaviour] Bash can finish its trap, while a descendant ignoring TERM still gets KILL.
+#[test]
+fn group_timeout() {
+    let work = Work::new().unwrap();
+    let script = br#"trap 'echo stopped > trapped' EXIT
+trap 'exit 5' TERM
+( trap '' TERM; sleep 7; echo survived > survivor ) &
+wait
+"#;
+    let err = stub()
+        .script(
+            &work,
+            script,
+            &[],
+            Instant::now() + Duration::from_secs(1),
+            &mut vec![],
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "timed_out");
+    assert!(work.0.join("trapped").exists());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!work.0.join("survivor").exists());
+}

@@ -212,7 +212,7 @@ const ROWS: &[Row] = &[
         authority: "LocalCli",
         sample: || LocalControlCommand::CloudConnectPoll {
             attempt_id: "".into(),
-            observed_aws_account_id: "".into(),
+            expect: ottto_protocol::Expect::AwsAccount("".into()),
             timeout_ms: 0,
         },
         cells: [I, N, N, N, A, A, O, A, A, P, P, A],
@@ -222,7 +222,7 @@ const ROWS: &[Row] = &[
         authority: "LocalCli",
         sample: || LocalControlCommand::CloudConnectSubmit {
             attempt_id: "".into(),
-            body: ottto_protocol::CloudConnectSubmit {
+            body: ottto_protocol::CloudConnectSubmit::Aws {
                 input_revision: 0,
                 account_id: "".into(),
                 stack_id: "".into(),
@@ -242,7 +242,8 @@ const ROWS: &[Row] = &[
                 restart: false,
                 metrics: false,
                 client_request_id: "".into(),
-                observed_aws_account_id: "".into(),
+                observed_aws_account_id: Some("".into()),
+                gcp_target: None,
             },
             timeout_ms: 0,
         },

@@ -221,7 +221,7 @@ Connect clouds and show their status
 Usage: ottto cloud [OPTIONS] <COMMAND>
 
 Commands:
-  connect  Connect Amazon Bedrock billing from this Mac
+  connect  Connect Amazon Bedrock or Google Vertex AI billing from this Mac
   status   Show connectors and any setup in progress
   cancel   Cancel a setup started from this Mac
   help     Print this message or the help of the given subcommand(s)
@@ -233,29 +233,29 @@ Options:
       --no-autostart     Do not kickstart the standard per-user ottto-service
       --watch            Emit NDJSON progress events and a final event; requires --json
   -h, --help             Print help
-
-Google Vertex AI: connect at https://app.ottto.net/connections
 ### ottto cloud connect --help
-Connect Amazon Bedrock billing from this Mac
+Connect Amazon Bedrock or Google Vertex AI billing from this Mac
 
 Usage: ottto cloud connect [OPTIONS] --source <SOURCE>
 
 Options:
-      --json               Print one final JSON object and no human summary text
-      --socket <SOCKET>    Override the ottto-service Unix socket path
-      --source <SOURCE>    Cloud billing source [possible values: bedrock, vertex]
-      --metrics            Also read Bedrock usage numbers from CloudWatch
-      --token <TOKEN>      Override the local-control token for CLI and agent requests
-      --no-autostart       Do not kickstart the standard per-user ottto-service
-      --reconnect          Replace the AWS account already connected
-      --restart            Drop this Mac's open setup and start a new one
-      --watch              Emit NDJSON progress events and a final event; requires --json
-      --profile <PROFILE>  AWS CLI profile to use
-      --timeout <SECONDS>  Stop waiting after this many seconds [default: 1200]
-      --verbose            Show AWS CLI error text on this terminal
-  -h, --help               Print help
+      --json                 Print one final JSON object and no human summary text
+      --socket <SOCKET>      Override the ottto-service Unix socket path
+      --source <SOURCE>      Cloud billing source [possible values: bedrock, vertex]
+      --metrics              Also read Bedrock usage numbers from CloudWatch
+      --token <TOKEN>        Override the local-control token for CLI and agent requests
+      --no-autostart         Do not kickstart the standard per-user ottto-service
+      --reconnect            Replace the connected account
+      --restart              Drop this Mac's open setup and start a new one
+      --watch                Emit NDJSON progress events and a final event; requires --json
+      --profile <PROFILE>    AWS CLI profile to use
+      --table <P.D.T>        Vertex billing export table
+      --metrics-project <P>  Vertex monitoring project (repeatable)
+      --timeout <SECONDS>    Stop waiting after this many seconds [default: 1200]
+      --verbose              Show AWS CLI error text on this terminal
+  -h, --help                 Print help
 
-Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume.
+Uses your AWS CLI or gcloud sign-in. Approve saving with Touch ID in the Ottto app. Bedrock also supports a browser passkey.
 ### ottto cloud status --help
 Show connectors and any setup in progress
 
@@ -279,6 +279,7 @@ Options:
       --attempt <ID>     Cloud setup attempt UUID
       --json             Print one final JSON object and no human summary text
       --socket <SOCKET>  Override the ottto-service Unix socket path
+      --undo             Remove an unsaved Vertex setup in Google Cloud
       --token <TOKEN>    Override the local-control token for CLI and agent requests
       --no-autostart     Do not kickstart the standard per-user ottto-service
       --watch            Emit NDJSON progress events and a final event; requires --json

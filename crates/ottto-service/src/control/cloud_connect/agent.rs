@@ -16,8 +16,9 @@ use crate::control::backend_http::{
 };
 use crate::{LocalApiError, LocalDaemon};
 use ottto_protocol::{
-    cloud_account_id, cloud_stack_name_from_id, cloud_uuid, CloudConnectFailure as Failure,
-    LocalControlCommand as Command, CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_MAX_TIMEOUT_MS,
+    cloud_account_id, cloud_stack_name_from_id, cloud_uuid, gcp_export_table,
+    CloudConnectFailure as Failure, CloudConnectSubmit, Expect, LocalControlCommand as Command,
+    CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -69,12 +70,19 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
             Ok(attempt)
         }
         Command::CloudConnectEnsure { body, timeout_ms } => {
-            if body.source != "bedrock"
-                || !cloud_account_id(&body.observed_aws_account_id)
-                || !request_id_valid(&body.client_request_id)
-            {
+            let valid = match (
+                body.source.as_str(),
+                body.observed_aws_account_id.as_deref(),
+                &body.gcp_target,
+            ) {
+                ("bedrock", Some(id), None) => cloud_account_id(id),
+                ("vertex", None, Some(target)) => !body.metrics && target.valid(),
+                _ => false,
+            };
+            if !valid || !request_id_valid(&body.client_request_id) {
                 return Err(invalid_argument());
             }
+            require_app(&body.source)?;
             let deadline = deadline(timeout_ms);
             let run = server.bound_run().map_err(server_failure)?;
             let mut attempt = server.signed_attempt(
@@ -85,6 +93,7 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
                 Some(&bytes(&body)),
                 deadline,
             )?;
+            require_source(&attempt, &body.source)?;
             // The CLI checks `aws.template` against its compiled pin before any AWS write.
             remove_approval(&mut attempt);
             Ok(attempt)
@@ -94,33 +103,61 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
             body,
             timeout_ms,
         } => {
-            if !request_id_valid(&body.request_id)
-                || body.input_revision > i32::MAX as u32
-                || cloud_stack_name_from_id(&body.stack_id, &body.account_id).is_none()
-            {
-                return Err(invalid_argument());
-            }
+            let (source, wire) = match &body {
+                CloudConnectSubmit::Aws {
+                    input_revision,
+                    account_id,
+                    stack_id,
+                    request_id,
+                } if request_id_valid(request_id)
+                    && *input_revision <= i32::MAX as u32
+                    && cloud_stack_name_from_id(stack_id, account_id).is_some() =>
+                {
+                    ("bedrock", bytes(&body))
+                }
+                CloudConnectSubmit::Gcp {
+                    input_revision,
+                    request_id,
+                    gcp_result,
+                    expect,
+                } if request_id_valid(request_id)
+                    && *input_revision <= i32::MAX as u32
+                    && gcp_result.check(expect) =>
+                {
+                    (
+                        "vertex",
+                        bytes(
+                            &json!({"input_revision":input_revision, "request_id":request_id, "gcp_result":gcp_result}),
+                        ),
+                    )
+                }
+                _ => return Err(invalid_argument()),
+            };
+            require_app(source)?;
             let run = server.bound_run().map_err(server_failure)?;
             let mut attempt = server.signed_attempt(
                 &run,
                 "PATCH",
                 "submit",
                 Some(&attempt_id),
-                Some(&bytes(&body)),
+                Some(&wire),
                 deadline(timeout_ms),
             )?;
+            require_source(&attempt, source)?;
             remove_approval(&mut attempt);
             Ok(attempt)
         }
         Command::CloudConnectPoll {
             attempt_id,
-            observed_aws_account_id,
+            expect,
             timeout_ms,
         } => {
-            if !cloud_account_id(&observed_aws_account_id) {
+            if !expect.valid() {
                 return Err(invalid_argument());
             }
-            server.poll(&attempt_id, &observed_aws_account_id, deadline(timeout_ms))
+            let reply = server.poll(&attempt_id, &expect, deadline(timeout_ms))?;
+            require_source(&reply, expect.source())?;
+            Ok(reply)
         }
         Command::CloudConnectCancel {
             attempt_id,
@@ -186,9 +223,27 @@ fn remove_approval(attempt: &mut Value) {
     }
 }
 
+fn require_source(attempt: &Value, source: &str) -> Result<(), Failure> {
+    if attempt["source"] != source {
+        return Err(invalid_server());
+    }
+    Ok(())
+}
+
+fn require_app(source: &str) -> Result<(), Failure> {
+    if source == "vertex" && !super::connections().supports_vertex() {
+        return Err(Failure::new(
+            "mac_app_required",
+            "Update the Ottto app and open it to approve with Touch ID.",
+            "set_up_on_mac",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_attempt(attempt: Value, id: Option<&str>) -> Result<Value, Failure> {
     if attempt["schema_version"] != CLOUD_CONNECT_ATTEMPT_SCHEMA
-        || attempt["source"] != "bedrock"
+        || !matches!(attempt["source"].as_str(), Some("bedrock" | "vertex"))
         || id.is_some_and(|id| attempt["attempt_id"] != id)
     {
         return Err(invalid_server());
@@ -415,17 +470,20 @@ impl SetupRunServer<'_> {
         Ok(attempt)
     }
 
-    fn poll(&self, id: &str, account: &str, deadline: Instant) -> Result<Value, Failure> {
+    fn poll(&self, id: &str, expect: &Expect, deadline: Instant) -> Result<Value, Failure> {
         let run = self.bound_run().map_err(server_failure)?;
         let mut attempt = self.read_attempt(Some(&run), id, deadline)?;
         let approval = attempt
             .as_object_mut()
             .and_then(|value| value.remove("approval"));
-        if attempt["account_id"]
-            .as_str()
-            .is_some_and(|bound| bound != account)
-        {
-            return Err(account_mismatch());
+        require_source(&attempt, expect.source())?;
+        if let Expect::AwsAccount(account) = expect {
+            if attempt["account_id"]
+                .as_str()
+                .is_some_and(|bound| bound != account)
+            {
+                return Err(account_mismatch());
+            }
         }
         if attempt["state"] != "cli_approval" {
             sign_queue().cancel_attempt(id);
@@ -433,6 +491,17 @@ impl SetupRunServer<'_> {
         }
         let Some(approval) = approval.filter(|approval| !approval.is_null()) else {
             return Ok(attempt);
+        };
+        require_app(expect.source())?;
+        let device = if matches!(expect, Expect::Gcp { .. }) {
+            let binding = ottto_core::FileDeviceStore::default()
+                .load_with_credential_generation()
+                .ok()
+                .flatten()
+                .ok_or_else(invalid_server)?;
+            Some((binding.device.device_id, binding.credential_generation))
+        } else {
+            None
         };
         let CheckedApproval {
             approval_id,
@@ -445,7 +514,8 @@ impl SetupRunServer<'_> {
                 audience: approval_audience(&run.api_base_url),
                 organization_id: &run.organization_id,
                 attempt_id: id,
-                account,
+                expect,
+                device,
             },
         )?;
         let approval_id = approval_id.as_str();
@@ -457,7 +527,7 @@ impl SetupRunServer<'_> {
             .ok_or_else(invalid_server)?;
         let browser_url = actions
             .iter()
-            .any(|action| action == "approve_in_browser")
+            .any(|action| matches!(expect, Expect::AwsAccount(_)) && action == "approve_in_browser")
             .then(|| approval["browser_url"].as_str())
             .flatten()
             .and_then(|offered| approval_browser_url(&run.api_base_url, id, offered));
@@ -532,6 +602,13 @@ impl SetupRunServer<'_> {
                 json!({"where": "browser", "browser_url": url, "approval_id": approval_id});
             return Ok(attempt);
         }
+        if matches!(expect, Expect::Gcp { .. }) {
+            return Err(Failure::new(
+                "mac_app_required",
+                "Open the Ottto app and set up Touch ID.",
+                "set_up_on_mac",
+            ));
+        }
         Err(Failure::new(
             "mac_app_required",
             "Approve cloud setup in the Ottto web app.",
@@ -555,7 +632,8 @@ pub(super) struct ApprovalScope<'a> {
     pub(super) audience: &'a str,
     pub(super) organization_id: &'a str,
     pub(super) attempt_id: &'a str,
-    pub(super) account: &'a str,
+    pub(super) expect: &'a Expect,
+    pub(super) device: Option<(String, u64)>,
 }
 
 /// Checks the R2 `approval` object for the scope's attempt before anything is queued for signing.
@@ -568,7 +646,8 @@ pub(super) fn checked_approval(
         audience,
         organization_id,
         attempt_id: id,
-        account,
+        expect,
+        ref device,
     } = *scope;
     let approval_id = approval["approval_id"]
         .as_str()
@@ -579,8 +658,49 @@ pub(super) fn checked_approval(
         .and_then(decode_base64url)
         .ok_or_else(invalid_server)?;
     let facts: Value = serde_json::from_slice(&payload).map_err(|_| invalid_server())?;
-    if facts["target"]["id"] != account || attempt["account_id"] != account {
-        return Err(account_mismatch());
+    let target = &facts["target"];
+    match expect {
+        Expect::AwsAccount(account) => {
+            if target["id"] != account.as_str() || attempt["account_id"] != account.as_str() {
+                return Err(account_mismatch());
+            }
+            if target["kind"] != "aws_account" || facts["grant"]["variant"] == "gcp_v3" {
+                return Err(invalid_server());
+            }
+        }
+        Expect::Gcp {
+            target: bound,
+            setup_code,
+        } => {
+            let (device_id, generation) = device.as_ref().ok_or_else(invalid_server)?;
+            let (project, account) =
+                gcp_export_table(&bound.export_table).ok_or_else(invalid_server)?;
+            let metrics: Vec<String> = serde_json::from_value(facts["grant"]["metrics"].clone())
+                .map_err(|_| invalid_server())?;
+            // The server signs sorted compact JSON. Round-tripping also rejects duplicate keys.
+            if bytes(&facts) != payload
+                || target["kind"] != "gcp_billing_export"
+                || facts["grant"]["variant"] != "gcp_v3"
+                || facts["operation"] == "reconnect"
+                || facts["device_id"] != device_id.as_str()
+                || *generation == 0
+                || facts["device_generation"] != *generation
+                || attempt["input_revision"].as_u64().is_none()
+                || target["export_table"] != bound.export_table
+                || target["project_id"] != project
+                || target["billing_account_id"] != account
+                || target["location"] != bound.location
+                || !bound.matches_resources(
+                    setup_code,
+                    target["pool"].as_str().unwrap_or_default(),
+                    target["provider"].as_str().unwrap_or_default(),
+                    target["view"].as_str().unwrap_or_default(),
+                )
+                || !bound.permits_metrics(&metrics)
+            {
+                return Err(invalid_server());
+            }
+        }
     }
     let sign_by = approval["sign_by"]
         .as_str()
@@ -590,8 +710,7 @@ pub(super) fn checked_approval(
     let operation = facts["operation"].as_str().ok_or_else(invalid_server)?;
     if facts["v"] != "ottto.cloud_connect.approval.v4"
         || facts["aud"] != audience
-        || facts["target"]["kind"] != "aws_account"
-        || facts["source"] != "bedrock"
+        || facts["source"] != expect.source()
         || facts["org_id"] != organization_id
         || facts["attempt_id"] != id
         || facts["approval_id"] != approval_id

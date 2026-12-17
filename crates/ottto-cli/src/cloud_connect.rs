@@ -1,6 +1,7 @@
 //! Cloud setup orchestration and CLI output.
 
 mod aws;
+mod gcp;
 mod stack;
 
 use self::aws::Aws;
@@ -11,7 +12,7 @@ use crate::{
 };
 use ottto_protocol::{
     cloud_uuid, expected_local_control_protocol_version, CliError, CliErrorCode,
-    CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit,
+    CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit, Expect,
     LocalControlCommand as Command, LocalControlRequest, RedactedValue,
     CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
@@ -41,6 +42,9 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
             };
             match reply {
                 Ok(value) => {
+                    if value["source"] == "vertex" {
+                        result.source = "vertex";
+                    }
                     result.account_id = string(&value, "account_id").map(str::to_owned);
                     result.state = string(&value, "state").map(str::to_owned);
                     result.web_url = web_url(&value);
@@ -57,13 +61,13 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 Err(error) => result.finish(&invocation, Some(error), None, None, None),
             }
         }
-        CloudCommand::Connect(args) => {
+        CloudCommand::Connect(mut args) => {
             let deadline = Instant::now() + Duration::from_secs(args.timeout);
             let mut result = ResultState {
                 source: args.source.slug(),
                 ..ResultState::default()
             };
-            let mut error = connect(&invocation, &args, deadline, &mut result).err();
+            let mut error = connect(&invocation, &mut args, deadline, &mut result).err();
             let resume = error
                 .as_mut()
                 .and_then(|error| resume_after(&args, invocation.output_mode, error, &result));
@@ -71,7 +75,11 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 &invocation,
                 error,
                 resume,
-                Some("Amazon Bedrock billing is connected."),
+                Some(if args.source.slug() == "vertex" {
+                    "Google Vertex AI billing is connected."
+                } else {
+                    "Amazon Bedrock billing is connected."
+                }),
                 None,
             )
         }
@@ -100,7 +108,10 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     timeout_ms,
                 }
             });
-            let settled = reply.map(|value| {
+            let settled = reply.and_then(|value| {
+                if value["source"] == "vertex" {
+                    result.source = "vertex";
+                }
                 result.account_id = string(&value, "account_id").map(str::to_owned);
                 result.state = string(&value, "state").map(str::to_owned);
                 result.web_url = web_url(&value);
@@ -110,10 +121,16 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     Reply::Settled,
                     invocation.output_mode,
                 );
+                if args.undo {
+                    gcp::undo(&value, &args.attempt, invocation.output_mode)?;
+                    result.cleanup = None;
+                }
+                Ok(())
             });
             match settled {
                 Ok(()) => {
                     let message = match result.state.as_deref() {
+                        _ if args.undo => "Vertex setup removed.",
                         Some("cancelled") => "Cloud setup cancelled.",
                         Some("expired") => "This cloud setup has already expired.",
                         Some("saved") => "This setup has already saved the connection.",
@@ -127,6 +144,9 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
                     argv.push(args.attempt);
+                    if args.undo {
+                        argv.push("--undo".into());
+                    }
                     add_profile_flag(&mut argv, args.profile.as_deref());
                     add_output_flags(&mut argv, invocation.output_mode);
                     result.finish(&invocation, Some(error), Some(argv), None, None)
@@ -139,6 +159,8 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
 #[derive(Default)]
 struct ResultState {
     source: &'static str,
+    target: Option<Value>,
+    choices: Vec<String>,
     attempt_id: Option<String>,
     account_id: Option<String>,
     state: Option<String>,
@@ -253,7 +275,7 @@ impl ResultState {
             |error| error.message.as_ref(),
         );
         let connect_url = self.connect_url(action, error);
-        json!({
+        let mut output = json!({
             "schema_version": SCHEMA,
             "status": self.state.as_deref().unwrap_or(if error.is_some() { "failed" } else { "connected" }),
             "source": if self.source.is_empty() { "bedrock" } else { self.source },
@@ -274,7 +296,14 @@ impl ResultState {
             "cleanup": self.cleanup.as_ref().or(self.predecessor_cleanup.as_ref()),
             "predecessor_cleanup": self.predecessor_cleanup,
             "attempt": status_payload,
-        })
+        });
+        if let Some(target) = &self.target {
+            output["target"] = target.clone();
+        }
+        if !self.choices.is_empty() {
+            output["choices"] = json!(self.choices);
+        }
+        output
     }
 }
 
@@ -466,16 +495,12 @@ fn daemon_failure(error: CliError) -> Failure {
 
 fn connect(
     invocation: &Invocation,
-    args: &CloudConnectArgs,
+    args: &mut CloudConnectArgs,
     deadline: Instant,
     result: &mut ResultState,
 ) -> Result<(), Failure> {
-    if args.source.slug() != "bedrock" {
-        return Err(Failure::new(
-            "source_web_only",
-            "Connect Google Vertex AI in the Ottto web app.",
-            "use_web",
-        ));
+    if args.source.slug() == "vertex" {
+        return gcp::connect(invocation, &mut args.0, deadline, result);
     }
     if args
         .profile
@@ -506,6 +531,7 @@ fn connect(
     let mut session = aws.export(deadline)?;
     let account = aws.identity(&session, deadline)?;
     result.account_id = Some(account.clone());
+    let expect = Expect::AwsAccount(account.clone());
     progress(invocation, "aws_identity", json!({"account_id": account}));
 
     // A resumed request first reads the attempt it reached. Once that attempt saved or ended, the
@@ -524,7 +550,7 @@ fn connect(
             attempt["state"].as_str(),
             Some("saved" | "expired" | "cancelled")
         ) {
-            return poll(invocation, deadline, result, attempt, id, &account);
+            return poll(invocation, deadline, result, attempt, id, &expect);
         }
     }
 
@@ -534,7 +560,8 @@ fn connect(
         restart: args.restart,
         metrics: args.metrics,
         client_request_id,
-        observed_aws_account_id: account.clone(),
+        observed_aws_account_id: Some(account.clone()),
+        gcp_target: None,
     };
     let mut attempt = call(invocation, deadline, |timeout_ms| {
         Command::CloudConnectEnsure {
@@ -665,7 +692,7 @@ fn connect(
             )
         })?;
         progress(invocation, "stack_ready", json!({"attempt_id": id}));
-        let body = CloudConnectSubmit {
+        let body = CloudConnectSubmit::Aws {
             input_revision: revision,
             account_id: account.clone(),
             stack_id: stack,
@@ -680,7 +707,7 @@ fn connect(
         })?;
         progress(invocation, "submitted", json!({"attempt_id": id}));
     }
-    poll(invocation, deadline, result, attempt, &id, &account)
+    poll(invocation, deadline, result, attempt, &id, &expect)
 }
 
 /// The server's plan lines (access, billing reach and usage), else two fixed lines from an
@@ -748,14 +775,18 @@ fn poll(
     result: &mut ResultState,
     mut attempt: Value,
     id: &str,
-    account: &str,
+    expect: &Expect,
 ) -> Result<(), Failure> {
     let mut last_stage = String::new();
     let mut last_approval = Value::Null;
     let mut approved = false;
     loop {
         let state = string(&attempt, "state").ok_or_else(invalid_server)?;
-        if attempt["account_id"] != account {
+        if attempt["source"] != expect.source() {
+            return Err(invalid_server());
+        }
+        result.web_url = web_url(&attempt).or(result.web_url.take());
+        if matches!(expect, Expect::AwsAccount(id) if attempt["account_id"] != id.as_str()) {
             return Err(Failure::new(
                 "account_mismatch",
                 "The setup is for a different AWS account.",
@@ -782,6 +813,9 @@ fn poll(
                 let code = string(&attempt, "code").unwrap_or(state);
                 let message = string(&attempt, "message")
                     .unwrap_or("Cloud setup ended. Run the command again.");
+                if expect.source() == "vertex" && attempt["next_action"] == "use_web" {
+                    return Err(Failure::new(code, message, "use_web"));
+                }
                 let action = if attempt["next_action"] == "restart" {
                     "restart"
                 } else {
@@ -809,6 +843,9 @@ fn poll(
                 }
             }
             "cli_approval" => {
+                if expect.source() == "vertex" && attempt["next_action"] == "set_up_on_mac" {
+                    return Err(gcp::app_required());
+                }
                 if attempt["next_action"] == "use_web" {
                     return Err(Failure::new(
                         "no_approval_method",
@@ -848,7 +885,7 @@ fn poll(
             match call(invocation, deadline, |timeout_ms| {
                 Command::CloudConnectPoll {
                     attempt_id: id.into(),
-                    observed_aws_account_id: account.into(),
+                    expect: expect.clone(),
                     timeout_ms,
                 }
             }) {
@@ -905,6 +942,9 @@ fn ended_cleanup(
     reply: Reply,
     mode: OutputMode,
 ) -> Option<Value> {
+    if value["source"] == "vertex" {
+        return gcp::cleanup(value, reply);
+    }
     let reference: CleanupReference =
         serde_json::from_value(value["ended_attempt_cleanup"].clone()).ok()?;
     let own = value["attempt_id"].as_str() == Some(reference.attempt_id.as_str());
@@ -968,7 +1008,7 @@ fn predecessor_cleanup(
 /// A failed read of the attempt: a read that may succeed later keeps the same resume command
 /// (`repeat`), since the attempt may still be open and saving. Say so, and that `--restart` is
 /// not a targeted way out.
-fn explain_failed_read(error: &mut Failure, repeat: bool) {
+fn explain_failed_read(error: &mut Failure, repeat: bool, source: &str) {
     let reason = error.message.trim_end().to_owned();
     let resume = if repeat {
         "Could not read the setup this command resumes, so the resume command is unchanged: run \
@@ -980,7 +1020,7 @@ fn explain_failed_read(error: &mut Failure, repeat: bool) {
     error.message = format!(
         "{reason} {resume} --restart does not target that setup: it ends whatever cloud setup is \
          current for this workspace on this Mac and starts a new one. Check `ottto cloud status \
-         --source bedrock` first, and restart only after confirming that setup is the one to \
+         --source {source}` first, and restart only after confirming that setup is the one to \
          replace."
     )
     .trim_start()
@@ -1003,7 +1043,7 @@ fn resume_after(
         .filter(|_| !ends_attempt(error, result.state.as_deref()));
     let attempt_id = request_id.and(result.attempt_id.as_deref());
     if result.read_failed {
-        explain_failed_read(error, request_id.is_some());
+        explain_failed_read(error, request_id.is_some(), args.source.slug());
         // A read that ended the attempt gets no resume command.
         request_id?;
     }
@@ -1114,6 +1154,9 @@ fn resume(
         .collect();
     if args.metrics {
         argv.push("--metrics".into());
+    }
+    if args.source.slug() == "vertex" {
+        gcp::resume_flags(args, &mut argv, request_id.is_some() && !restart);
     }
     if args.reconnect {
         argv.push("--reconnect".into());

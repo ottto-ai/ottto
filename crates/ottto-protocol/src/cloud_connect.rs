@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION: u16 = 29;
+pub const CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION: u16 = 30;
 /// Maximum accepted budget for a command's `timeout_ms` field.
 pub const CLOUD_CONNECT_MAX_TIMEOUT_MS: u64 = 90_000;
 pub const CLOUD_CONNECT_ATTEMPT_SCHEMA: &str = "cloud_connect_agent.v4";
@@ -16,15 +16,180 @@ pub struct CloudConnectEnsure {
     pub restart: bool,
     pub metrics: bool,
     pub client_request_id: String,
-    pub observed_aws_account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_aws_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gcp_target: Option<GcpTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudConnectSubmit {
-    pub input_revision: u32,
-    pub account_id: String,
-    pub stack_id: String,
-    pub request_id: String,
+#[serde(untagged, deny_unknown_fields)]
+pub enum CloudConnectSubmit {
+    Aws {
+        input_revision: u32,
+        account_id: String,
+        stack_id: String,
+        request_id: String,
+    },
+    Gcp {
+        input_revision: u32,
+        request_id: String,
+        gcp_result: Box<GcpSetupResult>,
+        expect: Expect,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expect {
+    AwsAccount(String),
+    Gcp {
+        target: GcpTarget,
+        setup_code: String,
+    },
+}
+
+impl Expect {
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::AwsAccount(_) => "bedrock",
+            Self::Gcp { .. } => "vertex",
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::AwsAccount(id) => cloud_account_id(id),
+            Self::Gcp { target, setup_code } => target.view(setup_code).is_some(),
+        }
+    }
+}
+
+pub fn gcp_project(id: &str) -> bool {
+    (6..=30).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && !id.ends_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Standard or detailed export. The final three groups identify the billing account.
+pub fn gcp_export_table(table: &str) -> Option<(&str, String)> {
+    let (project, rest) = table.split_once('.')?;
+    let (dataset, name) = rest.split_once('.')?;
+    let id = name
+        .strip_prefix("gcp_billing_export_v1_")
+        .or_else(|| name.strip_prefix("gcp_billing_export_resource_v1_"))?;
+    (table.len() <= 1100
+        && gcp_project(project)
+        && (1..=1024).contains(&dataset.len())
+        && dataset
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && id.len() == 20
+        && id.bytes().enumerate().all(|(i, b)| {
+            if i == 6 || i == 13 {
+                b == b'_'
+            } else {
+                b.is_ascii_hexdigit() && !b.is_ascii_lowercase()
+            }
+        }))
+    .then(|| (project, id.replace('_', "-")))
+}
+
+fn suffix(code: &str) -> Option<&str> {
+    let pin = code.strip_prefix("OTTTO-SETUP-")?;
+    (pin.len() == 26
+        && pin
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)))
+    .then(|| &pin[..8])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpTarget {
+    pub export_table: String,
+    pub location: String,
+    pub metrics_projects: Vec<String>,
+}
+
+impl GcpTarget {
+    pub fn valid(&self) -> bool {
+        gcp_export_table(&self.export_table).is_some()
+            && (2..=40).contains(&self.location.len())
+            && self.location.as_bytes()[0].is_ascii_alphabetic()
+            && self
+                .location
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && self.metrics_projects.len() <= 20
+            && self.metrics_projects.iter().all(|p| gcp_project(p))
+            && self
+                .metrics_projects
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+    }
+
+    pub fn view(&self, code: &str) -> Option<String> {
+        if !self.valid() {
+            return None;
+        }
+        let (project, _) = self.export_table.split_once('.')?;
+        let location = self.location.to_ascii_lowercase().replace('-', "_");
+        Some(format!(
+            "{project}.ottto_ai_billing_{location}.vertex_rows_{}",
+            suffix(code)?
+        ))
+    }
+
+    pub fn matches_resources(&self, code: &str, pool: &str, provider: &str, view: &str) -> bool {
+        suffix(code)
+            .is_some_and(|p| pool == format!("ottto-{p}") && provider == format!("ottto-aws-{p}"))
+            && self.view(code).as_deref() == Some(view)
+    }
+
+    pub fn permits_metrics(&self, metrics: &[String]) -> bool {
+        metrics.windows(2).all(|pair| pair[0] < pair[1])
+            && metrics.iter().all(|p| self.metrics_projects.contains(p))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpSetupResult {
+    pub project_id: String,
+    pub project_number: String,
+    pub pool_id: String,
+    pub provider_id: String,
+    pub billing_export_table: String,
+    pub location: String,
+    pub script_version: String,
+    pub billing_view: String,
+    pub metrics_requested: Vec<String>,
+    pub metrics_effective: Vec<String>,
+}
+
+impl GcpSetupResult {
+    pub fn check(&self, expect: &Expect) -> bool {
+        let Expect::Gcp { target, setup_code } = expect else {
+            return false;
+        };
+        self.script_version == GCP_SCRIPT_PIN.0
+            && (1..=20).contains(&self.project_number.len())
+            && self.project_number.bytes().all(|b| b.is_ascii_digit())
+            && self.billing_export_table == target.export_table
+            && target.export_table.split('.').next() == Some(self.project_id.as_str())
+            && self.location == target.location
+            && self.metrics_requested == target.metrics_projects
+            && target.permits_metrics(&self.metrics_effective)
+            && target.matches_resources(
+                setup_code,
+                &self.pool_id,
+                &self.provider_id,
+                &self.billing_view,
+            )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +210,11 @@ pub enum TemplatePinId {
 /// object versions). CloudFormation reads the pinned version from here.
 pub const TEMPLATE_ORIGIN: &str =
     "https://ottto-cloud-connect-templates.s3.us-east-1.amazonaws.com";
+
+pub const GCP_SCRIPT_PIN: (&str, &str) = (
+    "v4",
+    "40baca6bd5872c15c10ea3f12497604b403a68f258f1fe953bba905f4edf0af2",
+);
 
 /// Immutable object versions and their digests, published once. An absent pin keeps CLI setup
 /// disabled for that template. Bedrock v1 was published on 2026-11-26.
@@ -238,5 +408,46 @@ mod tests {
             id.pin().and_then(TemplatePin::url),
             Some(format!("{TEMPLATE_ORIGIN}/{key}?versionId={version}")),
         );
+    }
+}
+
+/// [behaviour] Both submit boundaries reject any result outside the pinned grant.
+#[test]
+fn vertex_result_is_bound() {
+    let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
+    let expect = Expect::Gcp {
+        target: GcpTarget {
+            export_table: table.into(),
+            location: "EU".into(),
+            metrics_projects: vec!["my-test".into()],
+        },
+        setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
+    };
+    let good = serde_json::json!({"project_id":"my-test","project_number":"123","pool_id":"ottto-abcdefgh","provider_id":"ottto-aws-abcdefgh","billing_export_table":table,"location":"EU","script_version":"v4","billing_view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_requested":["my-test"],"metrics_effective":[]});
+    let valid = |value| {
+        serde_json::from_value::<GcpSetupResult>(value)
+            .unwrap()
+            .check(&expect)
+    };
+    assert!(valid(good.clone()));
+    for key in [
+        "project_id",
+        "project_number",
+        "pool_id",
+        "provider_id",
+        "billing_export_table",
+        "location",
+        "script_version",
+        "billing_view",
+        "metrics_requested",
+        "metrics_effective",
+    ] {
+        let mut altered = good.clone();
+        altered[key] = if key.starts_with("metrics") {
+            serde_json::json!(["another"])
+        } else {
+            serde_json::json!("invalid")
+        };
+        assert!(!valid(altered), "{key}");
     }
 }
