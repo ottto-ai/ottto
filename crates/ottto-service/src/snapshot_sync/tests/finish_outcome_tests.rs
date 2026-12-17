@@ -701,6 +701,51 @@ fn settled(cycle: &Cycle, body: &transition::Accepted) -> bool {
             .contains(fingerprint)
 }
 
+/// [money] Re-registering a home under another id between scan and
+/// finish withholds the stale label without refusing the ordinary offer.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn replaced_folder_id_still_posts_and_settles() {
+    let server = AckScriptedServer::new();
+    *server.observer.lock().unwrap() = Some(AckBatchObserver {
+        hint_fields: json!({"config_root_sources":["claude_code"]})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let mut home = AckFinishHome::new(&server);
+    let store = ottto_core::FileClaudeConfigSlotSettingsStore::default();
+    assert!(store.path().starts_with(&home.support));
+    let dir = home.fixture.home.join("slot");
+    let projects = dir.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::rename(
+        home.fixture.home.join(".claude/projects/-synthetic-repo"),
+        projects.join("-synthetic-repo"),
+    )
+    .unwrap();
+    let register = || {
+        store
+            .register_path(1, dir.to_string_lossy().into_owned())
+            .unwrap()
+            .external_slots[0]
+            .slot_id
+            .clone()
+    };
+    let first = register();
+    let (prep, index, scan) = home.prepare_raw();
+    assert_eq!(scan.snapshots.len(), 1);
+    assert_eq!(scan.folders.id(&scan.snapshots[0]), Some(first.as_str()));
+    store.remove(1, &first).unwrap();
+    assert_ne!(register(), first);
+    home.finish(prep, index, scan).unwrap();
+    let offered = server.offered.lock().unwrap();
+    assert_eq!(offered.len(), 1);
+    assert!(offered[0].get("config_root_id").is_none());
+}
+
 fn folder_offer(
     cycle: &mut Cycle,
     source: SnapshotSource,
