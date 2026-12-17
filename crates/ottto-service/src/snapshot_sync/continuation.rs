@@ -1714,7 +1714,12 @@ pub(super) fn prepare_continuation_source(
         false,
         inputs.cache_observations_enabled,
     );
-    let roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
+    let mut roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
+    index.admit_folders(
+        source,
+        &crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?,
+        &mut roots,
+    );
     // Reuse the ordinary page's namespace and durable pass, including GC/breaker state.
     let sampled_scope = cycle_sampled_scope(
         &inputs.account_witness,

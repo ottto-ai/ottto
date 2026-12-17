@@ -117,7 +117,30 @@ fn envelope(body: &ReceiptBody) -> Value {
     }
 }
 
-fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody) {
+fn project(c: &mut Corpus, source: SnapshotSource, mut prior: ScanIndex) -> ScanIndex {
+    let scope =
+        crate::snapshot_roots::confirmed::Scope::capture(&c.support, &c.base, source).unwrap();
+    assert!(!scope.incomplete());
+    let mut roots = c.roots();
+    prior.admit_folders(source, &scope, &mut roots);
+    c.additional_roots = roots.into_iter().skip(1).collect();
+    prior
+}
+fn register(c: &Corpus, tree: &Path, source: SnapshotSource) -> String {
+    let mut registry = crate::snapshot_roots::confirmed::Registry::load(&c.support).unwrap();
+    let id = registry
+        .add(&c.base, source, tree.parent().unwrap())
+        .unwrap()
+        .id;
+    registry.save(&c.support).unwrap();
+    id
+}
+fn stop(c: &Corpus, id: &str) {
+    let mut registry = crate::snapshot_roots::confirmed::Registry::load(&c.support).unwrap();
+    registry.remove(SnapshotSource::ClaudeCode, id).unwrap();
+    registry.save(&c.support).unwrap();
+}
+fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody, admitted: ReceiptBody) {
     let original = envelope(&first);
     assert_eq!(original["snapshots"][0]["source_session_id"], ROOT);
     assert_eq!(original["snapshots"].as_array().unwrap().len(), 1);
@@ -127,7 +150,8 @@ fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody) {
     assert!(added.get("config_root_id").is_none());
     assert_eq!(both, original, "{name}: sibling or envelope changed");
     save_inputs(c);
-    receipt(name, &[first]);
+    assert_eq!(admitted.cross_build(), control.cross_build());
+    receipt(name, &[admitted]);
     let control_name = format!("{name}_control");
     save_inputs_as(c, Path::new(&control_name));
     receipt(&control_name, &[control]);
@@ -174,7 +198,17 @@ fn claude_folder_admission() {
             let item = body(&control, COPY).unwrap();
             assert_eq!((item.request_count, item.input_tokens), (1, 10));
             assert_eq!(item.removed_request_count, Some(if copied { 2 } else { 0 }));
-            paired(&c, name, claude_body(&first), claude_body(&control));
+            let tree = c.additional_roots.pop().unwrap();
+            register(&c, &tree, SnapshotSource::ClaudeCode);
+            let index = project(&mut c, SnapshotSource::ClaudeCode, ScanIndex::default());
+            let admitted = claude_page(&c, &E2ScanFixture::default(), index);
+            paired(
+                &c,
+                name,
+                claude_body(&first),
+                claude_body(&control),
+                claude_body(&admitted),
+            );
         });
     }
 }
@@ -214,7 +248,17 @@ fn codex_folder_admission() {
                 .sum::<u64>(),
             40
         );
-        paired(&c, name, codex_body(first), codex_body(control));
+        let tree = c.additional_roots.pop().unwrap();
+        register(&c, &tree, SnapshotSource::Codex);
+        let index = project(&mut c, SnapshotSource::Codex, ScanIndex::default());
+        let (_, admitted) = codex_page(&c, index, creator);
+        paired(
+            &c,
+            name,
+            codex_body(first),
+            codex_body(control),
+            codex_body(admitted),
+        );
     }
 }
 
@@ -309,10 +353,14 @@ fn claude_folder_accepted_scope() {
             let disk = Disk::new(&c);
             let (scanner, prior) = warm_claude(&c, &disk);
             assert!(prior.files.contains_key(path.to_str().unwrap()));
-            if omit {
-                c.additional_roots.clear();
+            let tree = c.additional_roots.pop().unwrap();
+            let id = register(&c, &tree, SnapshotSource::ClaudeCode);
+            stop(&c, &id);
+            if !omit {
+                assert_ne!(id, register(&c, &tree, SnapshotSource::ClaudeCode));
             }
             input_clock(&c.root(ROOT, &resumed(ROOT, &[A, B])));
+            let prior = project(&mut c, SnapshotSource::ClaudeCode, prior);
             let page = claude_page(&c, &scanner, prior);
             assert_eq!(page.scan.snapshots.len(), 1);
             assert_eq!(body(&page, ROOT).unwrap().request_count, 2);
@@ -418,10 +466,12 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
     let mut offers = Vec::new();
     let mut accepted = None;
     let mut now = 1_793_084_400;
+    let id = register(&c, &trees[omitted], source);
     let stages = ["union", "omit", "grow", "restart", "rejoin"];
     for (step, stage) in stages.into_iter().enumerate() {
         match stage {
             "omit" => {
+                stop(&c, &id);
                 c.additional_roots.remove(omitted);
             }
             "grow" => {
@@ -430,7 +480,10 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
                 input_clock(survivor);
             }
             "restart" => owner = disk.owner(source),
-            "rejoin" => c.additional_roots = trees.to_vec(),
+            "rejoin" => {
+                assert_ne!(id, register(&c, &trees[omitted], source));
+                c.additional_roots = trees.to_vec()
+            }
             _ => {}
         }
         let count = step as u64 + 1;
@@ -444,11 +497,22 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
         let mut sibling_posts = 0;
         for visit in 1..=2 {
             let (page, holds) = with_scan_clock(now, || {
+                let prior = project(&mut c, source, prior);
                 let mut page = c.raw(&owner, prior, 100, true, &[]);
                 page.enrich(&c);
                 let holds = page.finish();
                 (page, holds)
             });
+            if (1..=3).contains(&step) {
+                for path in &copies {
+                    let key = path.to_str().unwrap();
+                    assert_eq!(
+                        serde_json::to_value(&page.index.files[key]).unwrap(),
+                        serde_json::to_value(&page.committed.files[key]).unwrap()
+                    );
+                }
+                assert!(body(&page, COPY).is_none());
+            }
             let independent = body(&page, ROOT);
             if let Some(item) = independent {
                 assert_eq!((item.request_count, item.input_tokens), (count, 11 * count));
@@ -488,6 +552,7 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
         now += 7 * 60 * 60;
     }
     assert_eq!(accepted, Some((5, 100 + growth)));
+    let prior = project(&mut c, source, prior);
     let quiet = with_scan_clock(now, || claude_page(&c, &disk.owner(source), prior));
     assert!(quiet.scan.snapshots.is_empty());
     receipt(name, &offers);

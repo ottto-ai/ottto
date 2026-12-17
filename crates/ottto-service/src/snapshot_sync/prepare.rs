@@ -896,12 +896,13 @@ pub(super) fn prepare_sync_source_inner(
     }
     crate::local_resource_diagnostics::prepare_due(due);
 
-    let roots = crate::snapshot_roots::scan_roots(
+    let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
+    let mut roots = crate::snapshot_roots::scan_roots(
         source,
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
-    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
+    let legacy_count = roots.len();
     if let Some(counts) = scan_agent_status_collection.codex_status_counts {
         counts.record_stage_fields();
     }
@@ -956,6 +957,8 @@ pub(super) fn prepare_sync_source_inner(
         &upload_destination_namespace,
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
     )?;
+    index.admit_folders(source, &scope, &mut roots);
+    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
     let claims = stage_memory::interval(Stage::Claims);
     let first_census_end = crate::backfill::record_first_census(
         support_dir,
@@ -1248,7 +1251,10 @@ pub(super) fn prepare_sync_source_inner(
     Ok(Some(SourcePreparation {
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),
-        claude_scan_roots: mode.map(|_| roots),
+        claude_scan_roots: mode.map(|_| {
+            roots.truncate(legacy_count);
+            roots
+        }),
         account_witness,
         scan_started_at,
         activity_hint,

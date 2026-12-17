@@ -269,7 +269,8 @@ fn schedule_claude_twins(
     // forces the whole family, and so does any other forced cause.
     let settled = |key: &String| {
         let path = Path::new(key);
-        std::fs::metadata(path).is_ok_and(|meta| index.listing_unchanged(path, &meta))
+        !index.parked(key)
+            && std::fs::metadata(path).is_ok_and(|meta| index.listing_unchanged(path, &meta))
     };
     let mut scoped = BTreeMap::new();
     let mut seeds = Vec::new();
@@ -355,7 +356,9 @@ fn pull_in_forced_families(
     .into_iter()
     .inspect(|_| crate::local_resource_diagnostics::forced_family_member_pulled())
     .chain(schedule.root_homes.iter().map(PathBuf::from))
-    .filter(|path| !already_identified.contains(&local_index_key(path)))
+    .filter(|path| {
+        !index.admission.parked(path) && !already_identified.contains(&local_index_key(path))
+    })
     .collect::<BTreeSet<_>>();
     if let Some(traversal) = index.traversal.as_mut() {
         traversal.pending_candidates.retain(|pending| {
@@ -892,6 +895,12 @@ impl OwnedSourceScan {
             sampled_audit::expired_growth_claims(source, index, sampled_scan::now_seconds());
         #[cfg(test)]
         trace_projection::permute_candidates(index.traversal.as_mut().expect("traversal"));
+        index
+            .traversal
+            .as_mut()
+            .expect("traversal")
+            .pending_candidates
+            .retain(|c| !index.admission.parked(&c.path));
         let tier_gate = TierGate::new(source, index);
         let mut selection_traversal = index.traversal.take().expect("traversal initialized");
         let traversal = &mut selection_traversal;

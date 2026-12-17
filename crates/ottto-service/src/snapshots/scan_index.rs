@@ -3,6 +3,7 @@
 //! digests it records.
 
 mod accounts;
+mod admission;
 mod candidate_decision;
 pub(super) mod checkpoint_lock;
 pub(super) mod entry;
@@ -29,6 +30,8 @@ use serde_lenient::{deserialize_lenient_default, deserialize_unsettled_causes};
 /// each new field's save rule there (serde `skip_serializing*` keys here are inert).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScanIndex {
+    #[serde(skip)]
+    pub(super) admission: admission::Admission,
     /// V2-only custody and growth debt; absent on ordinary v1 paths.
     #[serde(skip)]
     pub(super) v2: Option<Box<state_v2::IndexState>>,
@@ -463,6 +466,7 @@ impl UnsettledUploadCause {
 impl Default for ScanIndex {
     fn default() -> Self {
         Self {
+            admission: Default::default(),
             v2: None,
             claude_money_birth_store: Default::default(),
             decode_holds: lenient_decode::Holds::default(),
@@ -788,7 +792,8 @@ impl ScanIndex {
             scan.state_census_complete && scan.sidecar_census_complete && !progress_blocking;
         let eligible = |key: &str| {
             let blocked = |fp: &String| held.contains(fp) || quarantined.contains_key(fp);
-            !self.decode_holds_file(key)
+            !self.parked(key)
+                && !self.decode_holds_file(key)
                 && membership
                     .get(key)
                     .is_none_or(|fps| !fps.iter().any(blocked))

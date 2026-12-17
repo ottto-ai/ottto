@@ -1010,7 +1010,7 @@ impl super::ScanIndex {
         {
             if let Some(keys) = path_twins(groups, &member) {
                 for (key, _) in keys {
-                    if self.claude_money_birth_store.staged(key) {
+                    if self.parked(key) || self.claude_money_birth_store.staged(key) {
                         continue;
                     }
                     // Exactly one metadata read per indexed twin per page. No content read.
@@ -1025,7 +1025,7 @@ impl super::ScanIndex {
             .map(|keys| {
                 // Only indexed twins carry a size to reserve.
                 keys.iter()
-                    .filter(|(key, _)| key != index_key)
+                    .filter(|(key, _)| key != index_key && !self.parked(key))
                     .filter_map(|(key, size)| Some((key.clone(), (*size)?)))
                     .collect()
             })

@@ -280,14 +280,16 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
         })
         .map(PathBuf::from)
         .filter(|known| {
-            fs::symlink_metadata(known)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            !index.admission.excluded(known)
+                && fs::symlink_metadata(known)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         })
         .collect::<Vec<_>>();
     let out_of_scope = |key: &str| {
         let key = Path::new(key);
-        deconfigured_roots.iter().any(|root| key.starts_with(root))
-            && !roots.iter().any(|root| key.starts_with(root))
+        index.admission.excluded(key)
+            || deconfigured_roots.iter().any(|root| key.starts_with(root))
+                && !roots.iter().any(|root| key.starts_with(root))
     };
     if prior_traversal_context_matches {
         index.legacy_unresolved_root_file_witnesses.retain(|key| {
@@ -599,6 +601,7 @@ pub(in crate::snapshots) fn changed_watcher_hints(
         .and_then(|walk| rfc3339_unix_seconds(&walk.census_window_end));
     hinted_paths
         .iter()
+        .filter(|path| index.admission.hint(path))
         .filter(|path| {
             index.reason_reoffer_leased(&local_index_key(path))
                 || index.quarantine_retry_leased(&local_index_key(path))
@@ -916,7 +919,8 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
         .observed_index_keys
         .iter()
         .filter(|key| {
-            !index.files.contains_key(*key)
+            !index.parked(key)
+                && !index.files.contains_key(*key)
                 && !traversal.residue.index_keys.contains(*key)
                 && !traversal
                     .residue

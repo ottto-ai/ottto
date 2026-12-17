@@ -1317,6 +1317,9 @@ pub(super) fn expired_growth_claims(
         .growth_retention
         .iter()
         .filter_map(|(key, state)| {
+            if index.parked(key) {
+                return None;
+            }
             state.predecessor_size?;
             let claim = state.last_growth_full_unix?;
             let expired_secs = now.checked_sub(claim.saturating_add(GROWTH_FULL_INTERVAL))?;
@@ -1333,8 +1336,9 @@ pub(super) fn expired_growth_claims(
 /// `expired_growth_claims` is non-empty, without its wake diagnostic.
 pub(super) fn growth_claim_expired(index: &ScanIndex, now: u64) -> bool {
     growth_active(index)
-        && index.v2().growth_retention.values().any(|state| {
-            state.predecessor_size.is_some()
+        && index.v2().growth_retention.iter().any(|(key, state)| {
+            !index.parked(key)
+                && state.predecessor_size.is_some()
                 && state
                     .last_growth_full_unix
                     .is_some_and(|claim| now >= claim.saturating_add(GROWTH_FULL_INTERVAL))

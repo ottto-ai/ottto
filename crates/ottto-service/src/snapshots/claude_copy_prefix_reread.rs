@@ -160,6 +160,10 @@ fn closure(index: &ScanIndex, listed: &Request) -> Result<Request> {
         &forced,
     );
     closed.extend(holders);
+    ensure!(
+        !closed.iter().any(|p| index.admission.parked(p)),
+        "incomplete scope"
+    );
     plan(
         closed.iter().map(|p| member(p)).collect::<Result<_>>()?,
         listed.window_days,
@@ -182,6 +186,13 @@ pub(crate) fn prepare(
         return Ok(Vec::new());
     }
     let request: Request = bounded_json(&path)?;
+    if request
+        .members
+        .iter()
+        .any(|m| index.admission.parked(&m.path))
+    {
+        return Ok(Vec::new());
+    }
     // An accepted nonce already published this request's debt in the index;
     // ordinary re-owe and selection own it now. A refused spent request is
     // retired, never re-armed; the index debt is left exactly as it is.

@@ -1,8 +1,10 @@
 //! Local transcript admission. Neither a registration nor a sighting is account proof.
-use super::*;
+use super::{folder_roots, folders, SnapshotSource};
 use crate::context_footprint::{open_regular, volume_is_local};
+use anyhow::Result;
 use folders::{Folder, Kind};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::{
     cell::Cell,
     fs,
@@ -337,3 +339,29 @@ impl Scope {
                 .any(|e| folder_roots(self.source, &e.row.path).any(|t| path.starts_with(t)))
     }
 }
+
+impl Scope {
+    pub(crate) fn stopped_trees(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| !e.row.active)
+            .flat_map(|e| folder_roots(self.source, &e.row.path))
+    }
+    pub(crate) fn unavailable_trees(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.row.active && e.trees.is_empty())
+            .flat_map(|e| folder_roots(self.source, &e.row.path))
+    }
+    pub(crate) fn extend_watch(&self, roots: &mut Vec<(SnapshotSource, PathBuf)>) {
+        for (root, _) in self.entries.iter().flat_map(|e| &e.trees) {
+            let pair = (self.source, root.clone());
+            if !roots.contains(&pair) {
+                roots.push(pair)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -108,7 +108,12 @@ pub(crate) fn watcher_roots(
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
     let read = registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())
         .map(|homes| homes.filter_map(Result::ok).collect());
-    watcher_roots_with(home, read, prior)
+    let mut roots = watcher_roots_with(home, read, prior)?;
+    for source in SnapshotSource::ALL {
+        confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source)?
+            .extend_watch(&mut roots);
+    }
+    Ok(roots)
 }
 
 /// An unreadable slot registry keeps the `prior` watcher's Codex roots (the

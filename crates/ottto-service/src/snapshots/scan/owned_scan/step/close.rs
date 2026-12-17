@@ -41,6 +41,9 @@ impl OwnedSourceScan {
                 },
             };
         }
+        self.census
+            .removed_index_keys
+            .retain(|key| !self.index.parked(key));
         // Fold this page's census into the traversal.
         // Current-page metadata/open uncertainty must reach every F4
         // caller before any hold can retire. The remaining census fold
@@ -289,7 +292,8 @@ impl OwnedSourceScan {
                     .files
                     .iter()
                     .filter(|(key, entry)| {
-                        entry.codex_history_is_protected()
+                        !self.index.parked(key)
+                            && entry.codex_history_is_protected()
                             && !self
                                 .index
                                 .traversal
@@ -570,13 +574,16 @@ impl OwnedSourceScan {
         );
         self.snapshots
             .retain(|item| !self.index.decode_holds_snapshot(self.source, item));
-        let census_complete = census_complete && self.index.decode_holds.is_empty();
+        let census_complete = census_complete
+            && self.index.decode_holds.is_empty()
+            && !self.index.admission.incomplete();
         if census_complete {
             // Only a healthy EFFECTIVE terminal can prove a
             // carried file gone. A raw terminal, another file's census,
             // or an unknown original association cannot retire its ACKs.
             self.index.accepted_rebuild_incidence.retain(|key, _| {
-                key.is_empty()
+                self.index.admission.parked(Path::new(key))
+                    || key.is_empty()
                     || traversal_snapshot.observed_index_keys.contains(key)
                     || traversal_snapshot.residue.index_keys.contains(key)
                     || self.index.files.contains_key(key)

@@ -173,7 +173,10 @@ pub(in crate::snapshots) fn retire_absent(
         return;
     };
     absent.retain(|key| {
-        !observed.contains(key) && !residue.contains(key) && !index.files.contains_key(key)
+        !index.parked(key)
+            && !observed.contains(key)
+            && !residue.contains(key)
+            && !index.files.contains_key(key)
     });
     let mut retire = BTreeSet::new();
     let (mut kept_debt, mut set_aside) = (0_u64, 0_u64);

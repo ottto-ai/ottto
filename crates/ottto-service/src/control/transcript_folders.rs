@@ -1,5 +1,5 @@
 //! Trusted companion access to the local transcript registry.
-use super::*;
+use super::{default_support_dir, local_lifecycle_home_dir};
 use crate::{
     snapshot_roots::confirmed::{legacy, Checked, Registry, Row, Scope},
     snapshots::SnapshotSource,
