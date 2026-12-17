@@ -14,6 +14,7 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SCRIPT: &[u8] = include_bytes!("../gcp_cloud_shell_v4.sh");
@@ -23,6 +24,51 @@ unsafe extern "C" {
     fn setsid() -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
     fn geteuid() -> u32;
+    fn signal(number: i32, handler: usize) -> usize;
+}
+
+// The CLI runs one command. Catch terminal closure, Ctrl-C and termination only
+// while it owns a detached child. Keep the lock until its entire group stops.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+extern "C" fn interrupt(_: i32) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+struct Signals(Vec<(i32, usize)>);
+
+impl Signals {
+    fn install() -> Result<Self, Failure> {
+        let mut guard = Self(Vec::new());
+        for number in [1, 2, 15] {
+            // SAFETY: signal takes a C handler or a sentinel. The handler only
+            // stores an atomic flag, leaving termination and reaping to the CLI.
+            let previous = unsafe { signal(number, interrupt as *const () as usize) };
+            if previous == usize::MAX {
+                return Err(internal(std::io::Error::last_os_error()));
+            }
+            guard.0.push((number, previous));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for &(number, previous) in &self.0 {
+            // SAFETY: restore the exact disposition returned by signal.
+            unsafe {
+                signal(number, previous);
+            }
+        }
+    }
+}
+
+fn interrupted() -> Failure {
+    Failure::new(
+        "gcp_setup_interrupted",
+        "Google Cloud setup was interrupted. Check the attempt before retrying.",
+        "run_again",
+    )
 }
 
 fn missing() -> Failure {
@@ -189,6 +235,7 @@ impl Runner {
 
     pub(super) fn account(&self, deadline: Instant) -> Result<String, Failure> {
         let work = Work::new()?;
+        let _signals = Signals::install()?;
         let value = self.execute(
             &work,
             Command::new("gcloud").args(["config", "get-value", "account"]),
@@ -205,6 +252,7 @@ impl Runner {
         deadline: Instant,
         choices: &mut Vec<String>,
     ) -> Result<String, Failure> {
+        let _signals = Signals::install()?;
         self.script(work, SCRIPT, args, deadline, choices)
     }
 
@@ -251,11 +299,15 @@ impl Runner {
             });
         }
         crate::cloud_connect::remaining(deadline)?;
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            return Err(interrupted());
+        }
         let mut child = cmd.spawn().map_err(internal)?;
         let status = loop {
             match child.try_wait() {
+                Ok(Some(_)) if INTERRUPTED.load(Ordering::Relaxed) => return Err(interrupted()),
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if !INTERRUPTED.load(Ordering::Relaxed) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50))
                 }
                 other => {
@@ -270,6 +322,9 @@ impl Runner {
                         kill(group, 9);
                     }
                     let _ = child.wait();
+                    if INTERRUPTED.load(Ordering::Relaxed) {
+                        return Err(interrupted());
+                    }
                     return Err(other
                         .err()
                         .map_or_else(crate::cloud_connect::timed_out, internal));

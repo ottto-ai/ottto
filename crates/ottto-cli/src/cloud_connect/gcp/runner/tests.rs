@@ -155,3 +155,37 @@ wait
     std::thread::sleep(Duration::from_secs(2));
     assert!(!work.0.join("survivor").exists());
 }
+
+/// [regress] Exercise real SIGINT in a separate test process so the harness and
+/// parallel tests never have their signal dispositions changed.
+#[test]
+fn interrupt_reaps_detached_setup() {
+    const MARKER: &str = "OTTTO_TEST_VERTEX_SIGNAL";
+    if std::env::var_os(MARKER).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cloud_connect::gcp::runner::tests::interrupt_reaps_detached_setup",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let work = Work::new().unwrap();
+    let _signals = Signals::install().unwrap();
+    let result = stub().script(
+        &work,
+        br#"trap 'echo terminated > stopped; exit 5' TERM
+kill -INT "$PPID"
+while :; do sleep 1; done
+"#,
+        &[],
+        Instant::now() + Duration::from_secs(15),
+        &mut vec![],
+    );
+    assert_eq!(result.unwrap_err().code, "gcp_setup_interrupted");
+    assert!(work.0.join("stopped").exists());
+}
