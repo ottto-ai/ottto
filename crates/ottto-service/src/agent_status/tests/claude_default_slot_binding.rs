@@ -169,19 +169,22 @@ fn default_without_a_saved_account_adopts_only_a_proven_one() {
         })
         .expect("save default slot");
     };
-    let login = |account: &str| Some((account.to_string(), "organization".to_string()));
-    let proven = || fresh_slot_status(AT, "account-a", "organization", true, true, false);
+    // Hash-shaped values: anything else never forms a binding, so it could
+    // not show adoption.
+    let (account_a, account_b, organization) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    let login = |account: &str| Some((account.to_string(), organization.clone()));
+    let proven = || fresh_slot_status(AT, &account_a, &organization, true, true, false);
 
     for (case, mut status, current) in [
         (
             "race",
             ClaudeSlotProbeFailure::ConcurrentMutation.status(AT),
-            login("account-a"),
+            login(&account_a),
         ),
         (
             "failed read",
             ClaudeSlotProbeFailure::ProbeFailed.status(AT),
-            login("account-a"),
+            login(&account_a),
         ),
         (
             "unproven token owner",
@@ -189,7 +192,7 @@ fn default_without_a_saved_account_adopts_only_a_proven_one() {
             None,
         ),
         ("pair without a proven owner", proven(), None),
-        ("pair of another login", proven(), login("account-b")),
+        ("pair of another login", proven(), login(&account_b)),
     ] {
         save(&ClaudeConfigSlotCollectionStatusV1::default());
         retain_verified_claude_binding("default", current, &mut status);
@@ -203,7 +206,7 @@ fn default_without_a_saved_account_adopts_only_a_proven_one() {
 
         save(&status);
         let mut clean = proven();
-        retain_verified_claude_binding("default", login("account-a"), &mut clean);
+        retain_verified_claude_binding("default", login(&account_a), &mut clean);
         assert_eq!(clean, proven(), "{case}: then a clean pass");
     }
 }
