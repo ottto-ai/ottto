@@ -1,5 +1,6 @@
 //! Live proof that a provider session belongs to a launchd job. A stopped
 //! timer may leave a helper in its coalitions after its process tree is gone.
+//! The detached check uses separate bounded process and timer lookups.
 //!
 //! Claude Code opens and closes its transcript on every write, so an open-file
 //! listing almost never names the owner. Each running Claude session instead
@@ -8,11 +9,10 @@
 //! still runs. Codex keeps its rollout open for the life of a session, so the
 //! owner shows up in the open files of a running candidate job's process tree.
 //!
-//! A scan asks `launchctl` about each candidate label once (with an extra
-//! recheck for a detached match) and lists
+//! A scan asks `launchctl` about each candidate label at most once and lists
 //! each running job tree's open files at most once. Claude checks for a unique
 //! live registration before asking about candidate jobs. Process records are read fresh for
-//! every decision, and a job tree counts only while its pid still runs with the
+//! every decision, and a job counts only while its pid still runs with the
 //! start read right after `launchctl`, so a pid reused during the scan cannot
 //! stand in for the job or one of its processes. A proven owner is remembered
 //! for the session, so attribution survives the job's exit. Any doubt (a pid
@@ -84,14 +84,15 @@ pub(super) struct OpenFileList {
 
 /// What the live check reads from the operating system.
 pub(super) trait ProcessHost {
-    fn launchctl_print(&self, target: &str) -> Option<String>;
-    fn rollout_processes(&self) -> detached::Rollouts;
+    fn launchd_job_pid(&self, label: &str) -> Option<u32>;
     fn read_process(&self, pid: u32) -> ProcessRead;
     fn children(&self, pid: u32) -> ChildList;
     fn open_files(&self, pid: u32) -> OpenFileList;
     fn claude_sessions(&self, registry: &Path) -> Vec<ClaudeSessionClaim>;
     /// The effective user the daemon runs as.
     fn user_id(&self) -> u32;
+    fn launchctl_print(&self, target: &str) -> Option<String>;
+    fn rollout_processes(&self) -> detached::Rollouts;
 
     /// The record of a running process the daemon may read.
     fn process(&self, pid: u32) -> Option<ProcessRecord> {
@@ -128,38 +129,22 @@ impl RunningJob {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Job {
-    running: Option<RunningJob>,
-    timer: Option<detached::Coalitions>,
-}
-
-crate::heap_layout_bound::fields!(Job; running, timer);
-
 /// The job `launchctl` reports for `label`, anchored to its start time read
 /// right after. Runs a subprocess, so callers keep it outside any lock.
-pub(super) fn running_job(host: &impl ProcessHost, label: &str, print_micros: &mut u128) -> Job {
-    let target = format!("gui/{}/{label}", host.user_id());
+pub(super) fn running_job(
+    host: &impl ProcessHost,
+    label: &str,
+    print_micros: &mut u128,
+) -> Option<RunningJob> {
     let started = Instant::now();
-    let body = host.launchctl_print(&target);
+    let pid = host.launchd_job_pid(label);
     *print_micros += started.elapsed().as_micros();
-    let Some(body) = body else {
-        return Job::default();
-    };
-    let pid = crate::macos_service::parse_launchctl_pid(&body);
-    let running = pid.and_then(|pid| {
-        let record = host.process(pid)?;
-        (record.parent == LAUNCHD_PID).then_some(RunningJob {
-            pid,
-            started_unix_seconds: record.started_unix_seconds,
-        })
-    });
-    let timer = if pid.is_none() {
-        detached::exited_timer(&body, &target, label)
-    } else {
-        None
-    };
-    Job { running, timer }
+    let pid = pid?;
+    let record = host.process(pid)?;
+    (record.parent == LAUNCHD_PID).then_some(RunningJob {
+        pid,
+        started_unix_seconds: record.started_unix_seconds,
+    })
 }
 
 struct TreeOpenFiles {
@@ -170,7 +155,7 @@ struct TreeOpenFiles {
 /// Process facts gathered once per scan and shared by every session in it.
 #[derive(Default)]
 pub(super) struct LiveScan {
-    jobs: BTreeMap<String, Job>,
+    jobs: BTreeMap<String, Option<RunningJob>>,
     pub(super) rollouts: Option<detached::Rollouts>,
     claude_registries: BTreeMap<PathBuf, Vec<ClaudeSessionClaim>>,
     job_open_files: BTreeMap<String, TreeOpenFiles>,
@@ -189,11 +174,11 @@ impl LiveScan {
 
     /// Jobs looked up outside the scan lock. A label already answered keeps
     /// its first answer.
-    pub(super) fn record_jobs(&mut self, jobs: Vec<(String, Job)>) {
+    pub(super) fn record_jobs(&mut self, jobs: Vec<(String, Option<RunningJob>)>) {
         self.counts.print += jobs.len();
         for (label, job) in jobs {
             self.jobs.entry(label).or_insert_with(|| {
-                self.counts.running += usize::from(job.running.is_some());
+                self.counts.running += usize::from(job.is_some());
                 job
             });
         }
@@ -212,7 +197,7 @@ impl LiveScan {
         let jobs = candidate_labels
             .iter()
             .filter_map(|&label| {
-                let job = self.jobs.get(label)?.running?;
+                let job = self.jobs.get(label).copied().flatten()?;
                 job.still_runs(host).then(|| (label.to_string(), job))
             })
             .collect::<Vec<_>>();
@@ -230,20 +215,18 @@ impl LiveScan {
         }
     }
 
-    pub(super) fn stopped_timers(
-        &self,
-        candidates: &[&str],
-    ) -> BTreeMap<String, detached::Coalitions> {
-        if candidates.iter().any(|&label| {
+    pub(super) fn detached_candidates<'a>(&self, labels: &[&'a str]) -> Vec<&'a str> {
+        if labels.iter().any(|&label| {
             self.job_open_files
                 .get(label)
                 .is_some_and(|files| !files.complete)
         }) {
-            return BTreeMap::new();
+            return Vec::new();
         }
-        candidates
+        labels
             .iter()
-            .filter_map(|&label| Some((label.to_string(), self.jobs.get(label)?.timer?)))
+            .copied()
+            .filter(|&label| matches!(self.jobs.get(label), Some(None)))
             .collect()
     }
 
@@ -619,12 +602,8 @@ mod native {
     }
 
     impl ProcessHost for NativeHost {
-        fn launchctl_print(&self, target: &str) -> Option<String> {
-            super::super::launchctl_print(target)
-        }
-
-        fn rollout_processes(&self) -> super::detached::Rollouts {
-            crate::codex_process_homes::rollout_processes(self.user_id())
+        fn launchd_job_pid(&self, label: &str) -> Option<u32> {
+            super::super::launchd_job_pid(label)
         }
 
         fn read_process(&self, pid: u32) -> ProcessRead {
@@ -702,6 +681,20 @@ mod native {
                     .collect(),
                 complete,
             }
+        }
+
+        fn launchctl_print(&self, target: &str) -> Option<String> {
+            use super::super::{bounded_command_stdout, MAX_LAUNCHD_FILE_BYTES};
+            let bytes = bounded_command_stdout(
+                "/bin/launchctl",
+                &["print", target],
+                MAX_LAUNCHD_FILE_BYTES as usize,
+            )?;
+            String::from_utf8(bytes).ok()
+        }
+
+        fn rollout_processes(&self) -> super::detached::Rollouts {
+            crate::codex_process_homes::rollout_processes(self.user_id())
         }
 
         fn open_files(&self, pid: u32) -> OpenFileList {
@@ -862,23 +855,9 @@ mod tests {
     }
 
     impl ProcessHost for FakeHost {
-        fn launchctl_print(&self, target: &str) -> Option<String> {
+        fn launchd_job_pid(&self, label: &str) -> Option<u32> {
             self.calls.borrow_mut().push("launchctl");
-            self.reports.get(target).cloned().or_else(|| {
-                self.jobs
-                    .get(target.rsplit('/').next()?)
-                    .map(|pid| format!("{target} = {{\n\tpid = {pid}\n}}"))
-            })
-        }
-
-        fn rollout_processes(&self) -> detached::Rollouts {
-            let mut out = detached::Rollouts::new();
-            for (&pid, paths) in &self.open_files {
-                for path in paths {
-                    out.entry(path.clone()).or_default().insert(pid);
-                }
-            }
-            out
+            self.jobs.get(label).copied()
         }
         fn read_process(&self, pid: u32) -> ProcessRead {
             self.calls.borrow_mut().push("process");
@@ -903,6 +882,25 @@ mod tests {
                 complete: !self.cut_short_children.contains(&pid),
             }
         }
+        fn launchctl_print(&self, target: &str) -> Option<String> {
+            self.calls.borrow_mut().push(if target.starts_with("pid/") {
+                "pid-report"
+            } else {
+                "timer-report"
+            });
+            self.reports.get(target).cloned()
+        }
+
+        fn rollout_processes(&self) -> detached::Rollouts {
+            let mut out = detached::Rollouts::new();
+            for (&pid, paths) in &self.open_files {
+                for path in paths {
+                    out.entry(path.clone()).or_default().insert(pid);
+                }
+            }
+            out
+        }
+
         fn open_files(&self, pid: u32) -> OpenFileList {
             self.calls.borrow_mut().push("open_files");
             self.listed.borrow_mut().push(pid);
@@ -983,7 +981,6 @@ mod tests {
             normalized_template: None,
             repository_hash: Some("repository"),
             source_started_at: Some("2026-10-14T14:55:37Z"),
-            headless: true,
             source_session_id: session_id,
             transcript_path,
         }
@@ -1418,6 +1415,19 @@ mod tests {
         let _ = fs::remove_dir_all(scratch);
     }
 
+    impl ExternalSchedulerInventory {
+        // Ordinary tree attribution must work without a headless declaration.
+        fn live_owner_labels(
+            &self,
+            session: &ExternalSchedulerSession<'_>,
+            host: &impl ProcessHost,
+            proven: &Mutex<ProvenOwners>,
+            now: SystemTime,
+        ) -> BTreeSet<String> {
+            self.live_owner_labels_for_mode(session, false, host, proven, now)
+        }
+    }
+
     fn report(target: &str, label: &str, id: u64) -> String {
         let mut output = format!("{target} = {{\n");
         if target.starts_with("gui/") {
@@ -1449,11 +1459,16 @@ mod tests {
             .insert("pid/700".into(), report("pid/700", JOB, 42));
         host.open_files.insert(700, vec![path.clone()]);
         let check = |host: &FakeHost, source, start| {
-            let inventory = scan_inventory(SnapshotSource::ClaudeCode, &[JOB]);
+            let inventory = scan_inventory(SnapshotSource::ClaudeCode, &[JOB, OTHER_JOB]);
             let mut session = session(source, "detached", &path);
             session.source_started_at = start;
-            let labels =
-                inventory.live_owner_labels(&session, host, &Mutex::default(), SystemTime::now());
+            let labels = inventory.live_owner_labels_for_mode(
+                &session,
+                true,
+                host,
+                &Mutex::default(),
+                SystemTime::now(),
+            );
             inventory
                 .correlate_with_live_labels(session, &labels)
                 .map(|m| m.schedule_definition_id)
@@ -1464,13 +1479,27 @@ mod tests {
             assert_eq!(check(&host, source, Some("1999-12-31T23:59:59Z")), None);
             assert_eq!(check(&host, source, None), None);
         }
+        // Only the timer named by each proven process gets a detailed lookup,
+        // even when the repository has several plausible schedules.
+        assert_eq!(
+            host.calls()
+                .iter()
+                .filter(|&&call| call == "timer-report")
+                .count(),
+            2
+        );
         assert_eq!(check(&host, SnapshotSource::Pi, born), None);
         // Interactive/background sessions can inherit both job IDs
         // from a detached terminal server. Reject them even on a timer.
-        let mut interactive = session(SnapshotSource::ClaudeCode, "detached", &path);
-        interactive.headless = false;
+        let interactive = session(SnapshotSource::ClaudeCode, "detached", &path);
         assert!(scan_inventory(SnapshotSource::ClaudeCode, &[JOB])
-            .live_owner_labels(&interactive, &host, &Mutex::default(), SystemTime::now())
+            .live_owner_labels_for_mode(
+                &interactive,
+                false,
+                &host,
+                &Mutex::default(),
+                SystemTime::now()
+            )
             .is_empty());
         // A headless command typed in that terminal is still interactive.
         host.set(700, record(600, start));

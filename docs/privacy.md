@@ -349,22 +349,8 @@ This label transport reuses data already read by the incremental transcript
 scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
-On macOS, external-scheduler attribution may also inventory bounded user
-launchd definitions and the user's crontab. The daemon checks for added or removed
-LaunchAgent plists on inventory use, and checks for in-place edits and crontab
-changes at the daily refresh. Raw
-plist, crontab, wrapper-script, command, and path content stays local. Only
-for a recently written session that already matches a plausible scheduler
-definition, a bounded `launchctl print` lookup checks each candidate
-job, with an additional process and job check for a detached match. For Claude Code, the daemon first checks its running-session
-registration files (`sessions/<pid>.json`: pid, session id, process start)
-for a unique claim whose pid still runs with the recorded start. For a running
-candidate job, the daemon checks process parents and start times. For Codex and Pi
-it checks the paths open for writing by the user's own processes in that job's tree
-once per scan. This tree evidence requires a live job process with its original start.
-
-After a timer wrapper exits, a running Claude Code or Codex process can still
-belong to that job. The provider must mark the run as headless and its live
+On macOS, the normal running-job check below has one fallback. A detached
+Claude Code or Codex process can still belong to a stopped launchd timer. The provider must mark the run as headless and its live
 process chain must reach launchd without a controlling terminal. This rules
 out interactive sessions in a terminal server the job left running.
 For Codex a bounded `lsof` lookup lists open rollouts for
@@ -374,12 +360,27 @@ the transcript and its earliest observed activity must start during that process
 The process and the stopped timer must have the same launchd label and resource
 and jetsam coalition IDs. Unknown formats yield no detached match. This identifies
 the job, including one manually triggered, without determining why it ran.
-Process and coalition IDs, raw command output and open paths stay local.
+A bounded process lookup identifies a single candidate job to check. The
+daemon rechecks the process after checking that job. Process and coalition
+IDs, raw command output and open paths stay local.
 
-A single proven job is remembered in memory for that session, bounded, so attribution
-survives the job's exit. There is no process watcher. Static
+On macOS, external-scheduler attribution may also inventory bounded user
+launchd definitions and the user's crontab. The daemon checks for added or removed
+LaunchAgent plists on inventory use, and checks for in-place edits and crontab
+changes at the daily refresh. Raw
+plist, crontab, wrapper-script, command, and path content stays local. Only
+for a recently written session that already matches a plausible scheduler
+definition, a bounded `launchctl print` lookup runs at most once per candidate
+job per scan. For Claude Code, the daemon first checks its running-session
+registration files (`sessions/<pid>.json`: pid, session id, process start)
+for a unique claim whose pid still runs with the recorded start. For a running
+candidate job, the daemon checks process parents and start times. For Codex and Pi
+it checks the paths open for writing by the user's own processes in that job's tree
+once per scan. A job counts only while its pid still runs with the job's start. A
+single proven job is remembered in memory for that session, bounded, so attribution
+survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
-repository. Interval jobs require live process evidence. Missing access,
+repository. Interval jobs require a live job-PID relationship. Missing access,
 timeouts, and ambiguity prevent live attribution. A calendar job can still
 qualify through static correlation.
 For an attributed launchd run, the daemon uploads a keyed job identifier.

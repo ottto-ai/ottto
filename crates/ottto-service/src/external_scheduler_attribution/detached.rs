@@ -10,12 +10,10 @@ use std::time::Instant;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) struct Coalitions {
+struct Coalitions {
     resource: u64,
     jetsam: u64,
 }
-
-crate::heap_layout_bound::fields!(Coalitions; resource, jetsam);
 
 fn unique<'a>(body: &'a str, prefix: &str) -> Option<&'a str> {
     let mut matches = body.lines().filter_map(|line| line.strip_prefix(prefix));
@@ -53,7 +51,7 @@ fn identity<'a>(body: &'a str, target: &str) -> Option<(&'a str, Coalitions)> {
 
 /// Restrict this extra proof to a stopped timer in the user's GUI domain.
 /// A job match identifies the job, not which trigger started its wrapper.
-pub(super) fn exited_timer(body: &str, target: &str, label: &str) -> Option<Coalitions> {
+fn exited_timer(body: &str, target: &str, label: &str) -> Option<Coalitions> {
     let timed = unique(body, "\trun interval = ")
         .and_then(|v| v.strip_suffix(" seconds"))
         .and_then(|v| v.parse::<u64>().ok())
@@ -70,7 +68,7 @@ pub(super) fn exited_timer(body: &str, target: &str, label: &str) -> Option<Coal
 
 pub(super) type Rollouts = BTreeMap<PathBuf, BTreeSet<u32>>;
 
-pub(super) fn writer(
+fn writer(
     host: &impl ProcessHost,
     path: &Path,
     rollouts: &Rollouts,
@@ -105,15 +103,69 @@ fn report(
     result
 }
 
-pub(super) fn owner_label(
+enum OwnerProof {
+    Registration,
+    OpenRollout,
+}
+
+impl SnapshotSource {
+    fn detached_owner_proof(self) -> Option<OwnerProof> {
+        match self {
+            Self::ClaudeCode => Some(OwnerProof::Registration),
+            Self::Codex => Some(OwnerProof::OpenRollout),
+            Self::Pi => None,
+        }
+    }
+}
+
+impl super::ExternalSchedulerInventory {
+    pub(super) fn detached_label(
+        &self,
+        host: &impl ProcessHost,
+        query: &OwnerQuery<'_>,
+        source_started_at: Option<&str>,
+        candidates: &[&str],
+        claude_owner: Option<(u32, ProcessRecord)>,
+        counts: &mut super::SchedulerScanCounts,
+    ) -> Option<String> {
+        let proof = query.source.detached_owner_proof()?;
+        let candidates = self.live_scan().detached_candidates(candidates);
+        let source_started_at = source_started_at?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let (pid, record) = match proof {
+            OwnerProof::Registration => claude_owner?,
+            OwnerProof::OpenRollout => {
+                let needs_files = self.live_scan().rollouts.is_none();
+                let files = needs_files.then(|| host.rollout_processes());
+                let mut live = self.live_scan();
+                if let Some(files) = files {
+                    live.rollouts.get_or_insert(files);
+                }
+                writer(host, query.transcript_path, live.rollouts.as_ref()?)?
+            }
+        };
+        owner_label(
+            host,
+            query,
+            source_started_at,
+            (pid, record),
+            &candidates,
+            counts,
+        )
+    }
+}
+
+fn owner_label(
     host: &impl ProcessHost,
     query: &OwnerQuery<'_>,
-    source_started_at: Option<&str>,
+    source_started_at: &str,
     (pid, record): (u32, ProcessRecord),
-    candidates: &BTreeMap<String, Coalitions>,
+    candidates: &[&str],
     counts: &mut super::SchedulerScanCounts,
 ) -> Option<String> {
-    let first = OffsetDateTime::parse(source_started_at?, &Rfc3339).ok()?;
+    let first = OffsetDateTime::parse(source_started_at, &Rfc3339).ok()?;
     // The oldest event in a partial transcript can be a continuation.
     // Require the file itself to have been created during this process too.
     let created = std::fs::metadata(query.transcript_path)
@@ -133,16 +185,15 @@ pub(super) fn owner_label(
     let target = format!("pid/{pid}");
     let body = report(host, &target, counts)?;
     let (label, pair) = identity(&body, &target)?;
-    if candidates.get(label) != Some(&pair)
-        || candidates.iter().any(|(other, value)| {
-            other != label && (value.resource == pair.resource || value.jetsam == pair.jetsam)
-        })
-    {
+    // Ask about only the exact GUI job named by the proven process.
+    // Both IDs must survive the lookup. A reloaded job can reuse a label.
+    if !candidates.contains(&label) {
         return None;
     }
-    // A reload can replace the same label under a different job.
-    let target = format!("gui/{}/{label}", host.user_id());
-    if exited_timer(&report(host, &target, counts)?, &target, label)? != pair {
+    let job = format!("gui/{}/{label}", host.user_id());
+    if exited_timer(&report(host, &job, counts)?, &job, label)? != pair
+        || identity(&report(host, &target, counts)?, &target)? != (label, pair)
+    {
         return None;
     }
     let owned = match query.source {

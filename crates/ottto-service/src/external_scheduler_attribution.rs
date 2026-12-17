@@ -154,8 +154,6 @@ pub(crate) struct ExternalSchedulerSession<'a> {
     pub(crate) repository_hash: Option<&'a str>,
     pub(crate) source_started_at: Option<&'a str>,
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) headless: bool,
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) source_session_id: &'a str,
     #[cfg(any(target_os = "macos", test))]
     pub(crate) transcript_path: &'a Path,
@@ -252,9 +250,10 @@ impl ExternalSchedulerInventory {
     pub(crate) fn correlate(
         &self,
         session: ExternalSchedulerSession<'_>,
+        headless: bool,
     ) -> Option<ExternalSchedulerMatch<'_>> {
-        let matched =
-            self.correlate_with_live_labels(session, &live_launchd_labels(self, &session));
+        let matched = self
+            .correlate_with_live_labels(session, &live_launchd_labels(self, &session, headless));
         #[cfg(target_os = "macos")]
         if matched.is_some() {
             self.live_scan().counts.matched += 1;
@@ -845,17 +844,19 @@ fn local_schedule_time(value: OffsetDateTime) -> OffsetDateTime {
 fn live_launchd_labels(
     inventory: &ExternalSchedulerInventory,
     session: &ExternalSchedulerSession<'_>,
+    headless: bool,
 ) -> BTreeSet<String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = inventory;
-        let _ = session;
+        let _ = (session, headless);
         BTreeSet::new()
     }
     #[cfg(target_os = "macos")]
     {
-        inventory.live_owner_labels(
+        inventory.live_owner_labels_for_mode(
             session,
+            headless,
             &live_owner::NativeHost,
             live_owner::proven_owners(),
             SystemTime::now(),
@@ -871,9 +872,10 @@ impl ExternalSchedulerInventory {
         allow(dead_code, reason = "only macOS builds and tests call it")
     )]
     #[cfg(any(target_os = "macos", test))]
-    fn live_owner_labels(
+    fn live_owner_labels_for_mode(
         &self,
         session: &ExternalSchedulerSession<'_>,
+        headless: bool,
         host: &impl live_owner::ProcessHost,
         proven: &Mutex<live_owner::ProvenOwners>,
         now: SystemTime,
@@ -926,50 +928,31 @@ impl ExternalSchedulerInventory {
                 (label, job)
             })
             .collect::<Vec<_>>();
-        let (mut labels, timers, need_rollouts) = {
+        let mut labels = {
             let mut live = self.live_scan();
             live.record_jobs(looked_up);
             let labels = live.owner_labels(host, &query, &candidate_labels, claude_owner);
-            let timers =
-                if labels.is_empty() && session.headless && query.source != SnapshotSource::Pi {
-                    live.stopped_timers(&candidate_labels)
-                } else {
-                    BTreeMap::new()
-                };
-            (labels, timers, live.rollouts.is_none())
+            live.counts.print_micros += print_micros;
+            live.counts.ambiguous += usize::from(labels.len() > 1);
+            live.counts.live_micros += started.elapsed().as_micros();
+            labels
         };
-        let mut counts = SchedulerScanCounts::default();
-        if !timers.is_empty() {
-            let writer = if query.source == SnapshotSource::Codex {
-                let fetched = need_rollouts.then(|| host.rollout_processes());
-                let mut live = self.live_scan();
-                if let Some(rollouts) = fetched {
-                    live.rollouts.get_or_insert(rollouts);
-                }
-                live.rollouts
-                    .as_ref()
-                    .and_then(|rollouts| detached::writer(host, query.transcript_path, rollouts))
-            } else {
-                claude_owner
-            };
-            if let Some(owner) = writer {
-                if let Some(label) = detached::owner_label(
-                    host,
-                    &query,
-                    session.source_started_at,
-                    owner,
-                    &timers,
-                    &mut counts,
-                ) {
-                    labels.insert(label);
-                }
+        if headless && labels.is_empty() {
+            let started = Instant::now();
+            let mut counts = SchedulerScanCounts::default();
+            if let Some(label) = self.detached_label(
+                host,
+                &query,
+                session.source_started_at,
+                &candidate_labels,
+                claude_owner,
+                &mut counts,
+            ) {
+                labels.insert(label);
             }
-        }
-        {
             let mut live = self.live_scan();
             live.counts.print += counts.print;
-            live.counts.print_micros += print_micros + counts.print_micros;
-            live.counts.ambiguous += usize::from(labels.len() > 1);
+            live.counts.print_micros += counts.print_micros;
             live.counts.live_micros += started.elapsed().as_micros();
         }
         proven
@@ -998,13 +981,20 @@ fn transcript_may_have_live_owner(modified: Option<SystemTime>, now: SystemTime)
 }
 
 #[cfg(target_os = "macos")]
-fn launchctl_print(target: &str) -> Option<String> {
-    bounded_command_stdout(
+fn launchd_job_pid(label: &str) -> Option<u32> {
+    // SAFETY: `geteuid` has no preconditions and does not access memory.
+    let domain = format!("gui/{}/{}", unsafe { libc::geteuid() }, label);
+    let body = bounded_command_stdout(
         "/bin/launchctl",
-        &["print", target],
+        &["print", &domain],
         MAX_LAUNCHD_FILE_BYTES as usize,
     )
-    .and_then(|value| String::from_utf8(value).ok())
+    .and_then(|value| String::from_utf8(value).ok())?;
+    body.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("pid = ")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1256,7 +1246,6 @@ mod tests {
             normalized_template: Some(&prompt),
             repository_hash: Some("repository"),
             source_started_at: Some("2026-07-19T03:00:00Z"),
-            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
@@ -1280,7 +1269,6 @@ mod tests {
             normalized_template: Some("repeat this every day"),
             repository_hash: None,
             source_started_at: Some("2026-07-19T03:00:00Z"),
-            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
@@ -1329,7 +1317,6 @@ mod tests {
             normalized_template: None,
             repository_hash: Some("repository"),
             source_started_at: Some("2026-07-19T03:00:00Z"),
-            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
@@ -1368,7 +1355,6 @@ mod tests {
             normalized_template: Some("inspect the landing queue safely"),
             repository_hash: Some("repository"),
             source_started_at: Some("2026-07-19T03:00:00Z"),
-            headless: true,
             source_session_id: "session",
             transcript_path: Path::new("/missing"),
         };
