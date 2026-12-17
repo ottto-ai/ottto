@@ -268,7 +268,11 @@ fn matching_locator_under_stopped_tree_is_rejected_before_resolution() {
     let matches = |metadata: &CodexTitleMetadata| {
         let mut acc = SnapshotAccumulator::new(SOURCE);
         acc.seed_codex_sidecar_parent(&live, &fs::metadata(&live).unwrap(), metadata);
-        acc.codex_path_sidecar_candidates[0].rollout_file_matches
+        acc.codex_path_sidecar_candidates
+            .iter()
+            .find(|candidate| candidate.identity == ORIGINAL)
+            .expect("timestamp-stripped identity with the recorded locator")
+            .rollout_file_matches
     };
     assert!(matches(&metadata));
     metadata
