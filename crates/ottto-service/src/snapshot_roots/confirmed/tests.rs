@@ -3,6 +3,19 @@ use super::*;
 use crate::test_scratch::ScratchDir;
 use std::os::unix::fs::symlink;
 
+pub(crate) fn change_roster(support: &Path, source: SnapshotSource) {
+    let mut registry = Registry::load(support).unwrap();
+    registry.rows.push(Row {
+        source,
+        id: format!("folder_{}", "a".repeat(32)),
+        path: support.join("removed"),
+        device: 1,
+        inode: 1,
+        active: false,
+    });
+    registry.save(support).unwrap();
+}
+
 #[test]
 fn missing_invalid_and_unavailable_have_distinct_effects() {
     let dir = ScratchDir::canonical("folder-state");

@@ -1145,7 +1145,11 @@ pub(super) const GROWTH_FULL_INTERVAL: u64 = 6 * 60 * 60;
 pub(super) fn prune_growth_retention(index: &mut ScanIndex, now: u64) {
     let files = &index.files;
     let Some(v2) = index.v2.as_mut() else { return };
-    let reclaimed = reclaim_growth(&mut v2.growth_retention, |key| files.contains_key(key), now);
+    let reclaimed = reclaim_growth(
+        &mut v2.growth_retention,
+        |key| files.contains_key(key) || index.admission.parked(Path::new(key)),
+        now,
+    );
     if growth_active(index) {
         note_growth_reclaimed(reclaimed);
     }

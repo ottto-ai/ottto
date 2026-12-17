@@ -2842,3 +2842,40 @@ fn personal_entries_follow_links_without_counting_unrelated_files() {
         assert!(scan.roots[0].skipped.is_none());
     }
 }
+
+#[test]
+fn a_roster_change_during_mint_defers_the_whole_inventory() {
+    let tree = Tree::new("change-mint");
+    populated(&tree);
+    let specs: Vec<RootSpec> = vec![spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let client = SnapshotApiClient::new("http://127.0.0.1:9".to_string());
+    let eligible = || true;
+    let mint = || -> Result<String> {
+        crate::snapshot_roots::confirmed::tests::change_roster(
+            &tree.support,
+            crate::snapshots::SnapshotSource::ClaudeCode,
+        );
+        Ok("synthetic-relay".to_owned())
+    };
+    let pass = Pass {
+        client: &client,
+        mint_relay_token: &mint,
+        eligible: &eligible,
+        support_dir: &tree.support,
+        identity: "synthetic-destination",
+        home: &tree.home,
+        machine_id: "machine-a",
+        hint: &on,
+        policy: SnapshotUploadPolicy::from_hint(&on),
+    };
+    let outcome = run(
+        &pass,
+        || Ok(specs),
+        BTreeMap::new,
+        &no_owners,
+        SystemTime::now(),
+        &tree.base.join("managed.json"),
+    );
+    assert_eq!(outcome.status, "stopped");
+}

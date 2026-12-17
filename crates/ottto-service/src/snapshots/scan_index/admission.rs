@@ -2,6 +2,7 @@
 use super::ScanIndex;
 use crate::snapshot_roots::confirmed::Scope;
 use crate::snapshots::{claude_index_path_family_member, SnapshotSource};
+use crate::snapshots::{claude_money_birth_store::location_key, upload_context_receipt::SlotRows};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -14,9 +15,10 @@ pub(in crate::snapshots) struct Admission {
     unavailable: Vec<PathBuf>,
     members: BTreeSet<String>,
     linked: BTreeSet<String>,
+    slots: BTreeSet<String>,
     legacy: usize,
 }
-crate::heap_layout_bound::fields!(Admission; admitted,stopped,unavailable,members,linked,legacy);
+crate::heap_layout_bound::fields!(Admission; admitted,stopped,unavailable,members,linked,slots,legacy);
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
@@ -44,7 +46,7 @@ impl Admission {
         self.admitted.is_empty() || (inside(path, &self.admitted) && !self.parked(path))
     }
     pub(in crate::snapshots) fn incomplete(&self) -> bool {
-        !self.unavailable.is_empty() || !self.members.is_empty() || !self.linked.is_empty()
+        !self.unavailable.is_empty() || !self.linked.is_empty()
     }
     pub(in crate::snapshots) fn desktop<'a>(&self, roots: &'a [PathBuf]) -> &'a [PathBuf] {
         if self.admitted.is_empty() {
@@ -55,6 +57,7 @@ impl Admission {
     }
     pub(in crate::snapshots) fn held(&self, session: &str) -> bool {
         self.members.contains(session)
+            || (!self.slots.is_empty() && self.slots.contains(&SlotRows::session_slot(session)))
     }
     pub(in crate::snapshots) fn protects(&self, path: &Path) -> bool {
         inside(path, &self.stopped)
@@ -62,6 +65,10 @@ impl Admission {
 }
 
 impl ScanIndex {
+    pub(crate) fn legacy_root_count(&self) -> Option<usize> {
+        (!self.admission.admitted.is_empty()).then_some(self.admission.legacy)
+    }
+
     pub(crate) fn admit_folders(
         &mut self,
         source: SnapshotSource,
@@ -88,6 +95,8 @@ impl ScanIndex {
             // A member is a root or a particular subagent, not the entire family.
             let mut witnesses = BTreeSet::<&String>::new();
             let mut rejoined = BTreeSet::new();
+            let mut stopped = BTreeSet::new();
+            let mut live = std::collections::BTreeMap::new();
             for key in self
                 .files
                 .keys()
@@ -102,26 +111,47 @@ impl ScanIndex {
             {
                 let path = Path::new(key);
                 if admission.excluded(path) {
+                    stopped.insert(location_key(key));
                     if let Some((_, member)) = claude_index_path_family_member(path) {
                         admission.members.insert(member);
                     }
                     if let Some(set) = self.file_snapshot_fingerprints.get(key) {
                         witnesses.extend(set.iter());
                     }
-                } else if admission.protects(path) {
-                    if let Some((_, member)) = claude_index_path_family_member(path) {
-                        rejoined.insert(member);
+                } else {
+                    live.insert(location_key(key), key);
+                    if admission.protects(path) {
+                        if let Some((_, member)) = claude_index_path_family_member(path) {
+                            if self
+                                .claude_money_birth_store
+                                .observations(&member)
+                                .nth(1)
+                                .is_some()
+                            {
+                                rejoined.insert(member);
+                            }
+                        }
                     }
                 }
             }
-            for (key, set) in &self.file_snapshot_fingerprints {
-                if !admission.excluded(Path::new(key))
-                    && set.iter().any(|fp| witnesses.contains(fp))
-                {
-                    admission.linked.insert(key.clone());
-                    if let Some((_, member)) = claude_index_path_family_member(Path::new(key)) {
-                        admission.members.insert(member);
+            // A stored contribution can bind a session whose filename differs.
+            for (slot, proof) in &self.upload_context_proof.request_contributions {
+                if proof.rows.iter().any(|(loc, _)| stopped.contains(loc)) {
+                    admission.slots.insert(slot.clone());
+                    for (loc, _) in &proof.rows {
+                        if let Some(key) = live.get(loc) {
+                            admission.linked.insert((*key).to_owned());
+                        }
                     }
+                }
+            }
+            for &key in live.values() {
+                if self
+                    .file_snapshot_fingerprints
+                    .get(key)
+                    .is_some_and(|set| set.iter().any(|fp| witnesses.contains(fp)))
+                {
+                    admission.linked.insert(key.to_owned());
                 }
             }
             // Keep the last union when a contributor vanished or shrank during a stop.
@@ -137,6 +167,18 @@ impl ScanIndex {
                             admission.members.insert(member);
                         }
                     }
+                }
+            }
+            for key in &admission.linked {
+                if let Some((_, member)) = claude_index_path_family_member(Path::new(key)) {
+                    admission.members.insert(member);
+                }
+            }
+            for &key in live.values() {
+                if claude_index_path_family_member(Path::new(key))
+                    .is_some_and(|(_, member)| admission.held(&member))
+                {
+                    admission.linked.insert(key.to_owned());
                 }
             }
         }

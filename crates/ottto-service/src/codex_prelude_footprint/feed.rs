@@ -18,12 +18,23 @@ const OBSERVER_BYTES: usize =
 
 /// In increasing order of restriction. Tails keep the strongest observation
 /// for this start. A shared root affects only the optional login fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StartStatus {
     Ready,
     Confirmed([u8; 39]),
     SharedRoot,
     Capped,
+}
+
+impl std::fmt::Debug for StartStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ready => "Ready",
+            Self::Confirmed(_) => "Confirmed",
+            Self::SharedRoot => "SharedRoot",
+            Self::Capped => "Capped",
+        })
+    }
 }
 
 pub(super) type Start = (
@@ -337,9 +348,14 @@ impl LineObserver for Observer {
             f.put(file, PathBuf::new(), State::Unseen);
             return Want::Skip;
         };
+        let changed = |prior| {
+            prior != status
+                && (matches!(prior, StartStatus::Confirmed(_))
+                    || matches!(status, StartStatus::Confirmed(_)))
+        };
         let status = match &old {
-            Some(State::Pending(o)) if o.status != status => StartStatus::SharedRoot.max(o.status),
-            Some(State::Done(_, prior, _)) if *prior != status => {
+            Some(State::Pending(o)) if changed(o.status) => StartStatus::SharedRoot.max(o.status),
+            Some(State::Done(_, prior, _)) if changed(*prior) => {
                 StartStatus::SharedRoot.max(*prior)
             }
             _ => status,

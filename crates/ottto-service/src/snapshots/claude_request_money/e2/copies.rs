@@ -98,6 +98,9 @@ pub(crate) fn decide_page_copies_planned(
         .map(|(session, _)| session.to_owned())
         .collect::<BTreeSet<_>>();
     for at in 0..items.len() {
+        if index.admission.held(&items[at].source_session_id) {
+            continue;
+        }
         let page_twin = uncopied.contains(&items[at].source_session_id);
         let Some(fold) = items[at].claude_money.as_deref_mut() else {
             continue;
@@ -2291,7 +2294,7 @@ fn content_twin_holds(
     for (key, twin) in index
         .claude_request_census
         .records()
-        .filter(|(_, r)| r.is_twin())
+        .filter(|(key, r)| r.is_twin() || index.parked(key))
     {
         twin_locations.insert(location_key(key));
         for &hash in twin.request_hashes() {
@@ -2353,13 +2356,29 @@ fn content_twin_holds(
                 .collect::<BTreeSet<_>>();
             overlapping.into_iter().any(|key| {
                 let twin = index.claude_request_census.get(key).unwrap();
+                if index.parked(key) {
+                    // Only an already accepted owner may ignore an unavailable
+                    // holder in another session. A superset alone proves nothing.
+                    let slot =
+                        crate::snapshots::upload_context_receipt::SlotRows::session_slot(session);
+                    let accepted = index.upload_context_proof.request_contributions.get(&slot);
+                    return twin.request_hashes().iter().any(|hash| {
+                        hashes.contains(hash)
+                            && !accepted.is_some_and(|proof| {
+                                proof
+                                    .rows
+                                    .iter()
+                                    .any(|(loc, owned)| here.contains(loc) && owned.contains(hash))
+                            })
+                    });
+                }
                 !(twin.is_exact()
                     && twin
                         .request_hashes()
                         .iter()
                         .all(|hash| hashes.contains(hash)))
                     && !page_locations.contains(&location_key(key))
-                    && (index.parked(key) || Path::new(key).is_file())
+                    && Path::new(key).is_file()
             })
         })
         .map(|(session, _)| (*session).to_owned())

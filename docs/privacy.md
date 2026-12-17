@@ -37,6 +37,28 @@ routes (`/v1/logs`, `/v1/metrics`, `/v1/traces`) refuse any request that
 carries an Origin header and store nothing from it. The exporter settings
 Ottto manages send no Origin header.
 
+## Additional transcript folders
+
+The Mac app can ask the daemon to collect from a Claude Code or Codex folder
+you select. It can suggest recent Codex homes already seen on this Mac.
+Suggestions stay local. The daemon keeps the registration, directory identity
+and a random folder id in a private file. It checks ownership, links and
+overlap before admitting a folder. Selection grants no access to sign-in
+credentials, account switching or quota checks.
+
+Normal collection settings apply. Previously unseen transcripts updated
+within the last 60 days qualify for the first scan. A session or folder
+summary may include the random id. The selected path stays on the Mac except
+where Readable labels already permits a home-relative folder label.
+
+Remove stops future collection through that registration. An independently
+discovered running Codex process can still make the same home eligible.
+Work already in progress can finish and saved summaries may sync later.
+Remove leaves local history, sync progress and previously uploaded data in
+place. A session assembled from several copies may wait for the removed
+folder before further usage can be counted. Adding it again gives the
+folder a new id.
+
 ## Device Details
 
 Connecting a Mac (setup, claim completion and device registration) uploads:

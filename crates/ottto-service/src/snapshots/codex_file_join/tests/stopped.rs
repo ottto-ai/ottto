@@ -29,7 +29,7 @@ fn stopped_history_guards_matching_owner_or_all_when_opaque_after_reload() {
             &key,
             &json!({"size_bytes":[],"codex_protected_owner":owner}).to_string(),
         );
-        let path = scratch.join("index.json");
+        let path = scratch.join("codex-index.json");
         let mut seed = seed_index_for_test(&seed, &path);
         seed.save(&path).unwrap();
         drop(seed);

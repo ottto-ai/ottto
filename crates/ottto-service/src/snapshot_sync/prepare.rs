@@ -902,7 +902,6 @@ pub(super) fn prepare_sync_source_inner(
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
-    let legacy_count = roots.len();
     if let Some(counts) = scan_agent_status_collection.codex_status_counts {
         counts.record_stage_fields();
     }
@@ -1251,10 +1250,7 @@ pub(super) fn prepare_sync_source_inner(
     Ok(Some(SourcePreparation {
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),
-        claude_scan_roots: mode.map(|_| {
-            roots.truncate(legacy_count);
-            roots
-        }),
+        claude_scan_roots: mode.map(|_| roots),
         account_witness,
         scan_started_at,
         activity_hint,

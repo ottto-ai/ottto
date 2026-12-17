@@ -162,7 +162,9 @@ impl Page {
         let mut bindings = Vec::new();
         for folder in folders {
             bindings.push(Binding {
-                id: valid_id(folder.source, &folder.id).then_some(folder.id),
+                id: (valid_id(folder.source, &folder.id)
+                    && (folder.kind == Kind::Confirmed) == folder.id.starts_with("folder_"))
+                .then_some(folder.id),
                 roots: folder_roots(folder.source, &folder.dir)
                     .map(pair)
                     .collect::<Result<_>>()?,

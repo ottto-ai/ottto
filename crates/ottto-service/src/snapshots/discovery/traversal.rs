@@ -595,6 +595,14 @@ pub(in crate::snapshots) fn changed_watcher_hints(
     index: &ScanIndex,
     hinted_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
+    checked_hints(index, hinted_paths, |path| fs::symlink_metadata(path))
+}
+
+fn checked_hints(
+    index: &ScanIndex,
+    hinted_paths: &[PathBuf],
+    stat: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> Vec<PathBuf> {
     let census_unix_seconds = index
         .traversal
         .as_ref()
@@ -605,7 +613,7 @@ pub(in crate::snapshots) fn changed_watcher_hints(
         .filter(|path| {
             index.reason_reoffer_leased(&local_index_key(path))
                 || index.quarantine_retry_leased(&local_index_key(path))
-                || !fs::symlink_metadata(path).is_ok_and(|metadata| {
+                || !stat(path).is_ok_and(|metadata| {
                     metadata.is_file()
                         && (index.hint_settled(path, &metadata)
                             || first_read_aged(
@@ -1130,4 +1138,19 @@ impl ScanIndex {
                 withheld_content_stamp: None,
             }) == CandidateDecision::Skip
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_hint_never_reaches_stat_or_the_open_queue() {
+    use crate::snapshot_roots::confirmed;
+    let dir = crate::test_scratch::ScratchDir::canonical("stopped-queued-hint");
+    let source = SnapshotSource::Codex;
+    confirmed::tests::change_roster(&dir, source);
+    let scope = confirmed::Scope::capture(&dir, &dir, source).unwrap();
+    let mut index = ScanIndex::default();
+    index.admit_folders(source, &scope, &mut vec![dir.join("live/sessions")]);
+    let hints = [dir.join("removed/sessions/a.jsonl")];
+    let queue = checked_hints(&index, &hints, |_| panic!("stat after removal"));
+    assert!(queue.is_empty());
 }

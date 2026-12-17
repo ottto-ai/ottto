@@ -1549,7 +1549,9 @@ fn select_registered(
                 f.dir == codex_home && f.kind == crate::snapshot_roots::folders::Kind::Confirmed
             });
             let ambiguous = match status {
-                feed::StartStatus::Confirmed(id) => current.is_none_or(|f| f.id.as_bytes() != id),
+                feed::StartStatus::Confirmed(id) => {
+                    current.is_none_or(|f| f.id.as_bytes() != id.as_slice())
+                }
                 feed::StartStatus::Ready => current.is_some(),
                 _ => true,
             };
@@ -1581,7 +1583,8 @@ pub(crate) fn upload_if_changed(
         started_at,
     )
 }
-fn upload_checked(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_checked(
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
     client: &SnapshotApiClient,
     relay_token: &str,
