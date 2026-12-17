@@ -133,7 +133,22 @@ fn claude_folder_admission() {
             let tree = c.base.join("second/projects");
             input_clock(&c.root(ROOT, &resumed(ROOT, &[A, B])));
             let rows = if copied {
-                resumed(COPY, &[A, B, C])
+                // A different session in another tree cannot prove this
+                // prefix. Its original in the same folder predates the
+                // claim, so the copy alone can contribute a new body.
+                let prefix = |id: &str| {
+                    line(id, "old-1", OLD_AT, 10) + &line(id, "old-2", "2026-07-02T07:00:20Z", 10)
+                };
+                let holder = tree.join(file(THIRD));
+                write_aged(
+                    &mut c,
+                    holder.to_str().unwrap(),
+                    &prefix(THIRD),
+                    "2026-07-02T07:00:00Z",
+                    20,
+                );
+                claim(&c, "from", Some(SWITCH_CUTOFF), "user-b", "destination-b");
+                prefix(COPY) + &resumed(COPY, &[C])
             } else {
                 resumed(COPY, &[C])
             };
