@@ -132,6 +132,33 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source reports the context window paired with each watermark.
+    /// Only Codex reads the window from the record that sets the watermark.
+    pub(super) const fn emits_context_windows(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source's tool and MCP counts cover the session's total tool use.
+    /// Codex classifies all tool actions, while Claude Code's capability
+    /// classifier covers only an allowlisted subset that cannot establish a total.
+    pub(super) const fn has_complete_tool_total(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source reports a capability collection version even with no calls.
+    pub(super) const fn emits_capability_collection_version(self) -> bool {
+        match self {
+            Self::Codex | Self::ClaudeCode => true,
+            Self::Pi => false,
+        }
+    }
+
     /// Whether this source may negotiate the server's session cache
     /// observation contract. The capability alone grants nothing: the hint must
     /// still name the exact contract. Every source answers explicitly, so a new

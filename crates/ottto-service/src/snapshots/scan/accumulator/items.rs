@@ -556,15 +556,15 @@ impl SnapshotAccumulator {
             },
             context_request_count,
             claude_counted_request_candidates,
-            // Codex only, and each only beside its own emitted watermark.
+            // Emit each window only beside its own emitted watermark.
             first_turn_context_window_tokens: self.first_turn_context_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.first_turn_context_tokens.is_some()
+                self.source.emits_context_windows() && self.first_turn_context_tokens.is_some()
             }),
             peak_context_fill_window_tokens: self.peak_context_fill_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.peak_context_fill_tokens > 0
+                self.source.emits_context_windows() && self.peak_context_fill_tokens > 0
             }),
             last_turn_context_window_tokens: self.last_turn_context_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.last_turn_context_tokens.is_some()
+                self.source.emits_context_windows() && self.last_turn_context_tokens.is_some()
             }),
             compaction_count: self
                 .source
