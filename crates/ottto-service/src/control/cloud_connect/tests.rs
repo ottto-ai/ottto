@@ -1555,7 +1555,7 @@ fn vertex_signer_capability() {
         channel.send(
             2,
             "signer_hello",
-            json!({"approval_kinds":["gcp_billing_export"]})
+            json!({"approval_kinds":["aws_account", "gcp_billing_export"]})
         )["ok"],
         true
     );
@@ -1581,6 +1581,25 @@ fn vertex_signer_capability() {
     );
     channel.close(2);
     assert!(!channel.connections.supports_vertex());
+
+    // The older app's empty hello still allows it to receive Bedrock approvals.
+    let vector = fixture(APPROVAL_SIGNATURE);
+    let bedrock = text(&vector, "payload_b64");
+    channel
+        .queue
+        .enqueue(
+            SignKind::Approval {
+                attempt_id: "aws-attempt".into(),
+                approval_id: "aws-approval".into(),
+            },
+            wire::decode_base64url(bedrock).unwrap(),
+            unix_now() + 60,
+        )
+        .unwrap();
+    let poll = channel.send(1, "cloud_sign_poll", json!({}));
+    let requests = poll["result"]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["payload_b64"], bedrock);
 }
 
 /// [behaviour] The signed Google grant may narrow requested metrics, never change the target.
@@ -1636,4 +1655,83 @@ fn vertex_approval_is_bound() {
     let mut bad = facts;
     bad["grant"]["metrics"] = json!(["my-test", "other-project"]);
     assert!(!check(&bad.to_string()));
+}
+
+/// [behaviour] The Mac app signs these exact bytes. Check them against the
+/// local setup choices, then change just one resource or grant at a time.
+#[test]
+fn vertex_approval_vectors_match_the_local_setup() {
+    use super::agent::{checked_approval, ApprovalScope};
+    use ottto_protocol::{Expect, GcpTarget};
+
+    let vectors = fixture(APPROVAL_SIGNATURE);
+    let attempt_id = "00000000-0000-4000-8000-000000000002";
+    let attempt = json!({"source":"vertex", "attempt_id":attempt_id, "input_revision":1});
+    for (case, metrics_projects) in [
+        ("connect", vec![]),
+        (
+            "connect_with_monitoring",
+            vec!["demo-east".into(), "demo-west".into()],
+        ),
+        ("replace_website", vec![]),
+    ] {
+        let scope = ApprovalScope {
+            audience: "app.ottto.net",
+            organization_id: "00000000-0000-4000-8000-000000000003",
+            attempt_id,
+            device: Some(("00000000-0000-4000-8000-000000000004".into(), 1)),
+            expect: &Expect::Gcp {
+                target: GcpTarget {
+                    export_table: "demo-billing.exports.gcp_billing_export_v1_ABC123_456DEF_789ABC"
+                        .into(),
+                    location: "US".into(),
+                    metrics_projects,
+                },
+                setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
+            },
+        };
+        let check = |payload_b64: &str| {
+            let approval = json!({
+                "approval_id": "00000000-0000-4000-8000-000000000001",
+                "payload_b64": payload_b64,
+                "sign_by": "2025-11-24T16:10:00Z",
+                "next_actions": ["approve_on_mac"],
+            });
+            checked_approval(&approval, &attempt, &scope)
+        };
+        let original = text(&vectors["vertex"][case], "payload_b64");
+        let checked = check(original).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(
+            checked.payload,
+            wire::decode_base64url(original).unwrap(),
+            "{case}"
+        );
+
+        let facts: Value = serde_json::from_slice(&checked.payload).unwrap();
+        for (field, replacement) in [
+            (
+                "view",
+                "demo-billing.ottto_ai_billing_us.vertex_rows_abcdefgi",
+            ),
+            ("pool", "ottto-abcdefgi"),
+            ("provider", "ottto-aws-abcdefgi"),
+            (
+                "export_table",
+                "demo-billing.other.gcp_billing_export_v1_ABC123_456DEF_789ABC",
+            ),
+        ] {
+            let mut changed = facts.clone();
+            changed["target"][field] = json!(replacement);
+            let payload = wire::encode_base64url(&serde_json::to_vec(&changed).unwrap());
+            assert!(check(&payload).is_err(), "{case}: {field}");
+        }
+        // Keep the list sorted so only the extra project makes the grant invalid.
+        let mut changed = facts;
+        changed["grant"]["metrics"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("demo-zone"));
+        let payload = wire::encode_base64url(&serde_json::to_vec(&changed).unwrap());
+        assert!(check(&payload).is_err(), "{case}: metrics");
+    }
 }
