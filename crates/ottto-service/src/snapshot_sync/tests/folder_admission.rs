@@ -418,7 +418,8 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
     let mut offers = Vec::new();
     let mut accepted = None;
     let mut now = 1_793_084_400;
-    for stage in ["union", "omit", "grow", "restart", "rejoin"] {
+    let stages = ["union", "omit", "grow", "restart", "rejoin"];
+    for (step, stage) in stages.into_iter().enumerate() {
         match stage {
             "omit" => {
                 c.additional_roots.remove(omitted);
@@ -432,24 +433,37 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
             "rejoin" => c.additional_roots = trees.to_vec(),
             _ => {}
         }
-        let count = offers.len() as u64 + 1;
+        let count = step as u64 + 1;
         let at = format!("2026-08-02T07:1{count}:00Z");
         append(&sibling, &line(ROOT, stage, &at, 11));
         input_clock(&sibling);
         save_inputs(&c);
-        let mut page = with_scan_clock(now, || claude_page(&c, &owner, prior));
-        let item = body(&page, ROOT).expect("independent sibling");
-        assert_eq!((item.request_count, item.input_tokens), (count, 11 * count));
-        let offered = body(&page, COPY).map(|item| (item.request_count, item.input_tokens));
-        assert_eq!(
-            page.scan.snapshots.len(),
-            1 + usize::from(offered.is_some())
-        );
-        println!("{name} stage={stage} copy={offered:?} sibling={count}");
-        offers.push(claude_upload(&page).0);
-        accept_page(&mut page);
-        prior = disk.commit(&page.cache, source, &mut page.index);
-        accepted = offered.or(accepted);
+        // A retained traversal can spend one page closing the previous
+        // census. Drive the same two pages per stage on both builds, saving
+        // every nonempty upload in order, including any copy-only offer.
+        let mut sibling_posts = 0;
+        for visit in 1..=2 {
+            let mut page = with_scan_clock(now, || claude_page(&c, &owner, prior));
+            let independent = body(&page, ROOT);
+            if let Some(item) = independent {
+                assert_eq!((item.request_count, item.input_tokens), (count, 11 * count));
+                sibling_posts += 1;
+            }
+            let offered = body(&page, COPY).map(|item| (item.request_count, item.input_tokens));
+            assert_eq!(
+                page.scan.snapshots.len(),
+                usize::from(independent.is_some()) + usize::from(offered.is_some())
+            );
+            let sibling = independent.is_some();
+            println!("{name} stage={stage} page={visit} copy={offered:?} sibling={sibling}");
+            if !page.scan.snapshots.is_empty() {
+                offers.push(claude_upload(&page).0);
+                accept_page(&mut page);
+                accepted = offered.or(accepted);
+            }
+            prior = disk.commit(&page.cache, source, &mut page.index);
+        }
+        assert_eq!(sibling_posts, 1, "{name} {stage}");
         if stage == "union" {
             assert_eq!(accepted, Some((4, 100)));
         }
