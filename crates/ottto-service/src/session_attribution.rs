@@ -446,6 +446,10 @@ impl SessionAttributionContext {
                         #[cfg(any(target_os = "macos", test))]
                         transcript_path: input.transcript_path,
                     },
+                    input
+                        .origin
+                        .and_then(|origin| execution_mode(input.source, origin))
+                        == Some("headless"),
                 )
             })
             .flatten()

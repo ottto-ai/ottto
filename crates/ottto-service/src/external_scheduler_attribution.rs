@@ -6,6 +6,8 @@
 //! never enter a session fact.
 
 #[cfg(any(target_os = "macos", test))]
+mod detached;
+#[cfg(any(target_os = "macos", test))]
 mod live_owner;
 
 use crate::context_footprint::resolve_repository_identity;
@@ -253,9 +255,10 @@ impl ExternalSchedulerInventory {
     pub(crate) fn correlate(
         &self,
         session: ExternalSchedulerSession<'_>,
+        headless: bool,
     ) -> Option<ExternalSchedulerMatch<'_>> {
-        let matched =
-            self.correlate_with_live_labels(session, &live_launchd_labels(self, &session));
+        let matched = self
+            .correlate_with_live_labels(session, &live_launchd_labels(self, &session, headless));
         #[cfg(target_os = "macos")]
         if matched.is_some() {
             self.live_scan().counts.matched += 1;
@@ -882,17 +885,19 @@ fn local_schedule_time(value: OffsetDateTime) -> OffsetDateTime {
 fn live_launchd_labels(
     inventory: &ExternalSchedulerInventory,
     session: &ExternalSchedulerSession<'_>,
+    headless: bool,
 ) -> BTreeSet<String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = inventory;
-        let _ = session;
+        let _ = (session, headless);
         BTreeSet::new()
     }
     #[cfg(target_os = "macos")]
     {
-        inventory.live_owner_labels(
+        inventory.live_owner_labels_for_mode(
             session,
+            headless,
             &live_owner::NativeHost,
             live_owner::proven_owners(),
             SystemTime::now(),
@@ -908,9 +913,10 @@ impl ExternalSchedulerInventory {
         allow(dead_code, reason = "only macOS builds and tests call it")
     )]
     #[cfg(any(target_os = "macos", test))]
-    fn live_owner_labels(
+    fn live_owner_labels_for_mode(
         &self,
         session: &ExternalSchedulerSession<'_>,
+        headless: bool,
         host: &impl live_owner::ProcessHost,
         proven: &Mutex<live_owner::ProvenOwners>,
         now: SystemTime,
@@ -967,7 +973,7 @@ impl ExternalSchedulerInventory {
                 (label, job)
             })
             .collect::<Vec<_>>();
-        let labels = {
+        let mut labels = {
             let mut live = self.live_scan();
             live.counts.list += list;
             live.counts.print += prints;
@@ -978,6 +984,24 @@ impl ExternalSchedulerInventory {
             live.counts.live_micros += started.elapsed().as_micros();
             labels
         };
+        if headless && labels.is_empty() {
+            let started = Instant::now();
+            let mut counts = SchedulerScanCounts::default();
+            if let Some(label) = self.detached_label(
+                host,
+                &query,
+                session.source_started_at,
+                &candidate_labels,
+                claude_owner,
+                &mut counts,
+            ) {
+                labels.insert(label);
+            }
+            let mut live = self.live_scan();
+            live.counts.print += counts.print;
+            live.counts.print_micros += counts.print_micros;
+            live.counts.live_micros += started.elapsed().as_micros();
+        }
         proven
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

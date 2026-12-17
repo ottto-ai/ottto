@@ -16,11 +16,7 @@ pub(crate) struct CodexProcessHome {
 pub(crate) fn running_codex_homes() -> Vec<CodexProcessHome> {
     #[cfg(target_os = "macos")]
     {
-        let Some(bytes) = crate::external_scheduler_attribution::bounded_command_stdout(
-            "/usr/sbin/lsof",
-            &["-nP", "-c", "codex", "-Fnpc"],
-            2 * 1024 * 1024,
-        ) else {
+        let Some(bytes) = open_rollouts(&[]) else {
             return Vec::new();
         };
         parse_open_rollouts(&String::from_utf8_lossy(&bytes))
@@ -29,8 +25,55 @@ pub(crate) fn running_codex_homes() -> Vec<CodexProcessHome> {
     Vec::new()
 }
 
+#[cfg(target_os = "macos")]
+fn open_rollouts(selectors: &[&str]) -> Option<Vec<u8>> {
+    let mut args = vec!["-nP", "-c", "codex", "-Fnpc"];
+    args.extend_from_slice(selectors);
+    crate::external_scheduler_attribution::bounded_command_stdout(
+        "/usr/sbin/lsof",
+        &args,
+        2 * 1024 * 1024,
+    )
+}
+
+/// Candidates only. The live owner check must verify the open writer with the kernel.
+#[cfg(target_os = "macos")]
+pub(crate) fn rollout_processes(uid: u32) -> BTreeMap<PathBuf, BTreeSet<u32>> {
+    let Some(body) = open_rollouts(&["-a", "-u", &uid.to_string()])
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::<PathBuf, BTreeSet<u32>>::new();
+    for (pid, paths) in codex_rollouts(&body) {
+        for path in paths {
+            out.entry(path).or_default().insert(pid);
+        }
+    }
+    out
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn parse_open_rollouts(body: &str) -> Vec<CodexProcessHome> {
+    codex_rollouts(body)
+        .filter_map(|(_, paths)| {
+            let homes = paths
+                .iter()
+                .filter_map(|path| rollout_home(path))
+                .collect::<BTreeSet<_>>();
+            (homes.len() == 1)
+                .then(|| homes.into_iter().next())
+                .flatten()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(32)
+        .map(|auth_home| CodexProcessHome { auth_home })
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codex_rollouts(body: &str) -> impl Iterator<Item = (u32, BTreeSet<PathBuf>)> {
     let mut processes = BTreeMap::<u32, (String, BTreeSet<PathBuf>)>::new();
     let mut current_pid = None;
     for line in body.lines() {
@@ -41,20 +84,18 @@ fn parse_open_rollouts(body: &str) -> Vec<CodexProcessHome> {
                 processes.entry(pid).or_default().0 = command.to_string();
             }
         } else if let Some(path) = line.strip_prefix('n') {
-            if let (Some(pid), Some(home)) = (current_pid, rollout_home(Path::new(path))) {
-                processes.entry(pid).or_default().1.insert(home);
+            if let (Some(pid), Some(_)) = (current_pid, rollout_home(Path::new(path))) {
+                processes
+                    .entry(pid)
+                    .or_default()
+                    .1
+                    .insert(PathBuf::from(path));
             }
         }
     }
-    processes
-        .into_values()
-        .filter(|(command, homes)| command == "codex" && homes.len() == 1)
-        .filter_map(|(_, homes)| homes.into_iter().next())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .take(32)
-        .map(|auth_home| CodexProcessHome { auth_home })
-        .collect()
+    processes.into_iter().filter_map(|(pid, (command, paths))| {
+        (command == "codex" && !paths.is_empty()).then_some((pid, paths))
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
