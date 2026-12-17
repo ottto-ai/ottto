@@ -4813,7 +4813,7 @@ fn codex_parser_extracts_current_jsonl_shape_without_prompts() {
         Some("Improve sessions UI")
     );
     let wire = serde_json::to_value(&item).unwrap();
-    assert_eq!(wire["session_display_name_source"], "custom_title");
+    assert_eq!(wire["session_display_name_source"], "transcript_title");
     assert_eq!(item.input_tokens, 100);
     assert_eq!(item.cache_read_tokens, 40);
     assert_eq!(item.output_tokens, 25);
@@ -5203,7 +5203,7 @@ fn codex_title_source_precedence() {
             "019e253c-1111-7000-9000-aaaaaaaaaaaa",
             true,
             "Transcript title wins",
-            "custom_title",
+            "transcript_title",
         ),
         (
             "019e253c-2222-7000-9000-bbbbbbbbbbbb",
@@ -5224,10 +5224,7 @@ fn codex_title_source_precedence() {
             json!({"timestamp":"2026-05-14T10:00:00Z","type":"session_meta","payload":{"id":id}}),
         ];
         if *transcript_title {
-            lines.push(json!({"timestamp":"2026-05-14T10:01:00Z","type":"event_msg","payload":{"type":"thread_name_updated","thread_name":"Original name"}}));
-            lines.push(json!({"timestamp":"2026-05-14T10:01:10Z","type":"thread_name_updated","name":title}));
-            lines.push(json!({"timestamp":"2026-05-14T10:01:20Z","thread_name_updated":{"name":"Legacy name"}}));
-            lines.push(json!({"timestamp":"2026-05-14T10:01:30Z","type":"thread_name_updated","title":"paper-crane-20260514T100130Z"}));
+            lines.push(json!({"timestamp":"2026-05-14T10:01:00Z","type":"event_msg","payload":{"type":"thread_name_updated","thread_name":title}}));
             lines.push(json!({"timestamp":"2026-05-14T10:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"First prompt fallback should not win"}}));
         }
         lines.push(json!({"timestamp":"2026-05-14T10:03:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10*(position+1),"output_tokens":4+position},"model":"gpt-5.5"}}}));
@@ -5274,8 +5271,23 @@ fn codex_title_source_precedence() {
 }
 
 #[test]
-fn codex_untyped_names_and_helper_prompts_are_not_explicit_renames() {
+fn codex_imported_generated_names_and_helper_prompts_are_not_explicit_renames() {
     for (record, title, source) in [
+        // Importing a generated title produces the same event as a manual rename.
+        (
+            json!({"type":"event_msg","payload":{
+                "type":"thread_name_updated",
+                "thread_id":"019e253c-1111-7000-9000-aaaaaaaaaaaa",
+                "thread_name":"Summarize garden notes"
+            }}),
+            "Summarize garden notes",
+            "transcript_title",
+        ),
+        (
+            json!({"type":"thread_name_updated","name":"Review garden plans"}),
+            "Review garden plans",
+            "transcript_title",
+        ),
         (
             json!({"thread_name_updated":{"payload":{"name":"Legacy name"}}}),
             "Legacy name",
@@ -6413,7 +6425,7 @@ fn upload_policy_strips_titles_and_workspace_labels_before_upload() {
     .expect("snapshot");
     assert_eq!(
         item.session_display_name_source.as_deref(),
-        Some("custom_title")
+        Some("transcript_title")
     );
     item.workspace_display_label = Some("Checkout service".to_string());
     item.workspace_label_source = Some("user_approved".to_string());
@@ -9745,7 +9757,13 @@ fn claude_subagent_title_precedence() {
         };
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("agent-{agent}.jsonl"));
-        fs::write(&path,json!({"timestamp":"2026-07-24T13:00:00Z","type":"assistant","sessionId":parent,"isSidechain":true,"requestId":"req_T","message":{"id":"msg_T","model":"claude-opus-4-8","usage":{"input_tokens":6,"output_tokens":2}}}).to_string()).unwrap();
+        let rename = json!({"type":"custom-title","sessionId":parent,"customTitle":"Child name"});
+        let response = json!({
+            "timestamp":"2026-07-24T13:00:00Z","type":"assistant","sessionId":parent,
+            "isSidechain":true,"requestId":"req_T",
+            "message":{"id":"msg_T","model":"claude-opus-4-8","usage":{"input_tokens":6,"output_tokens":2}}
+        });
+        fs::write(&path, format!("{rename}\n{response}\n")).unwrap();
         if let Some(body) = sidecar {
             fs::write(dir.join(format!("agent-{agent}.meta.json")), body).unwrap();
         }
@@ -9781,6 +9799,12 @@ fn claude_subagent_title_precedence() {
                 assert_eq!(
                     item.session_display_name_source.as_deref(),
                     Some("agent_label")
+                );
+            } else {
+                assert_eq!(item.session_display_name.as_deref(), Some("Child name"));
+                assert_eq!(
+                    item.session_display_name_source.as_deref(),
+                    Some("custom_title")
                 );
             }
         }
@@ -12528,12 +12552,12 @@ fn claude_custom_title_field_without_a_rename_keeps_transcript_source() {
     );
 }
 
-#[test]
-fn claude_latest_valid_custom_title_wins_over_generated_and_desktop_names() {
+fn claude_custom_title_with_desktop_name(title_source: &str) -> serde_json::Value {
+    let desktop = json!({"cliSessionId":"s-3","title":"Desktop name","titleSource":title_source});
     let (home, path, projects) = claude_desktop_fixture(
         "claude-explicit-rename",
         "s-3",
-        r#"{"cliSessionId":"s-3","title":"Desktop name","titleSource":"user"}"#,
+        &desktop.to_string(),
         concat!(
             "{\"type\":\"custom-title\",\"sessionId\":\"s-3\",\"customTitle\":\"Original name\"}\n",
             "{\"type\":\"custom-title\",\"sessionId\":\"s-3\",\"customTitle\":\"Paper crane\"}\n",
@@ -12552,11 +12576,23 @@ fn claude_latest_valid_custom_title_wins_over_generated_and_desktop_names() {
     )
     .unwrap()
     .remove(0);
-    let wire = serde_json::to_value(&item).unwrap();
-    assert_eq!(wire["session_display_name"], "Paper crane");
-    assert_eq!(wire["session_display_name_source"], "custom_title");
     assert_eq!((item.input_tokens, item.output_tokens), (5, 2));
     fs::remove_dir_all(home).unwrap();
+    serde_json::to_value(&item).unwrap()
+}
+
+#[test]
+fn claude_user_desktop_rename_overrides_custom_title() {
+    let wire = claude_custom_title_with_desktop_name("user");
+    assert_eq!(wire["session_display_name"], "Desktop name");
+    assert_eq!(wire["session_display_name_source"], "desktop_title");
+}
+
+#[test]
+fn claude_latest_valid_custom_title_beats_generated_and_automatic_desktop_names() {
+    let wire = claude_custom_title_with_desktop_name("auto");
+    assert_eq!(wire["session_display_name"], "Paper crane");
+    assert_eq!(wire["session_display_name_source"], "custom_title");
 }
 
 /// Build a fake home with one Claude transcript and one desktop-store

@@ -80,9 +80,8 @@ pub(in crate::snapshots) fn codex_prompt_content(
     value: &Value,
     accumulator: &mut SnapshotAccumulator,
 ) {
-    if let Some((title, source)) = codex_transcript_title(value) {
-        accumulator.set_title(Some(title), source);
-    }
+    // Codex also records imported, generated titles as thread_name_updated.
+    accumulator.set_title(codex_transcript_title(value), "transcript_title");
     if accumulator.job_pending() {
         if let Some(raw) = crate::snapshots::sources::codex::line::codex_user_text(value, false) {
             accumulator.observe_job(&raw);
