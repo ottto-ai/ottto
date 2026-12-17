@@ -287,6 +287,8 @@ run_step P "test move ledger check" env PYTHONDONTWRITEBYTECODE=1 python3 script
 run_step P "test test-ID map check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_test_id_map.py
 run_step P "test source layout check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_source_layout.py
 run_step P "test file move check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_file_moves.py
+run_step P "test and check service limit disclosures" env PYTHONDONTWRITEBYTECODE=1 \
+  bash -c 'python3 scripts/test_check_service_caps.py && python3 scripts/check_service_caps.py --base "$1"' _ "$(cd "$REPO_ROOT" && move_check_base)"
 run_step P "check that a move-only change only moves items" move_check scripts/check_move_ledger.py
 run_step P "check that a file-move change only moves whole module files" file_move_check move File-move:
 run_step P "check that an absolutize change only makes super paths absolute" file_move_check absolutize Absolutize:
