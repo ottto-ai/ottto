@@ -1874,6 +1874,28 @@ pub(crate) mod line_restart {
         );
     }
 
+    /// The only permitted wire difference is one additional item leaf.
+    /// Strip exactly those bytes before the existing raw equality check.
+    pub(crate) fn take_default_folder(batch: &mut Vec<u8>) {
+        let wire: Value = serde_json::from_slice(batch).unwrap();
+        assert_eq!(wire["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["snapshots"][0]["config_root_id"], "default");
+        let leaf = br#","config_root_id":"default""#;
+        let at = batch.windows(leaf.len()).position(|w| w == leaf).unwrap();
+        batch.drain(at..at + leaf.len());
+    }
+
+    /// [money] Compare real Full, post-upgrade Tail, retry and quiet restarts
+    /// to the same file under the opposite live capability.
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn folder_labels_only_add_one_leaf() {
+        for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+            Transcript::new(source).check_restart(true);
+        }
+    }
+
     #[test]
     #[serial]
     #[serial(source_cadences, source_manifests, client_report)]

@@ -701,14 +701,52 @@ fn settled(cycle: &Cycle, body: &transition::Accepted) -> bool {
             .contains(fingerprint)
 }
 
+fn folder_offer(
+    cycle: &mut Cycle,
+    source: SnapshotSource,
+    server: &OracleServer,
+    tagged: bool,
+) -> (transition::RouteResult, Value) {
+    if tagged {
+        line_restart::take_default_folder(&mut cycle.batches[0]);
+    }
+    let (mut route, reference) = captured_offer(cycle, source, server);
+    if tagged {
+        let body = &mut route.accepted.get_mut(line_restart::SESSION).unwrap().body;
+        assert_eq!(
+            body.as_object_mut().unwrap().remove("config_root_id"),
+            Some(json!("default"))
+        );
+    }
+    (route, reference)
+}
+
 fn finish_append(
     home: &mut OracleHome,
     server: &OracleServer,
     recording: &Recording,
     prior: &Settles,
+    tagged: bool,
 ) -> transition::RouteResult {
-    let grown = home.cycle(server, recording);
-    let (route, reference) = captured_offer(&grown, home.source, server);
+    let mut grown = if tagged {
+        server
+            .script
+            .lock()
+            .unwrap()
+            .push_back(vec![Answer::Transient]);
+        let (mut retry, waits) =
+            crate::snapshot_sync::retry::with_inplace_retry_test_clock(None, || {
+                home.cycle(server, recording)
+            });
+        assert_eq!(waits.len(), 1);
+        assert_eq!(retry.batches.len(), 2);
+        assert_eq!(retry.batches[0], retry.batches[1]);
+        retry.batches.pop();
+        retry
+    } else {
+        home.cycle(server, recording)
+    };
+    let (route, reference) = folder_offer(&mut grown, home.source, server, tagged);
     line_restart::assert_offer(&route, &reference, true);
     let body = &route.accepted[line_restart::SESSION];
     assert_ne!(body.body["snapshot_fingerprint"], prior.fingerprint);
@@ -719,6 +757,11 @@ fn finish_append(
     assert!(settled(&grown, body));
     let placed = server.placement.lock().unwrap().clone();
     drop(grown);
+    server
+        .hint_extra
+        .lock()
+        .unwrap()
+        .remove("config_root_sources");
     home.restart();
     let quiet = home.cycle(server, recording);
     assert!(quiet.finish.is_ok(), "{:?}", quiet.finish);
@@ -749,6 +792,10 @@ fn finish_append(
 
 impl line_restart::Transcript {
     pub(crate) fn assert_restart(self) {
+        self.check_restart(false);
+    }
+
+    pub(crate) fn check_restart(self, compare_folders: bool) {
         let Self {
             source,
             prefix,
@@ -776,6 +823,17 @@ impl line_restart::Transcript {
         let prior = Settles::of(prior);
         home.cold_restart();
 
+        // Simulate an upgrade from a pass that knew nothing about labels.
+        let enable = |server: &OracleServer| {
+            if compare_folders {
+                server
+                    .hint_extra
+                    .lock()
+                    .unwrap()
+                    .insert("config_root_sources".into(), json!([source.api_slug()]));
+            }
+        };
+        enable(&server);
         // Independent destination ledgers read the same physical object. Both
         // commit the prefix before the single append that both readers observe.
         // The control then forgets its graph and continuation, keeping its
@@ -791,8 +849,10 @@ impl line_restart::Transcript {
                 OTTTO_SECRET_FALLBACK_DIR_ENV,
                 &home.fixture.base.join("oracle-secrets"),
             );
-            let prior = control.cycle(&server, &recording);
-            let (full_a, reference) = captured_offer(&prior, source, &server);
+            enable(&server);
+            let mut prior = control.cycle(&server, &recording);
+            let (full_a, reference) = folder_offer(&mut prior, source, &server, compare_folders);
+            server.hint_extra.lock().unwrap().clear();
             line_restart::assert_offer(&full_a, &reference, false);
             line_restart::assert_same_offer(&full_a, &continued_a);
             control.restore_pre_cycle_index(&prior);
@@ -806,9 +866,9 @@ impl line_restart::Transcript {
             file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 1800))
                 .unwrap();
             drop(file);
-            finish_append(&mut control, &server, &recording, &prior)
+            finish_append(&mut control, &server, &recording, &prior, false)
         };
-        let mut continued = finish_append(&mut home, &server, &recording, &prior);
+        let mut continued = finish_append(&mut home, &server, &recording, &prior, compare_folders);
         continued.mode = transition::Mode::DiskRestore;
         line_restart::assert_modes(
             &full,

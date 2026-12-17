@@ -268,6 +268,13 @@ file-system hint / periodic listing → select file → read new bytes from save
   different telemetry accounts; the keeper's placement
   follows the existing reconciliation policy.
 
+- **Config folder labels.** For Claude Code and Codex, the live activity hint's
+  `config_root_sources` opts each source into `config_root_id`. A page combines
+  transcript roots by session before choosing representatives. Only one proven
+  registered home qualifies. Process sightings alone provide no label. A changed
+  registration scope stops the pass, while a changed label alone suppresses labels.
+  Projection happens after packing and yields to the item and request limits.
+  The label is absent from saved state, account binding, hashes and ACKs.
 - **Upload.** A session is uploaded as a whole-session replacement, idempotent at the receiver. It
   settles only on an exact acknowledgement of the exact bytes sent to that destination. A local
   receipt never counts as an acknowledgement; refused, not-stored and partial answers are not

@@ -915,6 +915,17 @@ impl OwnedSourceScan {
                     paths().map(PathBuf::as_path),
                 )
                 && paths().any(|path| !self.index.files.contains_key(&local_index_key(path)));
+            // All members, including earlier folded contributions, belong
+            // to the same emitted session. Observe the whole group before
+            // alias copies or the later family and path-twin selection.
+            if parse_complete {
+                self.folders.observe(
+                    std::iter::once(&candidate)
+                        .chain(&aliases)
+                        .map(|file| file.scan_root.as_path()),
+                    &parsed,
+                );
+            }
             if parse_complete && !aliases.is_empty() {
                 self.record_joined_aliases(
                     &aliases,

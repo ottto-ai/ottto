@@ -1,4 +1,5 @@
 //! Transcript roots are registration metadata, never account evidence.
+pub(crate) mod folders;
 use crate::snapshots::SnapshotSource;
 use anyhow::{Context, Result};
 use ottto_core::{FileClaudeConfigSlotSettingsStore, FileCodexAccountSlotSettingsStore};
@@ -9,14 +10,46 @@ pub(crate) fn scan_roots(
     home: &Path,
     codex_homes: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    let claude_homes = if source == SnapshotSource::ClaudeCode {
-        FileClaudeConfigSlotSettingsStore::default()
-            .registered_config_dirs()
-            .context("read registered Claude transcript roots")?
-    } else {
-        Vec::new()
-    };
-    Ok(compose_roots(source, home, codex_homes, &claude_homes))
+    if matches!(source, SnapshotSource::ClaudeCode) {
+        return Ok(claude_roots(home, &Default::default())?.0);
+    }
+    Ok(compose_roots(source, home, codex_homes, &[]))
+}
+
+fn claude_roots(
+    home: &Path,
+    store: &FileClaudeConfigSlotSettingsStore,
+) -> Result<(Vec<PathBuf>, folders::Admitted)> {
+    let registered =
+        folders::claude(home, store).context("read registered Claude transcript roots")?;
+    let homes = registered
+        .iter()
+        .map(|folder| folder.dir.clone())
+        .collect::<Vec<_>>();
+    Ok((
+        compose_roots(SnapshotSource::ClaudeCode, home, &[], &homes),
+        folders::Admitted::new(registered),
+    ))
+}
+
+/// Status still controls which Codex homes to scan, including process
+/// sightings. Failure to read optional labels cannot remove those homes.
+pub(crate) fn prepare_roots(
+    source: SnapshotSource,
+    home: &Path,
+    codex_homes: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Option<folders::Admitted>)> {
+    match source {
+        SnapshotSource::ClaudeCode => {
+            let (roots, registered) = claude_roots(home, &Default::default())?;
+            Ok((roots, Some(registered)))
+        }
+        SnapshotSource::Codex => Ok((
+            scan_roots(source, home, codex_homes)?,
+            folders::Admitted::codex(home).ok(),
+        )),
+        SnapshotSource::Pi => Ok((scan_roots(source, home, codex_homes)?, None)),
+    }
 }
 
 /// Roots for collectors that run without an agent-status collection, such as
@@ -29,7 +62,7 @@ pub(crate) fn scan_roots(
 /// missing root for removed transcripts.
 pub(crate) fn registered_scan_roots(source: SnapshotSource, home: &Path) -> Result<Vec<PathBuf>> {
     let codex_homes = if source == SnapshotSource::Codex {
-        registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())?
+        registered_codex_homes(home, &FileCodexAccountSlotSettingsStore::default())?
             .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
@@ -39,19 +72,11 @@ pub(crate) fn registered_scan_roots(source: SnapshotSource, home: &Path) -> Resu
 
 /// Each accepted registration's slot home, resolved one by one so a caller
 /// can refuse on the first failure or skip it.
-fn registered_codex_homes(
-    store: &FileCodexAccountSlotSettingsStore,
-) -> Result<impl Iterator<Item = Result<PathBuf>> + '_> {
-    Ok(store
-        .registered_bindings()
-        .context("read registered Codex transcript homes")?
-        .into_iter()
-        .filter(|binding| binding.accepted)
-        .map(|binding| {
-            store
-                .slot_home(&binding.slot_id)
-                .context("resolve registered Codex transcript home")
-        }))
+fn registered_codex_homes<'a>(
+    home: &Path,
+    store: &'a FileCodexAccountSlotSettingsStore,
+) -> Result<impl Iterator<Item = Result<PathBuf>> + use<'a>> {
+    Ok(folders::codex(home, store)?.map(|entry| entry.map(|folder| folder.dir)))
 }
 
 fn compose_roots(
@@ -93,7 +118,7 @@ pub(crate) fn watcher_roots(
     home: &Path,
     prior: &[(SnapshotSource, PathBuf)],
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
-    let read = registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())
+    let read = registered_codex_homes(home, &FileCodexAccountSlotSettingsStore::default())
         .map(|homes| homes.filter_map(Result::ok).collect());
     watcher_roots_with(home, read, prior)
 }
@@ -139,29 +164,6 @@ fn watcher_roots_with(
 pub(crate) const CLAUDE_ROOTS_CHANGED_DURING_SCAN: &str =
     "registered Claude transcript roots changed during scan";
 
-pub(crate) fn validate_claude_roots(home: &Path, expected: &[PathBuf]) -> Result<()> {
-    validate_claude_roots_at(
-        home,
-        expected,
-        &FileClaudeConfigSlotSettingsStore::default(),
-    )
-}
-
-fn validate_claude_roots_at(
-    home: &Path,
-    expected: &[PathBuf],
-    store: &FileClaudeConfigSlotSettingsStore,
-) -> Result<()> {
-    let current = compose_roots(
-        SnapshotSource::ClaudeCode,
-        home,
-        &[],
-        &store.registered_config_dirs()?,
-    );
-    anyhow::ensure!(current == expected, CLAUDE_ROOTS_CHANGED_DURING_SCAN);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,12 +173,7 @@ mod tests {
     use std::fs;
 
     fn registered_roots(store: &FileClaudeConfigSlotSettingsStore, home: &Path) -> Vec<PathBuf> {
-        compose_roots(
-            SnapshotSource::ClaudeCode,
-            home,
-            &[],
-            &store.registered_config_dirs().unwrap(),
-        )
+        claude_roots(home, store).unwrap().0
     }
 
     fn write_session(root: &Path, id: &str, tokens: u64) {
@@ -294,13 +291,16 @@ mod tests {
         store
             .register_path(1, home.join("slot-a").to_string_lossy().into_owned())
             .unwrap();
-        let before = registered_roots(&store, &home);
-        validate_claude_roots_at(&home, &before, &store).unwrap();
+        let (before, initial) = claude_roots(&home, &store).unwrap();
+        let check = |expected: &folders::Admitted| {
+            expected.compare(SnapshotSource::ClaudeCode, &claude_roots(&home, &store)?.1)
+        };
+        assert!(check(&initial).unwrap());
         store
             .register_path(1, home.join("slot-b").to_string_lossy().into_owned())
             .unwrap();
-        let added = registered_roots(&store, &home);
-        assert!(validate_claude_roots_at(&home, &before, &store).is_err());
+        let (added, second) = claude_roots(&home, &store).unwrap();
+        assert!(check(&initial).is_err());
         assert_eq!(added.len(), before.len() + 1);
         let mut registry: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -310,12 +310,12 @@ mod tests {
             .reverse();
         fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
         assert_eq!(registered_roots(&store, &home), added);
-        validate_claude_roots_at(&home, &added, &store).unwrap();
+        check(&second).unwrap();
         registry["registered_slots"].as_array_mut().unwrap().pop();
         registry["registered_slots"][0]["config_dir"] =
             json!(home.join("repointed").to_string_lossy());
         fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
-        let current = registered_roots(&store, &home);
+        let (current, last) = claude_roots(&home, &store).unwrap();
         assert_eq!(
             current,
             compose_roots(
@@ -326,11 +326,11 @@ mod tests {
             )
         );
         assert_ne!(before, current);
-        assert!(validate_claude_roots_at(&home, &added, &store).is_err());
+        assert!(check(&second).is_err());
         assert!(!current.contains(&home.join("slot-b/projects")));
         fs::write(&path, b"invalid JSON").unwrap();
         assert!(store.registered_config_dirs().is_err());
-        assert!(validate_claude_roots_at(&home, &current, &store).is_err());
+        assert!(check(&last).is_err());
     }
 
     #[cfg(unix)]

@@ -424,6 +424,7 @@ pub(crate) struct OwnedSourceScan {
     pub(in crate::snapshots) discovered_file_count: usize,
     pub(in crate::snapshots) census_unix_seconds: Option<u64>,
     pub(in crate::snapshots) census: ScanCensus,
+    folders: crate::snapshot_roots::folders::Page,
     pub(in crate::snapshots) snapshots: Vec<SnapshotItem>,
     pub(in crate::snapshots) scanned_file_count: usize,
     pub(in crate::snapshots) scanned_session_count: usize,
@@ -509,6 +510,21 @@ pub(crate) enum OwnedSourceScanStep {
 }
 
 impl OwnedSourceScan {
+    pub(crate) fn with_folders(
+        mut self,
+        admitted: Option<&crate::snapshot_roots::folders::Admitted>,
+        hint: &crate::snapshot_client::ActivityHintResponse,
+    ) -> Self {
+        if let Some(folders) = admitted.filter(|_| {
+            hint.config_root_sources
+                .iter()
+                .any(|s| s == self.source.api_slug())
+        }) {
+            self.folders = crate::snapshot_roots::folders::Page::new(folders);
+        }
+        self
+    }
+
     #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
     pub(crate) fn new(
         source: SnapshotSource,
@@ -661,6 +677,7 @@ impl OwnedSourceScan {
             semantic_noop_count: 0,
             history_upgrade: HistoryPage::with_twin_groups(Default::default(), BTreeSet::new()),
             residue_index_keys: Default::default(),
+            folders: Default::default(),
             newer_build_held: Default::default(),
             settled_residue_index_keys: Default::default(),
             pending_finalization: Vec::new(),
@@ -1481,6 +1498,7 @@ impl OwnedSourceScan {
             )
             .with_forced_pending(forced_pending_entries),
             residue_index_keys,
+            folders: Default::default(),
             newer_build_held: BTreeSet::new(),
             settled_residue_index_keys,
             pending_finalization,

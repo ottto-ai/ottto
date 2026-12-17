@@ -31,11 +31,12 @@ use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{
     ActivityHintResponse, RelayTokenAuthorizationRejected, SnapshotApiClient, UploadRefused,
 };
+use crate::snapshot_roots::folders;
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use anyhow::{anyhow, Result};
 use ottto_core::claude_account::{billing_identity_hash, CLAUDE_CLI_CONFIG_FILE_NAME};
 use ottto_core::{compiled_release_version, FileClaudeConfigSlotSettingsStore};
-use ottto_protocol::{ClaudeConfigSlotCollectionStateV1, ClaudeConfigSlotOwnership};
+use ottto_protocol::ClaudeConfigSlotCollectionStateV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -545,32 +546,20 @@ fn post(
 /// The default config folder and every registered Claude slot, from the slot
 /// registry (bounded read).
 fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
-    let status = FileClaudeConfigSlotSettingsStore::default()
-        .load_bounded()
-        .map_err(|_| anyhow!("Claude slot registry unavailable"))?;
-    let default = std::iter::once((&status.default_slot, RootKind::Default));
-    let registered = status
-        .managed_slots
-        .iter()
-        .chain(&status.external_slots)
-        .map(|slot| {
-            let kind = match slot.ownership {
-                ClaudeConfigSlotOwnership::Managed => RootKind::OtttoSlot,
-                ClaudeConfigSlotOwnership::External => RootKind::CustomEnv,
-            };
-            (slot, kind)
-        });
-    Ok(default
-        .chain(registered)
-        .filter(|(slot, _)| root_id_shape(&slot.slot_id))
-        .map(|(slot, kind)| RootSpec {
-            root_id: slot.slot_id.clone(),
-            kind,
-            dir: slot
-                .config_dir
-                .as_ref()
-                .map_or_else(|| home.join(".claude"), PathBuf::from),
-            config_in_home: slot.config_dir.is_none(),
+    roots_at(home, &Default::default())
+}
+
+fn roots_at(home: &Path, store: &FileClaudeConfigSlotSettingsStore) -> Result<Vec<RootSpec>> {
+    let registered =
+        folders::claude(home, store).map_err(|_| anyhow!("Claude slot registry unavailable"))?;
+    Ok(registered
+        .into_iter()
+        .filter(|folder| root_id_shape(&folder.id))
+        .map(|folder| RootSpec {
+            root_id: folder.id,
+            kind: folder.kind,
+            dir: folder.dir,
+            config_in_home: folder.kind == RootKind::Default,
         })
         .collect())
 }
@@ -699,13 +688,7 @@ fn sha256_hex_shape(value: &str) -> bool {
 }
 
 fn root_id_shape(id: &str) -> bool {
-    id == "default"
-        || id.strip_prefix("claude_slot_").is_some_and(|hex| {
-            hex.len() == 32
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+    folders::valid_id(SnapshotSource::ClaudeCode, id)
 }
 
 #[derive(Clone, PartialEq, Eq)]

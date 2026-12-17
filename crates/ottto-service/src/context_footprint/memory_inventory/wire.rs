@@ -53,13 +53,7 @@ pub(super) enum SkipReason {
     UnsupportedPath,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RootKind {
-    Default,
-    OtttoSlot,
-    CustomEnv,
-}
+pub(super) use crate::snapshot_roots::folders::Kind as RootKind;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct RootRow {

@@ -607,6 +607,7 @@ pub struct SourceScanResult {
     /// earlier census, not this scan) and when it completed clean.
     pub census_residue_index_key_count: usize,
     pub census_residue_archived_rollout_count: usize,
+    pub(crate) folders: crate::snapshot_roots::folders::Page,
     pub snapshots: Vec<SnapshotItem>,
     /// Forced Claude twins held for a newer build on this acquisition page.
     pub(crate) newer_build_held: BTreeSet<String>,
