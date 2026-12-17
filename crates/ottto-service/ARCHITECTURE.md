@@ -1007,12 +1007,18 @@ sake.
     type and its methods, a phase).
 
 `scripts/check_source_layout.py` reports how the whole crate measures up to these rules. It
-fails a change only for: an added `mod.rs`; and an added production file without a `//!` line or
+rejects an added `mod.rs` and an added production file without a `//!` line or
 over 3,000 lines. A file counts as added unless git sees an exact rename, so rename a file and
 edit it in separate changes. It also reports, without failing yet, when a directory holds more
 `.rs` files directly in it than its ceiling in `scripts/source_layout_flat.tsv` (today `src/`,
 `snapshots/` and `snapshot_sync/`). The ceilings only fall: lower a row in the change that moves
 files out. The one exception is a new top-level feature (rule 1).
+
+In shared production code, `source-gates` counts tests for named source variants using
+`==`, `!=`, `matches!`, `if let`, `while let` or `let ... else`. CI rejects an increase
+over the base commit for either `SnapshotSource` or `SourceKind`, counted separately.
+Put each source's answer in a method that matches every source without a `_` arm or
+in an item on the source's marker type.
 
 ## Module map: snapshots/ (target; migration in progress)
 

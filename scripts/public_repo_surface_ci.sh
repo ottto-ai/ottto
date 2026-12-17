@@ -264,7 +264,7 @@ source_layout_report() {
   local base
   base="$(move_check_base)"
   if [[ -n "$base" ]]; then
-    env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_source_layout.py --enforce size --enforce-new --base "$base"
+    env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_source_layout.py --enforce size,source-gates --enforce-new --base "$base"
   else
     env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_source_layout.py --enforce size
   fi

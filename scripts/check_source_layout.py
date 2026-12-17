@@ -11,7 +11,8 @@ lines and warns over 1,500. An added file under crates/ottto-service/src/ also
 fails when it is named mod.rs or, for a production file, when it has no `//!`
 module doc. Exact (R100) renames are not added files; test files are excluded
 from the line ceiling and the module doc. Existing files stay report-only
-unless their rules are explicitly enforced with --enforce (CI enforces size).
+unless their rules are explicitly enforced with --enforce (CI enforces size
+and, with a base, source-gates).
 
   size          a .rs file over 3,000 lines needs a row in
                 scripts/source_layout_limits.tsv and must stay under it. The
@@ -53,6 +54,10 @@ unless their rules are explicitly enforced with --enforce (CI enforces size).
                 scripts/source_layout_flat.tsv stays at or under its ceiling.
                 The ceilings are a ratchet: against the base commit no row may
                 rise or disappear while its directory exists.
+  source-gates  in shared production code, tests for named source variants
+                with ==, !=, matches!, if let, while let or let ... else.
+                The totals for SnapshotSource and SourceKind may not rise
+                above the base commit, each counted separately.
 
 Exit status: 0, or 1 when an enforced rule has findings, 2 on a usage error (or a
 setup error while a rule is enforced).
@@ -66,6 +71,9 @@ import posixpath
 import re
 import subprocess
 import sys
+from bisect import bisect_left
+from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -77,7 +85,9 @@ LIMITS = "scripts/source_layout_limits.tsv"
 INCLUDES = "scripts/source_layout_includes.tsv"
 FLAT = "scripts/source_layout_flat.tsv"
 RULES = ("size", "tree", "budget", "path-include", "names", "header", "stutter", "tests", "isolation",
-         "test-stem", "flat")
+         "test-stem", "flat", "source-gates")
+SOURCE_ENUMS = ("SnapshotSource", "SourceKind")
+SOURCE_VARIANTS = {"ClaudeCode", "Codex", "Pi"}
 MAX_LINES, NOTE_LINES = 3000, 1500
 MAX_ENTRIES, MAX_DEPTH, TESTS_EXTRA_DEPTH = 25, 3, 2
 BANNED = {"util", "utils", "helper", "helpers", "misc", "common", "shared", "base", "core", "types",
@@ -393,6 +403,134 @@ def check_isolation(files: list[str], source: rst.Source, out: list[Finding]) ->
                                                   f"{', '.join(map(str, lines))}"))
 
 
+def shared_tokens(lexed: rst.Lexed, items: list[rst.Item]) -> Iterator[int]:
+    """Code token indices outside test items, including members of modules and impls."""
+    for item in items:
+        if ((item.kind == "mod" and item.name == "tests")
+                or any("".join(attr.split()) == "#[cfg(test)]" for attr in item.attrs)):
+            continue
+        if item.members is not None:
+            yield from shared_tokens(lexed, item.members)
+        else:
+            for i in range(item.first_token, item.last_token + 1):
+                if lexed.tokens[i].kind not in ("ws", "comment", "doc", "idoc"):
+                    yield i
+
+
+def source_gate_lines(lexed: rst.Lexed) -> dict[str, list[int]]:
+    """Line of each comparison operator, matches! or let in shared code."""
+    code = list(shared_tokens(lexed, lexed.items))
+    words = [lexed.tok(i) for i in code]
+
+    def until(i: int, stops: set[str]) -> int:
+        """Find a token at this depth, skipping balanced groups."""
+        while i < len(code) and words[i] not in stops and words[i] not in rst.CLOSE:
+            if code[i] in lexed.match:
+                i = bisect_left(code, lexed.match[code[i]])
+            i += 1
+        return i
+
+    # The lexer does not split items inside function and trait bodies.
+    variants = {}
+    skip = 0
+    for i, word in enumerate(words):
+        if i < skip:
+            continue
+        if ((word == "mod" and words[i+1:i+3] == ["tests", "{"])
+                or (word == "#" and words[i+1:i+7] == ["[", "cfg", "(", "test", ")", "]"])):
+            end = until(i + 1, {"{", ";"})
+            if end < len(code) and words[end] == "{":
+                end = bisect_left(code, lexed.match[code[end]])
+            skip = end + 1
+        elif (word in SOURCE_ENUMS and i + 3 < len(words) and words[i+1:i+3] == [":", ":"]
+              and words[i+3] in SOURCE_VARIANTS and words[i+4:i+6] != [":", ":"]):
+            variants[i] = word
+
+    # Claim nested patterns first. Key by operator or pattern so alternatives count once.
+    gates = {enum: set() for enum in SOURCE_ENUMS}
+    for i in reversed(range(len(words))):
+        if not variants:
+            break
+        word = words[i]
+        if word == "matches" and words[i+1:i+3] == ["!", "("]:
+            end = until(i + 3, {")"})
+        elif word == "let":
+            end = until(i + 1, {"=", ";"})
+            if end >= len(words) or words[end] != "=":
+                continue
+            if not i or words[i-1] not in ("if", "while"):
+                after = until(end + 1, {"else", ";"})
+                if after >= len(words) or words[after] != "else":
+                    continue
+        else:
+            continue
+        for pos in range(i + 1, end):
+            if pos in variants:
+                gates[variants.pop(pos)].add(i)
+
+    comparisons = (["=", "="], ["!", "="])
+    for i, enum in variants.items():
+        if words[i+4:i+6] in comparisons:
+            gates[enum].add(i + 4)
+        # Walk back over a qualified path and any borrow or dereference.
+        start = i
+        while start >= 3 and words[start-2:start] == [":", ":"] and lexed.is_ident(code[start-3]):
+            start -= 3
+        if start >= 2 and words[start-2:start] == [":", ":"]:
+            start -= 2
+        while start and words[start-1] in ("&", "*"):
+            start -= 1
+        if (start >= 2 and words[start-2:start] in comparisons
+                and (i + 4 == len(words) or words[i+4] not in (".", "(", "[", "as", "?"))):
+            gates[enum].add(start - 2)
+    return {enum: [lexed.line(lexed.tokens[code[i]].start) for i in sorted(indices)]
+            for enum, indices in gates.items()}
+
+
+def check_source_gates(files: list[str], source: rst.DirSource, base: str | None,
+                       out: list[Finding]) -> dict[str, int]:
+    # Identical file contents at the base and in the checkout need only one scan.
+    cache = {}
+
+    def collect(tree: rst.Source, paths: list[str]) -> dict[str, dict[str, list[int]]]:
+        found = {enum: {} for enum in SOURCE_ENUMS}
+        for path in paths:
+            if (not path.startswith(SCOPE_DIR + "/") or not path.endswith(".rs")
+                    or is_test_file(path) or source_of(path) is not None):
+                continue
+            data = tree.read_bytes(path)
+            if b"SnapshotSource" not in data and b"SourceKind" not in data:
+                continue
+            if data not in cache:
+                cache[data] = source_gate_lines(tree.lexed(path))
+            for enum, lines in cache[data].items():
+                if lines:
+                    found[enum][path] = lines
+        return found
+
+    now = collect(source, files)
+    totals = {enum: sum(map(len, paths.values())) for enum, paths in now.items()}
+    if not base:
+        return totals
+    with closing(rst.GitSource(source.root, base)) as previous:
+        then = collect(previous, previous.files())
+    for enum, total in totals.items():
+        old = sum(map(len, then[enum].values()))
+        if total < old:
+            out.append(Finding("source-gates", SCOPE_DIR, f"{enum} gates fell from {old} to {total}", note=True))
+        if total <= old:
+            continue
+        out.append(Finding("source-gates", SCOPE_DIR, f"{enum} gates rose from {old} to {total}. "
+                           "Answer per source in a method that matches every source with no _ arm, "
+                           "or in an item on the source's marker type."))
+        for path, lines in sorted(now[enum].items()):
+            before = len(then[enum].get(path, []))
+            if len(lines) > before:
+                out.append(Finding("source-gates", path, f"{enum} gates rose from {before} to {len(lines)} "
+                                   f"on line(s) {', '.join(map(str, lines))}"))
+    return totals
+
+
 def check_test_stem(named: list[tuple[str, str]], out: list[Finding]) -> None:
     for path, stem in named:
         if path.endswith(".rs") and stem.endswith("_tests") and "tests" not in inside(path).split("/")[:-1]:
@@ -450,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         print(f"source-layout: unknown rule {', '.join(unknown)} (rules: {', '.join(RULES)})", file=sys.stderr)
         return 2
+    findings: list[Finding] = []
     try:
         base = args.base
         if base is None:
@@ -480,11 +619,11 @@ def main(argv: list[str] | None = None) -> int:
             base_allowed = read_table(allowed_then, 3, f"{base}:{INCLUDES}") if allowed_then is not None else None
         files, dirs = scope_files(root), scope_dirs(root)
         tree = rst.crate_tree(source, CRATE)
+        gate_totals = check_source_gates(files, source, base, findings)
     except (OSError, rst.SourceError) as error:
         print(f"source-layout: {error}", file=sys.stderr)
         # A report never blocks a change; an enforced check does.
         return 2 if enforce or args.enforce_new else 0
-    findings: list[Finding] = []
     check_size(root, sorted(set(files) | new_files), limits, base_limits, findings, new_files, base_lines)
     check_tree(root, files, dirs, tree, findings, added)
     check_budget(root, files, dirs, findings)
@@ -505,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     rs_files = sum(1 for path in files if path.endswith(".rs"))
     print(f"source-layout: {rs_files} .rs files, {len(files) - rs_files} other files, {len(dirs)} directories; "
           + ", ".join(f"{rule} {count}" for rule, count in counts.items()) + f"; {notes} notes"
+          + "; source gates " + ", ".join(f"{enum} {count}" for enum, count in gate_totals.items())
           + ("" if base else "; ratchets not compared (no base)"))
     failing = {rule: counts[rule] for rule in sorted(enforce) if counts[rule]}
     if any(f.new_file and not f.note for f in findings):
