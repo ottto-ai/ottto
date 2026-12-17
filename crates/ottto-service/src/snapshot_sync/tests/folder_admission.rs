@@ -1,7 +1,7 @@
 //! Emitted bodies for disjoint transcript trees on the same synthetic disk.
 use super::super::*;
 use crate::codex_scan_diagnostics::CREATOR_NAMED;
-use crate::snapshots::sampled_scan::transition_fixture::observe_consumed;
+use crate::snapshots::sampled_scan::transition_fixture::{observe_consumed, with_scan_clock};
 use std::fs;
 
 const BORN: &str = "2026-08-02T07:03:00Z";
@@ -74,6 +74,10 @@ fn codex_page(c: &Corpus, prior: ScanIndex, creator: bool) -> (ScanIndex, Source
     for item in &scan.snapshots {
         let account = (creator && item.source_session_id == COPY).then_some(&slot.0);
         assert!(!item.model_usage.is_empty());
+        assert!(!item.usage_buckets.is_empty());
+        for bucket in &item.usage_buckets {
+            assert!(!bucket.model_usage.is_empty());
+        }
         for row in item.model_usage.iter().chain(
             item.usage_buckets
                 .iter()
@@ -185,6 +189,14 @@ fn codex_folder_admission() {
         let (_, first) = codex_page(&c, ScanIndex::default(), creator);
         c.additional_roots.push(tree);
         let (_, control) = codex_page(&c, ScanIndex::default(), creator);
+        for item in first.snapshots.iter().chain(&control.snapshots) {
+            let expected = match item.source_session_id.as_str() {
+                ROOT => 10,
+                COPY => 30,
+                _ => panic!("unexpected session"),
+            };
+            assert_eq!(item.input_tokens, expected);
+        }
         assert_eq!(
             control
                 .snapshots
@@ -355,4 +367,88 @@ fn claude_folder_divergent_union() {
         assert!(quiet.scan.snapshots.is_empty());
         receipt(name, &[four, five]);
     });
+}
+
+/// [money] Record every offer while a contributor leaves and rejoins the
+/// root set. An independent sibling keeps each intermediate upload visible
+/// even when the copied session has nothing to send.
+#[test]
+fn claude_folder_omitted_copy() {
+    for (name, omitted, growth) in [
+        ("claude_folder_omit_left_small", 0, 7),
+        ("claude_folder_omit_left_large", 0, 80),
+        ("claude_folder_omit_right_small", 1, 7),
+        ("claude_folder_omit_right_large", 1, 80),
+    ] {
+        if !supported(name) {
+            return;
+        }
+        with_e2(|| omitted_copy(name, omitted, growth));
+    }
+}
+
+fn omitted_copy(name: &str, omitted: usize, growth: u64) {
+    let mut c = corpus(name);
+    let trees = [
+        c.base.join("second/projects"),
+        c.base.join("third/projects"),
+    ];
+    let prefix = resumed(COPY, &[A, B]);
+    let left = prefix.clone() + &line_by(COPY, D.0, D.1, 50, D.2);
+    let right = prefix + &line_by(COPY, C.0, C.1, 30, C.2);
+    let copies = [
+        claude_file(&mut c, &trees[0], COPY, &left, "2026-08-02T07:00:00Z"),
+        claude_file(&mut c, &trees[1], COPY, &right, BORN),
+    ];
+    c.additional_roots.extend_from_slice(&trees);
+    let sibling = c.root(ROOT, "");
+    let source = SnapshotSource::ClaudeCode;
+    let mut disk = Disk::new(&c);
+    let mut owner = disk.owner(source);
+    let mut prior = ScanIndex::default();
+    let mut offers = Vec::new();
+    let mut accepted = None;
+    let mut now = 1_793_084_400;
+    for stage in ["union", "omit", "grow", "restart", "rejoin"] {
+        match stage {
+            "omit" => {
+                c.additional_roots.remove(omitted);
+            }
+            "grow" => {
+                let survivor = &copies[1 - omitted];
+                append(survivor, &line(COPY, "e", "2026-08-02T07:07:10Z", growth));
+                input_clock(survivor);
+            }
+            "restart" => owner = disk.owner(source),
+            "rejoin" => c.additional_roots = trees.to_vec(),
+            _ => {}
+        }
+        let count = offers.len() as u64 + 1;
+        let at = format!("2026-08-02T07:1{count}:00Z");
+        append(&sibling, &line(ROOT, stage, &at, 11));
+        input_clock(&sibling);
+        save_inputs(&c);
+        let mut page = with_scan_clock(now, || claude_page(&c, &owner, prior));
+        let item = body(&page, ROOT).expect("independent sibling");
+        assert_eq!((item.request_count, item.input_tokens), (count, 11 * count));
+        let offered = body(&page, COPY).map(|item| (item.request_count, item.input_tokens));
+        assert_eq!(
+            page.scan.snapshots.len(),
+            1 + usize::from(offered.is_some())
+        );
+        println!("{name} stage={stage} copy={offered:?} sibling={count}");
+        offers.push(claude_body(&page));
+        accept_page(&mut page);
+        prior = disk.commit(&page.cache, source, &mut page.index);
+        accepted = offered.or(accepted);
+        if stage == "union" {
+            assert_eq!(accepted, Some((4, 100)));
+        }
+        // Separate visits beyond the ordinary growth probe interval.
+        now += 7 * 60 * 60;
+    }
+    assert_eq!(accepted, Some((5, 100 + growth)));
+    let quiet = with_scan_clock(now, || claude_page(&c, &disk.owner(source), prior));
+    assert!(quiet.scan.snapshots.is_empty());
+    receipt(name, &offers);
 }
