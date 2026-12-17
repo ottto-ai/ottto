@@ -255,11 +255,9 @@ file_move_check() {
   fi
 }
 
-# Size is enforced: a .rs file over 3,000 lines needs a row in
-# scripts/source_layout_limits.tsv and stays under it, and rows only fall.
-# Other rules report only for existing files. Added files have hard rules
-# (line ceiling, no mod.rs, a module doc). The flat-directory ceilings are
-# reported; add `--enforce flat` to make them fail.
+# Always enforce size ceilings. With a base commit, also enforce the rules
+# for added files and reject increases in either source gate count.
+# Other layout rules, including flat-directory ceilings, report only.
 source_layout_report() {
   local base
   base="$(move_check_base)"
@@ -294,7 +292,7 @@ run_step P "check that an absolutize change only makes super paths absolute" fil
 # their labels also make the test-ID map blocking.
 run_step P "check test IDs and never-retry decisions" \
   move_check scripts/check_test_id_map.py 'Move-only:|File-move:|Absolutize:'
-run_step P "report source layout and enforce the rules for new files" source_layout_report
+run_step P "check source layout, size ceilings, added files and source gates" source_layout_report
 
 run_step P "test public manifest derivation" bash scripts/test_public_repo_manifest.sh
 # PUBLIC_EXPORT_MANIFEST.json is derived from the commit tree

@@ -1006,17 +1006,22 @@ sake.
     File length alone does not justify a split: split along a real seam (a responsibility, a
     type and its methods, a phase).
 
-`scripts/check_source_layout.py` reports how the whole crate measures up to these rules. It
-rejects an added `mod.rs` and an added production file without a `//!` line or
-over 3,000 lines. A file counts as added unless git sees an exact rename, so rename a file and
-edit it in separate changes. It also reports, without failing yet, when a directory holds more
+`scripts/check_source_layout.py` reports how the whole crate measures up to these rules.
+CI enforces a 3,000-line ceiling for Rust files under `src/` unless
+`scripts/source_layout_limits.tsv` lists a different ceiling. With a base commit, CI
+limits increases in individual ceilings and their total and checks added files. It rejects
+any added production Rust file over 3,000 lines. Under this crate's `src/`, it also rejects
+an added `mod.rs` or an added production Rust file without a `//!` line. A file counts as
+added unless git sees an exact rename, so rename a file and edit it in separate changes.
+
+The check also reports, without failing yet, when a directory holds more
 `.rs` files directly in it than its ceiling in `scripts/source_layout_flat.tsv` (today `src/`,
 `snapshots/` and `snapshot_sync/`). The ceilings only fall: lower a row in the change that moves
 files out. The one exception is a new top-level feature (rule 1).
 
-In shared production code, `source-gates` counts tests for named source variants using
-`==`, `!=`, `matches!`, `if let`, `while let` or `let ... else`. CI rejects an increase
-over the base commit for either `SnapshotSource` or `SourceKind`, counted separately.
+In shared code, `source-gates` counts tests for named source variants using
+`==`, `!=`, `matches!`, `if let`, `while let` or `let ... else`. With a base commit,
+CI rejects an increase for either `SnapshotSource` or `SourceKind`, counted separately.
 Put each source's answer in a method that matches every source without a `_` arm or
 in an item on the source's marker type.
 
