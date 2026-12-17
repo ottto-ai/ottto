@@ -2729,7 +2729,8 @@ fn a_forget_deletes_a_record_it_cannot_read() {
 fn folder_facts_are_additive() {
     let tree = Tree::new("folder-facts");
     let root = tree.default_root();
-    fs::create_dir_all(root.join("skills/one/nested")).unwrap();
+    fs::create_dir_all(root.join("skills/one")).unwrap();
+    fs::write(root.join("skills/one/SKILL.md"), "").unwrap();
     fs::create_dir_all(root.join("agents/nested")).unwrap();
     fs::write(root.join("agents/nested/two.md"), "").unwrap();
     fs::write(root.join("agents/one.md"), "").unwrap();
@@ -2784,7 +2785,7 @@ fn folder_facts_are_additive() {
         let rows = &mut expected["config_roots"];
         rows[0]["claude_mode"] = json!("claude-md-and-agents-md");
         rows[0]["personal_skills"] = json!(1);
-        rows[0]["personal_agents"] = json!(1);
+        rows[0]["personal_agents"] = json!(2);
         rows[1]["claude_mode"] = json!("unknown");
         assert_eq!(
             serde_json::to_value(body(json!({"agent_memory_inventory_folders":true}))).unwrap(),
@@ -2799,4 +2800,45 @@ fn folder_facts_are_additive() {
     assert_eq!(scan.roots[0].facts.personal_agents, None);
     assert_eq!(scan.roots[0].facts.personal_skills, Some(1));
     assert!(scan.roots[0].skipped.is_none());
+}
+
+/// [regress] Only regular targets count, including links. A failed stat
+/// withholds that listing alone, even after a successful entry.
+#[test]
+fn personal_entries_follow_links_without_counting_unrelated_files() {
+    use std::os::unix::fs::symlink;
+
+    let tree = Tree::new("personal-entries");
+    let root = tree.default_root();
+    let specs = [spec("default", RootKind::Default, &root)];
+    let managed = tree.base.join("managed.json");
+    for directory in ["skills/one", "skills/empty", "agents"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for file in [
+        "skills/one/SKILL.md",
+        "skills/stray",
+        "skills/.hidden",
+        "agents/one.md",
+        "agents/other.txt",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    for (link, target, skills, agents) in [
+        ("skills/alias", "one", Some(2), Some(1)),
+        ("agents/alias.md", "one.md", Some(2), Some(2)),
+        ("skills/gone", "missing", Some(2), Some(2)),
+        ("skills/loop", "loop", None, Some(2)),
+        ("agents/loop.md", "loop.md", None, None),
+    ] {
+        symlink(target, root.join(link)).unwrap();
+        let scan = scan::scan(&specs, &tree.home, &LIMITS, &managed, false, false, true);
+        let facts = scan.roots[0].facts;
+        assert_eq!(
+            (facts.personal_skills, facts.personal_agents),
+            (skills, agents),
+            "{link}"
+        );
+        assert!(scan.roots[0].skipped.is_none());
+    }
 }

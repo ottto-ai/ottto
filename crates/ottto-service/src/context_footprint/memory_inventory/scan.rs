@@ -192,8 +192,22 @@ pub(super) fn scan(
                                     });
                                     crate::instruction_inventory::mode_from_documents(docs)
                                 }),
-                                personal_skills: personal_count(dir, "skills", limits),
-                                personal_agents: personal_count(dir, "agents", limits),
+                                personal_skills: personal_count(
+                                    &dir.join("skills"),
+                                    limits,
+                                    |entry| Some(entry.path().join("SKILL.md")),
+                                ),
+                                personal_agents: personal_count(
+                                    &dir.join("agents"),
+                                    limits,
+                                    |entry| {
+                                        entry
+                                            .file_name()
+                                            .as_encoded_bytes()
+                                            .ends_with(b".md")
+                                            .then(|| entry.path())
+                                    },
+                                ),
                             };
                         }
                         for store in found {
@@ -314,26 +328,32 @@ fn slot_folder(word: &str) -> bool {
 
 /// The guard counts every directory entry, including ignored ones. Never
 /// open a child or return the count of a prefix.
-fn personal_count(root: &Path, name: &str, limits: &Limits) -> Option<usize> {
-    let path = root.join(name);
-    if !fs::symlink_metadata(&path).ok()?.is_dir() {
+fn personal_count(
+    path: &Path,
+    limits: &Limits,
+    candidate: impl Fn(fs::DirEntry) -> Option<PathBuf>,
+) -> Option<usize> {
+    if !fs::symlink_metadata(path).ok()?.is_dir() {
         return None;
     }
-    let id = local_dir(&path).ok()?;
+    let id = local_dir(path).ok()?;
     let mut count = 0;
-    for (index, entry) in fs::read_dir(&path).ok()?.enumerate() {
+    for (index, entry) in fs::read_dir(path).ok()?.enumerate() {
         if index >= limits.entries_per_folder {
             return None;
         }
-        let entry = entry.ok()?;
-        let kind = entry.file_type().ok()?;
-        count += usize::from(if name == "skills" {
-            kind.is_dir() || kind.is_file()
-        } else {
-            kind.is_file() && entry.file_name().as_encoded_bytes().ends_with(b".md")
-        });
+        let Some(file) = candidate(entry.ok()?) else {
+            continue;
+        };
+        // Follow linked entries, including linked skill folders, without
+        // opening the target or retaining its name.
+        match fs::metadata(file) {
+            Ok(meta) => count += usize::from(meta.is_file()),
+            Err(error) if vanished(&error) => continue,
+            Err(_) => return None,
+        }
     }
-    same_dir(&path, id).then_some(count)
+    same_dir(path, id).then_some(count)
 }
 
 fn io_reason(error: &std::io::Error) -> SkipReason {
