@@ -675,10 +675,9 @@ fn connect(
     poll(invocation, deadline, result, attempt, &id, &account)
 }
 
-/// The server's plan lines (access, billing reach and usage), else two fixed lines from an
-/// older server.
+/// Describe the selected grant before creating the stack, including with older servers.
 fn plan_lines(attempt: &Value, metrics: bool) -> Vec<String> {
-    let lines: Vec<String> = attempt["plan"]
+    let mut lines: Vec<String> = attempt["plan"]
         .as_array()
         .map(|lines| {
             lines
@@ -688,16 +687,19 @@ fn plan_lines(attempt: &Value, metrics: bool) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if !lines.is_empty() {
-        return lines;
+    if lines.is_empty() {
+        lines = vec![
+            "Ottto reads Bedrock cost. AWS billing access cannot be limited to one service.".into(),
+            format!(
+                "CloudWatch usage numbers are {}.",
+                if metrics { "included" } else { "off" }
+            ),
+        ];
     }
-    vec![
-        "Ottto reads Bedrock cost. AWS billing access cannot be limited to one service.".into(),
-        format!(
-            "CloudWatch usage numbers are {}.",
-            if metrics { "included" } else { "off" }
-        ),
-    ]
+    if metrics {
+        lines.push("The default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only.".into());
+    }
+    lines
 }
 
 fn check_features(status: &Value) -> Result<(), Failure> {
@@ -2081,9 +2083,14 @@ mod tests {
             plan_lines(&server, false),
             ["Access note.", "Covers all linked accounts.", "Usage."]
         );
+        let disclosure = "The default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only.";
+        let mut with_usage = plan_lines(&server, true);
+        assert_eq!(with_usage.pop().as_deref(), Some(disclosure));
+        assert_eq!(with_usage, plan_lines(&server, false));
         let fallback = plan_lines(&json!({"plan": null}), true);
-        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback.len(), 3);
         assert!(fallback[1].contains("included"));
+        assert_eq!(fallback[2], disclosure);
         assert_eq!(plan_lines(&json!({"plan": []}), false).len(), 2);
     }
 

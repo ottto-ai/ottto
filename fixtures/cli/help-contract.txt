@@ -256,6 +256,8 @@ Options:
   -h, --help               Print help
 
 Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume.
+
+The default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only.
 ### ottto cloud status --help
 Show connectors and any setup in progress
 

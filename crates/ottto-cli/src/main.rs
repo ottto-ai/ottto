@@ -157,7 +157,7 @@ struct CloudArgs {
 enum CloudCommand {
     #[command(
         about = "Connect Amazon Bedrock billing from this Mac",
-        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume."
+        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume.\n\nThe default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only."
     )]
     Connect(CloudConnectArgs),
     #[command(about = "Show connectors and any setup in progress")]
