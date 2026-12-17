@@ -633,8 +633,10 @@ regardless of the Readable labels setting.
   status reports as `false` when it can read a settings file.
 - The UTC day a folder under its `projects/` last changed.
 - When requested separately, the project instruction mode and counts of
-  personal skill entries and agent Markdown files. These shallow listings
-  send no names or contents. Missing or incomplete listings omit the count.
+  personal skills and agents. The daemon checks file metadata, following
+  links, for `skills/*/SKILL.md` and `agents/*.md`. It counts regular files
+  without reading their contents or sending names. Missing or incomplete
+  listings omit the count.
 
 The folder inventory reads up to 256 KiB per settings file. Agent status reads
 up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot

@@ -1717,6 +1717,7 @@ fn login_fields_on_the_prelude_wire() {
     let measure = |labels, document: Option<&DocumentMut>, path: &Path| {
         login::Capture {
             folders: &folders,
+            shared_root: false,
             labels,
         }
         .measure(document, &root, &home, path, |path| {
@@ -1788,4 +1789,107 @@ fn login_fields_on_the_prelude_wire() {
     assert!(stale.get("organization_identifier_hash").is_none());
     std::os::unix::fs::symlink("CLAUDE.md", root.join("CLAUDE.local.md")).unwrap();
     assert!(measure(true, Some(&config), &dir).is_none());
+}
+
+/// [regress] Only a unique home and the workspace's own project can add
+/// login facts. Shared roots still select the first home for the base request.
+#[test]
+fn login_facts_require_an_unambiguous_home_and_matching_project() {
+    use crate::snapshot_roots::folders::codex_folders;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let home = ScratchDir::canonical("prelude-login-roots");
+    let default = home.join(".codex");
+    let slot = home.join("slot");
+    let sessions = default.join("sessions");
+    let archive = default.join("archived_sessions");
+    let shared = slot.join("sessions");
+    let project = home.join("project");
+    let other = home.join("other");
+    let workspace = project.join("sub");
+    crate::test_scratch::create_private_dir(&default).unwrap();
+    for dir in [
+        &sessions,
+        &slot,
+        &workspace,
+        &project.join(".git"),
+        &other.join(".git"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    symlink(&sessions, &archive).unwrap();
+    symlink(&sessions, &shared).unwrap();
+    fs::write(
+        default.join("config.toml"),
+        "project_doc_fallback_filenames = []",
+    )
+    .unwrap();
+    fs::set_permissions(
+        default.join("config.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::write(project.join("CLAUDE.md"), "abc").unwrap();
+    fs::write(other.join("CLAUDE.md"), "unrelated").unwrap();
+    let folders = codex_folders(
+        &home,
+        std::iter::once(Ok((format!("codex_slot_{}", "a".repeat(32)), slot))),
+    )
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
+
+    for (alias, directory, expected) in [
+        (&archive, &project, true),
+        (&shared, &project, false),
+        (&archive, &other, false),
+    ] {
+        let roots = [sessions.clone(), alias.clone()];
+        let feed = Arc::new(CodexPreludeFeed::default());
+        let rows = [
+            meta(json!({"cwd":workspace,"timestamp":"2026-10-18T08:00:00Z"})),
+            json!({"type":"world_state","payload":{"state":{"agents_md":{"directory":directory,"text":"rules"}}}}),
+            usage(7),
+        ];
+        write_rollout(&feed, &roots, &sessions, "rollout.jsonl", &rows);
+        let (prelude, cwd, selected, tokens, shared_root) = select_candidates(
+            &feed,
+            &roots,
+            &home.join("support"),
+            "dest",
+            Instant::now() + Duration::from_secs(60),
+        )
+        .pop()
+        .unwrap();
+        assert_eq!(selected, default);
+        assert_eq!(cwd, workspace);
+        let build = |login| {
+            build_request(RequestInputs {
+                login,
+                prelude: &prelude,
+                skill_tokens: Some(&tokens),
+                workspace: &cwd,
+                identity: resolve_repository_identity(&cwd, false),
+                machine_id: "fixture",
+                labels_enabled: false,
+                codex_home: &selected,
+                home: &home,
+                salt: None,
+            })
+            .unwrap()
+        };
+        let mut request = build(Some(login::Capture {
+            folders: &folders,
+            labels: false,
+            shared_root,
+        }));
+        let facts = request.codex_login.take();
+        assert_eq!(facts.is_some(), expected);
+        if expected {
+            assert_eq!(
+                serde_json::to_value(facts).unwrap()["root_claude_md_bytes"]["CLAUDE.md"],
+                3
+            );
+        }
+        assert_eq!(request, build(None));
+    }
 }

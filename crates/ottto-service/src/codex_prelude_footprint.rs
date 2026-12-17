@@ -1313,9 +1313,13 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         codex_skill_list,
         names_withheld: None,
         codex_login: inputs.login.and_then(|capture| {
+            let project = root.as_deref().unwrap_or(inputs.workspace);
+            if capture.shared_root || !inputs.workspace.starts_with(project) {
+                return None;
+            }
             capture.measure(
                 config.as_ref(),
-                root.as_deref().unwrap_or(inputs.workspace),
+                project,
                 inputs.home,
                 inputs.codex_home,
                 login::cached_pair,
@@ -1418,13 +1422,14 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let deadline = Instant::now() + CYCLE_BUDGET;
     let candidates = select_candidates(feed, &roots, support_dir, &identity, deadline);
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (prelude, workspace, codex_home, skill_tokens) in candidates {
+    for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
         if Instant::now() >= deadline {
             break;
         }
         let mut request = build_request(RequestInputs {
             login: enabled.map(|hint| login::Capture {
                 folders: &folders,
+                shared_root,
                 labels: hint.workspace_labels_explicit == Some(true) && rules.policy.names(),
             }),
             prelude: &prelude,
@@ -1469,7 +1474,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     Ok(())
 }
 
-type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts);
+type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts, bool);
 
 fn select_candidates(
     feed: &CodexPreludeFeed,
@@ -1490,7 +1495,7 @@ fn select_candidates(
     let mut seen_cwds = BTreeSet::new();
     let mut seen_scopes = BTreeSet::new();
     let mut chosen = Vec::new();
-    for (_, prelude, codex_home, capped, mtime, skill_tokens) in starts {
+    for (_, prelude, codex_home, status, mtime, skill_tokens) in starts {
         if Instant::now() >= deadline || chosen.len() >= MAX_WORKSPACES_PER_CYCLE {
             break;
         }
@@ -1520,8 +1525,14 @@ fn select_candidates(
         let sent = last_upload(support_dir, identity, &sha256_hex(&[cwd.as_str()]))
             .and_then(|entry| entry.started_at)
             .is_some_and(|sent| started <= sent);
-        if !sent && !capped {
-            chosen.push((prelude, workspace, codex_home, skill_tokens));
+        if !sent && status != feed::StartStatus::Capped {
+            chosen.push((
+                prelude,
+                workspace,
+                codex_home,
+                skill_tokens,
+                status == feed::StartStatus::SharedRoot,
+            ));
         }
     }
     feed.remember_scopes(scopes);

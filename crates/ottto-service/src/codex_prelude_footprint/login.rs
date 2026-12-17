@@ -13,6 +13,7 @@ use toml_edit::DocumentMut;
 pub(crate) struct Capture<'a> {
     pub(super) folders: &'a [Folder],
     pub(super) labels: bool,
+    pub(super) shared_root: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
