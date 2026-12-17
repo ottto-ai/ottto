@@ -19,7 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
 use std::process::Command;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,7 +34,7 @@ const MAX_PROMPT_SIGNATURE_CHARS: usize = 96;
 const MIN_PROMPT_SIGNATURE_CHARS: usize = 24;
 #[cfg(target_os = "macos")]
 const MAX_CRONTAB_BYTES: usize = 256 * 1_024;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const LOCAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg_attr(
     not(target_os = "macos"),
@@ -49,6 +49,8 @@ pub(crate) struct ExternalSchedulerInventory {
     /// Each scan gets a fresh inventory value and so a fresh `live`.
     #[cfg(any(target_os = "macos", test))]
     live: Mutex<live_owner::LiveScan>,
+    #[cfg(any(target_os = "macos", test))]
+    listing: live_owner::JobListing,
 }
 
 #[derive(Clone)]
@@ -85,6 +87,7 @@ impl ExternalSchedulerKind {
 #[derive(Clone, Default)]
 struct ScheduleConstraint {
     calendar: Vec<CalendarConstraint>,
+    direct_prompt: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -242,6 +245,8 @@ impl ExternalSchedulerInventory {
             definitions,
             #[cfg(any(target_os = "macos", test))]
             live: Mutex::default(),
+            #[cfg(any(target_os = "macos", test))]
+            listing: live_owner::JobListing::default(),
         }
     }
 
@@ -313,9 +318,15 @@ impl ExternalSchedulerInventory {
             // without live PID evidence. Static correlation also requires the
             // prompt signature, provider, and repository; any two plus a
             // coincident time can still describe a manual session.
+            let calendar_prompt_matches = session.source == SnapshotSource::ClaudeCode
+                && definition
+                    .schedule
+                    .direct_prompt
+                    .as_deref()
+                    .is_some_and(|prompt| Some(prompt) == session.normalized_template);
             let static_qualified = time_matches
                 && !definition.schedule.calendar.is_empty()
-                && prompt_matches
+                && (prompt_matches || calendar_prompt_matches)
                 && provider_matches
                 && repository_matches;
             if !live_qualified && !static_qualified {
@@ -324,7 +335,8 @@ impl ExternalSchedulerInventory {
             let score = if live_qualified {
                 100 + static_signal_count
             } else {
-                10 + static_signal_count
+                // Every qualifying calendar definition has all three signals.
+                13
             };
             match best {
                 None => {
@@ -401,6 +413,7 @@ impl ExternalSchedulerInventory {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SchedulerScanCounts {
     pub(crate) checks: usize,
+    pub(crate) list: usize,
     pub(crate) print: usize,
     pub(crate) print_micros: u128,
     pub(crate) running: usize,
@@ -412,7 +425,7 @@ pub(crate) struct SchedulerScanCounts {
     pub(crate) matched: usize,
 }
 
-crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, print, print_micros, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
+crate::heap_layout_bound::fields!(SchedulerScanCounts; checks, list, print, print_micros, running, walk_procs, walk_paths_peak, walk_incomplete, ambiguous, live_micros, matched);
 
 fn refresh_launchd_inventory(
     paths: &[PathBuf],
@@ -584,7 +597,34 @@ fn launchd_schedule(root: &Dictionary) -> ScheduleConstraint {
             );
         }
     }
+    if !schedule.calendar.is_empty() {
+        schedule.direct_prompt = direct_calendar_prompt(root);
+    }
     schedule
+}
+
+/// In direct argv the prompt ends before the model option. For short prompts
+/// the joined command signature includes that option. Keep the exact normalized
+/// prompt for calendar corroboration only, leaving live candidates unchanged.
+fn direct_calendar_prompt(root: &Dictionary) -> Option<String> {
+    let [program, print, prompt, option, model] =
+        root.get("ProgramArguments")?.as_array()?.as_slice()
+    else {
+        return None;
+    };
+    let prompt = prompt.as_string()?;
+    if root.contains_key("Program")
+        || Path::new(program.as_string()?).file_name()? != "claude"
+        || !matches!(print.as_string()?, "-p" | "--print")
+        || prompt.trim_start().starts_with('-')
+        || option.as_string()? != "--model"
+        || model.as_string()?.trim().is_empty()
+    {
+        return None;
+    }
+    normalize_template_material(prompt).filter(|value| {
+        (MIN_PROMPT_SIGNATURE_CHARS..MAX_PROMPT_SIGNATURE_CHARS).contains(&value.chars().count())
+    })
 }
 
 fn calendar_from_dictionary(value: &Dictionary) -> CalendarConstraint {
@@ -690,6 +730,7 @@ fn parse_crontab_line(line: &str, key: &[u8]) -> Option<ExternalSchedulerDefinit
                 day,
                 month,
             }],
+            direct_prompt: None,
         },
     })
 }
@@ -897,9 +938,7 @@ impl ExternalSchedulerInventory {
             source_session_id: session.source_session_id,
             transcript_path: session.transcript_path,
         };
-        // `launchctl` runs outside the lock, so a slow command never stalls
-        // another thread on this scan; what runs under it is kernel reads and
-        // small registry files. Serial scans still ask once per label.
+        // Keep both the list and any fallback prints outside the scan mutex.
         let (claude_owner, unknown) = {
             let mut live = self.live_scan();
             live.counts.checks += 1;
@@ -914,16 +953,24 @@ impl ExternalSchedulerInventory {
             };
             (claude_owner, live.unknown_labels(&candidate_labels))
         };
+        let mut list = 0;
+        let listed = self.listing.get(host, &self.definitions, &mut list);
+        let prints = if listed.is_some() { 0 } else { unknown.len() };
         let mut print_micros = 0;
         let looked_up = unknown
             .into_iter()
             .map(|label| {
-                let job = live_owner::running_job(host, &label, &mut print_micros);
+                let job = match listed {
+                    Some(jobs) => jobs.get(&label).copied(),
+                    None => live_owner::running_job(host, &label, &mut print_micros),
+                };
                 (label, job)
             })
             .collect::<Vec<_>>();
         let labels = {
             let mut live = self.live_scan();
+            live.counts.list += list;
+            live.counts.print += prints;
             live.record_jobs(looked_up);
             let labels = live.owner_labels(host, &query, &candidate_labels, claude_owner);
             live.counts.print_micros += print_micros;
@@ -982,7 +1029,7 @@ pub(crate) fn bounded_command_stdout(
     bounded_command_stdout_with_env(program, arguments, maximum, &[])
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn bounded_command_stdout_with_env(
     program: &str,
     arguments: &[&str],
@@ -997,33 +1044,37 @@ pub(crate) fn bounded_command_stdout_with_env(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
+    let stdout = child.stdout.take().expect("piped command stdout");
+    let pid = child.id();
+    let (done, completion) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout
+        let output = stdout
             .take(maximum as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()
-            .map(|_| bytes)
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= LOCAL_COMMAND_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
+            .map(|_| bytes);
+        // EOF can precede exit. Observe both here so even a very short print
+        // wakes the scan directly, without a polling sleep for each label.
+        if crate::process_guard::wait_for_exit(pid).is_ok() {
+            let _ = done.send(());
         }
-    };
-    let bytes = reader.join().ok().flatten()?;
-    status
-        .filter(|value| value.success())
-        .filter(|_| bytes.len() <= maximum)
-        .map(|_| bytes)
+        output
+    });
+    let finished = completion.recv_timeout(LOCAL_COMMAND_TIMEOUT).is_ok()
+        || match crate::process_guard::exited(&child) {
+            Ok(done) => done,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return None,
+            Err(_) => false,
+        };
+    if !finished {
+        let _ = child.kill();
+    }
+    // WNOWAIT keeps this pid reserved for the reader until we join it.
+    let output = reader.join();
+    let status = child.wait().ok()?;
+    let bytes = output.ok().flatten()?;
+    (finished && status.success() && bytes.len() <= maximum).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -1037,6 +1088,19 @@ mod tests {
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!("ottto-{name}-{unique}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_completion_requires_bounded_output_and_successful_exit() {
+        let run = |script: &str| {
+            bounded_command_stdout_with_env("/bin/sh", &["-c", script], 4, &[("LC_ALL", "C")])
+        };
+        assert_eq!(run("printf test"), Some(b"test".to_vec()));
+        assert_eq!(run("printf extra"), None);
+        assert_eq!(run("printf test; exec 1>&-; exit 7"), None);
+        // Closing the pipe cannot turn a hung command into a successful read.
+        assert_eq!(run("printf test; exec 1>&-; exec /bin/sleep 3"), None);
     }
 
     #[test]
@@ -1200,6 +1264,79 @@ mod tests {
     }
 
     #[test]
+    fn direct_calendar_prompt_excludes_a_trailing_model_option_only_for_static_proof() {
+        let home = crate::test_scratch::private_dir("ottto-calendar");
+        let path = home.join("job.plist");
+        let prompt = "Check the synthetic calendar and summarize changes.";
+        let mut root = Dictionary::new();
+        root.insert("Label".into(), Value::String("com.example.daily".into()));
+        root.insert(
+            "ProgramArguments".into(),
+            Value::Array(
+                ["/bin/claude", "-p", prompt, "--model", "example"]
+                    .map(|arg| Value::String(arg.into()))
+                    .into(),
+            ),
+        );
+        let start = "2026-07-19T10:05:00Z";
+        let local = local_schedule_time(OffsetDateTime::parse(start, &Rfc3339).unwrap());
+        let interval = |hour: u8| {
+            let mut entry = Dictionary::new();
+            entry.insert("Hour".into(), Value::from(i64::from(hour)));
+            entry.insert("Minute".into(), Value::from(i64::from(local.minute())));
+            Value::Dictionary(entry)
+        };
+        root.insert(
+            "StartCalendarInterval".into(),
+            Value::Array(vec![
+                interval((local.hour() + 1) % 24),
+                interval(local.hour()),
+            ]),
+        );
+        Value::Dictionary(root).to_file_xml(&path).unwrap();
+        let mut budget = MAX_WRAPPER_FILES_PER_REFRESH;
+        let mut definition = parse_launchd_definition(&path, &[7; 32], &mut budget).unwrap();
+        definition.repository_hash = Some("repository".into());
+        let inventory = ExternalSchedulerInventory::from_definitions(vec![definition]);
+        let normalized = normalize_template_material(prompt).unwrap();
+        let session = ExternalSchedulerSession {
+            source: SnapshotSource::ClaudeCode,
+            normalized_template: Some(&normalized),
+            repository_hash: Some("repository"),
+            source_started_at: Some(start),
+            source_session_id: "session",
+            transcript_path: Path::new("/missing"),
+        };
+        let no_repo = ExternalSchedulerSession {
+            repository_hash: None,
+            ..session
+        };
+        assert!(inventory.candidate_launchd_labels(&no_repo).is_empty());
+        let correlate = |input| {
+            inventory
+                .correlate_with_live_labels(input, &BTreeSet::new())
+                .map(|matched| matched.evidence_kind)
+        };
+        assert_eq!(correlate(session), Some("scheduler_inventory"));
+        assert_eq!(correlate(no_repo), None);
+        assert_eq!(
+            correlate(ExternalSchedulerSession {
+                normalized_template: Some("a different synthetic calendar prompt"),
+                ..session
+            }),
+            None
+        );
+        assert_eq!(
+            correlate(ExternalSchedulerSession {
+                source_started_at: Some("2026-07-19T10:06:00Z"),
+                ..session
+            }),
+            None
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn static_correlation_requires_time_prompt_provider_and_repository() {
         let key = [9_u8; 32];
         let prompt =
@@ -1214,6 +1351,7 @@ mod tests {
             repository_hash: Some("repository".to_string()),
             schedule: ScheduleConstraint {
                 calendar: vec![CalendarConstraint::default()],
+                direct_prompt: None,
             },
         };
         let inventory = ExternalSchedulerInventory::from_definitions(vec![definition]);
@@ -1322,6 +1460,7 @@ mod tests {
                 repository_hash: Some("repository".to_string()),
                 schedule: ScheduleConstraint {
                     calendar: vec![CalendarConstraint::default()],
+                    direct_prompt: None,
                 },
             })
             .collect();
@@ -1355,11 +1494,11 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ExternalSchedulerInventory; definitions, #[cfg(any(target_os = "macos", test))] live);
+crate::heap_layout_bound::fields!(ExternalSchedulerInventory; definitions, #[cfg(any(target_os = "macos", test))] live, #[cfg(any(target_os = "macos", test))] listing);
 
 crate::heap_layout_bound::fields!(ExternalSchedulerDefinition; scheduler_kind, opaque_id, launchd_label, provider_source, prompt_signature, repository_hash, schedule);
 
-crate::heap_layout_bound::fields!(ScheduleConstraint; calendar);
+crate::heap_layout_bound::fields!(ScheduleConstraint; calendar, direct_prompt);
 
 crate::heap_layout_bound::fields!(CalendarConstraint; minute, hour, weekday, day, month);
 
