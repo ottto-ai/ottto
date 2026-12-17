@@ -236,3 +236,39 @@ fn admission_window_persisted_retry_is_seen_after_reload() {
         );
     }
 }
+
+#[test]
+fn stopped_retry_remains_unknown_and_missing_empty_record_stays_owed() {
+    let source = SnapshotSource::ClaudeCode;
+    let (dir, mut index) = fixture(source);
+    let path = dir.join("member.jsonl");
+    let key = local_index_key(&path);
+    assert!(!index.snapshot_admission_reoffer_pending_for_scan(source, 183));
+    index.admission.stop_for_test(dir.as_ref());
+    assert!(index.snapshot_admission_reoffer_pending_for_scan(source, 183));
+    fs::remove_file(&path).unwrap();
+    index.confirmed_empty_files.insert(key);
+    index.activate_file_upload_context(source, "test-context".into());
+    let owed = index.upload_context_owed_counts(source);
+    assert_eq!((owed.empty_files, owed.owed_files), (0, 1));
+    index.admission = Default::default();
+    assert_eq!(index.upload_context_owed_counts(source).empty_files, 1);
+}
+
+#[test]
+fn no_exclusions_skip_the_queue_and_removed_key_walks() {
+    let mut index = ScanIndex::default();
+    index
+        .admission
+        .filter_if_needed(|_| panic!("walked an unrestricted roster"));
+    let path = Path::new("/synthetic/stopped");
+    index.admission.stop_for_test(path);
+    let mut touched = false;
+    index.admission.filter_if_needed(|scope| {
+        assert!(scope
+            .probe(path, |_| panic!("probed stopped path"))
+            .is_none());
+        touched = true;
+    });
+    assert!(touched);
+}

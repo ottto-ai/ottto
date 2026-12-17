@@ -42,6 +42,14 @@ impl Admission {
                     .is_some_and(|(_, member)| self.members.contains(&member)))
             || (!self.linked.is_empty() && self.linked.contains(path.to_string_lossy().as_ref()))
     }
+    /// Gate retained keys before any filesystem operation, including cache validation.
+    pub(in crate::snapshots) fn probe<T>(
+        &self,
+        path: &Path,
+        read: impl FnOnce(&Path) -> T,
+    ) -> Option<T> {
+        (!self.parked(path)).then(|| read(path))
+    }
     pub(in crate::snapshots) fn hint(&self, path: &Path) -> bool {
         self.admitted.is_empty() || (inside(path, &self.admitted) && !self.parked(path))
     }
@@ -53,6 +61,11 @@ impl Admission {
             roots
         } else {
             &roots[..self.legacy]
+        }
+    }
+    pub(in crate::snapshots) fn filter_if_needed(&self, filter: impl FnOnce(&Self)) {
+        if self.has_exclusions() {
+            filter(self);
         }
     }
     pub(in crate::snapshots) fn has_exclusions(&self) -> bool {
@@ -96,6 +109,7 @@ impl ScanIndex {
             // A member is a root or a particular subagent, not the entire family.
             let mut witnesses = BTreeSet::<&String>::new();
             let mut rejoined = BTreeSet::new();
+            let mut returning = BTreeSet::new();
             let mut stopped = BTreeSet::new();
             let keys = || {
                 self.files
@@ -125,15 +139,17 @@ impl ScanIndex {
                     if let Some(record) = self.claude_request_census.get(key) {
                         overlaps.extend(record.request_hashes().iter().copied());
                     }
-                } else if admission.protects(path)
-                    && let Some((_, member)) = claude_index_path_family_member(path)
-                    && self
-                        .claude_money_birth_store
-                        .observations(&member)
-                        .nth(1)
-                        .is_some()
-                {
-                    rejoined.insert(member);
+                } else if admission.protects(path) {
+                    returning.insert(location_key(key));
+                    if let Some((_, member)) = claude_index_path_family_member(path)
+                        && self
+                            .claude_money_birth_store
+                            .observations(&member)
+                            .nth(1)
+                            .is_some()
+                    {
+                        rejoined.insert(member);
+                    }
                 }
             }
             // A stored contribution can bind a session whose filename differs.
@@ -141,8 +157,28 @@ impl ScanIndex {
             // can advance without rereading its unavailable copy.
             let mut dependent = BTreeSet::new();
             let mut owned = BTreeSet::new();
+            // A filename is not a session id. Check all accepted contributors
+            // of a returning slot against their own committed sizes before
+            // discovery can retire a missing file or accept a shorter copy.
+            let mut contributors = std::collections::BTreeMap::new();
+            if !returning.is_empty() {
+                for (key, entry) in &self.files {
+                    contributors.insert(location_key(key), (key, entry.size_bytes));
+                }
+            }
             for (slot, proof) in &self.upload_context_proof.request_contributions {
-                if proof.rows.iter().any(|(loc, _)| stopped.contains(loc)) {
+                if proof.rows.iter().any(|(loc, _)| stopped.contains(loc))
+                    || (!returning.is_empty()
+                        && proof.rows.iter().any(|(loc, _)| returning.contains(loc))
+                        && proof.rows.iter().any(|(loc, _)| {
+                            !contributors.get(loc).is_some_and(|(key, size)| {
+                                admission.probe(Path::new(key), |p| {
+                                    std::fs::symlink_metadata(p)
+                                        .is_ok_and(|m| m.is_file() && m.len() >= *size)
+                                }) == Some(true)
+                            })
+                        }))
+                {
                     admission.slots.insert(slot.clone());
                     dependent.extend(proof.rows.iter().map(|(loc, _)| *loc));
                 } else if !overlaps.is_empty() {
@@ -206,7 +242,9 @@ impl ScanIndex {
                 }
             }
         }
-        if let Some(walk) = self.traversal.as_mut() {
+        if admission.has_exclusions()
+            && let Some(walk) = self.traversal.as_mut()
+        {
             walk.pending_candidates
                 .retain(|c| !admission.parked(&c.path));
         }
@@ -214,5 +252,12 @@ impl ScanIndex {
     }
     pub(crate) fn parked(&self, key: &str) -> bool {
         self.admission.parked(Path::new(key))
+    }
+}
+
+#[cfg(test)]
+impl Admission {
+    pub(in crate::snapshots) fn stop_for_test(&mut self, root: &Path) {
+        self.stopped.push(root.to_owned());
     }
 }

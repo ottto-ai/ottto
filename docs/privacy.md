@@ -46,7 +46,10 @@ and a random folder id in a private file. It checks ownership, links and
 overlap before admitting a folder. Selection grants no access to sign-in
 credentials, account switching or quota checks.
 
-Normal collection settings apply. Previously unseen transcripts updated
+Normal collection settings apply. With their existing permissions, memory inventory,
+Codex session-start footprint, context composition and the MCP tool catalog
+can read confirmed folders. Confirmation supplies no account hash pair.
+Previously unseen transcripts updated
 within the last 60 days qualify for the first scan. A session or folder
 summary may include the random id. The selected path stays on the Mac except
 where Readable labels already permits a home-relative folder label.
@@ -457,7 +460,7 @@ mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
-in Ottto-managed Codex account folders) the daemon reads only the rows before
+in Ottto-managed or user-confirmed Codex folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what
 Codex loaded, dated at that session's start. For each AGENTS.md file that is
 its loaded size in characters, its byte size (omitted above 1 MiB) and whether
@@ -624,12 +627,14 @@ Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
 opt-outs above are not set, the daemon
 lists the auto memory folders (`projects/*/memory`) in `~/.claude` and in every
-Claude account folder registered with Ottto. The pass runs at most every six
+Claude account folder registered with Ottto. When the server accepts confirmed
+folders, the list also includes the Claude Code folders you confirmed. The pass runs at most every six
 hours (sooner after the destination changes or Readable labels is turned off).
 It reads file sizes and times, the line counts of `MEMORY.md` and, while
 Readable labels is explicitly on, the first 4 KiB of each note for its
 frontmatter `name`, `description` and `type`. It never starts `claude` and
-never reads sign-in tokens. From each scanned config folder's own `.claude.json`
+never reads sign-in tokens. Confirmed folders supply no account or organization hash pair. From each
+default or account folder's own `.claude.json`
 (`~/.claude.json` for `~/.claude`,
 never through a link) it reads only the account and organization ids, and
 sends them as a pair of one-way hashes (never the email address) only when they

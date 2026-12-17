@@ -41,9 +41,11 @@ impl OwnedSourceScan {
                 },
             };
         }
-        self.census
-            .removed_index_keys
-            .retain(|key| !self.index.parked(key));
+        self.index.admission.filter_if_needed(|scope| {
+            self.census
+                .removed_index_keys
+                .retain(|key| !scope.parked(Path::new(key)));
+        });
         // Fold this page's census into the traversal.
         // Current-page metadata/open uncertainty must reach every F4
         // caller before any hold can retire. The remaining census fold

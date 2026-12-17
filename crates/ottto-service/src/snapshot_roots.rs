@@ -108,10 +108,51 @@ pub(crate) fn watcher_roots(
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
     let read = registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())
         .map(|homes| homes.filter_map(Result::ok).collect());
-    let mut roots = watcher_roots_with(home, read, prior)?;
-    for source in SnapshotSource::ALL {
-        confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source)?
-            .extend_watch(&mut roots);
+    refresh_watches(
+        home,
+        prior,
+        read,
+        confirmed::Registry::load(&ottto_core::default_support_dir()),
+    )
+}
+
+fn refresh_watches(
+    home: &Path,
+    prior: &[(SnapshotSource, PathBuf)],
+    read: Result<Vec<PathBuf>>,
+    registry: confirmed::Checked<confirmed::Registry>,
+) -> Result<Vec<(SnapshotSource, PathBuf)>> {
+    let Ok(registry) = registry else {
+        // Keep the last usable coverage for the affected sources only.
+        let pi = SnapshotSource::Pi;
+        let mut roots: Vec<_> = prior.iter().filter(|(s, _)| *s != pi).cloned().collect();
+        roots.extend(
+            scan_roots(pi, home, &[])?
+                .into_iter()
+                .map(|root| (pi, root)),
+        );
+        return Ok(roots);
+    };
+    let slots;
+    let fallback = if read.is_err() && !registry.rows.is_empty() {
+        // Tombstones survive re-registration, so the readable registry
+        // identifies prior registration roots even after a Remove.
+        slots = prior
+            .iter()
+            .filter(|(source, path)| {
+                !registry.rows.iter().any(|r| {
+                    r.source == *source && folder_roots(r.source, &r.path).any(|tree| tree == *path)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        &slots[..]
+    } else {
+        prior
+    };
+    let mut roots = watcher_roots_with(home, read, fallback)?;
+    for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+        confirmed::Scope::extend_watch(&registry, home, source, &mut roots);
     }
     Ok(roots)
 }

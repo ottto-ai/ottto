@@ -895,12 +895,14 @@ impl OwnedSourceScan {
             sampled_audit::expired_growth_claims(source, index, sampled_scan::now_seconds());
         #[cfg(test)]
         trace_projection::permute_candidates(index.traversal.as_mut().expect("traversal"));
-        index
-            .traversal
-            .as_mut()
-            .expect("traversal")
-            .pending_candidates
-            .retain(|c| !index.admission.parked(&c.path));
+        index.admission.filter_if_needed(|scope| {
+            index
+                .traversal
+                .as_mut()
+                .expect("traversal")
+                .pending_candidates
+                .retain(|c| !scope.parked(&c.path));
+        });
         let tier_gate = TierGate::new(source, index);
         let mut selection_traversal = index.traversal.take().expect("traversal initialized");
         let traversal = &mut selection_traversal;

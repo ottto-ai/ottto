@@ -3663,11 +3663,11 @@ impl SharedCache {
                 .map_or(true, |meta| meta.namespace != namespace.0);
             let live = job.cursor.is_some()
                 && cursor.rotation.page.saturating_sub(cursor.slot_touched) < NAMESPACE_STALE_PAGES;
-            if foreign {
+            if foreign || !allowed(job) {
                 if continuation {
                     return None;
                 }
-                if live {
+                if foreign && live {
                     cursor.counters.namespace_busy += 1;
                     return None;
                 }
@@ -3680,9 +3680,6 @@ impl SharedCache {
                 cursor.slot_members.clear();
                 cursor.slot_charge = 0;
                 cursor.counters.jobs_lost += 1;
-                return None;
-            }
-            if !allowed(job) {
                 return None;
             }
             let token = cursor.next_token;

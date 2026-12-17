@@ -212,17 +212,27 @@ impl CodexPreludeFeed {
         self: &Arc<Self>,
         roots: &[PathBuf],
     ) -> Box<impl LineObserver + Send + use<>> {
-        self.observer_for_folders(roots, None)
+        self.observer_for_folders(roots, roots.len(), None)
     }
     pub(crate) fn observer_for_folders(
         self: &Arc<Self>,
         roots: &[PathBuf],
+        legacy: usize,
         scope: Option<&crate::snapshot_roots::confirmed::Scope>,
     ) -> Box<impl LineObserver + Send + use<>> {
-        let slots = roots.len().saturating_mul(size_of::<(PathBuf, PathBuf)>());
+        // Appended roots are already validated real paths. Borrow them
+        // from the scan at begin, preserving the full legacy alias budget.
+        let (original, appended) = roots.split_at(legacy);
+        let slots = original
+            .len()
+            .saturating_mul(size_of::<(PathBuf, PathBuf)>());
         let mut bytes = 64usize.saturating_add(slots);
-        let mut snapshot = Vec::with_capacity(if bytes <= ROOT_BYTES { roots.len() } else { 0 });
-        for root in roots {
+        let mut snapshot = Vec::with_capacity(if bytes <= ROOT_BYTES {
+            original.len()
+        } else {
+            0
+        });
+        for root in original {
             if bytes.saturating_add(root.as_os_str().len()) > ROOT_BYTES {
                 snapshot.clear();
                 break;
@@ -236,20 +246,31 @@ impl CodexPreludeFeed {
             snapshot.push((root.clone(), resolved));
         }
         let mut ids = Vec::new();
+        let max_ids = ROOT_BYTES.saturating_sub(bytes) / size_of::<(usize, [u8; 39])>();
         if let Some(scope) = scope {
             for (n, (root, resolved)) in snapshot.iter().enumerate() {
                 if root == resolved
                     && let Some(id) = scope.registration(root)
                 {
+                    if ids.len() == max_ids {
+                        break;
+                    }
                     ids.push((n, id));
                 }
             }
-        }
-        if bytes.saturating_add(ids.capacity() * size_of::<(usize, [u8; 39])>()) > ROOT_BYTES {
-            ids = Vec::new()
+            for (offset, root) in appended.iter().enumerate() {
+                if ids.len() == max_ids {
+                    break;
+                }
+                if let Some(id) = scope.registration(root) {
+                    ids.push((legacy + offset, id));
+                }
+            }
+            ids.shrink_to_fit();
         }
         let roots = snapshot.into();
         Box::new(Observer {
+            legacy,
             feed: Arc::clone(self),
             roots,
             ids,
@@ -319,6 +340,7 @@ impl HeapLayoutBound for CodexPreludeFeed {
     }
 }
 struct Observer {
+    legacy: usize,
     ids: Vec<(usize, [u8; 39])>,
     feed: Arc<CodexPreludeFeed>,
     roots: Arc<[(PathBuf, PathBuf)]>,
@@ -326,8 +348,14 @@ struct Observer {
 }
 
 impl Observer {
-    fn start_home(&self, index: usize) -> Option<(CapturedHome, StartStatus)> {
-        let (configured, resolved) = self.roots.get(index)?;
+    fn start_home(&self, index: usize, roots: &[PathBuf]) -> Option<(CapturedHome, StartStatus)> {
+        let (configured, resolved) = if index >= self.legacy {
+            let tree = roots.get(index)?;
+            (tree, tree)
+        } else {
+            let (path, target) = self.roots.get(index)?;
+            (path, target)
+        };
         let home = configured
             .parent()
             .filter(|h| h.as_os_str().len() <= 4096)?;
@@ -353,18 +381,30 @@ impl LineObserver for Observer {
     fn declared_heap_bytes(&self) -> usize {
         OBSERVER_BYTES
     }
-    fn root_ordinal(&self, root: &Path, _: &[PathBuf]) -> Option<u16> {
+    fn root_ordinal(&self, root: &Path, roots: &[PathBuf]) -> Option<u16> {
         self.roots
             .iter()
             .position(|(configured, resolved)| root == configured || root == resolved)
+            .or_else(|| {
+                roots
+                    .get(self.legacy..)?
+                    .iter()
+                    .position(|p| p == root)
+                    .map(|i| self.legacy + i)
+            })
             .and_then(|i| u16::try_from(i).ok())
     }
     fn begin(&mut self, file: &FileView) -> Want {
+        self.begin_in_roots(file, &[])
+    }
+    fn begin_in_roots(&mut self, file: &FileView, roots: &[PathBuf]) -> Want {
         self.active = None;
         if file.source != SnapshotSource::Codex {
             return Want::Skip;
         }
-        let home = file.root.and_then(|i| self.start_home(usize::from(i)));
+        let home = file
+            .root
+            .and_then(|i| self.start_home(usize::from(i), roots));
         let mut f = self.feed.lock();
         let previous = f.take(file.object);
         let Some((home, status)) = home else {

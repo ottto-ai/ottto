@@ -47,6 +47,9 @@ impl Codex {
                 })
             },
         );
+        if index.admission.has_exclusions() {
+            metadata.admission = Some(Box::new(index.admission.clone()));
+        }
         metadata.scope_created_thread_census(index, roots);
         metadata.record_stage_fields();
         SelectionMetadata {
@@ -63,9 +66,10 @@ impl Codex {
         roots: &[PathBuf],
         scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
+        let legacy = scan.index.legacy_root_count().unwrap_or(roots.len());
         scan.with_line_observer(
             "codex_prelude",
-            preludes.observer_for_folders(roots, Some(scope)),
+            preludes.observer_for_folders(roots, legacy, Some(scope)),
         )
     }
 }

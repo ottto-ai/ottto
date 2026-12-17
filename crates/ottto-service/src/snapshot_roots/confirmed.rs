@@ -102,6 +102,15 @@ impl Registry {
     }
 
     pub(crate) fn add(&mut self, home: &Path, source: SnapshotSource, path: &Path) -> Checked<Row> {
+        // A stopped tree can only be re-entered by its exact home.
+        // Compare saved names before touching a possible descendant.
+        if self.rows.iter().any(|row| {
+            !row.active
+                && row.path != path
+                && (path.starts_with(&row.path) || row.path.starts_with(path))
+        }) {
+            return Err(SHARED);
+        }
         let (device, inode) = directory(path)?;
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| "save_failed")?;
@@ -116,7 +125,12 @@ impl Registry {
             inode,
             active: true,
         };
-        validate(&row, &legacy(home, source)?, &self.rows)?;
+        validate(
+            &row,
+            &legacy(home, source)?,
+            &self.rows,
+            &mut Default::default(),
+        )?;
         self.rows.push(row.clone());
         Ok(row)
     }
@@ -173,7 +187,15 @@ fn directory(path: &Path) -> Checked<Identity> {
     Ok((m.dev(), m.ino()))
 }
 
-fn validate(row: &Row, legacy: &[PathBuf], rows: &[Row]) -> Checked<Vec<(PathBuf, Identity)>> {
+// Discard comparison identities after each individual roster check.
+type Comparisons =
+    std::collections::BTreeMap<PathBuf, Result<(PathBuf, Identity), Option<ErrorKind>>>;
+fn validate(
+    row: &Row,
+    legacy: &[PathBuf],
+    rows: &[Row],
+    comparisons: &mut Comparisons,
+) -> Checked<Vec<(PathBuf, Identity)>> {
     let path = &row.path;
     let id = directory(path)?;
     if id != (row.device, row.inode) {
@@ -207,19 +229,24 @@ fn validate(row: &Row, legacy: &[PathBuf], rows: &[Row]) -> Checked<Vec<(PathBuf
             if path.starts_with(&p) || p.starts_with(path) {
                 return Err(SHARED);
             }
-            match fs::canonicalize(&p) {
-                Ok(real) => {
-                    let m = fs::metadata(&real).map_err(|_| SHARED)?;
-                    let other_id = (m.dev(), m.ino());
+            let comparison = comparisons.entry(p).or_insert_with_key(|p| {
+                let real = fs::canonicalize(p).map_err(|e| Some(e.kind()))?;
+                let m = fs::metadata(&real).map_err(|_| None)?;
+                Ok((real, (m.dev(), m.ino())))
+            });
+            match &*comparison {
+                Ok((real, other_id)) => {
+                    let other_id = *other_id;
                     if real.starts_with(path)
-                        || path.starts_with(&real)
+                        || path.starts_with(real)
                         || id == other_id
                         || trees.iter().any(|(_, tree)| *tree == other_id)
                     {
                         return Err(SHARED);
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(None) => return Err(SHARED),
+                Err(Some(ErrorKind::NotFound)) => (),
                 // An inaccessible registration cannot contribute a tree.
                 // Its saved home identity and containment still apply.
                 Err(_) if stored.is_some() && rows.iter().any(|r| r.id == row.id) => (),
@@ -275,7 +302,10 @@ impl Scope {
         if !supported(source) {
             return Ok(vec![]);
         }
-        let registry = Registry::load(support)?;
+        Ok(Self::entries(&Registry::load(support)?, home, source))
+    }
+    fn entries(registry: &Registry, home: &Path, source: SnapshotSource) -> Vec<Entry> {
+        let mut comparisons = Comparisons::new();
         let mut entries = vec![];
         let mut dirs = None;
         for row in registry.rows.iter().filter(|r| r.source == source) {
@@ -284,7 +314,7 @@ impl Scope {
                 legacy
                     .as_ref()
                     .ok()
-                    .and_then(|dirs| validate(row, dirs, &registry.rows).ok())
+                    .and_then(|dirs| validate(row, dirs, &registry.rows, &mut comparisons).ok())
                     .unwrap_or_default()
             } else {
                 vec![]
@@ -295,7 +325,7 @@ impl Scope {
             });
         }
         entries.sort_by(|a, b| a.row.id.cmp(&b.row.id));
-        Ok(entries)
+        entries
     }
     pub(crate) fn current(&self) -> bool {
         if !self.stale.get()
@@ -361,9 +391,17 @@ impl Scope {
             .filter(|e| e.row.active && e.trees.is_empty())
             .flat_map(|e| folder_roots(self.source, &e.row.path))
     }
-    pub(crate) fn extend_watch(&self, roots: &mut Vec<(SnapshotSource, PathBuf)>) {
-        for (root, _) in self.entries.iter().flat_map(|e| &e.trees) {
-            let pair = (self.source, root.clone());
+    pub(super) fn extend_watch(
+        registry: &Registry,
+        home: &Path,
+        source: SnapshotSource,
+        roots: &mut Vec<(SnapshotSource, PathBuf)>,
+    ) {
+        for (root, _) in Self::entries(registry, home, source)
+            .into_iter()
+            .flat_map(|e| e.trees)
+        {
+            let pair = (source, root);
             if !roots.contains(&pair) {
                 roots.push(pair)
             }

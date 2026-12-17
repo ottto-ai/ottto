@@ -14,6 +14,10 @@ thread_local! {
     static STOPPED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(in crate::snapshots) fn deny_probes(root: Option<PathBuf>) {
+    STOPPED.set(root);
+}
+
 pub(in crate::snapshots) fn check_probe(path: &Path) {
     STOPPED.with_borrow(|root| {
         assert!(
@@ -240,4 +244,36 @@ fn typed_history_recovers_through_matching_inventory_only() {
             .collect();
         assert_eq!(offered, [400, 400], "same recovered total on both aliases");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn matching_locator_under_stopped_tree_is_rejected_before_resolution() {
+    let base = crate::test_scratch::ScratchDir::canonical("saved-locator");
+    let old = base.join("old");
+    fs::create_dir_all(&old).unwrap();
+    let live = base.join(format!("rollout-2026-10-07T10-00-00-{ORIGINAL}.jsonl"));
+    fs::write(&live, b"{}\n").unwrap();
+    let locator = old.join("alias.jsonl");
+    std::os::unix::fs::symlink(&live, &locator).unwrap();
+    let mut metadata = CodexTitleMetadata::default();
+    metadata.state_threads.insert(
+        ORIGINAL.into(),
+        CodexStateThread {
+            rollout_path: Some(local_index_key(&locator)),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let matches = |metadata: &CodexTitleMetadata| {
+        let mut acc = SnapshotAccumulator::new(SOURCE);
+        acc.seed_codex_sidecar_parent(&live, &fs::metadata(&live).unwrap(), metadata);
+        acc.codex_path_sidecar_candidates[0].rollout_file_matches
+    };
+    assert!(matches(&metadata));
+    metadata
+        .admission
+        .get_or_insert_with(Default::default)
+        .stop_for_test(&old);
+    assert!(!matches(&metadata));
 }

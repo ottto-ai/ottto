@@ -46,7 +46,11 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
                 p.to_str().is_some() && !covered.contains(p) && !rows.clone().any(|r| r.path == *p)
             })
             .collect();
-        covered.extend(rows.clone().filter(|r| r.active).map(|r| r.path.clone()));
+        if after_id.is_some() {
+            covered.clear();
+        } else {
+            covered.extend(rows.clone().filter(|r| r.active).map(|r| r.path.clone()));
+        }
         let mut rows = rows.filter(|r| r.active);
         if let Some(after) = after_id {
             rows.find(|r| r.id == after.expose_secret())

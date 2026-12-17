@@ -390,6 +390,20 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
                 }
             }
             if index.admission.parked(&path) {
+                if !index.admission.excluded(&path) {
+                    debt.unlisted();
+                    let key = local_index_key(&path);
+                    if !index.files.contains_key(&key)
+                        && traversal.residue.index_keys.insert(key.clone())
+                    {
+                        traversal.observed_index_keys.insert(key);
+                        let counts = relisted_counts.as_mut().unwrap_or(&mut traversal.counts);
+                        counts.discovered_file_count += 1;
+                        counts.ownership_incomplete_file_count += 1;
+                        counts.causes.add(ownership::INVENTORY, 1);
+                        counts.record_unreadable(UnreadableCause::AliasParser, 1);
+                    }
+                }
                 continue;
             }
             let metadata = match entry.metadata() {

@@ -3,11 +3,12 @@
 use super::*;
 use crate::snapshots::sampled_scan::transition_fixture::observe_consumed;
 use crate::snapshots::transcript_acquisition_tests::accept_after_policy;
+use crate::transcript_cache::ENTRY_BYTES;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
-
-use crate::transcript_cache::ENTRY_BYTES;
+#[path = "codex_cursor/stopped.rs"]
+mod stopped;
 
 fn plain_path() -> &'static Path {
     Path::new("fixture.jsonl")
@@ -720,8 +721,7 @@ fn page_in(
     page_at(fixture, index, cache, namespace, NOW)
 }
 
-/// A page collected at `collected_at`: a census generation that starts on a
-/// later page gets its own window, hence its own fence token (K7).
+/// A later generation gets a fresh window and fence token.
 fn page_at(
     fixture: &ScanRoot,
     index: ScanIndex,

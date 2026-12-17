@@ -130,3 +130,47 @@ fn companion_commands_have_separate_version_and_redacted_arguments() {
         assert!(serde_json::from_value::<LocalControlRequest>(value).is_err());
     }
 }
+
+#[test]
+fn stopped_home_fences_both_containment_directions_but_permits_exact_reentry() {
+    let dir = ScratchDir::canonical("stopped-nesting");
+    let outer = dir.join("outer");
+    let inner = outer.join("projects/inner");
+    fs::create_dir_all(inner.join("projects")).unwrap();
+    for (first, other) in [(&outer, &inner), (&inner, &outer)] {
+        let mut db = Registry::load(&dir).unwrap();
+        let source = SnapshotSource::ClaudeCode;
+        let id = db.add(&dir, source, first).unwrap().id;
+        db.remove(source, &id).unwrap();
+        assert_eq!(db.add(&dir, source, other).err(), Some(SHARED));
+        assert_ne!(db.add(&dir, source, first).unwrap().id, id);
+    }
+}
+
+#[test]
+fn watcher_keeps_only_slots_on_slot_failure_and_pi_on_registry_failure() {
+    let dir = ScratchDir::canonical("watcher-coverage");
+    let source = SnapshotSource::Codex;
+    let slot = dir.join("slot/sessions");
+    let old = dir.join("old");
+    let tree = old.join("sessions");
+    fs::create_dir_all(&tree).unwrap();
+    let mut db = Registry::load(&dir).unwrap();
+    let id = db.add(&dir, source, &old).unwrap().id;
+    let prior = vec![(source, slot.clone()), (source, tree.clone())];
+    db.remove(source, &id).unwrap();
+    let refresh = |prior: &[(SnapshotSource, PathBuf)], registry| {
+        super::super::refresh_watches(&dir, prior, Err(anyhow::anyhow!("slot")), registry).unwrap()
+    };
+    let next = refresh(&prior, Ok(db));
+    assert!(next.contains(&(source, slot)));
+    assert!(!next.contains(&(source, tree)));
+    for old in [&[][..], &prior[..]] {
+        let kept = refresh(old, Err(UNKNOWN));
+        assert!(old.iter().all(|p| kept.contains(p)));
+        assert!(SnapshotSource::Pi
+            .default_roots(&dir)
+            .iter()
+            .all(|path| kept.contains(&(SnapshotSource::Pi, path.clone()))));
+    }
+}

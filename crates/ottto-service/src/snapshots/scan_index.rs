@@ -3,7 +3,7 @@
 //! digests it records.
 
 mod accounts;
-mod admission;
+pub(super) mod admission;
 mod candidate_decision;
 pub(super) mod checkpoint_lock;
 pub(super) mod entry;

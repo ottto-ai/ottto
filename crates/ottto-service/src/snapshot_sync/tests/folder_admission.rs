@@ -581,3 +581,82 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
     assert!(quiet.scan.snapshots.is_empty());
     receipt(name, &offers);
 }
+
+#[test]
+fn new_live_member_of_stopped_session_stays_owed_without_reading() {
+    with_e2(|| {
+        let mut c = Corpus::new("parked-live-name");
+        let tree = c.base.join("extra/projects");
+        let source = SnapshotSource::ClaudeCode;
+        claude_file(&mut c, &tree, ROOT, &resumed(ROOT, &[A, B]), BORN);
+        let id = register(&c, &tree, source);
+        let initial = project(&mut c, source, ScanIndex::default());
+        let mut first = claude_page(&c, &E2ScanFixture::default(), initial);
+        accept_page(&mut first);
+        stop(&c, &id);
+        c.additional_roots.clear();
+        let live = c.root(ROOT, &resumed(ROOT, &[A, B, C]));
+        let prior = project(&mut c, source, first.index);
+        let scanner = E2ScanFixture::default();
+        let held = claude_page(&c, &scanner, prior);
+        assert!(!scanner.paths().contains(&live));
+        assert!(!held.scan.census_complete);
+        assert!(held.scan.ownership_incomplete_file_count > 0);
+        assert!(held.scan.snapshots.is_empty());
+    });
+}
+
+#[test]
+fn returning_differently_named_contributor_requires_the_full_accepted_set() {
+    for deleted in [false, true] {
+        with_e2(|| {
+            let mut c = Corpus::new("returning-content");
+            let source = SnapshotSource::ClaudeCode;
+            let tree = c.base.join("extra/projects");
+            let left = c.root(ROOT, &resumed(ROOT, &[A, B, D]));
+            let full = resumed(ROOT, &[A, B, C]) + &line(ROOT, "e", "2026-08-02T07:07:10Z", 10);
+            let right = claude_file(&mut c, &tree, COPY, &full, BORN);
+            let id = register(&c, &tree, source);
+            let mut disk = Disk::new(&c);
+            let initial = project(&mut c, source, ScanIndex::default());
+            let mut first = claude_page(&c, &disk.owner(source), initial);
+            assert_eq!(body(&first, ROOT).unwrap().request_count, 5);
+            accept_page(&mut first);
+            let mut index = disk.commit(&first.cache, source, &mut first.index);
+            stop(&c, &id);
+            c.additional_roots.clear();
+            index = project(&mut c, source, index);
+            assert!(index.parked(right.to_str().unwrap()));
+            if deleted {
+                fs::remove_file(&right).unwrap();
+            } else {
+                fs::write(&right, resumed(ROOT, &[A, B])).unwrap();
+            }
+            assert_ne!(id, register(&c, &tree, source));
+            index.activate_effective_upload_body_witness_revision(3);
+            assert!(index.re_owe_effective_upload_body_witness_revision(left.to_str().unwrap(), 2));
+            for _ in 0..2 {
+                index = project(&mut c, source, index);
+                for path in [&left, &right] {
+                    assert!(index.parked(path.to_str().unwrap()));
+                }
+                let mut held = claude_page(&c, &disk.owner(source), index);
+                assert!(held.scan.snapshots.is_empty());
+                assert!(held.index.files.contains_key(right.to_str().unwrap()));
+                index = disk.commit(&held.cache, source, &mut held.index);
+            }
+            fs::write(&right, full + &line(ROOT, "f", "2026-08-02T07:08:10Z", 10)).unwrap();
+            let mut recovered = vec![];
+            for _ in 0..3 {
+                index = project(&mut c, source, index);
+                let mut page = claude_page(&c, &disk.owner(source), index);
+                if let Some(item) = body(&page, ROOT) {
+                    recovered.push(item.request_count);
+                    accept_page(&mut page);
+                }
+                index = disk.commit(&page.cache, source, &mut page.index);
+            }
+            assert_eq!(recovered, [6]);
+        });
+    }
+}
