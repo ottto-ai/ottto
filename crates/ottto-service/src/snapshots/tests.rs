@@ -14294,6 +14294,16 @@ fn claude_desktop_all_profiles_identity_preserves_money_and_refuses_conflicts() 
             usage_totals_from_item(&item),
             usage_totals_from_item(&untagged)
         );
+        // Finalize money first so the desktop login cannot set the fold's account.
+        assert_eq!(
+            item.claude_money
+                .as_deref()
+                .map(|f| format!("{:?}", f.entity)),
+            untagged
+                .claude_money
+                .as_deref()
+                .map(|f| format!("{:?}", f.entity))
+        );
         assert!(!item.model_usage.is_empty());
         assert!(item
             .model_usage

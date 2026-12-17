@@ -862,7 +862,9 @@ pub(in crate::snapshots) trait NativeLines {
     /// `TailSource::REDUCTION_REVISION`).
     const REVISION: u32;
     type Open<'a>;
-    /// Seed the new accumulator from the held file and return the open facts.
+    /// Seed the accumulator from the held file. Each source decides whether
+    /// it needs file metadata. The result reports the opened object's ledger
+    /// birth when the source has one.
     fn prepare_open(
         acc: &mut SnapshotAccumulator,
         held: &File,
