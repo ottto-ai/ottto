@@ -11,6 +11,14 @@ use crate::snapshots::walk_idle::{self, WALK_GAP};
 const STEP: u64 = 1800;
 const SECOND_CODEX_THREAD: &str = "3338a80a-f36e-4cbc-a5bb-50fc66430ba5";
 
+// Give the relative trace labels the same Claude roots as the real page.
+pub(super) fn projection_roots(home: &OracleHome, frame: &SourcePreparation) -> Vec<PathBuf> {
+    frame
+        .claude_scan_roots
+        .clone()
+        .unwrap_or_else(|| roots(home))
+}
+
 fn roots(home: &OracleHome) -> Vec<PathBuf> {
     home.source.default_roots(&home.fixture.home)
 }
