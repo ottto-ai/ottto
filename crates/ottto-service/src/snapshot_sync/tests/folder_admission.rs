@@ -23,15 +23,24 @@ fn claude_page(c: &Corpus, scanner: &E2ScanFixture, prior: ScanIndex) -> Page {
 }
 
 fn claude_body(page: &Page) -> ReceiptBody {
+    let (body, batches) = claude_upload(page);
+    assert_eq!(batches, 1);
+    body
+}
+
+// The uploader can pack a copied family separately from its sibling.
+// Preserve the full sequence of envelopes within each stage.
+fn claude_upload(page: &Page) -> (ReceiptBody, usize) {
     literal(page);
-    let (status, batches, _) = upload(&page.scan.snapshots, &mut e2_progress(), ack);
+    let (status, batches, order) = upload(&page.scan.snapshots, &mut e2_progress(), ack);
     assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
-    assert_eq!(batches.len(), 1);
-    ReceiptBody::new(
+    assert_eq!(order.iter().flatten().count(), page.scan.snapshots.len());
+    let body = ReceiptBody::new(
         canonical(&batches),
         SnapshotSource::ClaudeCode,
         page.scan.snapshots.clone(),
-    )
+    );
+    (body, batches.len())
 }
 
 fn codex_file(root: &Path, id: &str, tokens: u64, creator: bool) -> PathBuf {
@@ -437,7 +446,7 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
             1 + usize::from(offered.is_some())
         );
         println!("{name} stage={stage} copy={offered:?} sibling={count}");
-        offers.push(claude_body(&page));
+        offers.push(claude_upload(&page).0);
         accept_page(&mut page);
         prior = disk.commit(&page.cache, source, &mut page.index);
         accepted = offered.or(accepted);
