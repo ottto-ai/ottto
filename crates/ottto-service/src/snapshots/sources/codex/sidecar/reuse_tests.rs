@@ -164,7 +164,7 @@ fn assert_metadata(a: &CodexTitleMetadata, b: &CodexTitleMetadata, paths: &[Path
             a.path_reduction_fingerprint(path),
             b.path_reduction_fingerprint(path)
         );
-        let (a, b) = (a.narrowed_to(path), b.narrowed_to(path));
+        let (a, b) = (a.narrowed_to(path, None), b.narrowed_to(path, None));
         assert_metadata(&a, &b, &[]);
         assert_eq!(
             a.path_sidecar_fingerprint(path),

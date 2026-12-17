@@ -60,6 +60,8 @@ If the CLI cannot reach the Ottto service on this Mac, the result's code is
 `connect: connection refused (ECONNREFUSED)` or `read: timed out (deadline
 passed)`. When the service took the request but did not answer, the next
 action is `run_again` rather than `open_app`.
+On macOS an unsafe short socket path reports `unsafe_socket_path`. The
+command refuses to send the request and marks the error non-retryable.
 
 ## Read status or cancel setup
 

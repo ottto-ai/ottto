@@ -77,6 +77,9 @@ struct Entry {
     attempt: Option<SecretString>,
     launcher: PathBuf,
     generation: (u64, Option<crate::account_nicknames::Generation>),
+    /// The launcher exported this service's support override for
+    /// `launch-check`; the agent it starts does not inherit it.
+    scope_handed_off: bool,
 }
 
 #[derive(Default)]
@@ -291,7 +294,16 @@ impl Registry {
         }
         let dir = launcher_directory(support, true)?;
         let secret = generate_control_token().map_err(|_| block(Reason::LauncherDirUnsafe))?;
-        let (id, launcher) = write_launcher(&dir, support, &ottto, &secret, provider, &cwd)?;
+        let scope = support_scope(support);
+        let (id, launcher) = write_launcher(
+            &dir,
+            support,
+            &ottto,
+            &secret,
+            provider,
+            &cwd,
+            scope.as_deref(),
+        )?;
         let expires =
             time::OffsetDateTime::now_utc() + time::Duration::seconds(TTL.as_secs() as i64);
         let response = SessionLaunchPrepareResultV1 {
@@ -326,6 +338,7 @@ impl Registry {
                 attempt: None,
                 launcher,
                 generation,
+                scope_handed_off: scope.is_some(),
             },
         );
         Ok(response)
@@ -522,8 +535,11 @@ fn check_entry(entry: &Entry, secret: &str) -> Result<SessionLaunchExecPlanV1, B
     if parse_version(entry.cli_version.as_bytes(), entry.binding.provider).is_none() {
         return Err(block(Reason::CliVersionUnsupported));
     }
-    let (env_unset, mut env_set) = environment(&entry.binding);
+    let (mut env_unset, mut env_set) = environment(&entry.binding);
     env_set.insert("PATH".into(), entry.path_env.clone());
+    if entry.scope_handed_off {
+        env_unset.push(SUPPORT_DIR_ENV.into());
+    }
     Ok(SessionLaunchExecPlanV1 {
         program: Some(entry.program.to_string_lossy().into_owned()),
         argv: Some(Vec::new()),
@@ -835,6 +851,17 @@ fn launcher_directory(support: &Path, create: bool) -> Result<File, Block> {
     Ok(directory)
 }
 
+const SUPPORT_DIR_ENV: &str = "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR";
+
+/// A support-directory override for this service. Terminal starts the
+/// launcher without the service's environment, so `launch-check` needs it to
+/// read the same control token and select the same socket address.
+fn support_scope(support: &Path) -> Option<PathBuf> {
+    std::env::var_os(SUPPORT_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .and_then(|_| std::path::absolute(support).ok())
+}
+
 fn write_launcher(
     dir: &File,
     support: &Path,
@@ -842,11 +869,23 @@ fn write_launcher(
     secret: &str,
     provider: Provider,
     cwd: &Path,
+    scope: Option<&Path>,
 ) -> Result<(String, PathBuf), Block> {
     let quoted = ottto
         .to_str()
         .and_then(quote_launch_executable)
         .ok_or_else(|| block(Reason::CliNotFound))?;
+    // The scope is a nonsecret path, quoted like the executable.
+    let scope = match scope {
+        Some(scope) => format!(
+            "export {SUPPORT_DIR_ENV}={}\n",
+            scope
+                .to_str()
+                .and_then(quote_launch_executable)
+                .ok_or_else(|| block(Reason::LauncherDirUnsafe))?
+        ),
+        None => String::new(),
+    };
     let (slug, label) = match provider {
         Provider::ClaudeCode => ("claude", "Claude Code"),
         Provider::Codex => ("codex", "Codex"),
@@ -891,7 +930,7 @@ fn write_launcher(
         }
         let mut file = unsafe { File::from_raw_fd(fd) };
         let text = format!(
-            "#!/bin/sh\nprintf '\\033[3J\\033[H\\033[2J'\nprintf '%s\\n' '{message}'\nrm -f -- \"$0\"\nexec {quoted} launch-check --exec {id} {secret}\n"
+            "#!/bin/sh\nprintf '\\033[3J\\033[H\\033[2J'\nprintf '%s\\n' '{message}'\nrm -f -- \"$0\"\n{scope}exec {quoted} launch-check --exec {id} {secret}\n"
         );
         if file
             .set_permissions(fs::Permissions::from_mode(0o700))

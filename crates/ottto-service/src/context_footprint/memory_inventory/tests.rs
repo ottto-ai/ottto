@@ -9,6 +9,7 @@ use crate::test_scratch;
 use serde_json::{json, Value};
 use std::fs;
 
+mod auto_compact;
 mod scheduled_tasks;
 
 const NAMES_ON_FIXTURE: &str = include_str!(
@@ -19,9 +20,9 @@ const NAMES_OFF_FIXTURE: &str = include_str!(
 );
 /// The receiver's fixtures, byte for byte; it pins the same digests.
 const NAMES_ON_FIXTURE_SHA256: &str =
-    "a827fab49d69f2c87d7aa87fffa8136dd7c8f17ca088a91279aeefce0fdfb987";
+    "63c4393ad5a6622fdf885452d25a49bd234361a0d2b4c47623fb8176a80e53c1";
 const NAMES_OFF_FIXTURE_SHA256: &str =
-    "cbb7f9bbc6dc7e4ac7a357b5e8456de1026322d78d22dbc64c72a91196027716";
+    "163e4ba5b5f13d2c3400362e9d21175034afdddbc7f82b7007247995b5334602";
 /// The receiver's shared text-rule cases, byte for byte; it pins the same
 /// digest.
 const PLAIN_TEXT_CASES: &str =
@@ -38,6 +39,7 @@ fn sha256_text(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+/// The settings hint is on. Both scanned roots have a project folder.
 fn fixture_body(names_on: bool) -> Inventory {
     let repository = "3f1e2d4c5b6a79880716253443526170819a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
     let path = |path: &str| names_on.then(|| path.to_string());
@@ -96,6 +98,9 @@ fn fixture_body(names_on: bool) -> Inventory {
                     enabled: Some(true),
                     source: Some(AutoMemorySource::Default),
                 },
+                auto_compact: Some(AutoCompactRow::default()),
+                runtime_defaults: Some(RuntimeDefaultsRow::default()),
+                last_session_day: Some("2026-12-03".to_string()),
             },
             RootRow {
                 root_id: SLOT_A.to_string(),
@@ -105,6 +110,9 @@ fn fixture_body(names_on: bool) -> Inventory {
                 account_identifier_hash: None,
                 organization_identifier_hash: None,
                 auto_memory: AutoMemory::default(),
+                auto_compact: None,
+                runtime_defaults: None,
+                last_session_day: None,
             },
             RootRow {
                 root_id: SLOT_B.to_string(),
@@ -119,6 +127,23 @@ fn fixture_body(names_on: bool) -> Inventory {
                     enabled: Some(false),
                     source: Some(AutoMemorySource::UserSettings),
                 },
+                auto_compact: Some(AutoCompactRow {
+                    window_tokens: Some(400_000),
+                    source: Some("claude_code.settings.autoCompactWindow".to_string()),
+                    ..Default::default()
+                }),
+                runtime_defaults: Some(RuntimeDefaultsRow {
+                    model: Some("claude-sonnet-4-6".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    reasoning_effort_by_model: BTreeMap::from([(
+                        "claude-sonnet-4-6".to_string(),
+                        "high".to_string(),
+                    )]),
+                    fast_mode_enabled: Some(false),
+                    idle_compaction_enabled: None,
+                    precompute_compaction_enabled: Some(true),
+                }),
+                last_session_day: Some("2026-12-02".to_string()),
             },
         ],
         stores: vec![StoreRow {
@@ -233,6 +258,7 @@ fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
         &LIMITS,
         &tree.base.join("managed.json"),
         names_on,
+        false,
     );
     let salt = store_salt(&LOCAL_SALT);
     let keys: Vec<String> = scan
@@ -577,15 +603,23 @@ fn note_rows_respect_the_row_cap_and_the_body_budget() {
 }
 
 fn hint(names: bool, contract: bool) -> ActivityHintResponse {
-    decode_activity_hint(json!({
+    hint_extra(names, contract, json!({}))
+}
+
+/// [`hint`] with the `extra` hint keys set.
+fn hint_extra(names: bool, contract: bool, extra: Value) -> ActivityHintResponse {
+    let mut hint = json!({
         "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
         "recommended_scan_after": "2026-12-07T00:05:00Z",
         "session_titles_enabled": names, "workspace_labels_enabled": names,
         "agent_memory_inventory_contract": contract.then_some(SCHEMA),
-    }))
-    .unwrap()
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        hint[key] = value.clone();
+    }
+    decode_activity_hint(hint).unwrap()
 }
 
 /// One `run` with `specs` and `cwds`. With `accept`, a stub receiver answers
@@ -1021,7 +1055,7 @@ fn a_note_added_after_the_count_changes_nothing() {
     let before = serde_json::to_string(&body_of(&tree, &specs, true)).unwrap();
 
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
     // Past the file system's timestamp granularity.
     std::thread::sleep(Duration::from_millis(50));
     note(&memory, "aaa_added.md", "name: added");
@@ -1318,7 +1352,7 @@ fn the_owner_pair_needs_the_verified_owner_in_the_folders_own_config() {
         spec(SLOT_B, RootKind::CustomEnv, &tree.home.join("gone")),
     ];
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
     let home = tree.home.canonicalize().unwrap();
     let configs: Vec<Option<PathBuf>> = specs
         .iter()
@@ -1964,10 +1998,16 @@ fn a_scanned_tree_matches_the_contract_shape() {
     symlink(&outside, escaped.join("projects").join("-x").join("memory")).unwrap();
     let specs = [
         spec("default", RootKind::Default, &tree.default_root()),
-        spec(SLOT_B, RootKind::CustomEnv, &slot),
         spec(SLOT_A, RootKind::OtttoSlot, &escaped),
+        spec(SLOT_B, RootKind::CustomEnv, &slot),
     ];
-    let body = body_of(&tree, &specs, true);
+    let settings = json!({
+        "model": "claude-sonnet-4-6",
+        "modelSettings": {"claude-sonnet-4-6": {"effortLevel": "high"}},
+        "autoCompactWindow": 400000, "fastMode": false, "precomputeCompactionEnabled": true,
+    });
+    fs::write(slot.join("settings.json"), settings.to_string()).unwrap();
+    let body = auto_compact::inventory(&tree, &specs, true);
     assert_eq!(body.stores.len(), 1);
     let store = &body.stores[0];
     assert_eq!(
@@ -1997,6 +2037,14 @@ fn a_scanned_tree_matches_the_contract_shape() {
         keys(&scanned["config_roots"][0]),
         keys(&fixture["config_roots"][0])
     );
+    for index in 0..specs.len() {
+        for field in ["auto_compact", "runtime_defaults"] {
+            assert_eq!(
+                scanned["config_roots"][index].get(field),
+                fixture["config_roots"][index].get(field),
+            );
+        }
+    }
     let mut store_keys = keys(&scanned["stores"][0]);
     store_keys.push("repository".to_string());
     store_keys.sort();
@@ -2028,14 +2076,14 @@ fn store_and_listing_bounds_skip_the_crossing_root() {
         head_bytes: 64,
     };
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &small, &managed, true, false);
     assert_eq!(scanned.stores.len(), 3);
     assert_eq!(scanned.roots[1].skipped, Some(SkipReason::TooManyStores));
     let tiny = Limits {
         entries_per_folder: 2,
         ..small
     };
-    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &tiny, &managed, true, false);
     assert_eq!(scanned.roots[0].skipped, Some(SkipReason::TooManyEntries));
     assert_eq!(scanned.roots[1].skipped, None);
     assert_eq!(scanned.stores.len(), 1);
@@ -2192,7 +2240,7 @@ fn a_folder_swapped_after_admission_is_not_listed() {
     let memory = populated(&tree);
     let specs = [spec("default", RootKind::Default, &tree.default_root())];
     let managed = tree.base.join("managed.json");
-    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true);
+    let scanned = scan::scan(&specs, &tree.home, &LIMITS, &managed, true, false);
     let admitted = scanned.stores[0].dir_id;
     let real = memory.canonicalize().unwrap();
     assert!(scan::same_dir(&real, admitted));

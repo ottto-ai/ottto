@@ -7486,6 +7486,7 @@ fn pace_table_is_charged_once_in_admission_release_and_whole_cache() {
     cache.withheld_memo.heap_bound(&mut parts).unwrap();
     cache.sidecars.heap_bound(&mut parts).unwrap();
     cache.desktop_titles.heap_bound(&mut parts).unwrap();
+    cache.t3.heap_bound(&mut parts).unwrap();
     assert_eq!(
         whole.bytes,
         shared_root + align_of::<SharedCache>() + 2 * size_of::<usize>() + parts.bytes
@@ -8826,7 +8827,7 @@ fn a_continued_job_on_its_share_keeps_money_and_placement() {
                 ],
             );
             let whole = CodexTitleMetadata::load_from_roots(roots);
-            let narrowed = whole.narrowed_to(&job_path);
+            let narrowed = whole.narrowed_to(&job_path, None);
             assert_eq!(
                 narrowed.spawn_parents.get(SESSION).map(String::as_str),
                 Some(SPAWN_PARENT),

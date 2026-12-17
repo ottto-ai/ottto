@@ -6850,6 +6850,7 @@ pub(super) fn sample_session_artifact_item() -> SnapshotItem {
         },
         origin: None,
         originator: None,
+        host_dispatch: None,
         attribution_facts: Vec::new(),
     };
     item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
@@ -19809,6 +19810,7 @@ fn v6_snapshot_batch_matches_backend_contract() {
         },
         origin: None,
         originator: None,
+        host_dispatch: None,
         attribution_facts: Vec::new(),
     };
     item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
@@ -21569,6 +21571,7 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
             },
             origin: None,
             originator: None,
+            host_dispatch: None,
             attribution_facts: Vec::new(),
         }],
         upload_policy: SnapshotUploadPolicy::default(),

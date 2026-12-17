@@ -465,7 +465,7 @@ impl CodexContinuationEvidence {
     ) -> Option<Self> {
         let job = cache.and_then(|cache| cache.paused_singleton(ticket));
         let narrowed = job.and_then(|(path, owner, _decided)| {
-            let codex = self.codex.narrowed_to(&path);
+            let codex = self.codex.narrowed_to(&path, owner.as_ref());
             #[cfg(test)]
             let codex = {
                 let mut codex = codex;

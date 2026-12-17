@@ -696,7 +696,7 @@ impl OwnedJsonlParser {
                 source_file_fingerprint,
                 attribution_context,
                 repository_identity,
-                facts.pi_allow_zero,
+                &facts,
             )
         });
         // A syntactically valid, positive provider usage record that yields no
@@ -970,6 +970,8 @@ impl FinishInputs<'_> {
 /// A source's finish facts: verdict and render inputs only.
 #[derive(Default)]
 pub(in crate::snapshots) struct FinishFacts {
+    pub(in crate::snapshots) host_dispatch:
+        Option<crate::snapshots::scan::host_dispatch::HostDispatch>,
     /// 1 when the file's usage ownership is not settled (held, retryable).
     pub(in crate::snapshots) ownership_incomplete: usize,
     /// The whole stream is inherited prefix: provably empty, and its

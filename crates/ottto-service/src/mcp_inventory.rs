@@ -25,10 +25,11 @@ use crate::snapshot_client::{
     load_snapshot_device_credentials, ActivityHintResponse, SnapshotApiClient,
 };
 use crate::snapshots::codex_version::{CodexVersionFeed, Sample};
-use crate::snapshots::SnapshotSource;
+use crate::snapshots::{ClaudeSettingsDocument, SnapshotSource};
 use crate::upload_policy::{harvest_allowed, remembered_policy};
 use anyhow::{anyhow, Result};
 use ottto_core::{default_support_dir, LocalDeviceBinding};
+use project_config::ProjectReads;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -325,7 +326,7 @@ const CLAUDE_TOOL_SEARCH_AUTO_DEFAULT_PCT: u8 = 10;
 struct LoadingDecision {
     mode: &'static str,
     basis: &'static str,
-    /// True for a client default, false for a setting read from config.
+    /// False for a decision established by a setting read from config.
     inferred: bool,
 }
 
@@ -376,7 +377,7 @@ impl LoadingPolicy {
             SnapshotSource::ClaudeCode => LoadingPolicy::Claude {
                 home: home.to_path_buf(),
                 version: claude_client_version(home),
-                env: claude_loading_env(&claude_user_settings(home)),
+                env: claude_loading_env(home, None).unwrap_or_default(),
             },
             SnapshotSource::Codex => LoadingPolicy::Codex {
                 version: codex_version.map(str::to_string),
@@ -401,7 +402,7 @@ impl LoadingPolicy {
         }
     }
 
-    fn decide(&self, server: &ConfiguredServer) -> LoadingDecision {
+    fn decide(&self, server: &ConfiguredServer, reads: &ProjectReads) -> LoadingDecision {
         match self {
             LoadingPolicy::Claude { home, version, env } => {
                 // A server declared in a project loads under that project's
@@ -412,12 +413,10 @@ impl LoadingPolicy {
                     .config_dir
                     .as_deref()
                     .filter(|dir| *dir != home.as_path())
-                    .map(|dir| {
-                        let mut files = claude_user_settings(home);
-                        files.extend(claude_project_settings(dir));
-                        claude_loading_env(&files)
-                    });
-                let effective = project_env.as_ref().unwrap_or(env);
+                    .map(|dir| claude_loading_env(home, Some((dir, reads))));
+                let Some(effective) = project_env.as_ref().map_or(Some(env), Option::as_ref) else {
+                    return LoadingDecision::client_default("unknown", "");
+                };
                 let decision =
                     claude_loading_decision(effective, server.always_load, version.as_deref());
                 // The inventory carries one auto threshold (the user's). A
@@ -522,29 +521,33 @@ pub(crate) fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// The user's Claude Code settings files, lowest precedence first.
-fn claude_user_settings(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".claude").join("settings.json"),
-        home.join(".claude").join("settings.local.json"),
-    ]
+/// Claude Code settings under a home or project, lowest precedence first.
+fn claude_settings_paths(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join(".claude");
+    vec![dir.join("settings.json"), dir.join("settings.local.json")]
 }
 
-/// A project's Claude Code settings files, lowest precedence first.
-fn claude_project_settings(project_dir: &Path) -> Vec<PathBuf> {
-    vec![
-        project_dir.join(".claude").join("settings.json"),
-        project_dir.join(".claude").join("settings.local.json"),
-    ]
-}
-
-/// Read the deferral settings from Claude Code settings `env` blocks; a later
-/// file overrides an earlier one, as in the client.
-fn claude_loading_env(settings_files: &[PathBuf]) -> ClaudeLoadingEnv {
+/// Read the deferral settings from the `env` blocks of the user's, then the
+/// project's, Claude Code settings; a later file overrides an earlier one.
+fn claude_loading_env(
+    home: &Path,
+    project: Option<(&Path, &ProjectReads)>,
+) -> Option<ClaudeLoadingEnv> {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
-    for settings in settings_files {
-        let Some(value) = load_json(settings) else {
-            continue;
+    let user = claude_settings_paths(home)
+        .into_iter()
+        .filter_map(|path| load_json(&path))
+        .map(ClaudeSettingsDocument::Parsed);
+    let project = project.into_iter().flat_map(|(dir, reads)| {
+        claude_settings_paths(dir)
+            .into_iter()
+            .map(move |path| reads.loading_settings(&path))
+    });
+    for document in user.chain(project) {
+        let value = match document {
+            ClaudeSettingsDocument::Parsed(value) => value,
+            ClaudeSettingsDocument::Missing | ClaudeSettingsDocument::Malformed => continue,
+            ClaudeSettingsDocument::Failed => return None,
         };
         let Some(env) = value.get("env").and_then(Value::as_object) else {
             continue;
@@ -565,7 +568,7 @@ fn claude_loading_env(settings_files: &[PathBuf]) -> ClaudeLoadingEnv {
             }
         }
     }
-    ClaudeLoadingEnv {
+    Some(ClaudeLoadingEnv {
         enable_tool_search: merged.get("ENABLE_TOOL_SEARCH").cloned(),
         third_party_base_url: merged
             .get("ANTHROPIC_BASE_URL")
@@ -573,7 +576,7 @@ fn claude_loading_env(settings_files: &[PathBuf]) -> ClaudeLoadingEnv {
         experimental_betas_disabled: merged
             .get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
             .is_some_and(|value| is_truthy(value)),
-    }
+    })
 }
 
 /// An empty base URL or an `anthropic.com` host is Anthropic's own API.
@@ -613,12 +616,13 @@ fn apply_loading_policy(
     servers: &mut [McpServerInput],
     configured: &[ConfiguredServer],
     policy: &LoadingPolicy,
+    reads: &ProjectReads,
 ) {
     for server in servers {
         let Some(config) = configured.iter().find(|c| c.name == server.server) else {
             continue;
         };
-        let decision = policy.decide(config);
+        let decision = policy.decide(config, reads);
         server.loading_mode = decision.mode.to_string();
         server.loading_mode_basis = decision.basis.to_string();
         server.loading_mode_inferred = decision.inferred;
@@ -639,8 +643,12 @@ fn agent_source_for(source: SnapshotSource) -> &'static str {
 // ---------------------------------------------------------------------------
 
 fn load_json(path: &Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    parse_json(&std::fs::read(path).ok()?)
+}
+
+/// The JSON value of a config file's bytes, as every reader here parses it.
+pub(crate) fn parse_json(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice(bytes).ok()
 }
 
 /// Normalize one Claude Code MCP server config block into a [`Transport`].
@@ -806,11 +814,16 @@ fn project_server_approved(
             .copied()
             .chain(project_settings)
             .any(|scope| enable_all(&scope) == Some(false));
+    project_trusted(project_cfg) && (by_name || all)
+}
+
+/// Whether the user accepted Claude Code's folder-trust prompt for this
+/// `.claude.json` `projects` entry.
+pub(crate) fn project_trusted(project_cfg: &Value) -> bool {
     project_cfg
         .get("hasTrustDialogAccepted")
         .and_then(Value::as_bool)
         == Some(true)
-        && (by_name || all)
 }
 
 /// Extract `mcpServers` from a JSON object as a name->config map.
@@ -831,10 +844,12 @@ fn plugin_servers(
     root: &Path,
     prefix: &str,
     normalize: fn(&str, &Value, Option<&Path>) -> Option<ConfiguredServer>,
+    reads: &ProjectReads,
 ) -> Vec<ConfiguredServer> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
+    let text = reads
+        .declaration(file)
+        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+        .unwrap_or_default();
     // Claude Code substitutes the plugin root for this token; a root that is
     // not valid inside a JSON string fails to parse and declares nothing.
     let text = text.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
@@ -849,19 +864,16 @@ fn plugin_servers(
 /// The MCP file a cached Codex plugin declares, with that plugin version's root:
 /// the newest cached version's `.codex-plugin/plugin.json` names the file in
 /// `mcpServers`. A file outside the version's root is not a declaration.
-fn codex_plugin_declaration(plugin_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let root = std::fs::read_dir(plugin_dir)
+fn codex_plugin_declaration(dir: &Path, reads: &ProjectReads) -> Option<(PathBuf, PathBuf)> {
+    let root = std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|dir| dir.join(".codex-plugin").join("plugin.json").is_file())
         .max_by_key(|dir| dir.metadata().and_then(|meta| meta.modified()).ok())?;
     let manifest = load_json(&root.join(".codex-plugin").join("plugin.json"))?;
-    let file = root
-        .join(manifest.get("mcpServers")?.as_str()?)
-        .canonicalize()
-        .ok()?;
-    let root = root.canonicalize().ok()?;
+    let file = reads.resolve(&root.join(manifest.get("mcpServers")?.as_str()?))?;
+    let root = reads.resolve(&root)?;
     file.starts_with(&root).then_some((file, root))
 }
 
@@ -882,12 +894,13 @@ fn codex_plugin_declaration(plugin_dir: &Path) -> Option<(PathBuf, PathBuf)> {
 ///
 /// The reference harvester is invoked with a single `--cwd`; the daemon has no
 /// single project cwd, so it unions across all `projects` keys to capture every
-/// configured server on the machine.
-fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
+/// configured server on the machine. A project settings file or MCP file
+/// whose read was refused leaves `reads` unknown.
+fn discover_claude_code(home: &Path, reads: &ProjectReads) -> Vec<ConfiguredServer> {
     let mut servers: BTreeMap<String, ConfiguredServer> = BTreeMap::new();
     // Project servers awaiting approval; any loaded server of the name replaces one.
     let mut pending = std::collections::BTreeSet::new();
-    let user_settings: Vec<Value> = claude_user_settings(home)
+    let user_settings: Vec<Value> = claude_settings_paths(home)
         .iter()
         .filter_map(|path| load_json(path))
         .collect();
@@ -913,14 +926,15 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                         servers.insert(name.clone(), server);
                     }
                 }
-                if let Some(dot_mcp) = load_json(&Path::new(project_dir).join(".mcp.json")) {
+                let dot_mcp = reads
+                    .declaration(&Path::new(project_dir).join(".mcp.json"))
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                if let Some(dot_mcp) = dot_mcp {
                     let approvals: Vec<&Value> =
                         user_settings.iter().chain([project_cfg]).collect();
-                    let project_settings: Vec<Value> =
-                        claude_project_settings(Path::new(project_dir))
-                            .iter()
-                            .filter_map(|path| load_json(path))
-                            .collect();
+                    // A refused settings file may hold an opt-out: nothing
+                    // from this `.mcp.json` is approved.
+                    let project_settings = reads.project_settings(Path::new(project_dir));
                     for (name, cfg) in mcp_servers_block(&dot_mcp) {
                         let Some(mut server) =
                             normalize_claude_server(name, cfg, Some(Path::new(project_dir)))
@@ -931,8 +945,9 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                         if servers.contains_key(name) && !pending.contains(name) {
                             continue;
                         }
-                        if project_server_approved(name, project_cfg, &approvals, &project_settings)
-                        {
+                        if project_settings.as_ref().is_some_and(|settings| {
+                            project_server_approved(name, project_cfg, &approvals, settings)
+                        }) {
                             pending.remove(name);
                             servers.insert(name.clone(), server);
                         } else if !servers.contains_key(name) {
@@ -1007,6 +1022,7 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
                 root,
                 &prefix,
                 normalize_claude_server,
+                reads,
             ) {
                 let source = ServerSource::Plugin {
                     plugin: plugin.to_string(),
@@ -1018,24 +1034,12 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
             }
         }
     }
-    if let Some(root) = claude_json.as_ref() {
-        if let Some(projects) = root.get("projects").and_then(Value::as_object) {
-            for (project_dir, project_cfg) in projects {
-                // No cwd here: a server off in any project is treated as off.
-                disabled_names.extend(get_disabled_servers(project_cfg));
-                for settings in claude_project_settings(Path::new(project_dir)) {
-                    if let Some(value) = load_json(&settings) {
-                        disabled_names.extend(get_disabled_servers(&value));
-                    }
-                }
-            }
-        }
-    }
+    let project_disabled = project_config::cross_project_disables(claude_json.as_ref(), reads);
 
     // Carry the disabled state rather than dropping the server: a server the
     // user can re-enable is information worth reporting. The backend excludes
     // disabled servers from server_count / tool_count / grand_total_tokens.
-    for name in disabled_names {
+    for name in disabled_names.into_iter().chain(project_disabled) {
         // `/mcp` names a plugin server `plugin:<plugin>:<server>`; its row here is
         // `plugin_<plugin>_<server>`.
         let name = match name.strip_prefix("plugin:") {
@@ -1053,7 +1057,7 @@ fn discover_claude_code(home: &Path) -> Vec<ConfiguredServer> {
 /// Discover Codex MCP servers from `~/.codex/config.toml` `[mcp_servers.*]`,
 /// then the servers of each plugin enabled in `[plugins]` whose cached
 /// manifest declares them; an explicit server of the same name wins.
-fn discover_codex(home: &Path) -> Vec<ConfiguredServer> {
+fn discover_codex(home: &Path, reads: &ProjectReads) -> Vec<ConfiguredServer> {
     let codex_dir = home.join(".codex");
     let path = codex_dir.join("config.toml");
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1084,10 +1088,10 @@ fn discover_codex(home: &Path) -> Vec<ConfiguredServer> {
             continue;
         };
         let cached = codex_dir.join("plugins").join("cache").join(marketplace);
-        let Some((file, root)) = codex_plugin_declaration(&cached.join(name)) else {
+        let Some((file, root)) = codex_plugin_declaration(&cached.join(name), reads) else {
             continue;
         };
-        for server in plugin_servers(&file, &root, "", normalize_codex_server) {
+        for server in plugin_servers(&file, &root, "", normalize_codex_server, reads) {
             let source = ServerSource::Plugin {
                 plugin: name.to_string(),
                 server: server.name.clone(),
@@ -1203,35 +1207,36 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
 }
 
 mod managed_policy;
+mod project_config;
 pub(crate) mod tool_catalog;
 
-fn discover_servers(home: &Path, source: SnapshotSource) -> Vec<ConfiguredServer> {
-    discover_servers_in(
-        home,
-        source,
-        managed_policy::claude_managed_dir().as_deref(),
-    )
+pub(crate) fn claude_has_managed_mcp_config() -> bool {
+    managed_policy::claude_managed_dir()
+        .as_deref()
+        .is_some_and(managed_policy::has_managed_mcp_config)
 }
 
 /// Discover `source`'s servers, then veto the Claude Code servers its
-/// managed and deny policy blocks (read from `claude_managed_dir`), so they
-/// are reported disabled and never started.
+/// managed and deny policy blocks (read from `managed_dir`), so they
+/// are reported disabled and never started. Project config is read through
+/// `reads`, once per path.
 fn discover_servers_in(
     home: &Path,
     source: SnapshotSource,
-    claude_managed_dir: Option<&Path>,
+    managed_dir: Option<&Path>,
+    reads: &ProjectReads,
 ) -> Vec<ConfiguredServer> {
     match source {
         SnapshotSource::ClaudeCode => {
-            let mut servers = discover_claude_code(home);
-            let user_settings: Vec<Value> = claude_user_settings(home)
+            let mut servers = discover_claude_code(home, reads);
+            let user_settings: Vec<Value> = claude_settings_paths(home)
                 .iter()
                 .filter_map(|path| load_json(path))
                 .collect();
-            managed_policy::apply_claude_policy(&mut servers, &user_settings, claude_managed_dir);
+            managed_policy::apply_claude_policy(&mut servers, &user_settings, managed_dir, reads);
             servers
         }
-        SnapshotSource::Codex => discover_codex(home),
+        SnapshotSource::Codex => discover_codex(home, reads),
         SnapshotSource::Pi => Vec::new(),
     }
 }
@@ -1464,7 +1469,7 @@ fn harvest_stdio_bounded(
             Provider::Anthropic,
             CallKind::ClaudeMcpInventoryProbe,
             crate::provider_calls::trigger_or(Trigger::Schedule),
-            crate::provider_calls::claude_slot_account_hash(login).as_deref(),
+            project_config::claude_account_hash(login).as_deref(),
             match (&result, timed_out) {
                 (_, true) => CallResult::Timeout,
                 (Ok(_), false) => CallResult::Ok,
@@ -1878,13 +1883,24 @@ fn build_inventory(
     codex_version: Option<&str>,
 ) -> BuildResult {
     let started = Instant::now();
-    let configured = discover_servers(home, source);
+    let reads = ProjectReads::default();
+    let managed_dir = managed_policy::claude_managed_dir();
+    let configured = discover_servers_in(home, source, managed_dir.as_deref(), &reads);
+    // A refused project config read may hide a veto or a server: start
+    // nothing, even when nothing was discovered.
+    let config_unknown = reads.unknown();
     let capabilities = discover_capabilities(home, source);
     let policy = LoadingPolicy::read(home, source, codex_version);
     let spawn_env = SpawnEnv::resolve();
-    let (mut servers, throttled, claude_deferred) =
-        harvest_servers(&configured, deadline, &spawn_env);
-    apply_loading_policy(&mut servers, &configured, &policy);
+    let (mut servers, throttled, claude_deferred) = match config_unknown {
+        false => harvest_servers(&configured, deadline, &spawn_env),
+        true => (
+            configured.iter().map(unreachable_server).collect(),
+            false,
+            0,
+        ),
+    };
+    apply_loading_policy(&mut servers, &configured, &policy, &reads);
     let reachable = servers.iter().filter(|s| s.reachable).count();
     let metrics = HarvestMetrics {
         source,
@@ -1892,6 +1908,7 @@ fn build_inventory(
         configured: configured.len(),
         reachable,
         unreachable: servers.len() - reachable,
+        config_unknown,
         dropped: configured.len() - servers.len(),
         throttled,
         claude_deferred,
@@ -1931,6 +1948,8 @@ struct HarvestMetrics {
     configured: usize,
     reachable: usize,
     unreachable: usize,
+    /// A refused project config read left the configured surface unknown.
+    config_unknown: bool,
     dropped: usize,
     throttled: bool,
     /// Claude Code servers not started because their login was inside its
@@ -1943,7 +1962,7 @@ impl HarvestMetrics {
         let (self_rss_mb, children_rss_mb, cpu_s) = process_resource_usage();
         eprintln!(
             "mcp_harvest_metrics source={} wall_ms={} configured={} reachable={} \
-             unreachable={} dropped={} throttled={} claude_deferred={} max_rss_self_mb={} \
+             unreachable={} dropped={} throttled={} config_unknown={} claude_deferred={} max_rss_self_mb={} \
              max_rss_children_mb={} cpu_s={:.2} version_available={} version_observed={} version_rejected={} seed_rejected={}",
             self.source.api_slug(),
             self.wall.as_millis(),
@@ -1952,6 +1971,7 @@ impl HarvestMetrics {
             self.unreachable,
             self.dropped,
             self.throttled,
+            self.config_unknown,
             self.claude_deferred,
             self_rss_mb,
             children_rss_mb,
@@ -2285,6 +2305,7 @@ fn spawn_inventory_sync(feed: Option<Arc<CodexVersionFeed>>) -> Result<()> {
                     crate::snapshot_sync::safe_error(&error)
                 );
             }
+            project_config::log_refused();
             std::thread::sleep(MCP_HARVEST_INTERVAL);
         })
         .map_err(|error| anyhow!("spawn mcp inventory sync: {error}"))?;
@@ -2431,10 +2452,9 @@ fn harvest_source(
     );
     metrics.log(observed, rejected);
 
-    // A throttled cycle harvested only part of the configured surface; uploading
-    // it would drop the un-probed servers from /optimize. Skip the POST and leave
-    // the cache untouched so the next cycle retries the full harvest.
-    if metrics.throttled {
+    // A throttled cycle or unknown project config leaves the inventory
+    // incomplete. Keep the existing upload and cache so the next cycle retries.
+    if metrics.throttled || metrics.config_unknown {
         return Ok(());
     }
 
@@ -2780,7 +2800,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut servers = discover_claude_code(&home);
+        let mut servers = discover_claude_code(&home, &ProjectReads::default());
         servers.sort_by(|a, b| a.name.cmp(&b.name));
 
         assert_eq!(servers.len(), 4);
@@ -2864,7 +2884,7 @@ enabled = true
         )
         .unwrap();
 
-        let mut servers = discover_codex(&home);
+        let mut servers = discover_codex(&home, &ProjectReads::default());
         servers.sort_by(|a, b| a.name.cmp(&b.name));
 
         assert_eq!(servers.len(), 2);
@@ -2924,7 +2944,7 @@ url = "https://unset.test/mcp"
         )
         .unwrap();
 
-        let wire: BTreeMap<String, bool> = discover_codex(&home)
+        let wire: BTreeMap<String, bool> = discover_codex(&home, &ProjectReads::default())
             .iter()
             .map(|server| {
                 let (input, _) = harvest_server(server, &test_spawn_env());
@@ -3049,7 +3069,7 @@ url = "https://unset.test/mcp"
         )
         .expect("write settings.local.json");
 
-        let servers = discover_claude_code(&home);
+        let servers = discover_claude_code(&home, &ProjectReads::default());
         let by_name: BTreeMap<&str, bool> = servers
             .iter()
             .map(|server| (server.name.as_str(), server.disabled))
@@ -3128,7 +3148,7 @@ url = "https://unset.test/mcp"
         )
         .expect("write .mcp.json");
 
-        let servers = discover_claude_code(&home);
+        let servers = discover_claude_code(&home, &ProjectReads::default());
         let apw = servers
             .iter()
             .find(|s| s.name == "apw")
@@ -3303,15 +3323,15 @@ url = "https://unset.test/mcp"
         )
         .unwrap();
         // The project's settings.local.json wins over its settings.json.
-        fs::write(
-            project.join(".claude").join("settings.local.json"),
-            json!({ "env": { "ENABLE_TOOL_SEARCH": "false" } }).to_string(),
-        )
-        .unwrap();
+        let local_settings = project.join(".claude/settings.local.json");
+        fs::write(&local_settings, r#"{"env":{"ENABLE_TOOL_SEARCH":"false"}}"#).unwrap();
+        let reads = ProjectReads::default();
+        let configured = discover_claude_code(&home, &reads);
+        // Both rows must use the override discovery saw, even after its removal.
+        fs::remove_file(&local_settings).unwrap();
         let policy = LoadingPolicy::read(&home, SnapshotSource::ClaudeCode, None);
-        let configured = discover_claude_code(&home);
         let mut servers: Vec<McpServerInput> = configured.iter().map(unreachable_server).collect();
-        apply_loading_policy(&mut servers, &configured, &policy);
+        apply_loading_policy(&mut servers, &configured, &policy, &reads);
         let by_name = |name: &str| servers.iter().find(|s| s.server == name).unwrap();
         for name in ["local", "shared"] {
             assert_eq!(by_name(name).loading_mode, "always_on", "{name}");
@@ -3325,14 +3345,14 @@ url = "https://unset.test/mcp"
         // A project auto threshold other than the user's (the one the
         // inventory carries) stays unresolved.
         fs::write(
-            project.join(".claude").join("settings.local.json"),
+            &local_settings,
             json!({ "env": { "ENABLE_TOOL_SEARCH": "auto:5" } }).to_string(),
         )
         .unwrap();
         let policy = LoadingPolicy::read(&home, SnapshotSource::ClaudeCode, None);
         assert_eq!(policy.tool_search_auto_pct(), None);
         let mut servers: Vec<McpServerInput> = configured.iter().map(unreachable_server).collect();
-        apply_loading_policy(&mut servers, &configured, &policy);
+        apply_loading_policy(&mut servers, &configured, &policy, &ProjectReads::default());
         let local = servers.iter().find(|s| s.server == "local").unwrap();
         assert_eq!(local.loading_mode, "unknown");
         assert_eq!(local.loading_mode_basis, "tool_search_auto_project");
@@ -3370,9 +3390,10 @@ url = "https://unset.test/mcp"
         assert_eq!(policy.client_version().as_deref(), Some("2.1.299"));
         assert_eq!(policy.tool_search_auto_pct(), Some(20));
 
-        let configured = discover_claude_code(&home);
+        let reads = ProjectReads::default();
+        let configured = discover_claude_code(&home, &reads);
         let mut servers: Vec<McpServerInput> = configured.iter().map(unreachable_server).collect();
-        apply_loading_policy(&mut servers, &configured, &policy);
+        apply_loading_policy(&mut servers, &configured, &policy, &reads);
         let by_name = |name: &str| servers.iter().find(|s| s.server == name).unwrap();
         assert_eq!(by_name("pinned").loading_mode, "always_on");
         assert_eq!(by_name("pinned").loading_mode_basis, "always_load");

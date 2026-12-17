@@ -1,6 +1,6 @@
 name: Linux tests
 
-# Early, free signal for portable tests and clippy. macOS "Rust contracts" in
+# Early, free signal for portable tests and clippy. "Rust contracts" in
 # ci.yml stays authoritative for macOS-only cfg code, layout coverage, and
 # native behavior. A green Linux run is never merge evidence on its own.
 

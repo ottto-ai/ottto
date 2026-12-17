@@ -375,7 +375,14 @@ fn pass_steps(
     }
 
     let started = Instant::now();
-    let scan = scan::scan(&specs, pass.home, &LIMITS, managed_settings, names_on);
+    let scan = scan::scan(
+        &specs,
+        pass.home,
+        &LIMITS,
+        managed_settings,
+        names_on,
+        pass.hint.agent_memory_inventory_auto_compact,
+    );
     let scan_ms = started.elapsed().as_millis();
     // Each admitted folder's own config file; none for a skipped folder.
     let home = pass
@@ -837,7 +844,7 @@ type StoreDir = (PathBuf, scan::DirId, SystemTime);
 #[expect(clippy::too_many_arguments, reason = "8 args, one call site and tests")]
 fn build_body(
     specs: &[RootSpec],
-    scan: Scan,
+    mut scan: Scan,
     keys: &[String],
     bindings: &[Option<Binding>],
     pairs: &[Option<OwnerPair>],
@@ -848,7 +855,7 @@ fn build_body(
     let shown = |path: &Option<String>| path.clone().filter(|_| names_on);
     let config_roots = specs
         .iter()
-        .zip(&scan.roots)
+        .zip(&mut scan.roots)
         .zip(pairs)
         .map(|((spec, root), pair)| RootRow {
             root_id: spec.root_id.clone(),
@@ -865,6 +872,9 @@ fn build_body(
                 .filter(|_| root.skipped.is_none())
                 .map(|(_, organization)| organization.clone()),
             auto_memory: root.auto_memory,
+            auto_compact: root.auto_compact.take(),
+            runtime_defaults: root.runtime_defaults.take(),
+            last_session_day: root.last_session_day.take(),
         })
         .collect();
     let skipped: Vec<Skipped> = specs

@@ -58,6 +58,14 @@ as the app, and runs:
 ottto-service serve --socket "$HOME/Library/Application Support/Ottto/ottto-service.sock"
 ```
 
+The job keeps these arguments across upgrades and rollbacks. If the legacy
+address exceeds macOS's socket limit, the current service recognizes that
+default and uses the same short per-user socket as the CLI. The previous
+stable release can use the same registered job on homes where its legacy
+socket fits. Oversized homes require a release that supports the short
+socket. If you set `OTTTO_LOCAL_PLATFORM_SUPPORT_DIR` for a short-path install,
+use the same support directory for the service and the CLI.
+
 On a Mac without the app, use Homebrew to manage that service:
 
 ```bash

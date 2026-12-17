@@ -372,11 +372,12 @@ pair like any roster. Two cases still read as empty because the roster fact
 keeps no bit for them: a Codex tool section first seen after the opening, and a
 Claude MCP tool sent only as a deferred entry of the request shape with no
 deferred-tools text, tool addition or attachment. Claude Code's full tool
-rows can also come from a matching request-1 shape when every tail blob is
-present, none is an assistant message, and the request has no base. Images
-and documents still leave the request's size breakdown unknown. In that
-case, instruction sizes come only from attachments, and only servers with
-observed full definitions carry full counts and sizes. A Codex row also carries
+rows come from a matching request-1 shape when every tail blob is present,
+none is an assistant message, and the request has no base. An image or
+document block in a user blob does not stop that measurement: its blob's
+text is measured as usual, `start_chars_prompt` counts only text, and
+`start_prompt_media_blocks` counts request 1's image and document blocks
+(sent beside `start_parts_method`, only when above 0). A Codex row also carries
 `deferred_tokens`: the tokens of the start's one count of its request-1
 deferred block that lie wholly inside the row's namespace line (the line
 `deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token
@@ -439,6 +440,33 @@ permit check and the POST hold one dispatch lock that every local stop waits
 on; logout, forget and account change hold permits off until the new
 credentials are in.
 
+MCP project settings and plugin declarations have a 1 MiB raw input limit.
+An MCP server's selected Claude account file has a separate 16 MiB limit.
+These reads check the resolved target before opening and the descriptor before
+reading. Paths a workspace supplies and the user's own settings (home and
+managed) each have two workers, so stalled workspace reads cannot block the
+user's defaults. Each read has one two-second deadline, which includes any
+wait for a worker. A stalled read keeps its slot; a timeout, or a pool whose
+workers all hold stalled reads, refuses the read. The harvest logs refusals
+by reason without paths or config contents.
+
+One harvest reads each project config path once. Approval, cross-project
+vetoes, managed policy and loading mode share that outcome. A refused
+project settings file, or an MCP file whose read timed out, found no worker
+or failed, leaves the harvest's config unknown, even when no server was
+found: the harvest starts no server and preserves its last published
+inventory. A refused settings file also never approves that project's
+`.mcp.json` servers. A refused loading-only override yields an unknown mode.
+I/O errors resolving a Codex plugin's declared MCP file defer publication.
+Missing files and files outside the plugin root declare nothing.
+
+The daemon builds its `rev-parse`, cached `ls-files` and `worktree list` probes with
+`context_footprint::git_command`. It disables hooks, fsmonitor, credential
+helpers, prompts and lazy fetching where supported. A random protocol
+allowlist restricts transports even when Git starts a lazy fetch child.
+Review new commands separately. For example, `status` and `diff` can run
+repository-defined filters that the helper leaves in place.
+
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
@@ -446,6 +474,26 @@ unfamiliar model index in an open start fact as unsupported.
 The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
 a logged System copy. Tested `codex_exec` versions may fall back to the
 System text in session metadata.
+
+## T3 Code sender evidence
+
+Only a live activity hint enabling attribution and advertising host dispatch
+allows a read of T3 Code's production store. The guarded SQLite reader verifies
+the main file and WAL stamps. One query scans attempts across all threads.
+An orphan attempt can invalidate a binding. A read that exceeds the one-second
+deadline counts as a missing map and publishes no partial evidence.
+The shared map stores one sorted entry per provider and native session pair.
+It retains no T3 record ids. A paused Codex job keeps its owner
+and filename candidates from the page. Selection and Tail storage are
+independent of the map. A busy store or a late turn can leave a quiet session
+without sender evidence until the next transcript read.
+
+For T3-launched Claude and Codex roots, an attempt binds by provider and native
+session id. A started attempt needs a provider turn. The provider thread's
+first run can establish an opening only on a fresh session. Restart steering
+makes that run's sender unknown. Missing records or deleted threads suppress
+the member. Only sender classes enter the optional attribution component.
+Size pressure drops them before identity evidence.
 
 ## Codex sidecar facts
 
@@ -703,8 +751,9 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   determine identity. Path-only Workspace v1 facts remain readable; only bound Workspace facts
   write v2. OpeningSettings has its own v2: the v1 payload followed by the request-1 MCP schema
   count, written only when that count is present (a measured zero included); without it the
-  fact stays v1. Other fact kinds stay v1. An older reader holds a file with any v2 fact it
-  cannot read. The per-file hold keeps the checkpoint and changes no money. Even if the file
+  fact stays v1. Its v3 is v2 followed by request 1's image and document count, written only
+  when that count is above 0 (so only for a measured request 1). Other fact kinds stay v1. An
+  older reader holds a file with any fact version it cannot read. The per-file hold keeps the checkpoint and changes no money. Even if the file
   changed or was pulled as a forced family member (twin or native), it never reads Full. Such
   a member is unknown for copy ownership, so copies that depend on it are withheld for that
   pass. Builds released before this protection could read such a
@@ -893,7 +942,9 @@ placement and the three flat lists; it does not measure visibility or imports.
   `claude_upkeep`, `codex_sign_in`.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
   `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
-  which also posts the Claude desktop scheduled task lists),
+  which resolves auto-compact and runtime defaults together for each Claude
+  config folder when requested and also posts the Claude desktop scheduled task lists,
+  with inventory upload limits described in [privacy](../../docs/privacy.md)),
   `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
@@ -1043,6 +1094,51 @@ that read its settings; it never refuses a body, and hashes are computed afterwa
 sent.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
+Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
+folder taken from transcripts only when the user trusted it in Claude Code. Once per cycle the
+`/context` footprint read (`context_footprint::folder_trust`) reads `projects` from
+`~/.claude.json` and from each registered Claude config slot's `.claude.json`
+(`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
+64 MiB on the user read pool with its two-second deadline. A file counts only when it
+and its folder are the user's and not group- or
+world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
+resolves into must pass too). On macOS the daemon refuses access grants in extended
+ACLs on the opened file and required containing folders. It accepts deny-only ACLs.
+A file that fails to parse grants nothing that cycle. A
+workspace whose resolved path, or a folder above it up to the root of the git repository it sits
+in (never the home folder or above; a nested clone or submodule needs its own key, as in Claude
+Code), has `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose
+main checkout has it, is read inside it, hooks on (`counter_source`
+`claude_code_context_v1`). A worktree counts only when the user alone controls its folders, its
+`.git` file names a record directly in the main checkout's `.git/worktrees/`, that record's
+`gitdir` names the worktree's `.git` by its exact resolved path, and the main checkout's
+`git worktree list --porcelain -z` holds a complete, non-prunable record for exactly that
+worktree root. On macOS the worktree folders and `.git` file must also pass the ACL check.
+The trust walk checks `.git` and worktree ownership from the open workspace
+and verified ancestor handles. The child starts in the checked workspace by `fchdir`
+(`claude_spawn_gate::start_in_dir`). Capture metadata uses the verified workspace and launch
+folder while their directory identities still match. The upload keeps the original workspace
+hash. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Claude Code
+rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon skips strict reads
+in that case and counts them in `managed_mcp_blocked`. A refused read of that file
+(including over 1 MiB) also blocks strict reads and MCP inventory probes. It
+leaves the inventory config unknown, preserving the last upload and cache. Any other
+workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
+(`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
+a directory, not this user's, not empty, or on macOS when its extended ACL grants access
+or cannot be checked). The child starts in the checked folder and keeps the reservation until it settles.
+Contents that appear remain in place and block future reads while present. This route passes
+the absolute workspace with `--add-dir`, always runs with
+`--strict-mcp-config` (the added workspace's `enabledPlugins` could otherwise start an installed
+plugin's MCP server), turns hooks off with `--settings`, and sets
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count
+(`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
+`started_at_root: false`. Both reads ask for the OpenTelemetry
+exporters off with `--settings` (managed settings can still enforce one), pass
+`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
+routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
+metrics line.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops
 nothing, so nothing already sent is re-sent. User-facing detail: [docs/privacy.md](../../docs/privacy.md).
@@ -1180,6 +1276,35 @@ also require a CLI token. Cached agent status checks caller authority alone.
 Public updates and backend-token commands use their own handler paths. Identity
 commands keep their handler-side authorization and invalidate pending launch
 handoffs before mutation.
+
+On macOS the default Unix socket uses the legacy support-directory address
+when it fits. For oversized defaults, the CLI and daemon use a short name
+derived from the effective support directory under Darwin's per-user
+`net.ottto` directory. The support directory is resolved through the
+filesystem first, so aliases of one directory select one address. `serve`
+and `serve-xpc` resolve the address only after the state lock has created the
+support directory. The legacy address given by `--socket` or
+`OTTTO_SERVICE_SOCKET`, spelled through any path to the same home, means the
+default in both processes; any other explicit path is literal. LaunchAgent
+jobs register that legacy address, never the short one, so the binary that
+binds resolves it, and an older release run by the same job never creates
+`net.ottto`. When the short address is needed but Darwin's directory is
+unavailable, connect and bind refuse rather than fall back.
+
+The listener publishes a mode-0600 socket through a held, mode-0700
+directory. Clients check that directory and its entry before connecting and
+require the same filesystem identities before writing. The reserved name is
+matched case-insensitively before it is resolved, so a link at any spelling
+is refused. Mode checks alone miss extended ACLs, so any ACL `allow` entry
+for an account other than the owner on the Darwin directory, `net.ottto` or
+the socket is refused; covering inherit-only entries on the Darwin directory
+keeps new entries from inheriting a grant. Missing entries use ordinary
+startup handling. Unsafe permissions, ACLs, links and paths that change
+during connect produce a non-retryable socket-path refusal (exit 18). A
+generated job carries no socket variable, and an explicit shell socket
+override stays local to the invocation. A Terminal session launcher exports
+the service's support override, if any, for `launch-check`, and the launch
+plan unsets it so the agent does not inherit it.
 
 ## Cloud connect signer channel
 

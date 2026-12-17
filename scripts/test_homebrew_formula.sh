@@ -147,6 +147,18 @@ assert_contains "$formula" 'bin.install daemons.fetch(0) => "ottto-service"'
 # [behaviour] Homebrew supplies the allocator setting before starting the daemon.
 assert_contains "$formula" 'environment_variables PATH: std_service_path_env, MallocLargeCache: "0", MallocSpaceEfficient: "1"'
 assert_contains "$formula" 'name macos: "net.ottto.service"'
+# A loaded job must still supply the arguments required by the previous daemon.
+expected_service_run='    run [
+      opt_bin/"ottto-service",
+      "serve",
+      "--socket",
+      "#{Dir.home}/Library/Application Support/Ottto/ottto-service.sock",
+    ]'
+actual_service_run="$(sed -n '/^    run \[/,/^    \]/p' "$formula")"
+if [[ "$actual_service_run" != "$expected_service_run" ]]; then
+  echo "Homebrew changed the service arguments required for rollback" >&2
+  exit 1
+fi
 assert_contains "$formula" 'brew services start ottto'
 assert_contains "$formula" 'brew update && brew upgrade ottto'
 assert_contains "$formula" 'brew services restart ottto'

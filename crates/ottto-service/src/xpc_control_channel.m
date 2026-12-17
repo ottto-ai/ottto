@@ -11,9 +11,14 @@ static const uint64_t version = 2;
 // operation lock. Once admitted, the channel has a 120-second setup budget or
 // a 30-second Terminal budget. Cancellation closes the channel; an external
 // operation already committed finishes its bookkeeping without a retry.
+// The setup slot is freed when the worker returns. After the reply the peer
+// closes the channel; if it does not, the channel closes two seconds later,
+// however much of its budget was left. A channel replies to one operation, so
+// this happens once.
 static const uint64_t admission_ns = 5 * NSEC_PER_SEC;
 static const uint64_t setup_ns = 120 * (uint64_t)NSEC_PER_SEC;
 static const uint64_t terminal_ns = 30 * (uint64_t)NSEC_PER_SEC;
+static const uint64_t reply_grace_ns = 2 * NSEC_PER_SEC;
 static _Atomic unsigned channels;
 static _Atomic unsigned setups;
 
@@ -71,7 +76,7 @@ static void activate_peer(xpc_connection_t peer, dispatch_queue_t target, xpc_ha
     // All XPC/timer operations run on queue. Worker checks use the same lock
     // as cancellation, so queued work can check immediately before it starts.
     uint64_t deadline;
-    bool closed, started, setupSlot, welcomed, used, workerActive, released;
+    bool closed, started, setupSlot, setupReleased, welcomed, used, workerActive, released;
 }
 + (instancetype)reserveChannel NS_RETURNS_RETAINED;
 - (void)handleEvent:(xpc_object_t)event peer:(xpc_connection_t)connection;
@@ -93,10 +98,16 @@ static void activate_peer(xpc_connection_t peer, dispatch_queue_t target, xpc_ha
     workerActive = true;
     return true;
 }
+// setupSlot stays set so the channel cannot queue a second setup.
+- (void)releaseSetup {
+    if (!setupSlot || setupReleased) return;
+    setupReleased = true;
+    atomic_fetch_sub(&setups, 1);
+}
 - (void)releaseSlots {
     if (released) return;
     released = true;
-    if (setupSlot) atomic_fetch_sub(&setups, 1);
+    [self releaseSetup];
     atomic_fetch_sub(&channels, 1);
 }
 
@@ -107,6 +118,7 @@ static void activate_peer(xpc_connection_t peer, dispatch_queue_t target, xpc_ha
 
 - (void)workerReturned {
     workerActive = false;
+    [self releaseSetup];
     if (closed) [self releaseSlots];
 }
 
@@ -182,8 +194,13 @@ static void activate_peer(xpc_connection_t peer, dispatch_queue_t target, xpc_ha
             [self workerReturned];
             if (!self->closed && result && ottto_app_work_live((__bridge void *)self)) {
                 xpc_dictionary_set_string(reply, "response", result);
+                // Closing now could reach the peer before its reply, so the
+                // peer closes; a short grace bounds how long it holds the slot.
                 xpc_connection_send_message(connection, reply);
-                xpc_connection_send_barrier(connection, ^{ dispatch_async(self->queue, ^{ [self finish]; }); });
+                // The grace replaces the budget: a reply sent just before the
+                // deadline needs it too.
+                @synchronized (self) { self->deadline = monotonic_ns() + reply_grace_ns; }
+                [self arm];
             } else { [self finish]; }
             free(result);
         });

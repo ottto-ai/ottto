@@ -251,7 +251,7 @@ accepting version 1 binaries; there is no version negotiation.
 
 | Stage | Local fields | Meaning |
 | --- | --- | --- |
-| `startup` | `counts.malloc_large_cache_set`, `counts.malloc_large_cache`, `counts.malloc_space_efficient_set`, `counts.malloc_space_efficient` | Once before serving: each allocator setting's presence and numeric value (null if absent or nonnumeric); `source` is `unknown` because this is process-wide. Confirms launch configuration, not allocator support. |
+| `startup` | `counts.malloc_large_cache_set`, `counts.malloc_large_cache`, `counts.malloc_space_efficient_set`, `counts.malloc_space_efficient`, `counts.layout_supported` | Once before serving, with `source` set to `unknown` for this process-wide row. Each allocator setting reports presence and numeric value (null if absent or nonnumeric), without verifying allocator support. `layout_supported` is always a boolean. It is `true` when the daemon can use its validated heap size bounds for this build's compiler and target. |
 | `shutdown` | none (`counts` is `{}`) | Once when the process receives SIGTERM, after startup diagnostics. Unix only. Records that the stop signal arrived; it does not detect hangs or say who sent it. The process still dies by SIGTERM. A missing row proves nothing: SIGKILL, a crash, a signal before startup or a failed write leave none. |
 | `claude_request_identity_over_cap` | `counts.claude_request_identity_over_cap`: `evidence_entries`, `authority_keys`, `parts_per_row`, `parts_per_item`, `rows`, `bytes`, `near_cap`, `identity_over_cap_held`; `counts.claude_request_identity_last_over_cap_item_bytes` | Cumulative, saturating process counters per cap reason, plus the attempted tagged item's last budgeted compact wire byte size, including semantic framing. One attempt can increment several reasons; retries count separately. `near_cap` counts tagged bodies above half the negotiated increased Claude cap, including bodies that fit; it is a warning, never a refusal. Missing/invalid receiver hints preserve the existing six-label output. `identity_over_cap_held` alarms from the first increased-cap body still over a cap after display shedding; its prior ACK remains and usage stays owed until a higher receiver cap or settled-history segments permit sending. Both additive labels are omitted while zero. The last size also includes these warning attempts. Recorded before budget recovery or full-strip fallback. Labels are append-only. No row content or identity is logged or uploaded. |
 
@@ -1358,6 +1358,33 @@ persisted). Coverage follows that read:
 Each footprint cycle's `context_footprint_harvest_metrics` line adds these
 counts, with no paths or values:
 
+- `probe_folder` (this cycle, when at least one workspace was found): `ok`, or
+  why the fixed working folder `<support>/claude-empty-cwd` stopped the
+  cycle's empty-folder `/context` reads: `not_empty`, `symlink`,
+  `not_a_directory`, `not_owned` or `unavailable`. On macOS, a folder is
+  `unavailable` when its extended access control list grants access or
+  cannot be checked. The daemon preserves the folder's contents. Empty or remove
+  a populated folder to resume empty-folder reads. The next read recreates a
+  missing folder.
+- `managed_mcp_blocked` (this cycle): reads skipped because a readable,
+  valid `managed-mcp.json` makes Claude Code reject `--strict-mcp-config`.
+  A refused file read, including one over 1 MiB or two seconds, also counts.
+  Empty-folder reads always require strict mode. The one read that samples
+  MCP servers in a trusted workspace can still run.
+  [Claude Code managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
+- `trust_files_read`, `trust_files_missing`, `trust_files_skipped` (this
+  cycle): Claude Code `.claude.json` files (the default one and one per
+  registered Claude account folder) read for folder trust, absent, or skipped:
+  unreadable, not a regular file, over 64 MiB, not valid JSON, or a file
+  (or the folder holding it) that is not yours alone to write. On macOS,
+  access grants in an extended access control list or an error checking the
+  list also skip the file. Deny-only lists are accepted.
+  A skipped file grants no trust that cycle.
+- `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
+  selections, counted before each read starts (a read refused before Claude
+  Code starts still counts): workspaces routed to a read inside the folder
+  because you trusted it in Claude Code, and workspaces routed to the empty
+  folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and

@@ -14,11 +14,18 @@
 //! non-blocking and must be a regular, downloaded file.
 
 use super::wire::{
-    AutoMemory, AutoMemorySource, IndexRow, NoteRow, NoteType, RootKind, SkipReason, LIMIT_RULE,
-    MAX_NOTE_ROWS_PER_STORE,
+    AutoCompactRow, AutoMemory, AutoMemorySource, IndexRow, NoteRow, NoteType, RootKind,
+    RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
 };
 use crate::context_file_counts::{measure_bytes, MAX_FILE_BYTES};
 use crate::context_footprint::safe_text;
+use crate::snapshots::{
+    claude_settings_chain, claude_settings_defaults_from_documents, ClaudeConfigDefaultsOutcome,
+    ClaudeDefaultsView,
+};
+use ottto_protocol::is_safe_backend_text;
+use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -69,6 +76,10 @@ pub(super) struct ScannedRoot {
     pub(super) home_relative: Option<String>,
     pub(super) outside_home: bool,
     pub(super) auto_memory: AutoMemory,
+    /// Only for a read root, with `auto_compact_on`.
+    pub(super) auto_compact: Option<AutoCompactRow>,
+    pub(super) runtime_defaults: Option<RuntimeDefaultsRow>,
+    pub(super) last_session_day: Option<String>,
     /// None when every populated store of the root was read.
     pub(super) skipped: Option<SkipReason>,
 }
@@ -104,14 +115,17 @@ pub(super) struct Scan {
 /// system path). With names on, a root inside home whose path cannot be sent
 /// (unrenderable, or a part names the user) is skipped (`unsupported_path`):
 /// its stores are absent, the rest of the Mac's inventory is sent.
+/// `settings.local.json` and project folder times are read only with
+/// `auto_compact_on`; each settings file is read at most once a scan.
 pub(super) fn scan(
     specs: &[RootSpec],
     home: &Path,
     limits: &Limits,
     managed_settings: &Path,
     names_on: bool,
+    auto_compact_on: bool,
 ) -> Scan {
-    let managed = auto_memory_setting(managed_settings);
+    let managed = settings_document(managed_settings);
     let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let mut stores: Vec<ScannedStore> = Vec::new();
     let mut known: BTreeMap<PathBuf, usize> = BTreeMap::new();
@@ -122,6 +136,9 @@ pub(super) fn scan(
             home_relative: None,
             outside_home: false,
             auto_memory: AutoMemory::default(),
+            auto_compact: None,
+            runtime_defaults: None,
+            last_session_day: None,
             skipped: None,
         };
         match open_root(&spec.dir, &home) {
@@ -131,18 +148,38 @@ pub(super) fn scan(
             Ok(opened) => {
                 root.home_relative = opened.home_relative;
                 root.outside_home = opened.outside_home;
-                root.auto_memory = auto_memory(&opened.canonical, managed);
+                let settings_path = opened.canonical.join("settings.json");
+                let read_settings = OnceCell::new();
+                let settings = || read_settings.get_or_init(|| settings_document(&settings_path));
+                root.auto_memory = auto_memory(settings, &managed);
                 let room = limits.stores.saturating_sub(stores.len());
                 // The root must still be the folder admitted once it is read.
-                let read =
-                    read_root(&opened.canonical, &home, &known, room, limits).and_then(|found| {
-                        same_dir(&opened.canonical, opened.id)
-                            .then_some(found)
-                            .ok_or(SkipReason::Unreadable)
-                    });
+                let read = read_root(
+                    &opened.canonical,
+                    &home,
+                    &known,
+                    room,
+                    limits,
+                    auto_compact_on,
+                )
+                .and_then(|found| {
+                    same_dir(&opened.canonical, opened.id)
+                        .then_some(found)
+                        .ok_or(SkipReason::Unreadable)
+                });
                 match read {
-                    Ok(found) => {
+                    Ok((found, modified)) => {
                         root.canonical = Some(opened.canonical.clone());
+                        root.last_session_day = modified.and_then(utc_day);
+                        if auto_compact_on {
+                            (root.auto_compact, root.runtime_defaults) = folder_settings(
+                                &opened.canonical,
+                                settings(),
+                                &managed,
+                                managed_settings,
+                            )
+                            .unzip();
+                        }
                         for store in found {
                             match store {
                                 Found::Known(position) => {
@@ -323,27 +360,36 @@ enum Found {
 /// read error, a listing bound, a store outside both the root and home, a
 /// folder on a non-local volume, or more than `room` new stores skips the
 /// root whole, so its counts are never partial. `MEMORY.md` is read only
-/// for an admitted store.
+/// for an admitted store. With `newest`, also the latest modification time of
+/// a listed project folder (one stat per entry, none opened; a failed stat
+/// leaves that entry out).
 fn read_root(
     root: &Path,
     home: &Path,
     known: &BTreeMap<PathBuf, usize>,
     room: usize,
     limits: &Limits,
-) -> Result<Vec<Found>, SkipReason> {
+    newest: bool,
+) -> Result<(Vec<Found>, Option<SystemTime>), SkipReason> {
     let projects = root.join("projects");
     let projects_id = match local_dir(&projects) {
         Ok(id) => id,
-        Err(SkipReason::Missing) => return Ok(Vec::new()),
+        Err(SkipReason::Missing) => return Ok((Vec::new(), None)),
         Err(reason) => return Err(reason),
     };
     let entries = fs::read_dir(&projects).map_err(|error| io_reason(&error))?;
     let mut names: Vec<OsString> = Vec::new();
+    let mut modified: Option<SystemTime> = None;
     for entry in entries {
         if names.len() >= limits.entries_per_folder {
             return Err(SkipReason::TooManyEntries);
         }
-        names.push(entry.map_err(|error| io_reason(&error))?.file_name());
+        let entry = entry.map_err(|error| io_reason(&error))?;
+        if newest {
+            let metadata = entry.metadata().ok().filter(fs::Metadata::is_dir);
+            modified = modified.max(metadata.and_then(|metadata| metadata.modified().ok()));
+        }
+        names.push(entry.file_name());
     }
     if !same_dir(&projects, projects_id) {
         return Err(SkipReason::Unreadable);
@@ -403,7 +449,7 @@ fn read_root(
     if !same_dir(&projects, projects_id) {
         return Err(SkipReason::Unreadable);
     }
-    Ok(found)
+    Ok((found, modified))
 }
 
 /// `MEMORY.md`'s size and modification time.
@@ -1067,11 +1113,12 @@ fn dataless(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-/// `autoMemoryEnabled` from a settings file: Some(value) when it is a bool,
-/// None when absent, Err when the file exists but cannot be read as JSON. A
-/// settings file may be a link (dotfile managers link it): it is followed,
-/// with the same file checks.
-fn auto_memory_setting(path: &Path) -> Result<Option<bool>, ()> {
+/// A settings file: None when nothing is at the path, Err when it cannot be
+/// read as JSON (a dangling link included). A link (dotfile managers link it)
+/// is followed, with the same file checks.
+type Settings = Result<Option<Value>, ()>;
+
+fn settings_document(path: &Path) -> Settings {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1085,27 +1132,83 @@ fn auto_memory_setting(path: &Path) -> Result<Option<bool>, ()> {
     if bytes.len() as u64 > SETTINGS_MAX_BYTES {
         return Err(());
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    Ok(value.get("autoMemoryEnabled").and_then(|v| v.as_bool()))
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
 }
 
-/// Managed settings win over the folder's own `settings.json`; neither set
-/// means Claude Code's default (on). An unreadable file means unknown.
-fn auto_memory(root: &Path, managed: Result<Option<bool>, ()>) -> AutoMemory {
+/// Managed settings win over the folder's own `settings.json`, which is read
+/// only when they leave it open; neither set means Claude Code's default
+/// (on). An unreadable file means unknown.
+fn auto_memory<'a>(settings: impl FnOnce() -> &'a Settings, managed: &Settings) -> AutoMemory {
     let known = |enabled, source| AutoMemory {
         enabled: Some(enabled),
         source: Some(source),
     };
-    match managed {
+    let setting = |settings: &Settings| -> Result<Option<bool>, ()> {
+        let document = settings.as_ref().map_err(|_| ())?.as_ref();
+        Ok(document.and_then(|document| document.get("autoMemoryEnabled")?.as_bool()))
+    };
+    match setting(managed) {
         Ok(Some(enabled)) => return known(enabled, AutoMemorySource::Managed),
         Ok(None) => {}
         Err(()) => return AutoMemory::default(),
     }
-    match auto_memory_setting(&root.join("settings.json")) {
+    match setting(settings()) {
         Ok(Some(enabled)) => known(enabled, AutoMemorySource::UserSettings),
         Ok(None) => known(true, AutoMemorySource::Default),
         Err(()) => AutoMemory::default(),
     }
+}
+
+/// Resolve both rows from one settings chain, applying the status upload's
+/// text check. Missing files leave nulls. A read error omits both rows.
+fn folder_settings(
+    root: &Path,
+    settings: &Settings,
+    managed: &Settings,
+    managed_path: &Path,
+) -> Option<(AutoCompactRow, RuntimeDefaultsRow)> {
+    let [(user, _), (local, local_path), (managed_label, _)] =
+        claude_settings_chain(root, managed_path);
+    let local_settings = settings_document(&local_path);
+    let documents = [
+        (user, settings),
+        (local, &local_settings),
+        (managed_label, managed),
+    ]
+    .into_iter()
+    .map(|(label, document)| Some((label, document.as_ref().ok()?.as_ref())))
+    .collect::<Option<Vec<_>>>()?;
+    let mut defaults =
+        match claude_settings_defaults_from_documents(&documents, ClaudeDefaultsView::Inventory) {
+            ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
+            ClaudeConfigDefaultsOutcome::Unreadable => return Some(Default::default()),
+        };
+    let auto_compact = AutoCompactRow {
+        window_tokens: defaults.auto_compact_tokens,
+        window_tokens_by_model: defaults
+            .auto_compact_tokens_by_model
+            .into_iter()
+            .filter(|(model, _)| is_safe_backend_text(model))
+            .collect(),
+        enabled: defaults.auto_compact_enabled,
+        source: defaults
+            .auto_compact_tokens
+            .and(defaults.selector_sources.remove("auto_compact_tokens")),
+    };
+    defaults
+        .reasoning_effort_by_model
+        .retain(|model, effort| is_safe_backend_text(model) && is_safe_backend_text(effort));
+    let runtime_defaults = RuntimeDefaultsRow {
+        model: defaults.model.filter(|text| is_safe_backend_text(text)),
+        reasoning_effort: defaults
+            .reasoning_effort
+            .filter(|text| is_safe_backend_text(text)),
+        reasoning_effort_by_model: defaults.reasoning_effort_by_model,
+        fast_mode_enabled: defaults.fast_mode_enabled,
+        idle_compaction_enabled: defaults.idle_compaction_enabled,
+        precompute_compaction_enabled: defaults.precompute_compaction_enabled,
+    };
+    Some((auto_compact, runtime_defaults))
 }
 
 /// Claude Code's project folder name for `project` (every character other

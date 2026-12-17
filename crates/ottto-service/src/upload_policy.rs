@@ -290,7 +290,7 @@ pub fn apply_upload_policy(
     snapshots: &mut [SnapshotItem],
     policy: SnapshotUploadPolicy,
 ) {
-    apply_upload_policy_with_scheduler_labels(source, snapshots, policy, false);
+    apply_upload_policy_with_scheduler_labels(source, snapshots, policy, false, false);
 }
 
 pub(crate) fn apply_upload_policy_with_scheduler_labels(
@@ -298,11 +298,13 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
     snapshots: &mut [SnapshotItem],
     policy: SnapshotUploadPolicy,
     receiver_supports: bool,
+    host_dispatch_supported: bool,
 ) {
     let scheduler_labels = policy.scheduler_labels(receiver_supports);
     let mut links_over_limit = 0_u64;
     for item in snapshots {
-        let mut fingerprint_needs_refresh = apply_released_rules(item, policy, scheduler_labels);
+        let mut fingerprint_needs_refresh =
+            apply_released_rules(item, policy, scheduler_labels, host_dispatch_supported);
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -342,7 +344,7 @@ pub(crate) fn apply_upload_policy_v1(
     policy: SnapshotUploadPolicy,
 ) {
     for item in snapshots {
-        if apply_released_rules(item, policy, false) {
+        if apply_released_rules(item, policy, false, false) {
             item.snapshot_fingerprint = snapshot_fingerprint(source, item);
         }
     }
@@ -352,8 +354,10 @@ fn apply_released_rules(
     item: &mut SnapshotItem,
     policy: SnapshotUploadPolicy,
     scheduler_labels: bool,
+    host_dispatch_supported: bool,
 ) -> bool {
-    let mut changed = false;
+    let mut changed = (!policy.session_attribution_enabled || !host_dispatch_supported)
+        && item.host_dispatch.take().is_some();
     if !policy.titles()
         && (item.session_display_name.is_some() || item.session_display_name_source.is_some())
     {
