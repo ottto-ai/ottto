@@ -751,11 +751,14 @@ impl HistoryPage {
     pub(super) fn indexed_twin_roots<'a>(
         &'a self,
         index: &'a ScanIndex,
-        member: &str,
-    ) -> impl Iterator<Item = Option<&'a Path>> {
+        path: &Path,
+    ) -> impl Iterator<Item = Option<&'a Path>> + Clone {
         self.twin_groups()
             .get()
-            .and_then(|groups| groups.get(member))
+            .and_then(|groups| {
+                let (_, member) = super::claude_index_path_family_member(path)?;
+                groups.get(&member)
+            })
             .into_iter()
             .flatten()
             .map(move |(key, _)| {

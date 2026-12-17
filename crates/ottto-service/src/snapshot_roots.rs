@@ -30,7 +30,7 @@ pub(crate) fn scan_roots(
 /// missing root for removed transcripts.
 pub(crate) fn registered_scan_roots(source: SnapshotSource, home: &Path) -> Result<Vec<PathBuf>> {
     let codex_homes = if source == SnapshotSource::Codex {
-        registered_codex_homes(home, &FileCodexAccountSlotSettingsStore::default())?
+        registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())?
             .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
@@ -40,13 +40,19 @@ pub(crate) fn registered_scan_roots(source: SnapshotSource, home: &Path) -> Resu
 
 /// Each accepted registration's slot home, resolved one by one so a caller
 /// can refuse on the first failure or skip it.
-fn registered_codex_homes<'a>(
-    home: &Path,
-    store: &'a FileCodexAccountSlotSettingsStore,
-) -> Result<impl Iterator<Item = Result<PathBuf>> + use<'a>> {
-    Ok(folders::codex(home, store)?
-        .skip(1)
-        .map(|entry| entry.map(|folder| folder.dir)))
+fn registered_codex_homes(
+    store: &FileCodexAccountSlotSettingsStore,
+) -> Result<impl Iterator<Item = Result<PathBuf>> + '_> {
+    Ok(store
+        .registered_bindings()
+        .context("read registered Codex transcript homes")?
+        .into_iter()
+        .filter(|binding| binding.accepted)
+        .map(|binding| {
+            store
+                .slot_home(&binding.slot_id)
+                .context("resolve registered Codex transcript home")
+        }))
 }
 
 fn folder_roots(source: SnapshotSource, dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
@@ -92,7 +98,7 @@ pub(crate) fn watcher_roots(
     home: &Path,
     prior: &[(SnapshotSource, PathBuf)],
 ) -> Result<Vec<(SnapshotSource, PathBuf)>> {
-    let read = registered_codex_homes(home, &FileCodexAccountSlotSettingsStore::default())
+    let read = registered_codex_homes(&FileCodexAccountSlotSettingsStore::default())
         .map(|homes| homes.filter_map(Result::ok).collect());
     watcher_roots_with(home, read, prior)
 }

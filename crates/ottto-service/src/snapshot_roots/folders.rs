@@ -60,9 +60,8 @@ pub(crate) fn claude(
     .collect())
 }
 
-/// Resolve lazily so aggregate collectors fail on the first unavailable
-/// home while the watcher and ordinary scans can skip it.
-pub(super) fn codex<'a>(
+/// Label capture and recheck share one registry read per call.
+fn codex<'a>(
     home: &Path,
     store: &'a FileCodexAccountSlotSettingsStore,
 ) -> Result<impl Iterator<Item = Result<Folder>> + use<'a>> {
@@ -296,10 +295,14 @@ mod tests {
 
             // On either page the other path is known only from the twin index.
             if tree == "projects" {
-                for (read, indexed) in [(&root, &other), (&other, &root)] {
+                for (read, indexed, stem) in [
+                    (&root, &other, "fork"),
+                    (&other, &root, "fork"),
+                    (&root, &other, "different-file-name"),
+                ] {
                     let mut next = registered(&slot);
                     crate::snapshots::sampled_scan::transition_fixture::observe_indexed_twin(
-                        &mut next, &item, read, indexed,
+                        &mut next, &item, read, indexed, stem,
                     );
                     assert_eq!(next.id(&item), None);
                 }

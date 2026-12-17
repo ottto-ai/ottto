@@ -17,20 +17,22 @@ pub(crate) fn observe_indexed_twin(
     item: &SnapshotItem,
     read: &std::path::Path,
     indexed: &std::path::Path,
+    stem: &str,
 ) {
     use super::super::*;
     let mut index = ScanIndex::default();
-    let name = &item.source_session_id;
-    let key = local_index_key(&indexed.join("project").join(format!("{name}.jsonl")));
+    let file = format!("{stem}.jsonl");
+    let key = local_index_key(&indexed.join("project").join(&file));
     index.files.insert(key, ScanIndexEntry::default());
     index.traversal = Some(ScanTraversalCheckpoint {
         scan_roots: vec![read.to_owned(), indexed.to_owned()],
         ..super::super::tests::traversal_checkpoint()
     });
-    let members = BTreeSet::from([name.clone()]);
+    let members = BTreeSet::from([stem.to_owned()]);
     let groups = claude_history_upgrade::claude_path_twin_groups(&index, &members);
     let history = HistoryPage::with_twin_groups(groups.into(), BTreeSet::new());
-    let twins = history.indexed_twin_roots(&index, name);
+    let path = read.join("project").join(file);
+    let twins = history.indexed_twin_roots(&index, &path);
     folders.observe(std::iter::once(Some(read)).chain(twins), item);
 }
 

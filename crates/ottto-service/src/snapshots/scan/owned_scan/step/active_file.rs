@@ -919,14 +919,18 @@ impl OwnedSourceScan {
             // to the same emitted session. Observe the whole group before
             // alias copies or the later family and path-twin selection.
             if parse_complete && self.folders.enabled() {
+                debug_assert!(
+                    self.source.claude_prepare().is_none()
+                        || self.history_upgrade.twin_groups().get().is_some()
+                );
+                let indexed = self
+                    .history_upgrade
+                    .indexed_twin_roots(&self.index, &candidate.path);
                 for item in &parsed {
                     let roots = std::iter::once(&candidate)
                         .chain(&aliases)
                         .map(|file| Some(file.scan_root.as_path()));
-                    let indexed = self
-                        .history_upgrade
-                        .indexed_twin_roots(&self.index, &item.source_session_id);
-                    self.folders.observe(roots.chain(indexed), item);
+                    self.folders.observe(roots.chain(indexed.clone()), item);
                 }
             }
             if parse_complete && !aliases.is_empty() {
