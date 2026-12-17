@@ -23,16 +23,16 @@ fn claude_page(c: &Corpus, scanner: &E2ScanFixture, prior: ScanIndex) -> Page {
 }
 
 fn claude_body(page: &Page) -> ReceiptBody {
-    let (body, batches) = claude_upload(page);
+    let (body, batches) = claude_upload(page, &mut e2_progress());
     assert_eq!(batches, 1);
     body
 }
 
 // The uploader can pack a copied family separately from its sibling.
 // Preserve the full sequence of envelopes within each stage.
-fn claude_upload(page: &Page) -> (ReceiptBody, usize) {
+fn claude_upload(page: &Page, progress: &mut SnapshotUploadProgress) -> (ReceiptBody, usize) {
     literal(page);
-    let (status, batches, order) = upload(&page.scan.snapshots, &mut e2_progress(), ack);
+    let (status, batches, order) = upload(&page.scan.snapshots, progress, ack);
     assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
     assert_eq!(order.iter().flatten().count(), page.scan.snapshots.len());
     let body = ReceiptBody::new(
@@ -443,7 +443,12 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
         // every nonempty upload in order, including any copy-only offer.
         let mut sibling_posts = 0;
         for visit in 1..=2 {
-            let mut page = with_scan_clock(now, || claude_page(&c, &owner, prior));
+            let (page, holds) = with_scan_clock(now, || {
+                let mut page = c.raw(&owner, prior, 100, true, &[]);
+                page.enrich(&c);
+                let holds = page.finish();
+                (page, holds)
+            });
             let independent = body(&page, ROOT);
             if let Some(item) = independent {
                 assert_eq!((item.request_count, item.input_tokens), (count, 11 * count));
@@ -456,12 +461,24 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
             );
             let sibling = independent.is_some();
             println!("{name} stage={stage} page={visit} copy={offered:?} sibling={sibling}");
+            let mut progress = e2_progress();
             if !page.scan.snapshots.is_empty() {
-                offers.push(claude_upload(&page).0);
-                accept_page(&mut page);
+                offers.push(claude_upload(&page, &mut progress).0);
                 accepted = offered.or(accepted);
             }
-            prior = disk.commit(&page.cache, source, &mut page.index);
+            // A sibling ACK must not advance a held copy's file offset.
+            // Select the committable index using the original hold set.
+            prior = with_scan_clock(now, || {
+                let mut settled =
+                    settle_completed_upload(page.index, &page.committed, &progress, &holds);
+                settle_index_after_upload(&mut settled.index, &page.committed, &progress);
+                accept_upload_context_acks_for_test(
+                    &mut settled.index,
+                    &page.scan.snapshots,
+                    &progress.fresh_context_body_acks,
+                );
+                disk.commit(&page.cache, source, &mut settled.index)
+            });
         }
         assert_eq!(sibling_posts, 1, "{name} {stage}");
         if stage == "union" {
