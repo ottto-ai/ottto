@@ -185,6 +185,18 @@ impl Work {
 
 impl Runner {
     pub(super) fn new(human: bool) -> Result<Self, Failure> {
+        #[cfg(test)]
+        if let Some(home) = std::env::var_os(tests::flow::HOME) {
+            let home = PathBuf::from(home);
+            return Ok(Self {
+                path: format!("{}:{SYSTEM}", home.display()),
+                user: LaunchUser {
+                    home,
+                    name: "fixture".into(),
+                },
+                human,
+            });
+        }
         let user = launch_user().ok_or_else(missing)?;
         let mut candidates: Vec<PathBuf> = [
             "/opt/homebrew/bin",
@@ -253,7 +265,11 @@ impl Runner {
         choices: &mut Vec<String>,
     ) -> Result<String, Failure> {
         let _signals = Signals::install()?;
-        self.script(work, SCRIPT, args, deadline, choices)
+        #[cfg(not(test))]
+        let script = SCRIPT;
+        #[cfg(test)]
+        let script = tests::flow::STUB;
+        self.script(work, script, args, deadline, choices)
     }
 
     fn script(

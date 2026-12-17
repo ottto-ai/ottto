@@ -93,8 +93,10 @@ Only use the undo command printed by a settled cancel reply. It repeats
 the check before removing anything. A restart may print a separate cancel
 command for the previous attempt. If undo cannot verify ownership, follow
 the manual removal instructions in `reason` only after verifying the resources.
+If a network error interrupted undo, you can try undo again.
 
-Allow more than 300 seconds if you set `--timeout`. To replace an existing
+Set `--timeout` to at least 600 seconds for setup. A resume that only waits
+for approval or saving can use a shorter timeout. To replace an existing
 connection, use `--reconnect`. After setup runs, compare `monitoring.requested`
 with `monitoring.granted` in the JSON result to see which grants the script
 made. A later status read does not repeat the script result. If the saved

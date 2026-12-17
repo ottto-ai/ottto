@@ -1,3 +1,5 @@
+pub(super) mod flow;
+
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 

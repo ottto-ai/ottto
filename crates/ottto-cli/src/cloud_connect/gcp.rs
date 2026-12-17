@@ -225,6 +225,18 @@ fn check_setup(
     Ok(())
 }
 
+// Allow time for discovery and signed ensure before reserving the apply budget.
+fn check_setup_timeout(seconds: u64) -> Result<(), Failure> {
+    if seconds < 600 {
+        return Err(Failure::new(
+            "vertex_timeout_too_short",
+            "Vertex setup needs at least 600 seconds. Increase --timeout or omit it to use the default.",
+            "fix_flags",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn connect(
     invocation: &Invocation,
     args: &mut CloudConnectFlags,
@@ -234,12 +246,8 @@ pub(super) fn connect(
     // Even a failed preflight must preserve a targeted resume.
     result.request_id = args.request_id.clone();
     result.attempt_id = args.attempt.clone();
-    if Duration::from_secs(args.timeout) <= APPLY_BUDGET {
-        return Err(Failure::new(
-            "vertex_timeout_too_short",
-            "Vertex setup needs more than 300 seconds. Increase --timeout or omit it to use the default.",
-            "fix_flags",
-        ));
+    if args.attempt.is_none() {
+        check_setup_timeout(args.timeout)?;
     }
     progress(invocation, "checking_ottto", json!({}));
     let features = status(invocation, deadline, result)?;
@@ -281,6 +289,7 @@ pub(super) fn connect(
         {
             return poll(invocation, deadline, result, current, id, &expect);
         }
+        check_setup_timeout(args.timeout)?;
     }
 
     let (target, account) = discover(&runner, args, deadline, result)?;

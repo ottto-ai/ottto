@@ -1,0 +1,229 @@
+//! Run the command handler in isolation with a scripted service and Google tools.
+use super::*;
+use crate::cloud_connect::{run, tests::cloud_invocation};
+use crate::OutputMode;
+use clap::Parser;
+use ottto_protocol::{LocalControlResponse, GCP_SCRIPT_PIN};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::os::unix::net::{UnixListener, UnixStream};
+
+pub(in crate::cloud_connect::gcp::runner) const HOME: &str = "OTTTO_VERTEX_FIXTURE_HOME";
+const CASE: &str = "OTTTO_VERTEX_FLOW_CASE";
+const ID: &str = "44444444-4444-4444-8444-444444444444";
+const CODE: &str = "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz";
+const TABLE: &str = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
+const WARNING: &str = "Older access remains. Keep the new provider.";
+
+pub(in crate::cloud_connect::gcp::runner) const STUB: &[u8] = br#"set -eu
+case "$2" in
+  --plan-only)
+    echo discover >> "$HOME/events"
+    echo '{"gcloud_account":"test@example.com","target":{"project_id":"my-test","location":"EU","billing_export_table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC"}}'
+    ;;
+  --undo)
+    echo undo >> "$HOME/events"
+    echo 'Remove by hand after verifying the resources belong to this setup.
+  Delete only the verified view.
+Stopped: Could not verify ownership.' >&2
+    exit 6
+    ;;
+  *)
+    echo apply >> "$HOME/events"
+    echo '{"project_id":"my-test","project_number":"123","pool_id":"ottto-abcdefgh","provider_id":"ottto-aws-abcdefgh","billing_export_table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC","location":"EU","script_version":"v4","billing_view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_requested":[],"metrics_effective":[]}' > result.json
+    ;;
+esac
+"#;
+
+fn serve(listener: UnixListener, home: PathBuf, case: String) {
+    let mut events = OpenOptions::new()
+        .append(true)
+        .open(home.join("events"))
+        .unwrap();
+    let mut ensured = false;
+    for stream in listener.incoming() {
+        let mut stream = stream.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        if bytes.is_empty() {
+            break;
+        }
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        let name = request["command"].as_str().unwrap();
+        writeln!(events, "{name}").unwrap();
+        let payload = match name {
+            "cloud_status" => {
+                let kinds = if ensured && case != "old" {
+                    vec!["gcp_billing_export"]
+                } else {
+                    vec![]
+                };
+                json!({"signer":"available","agent_connect":{"enabled":true,"keys":{"device":true},
+                    "approval_methods":["mac"]},"approval_kinds":kinds})
+            }
+            "cloud_connect_ensure" => {
+                ensured = true;
+                json!({"source":"vertex","attempt_id":ID,"state":"cli_pending","input_revision":1,
+                    "approval_methods":["mac"],"plan":[],"gcp":{"setup_code":CODE,
+                    "script":{"version":GCP_SCRIPT_PIN.0,"sha256":GCP_SCRIPT_PIN.1}}})
+            }
+            "cloud_connect_status" => json!({"source":"vertex","attempt_id":ID,
+                "state":if case=="poll" {"cli_approval"} else {"cli_pending"},"input_revision":1}),
+            "cloud_connect_submit" | "cloud_connect_poll" => json!({"source":"vertex",
+                "attempt_id":ID,"state":"saved","older_access_instructions":WARNING}),
+            "cloud_connect_cancel" => json!({"source":"vertex","state":"cancelled","attempt_id":ID,
+                "ended_attempt_cleanup":{"attempt_id":ID,"setup_code":CODE,"table":TABLE,
+                    "location":"EU","view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_projects":[]}}),
+            _ => panic!("unexpected command {name}"),
+        };
+        let reply = LocalControlResponse {
+            request_id: request["request_id"].as_str().unwrap().into(),
+            ok: true,
+            payload: Some(payload),
+            error: None,
+        };
+        stream
+            .write_all(&serde_json::to_vec(&reply).unwrap())
+            .unwrap();
+    }
+}
+
+fn invoke(case: &str) {
+    let home = PathBuf::from(std::env::var_os(HOME).unwrap());
+    let mut invocation = cloud_invocation(home.join("socket"));
+    let mut args = vec!["ottto", "cloud"];
+    if case == "undo" {
+        args.extend(["cancel", "--attempt", ID, "--undo"]);
+    } else {
+        let timeout = match case {
+            "short" | "pending" => "301",
+            "poll" => "30",
+            _ => "600",
+        };
+        args.extend(["connect", "--source", "vertex", "--timeout", timeout]);
+        if matches!(case, "poll" | "pending") {
+            args.extend([
+                "--attempt",
+                ID,
+                "--request-id",
+                "retry",
+                "--setup-code",
+                CODE,
+                "--location",
+                "EU",
+                "--table",
+                TABLE,
+            ]);
+        }
+        if case == "apply" {
+            invocation.output_mode = OutputMode::Human;
+        }
+    }
+    let crate::Command::Cloud(cloud) = crate::Cli::try_parse_from(args).unwrap().command else {
+        panic!()
+    };
+    let exit = run(invocation, cloud.command);
+    assert_eq!(exit == 0, matches!(case, "apply" | "poll"));
+}
+
+fn exercise(case: &str, expected: &[&str]) -> String {
+    let home = Work::new().unwrap();
+    for tool in ["gcloud", "jq"] {
+        let mut file = home.file(tool).unwrap();
+        file.write_all(b"#!/bin/sh\necho test@example.com\n")
+            .unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    drop(home.file("events").unwrap());
+    let path = home.0.join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    let dir = home.0.clone();
+    let name = case.to_owned();
+    let server = std::thread::spawn(move || serve(listener, dir, name));
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(HOME, &home.0)
+        .env(CASE, case)
+        .output()
+        .unwrap();
+    drop(UnixStream::connect(path).unwrap());
+    server.join().unwrap();
+    assert!(output.status.success(), "{case}: {output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    let events = fs::read_to_string(home.0.join("events")).unwrap();
+    assert_eq!(
+        events.lines().collect::<Vec<_>>(),
+        expected,
+        "{case}: {stdout}"
+    );
+    stdout
+}
+
+fn payload(output: &str) -> Value {
+    serde_json::Deserializer::from_str(&output[output.find('{').unwrap()..])
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap()
+}
+
+/// [regress] Exercise the actual connect and cancel arms, including human and
+/// JSON rendering. The script and socket append to one ordered event log.
+#[test]
+fn vertex_command_flow() {
+    if let Ok(case) = std::env::var(CASE) {
+        invoke(&case);
+        return;
+    }
+    let short = payload(&exercise("short", &[]));
+    assert_eq!(short["next_action"], "fix_flags");
+    let pending = payload(&exercise(
+        "pending",
+        &["cloud_status", "cloud_connect_status"],
+    ));
+    assert_eq!(pending["next_action"], "fix_flags");
+    let poll = payload(&exercise(
+        "poll",
+        &["cloud_status", "cloud_connect_status", "cloud_connect_poll"],
+    ));
+    assert_eq!(poll["status"], "saved");
+
+    let old = payload(&exercise(
+        "old",
+        &[
+            "cloud_status",
+            "discover",
+            "cloud_connect_ensure",
+            "cloud_status",
+        ],
+    ));
+    assert_eq!(old["next_action"], "set_up_on_mac");
+    let human = exercise(
+        "apply",
+        &[
+            "cloud_status",
+            "discover",
+            "cloud_connect_ensure",
+            "cloud_status",
+            "cloud_connect_status",
+            "apply",
+            "cloud_connect_submit",
+        ],
+    );
+    assert!(human.lines().any(|line| line == WARNING), "{human}");
+
+    let undo = payload(&exercise("undo", &["cloud_connect_cancel", "undo"]));
+    assert_eq!(undo["code"], "gcp_setup_refused");
+    assert!(undo["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Delete only the verified view."));
+    assert_eq!(undo["next_action"], "none");
+    assert!(undo["cleanup"].is_null() && undo["resume"].is_null());
+}

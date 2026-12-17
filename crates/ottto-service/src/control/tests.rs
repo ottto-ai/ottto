@@ -4448,7 +4448,7 @@ fn verify_of_ended_setup_run_lets_sign_in_reconnect_the_connected_mac() {
 
 /// A connected Mac with a device credential and a setup run bound to
 /// `api_base_url`, inside hermetic support/secret directories.
-fn connected_binding_fixture(
+pub(super) fn connected_binding_fixture(
     name: &str,
     api_base_url: String,
 ) -> (PathBuf, Vec<EnvVarGuard>, LocalDaemon, LocalDeviceBinding) {
@@ -16013,7 +16013,7 @@ fn http_request_body(request: &str) -> &str {
 
 /// Loopback backend answering each request in order with `(status, body)`;
 /// joining it returns the raw requests.
-fn scripted_json_backend(
+pub(super) fn scripted_json_backend(
     answers: Vec<(u16, &'static str)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted backend");

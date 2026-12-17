@@ -576,6 +576,10 @@ impl SetupRunServer<'_> {
                         }
                         return Ok(value);
                     }
+                    Some(SignOutcome::AppUnavailable) if matches!(expect, Expect::Gcp { .. }) => {
+                        // A slow app launch must not poison retries of this approval.
+                        sign_queue().cancel(&request);
+                    }
                     Some(SignOutcome::BiometricUnavailable | SignOutcome::AppUnavailable) => {}
                     Some(SignOutcome::Superseded | SignOutcome::Expired) => return Ok(attempt),
                     None => {

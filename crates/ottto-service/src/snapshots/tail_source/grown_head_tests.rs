@@ -278,8 +278,9 @@ fn claude_layout() -> String {
         .replace("I codex_sidecar_binding: Option<String>;", "")
         .replace("I counted_requests: Option<CountedRequests>;", "")
         .replace("I request_index: Option<NonZeroU64>;", "")
-        // Stored in the opening-settings fact (v2), never in a head.
+        // Stored in the opening-settings fact (v2, v3), never in a head.
         .replace("I mcp_schemas: Option<u64>;", "")
+        .replace("I start_media_blocks: u64;", "")
         // Stored in the Codex prelude fact (v2), never in a head.
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
@@ -305,6 +306,7 @@ fn codex_layout() -> String {
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
+        .replace("I start_media_blocks: u64;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
 }
@@ -384,6 +386,7 @@ fn pi_layout() -> String {
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
+        .replace("I start_media_blocks: u64;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
 }

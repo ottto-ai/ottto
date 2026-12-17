@@ -56,16 +56,18 @@ fn claude_mcp_image_session_start() {
         money_oracle::assert_equivalent(&cold, &ram);
         money_oracle::assert_equivalent(&cold, &disk);
 
+        // The image no longer hides request 1: its split is sent with the count.
         let start = body.items[0].session_start.as_deref().unwrap();
-        assert!(start.start_parts_method.is_none());
-        assert!(start.start_chars_mcp_schemas.is_none());
-        assert!(start.start_chars_tools.is_none());
+        assert!(start.start_parts_method.is_some());
+        assert!(start.start_chars_mcp_schemas.is_some());
+        assert!(start.start_chars_tools.is_some());
+        assert_eq!(start.start_prompt_media_blocks, Some(1));
         let wire = serde_json::to_value(start).unwrap();
         let rows = wire["start_mcp_servers"].as_array().unwrap();
         let row = |name: &str| rows.iter().find(|row| row["server"] == name).unwrap();
         assert_eq!(row("search")["full_count"], 1);
         assert!(row("search")["full_chars"].as_u64().unwrap() > 0);
-        assert!(row("search").get("instructions_chars").is_none());
+        assert_eq!(row("search")["instructions_chars"], 0);
         assert_eq!(row("docs")["full_count"], 1);
         assert_eq!(row("docs")["deferred_count"], 1);
         assert!(row("docs")["instructions_chars"].as_u64().unwrap() > 0);

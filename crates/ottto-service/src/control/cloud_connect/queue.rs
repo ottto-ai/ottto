@@ -353,6 +353,7 @@ pub(super) fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod vertex;
     use super::{
         unix_now, QueueState, SignKind, SignQueue, APPROVAL_TAKE_TIMEOUT, HELLO_FRESH_FOR,
         MIN_WAKE_INTERVAL,
