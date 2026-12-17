@@ -127,6 +127,49 @@ fn quiet_selected_restart_is_unchanged_and_matches_full() {
     assert_eq!(parser.reader.consumed_bytes(), 0);
 }
 
+/// [money] A retained Fable response and the next response split at 200K
+/// after restart. The stored response contributes without reading its bytes.
+#[test]
+fn fable_context_buckets_survive_restart_and_growth() {
+    use std::io::Write as _;
+
+    let mut route = route();
+    let mut transcript = lines(2);
+    for line in &mut transcript[1..=2] {
+        let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+        event["message"]["model"] = "claude-fable-5-2".into();
+        event["message"]["usage"]["cache_read_input_tokens"] = 199_990.into();
+        *line = event.to_string();
+    }
+    // The first response has 10 uncached tokens, the second has 11.
+    let (path, key) = super::super::tests::committed_lines(&mut route, "a.jsonl", &transcript[..2]);
+    let sealed = len(&path);
+    route.index = ScanIndex::load(&route.path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{}", transcript[2]).unwrap();
+    let (_, warm, mode, bytes) = stored(&route, &path, &key);
+    assert!(matches!(mode, ReadMode::Tail));
+    assert_eq!(bytes, len(&path) - sealed);
+    money_oracle::assert_equivalent(&full(&route, &path), &warm);
+    let body = warm.snapshots.values().next().unwrap();
+    let rows = body["usage_buckets"][0]["model_usage"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (bucket, input) in [("short", 10), ("long", 11)] {
+        let row = rows
+            .iter()
+            .find(|row| row["selector_context"]["context_bucket"] == bucket)
+            .unwrap();
+        assert_eq!(row["model"], "claude-fable-5-2");
+        assert_eq!(row["request_count"], 1);
+        assert_eq!(row["input_tokens"], input);
+        assert_eq!(row["cache_read_tokens"], 199_990);
+        assert_eq!(row["output_tokens"], 5);
+    }
+}
+
 /// [money] Crash at the existing stage/commit boundary discards only the
 /// uncommitted successor. Replay starts at the previous seal and counts once.
 #[test]

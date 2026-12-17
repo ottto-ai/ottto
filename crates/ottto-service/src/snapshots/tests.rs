@@ -16076,13 +16076,8 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         Some("long")
     );
 
-    for (prompt, bucket) in [(0, "short"), (200_000, "short"), (200_001, "long")] {
-        assert_eq!(
-            provider_context_bucket("claude-fable-5-2", prompt),
-            Some(bucket),
-            "claude-fable-5-2 {prompt}"
-        );
-    }
+    let fable = "claude-fable-5-2";
+    assert_eq!(provider_context_bucket(fable, 0), Some("short"));
 
     // The bounded revisit still selects by rollout modification time.
     let from = CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS;
