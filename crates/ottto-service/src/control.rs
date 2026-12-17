@@ -202,6 +202,7 @@ mod policy;
 mod protocol;
 mod setup;
 mod status;
+mod transcript_folders;
 pub(crate) use accounts::claude::approved_managed_claude_relay_endpoint;
 use accounts::claude::approved_managed_claude_relay_env;
 pub(crate) use accounts::claude::check_claude_account;
@@ -1258,6 +1259,15 @@ fn handle_command_with_work(
                     .or_state_poisoned()?
                     .status(&launch_id, true),
             )
+        }
+        cmd @ (LocalControlCommand::TranscriptFoldersList { .. }
+        | LocalControlCommand::TranscriptFolderAdd { .. }
+        | LocalControlCommand::TranscriptFolderRemove { .. }) => {
+            require_authorized_local_client(daemon, &authorization)?;
+            if authorization != RequestAuthorization::TrustedCompanionApp {
+                return Err(LocalApiError::LocalClientNotTrusted);
+            }
+            transcript_folders::run(cmd).map_err(LocalApiError::TranscriptFolder)
         }
         LocalControlCommand::SessionLaunchRecentFolders {
             schema_version,

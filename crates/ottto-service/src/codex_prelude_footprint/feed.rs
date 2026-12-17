@@ -21,6 +21,7 @@ const OBSERVER_BYTES: usize =
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StartStatus {
     Ready,
+    Confirmed([u8; 39]),
     SharedRoot,
     Capped,
 }
@@ -193,10 +194,32 @@ impl CodexPreludeFeed {
             }
             snapshot.push((root.clone(), resolved));
         }
+        let mut ids = Vec::new();
+        if let Ok(registry) =
+            crate::snapshot_roots::confirmed::Registry::load(&ottto_core::default_support_dir())
+        {
+            for row in registry
+                .rows
+                .into_iter()
+                .filter(|r| r.active && r.source.slot() == SnapshotSource::Codex.slot())
+            {
+                for (n, (root, resolved)) in snapshot.iter().enumerate() {
+                    if root == resolved && root.parent() == Some(row.path.as_path()) {
+                        if let Ok(id) = row.id.as_bytes().try_into() {
+                            ids.push((n, id));
+                        }
+                    }
+                }
+            }
+        }
+        if bytes.saturating_add(ids.capacity() * size_of::<(usize, [u8; 39])>()) > ROOT_BYTES {
+            ids = Vec::new()
+        }
         let roots = snapshot.into();
         Box::new(Observer {
             feed: Arc::clone(self),
             roots,
+            ids,
             active: None,
         })
     }
@@ -262,6 +285,7 @@ impl HeapLayoutBound for CodexPreludeFeed {
     }
 }
 struct Observer {
+    ids: Vec<(usize, [u8; 39])>,
     feed: Arc<CodexPreludeFeed>,
     roots: Arc<[(PathBuf, PathBuf)]>,
     active: Option<(PathBuf, Observation)>,
@@ -281,7 +305,10 @@ impl Observer {
         {
             StartStatus::SharedRoot
         } else {
-            StartStatus::Ready
+            self.ids
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map_or(StartStatus::Ready, |(_, id)| StartStatus::Confirmed(*id))
         };
         Some((home, status))
     }
@@ -309,6 +336,13 @@ impl LineObserver for Observer {
             f.root_missing += 1;
             f.put(file, PathBuf::new(), State::Unseen);
             return Want::Skip;
+        };
+        let status = match &old {
+            Some(State::Pending(o)) if o.status != status => StartStatus::SharedRoot.max(o.status),
+            Some(State::Done(_, prior, _)) if *prior != status => {
+                StartStatus::SharedRoot.max(*prior)
+            }
+            _ => status,
         };
         match &mut old {
             Some(State::Pending(o)) => o.status = o.status.max(status),

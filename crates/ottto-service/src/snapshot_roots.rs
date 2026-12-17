@@ -1,4 +1,5 @@
 //! Transcript roots are registration metadata, never account evidence.
+pub(crate) mod confirmed;
 pub(crate) mod folders;
 use crate::snapshots::SnapshotSource;
 use anyhow::{Context, Result};

@@ -124,6 +124,7 @@ impl Harness {
             })).collect::<Vec<_>>()})))
         };
         let io = Io {
+            current: &|| true,
             roots: &roots,
             fetch_hint: &fetch_hint,
             post: &post,

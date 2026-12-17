@@ -767,6 +767,7 @@ impl std::fmt::Display for Outcome {
 
 /// The tick's network and file-system edges, injected so tests drive them.
 pub(crate) struct Io<'a> {
+    pub(crate) current: &'a dyn Fn() -> bool,
     /// The source's transcript roots (`registered_scan_roots`).
     pub(crate) roots: &'a dyn Fn() -> Result<Vec<PathBuf>>,
     /// A fresh activity hint and the instant its fetch began.
@@ -911,7 +912,16 @@ pub(crate) fn run_tick(
     hint: &ActivityHintResponse,
     issued_at: SystemTime,
 ) -> (Outcome, Option<ActivityHintResponse>) {
-    let roots = || crate::snapshot_roots::registered_scan_roots(seen.source, home);
+    let Ok(scope) =
+        crate::snapshot_roots::confirmed::Scope::capture(seen.support_dir, home, seen.source)
+    else {
+        return (Outcome::status("stopped"), None);
+    };
+    let roots = || {
+        let mut roots = crate::snapshot_roots::registered_scan_roots(seen.source, home)?;
+        scope.append(&mut roots);
+        Ok(roots)
+    };
     let rechecked = std::cell::RefCell::new(None);
     let fetch_hint = || {
         let issued_at = SystemTime::now();
@@ -929,6 +939,7 @@ pub(crate) fn run_tick(
         })
     };
     let io = Io {
+        current: &|| scope.current(),
         roots: &roots,
         fetch_hint: &fetch_hint,
         post: &post,
@@ -978,6 +989,9 @@ pub(crate) fn tick(
                     !list_window(&roots, &window, &mut candidates, &mut outcome);
                 // The window is claimed before any opening is read: what a
                 // failed listing or a crash misses is lost, never read twice.
+                if !(io.current)() {
+                    return Outcome::status("stopped");
+                }
                 let claimed = with_owner(&permit.key, |owner| {
                     if !permit.valid_in(owner) {
                         return false;
@@ -1010,6 +1024,9 @@ pub(crate) fn tick(
                 &mut outcome,
             );
         }
+    }
+    if !(io.current)() {
+        return Outcome::status("stopped");
     }
     let merged = with_owner(&permit.key, |owner| {
         if !permit.valid_in(owner) {
@@ -1303,6 +1320,10 @@ fn send(seen: &Seen<'_>, io: &Io<'_>, permit: &Permit, path: &Path, outcome: &mu
             }
             if !local_open(seen.support_dir, seen.source, seen.device) {
                 with_owner(&permit.key, Owner::stop);
+                outcome.status = "stopped";
+                return;
+            }
+            if !(io.current)() {
                 outcome.status = "stopped";
                 return;
             }

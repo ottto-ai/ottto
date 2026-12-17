@@ -10,10 +10,11 @@ pub(crate) enum Kind {
     Default,
     OtttoSlot,
     CustomEnv,
+    Confirmed,
 }
 
 pub(crate) struct Folder {
-    source: SnapshotSource,
+    pub(super) source: SnapshotSource,
     pub(crate) dir: PathBuf,
     pub(crate) kind: Kind,
     pub(crate) id: String,
@@ -26,12 +27,15 @@ pub(crate) fn valid_id(source: SnapshotSource, id: &str) -> bool {
         SnapshotSource::Pi => return false,
     };
     id == "default"
-        || id.strip_prefix(prefix).is_some_and(|hex| {
-            hex.len() == 32
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+        || id
+            .strip_prefix(prefix)
+            .or_else(|| id.strip_prefix("folder_"))
+            .is_some_and(|hex| {
+                hex.len() == 32
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
 }
 
 pub(crate) fn claude(
@@ -143,11 +147,14 @@ impl std::fmt::Debug for Page {
 
 impl Page {
     pub(crate) fn capture(source: SnapshotSource, home: &Path, roots: &[PathBuf]) -> Result<Self> {
-        let folders = match source {
+        let mut folders = match source {
             SnapshotSource::ClaudeCode => claude(home, &Default::default())?,
             SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
             SnapshotSource::Pi => return Ok(Self::default()),
         };
+        folders.extend(
+            confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source)?.folders(),
+        );
         Self::bind(folders, roots)
     }
 

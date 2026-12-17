@@ -15,7 +15,7 @@
 //! lifecycle generation ([`LIFECYCLE`]).
 
 mod scan;
-pub(crate) use scan::checked_home_label;
+pub(crate) use scan::{checked_home_label, open_regular, volume_is_local};
 mod scheduled_tasks;
 #[cfg(test)]
 mod tests;
@@ -324,6 +324,13 @@ fn pass_steps(
     if let Some(status) = refused {
         return Outcome::status(status);
     }
+    let roster = memory_on.then(|| {
+        crate::snapshot_roots::confirmed::Scope::capture(
+            pass.support_dir,
+            pass.home,
+            SnapshotSource::ClaudeCode,
+        )
+    });
     *tasks = Some(if tasks_on {
         scheduled_tasks::run(
             pass,
@@ -340,6 +347,16 @@ fn pass_steps(
     if !memory_on {
         return Outcome::status("contract_off");
     }
+    let Some(Ok(roster)) = roster else {
+        return Outcome::status("registry_unavailable");
+    };
+    if !roster.current()
+        || roster.incomplete()
+        || (!pass.hint.agent_memory_inventory_folders && roster.folders().next().is_some())
+    {
+        return Outcome::status("registry_unavailable");
+    }
+    let stopped = || stopped().or_else(|| (!roster.current()).then_some("stopped"));
     if tasks_on {
         let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
             if let Some(status) = stopped() {
@@ -355,10 +372,20 @@ fn pass_steps(
     let Some(salt) = salt else {
         return Outcome::status("salt_unavailable");
     };
-    let Ok(specs) = roots() else {
+    let Ok(mut specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
+    specs.extend(roster.folders().map(|f| RootSpec {
+        root_id: f.id,
+        kind: RootKind::CustomEnv,
+        dir: f.dir,
+        config_in_home: false,
+    }));
+    let count = specs.len();
     let specs = within_receiver_bounds(specs);
+    if (count != specs.len() && roster.folders().next().is_some()) || !roster.current() {
+        return Outcome::status("registry_unavailable");
+    }
     // A folder the registry no longer lists (forgotten while its prune could
     // not be written, or before a stop) leaves the record now, whatever the
     // upload's outcome.
@@ -619,7 +646,7 @@ fn within_receiver_bounds(specs: Vec<RootSpec>) -> Vec<RootSpec> {
 /// `<real folder>/.claude.json` for a custom folder, `~/.claude.json` for
 /// the default one. None for a skipped folder.
 fn owner_config(spec: &RootSpec, root: &scan::ScannedRoot, home: &Path) -> Option<PathBuf> {
-    if root.skipped.is_some() {
+    if spec.root_id.starts_with("folder_") || root.skipped.is_some() {
         return None;
     }
     let base = if spec.config_in_home {

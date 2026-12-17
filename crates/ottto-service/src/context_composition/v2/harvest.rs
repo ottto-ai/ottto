@@ -54,9 +54,7 @@ use super::scope::{
     save_scope, scope_file_stem, scope_files, scope_path, set_aside, shard_id, update_members,
     verify_commit, GitScopeResolver, Scope, ScopeInfo, ScopeResolver,
 };
-use super::upload::{
-    upload_scope, UploadOutcome, UploadReceipt, UploadResult, UploadTarget, Uploader,
-};
+use super::upload::{UploadOutcome, UploadReceipt, UploadResult, UploadTarget, Uploader};
 use super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, MIN_UPTIME, PARSER_VERSION,
     REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
@@ -554,6 +552,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         &machine_id,
     );
     let mut run = Run {
+        roster: None,
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
             &start_destination,
@@ -576,7 +575,12 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
             continue;
         }
-        let roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
+        let Ok(roster) =
+            crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, snapshot_source)
+        else {
+            continue;
+        };
+        let mut roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
             Ok(roots) => roots,
             Err(error) => {
                 // A partial root list would start missing transcripts over.
@@ -588,6 +592,8 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 continue;
             }
         };
+        roster.append(&mut roots);
+        run.roster = Some(roster);
         // The shared context-harvest activity gate (org opt-out, labels).
         let relay_token = client
             .issue_relay_token(&device, &device_secret, snapshot_source)
@@ -926,6 +932,7 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // -------------------------------------------------------------------------
 
 pub(super) struct Run<'a> {
+    pub(super) roster: Option<crate::snapshot_roots::confirmed::Scope>,
     pub(super) state_dir: PathBuf,
     pub(super) now: OffsetDateTime,
     pub(super) deadline: Instant,
@@ -1103,6 +1110,7 @@ fn stored_keys_by_copy_key(index: &Index) -> BTreeMap<String, String> {
 /// Stream directory entries. Unchanged files update their pin in place;
 /// only files needing work retain a path/metadata row after the visit.
 fn walk(
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
     source: Source,
     roots: &[PathBuf],
     index: &mut Index,
@@ -1182,6 +1190,7 @@ fn walk(
             // still contains the committed prefix (checked below).
             if (pin.dev, pin.ino) != identity
                 && pin.path != path.to_string_lossy()
+                && roster.is_none_or(|r| r.admits_pin(Path::new(&pin.path)))
                 && Path::new(&pin.path).is_file()
             {
                 let larger = metadata.len() > pin.size
@@ -1435,7 +1444,14 @@ fn run_source_inner(
     index.last_scan_started = Some(now_secs);
 
     // Discovery: pick one copy per key and decide what needs reading.
-    let (found, archived, seen) = walk(source, roots, &mut index, today, &mut stats);
+    let (found, archived, seen) = walk(
+        run.roster.as_ref(),
+        source,
+        roots,
+        &mut index,
+        today,
+        &mut stats,
+    );
     stats.files_checked = seen.len() as u64 + stats.duplicates;
     let mut work: Vec<Work> = Vec::new();
     let mut present: BTreeMap<String, Found> = BTreeMap::new();
@@ -1776,7 +1792,12 @@ fn run_source_inner(
             pin.failures = 0;
             if let Some(file) = present.get(key) {
                 work.push(Work::new(key.clone(), file.clone(), Mode::RestartAtEnd));
-            } else if let Ok(metadata) = fs::metadata(&pin.path) {
+            } else if run
+                .roster
+                .as_ref()
+                .is_none_or(|r| r.admits_pin(Path::new(&pin.path)))
+                && let Ok(metadata) = fs::metadata(&pin.path)
+            {
                 work.push(Work::new(
                     key.clone(),
                     Found::new(PathBuf::from(&pin.path), &metadata),
@@ -1870,7 +1891,15 @@ fn run_source_inner(
             continue;
         };
         if let Some(target) = target.as_mut() {
-            let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
+            let result = super::upload::upload_checked(
+                &run.state_dir,
+                source,
+                &scope,
+                target,
+                run.now,
+                window,
+                run.roster.as_ref(),
+            );
             count_upload(source, result, &mut stats);
             uploaded.insert(scope_id);
         }
@@ -2325,6 +2354,10 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
+    if run.roster.as_ref().is_some_and(|r| !r.current()) {
+        stats.cut = true;
+        return None;
+    }
     match save_scope(&path, source, &scope) {
         Ok(bytes) => {
             stats.state_bytes += bytes;
@@ -2742,6 +2775,9 @@ fn upload_other_scopes(
         if !due {
             continue;
         }
+        if run.roster.as_ref().is_some_and(|r| !r.current()) {
+            break;
+        }
         let path = scope_path(&run.state_dir, source, scope_id);
         // An upload is built from the totals, whose hash `load_scope`
         // checks; shards are checked when a read first loads them.
@@ -2755,7 +2791,15 @@ fn upload_other_scopes(
             }
         };
         scope.agg.prune(window);
-        let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
+        let result = super::upload::upload_checked(
+            &run.state_dir,
+            source,
+            &scope,
+            target,
+            run.now,
+            window,
+            run.roster.as_ref(),
+        );
         count_upload(source, result, stats);
     }
 }
