@@ -184,25 +184,26 @@ fn validate(row: &Row, legacy: &[PathBuf], rows: &[Row]) -> Checked<Vec<(PathBuf
         match directory(&root) {
             Ok(identity) => trees.push((root, identity)),
             Err("missing")
-                if fs::symlink_metadata(&root).is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
-            {
-                ()
-            }
+                if fs::symlink_metadata(&root).is_err_and(|e| e.kind() == ErrorKind::NotFound) => {}
             Err(reason) => return Err(reason),
         }
     }
     if trees.is_empty() {
         return Err(INVALID);
     }
-    let others = rows
+    let others = rows.iter().filter(|r| r.active && r.id != row.id);
+    for (other, source, stored) in legacy
         .iter()
-        .filter(|r| r.active && r.id != row.id)
-        .map(|r| &r.path);
-    for other in legacy.iter().chain(others) {
+        .map(|p| (p, row.source, None))
+        .chain(others.map(|r| (&r.path, r.source, Some((r.device, r.inode)))))
+    {
         if path == other {
             return Err("already_covered");
         }
-        for p in std::iter::once(other.clone()).chain(folder_roots(row.source, other)) {
+        if stored == Some(id) {
+            return Err(SHARED);
+        }
+        for p in std::iter::once(other.clone()).chain(folder_roots(source, other)) {
             if path.starts_with(&p) || p.starts_with(path) {
                 return Err(SHARED);
             }
@@ -219,6 +220,9 @@ fn validate(row: &Row, legacy: &[PathBuf], rows: &[Row]) -> Checked<Vec<(PathBuf
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
+                // An inaccessible registration cannot contribute a tree.
+                // Its saved home identity and containment still apply.
+                Err(_) if stored.is_some() && rows.iter().any(|r| r.id == row.id) => (),
                 Err(_) => return Err(SHARED),
             }
         }
@@ -233,10 +237,7 @@ fn validate(row: &Row, legacy: &[PathBuf], rows: &[Row]) -> Checked<Vec<(PathBuf
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
                 Ok(Some(f))
                     if volume_is_local(&f)
-                        && f.metadata().is_ok_and(|m| owned(&m) && m.nlink() == 1) =>
-                {
-                    ()
-                }
+                        && f.metadata().is_ok_and(|m| owned(&m) && m.nlink() == 1) => {}
                 _ => return Err(LINK),
             }
         }
@@ -321,6 +322,13 @@ impl Scope {
                 dir: e.row.path.clone(),
                 id: e.row.id.clone(),
             })
+    }
+    pub(crate) fn registration(&self, root: &Path) -> Option<[u8; 39]> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.trees.iter().any(|(tree, _)| tree == root))?;
+        entry.row.id.as_bytes().try_into().ok()
     }
     pub(crate) fn append(&self, roots: &mut Vec<PathBuf>) {
         for (root, _) in self.entries.iter().flat_map(|e| &e.trees) {

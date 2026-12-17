@@ -1715,11 +1715,8 @@ pub(super) fn prepare_continuation_source(
         inputs.cache_observations_enabled,
     );
     let mut roots = crate::snapshot_roots::scan_roots(source, home, &inputs.codex_scan_homes)?;
-    index.admit_folders(
-        source,
-        &crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?,
-        &mut roots,
-    );
+    let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
+    index.admit_folders(source, &scope, &mut roots);
     // Reuse the ordinary page's namespace and durable pass, including GC/breaker state.
     let sampled_scope = cycle_sampled_scope(
         &inputs.account_witness,
@@ -1741,7 +1738,12 @@ pub(super) fn prepare_continuation_source(
     .with_launch_events(home)
     .with_codex_versions(inputs.codex_versions.clone());
     let scan = if inputs.activity_hint.context_footprint_harvest_enabled {
-        scan.with_line_observer("codex_prelude", inputs.codex_preludes.observer(&roots))
+        scan.with_line_observer(
+            "codex_prelude",
+            inputs
+                .codex_preludes
+                .observer_for_folders(&roots, Some(&scope)),
+        )
     } else {
         scan
     };

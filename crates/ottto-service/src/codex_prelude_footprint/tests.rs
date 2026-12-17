@@ -441,7 +441,7 @@ fn skill_line_o200k_counts_survive_feed_and_wire() {
     });
     observer.end(&view, &DeliveryEnd::Incomplete);
 
-    let (_, prelude, selected_home, _, _, exact) =
+    let (_, prelude, selected_home, _, _, exact, _) =
         feed.snapshot(SystemTime::now()).0.pop().unwrap();
     assert_eq!(selected_home, codex_home);
     let build = |skill_tokens: Option<&SkillTokenCounts>| {
@@ -1025,7 +1025,7 @@ fn root_snapshot_registration_filter_and_ties_precede_winner_selection() {
     let all = feed.snapshot(SystemTime::now()).0;
     let expected = all
         .iter()
-        .filter(|(_, _, h, _, _, _)| h != &process)
+        .filter(|(_, _, h, _, _, _, _)| h != &process)
         .min_by_key(|r| r.0)
         .unwrap()
         .2

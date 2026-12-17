@@ -98,7 +98,7 @@ pub(crate) fn decide_page_copies_planned(
         .map(|(session, _)| session.to_owned())
         .collect::<BTreeSet<_>>();
     for at in 0..items.len() {
-        if index.admission.held(&items[at].source_session_id) {
+        if index.admission.has_exclusions() && content_held.contains(&items[at].source_session_id) {
             continue;
         }
         let page_twin = uncopied.contains(&items[at].source_session_id);

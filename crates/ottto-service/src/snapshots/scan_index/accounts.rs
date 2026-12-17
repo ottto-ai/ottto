@@ -490,11 +490,13 @@ impl ScanIndex {
         else {
             return;
         };
+        if self.parked(old) {
+            return;
+        }
         self.withheld_memo.reset_absence(old);
         let opened =
             sources::claude::context_file_birth::ClaudeOpenedBirth::from_metadata(metadata);
-        if self.parked(old)
-            || walk.observed_index_keys.contains(old)
+        if walk.observed_index_keys.contains(old)
             || self.decode_holds_file(old)
             || self.decode_holds_file(&key)
             || !self

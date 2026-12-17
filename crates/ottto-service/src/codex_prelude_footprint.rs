@@ -1503,7 +1503,7 @@ fn select_registered(
     folders: &[crate::snapshot_roots::folders::Folder],
 ) -> Vec<Candidate> {
     let (mut starts, mut scopes) = feed.snapshot(SystemTime::now());
-    starts.retain(|(_, p, home, _, _, _)| {
+    starts.retain(|(_, p, home, _, _, _, _)| {
         p.is_owned_fresh_start() && roots.iter().any(|r| r.parent() == Some(home.as_path()))
     });
     let rank = |s: &feed::Start| {
@@ -1514,7 +1514,7 @@ fn select_registered(
     let mut seen_cwds = BTreeSet::new();
     let mut seen_scopes = BTreeSet::new();
     let mut chosen = Vec::new();
-    for (_, prelude, codex_home, status, mtime, skill_tokens) in starts {
+    for (_, prelude, codex_home, status, mtime, skill_tokens, registration) in starts {
         if Instant::now() >= deadline || chosen.len() >= MAX_WORKSPACES_PER_CYCLE {
             break;
         }
@@ -1548,13 +1548,9 @@ fn select_registered(
             let current = folders.iter().find(|f| {
                 f.dir == codex_home && f.kind == crate::snapshot_roots::folders::Kind::Confirmed
             });
-            let ambiguous = match status {
-                feed::StartStatus::Confirmed(id) => {
-                    current.is_none_or(|f| f.id.as_bytes() != id.as_slice())
-                }
-                feed::StartStatus::Ready => current.is_some(),
-                _ => true,
-            };
+            let ambiguous = status != feed::StartStatus::Ready
+                || current.map(|f| f.id.as_bytes())
+                    != registration.as_ref().map(<[u8; 39]>::as_slice);
             chosen.push((prelude, workspace, codex_home, skill_tokens, ambiguous));
         }
     }
@@ -1583,7 +1579,10 @@ pub(crate) fn upload_if_changed(
         started_at,
     )
 }
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the upload inputs together with the pass that guards both cache and network writes"
+)]
 pub(crate) fn upload_checked(
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
     client: &SnapshotApiClient,

@@ -55,6 +55,9 @@ impl Admission {
             &roots[..self.legacy]
         }
     }
+    pub(in crate::snapshots) fn has_exclusions(&self) -> bool {
+        !self.stopped.is_empty() || !self.unavailable.is_empty()
+    }
     pub(in crate::snapshots) fn held(&self, session: &str) -> bool {
         self.members.contains(session)
             || (!self.slots.is_empty() && self.slots.contains(&SlotRows::session_slot(session)))
@@ -89,67 +92,87 @@ impl ScanIndex {
             return;
         }
         admission.admitted.clone_from(roots);
-        if source.claude_prepare().is_some()
-            && (!admission.stopped.is_empty() || !admission.unavailable.is_empty())
-        {
+        if source.claude_prepare().is_some() && admission.has_exclusions() {
             // A member is a root or a particular subagent, not the entire family.
             let mut witnesses = BTreeSet::<&String>::new();
             let mut rejoined = BTreeSet::new();
             let mut stopped = BTreeSet::new();
-            let mut live = std::collections::BTreeMap::new();
-            for key in self
-                .files
-                .keys()
-                .map(String::as_str)
-                .chain(self.decode_held_file_keys())
-                .chain(self.file_snapshot_fingerprints.keys().map(String::as_str))
-                .chain(
-                    self.claude_request_census
-                        .records()
-                        .map(|(key, _)| key.as_str()),
-                )
-            {
+            let keys = || {
+                self.files
+                    .keys()
+                    .map(String::as_str)
+                    .chain(self.decode_held_file_keys())
+                    .chain(self.file_snapshot_fingerprints.keys().map(String::as_str))
+                    .chain(
+                        self.claude_request_census
+                            .records()
+                            .map(|(key, _)| key.as_str()),
+                    )
+            };
+            let mut overlaps = BTreeSet::new();
+            for key in keys() {
                 let path = Path::new(key);
                 if admission.excluded(path) {
-                    stopped.insert(location_key(key));
+                    if !stopped.insert(location_key(key)) {
+                        continue;
+                    }
                     if let Some((_, member)) = claude_index_path_family_member(path) {
                         admission.members.insert(member);
                     }
                     if let Some(set) = self.file_snapshot_fingerprints.get(key) {
                         witnesses.extend(set.iter());
                     }
-                } else {
-                    live.insert(location_key(key), key);
-                    if admission.protects(path) {
-                        if let Some((_, member)) = claude_index_path_family_member(path) {
-                            if self
-                                .claude_money_birth_store
-                                .observations(&member)
-                                .nth(1)
-                                .is_some()
-                            {
-                                rejoined.insert(member);
-                            }
-                        }
+                    if let Some(record) = self.claude_request_census.get(key) {
+                        overlaps.extend(record.request_hashes().iter().copied());
                     }
+                } else if admission.protects(path)
+                    && let Some((_, member)) = claude_index_path_family_member(path)
+                    && self
+                        .claude_money_birth_store
+                        .observations(&member)
+                        .nth(1)
+                        .is_some()
+                {
+                    rejoined.insert(member);
                 }
             }
             // A stored contribution can bind a session whose filename differs.
+            // Keep only intersecting hashes. A resolved owner in another session
+            // can advance without rereading its unavailable copy.
+            let mut dependent = BTreeSet::new();
+            let mut owned = BTreeSet::new();
             for (slot, proof) in &self.upload_context_proof.request_contributions {
                 if proof.rows.iter().any(|(loc, _)| stopped.contains(loc)) {
                     admission.slots.insert(slot.clone());
-                    for (loc, _) in &proof.rows {
-                        if let Some(key) = live.get(loc) {
-                            admission.linked.insert((*key).to_owned());
-                        }
+                    dependent.extend(proof.rows.iter().map(|(loc, _)| *loc));
+                } else if !overlaps.is_empty() {
+                    for (loc, hashes) in &proof.rows {
+                        owned.extend(
+                            hashes
+                                .iter()
+                                .filter(|hash| overlaps.contains(*hash))
+                                .map(|&hash| (*loc, hash)),
+                        );
                     }
                 }
             }
-            for &key in live.values() {
-                if self
-                    .file_snapshot_fingerprints
-                    .get(key)
-                    .is_some_and(|set| set.iter().any(|fp| witnesses.contains(fp)))
+            for key in keys() {
+                if admission.excluded(Path::new(key)) {
+                    continue;
+                }
+                let location = location_key(key);
+                let unresolved = !overlaps.is_empty()
+                    && self.claude_request_census.get(key).is_some_and(|r| {
+                        r.request_hashes().iter().any(|hash| {
+                            overlaps.contains(hash) && !owned.contains(&(location, *hash))
+                        })
+                    });
+                if dependent.contains(&location)
+                    || unresolved
+                    || self
+                        .file_snapshot_fingerprints
+                        .get(key)
+                        .is_some_and(|set| set.iter().any(|fp| witnesses.contains(fp)))
                 {
                     admission.linked.insert(key.to_owned());
                 }
@@ -174,9 +197,10 @@ impl ScanIndex {
                     admission.members.insert(member);
                 }
             }
-            for &key in live.values() {
-                if claude_index_path_family_member(Path::new(key))
-                    .is_some_and(|(_, member)| admission.held(&member))
+            for key in keys() {
+                if !admission.excluded(Path::new(key))
+                    && claude_index_path_family_member(Path::new(key))
+                        .is_some_and(|(_, member)| admission.held(&member))
                 {
                     admission.linked.insert(key.to_owned());
                 }

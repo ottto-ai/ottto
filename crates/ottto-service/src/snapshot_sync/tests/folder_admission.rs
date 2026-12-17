@@ -151,6 +151,15 @@ fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody, admi
     assert_eq!(both, original, "{name}: sibling or envelope changed");
     save_inputs(c);
     assert_eq!(admitted.cross_build(), control.cross_build());
+    // Bind the expected addition to the control's exact item and receipt
+    // position. The comparison uses the same raw segments, including numbers.
+    let path = match control.source {
+        SnapshotSource::ClaudeCode => json!([0, 0, "snapshots", 1]),
+        SnapshotSource::Codex => json!([0, "snapshots", 1]),
+        SnapshotSource::Pi => unreachable!(),
+    };
+    let digest = Sha256::digest(canonical(&json!({"path":path,"value":added})));
+    println!("FOLDER_CONTROL {name} sha256={digest:x}");
     receipt(name, &[admitted]);
     let control_name = format!("{name}_control");
     save_inputs_as(c, Path::new(&control_name));
@@ -506,6 +515,21 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
             if (1..=3).contains(&step) {
                 for path in &copies {
                     let key = path.to_str().unwrap();
+                    assert!(page.index.parked(key));
+                    let before = page.committed.file_snapshot_fingerprints.get(key);
+                    assert_eq!(page.index.file_snapshot_fingerprints.get(key), before);
+                    for (slot, proof) in &page.committed.upload_context_proof.request_contributions
+                    {
+                        if before.is_some_and(|set| set.contains(&proof.fingerprint)) {
+                            assert_eq!(
+                                page.index
+                                    .upload_context_proof
+                                    .request_contributions
+                                    .get(slot),
+                                Some(proof)
+                            );
+                        }
+                    }
                     assert_eq!(
                         serde_json::to_value(&page.index.files[key]).unwrap(),
                         serde_json::to_value(&page.committed.files[key]).unwrap()

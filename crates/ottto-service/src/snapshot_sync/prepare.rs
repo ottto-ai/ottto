@@ -1243,7 +1243,12 @@ pub(super) fn prepare_sync_source_inner(
     crate::snapshot_watcher::defer_listing(source, watcher_hints.list_all);
     scan.rehome_withheld_baseline(&mut committed_index)?;
     let scan = if activity_hint.context_footprint_harvest_enabled {
-        scan.attach_prepare_observer(&daemon.footprint_cwds, &daemon.codex_preludes, &roots)
+        scan.attach_prepare_observer(
+            &daemon.footprint_cwds,
+            &daemon.codex_preludes,
+            &roots,
+            &scope,
+        )
     } else {
         scan
     };

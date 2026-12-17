@@ -61,8 +61,12 @@ impl Codex {
         _cwds: &Arc<CwdProjection>,
         preludes: &Arc<CodexPreludeFeed>,
         roots: &[PathBuf],
+        scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
-        scan.with_line_observer("codex_prelude", preludes.observer(roots))
+        scan.with_line_observer(
+            "codex_prelude",
+            preludes.observer_for_folders(roots, Some(scope)),
+        )
     }
 }
 
