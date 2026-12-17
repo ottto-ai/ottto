@@ -1,5 +1,6 @@
 mod job_template;
 mod source_registration;
+mod title_sources;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }
@@ -5271,51 +5272,6 @@ fn codex_title_source_precedence() {
 }
 
 #[test]
-fn codex_imported_generated_names_and_helper_prompts_are_not_explicit_renames() {
-    for (record, title, source) in [
-        // Importing a generated title produces the same event as a manual rename.
-        (
-            json!({"type":"event_msg","payload":{
-                "type":"thread_name_updated",
-                "thread_id":"019e253c-1111-7000-9000-aaaaaaaaaaaa",
-                "thread_name":"Summarize garden notes"
-            }}),
-            "Summarize garden notes",
-            "transcript_title",
-        ),
-        (
-            json!({"type":"thread_name_updated","name":"Review garden plans"}),
-            "Review garden plans",
-            "transcript_title",
-        ),
-        (
-            json!({"thread_name_updated":{"payload":{"name":"Legacy name"}}}),
-            "Legacy name",
-            "transcript_title",
-        ),
-        (
-            json!({"type":"event_msg","payload":{"type":"user_message","message":"Helper paper-crane"}}),
-            "Helper paper-crane",
-            "first_prompt",
-        ),
-    ] {
-        let transcript = format!(
-            "{}\n{record}\n{}\n",
-            json!({"timestamp":"2026-05-14T10:00:00Z","type":"session_meta","payload":{"id":"019e253c-1111-7000-9000-aaaaaaaaaaaa"}}),
-            json!({"timestamp":"2026-05-14T10:03:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":4},"model":"gpt-5.5"}}}),
-        );
-        let item = parse_one_codex_jsonl(
-            "codex-name-fallback",
-            &transcript,
-            "2026-05-14T10:04:00Z",
-            "fp".into(),
-        );
-        assert_eq!(item.session_display_name.as_deref(), Some(title));
-        assert_eq!(item.session_display_name_source.as_deref(), Some(source));
-    }
-}
-
-#[test]
 fn malformed_codex_session_index_discards_partial_titles_without_blocking_usage() {
     let codex_dir = temp_dir("codex-session-index-partial");
     let sessions_dir = codex_dir.join("sessions");
@@ -9794,18 +9750,9 @@ fn claude_subagent_title_precedence() {
                 item.session_display_name.as_deref(),
                 Some("Parent orchestrator session")
             );
-            if let Some(title) = title {
-                assert_eq!(item.session_display_name.as_deref(), Some(title));
-                assert_eq!(
-                    item.session_display_name_source.as_deref(),
-                    Some("agent_label")
-                );
-            } else {
-                assert_eq!(item.session_display_name.as_deref(), Some("Child name"));
-                assert_eq!(
-                    item.session_display_name_source.as_deref(),
-                    Some("custom_title")
-                );
+            match title {
+                Some(label) => title_sources::assert_title(&item, label, "agent_label"),
+                None => title_sources::assert_title(&item, "Child name", "custom_title"),
             }
         }
         let _ = fs::remove_dir_all(root);
@@ -12523,76 +12470,9 @@ fn claude_desktop_user_title_overrides_summary() {
     .next()
     .expect("snapshot");
 
-    assert_eq!(
-        item.session_display_name.as_deref(),
-        Some("My renamed session")
-    );
-    assert_eq!(
-        item.session_display_name_source.as_deref(),
-        Some("desktop_title")
-    );
+    title_sources::assert_title(&item, "My renamed session", "desktop_title");
 
     let _ = fs::remove_dir_all(home);
-}
-
-#[test]
-fn claude_custom_title_field_without_a_rename_keeps_transcript_source() {
-    let item = parse_one_claude_jsonl(
-        "claude-title-field",
-        concat!(
-            "{\"type\":\"user\",\"sessionId\":\"s-4\",\"customTitle\":\"Paper crane\"}\n",
-            "{\"timestamp\":\"2026-07-10T10:01:00Z\",\"sessionId\":\"s-4\",\"message\":{\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n",
-        ),
-        "2026-07-10T10:04:00Z",
-    );
-    assert_eq!(item.session_display_name.as_deref(), Some("Paper crane"));
-    assert_eq!(
-        item.session_display_name_source.as_deref(),
-        Some("transcript_title")
-    );
-}
-
-fn claude_custom_title_with_desktop_name(title_source: &str) -> serde_json::Value {
-    let desktop = json!({"cliSessionId":"s-3","title":"Desktop name","titleSource":title_source});
-    let (home, path, projects) = claude_desktop_fixture(
-        "claude-explicit-rename",
-        "s-3",
-        &desktop.to_string(),
-        concat!(
-            "{\"type\":\"custom-title\",\"sessionId\":\"s-3\",\"customTitle\":\"Original name\"}\n",
-            "{\"type\":\"custom-title\",\"sessionId\":\"s-3\",\"customTitle\":\"Paper crane\"}\n",
-            "{\"type\":\"ai-title\",\"sessionId\":\"s-3\",\"aiTitle\":\"Generated name\"}\n",
-            "{\"type\":\"summary\",\"sessionId\":\"s-3\",\"summary\":\"Summary name\"}\n",
-            "{\"type\":\"custom-title\",\"sessionId\":\"s-3\",\"customTitle\":\"Untitled\"}\n",
-            "{\"timestamp\":\"2026-07-10T10:01:00Z\",\"sessionId\":\"s-3\",\"message\":{\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n",
-        ),
-    );
-    let metadata = ClaudeTitleMetadata::load_from_roots(&[projects]);
-    let item = parse_claude_code_jsonl_file_with_title_metadata(
-        &path,
-        "2026-07-10T10:04:00Z",
-        "fp".into(),
-        &metadata,
-    )
-    .unwrap()
-    .remove(0);
-    assert_eq!((item.input_tokens, item.output_tokens), (5, 2));
-    fs::remove_dir_all(home).unwrap();
-    serde_json::to_value(&item).unwrap()
-}
-
-#[test]
-fn claude_user_desktop_rename_overrides_custom_title() {
-    let wire = claude_custom_title_with_desktop_name("user");
-    assert_eq!(wire["session_display_name"], "Desktop name");
-    assert_eq!(wire["session_display_name_source"], "desktop_title");
-}
-
-#[test]
-fn claude_latest_valid_custom_title_beats_generated_and_automatic_desktop_names() {
-    let wire = claude_custom_title_with_desktop_name("auto");
-    assert_eq!(wire["session_display_name"], "Paper crane");
-    assert_eq!(wire["session_display_name_source"], "custom_title");
 }
 
 /// Build a fake home with one Claude transcript and one desktop-store
@@ -14999,11 +14879,7 @@ fn claude_custom_title_keeps_dated_word_slugs() {
         .expect("parse synthetic custom-title fixture");
     fs::remove_file(path).expect("remove synthetic custom-title fixture");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].session_display_name.as_deref(), Some(title));
-    assert_eq!(
-        items[0].session_display_name_source.as_deref(),
-        Some("custom_title")
-    );
+    title_sources::assert_title(&items[0], title, "custom_title");
     let title = "codex-completeness-owner-oct18";
     let source = "first_prompt";
     assert_eq!(normalize_display_title(title.to_string(), source), None);
