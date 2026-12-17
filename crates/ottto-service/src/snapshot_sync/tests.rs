@@ -1,3 +1,5 @@
+mod session_counts;
+mod session_counts_wire;
 mod stored_proof;
 
 include!("tests/part_01.rs");
