@@ -302,36 +302,38 @@ class LayoutTests(unittest.TestCase):
             'isolation: snapshots/sources/codex.rs: names sources::pi on line(s) 5',
         ])
 
-    def test_source_gates_count_one_per_comparison_or_pattern(self):
+    def test_source_gates_count_each_comparison_or_matches_call_once_per_enum(self):
         base = self.commit()
         path = f'{SRC}/snapshots/wire/frame.rs'
         self.write({path: CLEAN[path] + '''fn check() {
     if source != *&crate::snapshots::SnapshotSource::Codex {}
     if SourceKind::Pi == *kind {}
     if matches!(
-        source, SnapshotSource::ClaudeCode | SnapshotSource::Pi
+        (source, kind), (SnapshotSource::ClaudeCode | SnapshotSource::Pi, SourceKind::Pi)
     ) {}
-    if let Some(&SourceKind::Codex | &SourceKind::Pi) = kind {}
-    while let SnapshotSource::Codex = next() {}
-    let Some(SourceKind::ClaudeCode) = get() else { return };
 }
 '''})
         status, found, out = self.findings('--enforce', 'source-gates')
         self.assertEqual((status, found), (0, []), out)
-        self.assertIn('source gates SnapshotSource 3, SourceKind 3', out)
+        self.assertIn('source gates SnapshotSource 2, SourceKind 2', out)
         status, found, out = self.findings('--enforce', 'source-gates', '--base', base)
         self.assertEqual(status, 1, out)
-        self.assertIn('source-gates: snapshots/wire/frame.rs: SnapshotSource gates rose from 0 to 3 '
-                      'on line(s) 3, 5, 9', found)
+        self.assertIn('source-gates: snapshots/wire/frame.rs: SnapshotSource gates rose from 0 to 2 '
+                      'on line(s) 3, 5', found)
 
     def test_source_gate_counts_by_expression_and_attribute(self):
         gate = 'fn check() -> bool { s == SnapshotSource::Pi }'
         for snippet, count in (
-            ('fn f() { if ready && let SnapshotSource::Pi = s {} }', 1),
-            ('fn f() { while let Some(s) = next() && let SnapshotSource::Pi = s {} }', 1),
-            ('fn f() { let (SnapshotSource::Codex | SnapshotSource::ClaudeCode | SnapshotSource::Pi) '
-             '= if ready { s } else { t }; }', 0),
+            ('fn f() { if let SnapshotSource::Pi = s {} }', 0),
+            ('fn f() { while let SnapshotSource::Codex = next() {} }', 0),
+            ('fn f() { let SnapshotSource::Pi = s else { return }; }', 0),
+            ('fn f() { if ready && let SnapshotSource::Pi = s {} }', 0),
+            ('fn f() { while let Some(s) = next() && let SnapshotSource::Pi = s {} }', 0),
+            ('fn f() { if let Some(x) = a && x == SnapshotSource::Pi {} }', 1),
             ('fn f() { matches!((s == SnapshotSource::Pi, s), (true, SnapshotSource::Codex)) }', 2),
+            ('fn f() { matches!(classify(matches!(source, SnapshotSource::Pi)), Reply::Ready(_)) }', 1),
+            ('fn f() { matches!(reply, Reply::Ready(_) if source == SnapshotSource::Pi) }', 1),
+            ('fn f() { matches!(s, SnapshotSource::Codex | SnapshotSource::Pi) }', 1),
             ('fn f() { s == &mut SnapshotSource::Pi }', 1),
             ('macro_rules! tokens { (SnapshotSource::Pi = =) => {}; }', 0),
             ('macro_rules! tokens { (! /* gap */ = SnapshotSource::Pi) => {}; }', 0),
