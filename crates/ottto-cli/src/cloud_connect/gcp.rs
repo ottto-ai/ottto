@@ -7,12 +7,14 @@ use super::{
 };
 use crate::{sanitize_for_terminal, CloudConnectFlags};
 use ottto_protocol::{
-    cloud_uuid, gcp_export_table, CloudConnectEnsure, CloudConnectSubmit, Expect, GcpTarget,
-    GCP_SCRIPT_PIN,
+    cloud_uuid, gcp_export_table, CloudConnectEnsure, CloudConnectSubmit, Expect, GcpSetupResult,
+    GcpTarget, GCP_SCRIPT_PIN,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+
+const APPLY_BUDGET: Duration = Duration::from_secs(300);
 
 fn internal(_: std::io::Error) -> Failure {
     Failure::new(
@@ -50,13 +52,21 @@ fn status(
     Ok(status)
 }
 
+fn require_mac(features: &Value) -> Result<(), Failure> {
+    if !features["approval_methods"]
+        .as_array()
+        .is_some_and(|methods| methods.iter().any(|m| m == "mac"))
+    {
+        return Err(app_required());
+    }
+    Ok(())
+}
+
 fn capable(status: &Value) -> Result<(), Failure> {
+    require_mac(&status["agent_connect"])?;
     if !status["approval_kinds"]
         .as_array()
         .is_some_and(|kinds| kinds.iter().any(|k| k == "gcp_billing_export"))
-        || !status["agent_connect"]["approval_methods"]
-            .as_array()
-            .is_some_and(|m| m.iter().any(|v| v == "mac"))
     {
         return Err(app_required());
     }
@@ -190,6 +200,31 @@ fn terminal(value: &Value) -> bool {
             && matches!(string(value, "next_action"), Some("restart" | "use_web")))
 }
 
+fn already_connected() -> Failure {
+    Failure::new(
+        "reconnect_required",
+        "Vertex AI is already connected. Use --reconnect to replace the connection.",
+        "fix_flags",
+    )
+}
+
+fn check_setup(
+    output: &GcpSetupResult,
+    expect: &Expect,
+    result: &mut ResultState,
+) -> Result<(), Failure> {
+    if !output.check(expect) {
+        return Err(Failure::new(
+            "target_mismatch",
+            "The setup result does not match the Google Cloud target.",
+            "restart",
+        ));
+    }
+    result.monitoring =
+        Some(json!({"requested":output.metrics_requested,"granted":output.metrics_effective}));
+    Ok(())
+}
+
 pub(super) fn connect(
     invocation: &Invocation,
     args: &mut CloudConnectFlags,
@@ -199,11 +234,19 @@ pub(super) fn connect(
     // Even a failed preflight must preserve a targeted resume.
     result.request_id = args.request_id.clone();
     result.attempt_id = args.attempt.clone();
+    if Duration::from_secs(args.timeout) <= APPLY_BUDGET {
+        return Err(Failure::new(
+            "vertex_timeout_too_short",
+            "Vertex setup needs more than 300 seconds. Increase --timeout or omit it to use the default.",
+            "fix_flags",
+        ));
+    }
     progress(invocation, "checking_ottto", json!({}));
     let features = status(invocation, deadline, result)?;
     let human = invocation.output_mode == OutputMode::Human;
     let runner = Runner::new(human)?;
-    capable(&features)?;
+    // The signed ensure wakes the app. Check its live hello only before apply.
+    require_mac(&features["agent_connect"])?;
     let request_id = match &args.request_id {
         Some(id) => id.clone(),
         None => new_request_id()?,
@@ -258,9 +301,9 @@ pub(super) fn connect(
             timeout_ms,
         }
     })?;
-    result.state = string(&attempt, "state").map(str::to_owned);
+    result.record_state(&attempt);
     result.web_url = web_url(&attempt).or(result.web_url.take());
-    result.predecessor_cleanup = cleanup(&attempt, Reply::Ensure);
+    result.predecessor_cleanup = cleanup(&attempt, Reply::Ensure, invocation.output_mode);
     match string(&attempt, "state") {
         Some("web_open") => {
             return Err(Failure::new(
@@ -271,11 +314,7 @@ pub(super) fn connect(
         }
         Some("connected") => {
             result.target = None;
-            return Err(Failure::new(
-                "reconnect_required",
-                "Vertex AI is already connected.",
-                "fix_flags",
-            ));
+            return Err(already_connected());
         }
         _ => {}
     }
@@ -291,7 +330,7 @@ pub(super) fn connect(
         return Ok(());
     }
     if terminal(&attempt) {
-        result.cleanup = cleanup(&attempt, Reply::Read);
+        result.cleanup = cleanup(&attempt, Reply::Read, invocation.output_mode);
         return Err(Failure::new(
             string(&attempt, "code").unwrap_or("attempt_changed"),
             string(&attempt, "message").unwrap_or("This setup ended."),
@@ -318,12 +357,7 @@ pub(super) fn connect(
         string(&attempt, "state"),
         Some("cli_pending" | "cli_failed")
     ) {
-        if !attempt["approval_methods"]
-            .as_array()
-            .is_some_and(|m| m.iter().any(|v| v == "mac"))
-        {
-            return Err(app_required());
-        }
+        require_mac(&attempt)?;
         let revision = attempt["input_revision"]
             .as_u64()
             .filter(|n| *n <= i32::MAX as u64)
@@ -365,7 +399,7 @@ pub(super) fn connect(
             drop(lock);
             return poll(invocation, deadline, result, current, &id, &expect);
         }
-        if remaining(deadline)? < Duration::from_secs(300) {
+        if remaining(deadline)? < APPLY_BUDGET {
             return Err(timed_out());
         }
         let work = Work::new()?;
@@ -383,13 +417,7 @@ pub(super) fn connect(
         progress(invocation, "setup_running", json!({"attempt_id":id}));
         runner.run(&work, &argv, deadline, &mut result.choices)?;
         let output = work.result()?;
-        if !output.check(&expect) {
-            return Err(Failure::new(
-                "target_mismatch",
-                "The setup result does not match the Google Cloud target.",
-                "restart",
-            ));
-        }
+        check_setup(&output, &expect, result)?;
         let body = CloudConnectSubmit::Gcp {
             input_revision: revision,
             request_id: new_request_id()?,
@@ -436,7 +464,7 @@ fn settled(value: &Value, id: &str) -> Option<Cleanup> {
     (data.attempt_id == id && target.view(&data.setup_code)? == data.view).then_some(data)
 }
 
-pub(super) fn cleanup(value: &Value, reply: Reply) -> Option<Value> {
+pub(super) fn cleanup(value: &Value, reply: Reply, mode: OutputMode) -> Option<Value> {
     let id = if reply == Reply::Ensure {
         string(value, "predecessor_attempt_id").filter(|id| value["attempt_id"] != *id)?
     } else {
@@ -445,17 +473,24 @@ pub(super) fn cleanup(value: &Value, reply: Reply) -> Option<Value> {
     if !cloud_uuid(id) {
         return None;
     }
+    let mut argv: Vec<String> = ["ottto", "cloud", "cancel", "--attempt", id]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     match reply {
         Reply::Settled => {
             let data = settled(value, id)?;
-            Some(
-                json!({"verified":true,"view":data.view,"argv":["ottto","cloud","cancel","--attempt",id,"--undo","--json"]}),
-            )
+            argv.push("--undo".into());
+            super::add_output_flags(&mut argv, mode);
+            Some(json!({"verified":true,"view":data.view,"argv":argv}))
         }
         Reply::Read if !terminal(value) => None,
-        _ => Some(
-            json!({"verified":false,"message":"Confirm this setup ended without saving before removing Google Cloud access.","settle_argv":["ottto","cloud","cancel","--attempt",id,"--json"]}),
-        ),
+        _ => {
+            super::add_output_flags(&mut argv, mode);
+            Some(
+                json!({"verified":false,"message":"Confirm this setup ended without saving before removing Google Cloud access.","settle_argv":argv}),
+            )
+        }
     }
 }
 
@@ -533,7 +568,8 @@ mod tests {
         features["agent_connect"]["approval_methods"] = json!(["mac"]);
         assert!(capable(&features).is_ok());
         features["approval_kinds"] = json!([]);
-        assert!(capable(&features).is_err());
+        assert!(require_mac(&features["agent_connect"]).is_ok());
+        assert_eq!(capable(&features).unwrap_err().next_action, "set_up_on_mac");
 
         let target = GcpTarget {
             export_table: "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC".into(),
@@ -587,16 +623,102 @@ mod tests {
         );
     }
 
+    /// [regress] Neither an impossible budget nor a required replacement can
+    /// be resolved by repeating the same invocation.
+    #[test]
+    fn flag_corrections_have_no_resume() {
+        let cli = crate::Cli::try_parse_from([
+            "ottto",
+            "cloud",
+            "connect",
+            "--source",
+            "vertex",
+            "--timeout",
+            "300",
+        ])
+        .unwrap();
+        let crate::Command::Cloud(cloud) = cli.command else {
+            panic!()
+        };
+        let crate::CloudCommand::Connect(mut args) = cloud.command else {
+            panic!()
+        };
+        let mut result = ResultState::default();
+        let invocation = super::super::tests::cloud_invocation("unused".into());
+        let mut error = connect(
+            &invocation,
+            &mut args.0,
+            Instant::now() + APPLY_BUDGET,
+            &mut result,
+        )
+        .unwrap_err();
+        assert_eq!(error.next_action, "fix_flags");
+        assert!(error.message.contains("--timeout"));
+        assert!(super::super::resume_after(&args, OutputMode::Json, &mut error, &result).is_none());
+
+        args.0.timeout = 1200;
+        result.request_id = Some("retry".into());
+        let mut error = already_connected();
+        assert!(error.message.contains("--reconnect"));
+        assert!(super::super::resume_after(&args, OutputMode::Json, &mut error, &result).is_none());
+    }
+
+    /// [regress] The final saved reply keeps both the server warning and the
+    /// checked local grants, even when one project was skipped.
+    #[test]
+    fn saved_replacement_with_partial_monitoring() {
+        let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
+        let expect = Expect::Gcp {
+            target: GcpTarget {
+                export_table: table.into(),
+                location: "EU".into(),
+                metrics_projects: vec!["my-test".into(), "second".into()],
+            },
+            setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
+        };
+        let output = serde_json::from_value(json!({
+            "project_id":"my-test","project_number":"123","pool_id":"ottto-abcdefgh",
+            "provider_id":"ottto-aws-abcdefgh","billing_export_table":table,
+            "location":"EU","script_version":"v4",
+            "billing_view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh",
+            "metrics_requested":["my-test","second"],"metrics_effective":["second"]
+        }))
+        .unwrap();
+        let mut result = ResultState {
+            source: "vertex",
+            ..ResultState::default()
+        };
+        check_setup(&output, &expect, &mut result).unwrap();
+        let warning = "Remove older access. Keep the new provider.";
+        let saved = json!({"state":"saved","source":"vertex","older_access_instructions":warning});
+        let invocation = super::super::tests::cloud_invocation("unused".into());
+        poll(
+            &invocation,
+            Instant::now(),
+            &mut result,
+            saved,
+            "attempt",
+            &expect,
+        )
+        .unwrap();
+        let payload = result.payload(OutputMode::Json, None, None, None, None);
+        assert_eq!(payload["older_access_instructions"], warning);
+        assert_eq!(
+            payload["monitoring"],
+            json!({"requested":["my-test","second"],"granted":["second"]})
+        );
+    }
+
     /// [behaviour] Expiry can race a save. Only a matching cancel reply offers undo.
     #[test]
     fn settlement() {
         let id = "44444444-4444-4444-8444-444444444444";
         let mut attempt = json!({"source":"vertex","state":"expired","attempt_id":id,"ended_attempt_cleanup":{
             "attempt_id":id,"setup_code":"OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz","table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC","location":"EU","metrics_projects":[],"view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh"}});
-        let read = cleanup(&attempt, Reply::Read).unwrap();
+        let read = cleanup(&attempt, Reply::Read, OutputMode::Json).unwrap();
         assert!(read["argv"].is_null() && read["settle_argv"].is_array());
         assert_eq!(
-            cleanup(&attempt, Reply::Settled).unwrap()["argv"],
+            cleanup(&attempt, Reply::Settled, OutputMode::Json).unwrap()["argv"],
             json!([
                 "ottto",
                 "cloud",
@@ -607,12 +729,25 @@ mod tests {
                 "--json"
             ])
         );
+        for (mode, flags) in [
+            (OutputMode::Human, vec![]),
+            (OutputMode::Json, vec!["--json"]),
+            (OutputMode::Ndjson, vec!["--json", "--watch"]),
+        ] {
+            let read = cleanup(&attempt, Reply::Read, mode).unwrap();
+            let undo = cleanup(&attempt, Reply::Settled, mode).unwrap();
+            assert_eq!(
+                json!(&read["settle_argv"].as_array().unwrap()[5..]),
+                json!(flags)
+            );
+            assert_eq!(json!(&undo["argv"].as_array().unwrap()[6..]), json!(flags));
+        }
         attempt["state"] = json!("saved");
-        assert!(cleanup(&attempt, Reply::Settled).is_none());
+        assert!(cleanup(&attempt, Reply::Settled, OutputMode::Json).is_none());
         attempt["state"] = json!("cancelled");
         attempt["ended_attempt_cleanup"]["attempt_id"] =
             json!("55555555-5555-4555-8555-555555555555");
-        assert!(cleanup(&attempt, Reply::Settled).is_none());
+        assert!(cleanup(&attempt, Reply::Settled, OutputMode::Json).is_none());
     }
 
     /// [behaviour] Old services fail the preflight before any Google work.

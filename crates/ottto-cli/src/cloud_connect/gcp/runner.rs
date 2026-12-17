@@ -27,7 +27,7 @@ unsafe extern "C" {
     fn signal(number: i32, handler: usize) -> usize;
 }
 
-// The CLI runs one command. Catch terminal closure, Ctrl-C and termination only
+// The CLI runs one command. Catch terminal closure, Ctrl-C, Ctrl-\ and termination only
 // while it owns a detached child. Keep the lock until its entire group stops.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: i32) {
@@ -39,7 +39,7 @@ struct Signals(Vec<(i32, usize)>);
 impl Signals {
     fn install() -> Result<Self, Failure> {
         let mut guard = Self(Vec::new());
-        for number in [1, 2, 15] {
+        for number in [1, 2, 3, 15] {
             // SAFETY: signal takes a C handler or a sentinel. The handler only
             // stores an atomic flag, leaving termination and reaping to the CLI.
             let previous = unsafe { signal(number, interrupt as *const () as usize) };
@@ -79,7 +79,7 @@ fn missing() -> Failure {
     )
 }
 
-fn trusted(path: &Path, cwd: &Path) -> bool {
+fn trusted(path: &Path) -> bool {
     let Ok(real) = path.canonicalize() else {
         return false;
     };
@@ -87,22 +87,22 @@ fn trusted(path: &Path, cwd: &Path) -> bool {
         return false;
     };
     path.is_absolute()
-        && !real.starts_with(cwd)
         && info.is_file()
         && (info.uid() == 0 || info.uid() == unsafe { geteuid() })
         && info.mode() & 0o022 == 0
         && info.mode() & 0o111 != 0
 }
 
-fn resolve(candidates: &[PathBuf]) -> Result<String, Failure> {
-    let cwd = std::env::current_dir()
-        .and_then(fs::canonicalize)
-        .map_err(|_| missing())?;
-    let mut path = SYSTEM.to_owned();
+fn resolve(system: &str, candidates: &[PathBuf]) -> Result<String, Failure> {
+    // Fixed absolute paths cannot be selected by the caller's working directory.
+    let mut path = system.to_owned();
     for tool in ["gcloud", "jq"] {
+        if tool == "jq" && std::env::split_paths(system).any(|dir| trusted(&dir.join(tool))) {
+            continue;
+        }
         let dir = candidates
             .iter()
-            .find(|dir| trusted(&dir.join(tool), &cwd))
+            .find(|dir| trusted(&dir.join(tool)))
             .ok_or_else(missing)?;
         let dir = dir
             .to_str()
@@ -119,11 +119,11 @@ fn resolve(candidates: &[PathBuf]) -> Result<String, Failure> {
             .map(|dir| dir.join(name))
             .find(|p| p.metadata().is_ok_and(|m| m.mode() & 0o111 != 0))
             .ok_or_else(missing)?;
-        if !trusted(&file, &cwd) {
+        if !trusted(&file) {
             return Err(missing());
         }
     }
-    if !trusted(Path::new("/bin/bash"), &cwd) {
+    if !trusted(Path::new("/bin/bash")) {
         return Err(missing());
     }
     Ok(path)
@@ -203,7 +203,7 @@ impl Runner {
         ]);
         Ok(Self {
             user,
-            path: resolve(&candidates)?,
+            path: resolve(SYSTEM, &candidates)?,
             human,
         })
     }
@@ -331,6 +331,10 @@ impl Runner {
                 }
             }
         };
+        // The discovery plan names a disposable view. Only show the bound plan.
+        if status.success() && cmd.get_args().any(|arg| arg == "--plan-only") {
+            return fs::read_to_string(work.0.join("out")).map_err(internal);
+        }
         let raw = fs::read(work.0.join("err")).map_err(internal)?;
         let mut lines = Vec::new();
         let mut skip = false;
@@ -350,7 +354,17 @@ impl Runner {
             lines.push(safe);
         }
         if !status.success() {
-            return Err(failure(status.code(), &lines, choices));
+            let mut error = failure(status.code(), &lines, choices);
+            if status.code() == Some(6) && cmd.get_args().any(|arg| arg == "--undo") {
+                error.next_action = "none".into();
+                if let Some(start) = lines
+                    .iter()
+                    .position(|line| line.starts_with("Remove by hand "))
+                {
+                    error.reason = Some(lines[start..].join("\n").into());
+                }
+            }
+            return Err(error);
         }
         fs::read_to_string(work.0.join("out")).map_err(internal)
     }
@@ -364,7 +378,18 @@ fn failure(exit: Option<i32>, lines: &[String], choices: &mut Vec<String>) -> Fa
         .map_or("Google Cloud setup could not finish.", String::as_str);
     let network = lines.iter().any(|s| {
         let s = s.to_ascii_lowercase();
-        ["http 000", "tls", "certificate", "proxy"]
+        s == "http 000."
+            || s.starts_with("http 000 (")
+            || [
+                "could not resolve proxy:",
+                "proxy connect aborted",
+                "proxy authentication required",
+                "proxyerror:",
+                "tls handshake failed",
+                "ssl certificate problem:",
+                "certificate verify failed",
+                "certificate_verify_failed",
+            ]
             .iter()
             .any(|term| s.contains(term))
     });

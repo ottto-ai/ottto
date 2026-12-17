@@ -61,7 +61,7 @@ command refuses to send the request and marks the error non-retryable.
 ## Connect Vertex AI from the CLI
 
 Use a paired Mac with the current Ottto app, Touch ID and command-line
-connect enabled for your workspace. Sign in with `gcloud` and install `jq`.
+connect enabled for your workspace. Sign in with `gcloud` and ensure `jq` is available.
 Run `ottto cloud connect --source vertex` to discover a billing export. If
 the tools are unavailable or your network requires proxy or CA environment
 variables, use the web setup. The CLI runs its bundled setup script without
@@ -91,7 +91,15 @@ The CLI checks the export before making changes. It creates access before
 the Touch ID prompt. Cancelling leaves the Google resources in place.
 Only use the undo command printed by a settled cancel reply. It repeats
 the check before removing anything. A restart may print a separate cancel
-command for the previous attempt.
+command for the previous attempt. If undo cannot verify ownership, follow
+the manual removal instructions in `reason` only after verifying the resources.
+
+Allow more than 300 seconds if you set `--timeout`. To replace an existing
+connection, use `--reconnect`. After setup runs, compare `monitoring.requested`
+with `monitoring.granted` in the JSON result to see which grants the script
+made. A later status read does not repeat the script result. If the saved
+reply includes `older_access_instructions`, follow those instructions to
+remove the older access while keeping the new provider.
 
 ## Read status or cancel setup
 

@@ -1545,6 +1545,46 @@ fn approval_signing_vector_reaches_the_approval_body_unchanged() {
     );
 }
 
+/// [regress] A fresh service can request the device proof before any signer hello.
+#[test]
+fn vertex_ensure_can_wake_an_idle_app() {
+    let channel = Channel::new(FakeServer::default());
+    let body = ottto_protocol::CloudConnectEnsure {
+        source: "vertex".into(),
+        observed_aws_account_id: None,
+        metrics: false,
+        reconnect: false,
+        restart: false,
+        client_request_id: "cold-start".into(),
+        gcp_target: Some(ottto_protocol::GcpTarget {
+            export_table: "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC".into(),
+            location: "EU".into(),
+            metrics_projects: vec![],
+        }),
+    };
+    assert!(!channel.connections.supports_vertex());
+    super::agent::ensure(&body, |wire| {
+        assert_eq!(wire, serde_json::to_vec(&body).unwrap());
+        let proof = channel
+            .queue
+            .enqueue(
+                SignKind::DeviceProof,
+                b"challenge".to_vec(),
+                unix_now() + 60,
+            )
+            .unwrap();
+        assert!(proof.wake_app);
+        channel.hello(1);
+        let poll = channel.send(1, "cloud_sign_poll", json!({}));
+        assert_eq!(
+            poll["result"]["requests"][0]["request_id"],
+            proof.request_id
+        );
+        Ok(json!({"source":"vertex","state":"cli_pending"}))
+    })
+    .unwrap();
+}
+
 /// [behaviour] Only a live signer advertising the Google approval can take it.
 #[test]
 fn vertex_signer_capability() {

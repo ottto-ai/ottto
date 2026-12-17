@@ -16,7 +16,7 @@ use crate::control::backend_http::{
 };
 use crate::{LocalApiError, LocalDaemon};
 use ottto_protocol::{
-    cloud_account_id, cloud_stack_name_from_id, cloud_uuid, gcp_export_table,
+    cloud_account_id, cloud_stack_name_from_id, cloud_uuid, gcp_export_table, CloudConnectEnsure,
     CloudConnectFailure as Failure, CloudConnectSubmit, Expect, LocalControlCommand as Command,
     CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
@@ -70,33 +70,12 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
             Ok(attempt)
         }
         Command::CloudConnectEnsure { body, timeout_ms } => {
-            let valid = match (
-                body.source.as_str(),
-                body.observed_aws_account_id.as_deref(),
-                &body.gcp_target,
-            ) {
-                ("bedrock", Some(id), None) => cloud_account_id(id),
-                ("vertex", None, Some(target)) => !body.metrics && target.valid(),
-                _ => false,
-            };
-            if !valid || !request_id_valid(&body.client_request_id) {
-                return Err(invalid_argument());
-            }
-            require_app(&body.source)?;
-            let deadline = deadline(timeout_ms);
-            let run = server.bound_run().map_err(server_failure)?;
-            let mut attempt = server.signed_attempt(
-                &run,
-                "POST",
-                "ensure",
-                None,
-                Some(&bytes(&body)),
-                deadline,
-            )?;
-            require_source(&attempt, &body.source)?;
-            // The CLI checks `aws.template` against its compiled pin before any AWS write.
-            remove_approval(&mut attempt);
-            Ok(attempt)
+            // The device proof wakes an idle signer. Its hello may arrive only now.
+            ensure(&body, |wire| {
+                let deadline = deadline(timeout_ms);
+                let run = server.bound_run().map_err(server_failure)?;
+                server.signed_attempt(&run, "POST", "ensure", None, Some(wire), deadline)
+            })
         }
         Command::CloudConnectSubmit {
             attempt_id,
@@ -133,7 +112,6 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
                 }
                 _ => return Err(invalid_argument()),
             };
-            require_app(source)?;
             let run = server.bound_run().map_err(server_failure)?;
             let mut attempt = server.signed_attempt(
                 &run,
@@ -230,15 +208,26 @@ fn require_source(attempt: &Value, source: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn require_app(source: &str) -> Result<(), Failure> {
-    if source == "vertex" && !super::connections().supports_vertex() {
-        return Err(Failure::new(
-            "mac_app_required",
-            "Update the Ottto app and open it to approve with Touch ID.",
-            "set_up_on_mac",
-        ));
+pub(super) fn ensure(
+    body: &CloudConnectEnsure,
+    signed_post: impl FnOnce(&[u8]) -> Result<Value, Failure>,
+) -> Result<Value, Failure> {
+    let valid = match (
+        body.source.as_str(),
+        body.observed_aws_account_id.as_deref(),
+        &body.gcp_target,
+    ) {
+        ("bedrock", Some(id), None) => cloud_account_id(id),
+        ("vertex", None, Some(target)) => !body.metrics && target.valid(),
+        _ => false,
+    };
+    if !valid || !request_id_valid(&body.client_request_id) {
+        return Err(invalid_argument());
     }
-    Ok(())
+    let mut attempt = signed_post(&bytes(body))?;
+    require_source(&attempt, &body.source)?;
+    remove_approval(&mut attempt);
+    Ok(attempt)
 }
 
 fn verify_attempt(attempt: Value, id: Option<&str>) -> Result<Value, Failure> {
@@ -492,7 +481,6 @@ impl SetupRunServer<'_> {
         let Some(approval) = approval.filter(|approval| !approval.is_null()) else {
             return Ok(attempt);
         };
-        require_app(expect.source())?;
         let device = if matches!(expect, Expect::Gcp { .. }) {
             let binding = ottto_core::FileDeviceStore::default()
                 .load_with_credential_generation()
@@ -605,7 +593,7 @@ impl SetupRunServer<'_> {
         if matches!(expect, Expect::Gcp { .. }) {
             return Err(Failure::new(
                 "mac_app_required",
-                "Open the Ottto app and set up Touch ID.",
+                "Update the Ottto app, open it and set up Touch ID.",
                 "set_up_on_mac",
             ));
         }

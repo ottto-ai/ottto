@@ -46,7 +46,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                         result.source = "vertex";
                     }
                     result.account_id = string(&value, "account_id").map(str::to_owned);
-                    result.state = string(&value, "state").map(str::to_owned);
+                    result.record_state(&value);
                     result.web_url = web_url(&value);
                     result.cleanup =
                         ended_cleanup(&value, None, Reply::Read, invocation.output_mode);
@@ -113,7 +113,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     result.source = "vertex";
                 }
                 result.account_id = string(&value, "account_id").map(str::to_owned);
-                result.state = string(&value, "state").map(str::to_owned);
+                result.record_state(&value);
                 result.web_url = web_url(&value);
                 result.cleanup = ended_cleanup(
                     &value,
@@ -138,6 +138,10 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     };
                     result.finish(&invocation, None, None, Some(message), None)
                 }
+                Err(error) if args.undo && error.code == "gcp_setup_refused" => {
+                    result.cleanup = None;
+                    result.finish(&invocation, Some(error), None, None, None)
+                }
                 Err(error) => {
                     let mut argv = vec!["ottto", "cloud", "cancel", "--attempt"]
                         .into_iter()
@@ -159,6 +163,8 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
 struct ResultState {
     source: &'static str,
     target: Option<Value>,
+    older_access_instructions: Option<String>,
+    monitoring: Option<Value>,
     choices: Vec<String>,
     attempt_id: Option<String>,
     account_id: Option<String>,
@@ -181,6 +187,14 @@ struct ResultState {
 }
 
 impl ResultState {
+    fn record_state(&mut self, attempt: &Value) {
+        self.state = string(attempt, "state").map(str::to_owned);
+        if attempt["source"] == "vertex" && attempt["state"] == "saved" {
+            self.older_access_instructions =
+                string(attempt, "older_access_instructions").map(str::to_owned);
+        }
+    }
+
     /// Only a page on the web origin the service paired with this Mac's API; with no such origin
     /// known (an old or unreachable service) the user gets the message alone.
     fn connect_url<'a>(&'a self, action: &str, error: Option<&'a Failure>) -> Option<&'a str> {
@@ -222,6 +236,9 @@ impl ResultState {
             OutputMode::Human => {
                 let message = payload["message"].as_str().unwrap_or_default();
                 println!("{}", sanitize_for_terminal(message));
+                if let Some(instructions) = &self.older_access_instructions {
+                    println!("{}", sanitize_for_terminal(instructions));
+                }
                 if let Some(state) = payload["status"]
                     .as_str()
                     .filter(|_| status_payload.is_some())
@@ -296,6 +313,13 @@ impl ResultState {
             "predecessor_cleanup": self.predecessor_cleanup,
             "attempt": status_payload,
         });
+        // Status already includes the original attempt and its instructions.
+        if let (None, Some(text)) = (status_payload, &self.older_access_instructions) {
+            output["older_access_instructions"] = json!(text);
+        }
+        if let Some(monitoring) = &self.monitoring {
+            output["monitoring"] = monitoring.clone();
+        }
         if let Some(target) = &self.target {
             output["target"] = target.clone();
         }
@@ -792,7 +816,7 @@ fn poll(
                 "restart",
             ));
         }
-        result.state = Some(state.into());
+        result.record_state(&attempt);
         let stage = match state {
             "saved" | "connected" => return Ok(()),
             "cli_failed" | "cancelled" | "expired" => {
@@ -942,7 +966,7 @@ fn ended_cleanup(
     mode: OutputMode,
 ) -> Option<Value> {
     if value["source"] == "vertex" {
-        return gcp::cleanup(value, reply);
+        return gcp::cleanup(value, reply, mode);
     }
     let reference: CleanupReference =
         serde_json::from_value(value["ended_attempt_cleanup"].clone()).ok()?;
@@ -1038,6 +1062,10 @@ fn resume_after(
 ) -> Option<Vec<String>> {
     if args.source.slug() == "vertex"
         && (error.next_action == "use_web"
+            || matches!(
+                error.code.as_str(),
+                "reconnect_required" | "vertex_timeout_too_short"
+            )
             || (result.attempt_id.is_some()
                 && args.setup_code.is_none()
                 && error.next_action != "restart"))
@@ -1651,7 +1679,7 @@ mod tests {
         assert_eq!(request_failure(error, expired).code, "timed_out");
     }
 
-    fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
+    pub(super) fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
         Invocation {
             socket: socket.into(),
             request: LocalControlRequest {
