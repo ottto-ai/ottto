@@ -73,8 +73,13 @@ fn additions(facts: &[SessionAttributionFact], n: u64) -> (usize, usize) {
     )
 }
 
-fn usage(repeats: u64) -> SnapshotModelUsage {
-    let parts = (0..identity::MAX_PARTS_PER_ROW)
+fn usage(repeats: u64, mixed: bool) -> SnapshotModelUsage {
+    let width = if mixed {
+        identity::MAX_PARTS_PER_ROW
+    } else {
+        0
+    };
+    let parts = (0..width)
         .map(|i| SnapshotIdentityPart {
             account_identifier_hash: (i < identity::MAX_AUTHORITY_KEYS)
                 .then(|| format!("{i:064x}")),
@@ -94,7 +99,7 @@ fn usage(repeats: u64) -> SnapshotModelUsage {
             cache_creation_cost_usd: None,
         })
         .collect::<Vec<_>>();
-    let requests = repeats * parts.len() as u64;
+    let requests = repeats * parts.len().max(1) as u64;
     SnapshotModelUsage {
         model: "claude-haiku-4-5".into(),
         input_tokens: 1234 * requests,
@@ -114,10 +119,10 @@ fn usage(repeats: u64) -> SnapshotModelUsage {
         gateway_provider: None,
         model_provider: None,
         subscription_product: None,
-        account_identifier_hash: None,
-        evidence_ref: None,
-        identity_parts: Some(parts),
-        cost_usd: Some(format!("0.{requests:06}")),
+        account_identifier_hash: (!mixed).then(|| format!("{:064x}", 1)),
+        evidence_ref: (!mixed).then_some(0),
+        identity_parts: mixed.then_some(parts),
+        cost_usd: mixed.then(|| format!("0.{requests:06}")),
         input_cost_usd: None,
         output_cost_usd: None,
         cache_read_cost_usd: None,
@@ -125,23 +130,33 @@ fn usage(repeats: u64) -> SnapshotModelUsage {
     }
 }
 
-fn populate(item: &mut SnapshotItem, count: usize) {
-    let top = usage(count as u64);
-    item.input_tokens = top.input_tokens;
-    item.output_tokens = top.output_tokens;
-    item.cache_creation_5m_tokens = top.cache_creation_5m_tokens;
-    item.cache_creation_1h_tokens = top.cache_creation_1h_tokens;
-    item.cache_read_tokens = top.cache_read_tokens;
-    item.request_count = top.request_count;
-    item.model_usage = vec![top];
+fn populate(item: &mut SnapshotItem, count: usize, models: usize) {
+    let mixed = item.request_evidence.len() > 1;
+    let rows = |repeats| {
+        (0..models)
+            .map(|index| SnapshotModelUsage {
+                model: format!("synthetic-model-{index}"),
+                ..usage(repeats, mixed)
+            })
+            .collect::<Vec<_>>()
+    };
+    item.model_usage = rows(count as u64);
+    let top = &item.model_usage[0];
+    let width = models as u64;
+    item.input_tokens = top.input_tokens * width;
+    item.output_tokens = top.output_tokens * width;
+    item.cache_creation_5m_tokens = top.cache_creation_5m_tokens * width;
+    item.cache_creation_1h_tokens = top.cache_creation_1h_tokens * width;
+    item.cache_read_tokens = top.cache_read_tokens * width;
+    item.request_count = top.request_count * width;
     let start = OffsetDateTime::from_unix_timestamp(1_735_689_600).unwrap();
-    let row = usage(1);
+    let hourly = rows(1);
     item.usage_buckets = (0..count)
         .map(|i| SnapshotUsageBucket {
             bucket_start: (start + TimeDuration::hours(i as i64))
                 .format(&Rfc3339)
                 .unwrap(),
-            model_usage: vec![row.clone()],
+            model_usage: hourly.clone(),
             first_activity_at: None,
             last_activity_at: None,
         })
@@ -172,9 +187,12 @@ fn counts_fit_without_displacing_usage() {
     let mut item = crate::snapshots::cache_adapter_tests::cache_fixture_item();
     item.provenance.collector = identity::COLLECTOR.into();
     item.session_artifacts.clear();
+    item.usage_accounting_contract = Some(crate::snapshots::REQUEST_OWNED_USAGE_CONTRACT.into());
+    item.session_start = None;
+    item.cost = None;
     item.activity_summary = Some(SnapshotActivitySummary {
         capability_collection_version: None,
-        tool_calls: 100,
+        tool_calls: 200,
         shell_commands: 10,
         patch_operations: 0,
         changed_files: 0,
@@ -191,7 +209,7 @@ fn counts_fit_without_displacing_usage() {
     });
     item.request_evidence = (0..identity::MAX_EVIDENCE_ENTRIES)
         .map(|i| SnapshotRequestEvidence {
-            identity_basis: "telemetry_login".into(),
+            identity_basis: identity::TELEMETRY.into(),
             provider_workspace_hash: Some(format!("{:064x}", 100 + i)),
             account_source: None,
         })
@@ -238,6 +256,9 @@ fn counts_fit_without_displacing_usage() {
         (MAX_SESSION_ATTRIBUTION_FACTS, (1u64 << 53) - 1, true),
         (MAX_SKILL_FACTS, 10, false),
     ] {
+        if !wide {
+            item.request_evidence.truncate(1);
+        }
         item.attribution_facts = facts(count);
         let (skills, summary) = additions(&item.attribution_facts, n);
         let base_facts = bytes(&item.attribution_facts);
@@ -249,14 +270,27 @@ fn counts_fit_without_displacing_usage() {
             identity::effective_item_cap(None),
             identity::effective_item_cap(Some(u64::MAX)),
         ] {
-            populate(&mut item, 1);
+            // A single account needs no split rows. Keep under 5,000 hourly buckets.
+            let models = if !wide && cap > identity::MAX_ITEM_BYTES {
+                5
+            } else {
+                1
+            };
+            populate(&mut item, 1, models);
             let step = bytes(&item.usage_buckets[0]) + 1;
             let single = identity::item_bytes(&item);
-            let prs = artifacts(50, wide);
-            let buckets = 1 + (cap - single - prs) / step;
-            let parts = (buckets + 1) * identity::MAX_PARTS_PER_ROW;
+            let initial = if wide { 50 } else { 1 };
+            let prs = artifacts(initial, wide);
+            // Allow the top row totals to grow from one digit to four.
+            let buckets = 1 + (cap - single - prs - 800) / step;
+            assert!(buckets <= 5000);
+            let parts = if wide {
+                (buckets + 1) * identity::MAX_PARTS_PER_ROW
+            } else {
+                0
+            };
             assert!(parts <= identity::max_parts_per_item(cap));
-            populate(&mut item, buckets);
+            populate(&mut item, buckets, models);
             let budget = identity::item_bytes(&item);
             request.snapshots.push(item.clone());
             let batch = bytes(&request.wire_with_head_cas());
@@ -264,19 +298,19 @@ fn counts_fit_without_displacing_usage() {
             let wire =
                 crate::snapshots::snapshot_item_wire_size(source, &item, request.upload_policy);
             let delta = skills + summary;
-            let report = |num, extra| {
+            let report = |num: usize, extra: usize| {
                 let base = wire + extra;
                 let decorated = base + delta;
                 let packed = batch + extra + delta;
                 assert!(packed <= MAX_SNAPSHOT_BATCH_WIRE_BYTES);
                 eprintln!("COUNTS_WIRE {count} {cap} {buckets} {parts} {num} {} {base} {decorated} {} {packed}",budget+extra,decorated.saturating_sub(cap));
             };
-            report(50, prs);
+            report(initial, prs);
             // Proposed created actions have no count cap. Stop while the old
             // identity budget still admits all shares, including cache reserve.
             let mut num = 1;
             let mut extra = artifacts(num, wide);
-            while budget + extra + bytes(&artifact(num + 1, wide)) + 1 <= cap {
+            while budget + extra + bytes(&artifact(num + 1, wide)) < cap {
                 num += 1;
                 extra += bytes(&artifact(num, wide)) + 1;
             }
