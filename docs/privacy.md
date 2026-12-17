@@ -349,14 +349,36 @@ This label transport reuses data already read by the incremental transcript
 scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
+On macOS, the normal running-job check below has one fallback. A detached
+Claude Code or Codex process can still belong to a stopped launchd timer. The provider must mark the run as headless and its live
+process chain must reach launchd without a controlling terminal. This rules
+out interactive sessions in a terminal server the job left running.
+For Codex a bounded `lsof` lookup lists open rollouts for
+the same user. The daemon verifies the unique writer through its writable file
+descriptors. For Claude Code it verifies the unique session registration. Both
+the transcript and its earliest observed activity must start during that process.
+The process and the stopped timer must have the same launchd label and resource
+and jetsam coalition IDs. Unknown formats yield no detached match. This identifies
+the job, including one manually triggered, without determining why it ran.
+A bounded process lookup identifies a single candidate job to check. The
+daemon rechecks the process after checking that job. Process and coalition
+IDs, raw command output and open paths stay local.
+
 On macOS, external-scheduler attribution may also inventory bounded user
 launchd definitions and the user's crontab. The daemon checks for added or removed
 LaunchAgent plists on inventory use, and checks for in-place edits and crontab
 changes at the daily refresh. Raw
 plist, crontab, wrapper-script, command, and path content stays local. Only
 for a recently written session that already matches a plausible scheduler
-definition, a bounded `launchctl print` lookup runs at most once per candidate
-job per scan. For Claude Code, the daemon first checks its running-session
+definition, the daemon runs one bounded `launchctl list` per scan on demand.
+The list contains job labels, PIDs and exit statuses. The daemon checks that
+the list includes its own GUI agent and keeps only running inventory jobs and
+their process starts for that scan. A failed, timed-out, malformed or truncated
+list (over 128 KiB or ending mid-row) leaves all labels unknown. The daemon
+then uses bounded `launchctl print` lookups for candidate labels and reuses
+their answers within the scan. The reader signals completion on command exit.
+Local census counts include list attempts and fallback prints. For Claude Code,
+the daemon first checks its running-session
 registration files (`sessions/<pid>.json`: pid, session id, process start)
 for a unique claim whose pid still runs with the recorded start. For a running
 candidate job, the daemon checks process parents and start times. For Codex and Pi
@@ -367,7 +389,9 @@ survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
 repository. Interval jobs require a live job-PID relationship. Missing access,
 timeouts, and ambiguity prevent live attribution. A calendar job can still
-qualify through static correlation.
+qualify through static correlation. For a direct Claude print job with a
+trailing model option, the calendar check can match the exact normalized
+prompt argument without the option. This leaves the live candidate set unchanged.
 For an attributed launchd run, the daemon uploads a keyed job identifier.
 With readable labels and attribution labels enabled and server support,
 it also uploads the job's label when it fits the 96-byte ASCII token limit.
