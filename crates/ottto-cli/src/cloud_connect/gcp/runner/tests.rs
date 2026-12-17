@@ -84,6 +84,13 @@ fn result_file() {
 /// [behaviour] Choices come from the entire stream. Never offer the script's own undo.
 #[test]
 fn exit_status_and_choices() {
+    let warning = "Could not remove the Monitoring binding for a project.";
+    let partial = failure(
+        Some(5),
+        &[warning.into(), "Stopped: Later failure.".into()],
+        &mut vec![],
+    );
+    assert_eq!(partial.reason.as_deref(), Some(warning));
     let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
     for (n, code, action) in [
         (2, "internal", "none"),

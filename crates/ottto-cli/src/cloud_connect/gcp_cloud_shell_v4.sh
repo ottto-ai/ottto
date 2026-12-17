@@ -156,7 +156,7 @@ print_undo() {
     printf ' --expect-account %q --yes\n' "$ACCT"
   } >&2
 }
-APPLYING=0 EXIT_STAGE=3 RESULT_TMP='' WORK=''
+APPLYING=0 VIEW_AUTHORIZED=0 EXIT_STAGE=3 RESULT_TMP='' WORK=''
 on_exit() {
   local rc=$?
   [ -z "$RESULT_TMP" ] || rm -f -- "$RESULT_TMP"
@@ -164,10 +164,12 @@ on_exit() {
     0|2|3|4|5|6) ;;
     *) rc=$EXIT_STAGE; say "Stopped: Setup could not finish." ;;
   esac
-  # Only a failed apply (5) prints undo. A refusal (6) means something already
-  # there conflicts, and undo would remove it; nothing of this run's is at risk.
+  # A conflicting identity can appear after preflight. Never suggest deleting
+  # it automatically, but account for the authorization already written.
   if [ "$rc" = 5 ] && [ "$APPLYING" = 1 ]; then
     if undo_state; then print_undo; else print_manual_undo; fi
+  elif [ "$rc" = 6 ] && [ "$VIEW_AUTHORIZED" = 1 ]; then
+    print_manual_undo
   fi
   [ -z "$WORK" ] || rm -rf -- "$WORK"
   exit "$rc"
@@ -627,7 +629,7 @@ revoke_view_grant() {
 }
 
 undo() {
-  local p
+  local p unresolved=''
   # Approve all remaining ownership before the first permission change.
   undo_state || refuse_undo
   if [ "$UNDO_VIEW$UNDO_POOL$UNDO_DATASET" = 000 ]; then
@@ -645,8 +647,11 @@ undo() {
     retry_gc_write gc projects remove-iam-policy-binding "$PROJECT" --member="$MEMBER" \
       --role=roles/bigquery.jobUser --condition=None || die 5 "Could not remove BigQuery Job User on $PROJECT."
     for p in $METRICS; do
-      retry_gc_write gc projects remove-iam-policy-binding "$p" --member="$MEMBER" \
-        --role="projects/$p/roles/$METRICS_ROLE" --condition=None || die 5 "Could not remove the metrics binding on $p."
+      if ! retry_gc_write gc projects remove-iam-policy-binding "$p" --member="$MEMBER" \
+        --role="projects/$p/roles/$METRICS_ROLE" --condition=None; then
+        unresolved+=" $p"
+        say "Could not remove the Monitoring binding for $MEMBER (role $METRICS_ROLE) in $p. Remove it by hand."
+      fi
     done
   fi
   if [ "$UNDO_PROVIDER" = 1 ]; then
@@ -664,6 +669,9 @@ undo() {
       http_error
       die 5 "Could not remove $PROJECT.$VIEW_DS. If it is now shared, leave it in place."
     fi
+  fi
+  if [ -n "$unresolved" ]; then
+    die 5 "Check and remove any remaining Monitoring bindings for $MEMBER (role $METRICS_ROLE) in:$unresolved"
   fi
   say "Removed Ottto access. Shared resources and Google APIs stay in place."
   if [ "$JSON" = 1 ]; then printf '%s\n' '{"undone":true}'; fi
@@ -797,8 +805,6 @@ if [ "$PLAN" = 1 ]; then
   fi
   exit 0
 fi
-confirm
-APPLYING=1 EXIT_STAGE=5
 
 DEFAULT_READERS='{"role":"READER","specialGroup":"projectReaders"}'
 DEFAULT_WRITERS='{"role":"WRITER","specialGroup":"projectWriters"}'
@@ -862,6 +868,34 @@ ensure_view() {
   esac
 }
 
+# shellcheck disable=SC2016 # jq reads $account and $condition
+PROVIDER_MATCH='.aws.accountId == $account and .attributeMapping == {"google.subject":"assertion.arn"} and
+  .attributeCondition == $condition and .disabled != true'
+list_providers() {
+  gc iam workload-identity-pools providers list --workload-identity-pool="$POOL" \
+    --location=global --project="$PROJECT" --show-deleted --format='value(name.basename())' 2>/dev/null
+}
+precheck_identity() {
+  local providers
+  if ! gc_read pool describe --format=json; then
+    not_found "$(cat "$WORK/gcloud.error")" && return 0
+    die 3 "Could not check the identity pool $POOL."
+  fi
+  jq -e '(.state == "ACTIVE" or .state == "DELETED") and .disabled != true' >/dev/null 2>&1 <<< "$GC_OUTPUT" \
+    || die 6 "The identity pool $POOL is disabled or in an unexpected state. Start a new connection."
+  providers=$(list_providers) || die 3 "Could not list identity providers in $POOL."
+  if [ -n "$providers" ] && [ "$providers" != "$PROVIDER" ]; then
+    die 6 "The identity pool $POOL must contain only this setup's provider. Start a new connection."
+  fi
+  if gc_read provider describe --format=json; then
+    jq -e --arg account "$AWS_ACCOUNT" --arg condition "$CONDITION" \
+      "$PROVIDER_MATCH and "'(.state == "ACTIVE" or .state == "DELETED")' >/dev/null 2>&1 <<< "$GC_OUTPUT" \
+      || die 6 "The Ottto sign-in differs from this setup. Start a new connection."
+  elif [ -n "$providers" ] || ! not_found "$(cat "$WORK/gcloud.error")"; then
+    die 3 "Could not check the Ottto sign-in."
+  fi
+}
+
 # A just-created or restored pool or provider can take a few seconds to show.
 # Returns 0 when the description passes the check, 1 when it never could be read,
 # 2 when it was read but did not pass.
@@ -912,18 +946,12 @@ ensure_identity() {
   else
     die 5 "Could not check the Ottto sign-in."
   fi
-  # shellcheck disable=SC2016 # jq reads $account and $condition
-  verify_identity provider '
-    .aws.accountId == $account and .attributeMapping == {"google.subject":"assertion.arn"} and
-    .attributeCondition == $condition and .disabled != true and .state == "ACTIVE"
-  ' || case $? in
+  verify_identity provider "$PROVIDER_MATCH and "'.state == "ACTIVE"' || case $? in
     1) die 5 "Could not verify the Ottto sign-in." ;;
     *) die 6 "The Ottto sign-in differs from this setup. Start a new connection." ;;
   esac
   for delay in 5 10 20 0; do
-    providers=$(gc iam workload-identity-pools providers list --workload-identity-pool="$POOL" \
-      --location=global --project="$PROJECT" --show-deleted --format='value(name.basename())' 2>/dev/null) \
-      || providers=''
+    providers=$(list_providers) || providers=''
     [ "$providers" = "$PROVIDER" ] && return 0
     # Another provider in the pool is a refusal; a list without ours yet is Google catching up.
     if [ -n "$(printf '%s\n' "$providers" | awk -v own="$PROVIDER" 'NF && $0 != own')" ]; then
@@ -952,6 +980,9 @@ ensure_metrics_role() {
   fi
 }
 
+precheck_identity
+confirm
+APPLYING=1 EXIT_STAGE=5
 say "Turning on Google APIs..."
 gc_write gc services enable iam.googleapis.com sts.googleapis.com bigquery.googleapis.com --project="$PROJECT" \
   || die 5 "Could not turn on Google APIs in $PROJECT."
@@ -966,6 +997,7 @@ done
 ensure_dataset
 ensure_view
 acl_mutate "$EXPORT_URL" add "$VIEW_ENTRY"
+VIEW_AUTHORIZED=1
 ensure_identity
 say "Granting BigQuery Data Viewer on $VIEW..."
 if ! retry_query "GRANT \`roles/bigquery.dataViewer\` ON VIEW \`$VIEW\` TO \"$MEMBER\""; then

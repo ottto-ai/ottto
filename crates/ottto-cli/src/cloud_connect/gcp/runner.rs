@@ -339,7 +339,18 @@ fn failure(exit: Option<i32>, lines: &[String], choices: &mut Vec<String>) -> Fa
         ),
         _ => ("internal", "none"),
     };
-    Failure::new(code, reason, action)
+    let mut error = Failure::new(code, reason, action);
+    // A later failure can replace the final Stopped line on a partial undo.
+    // Retain the script's unresolved grants without copying arbitrary tool output.
+    let unresolved: Vec<_> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| line.starts_with("Could not remove the Monitoring binding for "))
+        .collect();
+    if !unresolved.is_empty() {
+        error.reason = Some(unresolved.join("\n").into());
+    }
+    error
 }
 
 #[cfg(test)]
