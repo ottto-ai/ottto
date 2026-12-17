@@ -324,70 +324,97 @@ fn unchanged_warm_desktop_pass_reads_zero_bodies() {
     });
 }
 
-/// [money] The raw Desktop entrypoint still drives placement across a
-/// login switch, side call and gap. An older receiver gets the exact batch
-/// and ACK ledger of a parser that did not observe inheritance.
+/// [money] A restored inherited launcher and a separately parsed direct
+/// Desktop session keep both logins, the side call, gap and exact ACK ledger.
 #[test]
 fn inherited_entrypoint_money_oracle() {
+    use crate::snapshots::{scan_index_persistence::Source, StateV2ColdSession};
     with_e2(|| {
+        let mut direct = None;
         for inherited in [false, true] {
             let (corpus, _) = desktop_corpus();
-            for session in [ROOT, COPY] {
-                let path = corpus.root.join(format!("{session}.jsonl"));
-                let mut header =
-                    json!({"type":"system","sessionId":session,"entrypoint":"claude-desktop"});
-                if inherited {
-                    header["entrypointInherited"] = true.into();
-                }
-                let rows = std::fs::read_to_string(&path).unwrap();
-                std::fs::write(path, format!("{header}\n{rows}")).unwrap();
+            let path = corpus.root.join(format!("{COPY}.jsonl"));
+            let mut header =
+                json!({"type":"system","sessionId":COPY,"entrypoint":"claude-desktop"});
+            if inherited {
+                header["entrypointInherited"] = true.into();
             }
+            let rows = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{header}\n{rows}")).unwrap();
+            let (store, index) = StateV2ColdSession::publish(
+                Source::Claude,
+                &ScanIndex::default(),
+                &corpus.base.canonicalize().unwrap().join("state"),
+            );
             let scanner = E2ScanFixture::capturing_identity();
-            let raw = corpus.raw(&scanner, ScanIndex::default(), 100, true, &[]);
-            let run = |legacy: bool, support: bool| {
-                let mut page = twin(&raw);
-                if legacy {
-                    for item in &mut page.scan.snapshots {
-                        let origin = item.origin.as_mut().unwrap();
-                        origin.entrypoint_inherited = None;
-                        item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(
-                            SnapshotSource::ClaudeCode,
-                            item,
-                        );
-                    }
-                }
+            let mut seed = corpus.raw(&scanner, index, 100, true, &[]);
+            seed.enrich_with_budget(&corpus, None, Default::default(), true);
+            let prior = super::claude_tail_oracle_tests::commit(&store, seed);
+            append(&path, &line(COPY, "later", "2026-08-02T07:04:00Z", 6));
+            let raw = corpus.raw(
+                &E2ScanFixture::capturing_identity(),
+                prior,
+                100,
+                true,
+                std::slice::from_ref(&path),
+            );
+            assert_eq!(raw.modes.0, 0);
+            assert!(raw.modes.1 > 0);
+            let run = |mut page: Page, support: bool, facts: bool, mode| {
+                page.upload_policy.session_attribution_enabled = facts;
                 page.enrich_with_budget(&corpus, None, Default::default(), support);
                 page.finish();
-                page
+                emitted(&page, COPY, mode)
             };
-            let legacy = run(true, false);
-            let supported = run(false, true);
-            let rollback = run(false, false);
-            let logins = body(&supported, COPY)
-                .model_usage
+            let fresh = E2ScanFixture::capturing_identity();
+            let cold = corpus.raw(&fresh, ScanIndex::default(), 100, false, &[]);
+            assert!(fresh
+                .acquisitions
+                .lock()
+                .unwrap()
                 .iter()
-                .flat_map(|row| {
-                    row.identity_parts
-                        .iter()
-                        .flatten()
-                        .filter_map(|part| part.account_identifier_hash.as_deref())
-                        .chain(row.account_identifier_hash.as_deref())
-                })
-                .collect::<BTreeSet<_>>();
-            assert_eq!(logins.len(), 2);
-            for session in [ROOT, COPY] {
-                let origin = body(&supported, session).origin.as_ref().unwrap();
-                assert_eq!(origin.entrypoint.as_deref(), Some("claude-desktop"));
-                assert_eq!(origin.entrypoint_inherited, inherited.then_some(true));
-                let before = emitted(&legacy, session, Mode::ColdFull);
-                let after = emitted(&supported, session, Mode::Ram);
-                let pruned = emitted(&rollback, session, Mode::Restart);
-                money_oracle::assert_placement_equivalent(&before, &after);
-                money_oracle::assert_equivalent(&before, &pruned);
-                assert_eq!(before.batches, pruned.batches);
-                if !inherited {
-                    assert_eq!(before.batches, after.batches);
-                }
+                .any(|read| read.path == path
+                    && matches!(read.mode, crate::transcript_acquisition::ReadMode::Full(_))));
+            let full = run(cold, true, true, Mode::ColdFull);
+            let restored = run(twin(&raw), true, true, Mode::Restart);
+            money_oracle::assert_equivalent(&full, &restored);
+            let item = &restored.snapshots[COPY];
+            assert_eq!(item["origin"]["entrypoint"], "claude-desktop");
+            assert_eq!(
+                item["origin"].get("entrypoint_inherited"),
+                inherited.then_some(&serde_json::Value::Bool(true))
+            );
+            let ledger = &restored.accepted_identity_buckets.as_ref().unwrap()[COPY];
+            for key in ["starts", "shares"] {
+                assert!(!ledger[key].as_array().unwrap().is_empty(), "missing {key}");
+            }
+            assert_eq!(
+                super::claude_tail_oracle_tests::accounts(&restored).len(),
+                2
+            );
+            let mut legacy = twin(&raw);
+            for item in &mut legacy.scan.snapshots {
+                item.origin.as_mut().unwrap().entrypoint_inherited = None;
+                item.snapshot_fingerprint =
+                    crate::snapshots::snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
+            }
+            let before = run(legacy, false, false, Mode::Restart);
+            let pruned = run(twin(&raw), false, false, Mode::Restart);
+            let active = run(raw, true, false, Mode::Restart);
+            money_oracle::assert_placement_equivalent(&before, &active);
+            money_oracle::assert_equivalent(&before, &pruned);
+            assert_eq!(before.batches, pruned.batches);
+            if let Some(control) = &direct {
+                money_oracle::assert_placement_equivalent(control, &restored);
+                let hashes = |route: &RouteResult| {
+                    route.snapshots[COPY]["semantic_envelope"]["component_hashes"]
+                        ["usage_accounting"]
+                        .clone()
+                };
+                assert_eq!(hashes(control), hashes(&restored));
+            } else {
+                assert_eq!(before.batches, active.batches);
+                direct = Some(restored);
             }
         }
     });

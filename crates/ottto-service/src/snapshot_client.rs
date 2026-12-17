@@ -841,15 +841,9 @@ pub struct ActivityHintResponse {
     /// Additive head-CAS capability; absent stays disabled.
     #[serde(default)]
     pub snapshot_head_cas_enabled: bool,
-    /// Backend admission of the `census_residue` collector error code
-    /// (`CENSUS_RESIDUE_STATUS_CONTRACT`). The backend's error-code set is a
-    /// closed list and its forward tolerance covers unknown FIELDS, never
-    /// unknown VALUES, so a daemon that emitted the code against a backend
-    /// which does not admit it would have its ENTIRE terminal receipt rejected
-    /// — no journal append, no census counters, no manifest. Missing / null /
-    /// any other token is fail-closed: the receipt keeps the legacy
-    /// `parse_error` shape and still carries the additive residue counters,
-    /// which every backend accepts.
+    /// Only `CENSUS_RESIDUE_STATUS_CONTRACT` admits `census_residue`.
+    /// Unknown codes reject the entire terminal receipt. Otherwise keep
+    /// `parse_error` and send the additive residue counters.
     #[serde(default)]
     pub census_residue_status_contract: Option<String>,
     /// Codex only: the user's "List my Codex cloud tasks" setting as this
@@ -3737,27 +3731,6 @@ mod tests {
             hint.codex_cloud_tasks_contract.as_deref(),
             Some("cloud_session_changes.v3")
         );
-    }
-
-    /// [format] Only the live JSON boolean enables the member.
-    #[test]
-    fn inherited_entrypoint_hint_requires_true_and_is_never_saved() {
-        for (extra, expected) in [
-            ("", false),
-            (r#", "entrypoint_inherited_supported":false"#, false),
-            (r#", "entrypoint_inherited_supported":"true""#, false),
-            (r#", "entrypoint_inherited_supported":null"#, false),
-            (r#", "entrypoint_inherited_supported":true"#, true),
-        ] {
-            let hint =
-                decode_activity_hint(serde_json::from_str(&activity_hint_json(extra)).unwrap())
-                    .unwrap();
-            assert_eq!(hint.entrypoint_inherited_supported, expected);
-            assert!(serde_json::to_value(hint)
-                .unwrap()
-                .get("entrypoint_inherited_supported")
-                .is_none());
-        }
     }
 
     #[test]

@@ -333,7 +333,7 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
     assert!(restored.session_start.has_mcp_roster());
     assert_eq!(fact_pages(&restored).unwrap(), facts);
     assert!(matches!(
-        read_fact_page(7, data, &mut restored),
+        read_fact_page(8, data, &mut restored),
         Err(ReconstructCause::INCOMPATIBLE)
     ));
     // Exact v1/v2 fact bytes from the reader/writer on main. Changing
@@ -437,5 +437,38 @@ fn other_unknown_facts_still_hold() {
         ));
         assert_eq!(counted(&records), ("held".into(), vec![]));
         assert_eq!(counters::total("tail_held_newer_build", "fact"), before + 1);
+    }
+}
+
+/// [format] The old positional header has no inheritance flag. A later
+/// affirmative row cannot qualify that already latched entrypoint.
+#[test]
+fn inherited_entrypoint_on_an_old_tail_head_stays_unobserved() {
+    use crate::durable_tail_codec::{Dec, Durable, Enc};
+    use crate::snapshots::tail_source::{fact_pages, read_fact_page};
+    let previous = b"\0\0\0\0\0\x01\x0eclaude-desktop\0\0\0\0";
+    let mut d = Dec::new(previous);
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    acc.origin = crate::snapshots::SnapshotOrigin::take(&mut d).unwrap();
+    d.finish().unwrap();
+    crate::snapshots::apply_claude_code_line(
+        &serde_json::json!({"entrypoint":"sdk-cli","entrypointInherited":true}),
+        &mut acc,
+    );
+    assert_eq!(acc.origin.entrypoint.as_deref(), Some("claude-desktop"));
+    assert_eq!(acc.origin.entrypoint_inherited, None);
+    assert!(fact_pages(&acc).unwrap().iter().all(|(kind, _)| *kind != 7));
+    read_fact_page(7, &[7, 1], &mut acc).unwrap();
+    assert_eq!(acc.origin.entrypoint_inherited, Some(true));
+    assert_eq!(
+        Enc::count_write(usize::MAX, |e| acc.origin.put(e)).unwrap(),
+        previous.as_slice()
+    );
+    for source in [SnapshotSource::Codex, SnapshotSource::Pi] {
+        let mut other = SnapshotAccumulator::new(source);
+        assert!(matches!(
+            read_fact_page(7, &[7, 1], &mut other),
+            Err(ReconstructCause::INCOMPATIBLE)
+        ));
     }
 }
